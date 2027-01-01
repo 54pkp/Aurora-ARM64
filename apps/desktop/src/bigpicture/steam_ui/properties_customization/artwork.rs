@@ -415,6 +415,32 @@ fn resolve_contained_texture(texture: egui::load::SizedTexture, bounds: Rect, vi
     }
 }
 
+// Recheck the result of decoding at the point it will actually be painted.
+// An old result may still be resident (or even still registered) after the
+// currently selected app, slot, visit, or same-slot source has changed.
+fn recheck_preview(
+    candidate: PreviewResolve,
+    seen: &PreviewVersion,
+    latest: &PreviewVersion,
+    source: Option<&str>,
+    registered: impl FnOnce(&str) -> bool,
+) -> (PreviewResolve, bool) {
+    let bound = latest.has_current_binding();
+    if let Some(uri) = source.filter(|_| candidate.is_ready() || candidate.is_clipped()) {
+        if seen.still_current(latest, uri, registered) {
+            (candidate, false)
+        } else {
+            let placeholder = if bound { PreviewResolve::Loading } else { PreviewResolve::Unavailable };
+            (placeholder, true)
+        }
+    } else {
+        let changed = !seen.same_source_slot(latest);
+        let loading = bound && (changed || seen.probing || candidate.is_loading());
+        let placeholder = if loading { PreviewResolve::Loading } else { PreviewResolve::Unavailable };
+        (placeholder, changed)
+    }
+}
+
 fn resolve_preview(ui: &Ui, bounds: Rect, visible: Rect, uri: Option<&str>) -> PreviewResolve {
     if !visible.is_positive() {
         return PreviewResolve::Unavailable;
@@ -675,13 +701,10 @@ fn draw_bound(
         let visible = preview.intersect(clip).intersect(ui.clip_rect());
         let source = version.source();
         let resolved = resolve_preview(ui, preview, visible, source.as_deref());
-        let preview_loading = version.probing || resolved.is_loading();
-        let clipped = resolved.is_clipped();
         let preview_ready = resolved.is_ready()
             && source.as_deref().is_some_and(is_registered_uri)
             && visible.contains(preview.min)
             && visible.contains(preview.max);
-        let image = resolved.image();
         y += if odin_body {
             90.0 * s + card_gap
         } else {
@@ -813,19 +836,19 @@ fn draw_bound(
                 && !bp.pin_modal_open() && !bp.is_lock_screen_active());
         let latest = PreviewVersion::read(app, kind, current_page, current_scope, feedback.as_ref());
         let bound = latest.has_current_binding();
-        let (image, loading, clipped) = if let Some(uri) = source.as_deref().filter(|_| image.is_some() || clipped) {
-            let current = version.still_current(&latest, uri, is_registered_uri);
-            if !current { ui.ctx().request_repaint(); }
-            (image.filter(|_| current), !current && bound, clipped && current)
-        } else {
-            let source_changed = !version.same_source_slot(&latest);
-            if source_changed { ui.ctx().request_repaint(); }
-            (None, (source_changed || preview_loading) && bound, false)
-        };
+        let (resolved, repaint) =
+            recheck_preview(resolved, &version, &latest, source.as_deref(), is_registered_uri);
+        if repaint {
+            ui.ctx().request_repaint();
+        }
+        let image = resolved.image();
         let placeholder = if !bound {
             t!("Unavailable")
         } else {
-            artwork_preview_placeholder(latest.receipt, picker.kind() == Some(kind), loading, clipped)
+            artwork_preview_placeholder(
+                latest.receipt, picker.kind() == Some(kind),
+                resolved.is_loading(), resolved.is_clipped(),
+            )
         };
         draw_preview(ui, preview, visible, image, placeholder, odin_body, s);
         // An upload/contained texture is not a painted witness. In particular,
@@ -1012,6 +1035,67 @@ mod tests {
                 assert!(!current(&selected, &other));
             }
         }
+    }
+
+    #[test]
+    fn w53_m43b_late_same_slot_preview_revalidates_before_paint() {
+        let app = 412;
+        let make = |uri: &str| PreviewVersion {
+            binding: Some((11, 2, app, 4, 5)),
+            app,
+            kind: "capsule",
+            active: true,
+            custom: Some(uri.to_owned()),
+            probing: false,
+            receipt: None,
+        };
+        let old = make("synthetic:old");
+        let new = make("synthetic:new");
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 135.0));
+        let ready = || {
+            let tex = egui::load::SizedTexture::new(egui::TextureId::Managed(8), vec2(20.0, 10.0));
+            resolve_contained_texture(tex, rect, rect)
+        };
+        let check = |candidate, seen: &PreviewVersion, latest: &PreviewVersion| {
+            // Even a live, registered previous image cannot be read as the new source.
+            recheck_preview(candidate, seen, latest, seen.source().as_deref(), |_| true)
+        };
+        assert_eq!(check(ready(), &old, &new), (PreviewResolve::Loading, true));
+        assert_eq!(
+            check(PreviewResolve::Clipped, &old, &new),
+            (PreviewResolve::Loading, true),
+        );
+        assert_eq!(
+            check(PreviewResolve::Unavailable, &old, &new),
+            (PreviewResolve::Loading, true),
+        );
+        let mut other_app = make("synthetic:old");
+        other_app.app += 1;
+        other_app.binding = Some((11, 2, app + 1, 4, 5));
+        let mut other_slot = make("synthetic:old");
+        other_slot.kind = "hero";
+        let mut other_visit = make("synthetic:old");
+        other_visit.binding = Some((11, 2, app, 4, 6));
+        for different in [&other_app, &other_slot, &other_visit] {
+            assert_eq!(check(ready(), &old, different), (PreviewResolve::Loading, true));
+        }
+        let inactive = PreviewVersion { active: false, binding: None, ..make("synthetic:old") };
+        assert_eq!(check(ready(), &old, &inactive), (PreviewResolve::Unavailable, true));
+        assert_eq!(check(PreviewResolve::Unavailable, &new, &new), (PreviewResolve::Unavailable, false));
+        assert_eq!(check(PreviewResolve::Loading, &new, &new), (PreviewResolve::Loading, false));
+        assert_eq!(check(ready(), &new, &new), (ready(), false));
+        let pending = PreviewVersion {
+            receipt: Some((ChangeOperation::Import, ChangeStatus::Pending)),
+            ..make("synthetic:new")
+        };
+        let (state, repaint) = check(ready(), &new, &pending);
+        assert_eq!((state.is_loading(), repaint), (true, true));
+        assert_eq!(
+            artwork_preview_placeholder(pending.receipt, false, true, false),
+            t!("Saving…"),
+        );
+        assert_eq!(artwork_preview_placeholder(None, false, false, false), t!("Preview unavailable"));
+        assert_eq!(artwork_preview_placeholder(None, true, true, false), "");
     }
 
     #[test]
@@ -1644,6 +1728,7 @@ mod tests {
             Ready(SizedTexture),
             Pending,
             Broken,
+            Missing,
         }
         impl TextureLoader for ArtLoader {
             fn id(&self) -> &str {
@@ -1663,6 +1748,7 @@ mod tests {
                     Some(LoadState::Broken) => {
                         Err(LoadError::Loading("synthetic decode error".into()))
                     }
+                    Some(LoadState::Missing) => Err(LoadError::Loading("Artwork not in local cache".into())),
                     None => Err(LoadError::NotSupported),
                 }
             }
@@ -1700,6 +1786,12 @@ mod tests {
             let _a_logo = register(a, "logo", "invalid old logo", None);
             let (_b_cover, b_cover_tex) = register(b, "capsule", "new cover", Some(Color32::GREEN));
             let (b_hero, b_hero_tex) = register(b, "hero", "new hero", Some(Color32::BLUE));
+            let replacement_hero_tex = ctx.load_texture(
+                "same-slot replacement",
+                egui::ColorImage::filled([8, 4], Color32::YELLOW),
+                egui::TextureOptions::LINEAR,
+            );
+            let replacement_hero = replacement_hero_tex.id();
             let _b_logo = register(b, "logo", "missing preview", None);
             let old_cover = a_cover_tex.as_ref().unwrap().id();
             let new_cover = b_cover_tex.as_ref().unwrap().id();
@@ -1766,8 +1858,10 @@ mod tests {
                             Color32::RED
                         } else if id == new_cover {
                             Color32::GREEN
-                        } else {
+                        } else if id == new_hero {
                             Color32::BLUE
+                        } else {
+                            Color32::YELLOW
                         }
                     };
                     let mut painted = HashSet::new();
@@ -1775,7 +1869,7 @@ mod tests {
                     for clipped in &output.shapes {
                         match &clipped.shape {
                             egui::Shape::Mesh(mesh)
-                                if [old_cover, new_cover, new_hero].contains(&mesh.texture_id) =>
+                                if [old_cover, new_cover, new_hero, replacement_hero].contains(&mesh.texture_id) =>
                             {
                                 let img = frame.image(mesh.texture_id).unwrap();
                                 assert_eq!(img.pixels.first(), Some(&color_for(mesh.texture_id)));
@@ -1799,7 +1893,7 @@ mod tests {
                         .into_iter()
                         .filter_map(|p| match p.primitive {
                             egui::epaint::Primitive::Mesh(m)
-                                if [old_cover, new_cover, new_hero].contains(&m.texture_id) =>
+                                if [old_cover, new_cover, new_hero, replacement_hero].contains(&m.texture_id) =>
                             {
                                 assert!(m.vertices.iter().any(|v| v.uv == Pos2::ZERO));
                                 assert!(m.vertices.iter().any(|v| v.uv == pos2(1.0, 1.0)));
@@ -1910,11 +2004,42 @@ mod tests {
                 Some(b_hero.uri.as_str())
             ));
 
+            // Replacement in the same app, slot, and Properties visit. The
+            // old delayed completion stays available at the texture boundary.
+            // It cannot stand in for the new source while it loads or fails.
+            loader.0.write().unwrap().insert(b_hero.uri.clone(), LoadState::Pending);
+            render(&mut bp, b, true, &HashSet::from([new_cover]));
+            let old_uri = b_hero.uri.clone();
+            drop(b_hero);
+            let (replacement, _) = register(b, "hero", "same-slot pending", None);
+            assert_ne!(replacement.uri, old_uri);
+            assert_eq!(binding(&bp, Some(7), 3), Some(reopened));
+            {
+                let mut load = loader.0.write().unwrap();
+                load.insert(replacement.uri.clone(), LoadState::Pending);
+                load.insert(old_uri, ready_hero);
+            }
+            render(&mut bp, b, true, &HashSet::from([new_cover]));
+            picker.lock().unwrap().start_buffered_test_pick(
+                &ctx, &rt, reopened, "hero", Some(replacement.uri.clone()), Ok(None),
+            );
+            render(&mut bp, b, false, &HashSet::from([new_cover]));
+            loader.0.write().unwrap().insert(replacement.uri.clone(), LoadState::Missing);
+            render(&mut bp, b, true, &HashSet::from([new_cover]));
+            assert_eq!(bp.focus.current, Some(Id::unique(("bp-game-change-art", b, "hero"))));
+            assert_eq!(ChangeFeedback::begin(&ctx, Some(reopened)).unwrap().status("hero"), None);
+            assert!(preview_registration_matches(b, "hero", Some(&replacement.uri)));
+            loader.0.write().unwrap().insert(
+                replacement.uri.clone(),
+                LoadState::Ready(SizedTexture::new(replacement_hero, vec2(8.0, 4.0))),
+            );
+            render(&mut bp, b, true, &HashSet::from([new_cover, replacement_hero]));
+
             drop(render);
-            drop([a_cover_tex, b_cover_tex, b_hero_tex]);
+            drop([a_cover_tex, b_cover_tex, b_hero_tex, Some(replacement_hero_tex)]);
             let mut out = ctx.run_ui(Default::default(), |_| {});
             textures.finish(&mut out);
-            for id in [old_cover, new_cover, new_hero] {
+            for id in [old_cover, new_cover, new_hero, replacement_hero] {
                 assert!(
                     textures.image(id).is_none(),
                     "synthetic texture must retire after the last paint"
