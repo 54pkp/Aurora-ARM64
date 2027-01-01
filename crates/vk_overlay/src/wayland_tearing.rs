@@ -525,6 +525,69 @@ mod tests {
         assert_eq!(tracker.read_for_connection(5, 5, 20, t2).unwrap().submit_sequence, sb);
     }
 
+
+    #[test]
+    fn w53_m47p_recreated_chain_requires_fresh_mode_evidence_after_loss() {
+        let mut tracker = Tracker::default();
+        let now = ClockSample::now();
+        let original_fifo = FixedMode::new(VK_PRESENT_MODE_FIFO_KHR, true);
+        let immediate = FixedMode::new(VK_PRESENT_MODE_IMMEDIATE_KHR, true);
+        // Same device, instance and connection throughout. Only the native
+        // source generation and newly accepted presents qualify each witness.
+        let source_for = |chain, mode: &FixedMode| {
+            mode.get().map(|mode| Source { mode, ..source(chain) })
+        };
+        let read = |tracker: &mut Tracker, chain| tracker.read_for_connection(5, 5, chain, now);
+
+        let fifo = tracker.start(source_for(10, &original_fifo), now).unwrap();
+        tracker.finish(fifo, true, 5, now);
+        assert_eq!(read(&mut tracker, 10).unwrap().mode, NativeMode::Fifo);
+
+        tracker.retire_chain(10);
+        assert_eq!(read(&mut tracker, 10), None);
+        let on = tracker.start(source_for(11, &immediate), now).unwrap();
+        assert_eq!(read(&mut tracker, 11), None);
+        tracker.finish(on, true, 5, now);
+        assert_eq!(read(&mut tracker, 11).unwrap().mode, NativeMode::Immediate);
+        assert_eq!(read(&mut tracker, 10), None);
+
+        // The application used an unexamined present extension. Match the
+        // hook's ordering: forget the fixed mode and retire its old source
+        // before submitting unproven evidence. The earlier callback cannot
+        // complete into that old mode or prove anything for its successor.
+        let queued = tracker.start(source_for(11, &immediate), now).unwrap();
+        immediate.note_extended_present();
+        tracker.retire_chain(11);
+        assert!(source_for(11, &immediate).is_none());
+        assert_eq!(read(&mut tracker, 11), None);
+        let unproven = FixedMode::new(VK_PRESENT_MODE_IMMEDIATE_KHR, false);
+        let unknown = tracker.start(source_for(12, &unproven), now).unwrap();
+        tracker.finish(unknown, true, 5, now);
+        assert_eq!(read(&mut tracker, 12), None);
+
+        // After the off/recreate path only a fresh accepted FIFO frame proves
+        // the original mode. The earlier Immediate proof is not a restore ACK.
+        tracker.retire_chain(12);
+        let restored = FixedMode::new(VK_PRESENT_MODE_FIFO_KHR, true);
+        let rejected = tracker.start(source_for(13, &restored), now).unwrap();
+        tracker.finish(rejected, false, 0, now);
+        assert_eq!(read(&mut tracker, 13), None);
+        let off = tracker.start(source_for(13, &restored), now).unwrap();
+        tracker.finish(off, true, 5, now);
+        tracker.finish(queued, true, 5, now);
+        assert!(tracker.start(Some(source(11)), now).is_none());
+        assert_eq!(read(&mut tracker, 11), None);
+        assert_eq!(read(&mut tracker, 12), None);
+        assert_eq!(
+            read(&mut tracker, 13),
+            Some(NativeModeWitness {
+                local: 5,
+                chain: 13,
+                submit_sequence: off,
+                mode: NativeMode::Fifo,
+            })
+        );
+    }
     #[test]
     fn w52_m28c_same_frame_half_rate_and_tearing_revocation_and_recovery() {
         // Coordinated synthetic dispatch covering half_rate + wayland_tearing on the

@@ -1267,6 +1267,107 @@ mod review_editor_tests {
     }
 
     #[test]
+    fn w53_m47r_review_filter_pagination_offline_and_cross_app_return() {
+        let egui = egui::Context::default();
+        ui::install_fonts(&egui);
+        let theme = Theme::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 520.0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let me = 76561198000000017;
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: me, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: me, epoch: 1 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let local = local::LocalState::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let show = |window: &mut ReviewWindow, ctx: &mut Ctx, events| {
+            let mut open = false;
+            review_frame(&egui, screen, events, |ui| open = window.show(ui, &theme, ctx));
+            open
+        };
+        let take = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>, app, filter, cursor: Option<&str>| {
+            let Command::LoadAppReviewsScoped { app_id, filter: sent, cursor: sent_cursor, language, request } =
+                rx.try_recv().expect("one scoped review read")
+            else {
+                panic!("unexpected review command; only a scoped read is allowed");
+            };
+            assert_eq!((app_id, sent, sent_cursor.as_deref()), (app, filter, cursor));
+            assert_eq!(language, i18n::language().steam_name());
+            assert!(rx.try_recv().is_err());
+            request
+        };
+        let deliver = |window: &mut ReviewWindow, ctx: &mut Ctx, request, result| {
+            window.on_event(&client::Event::AppReviewsScoped { request, result }, ctx);
+        };
+        let ids = |window: &ReviewWindow, ctx: &Ctx| {
+            window.visible_reviews(ctx).unwrap().unwrap().items.into_iter().map(|item| item.id).collect::<Vec<_>>()
+        };
+
+        let mut window = ReviewWindow::new(17, "First game", false, false);
+        let previous_app_request;
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(show(&mut window, &mut ctx, vec![]));
+            let first = take(&mut rx, 17, window.filter, None);
+            deliver(&mut window, &mut ctx, first, page(&["first"], 8, Some("old-next")));
+            assert_eq!(ids(&window, &ctx), ["first"]);
+            window.request_page(&ctx, Some("old-next".into()));
+            window.request_page(&ctx, Some("old-next".into()));
+            let old_page = take(&mut rx, 17, window.filter, Some("old-next"));
+            let _still_in_worker = old_page.upgrade().unwrap();
+
+            // Set the values that the modal's sort and language controls commit.
+            window.filter.order = ReviewOrder::Recent;
+            window.filter.all_languages = true;
+            assert!(show(&mut window, &mut ctx, vec![]));
+            let fresh = take(&mut rx, 17, window.filter, None);
+            deliver(&mut window, &mut ctx, old_page, page(&["old-filter"], 8, Some("old-tail")));
+            assert!(window.visible_reviews(&ctx).is_none(), "a late page must not seed a new filter");
+            deliver(&mut window, &mut ctx, fresh, page(&["recent"], 4, Some("filtered-next")));
+            assert_eq!(ids(&window, &ctx), ["recent"]);
+
+            window.request_page(&ctx, Some("filtered-next".into()));
+            let append = take(&mut rx, 17, window.filter, Some("filtered-next"));
+            deliver(&mut window, &mut ctx, append, page(&["recent", "newer"], 4, Some("last-page")));
+            assert_eq!(ids(&window, &ctx), ["recent", "newer"]);
+            assert!(show(&mut window, &mut ctx, vec![]));
+            window.request_page(&ctx, Some("last-page".into()));
+            previous_app_request = take(&mut rx, 17, window.filter, Some("last-page"));
+        }
+
+        let old_lifetime = previous_app_request.upgrade().unwrap();
+        let offline = client::Event::Link(client::Link::Offline);
+        state.apply(&offline);
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            window.on_event(&offline, &mut ctx);
+            deliver(&mut window, &mut ctx, previous_app_request.clone(), page(&["offline-stale"], 1, None));
+            assert!(show(&mut window, &mut ctx, vec![]));
+            assert!(window.visible_reviews(&ctx).is_none());
+            window.request_page(&ctx, None);
+            assert!(rx.try_recv().is_err(), "offline UI must not request review pages");
+            assert!(!show(&mut window, &mut ctx, vec![review_key(egui::Key::Escape, true)]));
+        }
+
+        state.apply(&client::Event::LaunchEpoch { owner: me, epoch: 2 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let mut next = ReviewWindow::new(18, "Second game", false, false);
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(show(&mut next, &mut ctx, vec![review_key(egui::Key::Escape, false)]));
+            assert_eq!(next.filter, ReviewFilter::default());
+            let own = take(&mut rx, 18, next.filter, None);
+            deliver(&mut next, &mut ctx, previous_app_request, page(&["first-game-late"], 1, None));
+            assert!(next.visible_reviews(&ctx).is_none(), "a live receipt for the other app cannot populate this window");
+            deliver(&mut next, &mut ctx, own, page(&["second-game"], 1, None));
+            assert_eq!(ids(&next, &ctx), ["second-game"]);
+        }
+        drop(old_lifetime);
+    }
+
+    #[test]
     fn editor_stays_with_the_original_app_and_login() {
         let first = feed_visit(17, 1, 3, "english").review;
         let mut window = ReviewWindow::new(17, "Fixture", true, true);

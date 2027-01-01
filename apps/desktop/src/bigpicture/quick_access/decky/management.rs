@@ -1003,6 +1003,23 @@ fn store_update<'a>(
     })
 }
 
+fn store_row_detail(
+    entry: &staging::StorePluginEntry,
+    update: Option<&staging::StoreUpdateCandidate>,
+    installed_versions: &[(String, String)],
+    unique_name: bool,
+) -> String {
+    if let Some(update) = update {
+        format!("{} -> {}", update.installed_version, entry.version)
+    } else if unique_name
+        && let Some((_, installed_version)) = installed_versions.iter().find(|(name, _)| name == &entry.name)
+    {
+        format!("{} · {}", installed_version, t!("Installed"))
+    } else {
+        format!("{} · {}", entry.version, entry.author)
+    }
+}
+
 fn store_row_visible(
     entry: &staging::StorePluginEntry,
     filter: &controls::SearchTerms,
@@ -1021,6 +1038,7 @@ fn store_row_visible(
 struct StoreWindowRow {
     index: usize,
     unique: bool,
+    unique_name: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1059,13 +1077,20 @@ impl StoreWindow {
         // never acquire a second action from another page.
         let mut counts: std::collections::HashMap<_, usize> = indices.iter()
             .map(|&i| (StoreIdentity::row_id(&entries[i]), 0)).collect();
+        let mut name_counts: std::collections::HashMap<_, usize> = indices.iter()
+            .map(|&i| (entries[i].name.to_ascii_lowercase(), 0)).collect();
         for entry in entries {
             if let Some(count) = counts.get_mut(&StoreIdentity::row_id(entry)) {
                 *count += 1;
             }
+            if let Some(count) = name_counts.get_mut(&entry.name.to_ascii_lowercase()) {
+                *count += 1;
+            }
         }
         let rows = indices.into_iter().map(|index| StoreWindowRow {
-            index, unique: counts.get(&StoreIdentity::row_id(&entries[index])) == Some(&1),
+            index,
+            unique: counts.get(&StoreIdentity::row_id(&entries[index])) == Some(&1),
+            unique_name: name_counts.get(&entries[index].name.to_ascii_lowercase()) == Some(&1),
         }).collect();
         Self { page, matched, rows }
     }
@@ -1376,15 +1401,17 @@ fn store_update_candidates(
         .into_iter()
         .filter(|candidate| {
             let name = candidate.plugin_name.to_ascii_lowercase();
-            installed_counts.get(&name) == Some(&1) && store_counts.get(&name) == Some(&1)
+            // The staging lookup uses the exact manifest name. A case-only
+            // match must not route an update into the install fallback.
+            candidate.plugin_name == candidate.available.name
+                && installed_counts.get(&name) == Some(&1)
+                && store_counts.get(&name) == Some(&1)
         })
         .collect()
 }
 
-// The existing candidate UI also suggests distinct non-semver labels.
-// That is not proof of a genuinely *newer* version for an indicator. Keep
-// the suggestion algorithm intact, and only admit unambiguous numeric
-// versions (the subset with clear order, no pre-release/build ambiguity).
+// Keep the rail marker's narrower policy: only unambiguous numeric versions
+// qualify, even when the Store comparison can order pre-release versions.
 fn comparable_dot_version(raw:&str)->bool{
     let clean=raw.trim().strip_prefix(['v','V']).unwrap_or(raw.trim());
     let mut count=0;
@@ -1411,28 +1438,57 @@ fn trusted_update_version(catalog:&Catalog,candidate:&staging::StoreUpdateCandid
 }
 
 fn installed_plugin_versions(catalog: Option<&Catalog>) -> Vec<(String, String)> {
-    let Some(catalog) = catalog else {
+    let Some(catalog) = catalog.filter(|catalog| catalog.complete()) else {
         return Vec::new();
+    };
+    // The package on disk establishes installation. A Loader row alone is
+    // not positive disk evidence, and must never override the local version.
+    let verified_local = |name: &str| {
+        let mut local = catalog.local.plugins.iter().filter(|p| p.name.eq_ignore_ascii_case(name));
+        let plugin = local.next()?;
+        if plugin.name != name || local.next().is_some()
+            || catalog.local.ambiguous_names.iter().any(|n| n.eq_ignore_ascii_case(name))
+        {
+            return None;
+        }
+        plugin.version.as_deref().filter(|v| super::inventory::displayable(v))
     };
     let mut out = Vec::new();
     for entry in catalog.entries() {
-        if let Some(version) = entry.version.as_deref()
-            && !version.trim().is_empty()
+        // Check uniqueness even for records with no usable version. Keep the
+        // Loader order for matched rows, followed by genuinely local-only rows.
+        if catalog.entries().iter().filter(|e| e.name.eq_ignore_ascii_case(&entry.name)).count() == 1
+            && let Some(version) = verified_local(&entry.name)
+            && entry.version.as_deref() == Some(version)
         {
             out.push((entry.name.clone(), version.to_owned()));
         }
     }
     for plugin in &catalog.local.plugins {
-        if out.iter().any(|(name, _)| name.eq_ignore_ascii_case(&plugin.name)) {
-            continue;
-        }
-        if let Some(version) = plugin.version.as_deref()
-            && !version.trim().is_empty()
+        if !catalog.entries().iter().any(|entry| entry.name.eq_ignore_ascii_case(&plugin.name))
+            && let Some(version) = verified_local(&plugin.name)
         {
             out.push((plugin.name.clone(), version.to_owned()));
         }
     }
     out
+}
+
+fn store_has_unverified_installations(
+    catalog: &Catalog,
+    entries: &[staging::StorePluginEntry],
+    verified: &[(String, String)],
+) -> bool {
+    let reported: std::collections::HashSet<_> = catalog.local.plugins.iter().map(|p| p.name.as_str())
+        .chain(catalog.entries().iter().map(|e| e.name.as_str()))
+        .chain(catalog.local.ambiguous_names.iter().map(String::as_str))
+        .map(str::to_ascii_lowercase).collect();
+    let verified: std::collections::HashSet<_> = verified.iter().map(|(name, _)| name.as_str()).collect();
+    let mut seen = std::collections::HashSet::new();
+    entries.iter().any(|entry| {
+        let name = entry.name.to_ascii_lowercase();
+        reported.contains(&name) && (!verified.contains(entry.name.as_str()) || !seen.insert(name))
+    })
 }
 
 #[cfg(test)]
@@ -5504,16 +5560,7 @@ impl Management {
                             for selected in &window.rows {
                                 let Some(entry) = entries.get(selected.index) else { continue; };
                                 let update = store_update(&available_updates, entry);
-                                let detail = if let Some(u) = update {
-                                    format!("{} -> {}", u.installed_version, entry.version)
-                                } else if installed_versions
-                                    .iter()
-                                    .any(|(n, _)| n.eq_ignore_ascii_case(&entry.name))
-                                {
-                                    format!("{} · {}", entry.version, t!("Installed"))
-                                } else {
-                                    format!("{} · {}", entry.version, entry.author)
-                                };
+                                let detail = store_row_detail(entry, update, &installed_versions, selected.unique_name);
                                 let row = StoreIdentity::row_id(entry);
                                 if selected.unique {
                                     if mgmt_button(body, row, icons::DOWNLOAD, &entry.name, &detail, false)
@@ -5535,7 +5582,10 @@ impl Management {
                             }
                             if window.matched == 0 {
                                 mgmt_note(body, if updates_only
-                                    && !self.catalog.as_ref().is_some_and(|catalog| catalog.complete())
+                                    && self.catalog.as_ref().is_none_or(|catalog| {
+                                        !catalog.complete()
+                                            || store_has_unverified_installations(catalog, entries, &installed_versions)
+                                    })
                                 {
                                     t!("Unknown")
                                 } else {
@@ -5663,11 +5713,21 @@ impl Management {
                 }
                 let has_catalog = self.catalog.is_some();
                 let installed_versions = installed_plugin_versions(self.catalog.as_ref());
-                let computed_updates = if has_catalog && self.store.updates_checked {
+                let mut computed_updates = if has_catalog && self.store.updates_checked {
                     self.store.current_updates(&installed_versions)
                 } else {
                     None
                 };
+                if computed_updates.as_ref().is_some_and(Vec::is_empty)
+                    && !self.store.failed && self.store.pending.is_none()
+                    && let (Some(catalog), Some(entries)) = (&self.catalog, &self.store.entries)
+                    && catalog.complete()
+                    && store_has_unverified_installations(catalog, entries, &installed_versions)
+                {
+                    // No verified suggestion is not an "Up to date" receipt.
+                    computed_updates = None;
+                    mgmt_note(body, t!("Refresh to check the plugin list again."));
+                }
                 let update_view = controls::UpdateCheckView {
                     checking: has_catalog && self.store.updates_checked && self.store.pending.is_some(),
                     failed: has_catalog && self.store.updates_checked && self.store.failed,
@@ -5944,6 +6004,142 @@ mod refresh_return_tests {
         let entries = plugins.iter().map(entry).collect();
         Catalog::new(Inventory { plugins, ..Default::default() },
             manage::Snapshot::test_snapshot("v3.3.1", entries, false), None, &[])
+    }
+
+    fn srm_store_entry(version: &str) -> staging::StorePluginEntry {
+        staging::StorePluginEntry {
+            name: "Steam ROM Manager".into(),
+            author: "Synthetic author".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            version: version.into(),
+            download_url: format!("https://example.invalid/srm-{version}.zip"),
+        }
+    }
+
+    fn srm_catalog(local_versions: &[Option<&str>], loader_versions: &[Option<&str>]) -> Catalog {
+        let name = "Steam ROM Manager";
+        let plugins = local_versions.iter().map(|version| Plugin {
+            version: version.map(str::to_owned),
+            ..plugin(name, "unused")
+        }).collect();
+        let entries = loader_versions.iter().map(|version| manage::Entry {
+            name: name.into(), version: version.map(str::to_owned), hidden: false, disabled: false,
+        }).collect();
+        Catalog::new(Inventory { plugins, ..Default::default() },
+            manage::Snapshot::test_snapshot("v3.3.1", entries, false), None, &[])
+    }
+
+    fn srm_store_projection(catalog: &Catalog, entry: &staging::StorePluginEntry) -> (String, bool) {
+        let installed = installed_plugin_versions(Some(catalog));
+        let updates = store_update_candidates(&installed, std::slice::from_ref(entry));
+        let candidate = store_update(&updates, entry);
+        (store_row_detail(entry, candidate, &installed, true), candidate.is_some())
+    }
+
+    #[test]
+    fn w53_m47k_store_installed_label_uses_the_installed_srm_version() {
+        let catalog = srm_catalog(&[Some("2.0.0")], &[Some("2.0.0")]);
+        for offered in ["1.0.0", "2.0.0", "opaque"] {
+            let (detail, update) = srm_store_projection(&catalog, &srm_store_entry(offered));
+            assert_eq!(detail, format!("2.0.0 \u{00b7} {}", t!("Installed")));
+            assert!(!update);
+        }
+        let local_only = srm_catalog(&[Some("2.0.0")], &[]);
+        assert_eq!(srm_store_projection(&local_only, &srm_store_entry("1.0.0")),
+            (format!("2.0.0 \u{00b7} {}", t!("Installed")), false));
+    }
+
+    #[test]
+    fn w53_m47k_store_updates_keep_a_real_srm_transition() {
+        let catalog = srm_catalog(&[Some("2.0.0")], &[Some("2.0.0")]);
+        let installed = installed_plugin_versions(Some(&catalog));
+        let offered = srm_store_entry("3.0.0");
+        let updates = store_update_candidates(&installed, std::slice::from_ref(&offered));
+        let update = store_update(&updates, &offered).expect("genuine newer SRM update");
+        assert_eq!(update.installed_version, "2.0.0");
+        assert!(trusted_update_version(&catalog, update));
+        assert_eq!(srm_store_projection(&catalog, &offered), ("2.0.0 -> 3.0.0".into(), true));
+    }
+
+    #[test]
+    fn w53_m47k_store_discards_unverified_install_versions() {
+        let offered = srm_store_entry("9.0.0");
+        for catalog in [
+            srm_catalog(&[], &[Some("1.0.0")]),
+            srm_catalog(&[None], &[Some("1.0.0")]),
+            srm_catalog(&[Some("2.0.0")], &[None]),
+            srm_catalog(&[Some("2.0.0")], &[Some("1.0.0")]),
+            srm_catalog(&[Some("2.0.0"), None], &[Some("2.0.0")]),
+            srm_catalog(&[Some("2.0.0")], &[Some("2.0.0"), None]),
+        ] {
+            assert!(installed_plugin_versions(Some(&catalog)).is_empty());
+            assert_eq!(srm_store_projection(&catalog, &offered), ("9.0.0 \u{00b7} Synthetic author".into(), false));
+            assert!(store_has_unverified_installations(&catalog, std::slice::from_ref(&offered), &[]));
+        }
+
+        let mut catalog = srm_catalog(&[Some("2.0.0")], &[Some("2.0.0")]);
+        catalog.local.ambiguous_names.insert("steam rom manager".into());
+        assert!(installed_plugin_versions(Some(&catalog)).is_empty());
+        catalog.local.ambiguous_names.clear();
+        catalog.local.truncated = true;
+        assert!(installed_plugin_versions(Some(&catalog)).is_empty());
+        assert!(!srm_store_projection(&catalog, &offered).1);
+    }
+
+    #[test]
+    fn w53_m47k_store_ambiguity_is_visible_across_the_whole_store_source() {
+        let catalog = srm_catalog(&[Some("2.0.0")], &[Some("2.0.0")]);
+        let installed = installed_plugin_versions(Some(&catalog));
+        let offered = srm_store_entry("1.0.0");
+        let mut alias = srm_store_entry("3.0.0");
+        alias.name = alias.name.to_ascii_lowercase();
+        assert!(store_update_candidates(&installed, std::slice::from_ref(&alias)).is_empty());
+        for entries in [vec![offered.clone(), alias.clone()], vec![alias.clone(), offered.clone()]] {
+            let updates = store_update_candidates(&installed, &entries);
+            assert!(updates.is_empty());
+            let filter = controls::PluginSearch::fixture("1.0.0").filter();
+            let window = StoreWindow::project(&entries, &filter, false, &updates, 0);
+            assert_eq!(window.rows.len(), 1);
+            let row = &window.rows[0];
+            assert!(row.unique); // Distinct artifacts remain browsable.
+            assert!(!row.unique_name); // A hidden alias cannot claim installation.
+            assert_eq!(store_row_detail(&entries[row.index], None, &installed, row.unique_name),
+                "1.0.0 \u{00b7} Synthetic author");
+        }
+    }
+
+    #[tokio::test]
+    async fn w53_m47k_store_failed_refresh_does_not_restore_stale_version() {
+        let mut browser = StoreBrowser::default();
+        browser.open_fresh();
+        let stale = srm_store_entry("3.0.0");
+        let catalog = srm_catalog(&[Some("2.0.0")], &[Some("2.0.0")]);
+        let installed = installed_plugin_versions(Some(&catalog));
+        browser.entries = Some(vec![stale.clone()]);
+        assert_eq!(browser.current_updates(&installed).unwrap().len(), 1);
+
+        let (old_tx, old_rx) = mpsc::channel();
+        browser.pending = Some(StorePending { task: tokio::spawn(async {}), rx: old_rx });
+        browser.abort();
+        let (failure_tx, failure_rx) = mpsc::channel();
+        browser.pending = Some(StorePending { task: tokio::spawn(async {}), rx: failure_rx });
+        assert!(old_tx.send(Ok(vec![stale])).is_err());
+        failure_tx.send(Err(staging::StageError::PreconditionChanged)).unwrap();
+        assert!(browser.collect() && browser.failed && browser.current_updates(&installed).is_none());
+
+        let (retry_tx, retry_rx) = mpsc::channel();
+        browser.pending = Some(StorePending { task: tokio::spawn(async {}), rx: retry_rx });
+        let fresh = srm_store_entry("4.0.0");
+        retry_tx.send(Ok(vec![fresh.clone()])).unwrap();
+        assert!(browser.collect() && !browser.failed);
+        let conflicted = srm_catalog(&[Some("2.0.0")], &[Some("1.0.0")]);
+        assert!(browser.current_updates(&installed_plugin_versions(Some(&conflicted))).unwrap().is_empty());
+        let restored = srm_catalog(&[Some("3.0.0")], &[Some("3.0.0")]);
+        let updates = browser.current_updates(&installed_plugin_versions(Some(&restored))).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].installed_version, "3.0.0");
+        assert_eq!(updates[0].available, fresh);
     }
 
     #[test]

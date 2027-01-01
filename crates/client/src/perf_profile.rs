@@ -477,6 +477,25 @@ impl ProfileStore {
         ProfileScopeSnapshot { schema_version: self.version, entry, remembered_fps }
     }
 
+    fn install_scope(&mut self, scope: ProfileScope, snapshot: ProfileScopeSnapshot) {
+        match scope {
+            ProfileScope::Global => {
+                self.global = snapshot.entry.expect("global scope always has an entry").profile;
+                self.last_global_fps = snapshot.remembered_fps;
+            }
+            ProfileScope::PerGame(id) => {
+                match snapshot.entry {
+                    Some(entry) => { self.per_game.insert(id, entry); }
+                    None => { self.per_game.remove(&id); }
+                }
+                match snapshot.remembered_fps {
+                    Some(fps) => { self.last_game_fps.insert(id, fps); }
+                    None => { self.last_game_fps.remove(&id); }
+                }
+            }
+        }
+    }
+
     pub fn changed_scopes(&self, next: &Self) -> Vec<ProfileScope> {
         let mut scopes = vec![ProfileScope::Global];
         scopes.extend(self.per_game.keys().chain(next.per_game.keys())
@@ -666,6 +685,43 @@ pub enum LoadStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfilePersistenceStatus { Selected, Pending, Verified, Failed }
 
+/// A QAM edit carries the changed scopes and what the editor saw there.
+/// A game entry, its enabled flag and its remembered cap form one unit.
+#[derive(Clone)]
+pub struct ProfileSaveIntent {
+    observed_revision: u64,
+    loaded: Option<LoadStatus>,
+    version: u32,
+    edits: BTreeMap<ProfileScope, (ProfileScopeSnapshot, ProfileScopeSnapshot)>,
+    forks: BTreeMap<AppId, ProfileScopeSnapshot>,
+    global_views: BTreeMap<AppId, bool>,
+}
+
+impl ProfileSaveIntent {
+    pub fn scopes(&self) -> Vec<ProfileScope> { self.edits.keys().copied().collect() }
+
+    /// Only the same editor/path's own writes can advance its CAS expectations.
+    pub fn follow_write(&mut self, revision: u64, disk: &ProfileStore, owned: &[ProfileScope]) {
+        if revision <= self.observed_revision || !matches!(self.loaded, Some(LoadStatus::Loaded | LoadStatus::Missing)) { return; }
+        self.loaded = Some(LoadStatus::Loaded);
+        for scope in owned {
+            if *scope == ProfileScope::Global {
+                for fork in self.forks.values_mut() { *fork = disk.scope_snapshot(*scope); }
+            }
+            if let ProfileScope::PerGame(app) = *scope && disk.per_game.contains_key(&app) {
+                self.forks.remove(&app); // This editor already completed the fork.
+            }
+            if let ProfileScope::PerGame(app) = *scope
+                && let Some(enabled) = self.global_views.get_mut(&app) {
+                *enabled = disk.is_per_game_enabled(Some(app));
+            }
+            if let Some((expected, _)) = self.edits.get_mut(scope) {
+                *expected = disk.scope_snapshot(*scope);
+            }
+        }
+    }
+}
+
 /// The editor owns a monotonic write generation. Each full-store readback may
 /// cover coalesced earlier edits, but only if the current scope and its
 /// required generation agree. No persisted generation is inferred from values.
@@ -674,6 +730,10 @@ pub struct ProfilePersistenceTracker {
     floor: u64,
     newest: u64,
     selected: Option<ProfileStore>,
+    edit_base: Option<(ProfileStore, LoadStatus)>,
+    // An edit to Global made through a game that inherited it must not be
+    // silently promoted to a different effective scope before publication.
+    global_views: BTreeMap<AppId, u64>,
     required: BTreeMap<ProfileScope, u64>,
     verified: Option<(u64, ProfileStore)>,
     failed: Option<(u64, std::io::ErrorKind)>,
@@ -684,9 +744,74 @@ impl ProfilePersistenceTracker {
     pub fn load(&mut self, store: &ProfileStore, status: LoadStatus, floor: u64) {
         *self = Self {
             floor, newest: floor, selected: Some(store.clone()),
+            edit_base: Some((store.clone(), status)),
             verified: (status == LoadStatus::Loaded).then(|| (floor, store.clone())),
             ..Self::default()
         };
+    }
+
+    pub fn save_intent(&self, current: &ProfileStore) -> ProfileSaveIntent {
+        let mut intent = ProfileSaveIntent { observed_revision: self.verified_revision(),
+            loaded: self.edit_base.as_ref().map(|(_, status)| *status),
+            version: current.version, edits: BTreeMap::new(), forks: BTreeMap::new(), global_views: BTreeMap::new() };
+        if let Some((base, _)) = &self.edit_base {
+            for scope in base.changed_scopes(current).into_iter().chain(
+                self.required.keys().copied().filter(|scope|
+                    self.scope_status(current, *scope) != ProfilePersistenceStatus::Verified))
+            {
+                let before = base.scope_snapshot(scope);
+                let after = current.scope_snapshot(scope);
+                if let ProfileScope::PerGame(app) = scope && before.entry.is_none() && after.entry.is_some() {
+                    // First enable forks the global values displayed to this user.
+                    intent.forks.insert(app, base.scope_snapshot(ProfileScope::Global));
+                }
+                if scope == ProfileScope::Global {
+                    intent.global_views.extend(self.global_views.keys().map(|app|
+                        (*app, base.is_per_game_enabled(Some(*app)))));
+                }
+                intent.edits.insert(scope, (before, after));
+            }
+        }
+        intent
+    }
+
+    pub fn capture_save(&mut self, current: &ProfileStore, app: Option<AppId>, next: u64) -> ProfileSaveIntent {
+        if let Some(app) = app.filter(|id| *id != 0)
+            && current.active_scope(Some(app)) == ProfileScope::Global
+            && self.selected.as_ref().is_some_and(|before|
+                before.scope_snapshot(ProfileScope::Global) != current.scope_snapshot(ProfileScope::Global)) {
+            self.global_views.insert(app, next);
+        }
+        self.save_intent(current)
+    }
+
+    /// Install genuine merged values in the visible editor and its baseline,
+    /// without erasing a newer selection made while the worker was saving.
+    pub fn reconcile_verified(&mut self, revision: u64, disk: ProfileStore,
+        owned: &[ProfileScope], current: &mut ProfileStore) -> bool {
+        if !self.accept_verified(revision, disk.clone()) { return false; }
+        let (Some((base, status)), Some(selected)) = (&mut self.edit_base, &mut self.selected) else {
+            return false;
+        };
+        *status = LoadStatus::Loaded;
+        if owned.contains(&ProfileScope::Global) { self.global_views.retain(|_, seq| *seq > revision); }
+        let mut scopes = base.changed_scopes(&disk);
+        scopes.extend(current.changed_scopes(&disk));
+        scopes.sort_unstable();
+        scopes.dedup();
+        for scope in scopes {
+            let incoming = disk.scope_snapshot(scope);
+            let newer = self.required.get(&scope).is_some_and(|seq| *seq > revision)
+                || selected.scope_snapshot(scope) != current.scope_snapshot(scope);
+            if !newer || owned.contains(&scope) {
+                base.install_scope(scope, incoming);
+            }
+            if !newer {
+                selected.install_scope(scope, incoming);
+                current.install_scope(scope, incoming);
+            }
+        }
+        true
     }
 
     pub fn verified_revision(&self) -> u64 { self.verified.as_ref().map_or(self.floor, |(rev, _)| *rev) }
@@ -892,9 +1017,95 @@ pub fn save_to_path(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
     save_to_path_verified(path, store).map(|_| ())
 }
 
+// Never lock the JSON inode that publication replaces. The lock covers every
+// Aurora writer from disk inspection through verified readback, and leaves no
+// permanent lock file or stale lock on process exit.
+fn profiles_write_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::io::{Error, ErrorKind};
+    let dir = ensure_profiles_parent(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir)?;
+        fs4::FileExt::try_lock(&file).map_err(|err| match err {
+            fs4::TryLockError::WouldBlock => Error::new(ErrorKind::WouldBlock, "performance profile store busy"),
+            fs4::TryLockError::Error(err) => err,
+        })?;
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let parent = std::fs::symlink_metadata(dir)?;
+        if !parent.is_dir() || parent.file_attributes() & 0x400 != 0 {
+            return Err(Error::new(ErrorKind::InvalidInput, "unsafe performance profile directory"));
+        }
+        let mut sibling = path.as_os_str().to_owned();
+        sibling.push(".lock");
+        // CREATE_NEW never adopts/deletes an existing file or reparse point;
+        // share_mode(0) + DELETE_ON_CLOSE gives the OS ownership of cleanup.
+        std::fs::OpenOptions::new().read(true).write(true).create_new(true).share_mode(0)
+            .custom_flags(0x0400_0000).open(Path::new(&sibling)).map_err(|err| {
+                if err.kind() == ErrorKind::AlreadyExists || matches!(err.raw_os_error(), Some(32 | 33 | 303)) {
+                    Error::new(ErrorKind::WouldBlock, "performance profile store busy")
+                } else { err }
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    { Err(Error::new(ErrorKind::Unsupported, "no performance profile lock available")) }
+}
+
+#[derive(Debug)]
+struct ProfileEditConflict;
+
+impl std::fmt::Display for ProfileEditConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("performance profile changed; reload to review")
+    }
+}
+impl std::error::Error for ProfileEditConflict {}
+
+/// File systems can also return AlreadyExists for ordinary transient failures.
+/// Only our typed compare failure requires review instead of a write retry.
+pub fn is_profile_edit_conflict(err: &std::io::Error) -> bool {
+    err.get_ref().is_some_and(|source| source.is::<ProfileEditConflict>())
+}
+
+/// Re-read the disk under the same lock as publication. A changed edited scope
+/// is a conflict, never a receipt or implicit permission to overwrite the file.
+pub fn save_scoped_verified(path: &Path, intent: &ProfileSaveIntent) -> std::io::Result<ProfileStore> {
+    use std::io::{Error, ErrorKind};
+    let stale = || Error::new(ErrorKind::AlreadyExists, ProfileEditConflict);
+    let _guard = profiles_write_lock(path)?;
+    let (mut disk, status) = read_profiles(path, true)?;
+    if !matches!(intent.loaded, Some(LoadStatus::Loaded | LoadStatus::Missing))
+        || status == LoadStatus::CorruptFallback
+        || (intent.loaded == Some(LoadStatus::Loaded) && status != LoadStatus::Loaded)
+        || intent.version != SCHEMA_VERSION || disk.version != intent.version
+    { return Err(stale()); }
+    if intent.forks.values().any(|expected| disk.scope_snapshot(ProfileScope::Global) != *expected)
+        || intent.global_views.iter().any(|(app, enabled)| disk.is_per_game_enabled(Some(*app)) != *enabled) {
+        return Err(stale());
+    }
+    for (scope, (expected, _)) in &intent.edits {
+        if disk.scope_snapshot(*scope) != *expected { return Err(stale()); }
+    }
+    if intent.edits.is_empty() {
+        return if status == LoadStatus::Loaded { Ok(disk) } else { Err(stale()) };
+    }
+    for (scope, (_, choice)) in &intent.edits { disk.install_scope(*scope, *choice); }
+    publish_profiles_verified(path, &disk)
+}
+
 /// The exact canonical store read back from the destination after publication.
 /// Success is a local file receipt, not any hardware acknowledgement.
 pub fn save_to_path_verified(path: &Path, store: &ProfileStore) -> std::io::Result<ProfileStore> {
+    let _guard = profiles_write_lock(path)?;
+    publish_profiles_verified(path, store)
+}
+
+fn publish_profiles_verified(path: &Path, store: &ProfileStore) -> std::io::Result<ProfileStore> {
     let dir = ensure_profiles_parent(path)?;
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -939,6 +1150,54 @@ pub fn save_to_path_verified(path: &Path, store: &ProfileStore) -> std::io::Resu
             "performance profile readback differs from requested configuration"));
     }
     Ok(observed)
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m47k_all_profile_writers_share_lock_without_first_use_residue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("perf_profiles.json");
+    let mut current = ProfileStore::default();
+    let (base, status) = open_for_edit(&path).unwrap();
+    assert_eq!(status, LoadStatus::Missing);
+    let mut tracker = ProfilePersistenceTracker::default();
+    tracker.load(&base, status, 0);
+    assert!(current.update_active(None, |p| p.fps_limit = FpsLimit::Fps60));
+    let intent = tracker.capture_save(&current, None, 1);
+    let guard = profiles_write_lock(&path).unwrap();
+    for err in [save_scoped_verified(&path, &intent).unwrap_err(),
+                save_to_path_verified(&path, &current).unwrap_err()] {
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(!is_profile_edit_conflict(&err));
+    }
+    assert!(!path.exists());
+    drop(guard);
+    assert_eq!(save_scoped_verified(&path, &intent).unwrap(), current);
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m47k_stale_load_does_not_recreate_or_replace_an_unreviewed_store() {
+    for damage in ["missing", "empty", "malformed", "new-version"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("perf_profiles.json");
+        let base = save_to_path_verified(&path, &ProfileStore::default()).unwrap();
+        let mut selected = base.clone();
+        let mut tracker = ProfilePersistenceTracker::default();
+        tracker.load(&base, LoadStatus::Loaded, 0);
+        assert!(selected.update_active(None, |p| p.fps_limit = FpsLimit::Fps60));
+        match damage {
+            "missing" => std::fs::remove_file(&path).unwrap(),
+            "empty" => std::fs::write(&path, []).unwrap(),
+            "malformed" => std::fs::write(&path, b"broken").unwrap(),
+            _ => std::fs::write(&path, br#"{"version":4294967295}"#).unwrap(),
+        }
+        let before = std::fs::read(&path).ok();
+        let err = save_scoped_verified(&path, &tracker.capture_save(&selected, None, 1)).unwrap_err();
+        assert!(is_profile_edit_conflict(&err), "{damage}");
+        assert_eq!(std::fs::read(&path).ok(), before, "{damage}");
+    }
 }
 
 // ---- Pure MangoHud & runtime environment override export ----

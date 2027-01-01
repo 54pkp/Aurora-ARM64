@@ -932,3 +932,182 @@ mod tests {
         textures.finish(&mut output);
     }
 }
+
+
+#[cfg(test)]
+mod m47r_dm_file_tests {
+    use super::*;
+    use super::super::community::{AttachmentReview, attachment_review};
+    use crate::test_textures::FrameTextures;
+    use client::ChatAttachment;
+
+    fn center(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+        fn find(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text.contains(needle) =>
+                    Some(text.galley.mesh_bounds.translate(text.pos.to_vec2()).center()),
+                egui::Shape::Vec(items) => items.iter().find_map(|item| find(item, needle)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|item| find(&item.shape, needle))
+    }
+
+    struct Frames {
+        ctx: egui::Context,
+        textures: FrameTextures,
+        theme: Theme,
+        width: f32,
+        n: u64,
+    }
+    impl Frames {
+        fn new(width: f32, zoom: f32) -> Self {
+            let ctx = egui::Context::default();
+            ctx.set_zoom_factor(zoom);
+            Self { ctx, textures: FrameTextures::default(), theme: Theme::default(), width, n: 0 }
+        }
+        fn draw(&mut self, events: Vec<egui::Event>, mut body: impl FnMut(&mut Ui, &Theme)) -> egui::FullOutput {
+            self.n += 1;
+            self.ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(self.width, 620.0))),
+                time: Some(self.n as f64 * 0.05), focused: true, events, ..Default::default()
+            }, |ui| body(ui, &self.theme))
+        }
+        fn review(&mut self, id: Id, path: &Path, review: &mut LocalImageReview,
+            events: Vec<egui::Event>, color: Option<egui::Color32>)
+            -> (AttachmentReview, Option<egui::Pos2>, Option<egui::Pos2>, Option<egui::TextureId>)
+        {
+            let mut result = AttachmentReview::Keep;
+            let mut output = self.draw(events, |ui, theme| {
+                result = attachment_review(ui, theme, id, &ChatAttachment::Image(path.to_owned()),
+                    Some(review), true, None);
+            });
+            let repick = center(&output, t!("Upload an image"));
+            let send = review_send_center(&output);
+            let texture = review.texture().map(egui::TextureHandle::id)
+                .filter(|id| local_texture_painted(&output, *id));
+            self.textures.with_frame(&mut output, |resident, output| {
+                if let Some(id) = texture {
+                    assert_local_texture(&self.ctx, resident, output, id,
+                        color.expect("unavailable selection must not paint old pixels"));
+                }
+            });
+            (result, repick, send, texture)
+        }
+    }
+
+    #[test]
+    fn m47r_size_ceiling_accepts_exact_size_and_rejects_one_more_before_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ceiling.png");
+        image::RgbaImage::from_pixel(5, 4, image::Rgba([70, 40, 20, 255])).save(&path).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(MAX_REVIEW_BYTES).unwrap();
+        assert_eq!(file_stamp(&file.metadata().unwrap()).unwrap().len, MAX_REVIEW_BYTES);
+        let (_, pixels) = decode_local_image(&path).expect("valid PNG at exact encoded cap");
+        assert_eq!(pixels.size, [5, 4]);
+        file.set_len(MAX_REVIEW_BYTES + 1).unwrap();
+        assert!(decode_local_image(&path).is_none());
+        let ctx = egui::Context::default();
+        let peer = ChatRecipient::Friend(37);
+        let mut review = LocalImageReview::stage(&ctx, 1, 4, peer, path.clone());
+        assert_eq!(image_draft(&ctx, 1, 4, peer), Some(path));
+        review.poll(&ctx);
+        assert!(review.unavailable(), "over-cap image must fail synchronously, without a decoder job");
+        assert!(review.texture().is_none());
+        review.rollback(&ctx);
+        assert!(image_draft(&ctx, 1, 4, peer).is_none());
+    }
+
+    #[test]
+    fn m47r_failed_review_pick_again_then_cancel_restores_original_draft() {
+        super::super::with_language(i18n::Lang::English, run_failure_recovery);
+    }
+
+    fn run_failure_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let previous = temp.path().join("prior.png");
+        let good = temp.path().join("replacement.png");
+        let corrupt = temp.path().join("corrupt.png");
+        let large = temp.path().join("large.png");
+        let color = egui::Color32::from_rgb(10, 80, 170);
+        image::RgbaImage::from_pixel(5, 4, image::Rgba([70, 40, 20, 255])).save(&previous).unwrap();
+        image::RgbaImage::from_pixel(20, 16, image::Rgba([10, 80, 170, 255])).save(&good).unwrap();
+        // Valid PNG + trailing bytes tests the actual encoded-size boundary independently of corruption.
+        std::fs::copy(&good, &large).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&large).unwrap().set_len(MAX_REVIEW_BYTES + 1).unwrap();
+        std::fs::write(&corrupt, b"\x89PNG\r\n\x1a\ntruncated image").unwrap();
+
+        for (idx, (bad, width, zoom)) in [(&large, 640.0, 1.0), (&corrupt, 420.0, 1.5)].into_iter().enumerate() {
+            let mut frames = Frames::new(width, zoom);
+            let peer = ChatRecipient::Friend(37);
+            replace_image_draft(&frames.ctx, 1, 4, peer, Some(previous.clone()));
+            let mut bad_review = LocalImageReview::stage(&frames.ctx, 1, 4, peer, bad.clone());
+            let review_id = Id::unique("m47r-bad-review");
+            let (repick, send) = (0..150).find_map(|_| {
+                let (decision, retry, send, _) = frames.review(review_id, bad, &mut bad_review, vec![], None);
+                assert!(matches!(decision, AttachmentReview::Keep | AttachmentReview::Unavailable));
+                if idx == 0 { assert_eq!(decision, AttachmentReview::Unavailable); }
+                if let (AttachmentReview::Unavailable, Some(retry), Some(send)) = (decision, retry, send) {
+                    return Some((retry, send));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                None
+            }).expect("failed review must render Send and fresh image selection");
+            assert_eq!(image_draft(&frames.ctx, 1, 4, peer), Some(previous.clone()));
+            assert_eq!(frames.ctx.data(|d| d.get_temp::<Id>(review_error_id_for(egui::ViewportId::ROOT))), Some(review_id));
+            for pressed in [true, false] {
+                assert_eq!(frames.review(review_id, bad, &mut bad_review, test_click(send, pressed), None).0,
+                    AttachmentReview::Unavailable, "unavailable files must not produce Submit");
+            }
+            assert_eq!(frames.review(review_id, bad, &mut bad_review, test_click(repick, true), None).0,
+                AttachmentReview::Unavailable);
+            assert_eq!(frames.review(review_id, bad, &mut bad_review, test_click(repick, false), None).0,
+                AttachmentReview::PickAgain);
+            assert!(frames.ctx.data(|d| d.get_temp::<Id>(review_error_id_for(egui::ViewportId::ROOT))).is_none());
+            drop(bad_review);
+
+            // Mirror the caller's PickAgain edge, but confine the real picker to synthetic files.
+            let picker_id = Id::unique("m47r-fresh-picker");
+            let mut picker = ImagePicker::default();
+            picker.open(temp.path().to_owned());
+            let mut picker = Some(picker);
+            let mut draw_picker = |frames: &mut Frames, events| {
+                let mut outcome = None;
+                let mut output = frames.draw(events, |ui, theme| {
+                    outcome = Some(picker.take().expect("pending picker").draw(ui, theme, picker_id));
+                });
+                let row = center(&output, "replacement.png");
+                frames.textures.finish(&mut output);
+                match outcome.unwrap() {
+                    PickerOutcome::Pending(next) => { picker = Some(next); (row, None) }
+                    PickerOutcome::Picked(path) => (row, Some(path)),
+                    PickerOutcome::Canceled => panic!("inside picker click must not dismiss"),
+                }
+            };
+            assert!(draw_picker(&mut frames, vec![]).1.is_none());
+            let row = draw_picker(&mut frames, vec![]).0.expect("replacement file row painted");
+            assert!(draw_picker(&mut frames, test_click(row, true)).1.is_none());
+            let chosen = draw_picker(&mut frames, test_click(row, false)).1.expect("fresh picker choice");
+            assert_eq!(chosen, good);
+
+            let mut new_review = LocalImageReview::stage(&frames.ctx, 1, 4, peer, chosen.clone());
+            let ready_id = Id::unique("m47r-replacement-review");
+            let painted = (0..150).find_map(|_| {
+                let (decision, _, _, painted) = frames.review(ready_id, &chosen, &mut new_review, vec![], Some(color));
+                assert_eq!(decision, AttachmentReview::Keep);
+                if painted.is_none() { std::thread::sleep(std::time::Duration::from_millis(10)); }
+                painted
+            });
+            assert!(painted.is_some(), "new review must draw the real replacement pixels");
+            assert_eq!(image_draft(&frames.ctx, 1, 4, peer), Some(previous.clone()));
+            assert_eq!(frames.review(ready_id, &chosen, &mut new_review,
+                vec![test_key(Key::Escape, true)], Some(color)).0, AttachmentReview::Cancel);
+            drop(new_review);
+            let mut output = frames.draw(vec![test_key(Key::Escape, false)], |_, _| {});
+            frames.textures.finish(&mut output);
+            assert!(frames.textures.image(painted.unwrap()).is_none(), "cancel must release the preview");
+            assert_eq!(image_draft(&frames.ctx, 1, 4, peer), Some(previous.clone()));
+        }
+    }
+}

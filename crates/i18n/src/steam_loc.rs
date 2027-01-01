@@ -338,6 +338,10 @@ const OFFLINE: &[(&str, [&str; 5])] = &[
     ("AppActivity_EventType_GameUpdate", ["Game Update", "游戏更新", "Обновление игры", "Mise à jour du jeu", "Actualización del juego"]),
     ("AppActivity_PostedScreenshot", [" shared a screenshot", " 分享了 1 张截图", " делится скриншотом", " a partagé une capture d'écran\u{a0}", " ha compartido una captura de pantalla"]),
     ("AppActivity_PostedVideo", [" shared a video", " 分享了 1 个视频", " делится видео", " a partagé une vidéo\u{a0}", " ha compartido un vídeo"]),
+    ("AppDetails_FriendsInGameNow", ["%1$s friend is playing right now", "%1$s 位好友正在玩", "Друзей в игре: %1$s", "%1$s ami joue en ce moment", "%1$s amigo está jugando ahora"]),
+    ("AppDetails_FriendsInGameNow_Plural", ["%1$s friends are playing right now", "%1$s 位好友正在玩", "Друзей в игре: %1$s", "%1$s amis jouent en ce moment", "%1$s amigos están jugando ahora"]),
+    ("AppDetails_FriendsPlayedRecently", ["%1$s friend has played recently", "%1$s 位好友最近玩过", "Друзей, игравших недавно: %1$s", "%1$s ami a joué récemment", "%1$s amigo ha jugado recientemente"]),
+    ("AppDetails_FriendsPlayedRecently_Plural", ["%1$s friends have played recently", "%1$s 位好友最近玩过", "Друзей, игравших недавно: %1$s", "%1$s amis ont joué récemment", "%1$s amigos han jugado recientemente"]),
     ("AppDetails_SectionTitle_Achievements", ["Achievements", "成就", "Достижения", "Succès", "Logros"]),
     ("AppDetails_SectionTitle_Activity", ["Activity", "动态", "Активность", "Activité", "Actividad"]),
     ("AppDetails_SectionTitle_CloudStatus", ["Cloud Status", "云状态", "Облачные сохранения", "État du cloud", "Estado en Cloud"]),
@@ -511,6 +515,63 @@ mod tests {
         assert_eq!(resolve_args(&Catalog::new(), Lang::English, "#Tooltip_FriendRequest", "", &["2"]), "2 incoming requests");
     }
 
+
+    #[test]
+    fn game_detail_in_game_now_count_stays_localized_on_missing_bundle_keys() {
+        check_game_detail_friend_counts(
+            "#AppDetails_FriendsInGameNow",
+            "%1$s friend is playing right now",
+            "2 friends are playing right now",
+            "2 位好友正在玩",
+            "2 amis jouent en ce moment",
+        );
+    }
+
+    #[test]
+    fn game_detail_recently_played_count_stays_localized_on_missing_bundle_keys() {
+        check_game_detail_friend_counts(
+            "#AppDetails_FriendsPlayedRecently",
+            "%1$s friend has played recently",
+            "2 friends have played recently",
+            "2 位好友最近玩过",
+            "2 amis ont joué récemment",
+        );
+    }
+
+    fn check_game_detail_friend_counts(token: &str, fallback: &str, english: &str, chinese: &str, french: &str) {
+        // The two #Token/default pairs are passed by the detail activity painter.
+        let base_only = parse_bundle(r#"{"Unrelated":"fixture"}"#).unwrap();
+        let singular = fallback.replace("%1$s", "1");
+        assert_eq!(resolve_args(&base_only, Lang::English, token, fallback, &["1"]), singular);
+        assert_eq!(resolve_args(&base_only, Lang::English, token, fallback, &["2"]), english);
+        assert_eq!(resolve_args(&base_only, Lang::SimplifiedChinese, token, fallback, &["2"]), chinese);
+        assert_eq!(resolve_args(&base_only, Lang::French, token, fallback, &["2"]), french);
+        for lang in Lang::ALL {
+            for count in ["1", "2", "21"] {
+                let resolved = resolve_args(&base_only, lang, token, fallback, &[count]);
+                assert!(resolved.contains(count) && !resolved.contains("%1$s"));
+                if lang != Lang::English {
+                    assert_ne!(resolved, resolve_args(&base_only, Lang::English, token, fallback, &[count]));
+                }
+            }
+        }
+        // Keep installed-token precedence, including explicit plural overrides.
+        let plural = format!("{}_Plural", token_key(token));
+        let installed = Catalog::from([
+            (token_key(token).to_owned(), "fixture singular %1$s".to_owned()),
+            (plural, "fixture plural %1$s".to_owned()),
+        ]);
+        assert_eq!(resolve_args(&installed, Lang::French, token, fallback, &["1"]), "fixture singular 1");
+        assert_eq!(resolve_args(&installed, Lang::French, token, fallback, &["2"]), "fixture plural 2");
+    }
+
+    #[test]
+    fn unknown_parameterized_label_preserves_punctuation_and_does_not_reexpand_args() {
+        let fixture = Catalog::new();
+        let fallback = "完成：%2$s，剩余 %1$s%，附注 %3$s。";
+        let actual = resolve_args(&fixture, Lang::SimplifiedChinese, "#Missing_Label", fallback, &["37", "%1$s"]);
+        assert_eq!(actual, "完成：%1$s，剩余 37%，附注 %3$s。");
+    }
     #[test]
     fn w107_activity_labels_are_available_to_offline_binary_search() {
         assert!(OFFLINE.windows(2).all(|p| p[0].0 < p[1].0), "unsorted or duplicate token");

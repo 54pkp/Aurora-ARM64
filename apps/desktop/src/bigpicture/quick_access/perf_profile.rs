@@ -38,10 +38,10 @@ use client::perf_profile::{
     NativePerfTicket, OverlayLevel, PerformanceProfile, PowerProfilePreset,
     ProfileScope, ProfileStore, ProfilePersistenceStatus, ProfilePersistenceTracker,
     RefreshTarget, ScalingFilter, ScalingMode, clamp_sharpness,
-    default_profiles_path, open_for_edit, save_to_path_verified,
+    default_profiles_path, is_profile_edit_conflict, open_for_edit, save_scoped_verified, ProfileSaveIntent,
 };
 #[cfg(test)]
-use client::perf_profile::{RuntimeEnvBaseline, load_from_path, save_to_path, transition_runtime_env};
+use client::perf_profile::{RuntimeEnvBaseline, load_from_path, save_to_path, save_to_path_verified, transition_runtime_env};
 #[cfg(any(test, target_os = "linux"))]
 use client::perf_profile::{PluginConflictKind, PluginConflictNotice};
 #[cfg(target_os = "linux")]
@@ -861,7 +861,9 @@ fn scaling_filter_label(filter: ScalingFilter) -> &'static str {
 
 #[derive(Default)]
 struct SaverState {
-    pending: Option<(PathBuf, ProfileStore, u64)>,
+    pending: Option<(PathBuf, ProfileSaveIntent, u64)>,
+    last_owned: Option<(PathBuf, Vec<ProfileScope>)>,
+    last_conflict: Option<u64>,
     pending_hardware: bool,
     refresh_waiter: Option<(u64, oneshot::Sender<()>)>,
     refresh_retired_through: u64,
@@ -876,6 +878,13 @@ struct SaverState {
 }
 
 impl SaverState {
+    fn bind_prior_write(&self, path: &std::path::Path, intent: &mut ProfileSaveIntent) {
+        if let (Some((revision, disk)), Some((prior_path, owned))) = (&self.last_verified, &self.last_owned)
+            && path == prior_path {
+            intent.follow_write(*revision, disk, owned);
+        }
+    }
+
     fn wake_refresh_waiter(&mut self) {
         if self.refresh_waiter.as_ref().is_some_and(|(rev, _)| *rev <= self.flushed_gen)
             && let Some((_, tx)) = self.refresh_waiter.take() {
@@ -919,14 +928,14 @@ impl Drop for AsyncSaver {
 // The existing local save and its verified publication form one ordered
 // receipt across drawer saver instances. Usually this lock is taken on the
 // existing background IO worker; the old no-worker synchronous fallback
-// already performs the same file write. No new filesystem operation.
-fn save_profile_with_hardware_receipt(path: &std::path::Path, store: &ProfileStore,
+// already performs the same file transaction.
+fn save_profile_with_hardware_receipt(path: &std::path::Path, intent: &ProfileSaveIntent,
     _hardware: bool) -> std::io::Result<ProfileStore> {
     #[cfg(all(target_os = "linux", not(test)))]
     static RECEIPT_ORDER: Mutex<()> = Mutex::new(());
     #[cfg(all(target_os = "linux", not(test)))]
     let _order = _hardware.then(|| RECEIPT_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-    let result = save_to_path_verified(path, store);
+    let result = save_scoped_verified(path, intent);
     #[cfg(all(target_os = "linux", not(test)))]
     if _hardware && let Ok(readback) = &result {
         armada_power::confirm_saved_hardware_profiles(readback);
@@ -967,14 +976,17 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
             let task = st.pending.take();
             let hardware = std::mem::take(&mut st.pending_hardware);
             st.in_flight = task.is_some();
-            task.map(|task| (task, hardware))
+            task.map(|(path, mut intent, seq)| {
+                st.bind_prior_write(&path, &mut intent);
+                ((path, intent, seq), hardware)
+            })
         };
-        let Some(((path, store, seq), _hardware)) = task else {
+        let Some(((path, intent, seq), _hardware)) = task else {
             continue;
         };
         // The same genuine whole-store readback that settles persistence also
         // updates future policy even if the drawer disappeared.
-        let result = save_profile_with_hardware_receipt(&path, &store, _hardware);
+        let result = save_profile_with_hardware_receipt(&path, &intent, _hardware);
         // A verified global value is current; on possibly partial failure
         // withdraw it and let the next ROOT frame read the actual store.
         let launcher_refresh = settle_launcher_level_for_save(&path,
@@ -985,10 +997,12 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
             st.flushed_gen = st.flushed_gen.max(seq);
             match result {
                 Ok(readback) => {
+                    st.last_owned = Some((path, intent.scopes()));
                     st.last_verified = Some((seq, readback));
                 }
                 Err(err) => {
                     tracing::warn!("could not save performance profiles to {}: {err}", path.display());
+                    st.last_conflict = is_profile_edit_conflict(&err).then_some(seq);
                     st.last_error = Some((seq, err.kind()));
                 }
             }
@@ -1163,17 +1177,17 @@ impl AsyncSaver {
         }
     }
 
-    fn enqueue(
-        &mut self,
-        path: PathBuf,
-        store: ProfileStore,
-        ctx: Option<egui::Context>,
-    ) -> Result<u64, String> {
-        self.enqueue_profile(path, store, ctx, false)
+    // Low-level worker fixtures supply the baseline they actually reviewed.
+    #[cfg(test)]
+    fn enqueue(&mut self, path: PathBuf, base: &ProfileStore, status: LoadStatus,
+        store: &ProfileStore, ctx: Option<egui::Context>) -> Result<u64, String> {
+        let mut tracker = ProfilePersistenceTracker::default();
+        tracker.load(base, status, 0);
+        self.enqueue_profile(path, tracker.save_intent(store), ctx, false)
     }
 
     fn enqueue_profile(
-        &mut self, path: PathBuf, store: ProfileStore, ctx: Option<egui::Context>,
+        &mut self, path: PathBuf, mut intent: ProfileSaveIntent, ctx: Option<egui::Context>,
         hardware: bool,
     ) -> Result<u64, String> {
         // Allocate the revision before either execution path. A synchronous
@@ -1181,7 +1195,8 @@ impl AsyncSaver {
         self.next_gen = self.next_gen.checked_add(1).ok_or_else(|| "profile save revision exhausted".to_owned())?;
         let seq = self.next_gen;
         if !self.ensure_worker() {
-            let result = save_profile_with_hardware_receipt(&path, &store, hardware);
+            self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).bind_prior_write(&path, &mut intent);
+            let result = save_profile_with_hardware_receipt(&path, &intent, hardware);
             if settle_launcher_level_for_save(&path,
                 result.as_ref().ok().map(|readback| readback.global.overlay_level))
                 && let Some(ctx) = &ctx {
@@ -1190,14 +1205,22 @@ impl AsyncSaver {
             let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.flushed_gen = seq;
             let result = match result {
-                Ok(readback) => { st.last_verified = Some((seq, readback)); Ok(seq) }
-                Err(err) => { st.last_error = Some((seq, err.kind())); Err(err.to_string()) }
+                Ok(readback) => {
+                    st.last_owned = Some((path, intent.scopes()));
+                    st.last_verified = Some((seq, readback));
+                    Ok(seq)
+                }
+                Err(err) => {
+                    st.last_conflict = is_profile_edit_conflict(&err).then_some(seq);
+                    st.last_error = Some((seq, err.kind()));
+                    Err(err.to_string())
+                }
             };
             st.wake_refresh_waiter();
             return result;
         }
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        st.pending = Some((path, store, seq));
+        st.pending = Some((path, intent, seq));
         st.pending_hardware = hardware;
         st.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
         if let Some(ctx) = ctx {
@@ -1281,12 +1304,27 @@ impl AsyncSaver {
         st.pending.is_none() && !st.in_flight && st.flushed_gen >= self.next_gen
     }
 
+    fn needs_conflict_review(&self, revision: u64) -> bool {
+        let st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_conflict == Some(revision) && st.last_error.is_some_and(|(bad, _)| bad == revision)
+            && st.last_verified.as_ref().is_none_or(|(ok, _)| *ok < revision)
+    }
+
     // Avoid cloning the full readback each frame after it has already been seen.
+    #[cfg(test)]
     fn receipts_after(&self, verified: u64, failed: u64)
         -> (Option<(u64, ProfileStore)>, Option<(u64, std::io::ErrorKind)>)
     {
+        let (disk, error) = self.scoped_receipts_after(verified, failed);
+        (disk.map(|(seq, store, _)| (seq, store)), error)
+    }
+
+    fn scoped_receipts_after(&self, verified: u64, failed: u64)
+        -> (Option<(u64, ProfileStore, Vec<ProfileScope>)>, Option<(u64, std::io::ErrorKind)>)
+    {
         let st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        (st.last_verified.as_ref().filter(|(seq, _)| *seq > verified).cloned(),
+        (st.last_verified.as_ref().filter(|(seq, _)| *seq > verified).map(|(seq, store)|
+             (*seq, store.clone(), st.last_owned.as_ref().map(|(_, owned)| owned.clone()).unwrap_or_default())),
             st.last_error.filter(|(seq, _)| *seq > failed))
     }
 
@@ -5136,12 +5174,12 @@ impl Panel {
         // After account turnover, await a new load which sets the revision
         // floor past all old in-flight receipts.
         if !self.store_ready() { return; }
-        let (verified, failed) = self.saver.receipts_after(
+        let (verified, failed) = self.saver.scoped_receipts_after(
             self.persistence.verified_revision(), self.persistence.failed_revision());
         // A successful earlier whole-store write may cover its own scope, while
         // a newer failure remains applicable to unsettled newer scope edits.
-        if let Some((revision, readback)) = verified
-            && self.persistence.accept_verified(revision, readback)
+        if let Some((revision, readback, owned)) = verified
+            && self.persistence.reconcile_verified(revision, readback, &owned, &mut self.store)
         {
             self.corrupt_fallback = false;
         }
@@ -5195,7 +5233,8 @@ impl Panel {
     fn persist_to_inner(&mut self, path: PathBuf, ctx: Option<egui::Context>, immediate: bool, retry: bool, hardware: bool) {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         { self.hud_reopen_projection = None; }
-        let result = self.saver.enqueue_profile(path.clone(), self.store.clone(), ctx, hardware);
+        let intent = self.persistence.capture_save(&self.store, self.last_app, self.saver.next_gen.saturating_add(1));
+        let result = self.saver.enqueue_profile(path.clone(), intent, ctx, hardware);
         // The enqueue allocates the sequence even for a synchronous failure.
         self.persistence.record_selection(self.saver.next_gen, &self.store, retry);
         match result {
@@ -7002,12 +7041,19 @@ impl Panel {
                 let retry_revision = self.profile_retry_revision(save_session, changed);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let retry_revision = self.hud_retry_revision(save_session, changed, inherited_failed);
-                if let Some(revision) = retry_revision
+                if let Some((revision, review)) = retry_revision.map(|rev| (rev, self.saver.needs_conflict_review(rev)))
                     && rows.active && !rows.ui.ctx().will_discard()
-                    && qa_button(rows, qa_id("perf-profile-save-retry").with((save_session, active_app, revision)),
-                        icons::REFRESH, t!("Retry save"), "", false)
+                    && qa_button(rows, qa_id(if review { "perf-profile-save-reload" } else { "perf-profile-save-retry" }).with((save_session, active_app, revision)),
+                        icons::REFRESH, if review { t!("Reload") } else { t!("Retry save") }, "", false)
                 {
-                    // Retry only the current full selected configuration, not an old captured request.
+                    // A changed edit target needs a fresh, read-only review. This
+                    // click cannot stage another write or authorize hardware.
+                    if review {
+                        self.invalidate();
+                        rows.ui.ctx().request_repaint();
+                        return;
+                    }
+                    // Retry current scoped edits (not the old whole-store snapshot).
                     let previous_save = self.saver.next_gen;
                     let stopped = self.stopped_retry_plan(revision);
                     self.persist(false, Some(rows.ui.ctx().clone()), false, true);
@@ -7141,7 +7187,7 @@ fn w53_qam_hud_reopen_reconciles_per_game_to_global_and_retry_save() {
                 // Stop before the worker's debounce/write without relying on timing.
                 previous.saver.next_gen = 1;
                 previous.saver.shared.0.lock().unwrap().pending =
-                    Some((path.clone(), previous.store.clone(), 1));
+                    Some((path.clone(), previous.persistence.save_intent(&previous.store), 1));
             }
             let edit = HudEdit::new(HudProfileValue::for_app(&previous.store, game.app), &previous.saver).unwrap();
             assert_eq!(edit.failed(), failed);
@@ -13153,7 +13199,7 @@ mod tests {
         assert_eq!(panel.store.global, global);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROFILES_FILENAME);
-        let rev = panel.saver.enqueue(path.clone(), panel.store.clone(), None).unwrap();
+        let rev = panel.saver.enqueue(path.clone(), &ProfileStore::default(), LoadStatus::Missing, &panel.store, None).unwrap();
         panel.saver.flush();
         assert!(panel.saver.committed(rev));
         let (saved, status) = load_from_path(&path);
@@ -13545,7 +13591,7 @@ mod tests {
             assert!(panel.store_ready());
             assert!(panel.store.set_per_game_enabled(210970, true));
             assert!(panel.store.update_active(Some(210970), |p| p.armada_power_profile = Some(PowerProfilePreset::Performance)));
-            let rev = panel.saver.enqueue(path.clone(), panel.store.clone(), None).unwrap();
+            let rev = panel.saver.enqueue_profile(path.clone(), panel.persistence.save_intent(&panel.store), None, false).unwrap();
             panel.saver.flush();
             assert!(panel.saver.committed(rev));
             let (saved, status) = load_from_path(&path);
@@ -15237,7 +15283,7 @@ mod tests {
             assert!(panel.observe_app(Some(id)));
             assert!(panel.store.set_per_game_enabled(id, true));
             panel.store.update_active(Some(id), |p| p.fps_limit = fps);
-            panel.saver.enqueue(path.clone(), panel.store.clone(), None).unwrap();
+            panel.saver.enqueue(path.clone(), &ProfileStore::default(), LoadStatus::Missing, &panel.store, None).unwrap();
         }
         assert!(panel.observe_app(None));
         panel.saver.flush();
@@ -15255,9 +15301,9 @@ mod tests {
         let mut saver = AsyncSaver::default();
         let mut store = ProfileStore::default();
         store.global.fps_limit = FpsLimit::Fps30;
-        let old = saver.enqueue(path.clone(), store.clone(), None).unwrap();
+        let old = saver.enqueue(path.clone(), &ProfileStore::default(), LoadStatus::Missing, &store, None).unwrap();
         store.global.fps_limit = FpsLimit::Fps90;
-        let new = saver.enqueue(path.clone(), store.clone(), None).unwrap();
+        let new = saver.enqueue(path.clone(), &ProfileStore::default(), LoadStatus::Missing, &store, None).unwrap();
         saver.flush();
         let (verified, failed) = saver.receipts_after(0, 0);
         assert_eq!(verified, Some((new, store.clone())));
@@ -15266,7 +15312,7 @@ mod tests {
         assert!(saver.committed(new));
 
         let bad = path.join("not-a-directory");
-        let _ = saver.enqueue(bad, ProfileStore::default(), None);
+        let _ = saver.enqueue(bad, &store, LoadStatus::Loaded, &ProfileStore::default(), None);
         let bad_gen = saver.next_gen;
         saver.flush();
         let (verified, failed) = saver.receipts_after(new, 0);
@@ -15274,6 +15320,166 @@ mod tests {
         assert_eq!(failed.unwrap().0, bad_gen);
         assert!(!saver.committed(bad_gen));
         assert_eq!(load_from_path(&path), (store, LoadStatus::Loaded));
+    }
+
+    fn m47k_open(path: &std::path::Path) -> Panel {
+        let (store, status) = open_for_edit(path).unwrap();
+        let mut panel = Panel::default();
+        panel.persistence.load(&store, status, 0);
+        panel.store = store;
+        panel.loaded = true;
+        panel.last_app = Some(42);
+        panel
+    }
+
+    fn m47k_seed(path: &std::path::Path) -> ProfileStore {
+        let mut p = ProfileStore::default();
+        p.global.fps_limit = FpsLimit::Fps30;
+        for (id, cap) in [(42, FpsLimit::Fps40), (202, FpsLimit::Fps90)] {
+            assert!(p.set_per_game_enabled(id, true));
+            assert!(p.update_active(Some(id), |v| v.fps_limit = cap));
+        }
+        assert_eq!(save_to_path_verified(path, &p).unwrap(), p);
+        p
+    }
+
+    #[test]
+    fn w53_m47k_real_worker_keeps_new_global_and_restores_editor_without_rewriting_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("profiles.json");
+        let base = m47k_seed(&path);
+        let mut panel = m47k_open(&path);
+        assert!(panel.store.update_active(Some(42), |v| v.fps_limit = FpsLimit::Fps60));
+        let mut external = base.clone();
+        assert!(external.update_active(None, |v| v.fps_limit = FpsLimit::Fps120));
+        save_to_path_verified(&path, &external).unwrap();
+        assert_eq!(open_for_edit(&path).unwrap().0.global.fps_limit, FpsLimit::Fps120);
+        panel.persist_to(path.clone(), None, false, false);
+        panel.saver.request_flush_async();
+        panel.saver.flush();
+        panel.poll_save_receipts();
+        let (disk, status) = open_for_edit(&path).unwrap();
+        assert_eq!(status, LoadStatus::Loaded);
+        assert_eq!(disk.scope_snapshot(ProfileScope::PerGame(202)), base.scope_snapshot(ProfileScope::PerGame(202)));
+        assert_eq!(disk.global.fps_limit, FpsLimit::Fps120, "M47F external global must survive");
+        assert_eq!(disk.last_global_fps, Some(FpsLimit::Fps120));
+        assert_eq!(disk.active_profile(Some(42)).fps_limit, FpsLimit::Fps60);
+        assert!(panel.saver.committed(1));
+        assert_eq!(panel.store, disk, "the UI and hardware receipt must use actual merged values");
+        assert_eq!(panel.persistence.status(&panel.store, None), ProfilePersistenceStatus::Verified);
+
+        assert!(panel.store.set_per_game_enabled(42, false));
+        panel.persist_to(path.clone(), None, true, false);
+        let disabled = open_for_edit(&path).unwrap().0;
+        assert!(panel.saver.committed(2));
+        assert_eq!(disabled.active_profile(Some(42)), external.global);
+        assert_eq!(disabled.per_game[&42].profile.fps_limit, FpsLimit::Fps60);
+        assert_eq!(disabled.last_game_fps[&42], FpsLimit::Fps60);
+        assert_eq!(disabled.per_game[&202], base.per_game[&202]);
+    }
+
+    #[test]
+    fn w53_m47k_same_scope_conflict_cannot_be_committed_by_retry_or_navigation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("profiles.json");
+        let mut external = m47k_seed(&path);
+        let mut panel = m47k_open(&path);
+        assert!(panel.store.update_active(Some(42), |v| v.fps_limit = FpsLimit::Fps60));
+        // Even a change only to the remembered cap is a change to this scope.
+        external.last_game_fps.insert(42, FpsLimit::Fps90);
+        save_to_path_verified(&path, &external).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        for retry in [false, true] {
+            if retry { panel.last_app = None; }
+            panel.persist_to(path.clone(), None, true, retry);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert!(!panel.saver.committed(panel.saver.next_gen));
+            assert!(panel.saver.needs_conflict_review(panel.saver.next_gen));
+            assert_eq!(panel.persistence.status(&panel.store, Some(42)), ProfilePersistenceStatus::Failed);
+        }
+        let mut reopened = m47k_open(&path);
+        assert_eq!(reopened.store, external);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "review isn't a write");
+        assert!(reopened.store.update_active(Some(42), |v| v.fps_limit = FpsLimit::Fps60));
+        reopened.persist_to(path.clone(), None, true, false);
+        assert!(reopened.saver.committed(1));
+        assert_eq!(open_for_edit(&path).unwrap().0, reopened.store);
+    }
+
+    #[test]
+    fn w53_m47k_transient_retry_rechecks_disk_preserving_other_game_and_global() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("profiles.json");
+        let mut external = m47k_seed(&path);
+        let mut panel = m47k_open(&path);
+        assert!(panel.store.update_active(Some(42), |v| v.fps_limit = FpsLimit::Fps60));
+        panel.persist_to(path.join("not-a-directory"), None, true, false);
+        assert!(!panel.saver.committed(1));
+        assert!(!panel.saver.needs_conflict_review(panel.saver.next_gen));
+        assert_eq!(panel.persistence.retry_revision(&panel.store), Some(1));
+        assert!(external.update_active(Some(202), |v| v.fps_limit = FpsLimit::Off));
+        assert!(external.update_active(None, |v| v.fps_limit = FpsLimit::Fps120));
+        save_to_path_verified(&path, &external).unwrap();
+        panel.last_app = None;
+        panel.persist_to(path.clone(), None, true, true);
+        let disk = open_for_edit(&path).unwrap().0;
+        assert!(panel.saver.committed(2));
+        assert_eq!(disk.scope_snapshot(ProfileScope::Global), external.scope_snapshot(ProfileScope::Global));
+        assert_eq!(disk.scope_snapshot(ProfileScope::PerGame(202)), external.scope_snapshot(ProfileScope::PerGame(202)));
+        assert_eq!(disk.active_profile(Some(42)).fps_limit, FpsLimit::Fps60);
+        assert_eq!(panel.store, disk);
+        assert_eq!(panel.persistence.retry_revision(&panel.store), None);
+    }
+
+    #[test]
+    fn w53_m47k_unseen_own_commit_is_not_authority_for_a_merged_scope() {
+        for same in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("profiles.json");
+            let mut external = m47k_seed(&path);
+            let mut panel = m47k_open(&path);
+            assert!(external.update_active(Some(202), |v| v.fps_limit = FpsLimit::Fps120));
+            save_to_path_verified(&path, &external).unwrap();
+            assert!(panel.store.update_active(Some(42), |v| v.fps_limit = FpsLimit::Fps60));
+            // Admit revision 1 normally but do not poll its receipt until after revision 2 is staged.
+            let intent = panel.persistence.capture_save(&panel.store, Some(42), 1);
+            panel.saver.enqueue_profile(path.clone(), intent, None, false).unwrap();
+            panel.persistence.record_selection(1, &panel.store, false);
+            panel.saver.flush();
+            assert!(panel.saver.committed(1));
+            let app = if same { 42 } else { 202 };
+            panel.last_app = Some(app);
+            assert!(panel.store.update_active(Some(app), |v| v.fps_limit = FpsLimit::Fps40));
+            panel.persist_to(path.clone(), None, true, false);
+            let disk = open_for_edit(&path).unwrap().0;
+            assert_eq!(panel.saver.committed(2), same, "only our own earlier edit can advance its baseline");
+            assert_eq!(disk.active_profile(Some(202)).fps_limit, FpsLimit::Fps120);
+            assert_eq!(disk.active_profile(Some(42)).fps_limit, if same { FpsLimit::Fps40 } else { FpsLimit::Fps60 });
+        }
+    }
+
+    #[test]
+    fn w53_m47k_global_inheritance_and_first_fork_require_the_reviewed_scope() {
+        for fork in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("profiles.json");
+            let mut external = m47k_seed(&path);
+            let mut panel = m47k_open(&path);
+            panel.last_app = Some(333);
+            if fork {
+                assert!(panel.store.set_per_game_enabled(333, true));
+                assert!(external.update_active(None, |v| v.fps_limit = FpsLimit::Fps120));
+            } else {
+                assert!(panel.store.update_active(Some(333), |v| v.fps_limit = FpsLimit::Fps60));
+                assert!(external.set_per_game_enabled(333, true));
+            }
+            save_to_path_verified(&path, &external).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            panel.persist_to(path.clone(), None, true, false);
+            assert!(!panel.saver.committed(1));
+            assert!(panel.saver.needs_conflict_review(panel.saver.next_gen));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]
@@ -15350,7 +15556,7 @@ mod tests {
         {
             let mut io = panel.saver.shared.0.lock().unwrap();
             io.in_flight = true;
-            io.pending = Some((PathBuf::from("never-opened"), stale.clone(), 6));
+            io.pending = Some((PathBuf::from("never-opened"), panel.persistence.save_intent(&stale), 6));
         }
         panel.observe_save_session(same_account_relogin);
         assert!(panel.saver.shared.0.lock().unwrap().pending.is_none());
@@ -15390,7 +15596,7 @@ mod tests {
             for fps in [FpsLimit::Fps30, FpsLimit::Fps40, FpsLimit::Fps60, FpsLimit::Fps90] {
                 let mut store = ProfileStore::default();
                 store.global.fps_limit = fps;
-                saver.enqueue(path.clone(), store, None).unwrap();
+                saver.enqueue(path.clone(), &ProfileStore::default(), LoadStatus::Missing, &store, None).unwrap();
             }
             // Drop must flush the final coalesced state atomically before returning.
         }
@@ -15404,7 +15610,7 @@ mod tests {
         let mut store = ProfileStore::default();
         store.global.fps_limit = FpsLimit::Fps120;
         store.global.allow_tearing = true;
-        saver.enqueue(path.clone(), store, None).unwrap();
+        saver.enqueue(path.clone(), &loaded, status, &store, None).unwrap();
         saver.flush();
         let (reloaded, status) = load_from_path(&path);
         assert_eq!(status, LoadStatus::Loaded);

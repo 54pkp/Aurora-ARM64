@@ -1006,6 +1006,13 @@ enum WifiCardPhase {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl WifiCardPhase {
+    fn failure_label(self) -> Option<&'static str> {
+        (self == Self::Unconfirmed).then(|| t!("Wi-Fi connection not confirmed."))
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) struct WifiCardAttempt {
     target: WifiOrigin,
     scan_epoch: u64,
@@ -1060,9 +1067,8 @@ fn steam_wifi_card_title(ssid: &str, phase: Option<WifiCardPhase>) -> String {
     }).collect::<String>();
     let name = if name.trim().is_empty() { t!("Unknown") } else { &name };
     match phase {
-        None => name.to_owned(),
+        None | Some(WifiCardPhase::Unconfirmed) => name.to_owned(),
         Some(WifiCardPhase::Connecting) => format!("{name} · {}", t!("Connecting…")),
-        Some(WifiCardPhase::Unconfirmed) => format!("{name} · {}", t!("Wi-Fi connection not confirmed.")),
     }
 }
 
@@ -6991,6 +6997,10 @@ impl BtDeviceDisplay {
         matches!(self, Self::Requested | Self::Accepted(_) | Self::AwaitingReadback)
     }
 
+    fn failure_label(self) -> Option<&'static str> {
+        (!self.pending()).then(|| self.label())
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Requested | Self::AwaitingReadback => t!("Waiting for confirmation"),
@@ -8486,6 +8496,19 @@ fn bluetooth_refresh_row() -> Row {
     }
 }
 
+const RADIO_FAILURE_PREFIX: &str = "radio-failure:";
+
+fn radio_failure_row(owner: &str, label: &str) -> Row {
+    Row::Info {
+        label: label.into(),
+        value: format!("{RADIO_FAILURE_PREFIX}{owner}"),
+    }
+}
+
+pub(super) fn radio_failure_owner(key: &str) -> Option<&str> {
+    key.strip_prefix(RADIO_FAILURE_PREFIX)
+}
+
 pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     let scope = RadioSettingsVisit::current(bp, f, ctx);
     let body_visit = observe_bt_device_visit(bp, f, ctx, scope);
@@ -8728,6 +8751,14 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 attempt.readout(scope, body_visit, feedback_now, poll_ttl, &ticket)
             });
             let pending = own_readout.as_ref().is_some_and(|readout| readout.display.pending());
+            // Native Steam device actions use a strict whole-row hit. Give the
+            // terminal readback its own scrollable, read-only row, not that hit.
+            let failure = if bp.is_steam_skin() {
+                own_readout.as_ref().and_then(|readout| readout.display.failure_label())
+                    .map(|label| radio_failure_row(&key, label))
+            } else {
+                None
+            };
             let status = own_readout.as_ref().map_or_else(|| mode.label(dev.battery_pct), |readout| {
                 if readout.display.pending() { readout.display.label().into() }
                 else { format!("{} · {}", readout.display.label(), mode.label(dev.battery_pct)) }
@@ -8786,6 +8817,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                     }
                 }),
             });
+            out.extend(failure);
             if dev.paired {
                 let label = format!("{} · {}", t!("Forget"), bt_labelled_name(&name, marker.as_deref()));
                 if let Some(device) = sample_at.and_then(|at| bt_forget_device(&snap, &dev.mac, at)) {
@@ -8846,10 +8878,8 @@ pub(super) fn bluetooth_button_presentation(bp: &BigPicture, key: &str, now: Ins
                     && readout.scope.viewport == egui::ViewportId::ROOT
                     && matches!(bp.page(), Page::Settings) && bp.settings.section == BLUETOOTH
                     && bp.settings.bluetooth_overview_parent.is_none()
-            }).map_or(action.clone(), |readout| {
-                if readout.display.pending() { readout.display.label().into() }
-                else { format!("{} · {action}", readout.display.label()) }
-            });
+                    && readout.display.pending()
+            }).map_or(action, |readout| readout.display.label().into());
             bt_typed_status(action, dev.kind)
         };
         let battery = dev.battery_pct.filter(|pct|
@@ -9053,17 +9083,24 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             let sec = net.security;
             let in_use = net.in_use;
             let origin = WifiOrigin::ap(net, &ctrl.wifi_networks);
-            let row_id = wifi_row(&wifi_ap_key(idx, &net.bssid));
+            let key = wifi_ap_key(idx, &net.bssid);
+            let row_id = wifi_row(&key);
             let scan_epoch = ctrl.wifi_scan_epoch;
             let manual_retry = retry_ticket.filter(|ticket| steam_launcher
                 && ctrl.wifi_saved_retry_available(*ticket, &net.bssid, now));
-            let label = if steam_launcher && manual_retry.is_some() {
-                format!("{} · {}", steam_wifi_card_title(&ssid, None), t!("Re-enter password"))
-            } else if steam_launcher {
-                let phase = bp.settings.wifi_card_attempt.as_ref().and_then(|attempt| {
+            let phase = if steam_launcher {
+                bp.settings.wifi_card_attempt.as_ref().and_then(|attempt| {
                     attempt.phase(net, &ctrl.wifi_networks, scan_epoch, ctrl.wifi_receipt_epoch,
                         ctrl.wifi_busy, ctrl.wifi_status.is_some(), now)
-                });
+                })
+            } else {
+                None
+            };
+            let failure = phase.and_then(WifiCardPhase::failure_label)
+                .map(|label| radio_failure_row(&key, label));
+            let label = if manual_retry.is_some() {
+                format!("{} · {}", steam_wifi_card_title(&ssid, None), t!("Re-enter password"))
+            } else if steam_launcher {
                 steam_wifi_card_title(&ssid, phase)
             } else {
                 // Legacy surfaces retain their existing detailed text layout.
@@ -9080,7 +9117,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 format!("{ssid} ({signal_text}{band_part} · {}{state_badge})", sec.label())
             };
             out.push(Row::Button {
-                key: wifi_ap_key(idx, &net.bssid),
+                key,
                 icon: icons::LINK,
                 label,
                 danger: false,
@@ -9153,6 +9190,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                     }
                 }),
             });
+            out.extend(failure);
         }
         if steam_launcher && let Some(actions) = out[..inventory_start].iter().position(|r| {
             matches!(r, Row::Button { key, .. } if key == "net-wifi-scan")
@@ -16171,6 +16209,10 @@ mod wave8_settings_tests {
         assert_eq!(steam_wifi_card_title(name, None), name);
         let pending = steam_wifi_card_title(name, Some(WifiCardPhase::Connecting));
         assert!(pending.starts_with(name) && pending.ends_with(t!("Connecting…")));
+        assert_eq!(WifiCardPhase::Connecting.failure_label(), None);
+        let failed = WifiCardPhase::Unconfirmed;
+        assert_eq!(steam_wifi_card_title(name, Some(failed)), name);
+        assert_eq!(failed.failure_label(), Some(t!("Wi-Fi connection not confirmed.")));
     }
 
     #[test]

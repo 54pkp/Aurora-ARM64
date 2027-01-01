@@ -556,4 +556,74 @@ mod tests {
         assert_eq!(page.next_start, Some(48));
         assert!(page.items.is_empty());
     }
+
+    #[test]
+    fn m47r_deck_rating_is_not_native_linux_and_filter_return_retires_old_home_evidence() {
+        use store::SteamDeckCompat;
+        let candidates = [41, 23, 88, 37, 59];
+        let ranks = [
+            SteamDeckCompat::from_category(3),  // Deck verified, Windows only
+            SteamDeckCompat::from_category(0),  // Deck unknown, native Linux
+            SteamDeckCompat::from_category(2),  // Deck playable, OS evidence unavailable
+            SteamDeckCompat::from_category(99), // Unrecognized, not verified
+            SteamDeckCompat::from_category(1),  // Deck unsupported, native Linux
+        ];
+        assert_eq!(ranks, [
+            SteamDeckCompat::Verified, SteamDeckCompat::Unknown, SteamDeckCompat::Playable,
+            SteamDeckCompat::Unknown, SteamDeckCompat::Unsupported,
+        ]);
+        let linux_yes = PlatformEvidence { linux: Some(true), ..Default::default() };
+        let windows_only = PlatformEvidence {
+            windows: Some(true), linux: Some(false), ..Default::default()
+        };
+        let pending_proof = PlatformEvidence::default();
+        let evidence = HashMap::from([
+            (41, windows_only), (23, linux_yes), (88, pending_proof),
+            (37, pending_proof), (59, linux_yes),
+        ]);
+        let source = SearchPage { items: candidates.into_iter().map(item).collect(),
+            store_total: Some(31), ..Default::default() };
+        let all = PlatformSelection::default();
+        let linux = all.toggle(2);
+        let windows = linux.toggle(2).toggle(0);
+        let restored = windows.toggle(0).toggle(2);
+        assert_eq!(restored, linux);
+        assert_eq!(linux.matches(windows_only), Some(false));
+        assert_eq!(linux.matches(pending_proof), None);
+        let (visible, unknown) = project_search_window(source.clone(), linux, &evidence);
+        assert_eq!(visible.items.iter().map(|item| item.app_id).collect::<Vec<_>>(), [23, 59]);
+        assert!(unknown && visible.store_total.is_none());
+        let (visible, _) = project_search_window(source.clone(), windows, &evidence);
+        assert_eq!(visible.items.iter().map(|item| item.app_id).collect::<Vec<_>>(), [41]);
+        let (cleared, unknown) = project_search_window(source, windows.toggle(0), &evidence);
+        assert_eq!(cleared.items.iter().map(|item| item.app_id).collect::<Vec<_>>(), candidates);
+        assert_eq!(cleared.store_total, Some(31));
+        assert!(!unknown);
+
+        let now = Instant::now();
+        let gui = egui::Context::default();
+        let mut home = HomePlatformCache::default();
+        let scope = (7, 11, Some(2), "us".to_owned(), "english");
+        home.sync(Some(scope.clone()));
+        assert_eq!(home.read(linux, 41, now, &gui), None);
+        let stale = std::sync::Arc::new(std::sync::Mutex::new(Load::Loading));
+        let stale_ids = home.next_batch(now).unwrap();
+        home.attach(stale_ids, stale.clone());
+        let prior_revision = home.revision();
+        // The GameMode owner's Store setters call retire on each selection change.
+        home.retire();
+        home.retire();
+        home.sync(Some(scope));
+        assert!(home.revision() > prior_revision);
+        *stale.lock().unwrap() = Load::Ready((now, HashMap::from([(41, linux_yes)])));
+        assert_eq!(home.read(restored, 41, now, &gui), None);
+        assert_eq!(home.read(restored, 23, now, &gui), None);
+        let fresh_ids = home.next_batch(now).unwrap();
+        assert_eq!(fresh_ids, [41, 23]);
+        home.attach(fresh_ids, std::sync::Arc::new(std::sync::Mutex::new(
+            Load::Ready((now, HashMap::from([(41, windows_only), (23, linux_yes)]))),
+        )));
+        assert_eq!(home.read(restored, 41, now, &gui), Some(Ok(false)));
+        assert_eq!(home.read(restored, 23, now, &gui), Some(Ok(true)));
+    }
 }

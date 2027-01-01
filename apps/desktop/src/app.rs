@@ -7084,7 +7084,12 @@ struct TrayRestore {
     attempts: u8,
     attention_claimed: bool,
     last_attached_gesture_frame: Option<u64>,
-    hidden_at: Option<std::time::Instant>,
+    // Time of the last observed gesture boundary, not an expiry / debounce timer.
+    gestures_retired_at: Option<std::time::Instant>,
+    // A Weak holds no native window alive; it does keep the allocation identity
+    // unambiguous if the old surface disappears and another is already attached.
+    #[cfg(any(target_os = "linux", test))]
+    root: Option<std::sync::Weak<dyn std::any::Any + Send + Sync>>,
 }
 
 const TRAY_RESTORE_ATTEMPTS: u8 = 5;
@@ -7102,11 +7107,47 @@ impl TrayRestore {
         self.attempts = 0;
     }
 
+    fn retire_gestures(&mut self, now: std::time::Instant) {
+        if self.gestures_retired_at.is_none_or(|previous| now > previous) {
+            self.gestures_retired_at = Some(now);
+            // The old root's accepted frame must not suppress a new real gesture
+            // on its replacement, even if hidden logic has not advanced egui.
+            self.last_attached_gesture_frame = None;
+        }
+        // Do not replenish the remap budget or grant an attention fallback.
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn root_witness<T: Send + Sync + 'static>(
+        root: Option<&std::sync::Arc<T>>,
+    ) -> Option<std::sync::Weak<dyn std::any::Any + Send + Sync>> {
+        root.map(|window| -> std::sync::Weak<dyn std::any::Any + Send + Sync> {
+            let witness = std::sync::Arc::downgrade(window);
+            witness
+        })
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn observe_root<T: Send + Sync + 'static>(
+        &mut self, root: Option<&std::sync::Arc<T>>, now: std::time::Instant,
+    ) {
+        let next = Self::root_witness(root);
+        let changed = match (&self.root, &next) {
+            (None, None) => false,
+            (Some(old), Some(new)) => !old.ptr_eq(new),
+            _ => true,
+        };
+        if changed {
+            self.root = next;
+            self.retire_gestures(now);
+        }
+    }
+
     fn hide(&mut self, now: std::time::Instant) {
         self.clear_retry();
         self.attention_claimed = false;
         self.last_attached_gesture_frame = None;
-        self.hidden_at = Some(now);
+        self.retire_gestures(now);
     }
 
     fn note_attempt(&mut self, now: std::time::Instant) {
@@ -7125,8 +7166,8 @@ impl TrayRestore {
         if !wayland {
             return true; // X11 / Windows behavior stays frozen.
         }
-        if requested_at > now || self.hidden_at.is_some_and(|hidden| requested_at <= hidden) {
-            return false; // A callback that predates the newer hide.
+        if requested_at > now || self.gestures_retired_at.is_some_and(|cut| requested_at <= cut) {
+            return false; // The user gesture belongs to a retired owner / root.
         }
         if attached {
             self.clear_retry();
@@ -7220,6 +7261,39 @@ mod tray_restore_tests {
     use super::*;
     use crate::tray::ActivationDispatch::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn m47k_delayed_callback_cannot_cross_observed_root_or_owner_boundary() {
+        use std::sync::Arc;
+        let origin = Instant::now();
+        let at = |n| origin + Duration::from_millis(n);
+        let first = Arc::new(0);
+        let second = Arc::new(0); // equal content; different attachment
+        let mut r = TrayRestore {
+            root: TrayRestore::root_witness(Some(&first)), ..Default::default()
+        };
+        r.observe_root(Some(&Arc::clone(&first)), at(2));
+        assert!(r.explicit(true, true, 1, at(1), at(2))); // same window, even if delayed
+        r.observe_root(Some(&second), at(4));
+        assert!(!r.explicit(true, true, 1, at(3), at(5)));
+        assert!(!r.explicit(true, true, 1, at(4), at(5))); // timestamp tie is unproven
+        assert!(r.explicit(true, true, 1, at(5), at(5))); // new root in the same egui frame
+        r.retire_gestures(at(3)); // late observation must not clear current dedup
+        assert!(!r.explicit(true, true, 1, at(5), at(5)));
+        r.observe_root::<i32>(None, at(6));
+        assert!(!r.explicit(true, false, 3, at(5), at(7)));
+        r.observe_root::<i32>(None, at(7));
+        assert!(r.explicit(true, false, 3, at(7), at(7))); // real detached click can remap
+        let retry_at = r.retry_at;
+        r.retire_gestures(at(8));
+        assert_eq!((r.attempts, r.retry_at), (1, retry_at)); // retirement is not a retry
+        r.observe_root(Some(&first), at(9));
+        r.retire_gestures(at(6)); // older observation cannot reopen the retired interval
+        assert!(!r.explicit(true, true, 4, at(8), at(10)));
+        assert!(r.explicit(true, true, 4, at(10), at(10)));
+        assert!(!r.explicit(true, true, 4, at(10), at(10))); // same-frame dedup remains
+        assert!(r.explicit(false, true, 4, at(1), at(10))); // unrelated backends unchanged
+    }
 
     #[test]
     fn m40l_tray_attached_fallback_is_once_and_never_claims_focus() {
@@ -8767,7 +8841,11 @@ impl SteamApp {
             steam_handoff_tracker: SteamHandoffTracker::default(),
             pending_links: startup_pending_links(link, isolated_links),
             hidden: false,
-            tray_restore: TrayRestore::default(),
+            tray_restore: TrayRestore {
+                #[cfg(target_os = "linux")]
+                root: TrayRestore::root_witness(cc.winit_window()),
+                ..Default::default()
+            },
             pending_memory_trim: 0,
             applied_theme: None,
             applied_zoom: 0.0,
@@ -9807,6 +9885,7 @@ impl SteamApp {
             let prev_steam_id = self.state.steam_id;
             let prior_login = self.state.phase == client::state::Phase::LoggedIn;
             let prior_play_revision = self.state.playing_revision;
+            let prior_tray_launching = self.state.launching;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let prior_playing = self.state.playing;
             let prior_launch_epoch = self.state.launch_epoch;
@@ -10009,6 +10088,11 @@ impl SteamApp {
                     ctx, crate::bigpicture::system::accessibility::reader::ResumeBoundary::Retire,
                 ),
             );
+            if self.tray.wayland() && (login_changed || prior_play_revision != self.state.playing_revision
+                || prior_launch_epoch != self.state.launch_epoch || prior_tray_launching != self.state.launching)
+            {
+                self.tray_restore.retire_gestures(std::time::Instant::now());
+            }
             if login_changed {
                 self.qam_login_generation = self.qam_login_generation.wrapping_add(1).max(1);
                 self.qam_report_draft = None;
@@ -12015,8 +12099,17 @@ impl SteamApp {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn observe_tray_root(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.tray.wayland() && ctx.viewport_id() == egui::ViewportId::ROOT {
+            self.tray_restore.observe_root(frame.winit_window(), std::time::Instant::now());
+        }
+    }
+
     fn handle_tray(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, actions: &mut Vec<Action>) {
         use crate::tray::TrayCmd;
+        #[cfg(target_os = "linux")]
+        self.observe_tray_root(ctx, frame); // also covers the hidden logic-only remap
         for event in self.tray.poll(ctx) {
             match event.command {
                 TrayCmd::Show => self.show_tray_window(ctx, frame, event.activation_token, event.requested_at),
@@ -12058,6 +12151,9 @@ impl SteamApp {
     }
 
     fn close_exit_confirm(&mut self) {
+        if self.confirm_exit && self.tray.wayland() {
+            self.tray_restore.retire_gestures(std::time::Instant::now());
+        }
         self.confirm_exit = false;
         self.exit_confirm_state = ExitConfirmState::default();
     }
@@ -13248,6 +13344,9 @@ impl SteamApp {
                 &mut self.pending_wake_focus_restore, &mut self.wake_display_rx) || paused;
         };
         let action = transition.action;
+        if self.tray.wayland() {
+            self.tray_restore.retire_gestures(std::time::Instant::now());
+        }
         // Capture the exact consumed transition, not a newer watch action
         // which may arrive before the UI completes its cleanup.
         let observed_stamp = monitor.input().stamp();
@@ -14185,6 +14284,9 @@ impl eframe::App for SteamApp {
 
     fn post_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         crate::perf_trace::end_swap();
+        // The glow host has just completed (or declined) its root transition.
+        #[cfg(target_os = "linux")]
+        self.observe_tray_root(ctx, frame);
         #[cfg(target_os = "linux")]
         self.reconcile_root_voice_ptt(ctx, frame.is_window_attached());
         // Includes viewport close, shell/tray toggles, navigation and early UI returns.

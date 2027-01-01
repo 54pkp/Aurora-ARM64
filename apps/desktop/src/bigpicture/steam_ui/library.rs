@@ -1948,6 +1948,30 @@ fn recent_rail_flow_height(css: f32) -> f32 {
     (58.0 * css).max(1.0)
 }
 
+// On a wide, shallow window the CSS rail height can exceed the entire
+// Library viewport. Keep its measured size, but let it travel with the page
+// unless a pinned rail leaves room for at least one usable body hit target.
+fn library_rail_can_pin(view: Rect, clip: Rect) -> bool {
+    if !primitives::rect_is_finite(view) || !view.is_positive() {
+        return false;
+    }
+    let visible = view.intersect(clip);
+    let rail_height = recent_rail_flow_height(view.width() / gallery_paint::RECENT_REFERENCE_WIDTH);
+    visible.is_positive()
+        && visible.top() == view.top()
+        && visible.height() - rail_height >= paint::MIN_HIT_TARGET_PX
+}
+
+fn library_body_after_rail(view: Rect, clip: Rect, rail_bottom: f32) -> Rect {
+    let mut body = view.intersect(clip);
+    if body.is_positive() {
+        // During the first flowing frame, no body may be visible yet. Give the
+        // transition an empty viewport, never an inverted clip or a fake hit.
+        body.min.y = rail_bottom.clamp(body.top(), body.bottom());
+    }
+    body
+}
+
 fn gallery_body_height(view: Rect, _scale: f32) -> f32 {
     (view.height() - recent_rail_flow_height(view.width()/gallery_paint::RECENT_REFERENCE_WIDTH)).max(1.0)
 }
@@ -2934,10 +2958,11 @@ pub(crate) fn draw(
     });
     let scroll_slot = Id::unique("bp-library-native-tab-scroll");
     let scroll_frame = ui.ctx().cumulative_frame_nr();
-    // In the narrow flowing-rail fallback a deep offset would hide the host's
-    // selected tab. Preserve its existing top-entry behavior rather than
-    // installing an off-screen focus target.
-    let tab_rail_pinned = strip_unit.is_some() || shelf.is_some();
+    // A deep offset would hide the selected tab on either flowing fallback.
+    // Match the rail painter, including when search disables the shelf layout.
+    let tab_rail_pinned = library_rail_can_pin(f.view, ui.clip_rect())
+        && (strip_unit.is_some()
+            || shelf.is_some() && !model.search_open && model.search_query.is_empty());
     let mut tab_scroll = live_collection_scope.filter(|_| {
         super::super::handoff::focused(ui.ctx())
             && !super::super::shortcuts::library_import_transition(ui.ctx())
@@ -3259,7 +3284,8 @@ fn draw_inner(
     let shelf = input.layout_shelf(model).map(|scene| scene.grid);
     let measured = shelf.and_then(|g| g.installed_recent_css)
         .filter(|_| input.gallery_contrast == Some(false) && !high_contrast);
-    let pinned_unit = input.strip_unit.or(shelf.map(|g| g.u));
+    let pinned_unit = input.strip_unit.or(shelf.map(|g| g.u))
+        .filter(|_| library_rail_can_pin(view, ui.clip_rect()));
     let metrics = if let Some(grid) = input.standard_auto_grid {
         grid
     } else if let Some(g) = shelf {
@@ -3377,8 +3403,7 @@ fn draw_inner(
                 active_tab_idx, to, visible_tabs.len(), input.lb, input.rb))),
         _ => None,
     };
-    let body_view = clip.intersect(Rect::from_min_max(
-        pos2(view.left(), shown_tabs.bottom()), view.right_bottom()));
+    let body_view = library_body_after_rail(view, clip, shown_tabs.bottom());
     let (transition, block_pointer) = BodyPaint::begin(ui, Id::new("mt14-library"), library_body_motion_scope(input.motion, &visible_tabs), None,
         view, body_view, input.now, model.active_tab as u32, switch,
         input.motion.is_some_and(|m| m.1));
@@ -19885,6 +19910,64 @@ mod tests {
         }
         model
     }
+
+    #[test]
+    fn m47k_short_library_draw_scrolls_rail_with_content() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(3840.0, 210.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(3840.0, 170.0));
+        let theme = Theme::default();
+        let mut model = w53_small_mixed_root_collections();
+        model.collections.truncate(1);
+        model.counts.collections = 1;
+        let key = model.collections[0].key.clone();
+        let card = collection_card_id(&key);
+        let tab = LibraryTab::Collections.id();
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        let mut frame = |bp: &mut BigPicture, offset, events: Vec<egui::Event>| {
+            let mut action = None;
+            let mut raw = w52_root_raw_input(screen, 1.0);
+            raw.focused = true;
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.set_clip_rect(view);
+                bp.scroller("page").pos = offset;
+                bp.scroller("page").target = offset;
+                bp.focus.begin(ui, None, false);
+                let mut input = base_draw_input(view, &theme);
+                input.top = view.top() - offset;
+                input.strip_unit = super::super::gap14::reference(view, ui.ctx().pixels_per_point(), 1.0, true);
+                assert!(input.strip_unit.is_some(), "test must reach the measured consumer");
+                action = draw_inner(bp, ui, input, &model).1;
+            });
+            textures.finish(&mut out);
+            let widget = |id| crate::test_textures::last_pass_widget(&ctx, id).map(|w| w.interact_rect);
+            (action, widget(tab), widget(card))
+        };
+        bp.focus.current = Some(tab);
+        let (action, selected, before_scroll) = frame(&mut bp, 0.0, vec![]);
+        assert_eq!(action, None);
+        assert!(selected.is_some_and(|r| r.is_positive() && view.contains_rect(r)));
+        assert!(before_scroll.is_none());
+
+        // Simulate the existing page scroller's settled offset. The rail
+        // moves out of the way while this exact card gets a bounded hit.
+        bp.focus.current = Some(card);
+        let (action, rail, hit) = frame(&mut bp, 240.0, vec![]);
+        assert_eq!(action, None);
+        assert!(rail.is_none());
+        let hit = hit.expect("the real collection can be brought into view");
+        assert!(hit.is_positive() && view.contains_rect(hit));
+        let outside = pos2(hit.center().x, view.bottom() + 4.0);
+        for pressed in [true, false] {
+            let event = egui::Event::PointerButton { pos: outside,
+                button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            assert_eq!(frame(&mut bp, 240.0, vec![egui::Event::PointerMoved(outside), event]).0, None);
+        }
+    }
+
 
     #[test]
     fn w53_nested_collection_return_uses_the_pinned_body_after_a_member_hop() {

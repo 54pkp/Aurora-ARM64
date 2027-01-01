@@ -616,6 +616,82 @@ mod tests {
     }
 
     #[test]
+    fn short_trim_keeps_fractional_picture_tail_and_separate_audio_clock() {
+        fn words(data: &[u32]) -> Vec<u8> {
+            data.iter().flat_map(|n| n.to_be_bytes()).collect()
+        }
+
+        // Essential plain-MP4 tables from two synthetic clips cut at 37ms
+        // and on either side of the source keyframe at 266933us. The payload
+        // is a stub: this test exercises the real demux timeline, not a codec.
+        fn track(id: u32, scale: u32, durs: &[u32], edits: &[(u32, i32)], entry: Vec<u8>) -> Vec<u8> {
+            let mdhd = bx(b"mdhd", &words(&[0, 0, 0, scale, durs.iter().sum()]));
+            let table = [bx(b"stsd", &[words(&[0, 1]), entry].concat()),
+                bx(b"stsz", &words(&[0, 1, durs.len() as u32])),
+                bx(b"stco", &words(&[0, 1, 8 + (id - 1) * 16])),
+                bx(b"stsc", &words(&[0, 1, 1, durs.len() as u32, 1])),
+                bx(b"stts", &words(&[vec![0, durs.len() as u32],
+                    durs.iter().flat_map(|&d| [1, d]).collect()].concat()))];
+            let stbl = if id == 1 { [table.concat(), bx(b"stss", &words(&[0, 1, 1]))].concat() }
+                else { table.concat() };
+            let mut elst = words(&[0, edits.len() as u32]);
+            for &(duration, media) in edits {
+                elst.extend(words(&[duration, media as u32, 0x0001_0000]));
+            }
+            let mdia = bx(b"mdia", &[mdhd, bx(b"minf", &bx(b"stbl", &stbl))].concat());
+            bx(b"trak", &[bx(b"tkhd", &words(&[0, 0, 0, id])),
+                bx(b"edts", &bx(b"elst", &elst)), mdia].concat())
+        }
+
+        let mut avc1 = vec![0; 24];
+        avc1.extend_from_slice(&64u16.to_be_bytes());
+        avc1.extend_from_slice(&48u16.to_be_bytes());
+        avc1.resize(78, 0);
+        avc1.extend(bx(b"avcC", &[1, 0x64, 0, 0x1f, 0xff, 0xe0, 0]));
+        let mut mp4a = vec![0; 28];
+        mp4a[16..18].copy_from_slice(&2u16.to_be_bytes());
+        mp4a[24..28].copy_from_slice(&(48_000u32 << 16).to_be_bytes());
+        mp4a.extend(bx(b"esds", &[0, 0, 0, 0, 5, 2, 0x11, 0x90]));
+
+        let cases: &[(u32, u32, &[u32], u32)] = &[
+            (229_000, 196_567, &[29_733, 33_367, 33_367, 33_366, 33_367, 33_367, 32_433], 48),
+            (231_000, 229_933, &[29_733, 33_367, 33_367, 33_366, 33_367, 33_367, 33_366, 1_067], 144),
+        ];
+        for &(clip_us, last_pts, video_durations, audio_terminal) in cases {
+            let mut audio_durations = [1024; 9];
+            audio_durations[8] = audio_terminal;
+            let moov = bx(b"moov", &[
+                bx(b"mvhd", &words(&[0, 0, 0, 6_000_000])),
+                track(1, 1_000_000, video_durations, &[(clip_us * 6, 0)], bx(b"avc1", &avc1)),
+                // The edit's 344000 movie ticks are exactly 2752 AAC ticks.
+                // They place the first *coded* AAC packet, not proof of audible onset.
+                track(2, 48_000, &audio_durations, &[(344_000, -1),
+                    (audio_durations.iter().sum::<u32>() * 125, 0)], bx(b"mp4a", &mp4a)),
+            ].concat());
+            let movie = parse_movie(&[bx(b"mdat", &[0; 32]), moov].concat()).unwrap();
+            let v = movie.video().unwrap();
+            let a = movie.audio().unwrap();
+            assert_eq!((v.timescale, a.timescale), (1_000_000, 48_000));
+            assert_eq!(v.samples.len(), video_durations.len());
+            assert_eq!(a.samples.len(), audio_durations.len());
+            assert!(v.samples[0].key);
+            let tail = v.samples.last().unwrap();
+            assert!(!tail.key);
+            assert_eq!(v.pts(&v.samples[0]), 0.0);
+            assert!((v.pts(tail) * 1_000_000.0 - f64::from(last_pts)).abs() < 1e-6);
+            assert_eq!(tail.duration, clip_us - last_pts);
+            assert_eq!(v.duration, u64::from(clip_us));
+            // An edit must not normalize the audio to zero or round it to
+            // a whole video frame; keep the short last AAC duration too.
+            assert!((a.pts(&a.samples[0]) * 48_000.0 - 2752.0).abs() < 1e-6);
+            let tail = a.samples.last().unwrap();
+            assert_eq!(tail.duration, audio_terminal);
+            assert_eq!((tail.dts - a.delay + i64::from(tail.duration)) * 1_000_000,
+                i64::from(clip_us) * i64::from(a.timescale));
+        }
+    }
+
+    #[test]
     fn rejects_oversized_sample_tables_and_dimensions() {
         // Oversized avc1 dimensions (65535x65535) must be rejected.
         let mut avc1_body = vec![0u8; 6 + 2 + 16];

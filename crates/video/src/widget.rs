@@ -581,6 +581,10 @@ fn controls(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, fullscreen: bool
 }
 
 #[cfg(test)]
+#[path = "../../../apps/desktop/src/test_textures.rs"]
+mod test_textures;
+
+#[cfg(test)]
 mod seek_epoch_tests {
     use super::*;
 
@@ -653,5 +657,157 @@ mod seek_epoch_tests {
         fresh.sh.lock().duration = 8.0;
         let fresh_epoch = fresh.sh.epoch();
         assert!(seek_from_widget(&mut fresh, fresh_epoch, 8.0, 1.0));
+    }
+
+    // Headless gallery-like host: no decoder worker, file, network, or device.
+    #[test]
+    fn m47p_preview_seek_drag_leaves_returns_and_recovers_with_new_scope() {
+        use egui::{Event, PointerButton, RawInput};
+
+        fn button(pos: Pos2, pressed: bool) -> Event {
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }
+        }
+
+        fn frame(
+            ctx: &egui::Context,
+            scale: f32,
+            rect: Rect,
+            player: &mut Player,
+            events: Vec<Event>,
+            focused: bool,
+            time: Option<f64>,
+        ) -> Option<egui::WidgetRect> {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(650.0, 420.0))),
+                focused,
+                time,
+                events,
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut seek_id = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                seek_id = Some(widget_id(ui, player, false).with(("seek", player.sh.epoch())));
+                draw(ui, &Theme::default(), rect, player, "", false);
+            });
+            super::test_textures::finish_frame(ctx, &mut out);
+            super::test_textures::last_pass_widget(ctx, seek_id.unwrap())
+        }
+
+        for (scale, width) in [(1.0, 360.0), (1.5, 239.0)] {
+            let ctx = egui::Context::default();
+            let rect = Rect::from_min_size(pos2(24.0, 40.0), vec2(width, 196.0));
+            let rail = seek_bar_rect(rect, false);
+            let at = |part: f32| pos2(rail.left() + rail.width() * part, rail.center().y);
+            let drag_origin = at(0.25);
+            let back_inside = at(0.75);
+            let outside = pos2(rect.right() + 40.0, rail.center().y);
+            let mut player = Player::from_shared(Player::new_shared(&ctx, Default::default(), None), None);
+            player.sh.lock().duration = 8.0;
+            let run = |r, p: &mut Player, es, focused| frame(&ctx, scale, r, p, es, focused, None);
+            let mut playing = Player::from_shared(Player::new_shared(&ctx, Default::default(), None), None);
+            playing.tex = Some(ctx.load_texture(
+                "m47p-offline-picture",
+                egui::ColorImage::filled([8, 4], Color32::LIGHT_BLUE),
+                egui::TextureOptions::NEAREST,
+            ));
+            playing.shown_epoch = playing.sh.epoch();
+            {
+                let mut st = playing.sh.lock();
+                st.duration = 8.0;
+                st.running = true;
+            }
+            let overlay = |p: &mut Player, time, events| frame(&ctx, scale, rect, p, events, true, Some(time));
+            overlay(&mut playing, 1.0, vec![Event::PointerMoved(outside)]);
+            assert_eq!(playing.status(), Status::Playing);
+            assert!(overlay(&mut playing, 5.0, vec![]).is_none(), "idle overlay gone");
+            let reappeared = overlay(&mut playing, 5.1, vec![Event::PointerMoved(drag_origin)]).unwrap();
+            assert_eq!(reappeared.interact_rect, rail);
+            overlay(&mut playing, 5.2, vec![button(drag_origin, true)]);
+            assert!(playing.ui.drag.is_some());
+            assert!(overlay(&mut playing, 9.0, vec![Event::PointerMoved(outside)]).is_some(),
+                "owned drag holds the overlay visible even outside the preview");
+            overlay(&mut playing, 9.1, vec![Event::PointerMoved(back_inside)]);
+            overlay(&mut playing, 9.2, vec![button(back_inside, false)]);
+            assert_eq!(playing.sh.epoch(), 1);
+            assert!((playing.sh.lock().target - 6.0).abs() < 0.001);
+
+            let first = run(rect, &mut player, vec![Event::PointerMoved(drag_origin)], true).unwrap();
+            assert_eq!(first.rect, rail);
+            assert_eq!(first.interact_rect, rail);
+            let before = player.sh.epoch();
+            run(rect, &mut player, vec![button(drag_origin, true)], true);
+            assert!(player.ui.drag.is_some());
+            run(rect, &mut player, vec![Event::PointerMoved(outside)], true);
+            assert_eq!(player.ui.drag.unwrap().target, 8.0);
+            assert_eq!(player.sh.epoch(), before, "pointer travel must not commit");
+            run(rect, &mut player, vec![Event::PointerMoved(back_inside)], true);
+            run(rect, &mut player, vec![button(back_inside, false)], true);
+            assert!(player.ui.drag.is_none());
+            assert_eq!(player.sh.epoch(), before + 1);
+            assert!((player.sh.lock().target - 6.0).abs() < 0.001);
+            assert!(!player.fullscreen, "scrub must not double-click the player");
+
+            let before = player.sh.epoch();
+            run(rect, &mut player, vec![Event::PointerMoved(drag_origin)], true);
+            run(rect, &mut player, vec![button(drag_origin, true)], true);
+            assert!(player.ui.drag.is_some());
+            let resized = Rect::from_min_size(rect.min, rect.size() - vec2(24.0, 0.0));
+            let resized_rail = seek_bar_rect(resized, false);
+            let now_registered = run(resized, &mut player, vec![Event::PointerMoved(back_inside)], true).unwrap();
+            assert_eq!(now_registered.interact_rect, resized_rail);
+            assert!(player.ui.drag.is_none(), "resizing retires the held drag");
+            run(resized, &mut player, vec![button(back_inside, false)], true);
+            assert_eq!(player.sh.epoch(), before);
+
+            let loc = resized_rail.center();
+            run(resized, &mut player, vec![Event::PointerMoved(loc)], true);
+            run(resized, &mut player, vec![button(loc, true)], true);
+            assert!(player.ui.drag.is_some(), "fresh press can recover after resize");
+            run(resized, &mut player, vec![Event::WindowFocused(false)], false);
+            assert!(player.ui.drag.is_none(), "blur retires drag ownership");
+            run(resized, &mut player, vec![Event::WindowFocused(true), button(loc, false)], true);
+            assert_eq!(player.sh.epoch(), before);
+
+            // A source whose metadata arrives during an unauthorized held press
+            // may become seekable, but only after an independent new press.
+            let mut unknown = Player::from_shared(Player::new_shared(&ctx, Default::default(), None), None);
+            run(resized, &mut unknown, vec![Event::PointerMoved(loc)], true);
+            run(resized, &mut unknown, vec![button(loc, true)], true);
+            assert!(unknown.ui.drag.is_none());
+            unknown.sh.lock().duration = 8.0;
+            run(resized, &mut unknown, vec![button(loc, false)], true);
+            assert_eq!(unknown.sh.epoch(), 0);
+
+            // Fail with a press in flight. A replacement with the same epoch
+            // and geometry is not entitled to the previous player's release.
+            run(resized, &mut unknown, vec![Event::PointerMoved(loc)], true);
+            run(resized, &mut unknown, vec![button(loc, true)], true);
+            assert!(unknown.ui.drag.is_some());
+            unknown.sh.lock().error = Some("synthetic decode error".into());
+            assert!(run(resized, &mut unknown, vec![], true).is_none());
+            assert_eq!(unknown.status(), Status::Failed);
+            assert!(unknown.ui.drag.is_none());
+
+            let mut fresh = Player::from_shared(Player::new_shared(&ctx, Default::default(), None), None);
+            fresh.sh.lock().duration = 8.0;
+            assert_eq!(fresh.sh.epoch(), unknown.sh.epoch());
+            assert_ne!(fresh.ui.instance, unknown.ui.instance);
+            let recovered = run(resized, &mut fresh, vec![], true).unwrap();
+            assert_eq!(recovered.interact_rect, resized_rail);
+            run(resized, &mut fresh, vec![button(loc, false)], true);
+            assert_eq!(fresh.sh.epoch(), 0);
+            run(resized, &mut fresh, vec![Event::PointerMoved(loc)], true);
+            run(resized, &mut fresh, vec![button(loc, true)], true);
+            run(resized, &mut fresh, vec![button(loc, false)], true);
+            assert_eq!(fresh.sh.epoch(), 1);
+            assert!((fresh.sh.lock().target - 4.0).abs() < 0.001);
+        }
     }
 }

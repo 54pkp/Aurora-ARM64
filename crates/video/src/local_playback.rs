@@ -478,6 +478,111 @@ mod tests {
     }
 
     #[test]
+    fn m47p_paused_tail_reverse_seek_and_same_epoch_replacement_keep_current_output() {
+        use super::{PictureReadback, TailPlan, apply_presentable_tail, codec_epoch_call,
+            decode_epoch_result, ordinary_silent, picture};
+        use std::sync::atomic::Ordering;
+
+        let ctx = egui::Context::default();
+        let source = crate::Player::new_shared(&ctx, Default::default(), None);
+        let replacement = crate::Player::new_shared(&ctx, Default::default(), None);
+        // Synthetic packet publication, no native decoder, device or worker.
+        // Use the same ordinary target/restart sequence as Player::seek.
+        let seek = |sh: &crate::Shared, requested: f64| {
+            let mut st = sh.lock();
+            let target = st.ordinary_local_target(requested).unwrap();
+            st.restart(target);
+            st.target = target;
+            st.clock = target;
+            sh.epoch.store(st.epoch, Ordering::Release);
+            st.epoch
+        };
+        let decoded = |pts, ink| crate::local_codec::VideoFrame {
+            pts_us: Some(pts), width: 1, height: 1, rgba: vec![ink, 0, 0, 255],
+        };
+        let tail_span = (7_200_000, 7_230_000);
+        {
+            let mut st = source.lock();
+            st.duration = 8.0;
+            st.paused = true;
+        }
+        let tail_seek = seek(&source, 8.0);
+        let requested = 7_999_999;
+        let plan = Some(TailPlan { start: 3, prefix_end: 7_150_000 });
+        let mut receipt = PictureReadback::new(requested);
+        receipt.observe(tail_span, &decoded(tail_span.0, 20)).unwrap();
+        assert!(receipt.tail(3, plan).is_none(), "an undrained readback is not a tail");
+        receipt.drained = true;
+        let tail = receipt.tail(3, plan).unwrap();
+        let recovered = apply_presentable_tail(&source, tail_seek, requested, tail, true)
+            .unwrap().expect("the decoded tail gap gets a fresh epoch");
+        assert_ne!(recovered, tail_seek);
+        picture(&source, tail_seek, tail_span, decoded(tail_span.0, 21)).unwrap();
+        ordinary_silent(&source, tail_seek);
+        {
+            let st = source.lock();
+            assert_eq!((st.target, st.clock), (7.2, 7.2));
+            assert!(st.paused && !st.running && st.frames.is_empty() && !st.audio_eos);
+        }
+
+        picture(&source, recovered, tail_span, decoded(tail_span.0, 22)).unwrap();
+        ordinary_silent(&source, recovered);
+        {
+            let mut st = source.lock();
+            assert_eq!(st.frames[0].image.pixels[0].r(), 22);
+            assert_eq!(st.local_frame_end, Some(7.23));
+            assert!(st.audio_eos);
+            // Simulate the current video worker receiving decoder EOF.
+            st.video_eos = true;
+            assert!(!crate::local_end_due(!st.paused, true, false, 7.23, st.local_frame_end));
+        }
+
+        let mut reverse = None;
+        let late_eof = codec_epoch_call(&source, recovered, || {
+            reverse = Some(seek(&source, 1.5));
+            Ok(true)
+        });
+        assert_eq!(late_eof, Ok(None), "a retired codec return cannot finish the reverse seek");
+        let reverse = reverse.unwrap();
+        assert_eq!(apply_presentable_tail(&source, recovered, 7_200_000, tail, true).unwrap(), None);
+        ordinary_silent(&source, recovered);
+        picture(&source, recovered, tail_span, decoded(tail_span.0, 23)).unwrap();
+        {
+            let st = source.lock();
+            assert_eq!((st.target, st.clock), (1.5, 1.5));
+            assert!(st.paused && !st.running && !st.has_frame && st.frames.is_empty());
+            assert!(!st.video_eos && !st.audio_eos && st.local_frame_end.is_none());
+            assert_eq!(st.local_seek_end, Some(7.23), "same-source metadata is not an EOF receipt");
+        }
+        picture(&source, reverse, (1_500_000, 1_520_000), decoded(1_500_000, 33)).unwrap();
+        assert_eq!(source.lock().frames[0].pts, 1.5);
+
+        // A different clip has a fresh Shared; intentionally match numeric
+        // generations to show that a live epoch is scoped to its own source.
+        replacement.lock().duration = 3.0;
+        for _ in 0..reverse {
+            seek(&replacement, 0.25);
+        }
+        let next_epoch = replacement.epoch();
+        assert_eq!(next_epoch, reverse);
+        source.stop.store(true, Ordering::Release);
+        assert_eq!(decode_epoch_result::<()>(&source, reverse, Err("retired source".into())), Ok(None));
+        ordinary_silent(&source, reverse);
+        picture(&source, reverse, (1_500_000, 1_520_000), decoded(1_500_000, 34)).unwrap();
+        picture(&replacement, next_epoch, (250_000, 270_000), decoded(250_000, 44)).unwrap();
+        {
+            let mut st = replacement.lock();
+            st.paused = false; // resume intent; no device or wall-clock playback
+            assert_eq!((st.target, st.clock), (0.25, 0.25));
+            assert_eq!((st.frames[0].pts, st.frames[0].image.pixels[0].r()), (0.25, 44));
+            assert_eq!(st.local_frame_end, Some(0.27));
+            assert!(st.local_seek_end.is_none() && st.error.is_none());
+            assert!(!st.video_eos && !st.audio_eos);
+            assert!(!crate::local_end_due(true, true, false, st.clock, st.local_frame_end));
+        }
+    }
+
+    #[test]
     fn w52_tail_recovery_never_alters_an_interior_target() {
         use super::{PresentableTail, apply_presentable_tail};
         let sh = crate::Player::new_shared(&egui::Context::default(), Default::default(), None);

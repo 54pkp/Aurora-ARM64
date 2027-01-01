@@ -2369,6 +2369,79 @@ mod tests {
         assert_eq!(broadcast_steam_id("https://steamcommunity.com.evil.example/broadcast/watch/76561198000000001"), None);
     }
 
+
+    // SteamGameMode reads the scoped Home book, not the community history
+    // pages. Replaying a result must not retire a fresh Home presentation.
+    #[test]
+    fn w53_m47r_home_reconnect_preserves_current_activity_until_an_admitted_replacement() {
+        use client::feed::Feed;
+        use client::hub::{Request, Response};
+
+        let owner = 41;
+        let author = 100;
+        let mut state = State::default();
+        state.apply(&Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 0 }));
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch: 31 });
+        state.apply(&Event::Link(client::Link::Online));
+        state.apply(&Event::Friends(vec![(author, model::Relationship::Friend)]));
+
+        let begin = |state: &mut State, login, language| {
+            let Some(Request::ScopedHomeActivity(ticket)) =
+                state.hub.begin_home_activity(owner, login, language, false)
+            else {
+                panic!("current Home read for {login}/{language}");
+            };
+            ticket
+        };
+        let post = |text: String| Post {
+            author, time: 1_700_000_000, kind: PostKind::Status, text, ..Default::default()
+        };
+        let publish = |state: &mut State, ticket, result| {
+            state.apply(&Event::Hub(Response::ScopedHomeActivity { ticket, result }));
+        };
+        let before_disconnect = begin(&mut state, 31, "english");
+        publish(&mut state, before_disconnect.clone(), Ok(Feed {
+            posts: vec![post("Before reconnect".into())], next: 0,
+        }));
+        assert!(state.hub.home_activity(owner, "english").is_some());
+
+        state.apply(&Event::Link(client::Link::Offline));
+        assert!(state.hub.home_activity(owner, "english").is_none());
+        state.apply(&Event::Link(client::Link::Online));
+        assert!(state.hub.begin_home_activity(owner, 31, "english", false).is_none(),
+            "Online alone must not revive retired Home read authority");
+        state.apply(&Event::LaunchEpoch { owner, epoch: 32 });
+        state.apply(&Event::Friends(vec![(author, model::Relationship::Friend)]));
+
+        let previous_language = begin(&mut state, 32, "english");
+        let current = begin(&mut state, 32, "schinese");
+        publish(&mut state, previous_language.clone(), Ok(Feed::default()));
+        assert!(state.hub.home_activity(owner, "schinese").is_none(),
+            "wrong-language empty result cannot replace current Loading");
+        let body = "Synthetic activity text \u{1f642} ".repeat(40);
+        publish(&mut state, current.clone(), Ok(Feed {
+            posts: vec![post(body.clone())], next: 0,
+        }));
+        publish(&mut state, before_disconnect, Ok(Feed::default()));
+        publish(&mut state, previous_language, Err("obsolete language".into()));
+        publish(&mut state, current.clone(), Ok(Feed::default()));
+        publish(&mut state, current, Err("duplicate terminal result".into()));
+        let ready = state.hub.home_activity(owner, "schinese").unwrap().as_ref().unwrap();
+        assert_eq!(ready.posts.len(), 1);
+        assert_eq!(ready.posts[0].text, body);
+        assert!(state.hub.home_activity(owner, "english").is_none());
+
+        let empty = begin(&mut state, 32, "english");
+        publish(&mut state, empty, Ok(Feed::default()));
+        assert!(state.hub.home_activity(owner, "english").unwrap().as_ref().unwrap().posts.is_empty());
+        assert!(state.hub.home_activity(owner, "schinese").is_none());
+        let unavailable = begin(&mut state, 32, "schinese");
+        publish(&mut state, unavailable, Err("current read failed".into()));
+        assert_eq!(state.hub.home_activity(owner, "schinese").unwrap().as_ref().unwrap_err(),
+            "current read failed");
+    }
+
     #[test]
     fn w53_friends_auto_expand_no_empty_flicker_and_older_button_clickable_across_locales_and_scales() {
         struct LangGuard(i18n::Lang);
