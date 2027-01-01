@@ -60,9 +60,10 @@ pub(super) fn paint_library(
     ]);
     let (left, width) = tab_band_paint::detail_tab_content_span(body, scale);
     let category = Rect::from_min_size(pos2(left, tabs.top()), vec2(width, tabs.height()));
-    tab_band_paint::paint_tab_bar(
+    tab_band_paint::paint_tab_bar_in_viewport(
         &p.with_clip_rect(tabs),
         category,
+        tabs,
         &category_tabs,
         2,
         GlyphFamily::Xbox,
