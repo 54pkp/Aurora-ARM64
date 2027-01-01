@@ -20266,6 +20266,7 @@ mod m30zp_screens_anchor_tests {
     fn w53_home_recent_transfer_axis_replays_actual_home_detail_and_return() {
         use crate::bigpicture::steam_ui::{home::{HomeTab, recent_game_focus_id}, detail::{self, PrimaryCtaKind}};
         use crate::bigpicture::steam_skin::SpPalette;
+        use crate::bigpicture::steam_ui::compat_feedback::detail_discovery_probe::{Probe, Read};
         use crate::bigpicture::system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference};
         use model::{DownloadPhase as Phase, DownloadStatus, InstallState};
 
@@ -20377,6 +20378,7 @@ mod m30zp_screens_anchor_tests {
             })
         }
         isolated("w53_home_recent_transfer_axis_replays_actual_home_detail_and_return", |_,app,commands| {
+            let probe = Probe::borrow(commands); // retain the fixture's original actor for all contexts
             let id=79011;
             let now=now_unix();
             let root=app.local.steam_root.clone();
@@ -20436,6 +20438,8 @@ mod m30zp_screens_anchor_tests {
                             app.prefs.bp_home_large_art=false;
                             app.prefs.bp_home_store_recommendations=false;
                             let ctx=egui::Context::default();
+                            probe.attach(&ctx);
+                            let reads_before = probe.verified();
                             let mut textures=crate::test_textures::FrameTextures::default();
                             ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
                             ui::install_fonts(&ctx);
@@ -20476,7 +20480,11 @@ mod m30zp_screens_anchor_tests {
                             page.target = page.pos;
                             app.shared_flags().lock().unwrap_or_else(|e| e.into_inner()).show_whats_new = false;
 
+                            // Only the two explicit first Detail paint sites below request an Open.
+                            // A Home press that opens Detail still paints Home and must send nothing.
+                            let first_detail = std::cell::Cell::new(false);
                             let mut frame = |bp: &mut BigPicture, app: &mut SteamApp, input: Input| {
+                                probe.assert_frame_start();
                                 let time = 2.0 + ctx.cumulative_frame_nr() as f64 / 10.0;
                                 let minute_start=now_unix()/60;
                                 if input == Input::BackWithHeldA {
@@ -20484,6 +20492,10 @@ mod m30zp_screens_anchor_tests {
                                 }
                                 let page = bp.page();
                                 let epoch = bp.page_focus_epoch;
+                                let expect_open = first_detail.replace(false);
+                                let login_epoch = app.qam_identity_epochs().0;
+                                let mut painted_frame = 0;
+                                let viewport = ctx.viewport_id();
                                 let entry = bp.focus.current;
                                 let page_y = bp.scroller("page").pos;
                                 let mut live = None;
@@ -20493,6 +20505,7 @@ mod m30zp_screens_anchor_tests {
                                 let mut actions = Vec::new();
                                 let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen),
                                     time:Some(time), focused:true, ..Default::default() }, |ui| {
+                                    painted_frame = ui.ctx().cumulative_frame_nr();
                                     ui.set_clip_rect(view);
                                     bp.preferred = None;
                                     bp.focus.begin(ui, None, input != Input::Neutral);
@@ -20519,15 +20532,14 @@ mod m30zp_screens_anchor_tests {
                                 });
                                 textures.finish(&mut out);
                                 assert!(actions.is_empty(), "navigation must not dispatch an extension action");
-                                while let Ok(command) = commands.try_recv() {
-                                    // Ordinary first Detail reads are confined to the synthetic client.
-                                    // No Home/return dispatch, transfer mutation, launch or stale activation.
-                                    assert!(page == Page::Game(id) && matches!(command,
-                                        Command::LoadAchievements { app_id, .. }
-                                        | Command::LoadFriendsGameplayInfo { app_id }
-                                        | Command::LoadAppUserNews { app_id, .. } if app_id == id),
-                                        "unexpected command from {page:?}: {command:?}");
-                                }
+                                let detail = (page == Page::Game(id) && bp.page() == page
+                                    && bp.page_focus_epoch == epoch).then_some(id);
+                                let expected = expect_open.then_some(Read {
+                                    app: id, owner: OWNER, login: login_epoch, launch: 9,
+                                    visit: epoch, viewport, frame: painted_frame,
+                                });
+                                probe.check(detail, expected).unwrap_or_else(|why|
+                                    panic!("unexpected actor queue from {page:?}, expected {expected:?}: {why}"));
                                 if input == Input::FreshA {
                                     assert_eq!(page, Page::Tab(Tab::Home));
                                     assert_eq!(bp.page(), Page::Game(id));
@@ -20577,6 +20589,7 @@ mod m30zp_screens_anchor_tests {
                                 }
                                 assert_eq!(bp.focus.current,Some(focus_id));
                                 let _open = frame(&mut bp,app,Input::FreshA);
+                                first_detail.set(true);
                                 let mut detail = frame(&mut bp,app,Input::Neutral);
                                 assert!(shows_detail(&detail,view,phase,pct),
                                     "actual single CTA command, phase, measured glyphs and clipped brush: {status}, narrow={narrow}, scale={scale}");
@@ -20632,12 +20645,14 @@ mod m30zp_screens_anchor_tests {
                             // A real fallback may look plausible: remove only this visit's saved opener,
                             // then let the real Back and normal Focus::end select the live first card.
                             let _open=frame(&mut bp,app,Input::FreshA);
+                            first_detail.set(true);
                             let _detail=frame(&mut bp,app,Input::Neutral);
                             assert_eq!(bp.memory.remove(&home_key),Some(focus_id));
                             let fallback=frame(&mut bp,app,Input::BackWithHeldA);
                             assert_eq!(fallback.entry,None);
                             assert_eq!(bp.focus.current,Some(recent_game_focus_id(head)));
                             assert!(!shows_home(&fallback,view,id,label,true), "a fallback is not restoration");
+                            assert_eq!(probe.verified() - reads_before, 6, "five transfers and the fallback visit");
                         }
                     }
                 });

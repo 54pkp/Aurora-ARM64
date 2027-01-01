@@ -712,6 +712,163 @@ pub(in crate::bigpicture) fn reconcile(bp: &mut BigPicture, app: &crate::app::St
     }
     if same_scope { bp.detail_compat_feedback = Some(visit); }
 }
+// The real pre-existing fixture receiver is the single consumer. Count immediately
+// across Detail's initial View::open send: the command enum also carries Confirm.
+// No other sender (including Properties or a retry) can create this witness.
+#[cfg(test)]
+pub(in crate::bigpicture) mod detail_discovery_probe {
+    use super::{AppId, Scope};
+    use std::sync::{Arc, Mutex, Weak};
+    use tokio::sync::mpsc::{self, UnboundedReceiver, error::TryRecvError};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Read<V> {
+        pub app: AppId, pub owner: model::SteamId, pub login: u64, pub launch: u64,
+        pub visit: u64, pub viewport: V, pub frame: u64,
+    }
+
+    type LiveRead = Read<egui::ViewportId>;
+    type Receiver = UnboundedReceiver<client::Command>;
+    struct Tape {
+        rx: Receiver,
+        sends: Vec<(LiveRead, usize, usize)>,
+        verified: usize,
+    }
+    fn key() -> egui::Id { egui::Id::new("m39l-detail-first-open") }
+
+    pub struct Probe<'a> {
+        original: &'a mut Receiver,
+        tape: Arc<Mutex<Tape>>,
+    }
+    impl<'a> Probe<'a> {
+        pub fn borrow(original: &'a mut Receiver) -> Self {
+            // isolated() lends (rather than gives) its receiver. Hold that exact
+            // receiver for the matrix and put it back on Drop. The closed
+            // placeholder is never read; no client sender is replaced or paused.
+            let rx = std::mem::replace(original, mpsc::unbounded_channel().1);
+            Self { original, tape: Arc::new(Mutex::new(Tape { rx, sends: vec![], verified: 0 })) }
+        }
+        pub fn attach(&self, ctx: &egui::Context) {
+            let key = key();
+            ctx.data_mut(|d| d.insert_temp(key, Arc::downgrade(&self.tape)));
+        }
+        pub fn verified(&self) -> usize { self.tape.lock().unwrap().verified }
+        pub fn assert_frame_start(&self) {
+            let tape = self.tape.lock().unwrap();
+            assert!(!tape.rx.is_closed() && tape.rx.is_empty() && tape.sends.is_empty(),
+                "command or witness crossed the frame boundary");
+        }
+        pub fn check(&self, detail: Option<AppId>, expected: Option<LiveRead>) -> Result<(), &'static str> {
+            let mut tape = self.tape.lock().unwrap();
+            let Tape { rx, sends, verified } = &mut *tape;
+            verify_frame(detail, expected, sends, rx.len(), || match rx.try_recv() {
+                Ok(client::Command::LoadAchievements { app_id, .. }) => Entry::Achievements(app_id),
+                Ok(client::Command::LoadFriendsGameplayInfo { app_id }) => Entry::Friends(app_id),
+                Ok(client::Command::LoadAppUserNews { app_id, .. }) => Entry::News(app_id),
+                Ok(client::Command::CompatibilityFeedback(_)) => Entry::Feedback,
+                Ok(_) => Entry::Other,
+                Err(TryRecvError::Empty) => Entry::Empty,
+                Err(TryRecvError::Disconnected) => Entry::Disconnected,
+            })?;
+            if sends.pop().is_some() { *verified += 1; }
+            Ok(())
+        }
+    }
+    impl Drop for Probe<'_> {
+        fn drop(&mut self) {
+            let mut tape = self.tape.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::swap(self.original, &mut tape.rx);
+        }
+    }
+
+    pub(super) struct Pending(Arc<Mutex<Tape>>, LiveRead, usize);
+    pub(super) fn before(ctx: &egui::Context, scope: Scope) -> Option<Pending> {
+        let key = key();
+        let tape = ctx.data(|d| d.get_temp::<Weak<Mutex<Tape>>>(key))?.upgrade()?;
+        let read = Read { app: scope.app, owner: scope.owner, login: scope.login,
+            launch: scope.launch, visit: scope.visit, viewport: scope.viewport,
+            frame: ctx.cumulative_frame_nr() };
+        let before = tape.lock().unwrap().rx.len();
+        Some(Pending(tape, read, before))
+    }
+    pub(super) fn after(pending: Option<Pending>) {
+        if let Some(Pending(tape, read, before)) = pending {
+            let mut tape = tape.lock().unwrap();
+            let after = tape.rx.len();
+            tape.sends.push((read, before, after));
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Entry { Achievements(AppId), Friends(AppId), News(AppId), Feedback, Other, Empty, Disconnected }
+
+    fn verify_frame<V: Copy + Eq>(
+        detail: Option<AppId>, expected: Option<Read<V>>, sends: &[(Read<V>, usize, usize)],
+        queued: usize, mut receive: impl FnMut() -> Entry,
+    ) -> Result<(), &'static str> {
+        let slot = match (expected, sends) {
+            (None, []) => None,
+            (Some(want), [(got, before, after)]) if detail == Some(want.app) && *got == want
+                && before.checked_add(1) == Some(*after) && *after <= queued => Some(*before),
+            _ => return Err("missing, duplicate, foreign, stale or misplaced Detail Open witness"),
+        };
+        for i in 0..queued {
+            match (Some(i) == slot, receive()) {
+                (true, Entry::Feedback) => {}
+                (false, Entry::Achievements(app) | Entry::Friends(app) | Entry::News(app))
+                    if Some(app) == detail => {}
+                _ => return Err("unexpected command, app or position in original actor queue"),
+            }
+        }
+        if receive() != Entry::Empty { return Err("actor must be connected and empty after the frame"); }
+        Ok(())
+    }
+
+    #[test]
+    fn m39l_detail_frame_binds_first_open_among_app_reads() {
+        use Entry::*;
+        let id = 79011;
+        let scope = Read { app: id, owner: 71, login: 3, launch: 9, visit: 17, viewport: 5u64, frame: 23 };
+        let send = (scope, 2, 3);
+        let queue = [Achievements(id), Friends(id), Feedback, News(id)];
+        let run = |page, want, sends: &[(_, usize, usize)], entries: &[Entry]| {
+            let mut rx = entries.iter().copied();
+            verify_frame(page, want, sends, entries.len(), || rx.next().unwrap_or(Empty))
+        };
+        assert!(run(Some(id), Some(scope), &[send], &queue).is_ok());
+        assert!(run(Some(id), Some(scope), &[(scope, 0, 1)], &[Feedback]).is_ok());
+        assert!(run(Some(id), None, &[], &[News(id), Achievements(id), Friends(id)]).is_ok());
+        assert!(run(None, None, &[], &[]).is_ok());
+        for stale in [
+            Read { app: id + 1, ..scope }, Read { owner: 72, ..scope },
+            Read { login: 4, ..scope }, Read { launch: 10, ..scope }, Read { visit: 18, ..scope },
+            Read { viewport: 6, ..scope }, Read { frame: 22, ..scope },
+        ] {
+            assert!(run(Some(id), Some(scope), &[(stale, 2, 3)], &queue).is_err());
+        }
+        for read in [News(id), Achievements(id), Friends(id), Feedback, Other] {
+            assert!(run(None, None, &[], &[read]).is_err()); // Home, Back or page change
+        }
+        assert!(run(None, Some(scope), &[send], &queue).is_err());
+        assert!(run(Some(id + 1), Some(scope), &[(scope, 0, 1)], &[Feedback]).is_err());
+        assert!(run(Some(id), Some(scope), &[], &queue).is_err()); // same enum, foreign sender
+        assert!(run(Some(id), None, &[send], &queue).is_err()); // outside first paint
+        assert!(run(Some(id), Some(scope), &[send, send], &queue).is_err());
+        assert!(run(Some(id), Some(scope), &[(scope, 1, 2)], &queue).is_err());
+        assert!(run(Some(id), Some(scope), &[(scope, 2, 2)], &queue).is_err());
+        assert!(run(Some(id), Some(scope), &[(scope, 2, 4)], &queue).is_err());
+        assert!(run(Some(id), Some(scope), &[(scope, 4, 5)], &queue).is_err());
+        assert!(run(Some(id), Some(scope), &[send], &[Feedback, Friends(id), Feedback]).is_err());
+        assert!(run(Some(id), Some(scope), &[send], &[News(id), Friends(id), Feedback, Feedback]).is_err());
+        for bad in [News(id+1), Achievements(id+1), Friends(id+1), Other, Disconnected] {
+            assert!(run(Some(id), Some(scope), &[send], &[bad, Friends(id), Feedback]).is_err());
+        }
+        assert!(run(Some(id), Some(scope), &[send], &[News(id), Friends(id), Other]).is_err());
+        assert!(verify_frame::<u8>(None, None, &[], 0, || Disconnected).is_err());
+        assert!(verify_frame::<u8>(None, None, &[], 0, || Feedback).is_err());
+    }
+}
+
 pub(super) fn prepare(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, app: AppId, candidate: bool) {
     reconcile(bp, f.app, ui.ctx());
     if candidate && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
@@ -721,7 +878,11 @@ pub(super) fn prepare(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, app: AppI
         && let Some((view, command)) = f.app.state.open_compatibility_feedback(app)
     {
         bp.detail_compat_feedback = Some(DetailVisit::new(scope, view));
+        #[cfg(test)]
+        let opening = detail_discovery_probe::before(ui.ctx(), scope);
         f.app.client.send(command);
+        #[cfg(test)]
+        detail_discovery_probe::after(opening);
     }
     if let Some(mut visit) = bp.detail_compat_feedback.take() {
         if !candidate || !ui.is_enabled() || !ui.is_visible() || ui.opacity() < 0.99 {
