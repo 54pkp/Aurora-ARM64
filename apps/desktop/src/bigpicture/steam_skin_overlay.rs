@@ -918,6 +918,15 @@ impl LauncherToastStack {
         Rect::from_min_max(pos2(band.left(), lo), pos2(band.right(), hi))
     }
 
+    fn library_band(&self, ctx: &egui::Context, band: Rect, cards: &[LauncherToastCard], reduced: bool) -> Rect {
+        let shoulders = crate::shell::painted_library_shoulders(ctx);
+        if shoulders.iter().all(Option::is_none) { return band; }
+        let gap = 8.0 * self.scale;
+        let height = cards.iter().map(|c| c.height).sum::<f32>() + gap * cards.len().saturating_sub(1) as f32;
+        crate::shell::clear_library_toast_column(band, self.corner, SteamToastPose::entry_dx(self.corner, reduced),
+            gap, height, shoulders.into_iter().flatten())
+    }
+
     fn card(&self, ctx: &egui::Context, notice: &LauncherToastCopy, title_rows: usize, body_rows: usize) -> LauncherToastCard {
         let width = (self.width - (22.0 * self.scale).round() - (16.0 * self.scale).round() - 4.0).max(1.0);
         let measure = |copy: &str, font, rows| {
@@ -1128,6 +1137,7 @@ pub(crate) fn handle_launcher_toast_overflow(
     request_launcher_toast_expiry(ctx, &app.toasts, now);
     if band.is_positive() && width >= 80.0 * scale {
         let reduced = toast_reduced_motion(&mut app.bigpicture, &app.prefs);
+        let band = stack.library_band(ctx, band, &originals, reduced);
         let mut cards = stack.complete_or_bounded(ctx, &notices, originals, band);
         if cards.len() < notices.len() {
             // When less room is actually available, select/measure for the
@@ -2172,6 +2182,37 @@ mod tests {
                     matches!(&primitive.primitive, egui::epaint::Primitive::Mesh(mesh)
                         if !mesh.indices.is_empty() && frame.image(mesh.texture_id).is_some())));
             });
+        }
+    }
+
+    #[test]
+    fn m44m_only_entry_sweep_at_library_shoulder_preserves_the_clear_reduced_corner() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let vp = viewport(1353.5, 761.5);
+        let stack = LauncherToastStack { viewport: vp, width: 362.0, scale: 1.0, text: 1.0, corner: Align2::RIGHT_TOP };
+        let band = Rect::from_min_max(pos2(stack.x(), 48.0), pos2(stack.x() + stack.width, 700.0));
+        let edge = Rect::from_min_size(pos2(vp.right() - 4.0, 64.0), vec2(3.0, 18.0));
+        for (visible, reduced) in [(true, false), (true, true), (false, false)] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
+                if visible { crate::shell::publish_library_shoulders(ui.ctx(), [None, Some(edge)]); }
+                let copies = (0..4).map(|n| LauncherToastCopy {
+                    title: format!("M44M {n}"), body: String::new(), elapsed: 150,
+                }).collect::<Vec<_>>();
+                let cards = copies.iter().map(|copy| stack.card(ui.ctx(), copy, 8, 8)).collect::<Vec<_>>();
+                let clear = stack.library_band(ui.ctx(), band, &cards, reduced);
+                if visible && !reduced { assert!(clear.top() > edge.bottom()); }
+                else { assert_eq!(clear, band); }
+                stack.paint(ui.ctx(), cards, clear, reduced);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let faces: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == COLOR_PANEL_BG && (r.rect.width() - stack.width).abs() < 0.1 =>
+                    Some(r.rect.intersect(s.clip_rect).intersect(vp)),
+                _ => None,
+            }).collect();
+            assert_eq!(faces.len(), 4);
+            assert!(faces.iter().all(|r| r.is_positive() && (!visible || !r.intersect(edge).is_positive())));
         }
     }
 

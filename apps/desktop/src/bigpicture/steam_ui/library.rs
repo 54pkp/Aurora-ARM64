@@ -3334,7 +3334,7 @@ fn draw_inner(
     let origin = pos2(view.left(), shown_tabs.top() - RECENT_RAIL_START_CSS * css_unit);
     let rail_motion = input.motion.map(|(scope, _)| scope)
         .filter(|_| ui.is_visible() && !input.reduced_motion);
-    gallery_paint::paint_library_rail(
+    let shoulders = gallery_paint::paint_library_rail(
         ui.painter(), origin, css_unit, &tabs, active_tab_idx, reveal, family,
         [SteamGlyph::from_press(Press::Lb, family), SteamGlyph::from_press(Press::Rb, family)],
         rail_motion, high_contrast,
@@ -3348,6 +3348,7 @@ fn draw_inner(
             hit.focused
         },
     );
+    crate::shell::publish_library_shoulders(ui.ctx(), shoulders);
     if let Some(clicked_idx) = clicked && let Some(&chosen) = visible_tabs.get(clicked_idx)
         && chosen != model.active_tab
         && action.is_none()
@@ -19444,6 +19445,65 @@ mod tests {
                 model.steamos_filter = mode;
             }
             assert_eq!(model.deck_filter, DeckFilter::Verified);
+        }
+    }
+
+    #[test]
+    fn m44m_real_grid_shoulder_shortcuts_and_shell_toast_share_only_paint_geometry() {
+        use crate::app::Toast;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 56.0), pos2(1920.0, 1024.0));
+        let theme = Theme::default();
+        let model = sample_model(LibraryTab::AllGames);
+        let grid_id = model.games[0].focus_id;
+        let art = model.games.iter().map(|g| (g.app_id, FixtureArt::Missing, FixtureArt::Missing)).collect::<Vec<_>>();
+        let (_texture, _) = install_fixture_covers(&ctx, &art);
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(grid_id);
+        let mut toasts = (0..4).map(|i| Toast::feedback_for_test(&format!("M44M {i}"), "Saved", 5.0)).collect::<Vec<_>>();
+        for (now, lb, rb) in [(0.001, false, false), (0.15, false, true), (1.0, true, false), (4.8, false, false)] {
+            let mut shoulder = [None; 2];
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                child.set_clip_rect(view);
+                bp.focus.begin(&child, None, false);
+                let mut input = base_draw_input(view, &theme);
+                input.lb = lb; input.rb = rb; input.now = now; input.reduced_motion = false;
+                let (_, action) = draw_inner(&mut bp, &mut child, input, &model);
+                let next = if lb { Some(LibraryTab::GreatOnDeck) } else if rb { Some(LibraryTab::Installed) } else { None };
+                assert_eq!(action, next.map(LibraryAction::SelectTab));
+                assert_eq!(bp.focus.current, Some(grid_id));
+                shoulder = crate::shell::painted_library_shoulders(ui.ctx());
+                let before = ui.ctx().memory(|m| m.focused());
+                crate::shell::render_controller_view_toasts_for_test(&mut toasts, ui.ctx(), 1.0, false, now);
+                assert_eq!(before, ui.ctx().memory(|m| m.focused()));
+                assert_eq!(bp.focus.current, Some(grid_id));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            // The first shell Area pass is its sizing pass. On every visible
+            // frame inspect the real card faces, not a planned/swept rectangle.
+            if now > 0.01 {
+                let [Some(left), Some(right)] = shoulder else { panic!("both live glyphs must publish"); };
+                assert!(left.right() < right.left());
+                fn faces(s: &egui::Shape, clip: Rect, found: &mut Vec<Rect>) {
+                    match s {
+                        egui::Shape::Vec(v) => v.iter().for_each(|s| faces(s, clip, found)),
+                        egui::Shape::Rect(r) if r.fill.r() > 0 && r.stroke.width > 0.0
+                            && r.blur_width == 0.0 && (r.rect.width() - 360.0).abs() < 3.0 => {
+                                let visible = r.rect.intersect(clip);
+                                if visible.is_positive() { found.push(visible); }
+                            }
+                        _ => {}
+                    }
+                }
+                let mut cards = Vec::new();
+                for s in &out.shapes { faces(&s.shape, s.clip_rect.intersect(screen), &mut cards); }
+                assert_eq!(cards.len(), 4);
+                assert!(cards.iter().all(|r| !r.intersect(left).is_positive() && !r.intersect(right).is_positive()));
+                assert!(toasts.iter().all(|t| t.until == 5.0));
+            }
         }
     }
 

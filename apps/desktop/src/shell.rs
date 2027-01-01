@@ -3335,6 +3335,63 @@ pub(crate) fn painted_controller_notice_top(ctx: &egui::Context) -> [Option<Rect
     ControllerNoticeTop::ALL.map(|control| current_toast_paint_rect(ctx, controller_top_notice_key(viewport, control)))
 }
 
+// Ordinary Launcher Library only. ROOT's frame/pass counters cannot be reused
+// by a reopened child viewport. A fresh paint replaces (never unions) the two
+// badges, including an entirely hidden rail.
+type LibraryShoulders = (u64, u64, [Option<Rect>; 2]);
+
+pub(crate) fn publish_library_shoulders(ctx: &egui::Context, mut shoulders: [Option<Rect>; 2]) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT { return; }
+    let viewport = ctx.content_rect();
+    shoulders = shoulders.map(|r| r.map(|r| r.intersect(viewport))
+        .filter(|r| r.is_finite() && r.is_positive()));
+    let stamp = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr(), shoulders);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("library-shoulder-paint"), stamp));
+}
+
+pub(crate) fn painted_library_shoulders(ctx: &egui::Context) -> [Option<Rect>; 2] {
+    if ctx.viewport_id() != egui::ViewportId::ROOT { return [None; 2]; }
+    let (frame, pass) = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
+    ctx.data(|d| d.get_temp::<LibraryShoulders>(egui::Id::unique("library-shoulder-paint")))
+        .filter(|r| (r.0, r.1) == (frame, pass)).map_or([None; 2], |r| r.2)
+}
+
+/// Remove only y intervals that meet this column's actual horizontal entry
+/// sweep. Prefer the configured edge if the entire stack fits; otherwise keep
+/// the largest contiguous band for the existing complete-prefix policy.
+pub(crate) fn clear_library_toast_column(
+    column: Rect, corner: Align2, dx: f32, gap: f32, wanted: f32,
+    controls: impl Iterator<Item = Rect>,
+) -> Rect {
+    let sweep = column.union(column.translate(vec2(dx, 0.0)));
+    let mut cuts: Vec<_> = controls.map(|r| r.expand(gap).intersect(sweep))
+        .filter(|r| r.is_positive()).collect();
+    if cuts.is_empty() { return column; }
+    cuts.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    let mut lo = column.top();
+    let mut best = (lo, lo);
+    let mut best_fit = false;
+    let top = corner.y() == egui::Align::Min;
+    let mut consider = |lo: f32, hi: f32| {
+        if hi <= lo { return; }
+        let fits = hi - lo >= wanted;
+        if (fits && !best_fit) || (fits == best_fit && if fits {
+            if top { lo < best.0 || best.0 == best.1 } else { hi > best.1 }
+        } else {
+            hi - lo > best.1 - best.0 || (!top && hi - lo == best.1 - best.0)
+        }) {
+            best = (lo, hi);
+            best_fit = fits;
+        }
+    };
+    for cut in cuts {
+        consider(lo, cut.top());
+        lo = lo.max(cut.bottom());
+    }
+    consider(lo, column.bottom());
+    Rect::from_min_max(egui::pos2(column.left(), best.0), egui::pos2(column.right(), best.1))
+}
+
 /// A single ROOT System switch, registered only by its actual clipped paint.
 /// ROOT cannot be recreated as a child viewport; the existing frame/pass
 /// stamp retires this receipt whenever the row is not painted again.
@@ -3737,6 +3794,34 @@ fn render_toasts(
     // For the desktop empty state, decide from the full entry sweep,
     // not this animation tick: an overlapping notice should not switch
     // between left/right slots as it slides or as either action gains focus.
+    let shoulders = if steam_skin { painted_library_shoulders(ctx) } else { [None; 2] };
+    let dx = crate::bigpicture::steam_skin_overlay::SteamToastPose::entry_dx(anchor, reduced);
+    let floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
+    let rail_collision = !base_scoped && shoulders.iter().any(Option::is_some)
+        && (hud.is_none() || hud_fit.is_some()) && {
+            let placed = hud_fit.map(|(_, r)| r).unwrap_or_else(|| preferred_stack(&v, 4));
+            let sweep = placed.union(placed.translate(vec2(dx, 0.0))).expand(v.card_gap);
+            shoulders.iter().flatten().any(|r| r.intersects(sweep))
+        };
+    // A colliding rail need not turn a fitting four-card burst into one
+    // scoped card. Keep the original selection, x anchor and animated travel.
+    let hud_fit = if rail_collision {
+        (1..=hud_fit.map_or(4, |(n, _)| n).min(toasts.len())).rev().find_map(|n| {
+            let preferred = preferred_stack(&v, n);
+            let column = Rect::from_min_max(egui::pos2(preferred.left(), floor),
+                egui::pos2(preferred.right(), limit_bottom));
+            let clear = clear_library_toast_column(column, anchor, dx, v.card_gap, preferred.height(),
+                shoulders.iter().copied().flatten().chain(hud));
+            if clear.height() < preferred.height() { return None; }
+            let y = preferred.top().clamp(clear.top(), (clear.bottom() - preferred.height()).max(clear.top()));
+            // Measurement reserves four stroke points. Area's actual frame
+            // uses two strokes; keep its right inset when only y is moved.
+            let x = preferred.left() + if anchor.x() == egui::Align::Max {
+                4.0 - 2.0 * v.scale.clamp(1.0, 2.0)
+            } else { 0.0 };
+            Some((n, Rect::from_min_size(egui::pos2(x, y), preferred.size())))
+        })
+    } else { hud_fit };
     let desktop_collision = controller_view_empty.iter().any(Option::is_some) && {
         let placed = hud_fit.map(|(_, slot)| slot).unwrap_or_else(|| preferred_stack(&v, 4));
         let dx = crate::bigpicture::steam_skin_overlay::SteamToastPose::entry_dx(anchor,reduced);
@@ -3762,14 +3847,15 @@ fn render_toasts(
         let dx = crate::bigpicture::steam_skin_overlay::SteamToastPose::entry_dx(anchor, reduced);
         placed.union(placed.translate(vec2(dx, 0.0))).expand(v.card_gap).intersects(drawer)
     });
-    let scoped_slot = base_scoped || row_collision || storage_collision || desktop_collision || left_collision;
+    let scoped_slot = base_scoped || row_collision || storage_collision || desktop_collision || left_collision
+        || (rail_collision && hud_fit.is_none());
     let mut count = if scoped_slot { 1 } else { 4 };
     let scoped_motion = scoped_slot && steam_skin;
     let leading_floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
     let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(settings_popup).chain(keyboard)
         .chain(qam).chain(left_drawer).chain(controller).chain(controller_top.iter().copied().flatten())
         .chain(keyboard_regions.iter().copied().flatten()).chain(controller_view_tabs).chain(controller_view_empty.iter().copied().flatten())
-        .chain(clock).chain(form_first)
+        .chain(shoulders.iter().copied().flatten()).chain(clock).chain(form_first)
         .chain(switches.iter().copied()).chain(storage.iter().copied()).collect();
     let slot_viewport = match qam {
         Some(panel) => qam_notice_left_region(viewport, panel, v.card_gap),
@@ -3860,7 +3946,7 @@ fn render_toasts(
                 }
             }
         }
-    } else if hud.is_some() {
+    } else if hud.is_some() || rail_collision {
         // The measured selection and paint use the same slot budget, with
         // the same corner priority as protected forms and controller rows.
         if let Some((n, slot)) = hud_fit {

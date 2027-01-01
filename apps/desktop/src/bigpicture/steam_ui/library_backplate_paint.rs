@@ -270,14 +270,14 @@ pub(crate) fn paint_library_rail(
     reveal: usize, family: GlyphFamily, flanks: [SteamGlyph; 2],
     motion_scope: Option<egui::Id>, high_contrast: bool,
     mut register_focus: impl FnMut(usize, Rect, Rect) -> bool,
-) {
+) -> [Option<Rect>; 2] {
     let ctx = p.ctx();
     let id = p.layer_id().id.with(("w52-library-rail-scroll", ctx.viewport_id()));
     let retire_motion = || ctx.data_mut(|d| { d.remove::<RailPresentation>(id); });
     if tabs.is_empty() || active >= tabs.len() || !origin.x.is_finite()
         || !origin.y.is_finite() || !s.is_finite() || s <= 0.0 {
         retire_motion();
-        return;
+        return [None; 2];
     }
 
     let bold = FontId::new(12.0 * s, FontFamily::Name("bold".into()));
@@ -297,7 +297,7 @@ pub(crate) fn paint_library_rail(
     let width = shown_right - shown_left;
     if !width.is_finite() || width <= 0.0 {
         retire_motion();
-        return;
+        return [None; 2];
     }
     let pad = 16.0 * s;
     let gap = 2.0 * s;
@@ -310,11 +310,26 @@ pub(crate) fn paint_library_rail(
         p.layout_job(job)
     };
     let measure = |value: &str| layout(value,Color32::WHITE).size().x;
-    for (bounds, glyph) in [[38.0, 58.5, 27.0, 20.5], [1289.5, 58.5, 26.0, 20.5]]
-        .into_iter().zip(flanks)
+    let mut shoulders = [None; 2];
+    for (i, (bounds, glyph)) in [[38.0, 58.5, 27.0, 20.5], [1289.5, 58.5, 26.0, 20.5]]
+        .into_iter().zip(flanks).enumerate()
     {
-        glyphs::paint_glyph(p, css_rect(origin, s, bounds), glyph, family,
-            GlyphStyle::FooterLight, s);
+        let cell = css_rect(origin, s, bounds);
+        // Read only this glyph's newly appended paint, including its own clip.
+        // The rounded bumper is shorter than its cell; neither that padding
+        // nor the space between the two shoulders is an obstacle.
+        let first = (ctx.viewport_id() == egui::ViewportId::ROOT && p.is_visible()
+            && p.opacity() > 0.0 && cell.intersect(p.clip_rect()).is_positive())
+            .then(|| ctx.graphics(|g| g.get(p.layer_id()).map_or(0, |list| list.next_idx().0)));
+        glyphs::paint_glyph(p, cell, glyph, family, GlyphStyle::FooterLight, s);
+        if let Some(first) = first {
+            shoulders[i] = ctx.graphics(|g| {
+                let list = g.get(p.layer_id())?;
+                list.all_entries().skip(first)
+                    .map(|s| s.shape.visual_bounding_rect().intersect(s.clip_rect))
+                    .filter(|r| r.is_finite() && r.is_positive()).reduce(Rect::union)
+            });
+        }
     }
 
     let labels: Vec<_> = tabs.iter().map(|tab| {
@@ -440,6 +455,7 @@ pub(crate) fn paint_library_rail(
         }
         x += item_w + gap;
     }
+    shoulders
 }
 
 pub(crate) fn paint_recent_heading(p: &Painter, origin: Pos2, s: f32, label: &str) {
