@@ -165,10 +165,32 @@ fn paint_unfocused_tab_surface(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+// The headless source adapter uses only the painter clip.
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(super) fn paint_tab_bar(
     p: &Painter,
     rect: Rect,
+    tabs: &[SpTabItem<'_>],
+    active_idx: usize,
+    family: GlyphFamily,
+    scale: f32,
+    addon: Option<SpTabAddon>,
+    style: SpTabStyle,
+    high_contrast: bool,
+    flanks: [SteamGlyph; 2],
+    state: impl FnMut(usize, Rect, Rect) -> TabState,
+) {
+    paint_tab_bar_in_viewport(
+        p, rect, p.clip_rect(), tabs, active_idx, family, scale, addon, style,
+        high_contrast, flanks, state,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_tab_bar_in_viewport(
+    p: &Painter,
+    rect: Rect,
+    viewport: Rect,
     tabs: &[SpTabItem<'_>],
     active_idx: usize,
     family: GlyphFamily,
@@ -182,13 +204,15 @@ pub(super) fn paint_tab_bar(
     if !primitives::rect_is_finite(rect) || !rect.is_positive() || tabs.is_empty() {
         return;
     }
-    // The band is in layout space. A scrolling clip only masks its ink
-    // and pointer hits; it must not recenter or resize the logical lanes.
-    let clipped = rect.intersect(p.clip_rect());
-    if !clipped.is_positive() {
+    let painter_clip = rect.intersect(p.clip_rect());
+    if !painter_clip.is_positive() {
         return;
     }
-    let p = &p.with_clip_rect(clipped);
+    // The viewport clips ink and pointer hits, not the logical D-pad lanes.
+    // Keep registering when a scroller masks the whole band, but emit no ink.
+    let clipped = painter_clip.intersect(viewport);
+    let visible = clipped.is_positive();
+    let p = &p.with_clip_rect(if visible { clipped } else { painter_clip });
     let s = primitives::sanitize_scale(scale);
     let library = style == SpTabStyle::Library;
     let standard_h = (32.0 * s).min(rect.height());
@@ -280,7 +304,9 @@ pub(super) fn paint_tab_bar(
     let mut x = start_x;
     if fit.shoulders {
         let lb_rect = Rect::from_min_size(pos2(x, cy - glyph_h * 0.5), vec2(lb_w, glyph_h));
-        glyphs::paint_glyph(p, lb_rect, lb_glyph, family, flank_style, s);
+        if visible {
+            glyphs::paint_glyph(p, lb_rect, lb_glyph, family, flank_style, s);
+        }
         x = lb_rect.right() + flank_gap;
     }
     let mut registered = Vec::with_capacity(tabs.len());
@@ -301,6 +327,9 @@ pub(super) fn paint_tab_bar(
         ).intersect(rect);
         x = right + fit.gap;
         registered.push((idx, tab, m, pill_rect, state(idx, hit_rect, clipped)));
+    }
+    if !visible {
+        return;
     }
     // Focus registration is sequential: a later real pointer target can
     // replace the earlier controller target in this very pass. Paint only
