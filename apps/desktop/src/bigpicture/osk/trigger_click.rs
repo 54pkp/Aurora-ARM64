@@ -10,6 +10,8 @@ pub(super) struct TriggerClick {
     contact_lift: [bool; 2],
     accepted: [bool; 2],
     cancelled_batch: bool,
+    positions_in_batch: [Option<(f32, f32)>; 2],
+    moved_in_batch: [bool; 2],
     shortcut_badges: Option<((ViewportId, u64), [bool; 2])>,
 }
 
@@ -36,6 +38,17 @@ impl TriggerClick {
                 // Even when clicks are accepted, a malformed active sample owns
                 // that side's queued trigger until the neutral batch drains.
                 self.retired[idx] = true;
+            }
+            if accept && valid_contact(finger) {
+                // Trigger edges are queued without coordinates. Several
+                // reports may be drained before this frame draws the cap
+                // map, so the edge cannot be assigned to a later position.
+                let pos = (finger.x, finger.y);
+                if let Some(first) = self.positions_in_batch[idx] {
+                    self.moved_in_batch[idx] |= first != pos;
+                } else {
+                    self.positions_in_batch[idx] = Some(pos);
+                }
             }
             self.contact_active[idx] = finger.down || finger.click;
             self.accepted[idx] = accept;
@@ -69,20 +82,22 @@ impl TriggerClick {
         // disable a genuinely new standalone trigger on the next frame.
         let cancelled = std::mem::take(&mut self.cancelled_batch);
         let contact_lift = std::mem::take(&mut self.contact_lift);
+        let moved = std::mem::take(&mut self.moved_in_batch);
+        self.positions_in_batch = [None; 2];
         // Observe the same cancel/lift fences even on an idle frame.
         // Repasses cannot turn the already-drained batch into a new hint.
         let prior = self.shortcut_badges
             .filter(|(stamp, _)| *stamp == frame)
             .map_or([true; 2], |(_, visible)| visible);
         self.shortcut_badges = Some((frame, std::array::from_fn(|idx| {
-            prior[idx] && !cancelled && !contact_lift[idx] && !pads[idx].down && !pads[idx].click
+            prior[idx] && !cancelled && !contact_lift[idx] && !moved[idx] && !pads[idx].down && !pads[idx].click
         })));
         for idx in 0..2 {
             if !edges[idx] { continue; }
             let first = first_pass && self.seen[idx] != Some(frame);
             self.seen[idx] = Some(frame);
             let claimed = pads[idx].down || pads[idx].click;
-            if !first || cancelled || contact_lift[idx] {
+            if !first || cancelled || contact_lift[idx] || moved[idx] {
                 consume[idx] = true;
             } else if claimed {
                 // A malformed or retired placement is not a cap or a
@@ -300,6 +315,73 @@ mod tests {
             ([false; 2], [true; 2]));
         assert_eq!(gate.plan(frame(5), true, [false, true], [finger; 2]),
             ([false, true], [false, true]));
+    }
+
+    #[test]
+    fn m42m_trigger_cannot_borrow_moved_contact_in_the_same_input_batch() {
+        let frame = |n| (ViewportId::ROOT, n);
+        let left = client::TouchpadFinger { down: true, x: 0.9, y: 0.4, click: false };
+        let right = client::TouchpadFinger { x: 0.1, ..left };
+        let left_late = client::TouchpadFinger { x: 1.0, ..left };
+        let right_late = client::TouchpadFinger { x: 0.0, ..right };
+        let crossed = [left_late, right_late];
+        let mut gate = TriggerClick::default();
+
+        // The producer may enqueue LT before the left reticle moves across
+        // the overlap, while the right reticle stays on a visible cap.
+        gate.observe([left, right], true);
+        gate.observe([left_late, right], true);
+        assert_eq!(gate.plan(frame(1), true, [true; 2], [left_late, right]),
+            ([false, true], [true; 2]));
+        assert_eq!(gate.shortcut_badges(frame(1)), [false; 2]);
+        assert_eq!(gate.plan(frame(1), false, [true; 2], [left_late, right]),
+            ([false; 2], [true; 2]));
+        // Not a retired hold: a genuinely fresh edge can use the current cap.
+        assert_eq!(gate.plan(frame(2), true, [true, false], [left_late, right]),
+            ([true, false], [true, false]));
+
+        // When both reticles cross, neither old edge may borrow its final cap.
+        gate.observe([left, right], true);
+        gate.observe(crossed, true);
+        assert_eq!(gate.plan(frame(3), true, [true; 2], crossed),
+            ([false; 2], [true; 2]));
+        // A neutral/replacement batch still drains its old edges independently.
+        gate.observe([left_late, Default::default()], true);
+        gate.observe(crossed, true);
+        assert_eq!(gate.plan(frame(4), true, [true; 2], crossed),
+            ([true, false], [true; 2]));
+        // The visible side is chosen on its own when the other is clipped.
+        let key = (Id::unique("visible"), KeyOp::Action(OverlayAction::Char('v')));
+        assert_eq!(unique_targets([None, Some(key)])[1].map(|(id, _)| id), Some(key.0));
+    }
+
+    #[test]
+    fn m42m_trigger_stable_latest_contact_and_later_edge_still_work() {
+        let frame = |n| (ViewportId::ROOT, n);
+        let left = client::TouchpadFinger { down: true, x: 0.2, y: 0.5, click: false };
+        let right = client::TouchpadFinger { x: 0.8, ..left };
+        let moved = client::TouchpadFinger { x: 0.4, ..left };
+        let mut gate = TriggerClick::default();
+        gate.observe([left, right], true);
+        assert_eq!(gate.plan(frame(1), true, [true; 2], [left, right]),
+            ([true; 2], [true; 2]));
+        // One changed sample (even with an identical second observation)
+        // has one usable coordinate in this batch, not a cross-cap ambiguity.
+        gate.observe([moved, right], true);
+        gate.observe([moved, right], true);
+        assert_eq!(gate.plan(frame(2), true, [true; 2], [moved, right]),
+            ([true; 2], [true; 2]));
+        gate.observe([left, right], true);
+        gate.observe([moved, right], true);
+        gate.observe([left, right], true);
+        assert_eq!(gate.plan(frame(3), true, [true; 2], [left, right]),
+            ([false, true], [true; 2]), "move out and back is still ambiguous");
+        gate.observe([left, right], true);
+        gate.observe([moved, right], true);
+        assert_eq!(gate.plan(frame(4), true, [false; 2], [moved, right]),
+            ([false; 2], [false; 2]), "an idle frame drains the movement fence");
+        assert_eq!(gate.plan(frame(5), true, [true; 2], [moved, right]),
+            ([true; 2], [true; 2]));
     }
 
     #[test]
