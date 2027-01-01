@@ -1692,6 +1692,88 @@ mod tests {
     }
 
     #[test]
+    fn w53_m44r_filtered_auto_and_output_replacement_publish_only_current_view() {
+        let now = Instant::now();
+        let scope = Scope::new(1, 2, 3, 4).unwrap();
+        let old_target = Target {
+            source: (1280, 720), destination: (1920, 1080), ..target()
+        };
+        let (old, commands) = synthetic_worker(scope, 5, old_target, now);
+        old.shared.gate.lock().unwrap().version = 3;
+        let mut c = Controller {
+            scope: Some(scope), worker: Some(old), generation: 5, ..Default::default()
+        };
+        c.expose_readback();
+        let proof = foreground_readback(scope, now).unwrap();
+        let full = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+        let source = Rect { width: 1280, height: 720, ..full };
+        let submit = |c: &mut Controller, mode, filter| {
+            let sent = c.request_selection(scope, mode, Some(filter), false, now, Some(proof));
+            let q = commands.try_recv().expect("changed selection sends a new command");
+            assert_eq!(sent, Ok(Submission::Sent(q.ticket)));
+            assert_eq!(readback_at(scope, now), Status::Pending { ticket: q.ticket, mode });
+            q
+        };
+        let q = submit(&mut c, Mode::Fit, Filter::Nearest);
+        let nearest = Receipt {
+            ticket: q.ticket, mode: q.mode, filter: FilterReceipt::decode(2, 2, 2),
+            source, destination: full, commit: 1,
+        };
+        let confirm = |c: &Controller, r| c.worker.as_ref().unwrap().shared
+            .gate.lock().unwrap().confirm(r, now);
+        assert!(confirm(&c, nearest));
+
+        let q = submit(&mut c, Mode::Fit, Filter::Linear);
+        let linear = Receipt {
+            ticket: q.ticket, filter: FilterReceipt::decode(1, 1, 1), commit: 2, ..nearest
+        };
+        assert!(!confirm(&c, nearest));
+        assert!(!confirm(&c, Receipt { filter: nearest.filter, ..linear }));
+        assert_eq!(readback_at(scope, now), Status::Pending { ticket: q.ticket, mode: q.mode });
+        assert!(confirm(&c, linear));
+
+        let q = submit(&mut c, Mode::Auto, Filter::Native);
+        let auto = Receipt {
+            ticket: q.ticket, mode: q.mode, filter: FilterReceipt::decode(0, 1, 0),
+            destination: Rect { x: 320, y: 180, ..source }, commit: 3, ..linear
+        };
+        assert!(!confirm(&c, linear));
+        assert!(!confirm(&c, Receipt { destination: full, ..auto }));
+        assert!(confirm(&c, auto));
+        assert_eq!(readback_at(scope, now), Status::Applied(auto));
+        let filter = auto.filter.unwrap();
+        assert_eq!((filter.requested, filter.configured, filter.sampled),
+            (Filter::Native, Some(Filter::Linear), None));
+
+        let (new, next) = synthetic_worker(scope, 6, Target {
+            epoch: 24, output: 8, source: (1280, 800), ..old_target
+        }, now);
+        new.shared.gate.lock().unwrap().version = 3;
+        c.worker = Some(new);
+        c.generation = 6;
+        c.expose_readback();
+        let current = foreground_readback(scope, now).unwrap();
+        assert!(matches!(readback_at(scope, now), Status::Ready(t) if current.owns_ticket(t)));
+        assert_eq!(c.request_selection(scope, Mode::Fill, Some(Filter::Nearest), false, now, Some(proof)),
+            Err(Blocked::NoCurrentProof));
+        assert!(next.try_recv().is_err());
+        let sent = c.request_selection(scope, Mode::Fill, Some(Filter::Nearest), false, now, Some(current));
+        let q = next.try_recv().unwrap();
+        assert_eq!(sent, Ok(Submission::Sent(q.ticket)));
+        let fill = Receipt {
+            ticket: q.ticket, mode: q.mode, source: Rect { y: 40, ..source },
+            destination: full, commit: 1, filter: FilterReceipt::decode(2, 2, 2),
+        };
+        assert!(!confirm(&c, auto));
+        assert!(!confirm(&c, Receipt { ticket: Ticket { output_generation: proof.output_generation, ..q.ticket }, ..fill }));
+        assert!(!confirm(&c, Receipt { destination: Rect { x: 960, width: 960, ..full }, ..fill }));
+        assert_eq!(readback_at(scope, now), Status::Pending { ticket: q.ticket, mode: q.mode });
+        assert!(confirm(&c, fill));
+        assert_eq!(readback_at(scope, now), Status::Applied(fill));
+        assert_eq!(readback_at(scope, now + ROOT_TTL), Status::ProviderUnavailable);
+    }
+
+    #[test]
     fn w52_scale_edit_and_frame_limit_readback_do_not_follow_the_same_output_replacement() {
         let now = Instant::now();
         let a = Scope::new(1, 2, 3, 4).unwrap();
