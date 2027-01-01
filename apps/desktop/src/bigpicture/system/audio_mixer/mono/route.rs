@@ -265,12 +265,30 @@ impl Graph {
         let mut hardware = BTreeSet::new();
         let mut players = BTreeSet::new();
         let mut running = BTreeSet::new();
-        let mut monitors = BTreeSet::new();
+        // A link may retain node numbers while a channel port has been
+        // removed or re-enumerated. Validate both ends against this graph,
+        // not only the node ids in the link. Count ids and births once so
+        // repeated branches through a shared filter remain bounded.
+        let mut ports = BTreeMap::new();
+        let mut object_counts = BTreeMap::new();
+        let mut birth_counts = BTreeMap::new();
         let mut complete = true;
         for row in &self.rows {
             let p = props(row);
-            if interface(row, "Port") && flag(&p["port.monitor"]) {
-                if let Some(port) = id(row) { monitors.insert(port); }
+            if let Some(object) = id(row) { *object_counts.entry(object).or_insert(0usize) += 1; }
+            if let Some(birth) = serial(&p["object.serial"]) { *birth_counts.entry(birth).or_insert(0usize) += 1; }
+            if interface(row, "Port") {
+                let witness = || {
+                    let input = match p["port.direction"].as_str().or_else(|| row["info"]["direction"].as_str()) {
+                        Some("in" | "input") => true,
+                        Some("out" | "output") => false,
+                        _ => return None,
+                    };
+                    Some((integer(&p["node.id"])?, serial(&p["object.serial"])?, input, flag(&p["port.monitor"])))
+                };
+                if let Some(object) = id(row) {
+                    ports.entry(object).and_modify(|known| *known = None).or_insert_with(witness);
+                }
             }
             if !interface(row, "Node") { continue; }
             let player = p["media.class"] == "Stream/Output/Audio";
@@ -289,6 +307,16 @@ impl Graph {
                 if live { running.insert(node); }
             }
         }
+
+        // Return the monitor flag only for a uniquely identified current
+        // port owned by the endpoint in the link, with the proper direction.
+        let current_port = |port: &Value, node: Option<u32>, input: bool| -> Option<bool> {
+            let object = integer(port)?;
+            let (owner, birth, direction, monitor) = ports.get(&object).copied().flatten()?;
+            (node == Some(owner) && direction == input
+                && object_counts.get(&object) == Some(&1)
+                && birth_counts.get(&birth) == Some(&1)).then_some(monitor)
+        };
 
         let mut outputs: BTreeMap<u32, Vec<&Value>> = BTreeMap::new();
         for link in self.rows.iter().filter(|r| interface(r, "Link")) {
@@ -336,9 +364,8 @@ impl Graph {
             for &info in outputs.get(&node).into_iter().flatten() {
                 // A monitor tap/capture client is not an audible downstream
                 // route and cannot turn a terminal network sink into a relay.
-                if integer(&info["output-port-id"]).is_some_and(|port| monitors.contains(&port)) {
-                    continue;
-                }
+                let source = current_port(&info["output-port-id"], Some(node), false);
+                if source == Some(true) { continue; }
                 let sink = integer(&info["input-node-id"]);
                 let class = sink.and_then(|id| nodes.get(&id).copied().flatten())
                     .and_then(|r| props(r)["media.class"].as_str());
@@ -346,7 +373,8 @@ impl Graph {
                     continue;
                 }
                 has_playback_edge = true;
-                if !matches!(info["state"].as_str(), Some("active" | "paused")) {
+                if source.is_none() || current_port(&info["input-port-id"], sink, true).is_none()
+                    || !matches!(info["state"].as_str(), Some("active" | "paused")) {
                     complete = false;
                 } else if sink == Some(inlet.id) {
                     continue; // the unique, owned generation checked by pair/owned
@@ -1852,4 +1880,84 @@ mod tests {
         assert_eq!((fresh_plan.target.device_serial, fresh_plan.target.node.serial), (410, 510));
         assert_ne!(fresh_plan.inlet, plan.inlet);
     }
+    #[test]
+    fn m44g_playback_switch_checks_both_live_ports_before_confirming_rollback() {
+        let previous = "alsa_output.card.stereo";
+        let mut rows = graph_rows();
+        let plan = Plan::new(&graph(&rows, previous).unwrap(), "track-cutover").unwrap();
+        create(&mut rows, &plan);
+        rows.extend([
+            json!({"id":24,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{
+                "object.serial":240,"node.name":"left-right-player","media.class":"Stream/Output/Audio"}}}),
+            port(25,24,"FL","out"), port(26,24,"FR","out"),
+            json!({"id":27,"type":"PipeWire:Interface:Link","info":{"state":"active","output-node-id":24,
+                "output-port-id":25,"input-node-id":9,"input-port-id":11}}),
+            json!({"id":28,"type":"PipeWire:Interface:Link","info":{"state":"active","output-node-id":24,
+                "output-port-id":26,"input-node-id":9,"input-port-id":12}}),
+            json!({"id":29,"type":"PipeWire:Interface:Node","info":{"state":"idle","props":{
+                "object.serial":290,"node.name":"other-player","media.class":"Stream/Output/Audio"}}}),
+            port(30,29,"FR","out"),
+        ]);
+        let active = graph(&rows, &plan.inlet).unwrap();
+        let (inlet,outlet) = active.pair(&plan,44,&plan.target).unwrap();
+        let classify = |g:&Graph| plan.readback(Some(g),44,Some(&inlet),Some(&outlet));
+        assert_eq!(classify(&active), Readback::Confirmed);
+        let mut restore = RestoreAuthority::default();
+        restore.published();
+        assert_eq!(restore.release_target(&plan,&active,44,Some(&inlet),Some(&outlet)),Some(previous));
+        // During the channel switch, a link's retained node number alone cannot
+        // prove that its port still exists or belongs to that node/direction.
+        for (key, wrong) in [("input-port-id",999),("input-port-id",6),
+                              ("output-port-id",999),("output-port-id",30),
+                              ("output-port-id",11)] {
+            let mut torn = rows.clone();
+            torn.iter_mut().find(|r| id(r)==Some(28)).unwrap()["info"][key] = json!(wrong);
+            for reverse in [false,true] {
+                if reverse { torn.reverse(); }
+                let sample = graph(&torn,&plan.inlet).unwrap();
+                assert_eq!(restore.observe(classify(&sample)),Readback::Unavailable, "{key}={wrong}");
+                assert!(restore.release_target(&plan,&sample,44,Some(&inlet),Some(&outlet)).is_none());
+                let mut saw = true;
+                assert_eq!(plan.activation_readback(Some(&sample),44,Some(&inlet),Some(&outlet),&mut saw),Readback::Unavailable);
+            }
+        }
+        // Duplicate object birth/number and a borrowed monitor marker must
+        // neither prove the channel route nor hide a torn playback branch.
+        let mut ambiguous = rows.clone();
+        ambiguous.push(port(26,29,"FL","out"));
+        let mut reused_birth = rows.clone();
+        let mut reused = port(32,29,"FL","out");
+        reused["info"]["props"]["object.serial"] = json!(260);
+        reused_birth.push(reused);
+        let mut borrowed_monitor = rows.clone();
+        borrowed_monitor.iter_mut().find(|r| id(r)==Some(30)).unwrap()["info"]["props"]["port.monitor"] = json!(true);
+        borrowed_monitor.iter_mut().find(|r| id(r)==Some(28)).unwrap()["info"]["output-port-id"] = json!(30);
+        for torn in [ambiguous,reused_birth,borrowed_monitor] {
+            let sample = graph(&torn,&plan.inlet).unwrap();
+            assert_eq!(restore.observe(classify(&sample)),Readback::Unavailable);
+            assert!(restore.release_target(&plan,&sample,44,Some(&inlet),Some(&outlet)).is_none());
+        }
+        // A current re-enumeration of a new FR output is allowed; no stale
+        // generation can authorize rollback to a removed or changed default.
+        let mut newer = rows.clone();
+        newer.retain(|r| id(r)!=Some(26));
+        newer.push(port(31,24,"FR","out"));
+        newer.iter_mut().find(|r| id(r)==Some(28)).unwrap()["info"]["output-port-id"] = json!(31);
+        let recovered = graph(&newer,&plan.inlet).unwrap();
+        assert_eq!(restore.observe(classify(&recovered)),Readback::Confirmed);
+        assert_eq!(restore.release_target(&plan,&recovered,44,Some(&inlet),Some(&outlet)),Some(previous));
+        let mut removed = newer.clone();
+        removed.retain(|r| id(r)!=Some(5));
+        assert_eq!(restore.observe(classify(&graph(&removed,&plan.inlet).unwrap())),Readback::Revoked);
+        assert!(restore.release_target(&plan,&recovered,44,Some(&inlet),Some(&outlet)).is_none());
+        let mut hot_switch = RestoreAuthority::default();
+        hot_switch.published();
+        let foreign = "alsa_output.usb-new";
+        let mut switched = newer.clone();
+        switched[2]["metadata"][0]["value"]["name"] = json!(foreign);
+        let split = Graph::sample(&serde_json::to_vec(&switched).unwrap(),7,&plan.inlet).unwrap();
+        assert_eq!(hot_switch.observe(classify(&split)),Readback::Revoked);
+        assert!(hot_switch.release_target(&plan,&recovered,44,Some(&inlet),Some(&outlet)).is_none());
+    }
+
 }
