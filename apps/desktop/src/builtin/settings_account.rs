@@ -38,6 +38,24 @@ struct FamilyLibrarySearchFocus {
     composing: bool,
 }
 
+// A scoped child gives the actual widget a persistent interaction ID; a
+// label or a parent built from the current list position cannot do that.
+fn family_member_row(scope: egui::Id, m: &model::FamilyMember) -> egui::Id {
+    scope.with(("member", m.steam_id, m.role.to_steam(), m.joined))
+}
+
+fn family_invited_row(scope: egui::Id, member: SteamId, role: FamilyRole) -> egui::Id {
+    scope.with(("outgoing", member, role.to_steam()))
+}
+
+fn family_row_button(
+    ui: &mut Ui, t: &Theme, id: egui::Id, icon: Option<&str>, label: &str, kind: w::Kind,
+) -> egui::Response {
+    ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
+        w::button(ui, t, icon, label, kind, w::Size::Sm)
+    }).inner
+}
+
 fn family_search_focus_key() -> egui::Id { egui::Id::unique("bp_family_library_search_focus") }
 
 fn family_text_editing_key() -> egui::Id { egui::Id::unique("bp_family_text_editing") }
@@ -182,6 +200,9 @@ pub struct AccountPages {
     family_invite_role: FamilyRole,
     family_confirm: Option<FamilyConfirm>,
     family_confirm_fresh: bool,
+    family_confirm_origin: Option<egui::Id>,
+    family_return_focus: Option<egui::Id>,
+    family_row_epoch: u64,
     family_busy: bool,
     family_owner: SteamId,
     family_visit: Option<NativeFamilyVisit>,
@@ -214,6 +235,9 @@ impl Default for AccountPages {
             family_invite_role: FamilyRole::Adult,
             family_confirm: None,
             family_confirm_fresh: false,
+            family_confirm_origin: None,
+            family_return_focus: None,
+            family_row_epoch: 0,
             family_busy: false,
             family_owner: 0,
             family_visit: None,
@@ -323,8 +347,10 @@ fn current_family_status(state: &client::State, status: &model::FamilyStatus) ->
         (Some(group), Some(now)) => client::family::family_guard_scope(state).is_some()
             && group.id == now.id && group.invites == now.invites
             && group.members.len() == now.members.len()
-            && group.members.iter().zip(&now.members).all(|(a,b)|
-                (a.steam_id, a.role, a.joined) == (b.steam_id, b.role, b.joined)),
+            // Both rosters have already passed the unique-member check.
+            // A permutation is not a revocation; role/rejoin still is.
+            && group.members.iter().all(|a| now.members.iter().any(|b|
+                (a.steam_id, a.role, a.joined) == (b.steam_id, b.role, b.joined))),
         _ => false,
     }
 }
@@ -743,6 +769,8 @@ impl AccountPages {
         self.retire_family_library_search();
         self.family_confirm = None;
         self.family_confirm_fresh = false;
+        self.family_confirm_origin = None;
+        self.family_return_focus = None;
         self.family_invite_open = false;
         self.family_invite_query.clear();
         self.family_invite_role = FamilyRole::Adult;
@@ -754,6 +782,7 @@ impl AccountPages {
     /// Re-entering from the BP back stack must not replay an old draft or
     /// destructive confirmation. Do not cancel or resubmit a live operation.
     pub(super) fn enter_family_management(&mut self) {
+        self.family_row_epoch = self.family_row_epoch.wrapping_add(1);
         self.discard_family_edits();
         self.family_entry_focus = true;
         self.family_status_focus = None;
@@ -803,6 +832,29 @@ impl AccountPages {
     fn open_family_confirm(&mut self, confirm: FamilyConfirm) {
         self.family_confirm = Some(confirm);
         self.family_confirm_fresh = true;
+        self.family_confirm_origin = None;
+    }
+
+    fn open_family_row_confirm(&mut self, confirm: FamilyConfirm, origin: egui::Id) {
+        self.open_family_confirm(confirm);
+        self.family_confirm_origin = Some(origin);
+    }
+
+    fn family_action_scope(&self, embedded: bool, group: u64, role: FamilyRole) -> egui::Id {
+        egui::Id::unique(("family-roster-action", embedded, self.family_owner, self.family_row_epoch, group, role.to_steam()))
+    }
+
+    fn family_row_click(&self, ui: &Ui, button: &egui::Response) -> bool {
+        let Some(opener) = self.family_return_focus else { return button.clicked() };
+        // The cancel frame belongs to the modal. The next paint may return
+        // focus only to its exact, fully visible opener, and is not an action.
+        if button.id == opener && button.enabled() && ui.clip_rect().contains_rect(button.rect)
+            && ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused)
+                && i.viewport().minimized != Some(true))
+        {
+            button.request_focus();
+        }
+        false
     }
 
     fn sync_family_visit(&mut self, state: &client::State) {
@@ -830,6 +882,7 @@ impl AccountPages {
     }
 
     fn invalidate_family(&mut self) {
+        self.family_row_epoch = self.family_row_epoch.wrapping_add(1);
         self.discard_family_edits();
         self.family_busy = false;
         self.family_fresh = false;
@@ -906,6 +959,7 @@ impl AccountPages {
             return;
         }
         if matches!(event, Event::FamilyAction(Ok(FamilyActionDone::Left | FamilyActionDone::Deleted))) {
+            self.family_row_epoch = self.family_row_epoch.wrapping_add(1);
             self.family_cache = None;
             self.family_fresh = false;
             self.discard_family_edits();
@@ -925,6 +979,13 @@ impl AccountPages {
                 self.discard_family_edits();
                 self.family_fresh = false;
                 if let Ok(status) = result {
+                    let scope = |s: &model::FamilyStatus| s.family.as_ref().and_then(|f|
+                        f.members.iter().find(|m| m.steam_id == me).map(|m| (f.id, m.role, m.joined)));
+                    if self.family_cache.as_deref().and_then(scope) != scope(status) {
+                        // Do not let a later promotion or same-ID rejoin bring
+                        // back an action focused under an earlier authority.
+                        self.family_row_epoch = self.family_row_epoch.wrapping_add(1);
+                    }
                     if self.family_cache.as_ref().and_then(|s| s.family.as_ref()).map(|f| f.id)
                         != status.family.as_ref().map(|f| f.id)
                     {
@@ -1039,6 +1100,8 @@ impl AccountPages {
         if cancelled || !live {
             self.family_confirm = None;
             self.family_confirm_fresh = false;
+            let origin = self.family_confirm_origin.take();
+            self.family_return_focus = if cancelled && live { origin } else { None };
             return None;
         }
         if !confirmed {
@@ -1046,6 +1109,7 @@ impl AccountPages {
         }
         self.family_confirm = None;
         self.family_confirm_fresh = false;
+        self.family_confirm_origin = None;
         self.family_busy = true;
         Some(match confirm {
             FamilyConfirm::Leave { family_id, .. } => Command::RemoveFromFamily { family_id, steam_id: me, language: language() },
@@ -1271,7 +1335,9 @@ impl AccountPages {
                 d.remove::<(egui::Id, u64, bool)>(family_search_focus_key());
             });
         }
+        let restoring_row_focus = self.family_return_focus.is_some();
         self.draw_family_page(ui, t, ctx, embedded, has_header);
+        if restoring_row_focus { self.family_return_focus = None; }
         self.finish_family_library_search(ui, embedded);
         if embedded {
             let open = self.family_owns_dialog();
@@ -1352,6 +1418,8 @@ impl AccountPages {
             if !status.invites.is_empty() {
                 section(ui, t, t!("Pending invitations"));
                 for inv in &status.invites {
+                    let row = self.family_action_scope(embedded, inv.family_id, status.role)
+                        .with(("incoming", inv.inviter, inv.role.to_steam()));
                     let p = ctx.state.persona(inv.inviter);
                     let inviter_name = if p.display_name().is_empty() { inv.inviter.to_string() } else { p.display_name() };
                     w::panel(t).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
@@ -1375,15 +1443,19 @@ impl AccountPages {
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.add_enabled_ui(editable && !self.family_busy, |ui| {
-                                    if can_accept_invite(inv) && w::button(ui, t, Some(icons::CHECK), t!("Accept"), w::Kind::Primary, w::Size::Sm).clicked() {
-                                        self.family_busy = true;
-                                        ctx.send(Command::JoinFamily { family_id: inv.family_id, language: language() });
+                                    if can_accept_invite(inv) {
+                                        let accept = family_row_button(ui, t, row.with("accept"), Some(icons::CHECK), t!("Accept"), w::Kind::Primary);
+                                        if self.family_row_click(ui, &accept) {
+                                            self.family_busy = true;
+                                            ctx.send(Command::JoinFamily { family_id: inv.family_id, language: language() });
+                                        }
                                     }
-                                    if w::button(ui, t, Some(icons::X), t!("Decline"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                                        self.open_family_confirm(FamilyConfirm::DeclineInvite {
+                                    let decline = family_row_button(ui, t, row.with("decline"), Some(icons::X), t!("Decline"), w::Kind::Ghost);
+                                    if self.family_row_click(ui, &decline) {
+                                        self.open_family_row_confirm(FamilyConfirm::DeclineInvite {
                                             family_id: inv.family_id,
                                             inviter_name: inviter_name.clone(),
-                                        });
+                                        }, decline.id);
                                     }
                                 });
                             });
@@ -1492,7 +1564,9 @@ impl AccountPages {
 
         section(ui, t, t!("Members"));
         if embedded { wrapped(ui, w::text(t!("Current member roles are read-only here."), 12.5, t.text_dim)); }
+        let family_scope = self.family_action_scope(embedded, family.id, status.role);
         for m in &family.members {
+            let row = family_member_row(family_scope, m);
             let p = ctx.state.persona(m.steam_id);
             let name = if p.display_name().is_empty() { m.steam_id.to_string() } else { p.display_name() };
             w::panel(t).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
@@ -1526,16 +1600,18 @@ impl AccountPages {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if is_adult && m.steam_id != me && m.steam_id != 0 {
                             ui.add_enabled_ui(editable && !self.family_busy, |ui| {
-                                if w::button(ui, t, Some(icons::TRASH), t!("Remove"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                                    self.open_family_confirm(FamilyConfirm::RemoveMember {
+                                let remove = family_row_button(ui, t, row.with("remove"), Some(icons::TRASH), t!("Remove"), w::Kind::Ghost);
+                                if self.family_row_click(ui, &remove) {
+                                    self.open_family_row_confirm(FamilyConfirm::RemoveMember {
                                         family_id: family.id,
                                         steam_id: m.steam_id,
                                         name: name.clone(),
-                                    });
+                                    }, remove.id);
                                 }
                             });
                         }
-                        if w::button(ui, t, None, t!("Profile"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                        let profile = family_row_button(ui, t, row.with("profile"), None, t!("Profile"), w::Kind::Ghost);
+                        if self.family_row_click(ui, &profile) {
                             ctx.navigate("profile", Some(m.steam_id.to_string()));
                         }
                     });
@@ -1546,6 +1622,7 @@ impl AccountPages {
         if !family.invites.is_empty() {
             section(ui, t, t!("Invited"));
             for (id, role) in &family.invites {
+                let row = family_invited_row(family_scope, *id, *role);
                 let p = ctx.state.persona(*id);
                 let name = if p.display_name().is_empty() { id.to_string() } else { p.display_name() };
                 w::panel(t).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -1569,14 +1646,16 @@ impl AccountPages {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.add_enabled_ui(editable && !self.family_busy, |ui| {
-                                    if w::button(ui, t, Some(icons::X), t!("Cancel invite"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                                        self.open_family_confirm(FamilyConfirm::CancelInvite {
+                                    let cancel = family_row_button(ui, t, row.with("cancel"), Some(icons::X), t!("Cancel invite"), w::Kind::Ghost);
+                                    if self.family_row_click(ui, &cancel) {
+                                        self.open_family_row_confirm(FamilyConfirm::CancelInvite {
                                             family_id: family.id,
                                             steam_id: *id,
                                             name: name.clone(),
-                                        });
+                                        }, cancel.id);
                                     }
-                                    if w::button(ui, t, Some(icons::REFRESH), t!("Resend"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                    let resend = family_row_button(ui, t, row.with("resend"), Some(icons::REFRESH), t!("Resend"), w::Kind::Secondary);
+                                    if self.family_row_click(ui, &resend) {
                                         self.family_busy = true;
                                         ctx.send(Command::ResendFamilyInvite { family_id: family.id, steam_id: *id });
                                     }
@@ -1950,6 +2029,123 @@ mod family_access_tests {
         assert!(!can_accept_invite(&inv));
         inv.awaiting_2fa = false;
         assert!(can_accept_invite(&inv));
+    }
+
+    #[test]
+    fn m43b_family_stable_member_action_focus_at_large_text() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        ctx.set_zoom_factor(1.5);
+        let theme = Theme::default();
+        let mut page = AccountPages { family_owner: 7, ..Default::default() };
+        let scope = page.family_action_scope(true, 11, FamilyRole::Adult);
+        let a = model::FamilyMember { steam_id: 9, role: FamilyRole::Child, joined: 15, cooldown: 0 };
+        let b = model::FamilyMember { steam_id: 8, role: FamilyRole::Child, joined: 15, cooldown: 0 };
+        let pending_b = family_invited_row(scope, b.steam_id, b.role);
+        let a_row = family_member_row(scope, &a);
+        let b_row = family_member_row(scope, &b);
+        let mut paint = |page: &AccountPages, rows: &[egui::Id], request, confirm| {
+            let events = if confirm { vec![egui::Event::Key {
+                key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }] } else { Vec::new() };
+            let mut painted = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(740.0, 510.0))),
+                events,
+                focused: true,
+                ..Default::default()
+            }, |ui| {
+                for &row in rows {
+                    // Identical visible names and button labels are deliberate.
+                    ui.label("Fixture");
+                    let button = family_row_button(ui, &theme, row.with("profile"), None, "Profile", w::Kind::Ghost);
+                    if request == Some(row) { button.request_focus(); }
+                    let action = page.family_row_click(ui, &button);
+                    painted.push((row, button.id, button.has_focus(), button.rect, action));
+                }
+            });
+            textures.finish(&mut out);
+            painted
+        };
+        let before = paint(&page, &[a_row, pending_b], Some(a_row), false);
+        let after = paint(&page, &[b_row, a_row], None, false);
+        assert!((ctx.zoom_factor() - 1.5).abs() < f32::EPSILON);
+        assert_ne!(before[1].1, after[0].1, "pending action cannot follow a joined member");
+        assert_ne!(before[0].1, after[0].1, "a same-name neighbor must not inherit focus");
+        assert_eq!(before[0].1, after[1].1);
+        assert!(after[1].2 && !after[0].2);
+        assert!(after[1].3.top() > before[0].3.top(), "the selected control actually moved");
+
+        // The cancel return reclaims only the original action, after paint;
+        // stale Enter cannot activate either row on this return frame.
+        ctx.memory_mut(|m| m.request_focus(after[0].1));
+        page.family_return_focus = Some(after[1].1);
+        let returned = paint(&page, &[b_row, a_row], None, true);
+        assert!(returned.iter().all(|row| !row.4));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(after[1].1));
+        page.family_return_focus = None;
+
+        // Same numerical member ID after a membership or authorization change
+        // is a new interaction target. Do not wire it to the old response.
+        let rejoined = model::FamilyMember { joined: 25, ..a };
+        let rejoin = paint(&page, &[b_row, family_member_row(scope, &rejoined)], None, false);
+        assert_ne!(after[1].1, rejoin[1].1);
+        assert!(!rejoin[1].2);
+        assert_ne!(scope, page.family_action_scope(true, 11, FamilyRole::Child));
+    }
+
+    #[test]
+    fn m43b_family_cancel_returns_only_for_current_roster_and_not_after_reload() {
+        let mut state = live();
+        let mut page = AccountPages::default();
+        let mut status = group(FamilyRole::Adult);
+        status.family.as_mut().unwrap().members.push(model::FamilyMember {
+            steam_id: 9, role: FamilyRole::Child, joined: 15, ..Default::default()
+        });
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status.clone()) });
+        let scope = page.family_action_scope(true, 11, FamilyRole::Adult);
+        let opener = egui::Id::unique("fixture-remove");
+        let confirm = || FamilyConfirm::RemoveMember { family_id: 11, steam_id: 9, name: "Fixture".into() };
+
+        // Simulate the accepted reducer roster reordered before the next visit
+        // draws: an order-only update still describes the exact selected member.
+        let mut reordered = status.clone();
+        reordered.family.as_mut().unwrap().members.reverse();
+        state.family = Some(Ok(reordered));
+        assert!(current_family_status(&state, &status));
+        page.open_family_row_confirm(confirm(), opener);
+        assert!(page.resolve_family_confirm(&state, true, true).is_none());
+        assert_eq!(page.family_return_focus, Some(opener));
+
+        page.family_return_focus = None;
+        page.open_family_row_confirm(confirm(), opener);
+        let mut rejoined = status.clone();
+        rejoined.family.as_mut().unwrap().members[1].joined = 25;
+        state.family = Some(Ok(rejoined));
+        assert!(page.resolve_family_confirm(&state, true, false).is_none());
+        assert!(page.family_confirm.is_none() && page.family_return_focus.is_none());
+
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status.clone()) });
+        page.open_family_row_confirm(confirm(), opener);
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Err("synthetic read failure".into()) });
+        assert!(page.family_confirm.is_none() && page.family_return_focus.is_none());
+        page.enter_family_management();
+        assert!(page.request_family(state.online()));
+        assert_ne!(page.family_action_scope(true, 11, FamilyRole::Adult), scope);
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status.clone()) });
+        assert!(page.family_fresh && page.family_confirm.is_none() && page.family_return_focus.is_none());
+
+        let adult_scope = page.family_action_scope(true, 11, FamilyRole::Adult);
+        page.open_family_row_confirm(confirm(), opener);
+        let mut demoted = status.clone();
+        demoted.role = FamilyRole::Child;
+        demoted.family.as_mut().unwrap().members[0].role = FamilyRole::Child;
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(demoted) });
+        assert!(page.resolve_family_confirm(&state, true, false).is_none());
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status) });
+        assert_ne!(page.family_action_scope(true, 11, FamilyRole::Adult), adult_scope);
     }
 
     #[test]
