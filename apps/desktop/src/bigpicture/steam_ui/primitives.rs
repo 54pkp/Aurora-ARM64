@@ -1408,12 +1408,12 @@ fn sp_tab_bar_impl(
     style: SpTabStyle,
 ) -> Option<usize> {
     let mut activated = None;
-    super::tab_band_paint::paint_tab_bar(
-        ui.painter(), rect, tabs, active_idx, family, scale, addon, style,
+    super::tab_band_paint::paint_tab_bar_in_viewport(
+        ui.painter(), rect, clip, tabs, active_idx, family, scale, addon, style,
         is_high_contrast_ctx(ui.ctx()),
         [SteamGlyph::from_press(Press::Lb, family), SteamGlyph::from_press(Press::Rb, family)],
-        |idx, hit_rect, _| {
-            let hit = focus.item(ui, tabs[idx].id, hit_rect, clip, Place::Page);
+        |idx, hit_rect, clipped| {
+            let hit = focus.item(ui, tabs[idx].id, hit_rect, clipped, Place::Page);
             if hit.activated {
                 activated = Some(idx);
             }
@@ -6927,6 +6927,81 @@ mod tests {
         );
         textures.finish(&mut out_bad);
         assert!(out_bad.shapes.is_empty());
+    }
+
+    #[test]
+    fn m42i_live_ribbon_masks_ink_and_pointer_but_keeps_logical_focus() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 720.0));
+        let band = Rect::from_min_size(pos2(20.0, 190.0), vec2(984.0, 60.0));
+        let id = Id::new("m42i-current-ribbon-tab");
+        let tabs = [SpTabItem {
+            id, label: "Lange \u{00dc}bersicht zur Spielesammlung",
+            count: Some(1234), unread_dot: true,
+        }];
+        for library in [false, true] {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            let mut time = 0.0;
+            let mut render = |clip, gamepad, events| {
+                let mut activation = None;
+                let mut logical = None;
+                let mut pointer = None;
+                time += 0.05;
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+                    },
+                    |ui| {
+                        focus.begin(ui, None, gamepad);
+                        activation = if library {
+                            sp_library_tab_bar(ui, &mut focus, band, clip, &tabs, 0,
+                                GlyphFamily::SteamDeck, 1.25)
+                        } else {
+                            sp_tab_bar(ui, &mut focus, band, clip, &tabs, 0,
+                                GlyphFamily::SteamDeck, 1.25)
+                        };
+                        logical = focus.focused().map(|(rect, _)| rect);
+                        pointer = ui.ctx().read_response(id).map(|r| r.interact_rect);
+                    },
+                );
+                textures.finish(&mut output);
+                (activation, logical, pointer, output.shapes)
+            };
+
+            let (_, logical, _, _) = render(screen, false, vec![]);
+            let logical = logical.expect("the actual live lane is registered");
+            let clip = Rect::from_min_max(pos2(logical.center().x, band.top()), band.max);
+            let (_, stable, pointer, ink) = render(clip, false, vec![]);
+            assert_eq!(stable, Some(logical));
+            assert_eq!(pointer, Some(logical.intersect(clip)));
+            assert!(ink.iter().any(|s| matches!(
+                &s.shape, egui::Shape::Rect(r)
+                    if r.fill == SpPalette::FOCUS_BG && s.clip_rect == clip
+                        && r.rect.left() == logical.left() && r.rect.right() == logical.right()
+            )));
+
+            let pointer_event = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let inside = logical.intersect(clip).center();
+            let outside = pos2((logical.left() + clip.left()) * 0.5, inside.y);
+            for (pos, expected) in [(outside, None), (inside, Some(0))] {
+                let (down, _, _, _) = render(clip, false,
+                    vec![egui::Event::PointerMoved(pos), pointer_event(pos, true)]);
+                assert_eq!(down, None);
+                let (up, _, _, _) = render(clip, false, vec![pointer_event(pos, false)]);
+                assert_eq!(up, expected);
+            }
+
+            let offscreen = band.translate(vec2(0.0, 2.0 * band.height()));
+            let (activation, stable, _, ink) = render(offscreen, true, vec![]);
+            assert_eq!(activation, Some(0), "a deliberate gamepad press is independent of pointer clip");
+            assert_eq!(stable, Some(logical));
+            assert!(ink.is_empty(), "a fully masked ribbon must emit no artwork");
+        }
     }
 
     #[test]
