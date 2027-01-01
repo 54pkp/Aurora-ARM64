@@ -284,16 +284,17 @@ impl Visit {
             self.focus_anchor == Some(anchor)
                 && self.anchor_current(anchor)
                 && (detail_back || self.only_store_authority_changed(&owner, query, edit_epoch, arrival))
-                && matches!(
+                && (matches!(
                     anchor,
                     FocusAnchor::Row(RowKey { source: Source::Library, .. })
                         | FocusAnchor::Shortcut(_)
                         | FocusAnchor::Friend { .. }
-                )
+                ) || (detail_back
+                    && matches!(anchor, FocusAnchor::Row(RowKey { source: Source::Hidden, .. }))))
         });
         let (changed, returned) = self.sync(owner, query, edit_epoch, arrival, back);
         let local = local.and_then(|anchor| match anchor {
-            FocusAnchor::Row(key) => Some(FocusAnchor::Row(self.key(Source::Library, key.app))),
+            FocusAnchor::Row(key) => Some(FocusAnchor::Row(self.key(key.source, key.app))),
             FocusAnchor::Shortcut(key) => self.shortcut_key(key.key).map(FocusAnchor::Shortcut),
             FocusAnchor::Friend { key, slot } => self.friend_key(key.steam_id)
                 .map(|key| FocusAnchor::Friend { key, slot }),
@@ -1085,6 +1086,69 @@ mod tests {
                 change.can_read_store(),
             );
         }
+    }
+
+
+    #[test]
+    fn hidden_detail_rekey_is_only_a_hint_and_needs_current_same_source_membership() {
+        let prior = Owner { country: None, ..owner(7, "english") };
+        let next = Owner { country: Some("US".into()), ..prior.clone() };
+        let mut view = Visit::default();
+        view.sync_session((1, 2));
+        view.sync(prior.clone(), "Fixture", 11, 1, false);
+        view.scope = Scope::Hidden;
+        view.set_hidden_matches([42]);
+        let old = view.key(Source::Hidden, 42);
+        view.remember_focus(FocusAnchor::Row(old));
+
+        for (new_owner, text, epoch, back, direct, current_session) in [
+            (next.clone(), "Fixture", 11, true, true, false),
+            (next.clone(), "Fixture", 12, true, true, true),
+            (next.clone(), "Other", 11, true, true, true),
+            (next.clone(), "Fixture", 11, false, true, true),
+            (next.clone(), "Fixture", 11, true, false, true),
+            (Owner { language: "french", ..next.clone() }, "Fixture", 11, true, true, true),
+            (Owner { account: 8, ..next.clone() }, "Fixture", 11, true, true, true),
+        ] {
+            let mut visit = view.clone();
+            if !current_session { visit.sync_session((1, 3)); }
+            assert!(visit.sync_local(new_owner, text, epoch, 2, back, Some(FocusAnchor::Row(old)), direct).2.is_none());
+        }
+
+        // Even a same-visit authority change is not a direct Hidden detail Back.
+        assert!(view.clone().sync_local(next.clone(), "Fixture", 11, 1, false,
+            Some(FocusAnchor::Row(old)), false).2.is_none());
+        let mut no_prior_proof = view.clone();
+        no_prior_proof.set_hidden_matches([]);
+        assert!(no_prior_proof.sync_local(next.clone(), "Fixture", 11, 2, true,
+            Some(FocusAnchor::Row(old)), true).2.is_none());
+        let mut known = view.clone();
+        known.sync(Owner { country: Some("CN".into()), ..prior }, "Fixture", 11, 1, false);
+        known.set_hidden_matches([42]);
+        let known_key = known.key(Source::Hidden, 42);
+        known.remember_focus(FocusAnchor::Row(known_key));
+        assert!(known.sync_local(next.clone(), "Fixture", 11, 2, true,
+            Some(FocusAnchor::Row(known_key)), true).2.is_none());
+
+        let (changed, back, hint) = view.sync_local(next.clone(), "Fixture", 11, 2, true,
+            Some(FocusAnchor::Row(old)), true);
+        let current = view.key(Source::Hidden, 42);
+        let anchor = FocusAnchor::Row(current);
+        assert_eq!((changed, back, hint), (true, true, Some(anchor)));
+        assert_ne!(current, old);
+        assert!(!view.current(old, &next, "Fixture", 11));
+        assert!(!view.current(current, &next, "Fixture", 11));
+        let store = FocusAnchor::Row(view.key(Source::Store, 42));
+        let mut other_source = view.clone();
+        other_source.scope = Scope::Friends;
+        let friend = FocusAnchor::Friend { key: other_source.friend_key(42).unwrap(), slot: 0 };
+        assert_eq!(view.resolve_editor_result(EditorResult::App(Source::Hidden, 42), [store, friend]), None);
+        view.set_hidden_matches([43]);
+        assert!(!view.current(current, &next, "Fixture", 11));
+        view.set_hidden_matches([42, 43]);
+        assert!(view.current(current, &next, "Fixture", 11));
+        assert_eq!(view.reconcile_focus(Some(anchor), false), None);
+        assert_eq!(view.focus_anchor(), Some(anchor));
     }
 
     #[test]
