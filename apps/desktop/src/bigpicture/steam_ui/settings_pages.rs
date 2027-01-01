@@ -13149,13 +13149,41 @@ mod columns {
         }
 
         fn restore_row(&mut self) {
+            self.restore_row_at(0.0);
+        }
+
+        fn restore_row_at(&mut self, pos: f32) {
             let row = self.text_row();
             self.bp.focus.current = Some(row);
             self.bp.settings.last_focus = Some(row);
             self.bp.settings.rows_paused = None;
             let scroll = self.bp.scroller("rows");
-            scroll.pos = 0.0;
-            scroll.target = 0.0;
+            scroll.pos = pos;
+            scroll.target = pos;
+        }
+
+        // Measure navigation to this real row before restoring it. Native Accessibility
+        // places the text slider after the reader; scroll zero is not a saved row
+        // position. Use a separate Context so neither a paint receipt nor a draft can
+        // warm the frame under test. Carry only the resulting vertical scroll offset.
+        fn text_row_landing(lang: i18n::Lang, mode: FixtureViewMode, shown: u8) -> f32 {
+            let mut visit = Self::new(ACCESSIBILITY, lang);
+            visit.restore_row();
+            let initial = visit.frame(mode, shown, None, true, None, 0.0, None, vec![]);
+            assert_eq!(initial.focus, Some(visit.text_row()));
+            let (card, track, clip, _) = initial.control.expect("real Accessibility text row at scroll zero");
+            assert!(card.contains_rect(track) && clip.is_positive());
+            assert!(clip.left() <= track.left() && track.right() <= clip.right(),
+                "a vertical reveal cannot fix a horizontally cropped track");
+            assert!(!initial.painted_step);
+            if !clip.contains_rect(track) {
+                assert!(!initial.footer.is_some_and(|(left, right)| left || right),
+                    "the offscreen track must not advertise a step");
+                assert!(initial.target > 0.0, "the native scroller must reveal the restored text row");
+            }
+            // Instant menus snap the production scroller after the row was painted.
+            assert_eq!(visit.bp.scroller("rows").pos, initial.target);
+            initial.target
         }
 
         fn frame(&mut self, mode: FixtureViewMode, saved: u8, draft: Option<(u64, u8, u8)>,
@@ -13430,11 +13458,13 @@ mod columns {
                 .flat_map(|lang| [FixtureViewMode::Auto { restore: 1.0 }, FixtureViewMode::Manual(1.25)]
                     .map(|mode| (lang, mode)))
             {
+                let cases = [(150, 100), (100, 150)].map(|(saved, shown)|
+                    (saved, shown, ScaleFixture::text_row_landing(lang, mode, shown)));
                 let mut fixture = ScaleFixture::new(ACCESSIBILITY, lang);
                 let visit = fixture.bp.page_focus_epoch;
                 let row = fixture.text_row();
-                for (saved, shown) in [(150, 100), (100, 150)] {
-                    fixture.restore_row();
+                for (saved, shown, landed) in cases {
+                    fixture.restore_row_at(landed);
                     let preview = fixture.frame(mode, saved, Some((visit, saved, shown)), true, None, 0.0, None, vec![]);
                     assert_eq!(preview.focus, Some(row));
                     let draft = preview.readback.expect("draw_columns did not paint the preview");
@@ -13446,7 +13476,7 @@ mod columns {
 
                     // Substitute synthetic saved readback, not an app command
                     // or a user/profile write. This also retires the matching draft.
-                    fixture.restore_row();
+                    fixture.restore_row_at(landed);
                     let readback = fixture.frame(mode, shown, None, true, None, 0.0, None, vec![]);
                     assert_eq!(readback.readback, Some((shown, draft.1, draft.2, false)));
                     assert_eq!(readback.focus, Some(row));
@@ -13479,13 +13509,14 @@ mod columns {
     fn m29zi_text_scale_reveal_uses_actual_track_on_restored_focus() {
         m29zi_isolated_settings_fixture("track", || {
             let mode = FixtureViewMode::Manual(1.25);
+            let landed = ScaleFixture::text_row_landing(i18n::Lang::French, mode, 150);
             let mut fixture = ScaleFixture::new(ACCESSIBILITY, i18n::Lang::French);
             let row = fixture.text_row();
-            fixture.restore_row();
+            fixture.restore_row_at(landed);
             let full = fixture.frame(mode, 150, None, true, None, 0.0, None, vec![]);
             let (card, track, original_clip, u) = full.control.expect("the real text scale track");
             assert!(original_clip.contains_rect(track));
-            fixture.restore_row();
+            fixture.restore_row_at(landed);
             // Narrow the actual Settings viewport and intersect the Ui clip,
             // leaving 55 rendered units from the start of the taller text card.
             fixture.view.max.y = card.top() + 76.0 * u;
@@ -13496,6 +13527,9 @@ mod columns {
             assert_eq!(first.focus, Some(row));
             assert_eq!(first.footer, Some((false, false)));
             assert!(first.target > 0.0);
+            let (_, clipped_track, aperture, _) = first.control.expect("painted but cropped track");
+            assert!(aperture.intersects(clipped_track) && !aperture.contains_rect(clipped_track));
+            assert!(first.target > landed, "revealing the cropped track must advance from the saved row");
             let settled = fixture.frame(mode, 150, None, true, None, 0.0, Some(short), vec![]);
             let (_, visible_track, effective_clip, _) = settled.control.unwrap();
             assert!(effective_clip.contains_rect(visible_track));
@@ -13512,7 +13546,7 @@ mod columns {
             let paused = fixture.frame(mode, 150, None, true, None, 0.0, Some(short), vec![]);
             assert_eq!(paused.target, 1.0, "same-row follow remains paused after manual input");
 
-            fixture.restore_row();
+            fixture.restore_row_at(landed);
             let tiny = Rect::from_min_max(short.min, pos2(short.right(), short.top() + 12.0 * u));
             let pointer = pos2(short.center().x, tiny.center().y);
             let click = |pressed| egui::Event::PointerButton { pos: pointer,
