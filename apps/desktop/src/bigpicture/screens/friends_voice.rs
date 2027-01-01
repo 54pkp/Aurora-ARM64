@@ -7977,6 +7977,9 @@ mod tests {
     #[test]
     fn m42b_direct_hotplug_retires_mic_review_but_fresh_device_selection_is_not_a_grant() {
         let (mut state, session, call, view) = w40_mic_state(CallTarget::Friend(9));
+        // Voice publications are admitted only for a signed-in, non-demo session.
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "synthetic".into();
         state.voice_settings.readback.capture = Some((call, 7));
         let action = Confirm::Microphone(call, 7);
         let original = Pending { view, session, action, visit: 1, armed_frame: 1, seen_frame: 2,
@@ -7986,10 +7989,16 @@ mod tests {
         let mut devices = state.voice_devices.clone().unwrap();
         devices.0 = vec![AudioDevice { id: "new".into(), name: "Same name".into() }];
         state.apply(&client::Event::Voice(model::voice::VoiceEvent::Devices { inputs: devices.0, outputs: devices.1 }));
+        assert!(matches!(state.voice_devices.as_ref().map(|(inputs, _)| inputs.as_slice()),
+            Some([device]) if device.id == "new" && device.name == "Same name"));
+        // Devices can arrive first: the old capture ticket must already be unusable.
+        assert_eq!(state.voice_settings.readback.inventory_revision, Some(5));
+        assert!(!confirm_allowed(&state, action, |_| false));
         let mut updated = state.voice_settings.clone();
         updated.readback.inventory_revision = Some(6);
         updated.readback.revision = 6;
         state.apply(&client::Event::Voice(model::voice::VoiceEvent::Settings(updated)));
+        assert_eq!(state.voice_settings.readback.inventory_revision, Some(6));
         assert!(!original.microphone_current(&state));
         assert!(!confirm_allowed(&state, action, |_| false));
         // Back dismisses the retired review once, without a route command. Restored
