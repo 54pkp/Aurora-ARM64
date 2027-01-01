@@ -263,6 +263,7 @@ fn rebase_rail_scroll(
 
 /// CSS rail shared by every live category count. Full natural item widths are
 /// retained; only the center rail scrolls, not the fixed bumper badges.
+/// Registers each tab once in order before painting the final reported focus.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_library_rail(
     p: &Painter, origin: Pos2, s: f32, tabs: &[RailTab<'_>], active: usize,
@@ -389,17 +390,32 @@ pub(crate) fn paint_library_rail(
         retire_motion();
         target
     };
-    let mut x = if max_scroll == 0.0 {
+    let start_x = if max_scroll == 0.0 {
         (cx - total * 0.5).clamp(shown_left, (shown_right - total).max(shown_left))
     } else {
         shown_left - scroll
     };
     let cy = origin.y + 69.0 * s;
+    let pill_at = |x, item_w| Rect::from_min_size(pos2(x, cy - 17.0*s), vec2(item_w, 34.0*s));
+    // Registration can move focus (for example a pointer release on a later
+    // label). Preserve its order and exact hit geometry, then paint only the
+    // last focus reported; an earlier result may have been superseded.
+    let mut focused_item = None;
+    let mut x = start_x;
+    for (i, (_, _, _, _, item_w)) in labels.iter().enumerate() {
+        let pill = pill_at(x, *item_w);
+        let hit = Rect::from_center_size(pill.center(), vec2(*item_w, 44.0*s));
+        if register_focus(i, hit, rail_clip) {
+            focused_item = Some(i);
+        }
+        x += *item_w + gap;
+    }
+
+    let mut x = start_x;
     let painter = p.with_clip_rect(rail_clip);
     for (i, (label, count, label_w, _count_w, item_w)) in labels.into_iter().enumerate() {
-        let pill = Rect::from_min_size(pos2(x, cy - 17.0*s), vec2(item_w, 34.0*s));
-        let hit = Rect::from_center_size(pill.center(), vec2(item_w, 44.0*s));
-        let focused = register_focus(i, hit, rail_clip);
+        let pill = pill_at(x, item_w);
+        let focused = focused_item == Some(i);
         let selected = i == active;
         let ink = if focused { Color32::from_rgb(35,38,46) }
             else if selected { Color32::WHITE } else { Color32::from_rgb(220,222,223) };
@@ -1911,6 +1927,91 @@ mod tests {
     }
 
     #[test]
+    fn m44a_library_rail_paints_only_final_focus_after_pointer_release() {
+        use super::super::super::focus::{Dir, Focus, Place};
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let tabs = [
+            RailTab { category: RecentRailCategory::Installed, label: "Installed", count: Some(7) },
+            RailTab { category: RecentRailCategory::Favorites, label: "Favorites", count: Some(3) },
+        ];
+        let ids = [egui::Id::new("m44a-installed"), egui::Id::new("m44a-favorites")];
+
+        for (clip, reduced_motion) in [
+            (screen, false),
+            (Rect::from_min_max(pos2(530.0, 40.0), pos2(735.0, 98.0)), true),
+        ] {
+            for destination in [1, 0] {
+                let ctx = library_rail_test_context();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut focus = Focus::default();
+                focus.current = Some(ids[destination]);
+                let mut time = 0.0;
+                let mut frame = |events: Vec<egui::Event>, dir| {
+                    time += 0.02;
+                    let mut registrations = Vec::new();
+                    let mut activations = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(time), events,
+                        ..Default::default()
+                    }, |ui| {
+                        focus.begin(ui, dir, false);
+                        paint_library_rail(
+                            &ui.painter().with_clip_rect(clip), Pos2::ZERO, 1.0, &tabs, 0,
+                            0, GlyphFamily::SteamDeck, [SteamGlyph::Lb, SteamGlyph::Rb],
+                            (!reduced_motion).then_some(egui::Id::new("m44a-live-rail")), false,
+                            |idx, hit, rail_clip| {
+                                let response = focus.item(ui, ids[idx], hit, rail_clip, Place::Page);
+                                registrations.push((idx, hit, rail_clip));
+                                if response.activated {
+                                    activations.push(idx);
+                                }
+                                response.focused
+                            },
+                        );
+                    });
+                    textures.finish(&mut out);
+                    let boards = |fill| out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(r) if r.fill == fill && r.rect.height() == 34.0 => Some(r.rect.center()),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    (registrations, activations, boards(Color32::WHITE),
+                        boards(Color32::from_white_alpha(38)), focus.current)
+                };
+
+                let (geometry, _, _, _, _) = frame(vec![], None);
+                assert_eq!(geometry.iter().map(|(idx, _, _)| *idx).collect::<Vec<_>>(), [0, 1]);
+                let point = geometry[destination].1.intersect(geometry[destination].2).center();
+                let direction = if destination == 1 { Dir::Left } else { Dir::Right };
+                // Park the pointer at the target while the controller owns the opposite label.
+                let (_, _, before, _, focused) = frame(vec![egui::Event::PointerMoved(point)], Some(direction));
+                assert_eq!(focused, Some(ids[1 - destination]));
+                assert_eq!(before, [geometry[1 - destination].1.center()]);
+                let button = |pressed| egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let (_, down, _, _, _) = frame(vec![button(true)], None);
+                assert!(down.is_empty());
+                let (registered, acted, white, gray, final_focus) = frame(vec![button(false)], None);
+                assert_eq!(registered, geometry, "one registration per unchanged hit");
+                assert_eq!(acted, [destination]);
+                assert_eq!(final_focus, Some(ids[destination]));
+                assert_eq!(white, [geometry[destination].1.center()]);
+                if destination == 1 {
+                    assert_eq!(gray, [geometry[0].1.center()], "logical selection stays gray");
+                } else {
+                    assert!(gray.is_empty());
+                }
+                let (idle, replay, white, _, _) = frame(vec![], None);
+                assert_eq!(idle, geometry);
+                assert!(replay.is_empty());
+                assert_eq!(white, [geometry[destination].1.center()]);
+            }
+        }
+    }
+
+    #[test]
     fn re5_library_rail_all_counts_center_and_preserve_full_hit_rects() {
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1353.5,761.5));
         for n in 5..=8 {
@@ -2088,7 +2189,11 @@ mod tests {
         let crop = Rect::from_min_max(pos2(444.0, 40.0), pos2(818.0, 98.0));
         let scope = egui::Id::new("library-rail-live-width-update");
 
-        for hz in [60.0, 120.0] {
+        // Exercise every slot's white-board clip independently: the real rail
+        // only paints one focused slot in a frame.
+        for (hz, focus_index) in [60.0, 120.0].into_iter()
+            .flat_map(|hz| (0..categories.len()).map(move |index| (hz, index)))
+        {
             let ctx = library_rail_test_context();
             let mut textures = crate::test_textures::FrameTextures::default();
             let mut sample = |time, tabs: &[RailTab<'_>], reveal, motion_scope, scale| {
@@ -2102,13 +2207,13 @@ mod tests {
                         paint_library_rail(
                             &painter, Pos2::ZERO, scale, tabs, reveal, reveal, GlyphFamily::SteamDeck,
                             [SteamGlyph::Lb, SteamGlyph::Rb], motion_scope, false,
-                            |_, hit, clip| { hits.push((hit, clip)); true },
+                            |index, hit, clip| { hits.push((hit, clip)); index == focus_index },
                         );
                     },
                 );
                 textures.finish(&mut out);
                 assert_eq!(hits.len(), tabs.len());
-                for (hit, clip) in &hits {
+                for (index, (hit, clip)) in hits.iter().enumerate() {
                     if !clip.intersect(*hit).is_positive() { continue; }
                     let ink = out.shapes.iter().find_map(|clipped| match &clipped.shape {
                         egui::Shape::Rect(rect) if rect.fill == Color32::WHITE
@@ -2117,7 +2222,8 @@ mod tests {
                             && (rect.rect.height() - 34.0 * scale).abs() < 0.01 => Some(clipped.clip_rect),
                         _ => None,
                     });
-                    assert_eq!(ink, Some(*clip), "pill ink and hit must share the current clip");
+                    let expected = (index == focus_index).then_some(*clip);
+                    assert_eq!(ink, expected, "only the focused pill paints white with the current clip");
                 }
                 let key = key.expect("painted rail layer");
                 let state = ctx.data(|d| d.get_temp::<RailPresentation>(key));
