@@ -17078,6 +17078,132 @@ fn apply_friend_list_rows(
     (friend_request_touched, friend_request_roster_valid)
 }
 
+// Read admission is shared with categories without changing the legacy list,
+// presence requests, or voice. A missing legacy header is bound by the
+// current authenticated connection; a contradictory explicit header is not.
+fn friend_list_evidence_valid(owner: SteamId, header: &CMsgProtoBufHeader,
+    list: &CMsgClientFriendsList, rows_valid: bool) -> bool
+{
+    rows_valid
+        && header.steamid.is_none_or(|id| id == 0 || id == owner)
+        && header.eresult.is_none_or(|r| r == 1)
+        && list.friends.iter().filter(|f| is_individual(f.ulfriendid())).all(|f|
+            f.ulfriendid() as u32 != 0
+                && !matches!(Relationship::from_u32(f.efriendrelationship()), Relationship::Other(_)))
+}
+
+fn observe_friend_request_list(book: &mut friend_request::FriendRequestBook,
+    scope: Option<friend_request::FriendRequestScope>, valid: bool, full: bool,
+    touched: &HashSet<SteamId>, friends: &HashMap<SteamId, Relationship>, now: std::time::Instant)
+    -> Option<crate::FriendRequestRoster>
+{
+    if !valid {
+        book.withhold(scope, now);
+        return None;
+    }
+    // On a full read apply_friend_list_rows replaced the map. On a delta
+    // only explicitly touched, validated rows are evidence of a transition.
+    book.observe(scope, full, touched, friends, now)
+}
+
+#[cfg(test)]
+mod m40v_friend_roster_tests {
+    use super::*;
+    use crate::{FriendRequestDecision as Decision, FriendRequestStatus as Status};
+    use friend_request::{FriendRequestBook, FriendRequestScope};
+    use std::time::Instant;
+
+    // Reserved, non-public universe. Only decoded in-memory protocol values;
+    // no connection, account, runtime task or network sender is constructed.
+    const OWNER: SteamId = 0x7f10_0001_0000_000b;
+    const PEER: SteamId = 0x7f10_0001_0000_0063;
+    const OTHER: SteamId = PEER + 1;
+
+    fn read(book: &mut FriendRequestBook, friends: &mut HashMap<SteamId, Relationship>,
+        now: Instant, header: &CMsgProtoBufHeader, incremental: Option<bool>,
+        rows: &[(SteamId, Option<u32>)]) -> Option<crate::FriendRequestRoster>
+    {
+        let list = CMsgClientFriendsList {
+            bincremental: incremental,
+            friends: rows.iter().map(|&(id, relationship)| proto::c_msg_client_friends_list::Friend {
+                ulfriendid: Some(id), efriendrelationship: relationship,
+            }).collect(),
+            ..Default::default()
+        };
+        let (touched, shaped) = apply_friend_list_rows(&list, friends, |_| {});
+        let valid = friend_list_evidence_valid(OWNER, header, &list, shaped);
+        observe_friend_request_list(book, FriendRequestScope::live(OWNER, 12, 0, true),
+            valid, !list.bincremental(), &touched, friends, now)
+    }
+
+    #[test]
+    fn m30h_friend_failed_snapshot_never_completes_cancel_or_ignore() {
+        let legacy = CMsgProtoBufHeader::default();
+        let ok = CMsgProtoBufHeader { steamid: Some(OWNER), eresult: Some(1), ..Default::default() };
+        let failed = CMsgProtoBufHeader { eresult: Some(2), ..ok.clone() };
+        let other_owner = CMsgProtoBufHeader { steamid: Some(OTHER), ..ok.clone() };
+        let explicit_default = CMsgProtoBufHeader { steamid: Some(0), ..Default::default() };
+        let zero_account = PEER & !u64::from(u32::MAX);
+        let cases: &[(&CMsgProtoBufHeader, bool, &[(SteamId, Option<u32>)])] = &[
+            (&failed, false, &[]), (&other_owner, false, &[]),
+            (&ok, false, &[(OTHER, Some(99))]),
+            (&ok, true, &[(PEER, Some(0)), (OTHER, None)]),
+            (&ok, true, &[(PEER, Some(0)), (PEER, Some(0))]),
+            (&ok, true, &[(PEER, Some(0)), (zero_account, Some(2))]),
+            (&ok, true, &[(PEER, Some(99))]),
+        ];
+        let scope = FriendRequestScope::live(OWNER, 12, 0, true);
+        for (decision, direction) in [(Decision::Cancel, 4), (Decision::Ignore, 2)] {
+            for &(header, delta, rows) in cases {
+                // Full omission, explicit removal, and a different valid
+                // transition are distinct outcomes, in the very same login.
+                for recovery in 0..3 {
+                    let now = Instant::now();
+                    let mut book = FriendRequestBook::default();
+                    let mut friends = HashMap::new();
+                    let roster = read(&mut book, &mut friends, now, &legacy, None, &[(PEER, Some(direction))]).unwrap();
+                    let original = roster.witness(PEER).unwrap();
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    let mut client = crate::Client::from_sender(mpsc::unbounded_channel().0);
+                    client.tx = crate::ClientTx::Engine(tx, CloudInbox::default());
+                    let receipt = client.try_friend_request_decision(original, decision).unwrap();
+                    let Command::DecideFriendRequest(action) = rx.try_recv().unwrap().command else {
+                        panic!("expected one scoped decision");
+                    };
+                    assert!(book.admit(&action, scope, &friends, now));
+                    action.submitted(true); // local queue only; no CM
+                    assert_eq!(receipt.status(), Status::Submitted);
+
+                    assert!(read(&mut book, &mut friends, now, header, Some(delta), rows).is_none());
+                    assert!(!book.ready_for(scope));
+                    assert_eq!(receipt.status(), Status::Submitted);
+                    // Even if the raw display cache lost PEER, a valid delta
+                    // for OTHER cannot use that absence to settle this action.
+                    assert!(read(&mut book, &mut friends, now, &explicit_default, Some(true),
+                        &[(OTHER, Some(2))]).is_none());
+                    assert!(!book.ready_for(scope));
+                    assert_eq!(receipt.status(), Status::Submitted);
+
+                    let recovered = match recovery {
+                        0 => read(&mut book, &mut friends, now, &ok, Some(false), &[]),
+                        1 => read(&mut book, &mut friends, now, &ok, Some(true), &[(PEER, Some(0))]),
+                        _ => read(&mut book, &mut friends, now, &ok, Some(true), &[(PEER, Some(3))]),
+                    };
+                    assert_eq!(recovered.is_some(), recovery == 0);
+                    let expected = if recovery == 2 { Status::Rejected } else { Status::Confirmed };
+                    assert_eq!(receipt.status(), expected);
+                    let fresh = read(&mut book, &mut friends, now, &ok, Some(false),
+                        &[(PEER, Some(direction))]).unwrap().witness(PEER).unwrap();
+                    assert_ne!(fresh, original);
+                    assert!(!book.admit(&action, scope, &friends, now)); // no re-submission
+                    assert_eq!(receipt.status(), expected);
+                    assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+                }
+            }
+        }
+    }
+}
+
 fn is_individual(id: SteamId) -> bool {
     (id >> 52) & 0xF == 1
 }
@@ -17207,8 +17333,10 @@ impl Online {
                 let list: CMsgClientFriendsList = match p.body() {
                     Ok(list)=>list,
                     Err(error)=>{
-                        // Preserve the old packet error path; only retire this
-                        // dependent category witness, never alter the roster.
+                        // No decoded rows: withdraw dependent read authority,
+                        // not the display list or the submitted decision.
+                        let scope = self.friend_request_scope();
+                        self.friend_requests.withhold(scope, std::time::Instant::now());
                         if let Some(receipt)=self.friend_groups.observe_roster(category_scope,false,false,
                             &HashSet::new(),&self.friends) {
                             sink(Event::FriendGroupsRead(receipt));
@@ -17244,18 +17372,15 @@ impl Online {
                     }
                 }
                 sink(Event::Friends(self.friends.iter().map(|(k, v)| (*k, *v)).collect()));
-                let category_valid=friend_request_roster_valid
-                    && p.header.steamid.is_none_or(|id|id==0 || id==self.me)
-                    && p.header.eresult.is_none_or(|r|r==1)
-                    && list.friends.iter().filter(|f|is_individual(f.ulfriendid())).all(|f|
-                        f.ulfriendid() as u32!=0 && !matches!(Relationship::from_u32(f.efriendrelationship()),Relationship::Other(_)));
+                let roster_valid = friend_list_evidence_valid(self.me, &p.header, &list, friend_request_roster_valid);
                 if let Some(receipt)=self.friend_groups.observe_roster(category_scope,!list.bincremental(),
-                    category_valid,&friend_request_touched,&self.friends) {
+                    roster_valid,&friend_request_touched,&self.friends) {
                     sink(Event::FriendGroupsRead(receipt));
                 }
                 self.expire_nickname();
-                let scope = self.friend_request_scope().filter(|_| friend_request_roster_valid);
-                if let Some(roster) = self.friend_requests.observe(scope, !list.bincremental(),
+                let scope = self.friend_request_scope();
+                if let Some(roster) = observe_friend_request_list(&mut self.friend_requests, scope,
+                    roster_valid, !list.bincremental(),
                     &friend_request_touched, &self.friends, std::time::Instant::now())
                 {
                     sink(Event::FriendRequestRoster(roster));
