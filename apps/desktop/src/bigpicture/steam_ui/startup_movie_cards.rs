@@ -278,15 +278,32 @@ impl InlinePreview {
         Rect::from_min_size(row.min, vec2(row.width(), self.primary_height))
     }
 
+    fn face(self, origin: Pos2, height: f32) -> Rect {
+        // Absolute scroll coordinates can straddle an f32 spacing boundary.
+        // A 44-point span can then measure 43.999985 after Rect subtracts
+        // its edges. Place the measured face on a representable endpoint
+        // inside its gutter; don't pad it or create a different input rect.
+        let place = |start: f32, span: f32| {
+            let far = start + span;
+            let min = crate::bigpicture::paint::MIN_HIT_TARGET_PX;
+            if span >= min && far - start < min {
+                far.next_up() - span
+            } else {
+                start
+            }
+        };
+        let at = pos2(place(origin.x, self.button_width), place(origin.y, height));
+        Rect::from_min_size(at, vec2(self.button_width, height))
+    }
+
     pub(super) fn button(self, row: Rect) -> Rect {
-        Rect::from_min_size(pos2(row.left()+self.left, row.top()+self.primary_height+self.gap),
-            vec2(self.button_width, self.button_height))
+        self.face(pos2(row.left() + self.left, row.top() + self.primary_height + self.gap),
+            self.button_height)
     }
 
     pub(super) fn cache_button(self, row: Rect) -> Option<Rect> {
         let preview = self.button(row);
-        Some(Rect::from_min_size(pos2(preview.left(), preview.bottom() + self.gap),
-            vec2(self.button_width, self.cache_height?)))
+        Some(self.face(pos2(preview.left(), preview.bottom() + self.gap), self.cache_height?))
     }
 }
 
@@ -528,14 +545,61 @@ mod tests {
         }
     }
 
+    // Keep the test's caption identity explicit. The production row mapper
+    // reads CURRENT exactly once; another test can change it at any time.
+    // Only the receipt/verb is under test here, not the ambient locale.
+    const CACHE_CAPTION_VERBS: [&str; 3] = ["cache-download", "cache-cancel", "cache-retry"];
+
+    fn fixture_cache_caption(lang: i18n::Lang, verb: &str) -> Option<&'static str> {
+        match verb {
+            "cache-download" => Some(t!("Download", @lang lang)),
+            "cache-cancel" => Some(t!("Cancel", @lang lang)),
+            "cache-retry" => Some(t!("Retry", @lang lang)),
+            _ => None,
+        }
+    }
+
+    fn fixture_cache_caption_matches(verb: &str, actual: Option<&str>) -> bool {
+        actual.is_some_and(|actual| i18n::Lang::ALL.into_iter()
+            .any(|lang| fixture_cache_caption(lang, verb) == Some(actual)))
+    }
+
+    #[test]
+    fn m40c_explicit_caption_verbs_remain_distinct_across_locales() {
+        // Deterministic counterexample to the old expectation: two explicit
+        // languages can describe the same valid receipt. Do not mutate CURRENT
+        // to provoke that race in the real parallel test process.
+        for verb in CACHE_CAPTION_VERBS {
+            let en = fixture_cache_caption(i18n::Lang::English, verb).unwrap();
+            let zh = fixture_cache_caption(i18n::Lang::SimplifiedChinese, verb).unwrap();
+            assert_ne!(en, zh, "the same verb can have a different caption");
+            assert!(fixture_cache_caption_matches(verb, Some(en)));
+            assert!(fixture_cache_caption_matches(verb, Some(zh)));
+            assert!(!fixture_cache_caption_matches(verb, None));
+            for lang in i18n::Lang::ALL {
+                let caption = fixture_cache_caption(lang, verb).unwrap();
+                assert!(!caption.trim().is_empty());
+                for expected in CACHE_CAPTION_VERBS {
+                    assert_eq!(fixture_cache_caption_matches(expected, Some(caption)), expected == verb,
+                        "explicit {lang:?} {verb} caption must not admit the other verb {expected}");
+                }
+            }
+        }
+        assert!(!fixture_cache_caption_matches("preview", Some("Preview")));
+    }
+
     #[test]
     fn m36h_cache_faces_match_exact_receipts_and_fit_the_painted_card() {
         let select = "startup-movie-0123456789abcdef-select-7";
         let cache = |stamp: &str, verb: &str, movie: &str| format!("startup-movie-{stamp}-{verb}-{movie}");
         let stamp = "0123456789abcdef";
-        for (verb, caption) in [("cache-download", t!("Download")), ("cache-cancel", t!("Cancel")),
-                                ("cache-retry", t!("Retry"))] {
-            assert_eq!(paired_cache_caption(select, &cache(stamp, verb, "7")), Some(caption));
+        for verb in CACHE_CAPTION_VERBS {
+            // Assert the actual production receipt mapping once. A caption
+            // in another supported locale for this exact verb is not a wrong
+            // movie/receipt/verb; the separate matrix proves verb sets disjoint.
+            let actual = paired_cache_caption(select, &cache(stamp, verb, "7"));
+            assert!(fixture_cache_caption_matches(verb, actual),
+                "valid same-stamp movie seven / {verb} must return its exact translated caption: {actual:?}");
             for wrong in [cache("1234567890abcdef", verb, "7"), cache(stamp, verb, "8"),
                           cache(stamp, verb, "07"), cache("bad", verb, "7")] {
                 assert_eq!(paired_cache_caption(select, &wrong), None);
@@ -544,33 +608,92 @@ mod tests {
                 &cache(stamp, verb, "7")), None);
         }
         assert_eq!(paired_cache_caption(select, &cache(stamp, "preview", "7")), None);
+        assert_eq!(paired_cache_caption(select, &cache(stamp, "cache-unknown", "7")), None);
+        assert_eq!(paired_cache_caption("startup-movie-0123456789abcdef-select-07",
+            &cache(stamp, "cache-download", "07")), None);
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let mut textures = FrameTextures::default();
-        for scale in [1.0, 1.42, 1.5] {
-            for width in [32.0, 300.0, 600.0] {
-                for cache in [None, Some(t!("Download")), Some(t!("Cancel")), Some(t!("Retry"))] {
-                    let mut actual = None;
-                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                        let font = FontId::proportional(16.0*scale);
-                        let layout = Layout::new(ui.painter(), width, scale, "Synthetic movie — 影片",
-                            "A long localized status ".repeat(12), font.clone(), FontId::proportional(12.0*scale));
-                        if let Some(g) = layout.inline_actions(ui.painter(), width, font, cache) {
-                            let row = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, g.height));
-                            actual = Some((row, layout.geo.art(row), g.primary(row), g.button(row), g.cache_button(row)));
+        for lang in i18n::Lang::ALL {
+            let captions = [
+                None,
+                fixture_cache_caption(lang, "cache-download"),
+                fixture_cache_caption(lang, "cache-cancel"),
+                fixture_cache_caption(lang, "cache-retry"),
+            ];
+            assert!(captions[1..].iter().all(Option::is_some));
+            for scale in [1.0, 1.42, 1.5] {
+                for width in [32.0, 300.0, 600.0] {
+                    for cache in captions {
+                        let mut actual = None;
+                        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                            let font = FontId::proportional(16.0*scale);
+                            let layout = Layout::new(ui.painter(), width, scale, "Synthetic movie — 影片",
+                                "A long localized status ".repeat(12), font.clone(), FontId::proportional(12.0*scale));
+                            if let Some(g) = layout.inline_actions(ui.painter(), width, font, cache) {
+                                let row = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, g.height));
+                                actual = Some((row, layout.geo.art(row), g.primary(row), g.button(row), g.cache_button(row)));
+                            }
+                        });
+                        textures.finish(&mut out);
+                        if width == 32.0 { assert!(actual.is_none()); continue; }
+                        let (row, art, radio, preview, button) = actual.expect("regular card fits");
+                        assert!(row.contains_rect(preview) && !radio.intersects(preview));
+                        assert_eq!(button.is_some(), cache.is_some());
+                        if let Some(button) = button {
+                            let min = crate::bigpicture::paint::MIN_HIT_TARGET_PX;
+                            assert!(row.contains_rect(button) && button.width() >= min && button.height() >= min);
+                            assert!(!radio.intersects(button) && !art.intersects(button));
+                            assert!(button.top() > preview.bottom() && button.center().x == preview.center().x);
                         }
-                    });
-                    textures.finish(&mut out);
-                    if width == 32.0 { assert!(actual.is_none()); continue; }
-                    let (row, art, radio, preview, button) = actual.expect("regular card fits");
-                    assert!(row.contains_rect(preview) && !radio.intersects(preview));
-                    assert_eq!(button.is_some(), cache.is_some());
-                    if let Some(button) = button {
-                        let min = crate::bigpicture::paint::MIN_HIT_TARGET_PX;
-                        assert!(row.contains_rect(button) && button.width() >= min && button.height() >= min);
-                        assert!(!radio.intersects(button) && !art.intersects(button));
-                        assert!(button.top() > preview.bottom() && button.center().x == preview.center().x);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m40e_fractional_scroll_keeps_preview_and_cache_targets_inside_the_card() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = FrameTextures::default();
+        let min = crate::bigpicture::paint::MIN_HIT_TARGET_PX;
+        for (scale, dpr) in [(1.0, 1.0), (1.42, 1.0), (1.42, 1.42), (1.5, 1.5)] {
+            // The two adjacent narrow widths straddle admission of a 44-point
+            // text lane; rounding an origin must never admit a too-small face.
+            for (width, fits) in [(32.0, false), (104.75, false), (104.762, true),
+                                  (300.0, true), (600.0, true)] {
+                let mut observed = Vec::new();
+                let mut raw = egui::RawInput::default();
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpr);
+                let mut actual_dpr = None;
+                let mut output = ctx.run_ui(raw, |ui| {
+                    actual_dpr = Some(ui.ctx().pixels_per_point());
+                    let font = FontId::proportional(16.0 * scale);
+                    let layout = Layout::new(ui.painter(), width, scale, "Synthetic movie — 影片",
+                        "A long localized status ".repeat(12), font.clone(), FontId::proportional(12.0 * scale));
+                    if let Some(g) = layout.inline_actions(ui.painter(), width, font, Some("Download")) {
+                        for origin in [pos2(20.0, 20.0), pos2(20.0, -32.0),
+                                       pos2(100.00001, -31.99999), pos2(212.00002, 128.00002)] {
+                            let row = Rect::from_min_size(origin, vec2(width, g.height));
+                            observed.push((row, layout.geo.art(row), g.primary(row),
+                                g.button(row), g.cache_button(row)));
+                        }
+                    }
+                });
+                textures.finish(&mut output);
+                assert_eq!(actual_dpr, Some(dpr));
+                assert_eq!(observed.len(), if fits { 4 } else { 0 }, "width={width}, scale={scale}");
+                for (row, art, primary, preview, cache) in observed {
+                    let cache = cache.expect("admitted cache face");
+                    assert!(row.contains_rect(primary));
+                    for face in [preview, cache] {
+                        assert!(row.contains_rect(face) && face.width() >= min && face.height() >= min,
+                            "width={width}, scale={scale}, origin={:?}, span={:?}", row.min, face.size());
+                        assert!(!art.intersects(face) && !primary.intersects(face));
+                    }
+                    assert!(preview.bottom() < cache.top());
+                    assert_eq!(preview.center().x, cache.center().x);
                 }
             }
         }
