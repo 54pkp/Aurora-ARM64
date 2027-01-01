@@ -394,4 +394,86 @@ mod tests{
         }
     }
 
+
+    #[test]
+    fn m46c_manual_stop_release_cannot_cross_pause_into_recent_or_rearmed_manual() {
+        use super::super::{ReplayQueueIntent, ReplayQueueOwner, ReplayQueueTarget,
+            quick_access::chord_bridge::ReplayGuardHold, recording_batch_entry_allowed};
+
+        let started = Instant::now();
+        let stop_at = started + Duration::from_millis(200);
+        let resumed = started + Duration::from_millis(400);
+        let expires = started + Duration::from_secs(20);
+        let original = ReplayQueueTarget {
+            scope: scope(), launch_epoch: 4, login_generation: 5, game_instance: 6,
+        };
+        let other = ReplayQueueTarget {
+            scope: RecordingScope { app_id: original.scope.app_id + 1, ..original.scope.clone() },
+            game_instance: original.game_instance + 1,
+            ..original.clone()
+        };
+
+        for next in [&original, &other] {
+            let mut key = ManualClipKey::default();
+            let mut queue = ReplayQueueOwner::default();
+            let mut held = ReplayGuardHold::default();
+            assert!(key.arm(original.scope.clone(), started, expires));
+            let start = key.phase(&original.scope, started, true, None).unwrap();
+            queue.publish_intent(Some(original.clone()), ReplayQueueIntent::Manual(start));
+            let pub_start = queue.guard_publication().unwrap();
+            let initial = queue.stamp_registered_key(pub_start, true, started).unwrap();
+            assert!(queue.admit(&initial, Some(&original), started));
+            assert!(key.spend(&original.scope, start, started, started, true, None));
+            let Phase::Start { segment } = start else { panic!() };
+            key.start_result(&original.scope, segment, Some(41));
+
+            let stop = key.phase(&original.scope, stop_at, false, Some(41)).unwrap();
+            queue.publish_intent(Some(original.clone()), ReplayQueueIntent::Manual(stop));
+            let pub_stop = queue.guard_publication().unwrap();
+            held.taking(Some(pub_stop));
+            let old_stop = queue.stamp_registered_key(pub_stop, true, stop_at).unwrap();
+
+            // The real inactive fence unpublishes the queue and revokes Manual.
+            assert!(!recording_batch_entry_allowed(false, false, false));
+            queue.publish(None);
+            key.retire();
+            assert!(queue.guard_publication().is_none());
+            assert!(key.phase(&original.scope, stop_at, false, Some(41)).is_none());
+
+            assert!(recording_batch_entry_allowed(true, false, false));
+            queue.publish(Some(next.clone()));
+            let pub_recent = queue.guard_publication().unwrap();
+            assert_ne!(pub_stop, pub_recent);
+            assert!(!queue.admit(&old_stop, Some(next), resumed));
+            assert!(queue.stamp_registered_key(pub_stop, true, resumed).is_none());
+            assert!(queue.stamp_guard_hold(held.take(true).unwrap(), resumed).is_none());
+            assert!(held.take(true).is_none());
+            assert!(queue.stamp_registered_key(pub_recent, true, resumed).is_none());
+            let recent = queue.stamp_registered_key(pub_recent, false, resumed).unwrap();
+            let recent_bounce = queue.stamp_registered_key(pub_recent, false, resumed).unwrap();
+            assert!(!recent.is_manual());
+            assert!(queue.admit(&recent, Some(next), resumed));
+            assert!(!queue.admit(&recent_bounce, Some(next), resumed));
+            assert!(key.phase(&next.scope, resumed, true, None).is_none());
+
+            // Only a fresh, explicitly armed Manual phase may start.
+            assert!(key.arm(next.scope.clone(), resumed, expires));
+            let fresh = key.phase(&next.scope, resumed, true, None).unwrap();
+            assert_ne!(start, fresh);
+            queue.publish_intent(Some(next.clone()), ReplayQueueIntent::Manual(fresh));
+            let pub_fresh = queue.guard_publication().unwrap();
+            assert!(!queue.admit(&old_stop, Some(next), resumed));
+            assert!(!queue.admit(&recent_bounce, Some(next), resumed));
+            assert!(queue.stamp_registered_key(pub_fresh, false, resumed).is_none());
+            assert!(!key.spend(&next.scope, stop, stop_at, resumed, true, None));
+            key.retire_phase(&original.scope, stop);
+            assert_eq!(key.phase(&next.scope, resumed, true, None), Some(fresh));
+            let fresh_key = queue.stamp_registered_key(pub_fresh, true, resumed).unwrap();
+            assert!(fresh_key.is_manual());
+            assert!(queue.admit(&fresh_key, Some(next), resumed));
+            assert!(key.spend(&next.scope, fresh, resumed, resumed, true, None));
+            assert!(!queue.admit(&fresh_key, Some(next), resumed));
+        }
+    }
+
 }
