@@ -1116,6 +1116,7 @@ struct Picker {
     review_scroll: f32,
     saved: Check,
     catalog: Vec<CatalogChoice>,
+    automatic_check: Check,
     default_check: Option<Check>,
     draft: Option<Check>,
     changed: bool,
@@ -1128,6 +1129,7 @@ struct Picker {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShownCheck {
+    Automatic,
     Default,
     Catalog(usize),
 }
@@ -1177,6 +1179,7 @@ impl Picker {
             review_scroll: 0.0,
             saved: snapshot.saved,
             catalog: snapshot.catalog,
+            automatic_check: snapshot.automatic_check,
             default_check: snapshot.default_check,
             draft,
             changed,
@@ -1197,6 +1200,14 @@ impl Picker {
             }
         }
         picker
+    }
+
+    fn shown_check(&self, kind: ShownCheck) -> Option<&Check> {
+        match kind {
+            ShownCheck::Automatic => Some(&self.automatic_check),
+            ShownCheck::Default => self.default_check.as_ref(),
+            ShownCheck::Catalog(idx) => self.catalog.get(idx).map(|r| &r.check),
+        }
     }
 }
 
@@ -1231,7 +1242,9 @@ impl PickerListView {
         let mut rows = Vec::with_capacity(choices.len());
         for (choice, label) in choices {
             let selected = picker.saved.matches(choice);
-            let shown_kind = if choice == Some(client::DEFAULT_PROTON) {
+            let shown_kind = if choice.is_none() {
+                Some(ShownCheck::Automatic)
+            } else if choice == Some(client::DEFAULT_PROTON) {
                 picker.default_check.as_ref().map(|_| ShownCheck::Default)
             } else {
                 picker
@@ -1240,15 +1253,16 @@ impl PickerListView {
                     .position(|r| r.check.choice.as_deref() == choice)
                     .map(ShownCheck::Catalog)
             };
-            let shown = shown_kind.and_then(|kind| match kind {
-                ShownCheck::Default => picker.default_check.as_ref(),
-                ShownCheck::Catalog(idx) => picker.catalog.get(idx).map(|r| &r.check),
-            });
+            let shown = shown_kind.and_then(|kind| picker.shown_check(kind));
             let item = catalog_focus_id(visit, choice, shown.and_then(|r| r.witness.as_ref()));
             if picker.saved.prefer_choice(choice) {
                 preferred = Some(item);
             }
-            let status_check = shown.or_else(|| selected.then_some(&picker.saved));
+            // Automatic remains a preference, not an installed-version row.
+            // Bind its resolver witness for input without changing its badge.
+            let status_check = shown
+                .filter(|_| choice.is_some())
+                .or_else(|| selected.then_some(&picker.saved));
             let work = status_check.map_or(RuntimeWork::Idle, |check| {
                 runtime_work(check, state, installed, copies).0
             });
@@ -1282,7 +1296,12 @@ fn source_still_current(painted: Option<&Source>, fresh: Option<&Source>) -> boo
 }
 
 fn selection_still_shown(shown: Option<&Check>, fresh: &Check, same_source: bool) -> bool {
-    same_source && shown.is_none_or(|shown| shown == fresh)
+    // Only Native Linux needs no catalog projection. Never treat the absence
+    // of a painted runtime choice as consent to the latest discovery result.
+    same_source && match shown {
+        Some(shown) => shown == fresh,
+        None => fresh.choice.as_deref() == Some(client::NATIVE) && fresh.linux,
+    }
 }
 
 fn device_preset_item(visit: Id, selected: DeviceEmulationPreset, option: DeviceEmulationPreset) -> Id {
@@ -2420,10 +2439,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
                     d.remove::<ReviewOrigin>(origin_key);
                     if let Some(origin) = origin { d.insert_temp(origin_key, origin); }
                 });
-                let shown = entry.shown.and_then(|kind| match kind {
-                    ShownCheck::Default => picker.default_check.as_ref(),
-                    ShownCheck::Catalog(idx) => picker.catalog.get(idx).map(|r| &r.check),
-                });
+                let shown = entry.shown.and_then(|kind| picker.shown_check(kind));
                 let same_source = source_still_current(picker.saved.source.as_ref(), fresh.source.as_ref());
                 let still_shown = selection_still_shown(shown, &fresh, same_source);
                 let (fresh_work, stamp) = runtime_work(&fresh, &f.app.state, &f.app.local.games, &f.app.local.installations);
