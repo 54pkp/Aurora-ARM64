@@ -773,8 +773,8 @@ mod tests {
             h.settle();
         }
 
-        fn frame(&mut self, events: Vec<egui::Event>, press: Option<Press>, root_confirm: Option<bool>) {
-            self.frame_on_surface(events, press, root_confirm, self.screen, self.screen);
+        fn frame(&mut self, events: Vec<egui::Event>, press: Option<Press>, root_confirm: Option<bool>) -> PreviewFrame {
+            self.frame_on_surface(events, press, root_confirm, self.screen, self.screen)
         }
 
         fn frame_on_surface(&mut self, events: Vec<egui::Event>, press: Option<Press>,
