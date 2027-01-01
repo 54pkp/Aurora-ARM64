@@ -222,7 +222,7 @@ impl SaveNotice {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SaveDisposition { Keep, Close, Saved }
+enum SaveDisposition { Keep, ReadConflict, Close, Saved }
 
 pub(super) struct LayoutDraft {
     scope: Scope,
@@ -296,6 +296,10 @@ impl LayoutDraft {
         match self.values.commit(actual, save) {
             Ok(true) => SaveDisposition::Saved,
             Ok(false) => SaveDisposition::Close,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                self.keep_with_notice(frame, SaveNotice::Rejected);
+                SaveDisposition::ReadConflict
+            }
             Err(_) => self.keep_with_notice(frame, SaveNotice::Rejected),
         }
     }
@@ -634,6 +638,12 @@ fn return_to_root(bp:&mut BigPicture,scroll:(f32,f32)) {
     restore_listed_choice(bp,KEYBOARD,opener());
 }
 
+pub(in crate::bigpicture::settings) fn owns_conflict_read(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+    bp.settings.listed_dropdown.keyboard_layout.as_ref().is_some_and(|draft|
+        Scope::current(bp, f, ctx) == Some(draft.scope) && draft.visit_matches(bp, ctx))
+        && super::visible_settings_dropdown(bp).is_none()
+}
+
 pub(super) fn current_valid(bp:&BigPicture,ui:&Ui,f:&Frame)->bool {
     let ctx=ui.ctx();
     bp.settings.listed_dropdown.keyboard_layout.as_ref().is_some_and(|draft|
@@ -646,12 +656,19 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
     let Some(mut draft)=bp.settings.listed_dropdown.keyboard_layout.take() else {return;};
     let ctx=ui.ctx();
     let valid=Scope::current(bp,f,ctx)==Some(draft.scope) && draft.visit_matches(bp,ctx)
-        && ui.is_enabled();
+        && super::visible_settings_dropdown(bp).is_none() && ui.is_enabled();
     let frame=ctx.cumulative_frame_nr();
     if valid {
+        let owner = notifications::keyboard_read_owner(draft.scope.visit, f);
+        // The live checklist itself, rather than a covered background row,
+        // owns this read. Keep the draft, retire input even on an equal read.
+        let _ = notifications::recover_keyboard_read(&mut bp.settings, ctx, owner, true, OskPreferences::load_for_settings);
         let current=published_prefs(bp,ctx);
         if ctx.current_pass_index() == 0 && !ctx.will_discard() {
             draft.refresh_snapshot(frame,current);
+            if notifications::keyboard_review_frame(ctx) == Some(frame) {
+                draft.retire_input(frame);
+            }
         }
         // A fresh, coherent, explicitly confirmed frame is the only save path.
         // The draft stays out of the modal slot during the synchronous CAS;
@@ -669,7 +686,10 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
             return;
         }
         match draft.finish_back(frame,&mut bp.settings.osk_prefs,OskPreferences::save_layout_set_confirmed) {
-            SaveDisposition::Keep => {
+            disposition @ (SaveDisposition::Keep | SaveDisposition::ReadConflict) => {
+                if disposition == SaveDisposition::ReadConflict {
+                    notifications::request_keyboard_read(&mut bp.settings, ctx, owner);
+                }
                 bp.settings.listed_dropdown.keyboard_layout=Some(draft);
                 ctx.request_repaint();
                 return;
@@ -963,7 +983,7 @@ mod tests {
         let mut draft=LayoutDraft::new(scope,actual.clone(),0);
         assert!(draft.values.choose(Item::Check(RuRu)));
         assert_eq!(draft.finish_back(2,&mut actual,|_,_|Err(std::io::ErrorKind::WouldBlock.into())),
-            SaveDisposition::Keep);
+            SaveDisposition::ReadConflict);
         draft.painted=Some(2);
         draft.request_back(3);
         actual.enabled_languages.insert(0,FrFrAzerty);

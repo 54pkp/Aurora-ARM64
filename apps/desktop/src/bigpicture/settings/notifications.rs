@@ -2614,6 +2614,17 @@ fn compatibility_catalog_label(tool: &client::runtime_config::DiscoveredTool) ->
 }
 
 #[cfg(target_os = "linux")]
+fn global_registration_conflict_note() -> &'static str {
+    match i18n::language() {
+        i18n::Lang::English => "Installed, but conflicting registrations make this tool unavailable.",
+        i18n::Lang::SimplifiedChinese => "已安装，但多个注册冲突，暂不可选。",
+        i18n::Lang::Russian => "Инструмент установлен, но недоступен из-за конфликта регистраций.",
+        i18n::Lang::French => "Outil installé, mais indisponible en raison de plusieurs enregistrements en conflit.",
+        i18n::Lang::Spanish => "La herramienta está instalada, pero no se puede seleccionar por registros en conflicto.",
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn global_default_tool_label() -> String {
     // The official token belongs to Settings -> Steam Play, not per-title
     // Properties. Older offline Steam catalogs may not contain this token.
@@ -2742,6 +2753,11 @@ fn compatibility_rows_from_catalog(scope: Option<CompatCatalogScope>, show_all: 
         t!("Compatibility preferences are unavailable.").to_owned()
     } else if catalog.is_none(){
         t!("Compatibility selection changed. Open the list again.").to_owned()
+    } else if arm64 && tools.iter().any(|tool| tool.arm64
+        && saved.as_deref().is_none_or(|name| client::runtime_config::tool_name_matches(name, &tool.name))
+        && matches!(registry.eligible_registration(&tool.name, true), Err(CompatToolEligibilityError::Ambiguous)))
+    {
+        global_registration_conflict_note().to_owned()
     } else if saved.is_some() && live.is_none() {
         let reason = match named_compat_tool_eligibility(tools, saved.as_deref().unwrap_or_default(), arm64) {
             Err(CompatToolEligibilityError::IncompatibleArchitecture) => t!("The saved tool is not compatible with this device."),
@@ -2970,6 +2986,21 @@ fn w53_global_compat_default_scope_and_duplicate_arm_builds_are_readable() {
     let empty = global_compat_catalog_from_root(empty_root, [empty_dirs]);
     assert!(empty.tools.is_empty());
 
+    // Two physical installations under the same public key are inventory but
+    // not choices. Re-observe after removing one; never launch either command.
+    let dupe_fixture = tempfile::tempdir().unwrap();
+    let dupe_root = dupe_fixture.path();
+    let dupe_dirs = dupe_root.join("compatibilitytools.d");
+    std::fs::create_dir_all(dupe_root.join("steamapps")).unwrap();
+    let dupe_key = "fixture-arm64-duplicate";
+    make(&dupe_dirs, "a", dupe_key, "Synthetic ARM A", 183);
+    make(&dupe_dirs, "b", dupe_key, "Synthetic ARM B", 183);
+    let duplicates = global_compat_catalog_from_root(dupe_root, [dupe_dirs.clone()]);
+    assert_eq!(duplicates.eligible_registration(dupe_key, true).unwrap_err(), CompatToolEligibilityError::Ambiguous);
+    std::fs::rename(dupe_dirs.join("b"), dupe_root.join("withdrawn")).unwrap();
+    let unique = global_compat_catalog_from_root(dupe_root, [dupe_dirs]);
+    assert!(unique.eligible_registration(dupe_key, true).is_ok());
+
     let cellar_fixture = tempfile::tempdir().unwrap();
     let cellar_root = cellar_fixture.path();
     let cellar_dirs = cellar_root.join("wine-cellar");
@@ -3010,6 +3041,24 @@ fn w53_global_compat_default_scope_and_duplicate_arm_builds_are_readable() {
                 "activation without a picker must not yield a selection or save");
         }
         for show_all in [false, true] {
+            for (sequence, catalog, conflict) in [(50, &duplicates, true), (51, &unique, false)] {
+                let owner = CompatCatalogOwner { scope, show_all, saved: None };
+                let snapshot = CompatCatalog { owner, at: Instant::now(), sequence, registry: catalog.clone() };
+                let rows = compatibility_rows_from_catalog(Some(scope), Some(show_all), None, Some(snapshot), true);
+                let Some(Row::Choice { note, step, value, .. }) = rows.into_iter()
+                    .find(|row| matches!(row, Row::Choice { key, .. } if key == "compat-tool"))
+                    else { panic!("missing compatibility row") };
+                assert_eq!(value, "Automatic");
+                if conflict {
+                    assert_eq!(note, "Installed, but conflicting registrations make this tool unavailable.");
+                    assert!(step.menu.is_none());
+                } else {
+                    assert!(note.is_empty());
+                    let menu = step.menu.expect("unique installation becomes selectable on a fresh observation");
+                    assert_eq!(menu.entries.len(), 2);
+                    assert!(menu.entries.iter().any(|(key, _)| key == &format!("tool:51:{dupe_key}")));
+                }
+            }
             let owner = CompatCatalogOwner { scope, show_all, saved: None };
             let snapshot = CompatCatalog { owner, at: Instant::now(), sequence: 41, registry: cellar.clone() };
             let rows = compatibility_rows_from_catalog(Some(scope), Some(show_all), None, Some(snapshot), true);
@@ -3456,7 +3505,10 @@ fn keyboard_rail_row(bp:&BigPicture,f:&Frame,ctx:&egui::Context,prefs:&OskPrefer
     }
     let before=prefs.clone();
     let scope=(f.app.state.steam_id,f.app.state.launch_epoch,current_wake_epoch());
+    let owner = keyboard_read_owner(visit, f);
+    let reviewed = keyboard_review_frame(ctx);
     let enabled=bp.settings.osk_prefs_loaded && quick_chat::surface_live(bp,ctx)
+        && reviewed != Some(ctx.cumulative_frame_nr())
         && !f.app.demo && !f.app.exiting && ctx.viewport_id()==egui::ViewportId::ROOT && fraction.is_some();
     Row::Choice{
         key:kind.key().into(),label:label.into(),note:note.into(),
@@ -3472,10 +3524,16 @@ fn keyboard_rail_row(bp:&BigPicture,f:&Frame,ctx:&egui::Context,prefs:&OskPrefer
                 || osk_position_dropdown::KeyboardPrefsVisit::for_root(bp,ctx)!=visit
                 || (f.app.state.steam_id,f.app.state.launch_epoch,current_wake_epoch())!=scope
             {return;}
+            if !bp.settings.osk_prefs_loaded || keyboard_review_frame(ctx) != reviewed { return; }
             match commit_keyboard_rail(&mut bp.settings.osk_prefs,&before,kind,change,OskPreferences::save_keyboard_rail_confirmed) {
                 Ok(true)=>publish_osk_prefs(ctx,&bp.settings.osk_prefs),
                 Ok(false)=>{},
-                Err(_)=>f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into())),
+                Err(error)=>{
+                    if error.kind() == std::io::ErrorKind::WouldBlock {
+                        request_keyboard_read(&mut bp.settings, ctx, owner);
+                    }
+                    f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into()));
+                }
             }
         })},
     }
@@ -3940,6 +3998,129 @@ fn osk_trigger_clicks_row(
     )
 }
 
+// A refused CAS is not a pending write. Remember only its owner and a bounded
+// read request, never the attempted delta. A fresh visit has its usual load.
+#[derive(Clone, Copy)]
+struct KeyboardConflictRead { owner: Id, rejected_frame: u64, attempted: bool }
+
+fn keyboard_conflict_key() -> Id {
+    Id::unique("osk-conflict-read")
+}
+
+pub(super) fn keyboard_read_owner(visit: osk_position_dropdown::KeyboardPrefsVisit, f: &Frame) -> Id {
+    Id::unique((visit, f.app.state.steam_id, f.app.state.launch_epoch, current_wake_epoch()))
+}
+
+pub(super) fn keyboard_review_frame(ctx: &egui::Context) -> Option<u64> {
+    let key = keyboard_conflict_key().with("reviewed");
+    ctx.data(|d| d.get_temp(key))
+}
+
+pub(super) fn request_keyboard_read(settings: &mut SettingsState, ctx: &egui::Context, owner: Id) {
+    settings.osk_prefs_loaded = false; // retain both old values, but revoke their write authority
+    let key = keyboard_conflict_key();
+    let rejected_frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(key, KeyboardConflictRead { owner, rejected_frame, attempted: false }));
+    ctx.request_repaint();
+}
+
+// Some(false) deliberately does not fall through to the ordinary initial
+// loader. A denied/damaged/busy re-read must neither spin nor enable a save.
+pub(super) fn recover_keyboard_read(
+    settings: &mut SettingsState, ctx: &egui::Context, owner: Id, live: bool,
+    load: impl FnOnce() -> std::io::Result<OskPreferences>,
+) -> Option<bool> {
+    let key = keyboard_conflict_key();
+    let mut request = ctx.data(|d| d.get_temp::<KeyboardConflictRead>(key))?;
+    // A secondary viewport cannot consume or clear ROOT’s outstanding request.
+    if ctx.viewport_id() != egui::ViewportId::ROOT { return Some(false); }
+    if request.owner != owner {
+        ctx.data_mut(|d| d.remove::<KeyboardConflictRead>(key));
+        return None;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    if request.attempted || !live || ctx.current_pass_index() != 0 || ctx.will_discard()
+        || frame <= request.rejected_frame
+    { return Some(false); }
+    request.attempted = true;
+    ctx.data_mut(|d| d.insert_temp(key, request));
+    let Ok(prefs) = load() else { return Some(false); };
+    settings.osk_prefs = prefs;
+    settings.osk_prefs_loaded = true;
+    ctx.data_mut(|d| {
+        d.remove::<KeyboardConflictRead>(key);
+        d.insert_temp(key.with("reviewed"), frame);
+    });
+    publish_osk_prefs(ctx, &settings.osk_prefs);
+    ctx.request_repaint(); // this pass shows the read; only a later action can save
+    Some(true)
+}
+
+#[cfg(test)]
+#[test]
+fn m44z_keyboard_conflict_is_a_read_request_not_a_write_retry() {
+    use dropdowns::keyboard_rails::Kind::Scale;
+    use std::io::ErrorKind;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("osk.json");
+    let old = OskPreferences::default();
+    let mut raw = serde_json::to_value(&old).unwrap();
+    raw["future_keyboard"] = serde_json::json!({"version": 4});
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let ctx = egui::Context::default();
+    ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+    let mut settings = SettingsState::default();
+    settings.osk_prefs = OskPreferences::load_for_settings_at(&path).unwrap();
+    settings.osk_prefs_loaded = true;
+    publish_osk_prefs(&ctx, &settings.osk_prefs);
+    let mut newer = old.clone();
+    newer.set_scale_pct(110);
+    OskPreferences::save_keyboard_rail_confirmed_at(&path, &old, &newer).unwrap();
+    let other_writer = std::fs::read(&path).unwrap();
+    let owner = Id::unique("synthetic-visit");
+    let mut reads = 0;
+    let mut attempts = 0;
+    let paint = |op: &mut dyn FnMut(&egui::Context)| {
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| op(ui.ctx()));
+        crate::test_textures::finish_frame(&ctx, &mut out);
+    };
+    paint(&mut |ctx| {
+        let err = commit_keyboard_rail(&mut settings.osk_prefs, &old, Scale, ChoiceChange::Step(1), |a,b| {
+            attempts += 1;
+            OskPreferences::save_keyboard_rail_confirmed_at(&path, a, b)
+        }).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+        request_keyboard_read(&mut settings, ctx, owner);
+        assert_eq!(recover_keyboard_read(&mut settings, ctx, owner, true, || panic!("same frame")), Some(false));
+        assert_eq!(settings.osk_prefs, old);
+        assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(old.clone()));
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), other_writer);
+    paint(&mut |ctx| {
+        assert_eq!(recover_keyboard_read(&mut settings, ctx, owner, false, || panic!("covered")), Some(false));
+        assert_eq!(recover_keyboard_read(&mut settings, ctx, owner, true, || {
+            reads += 1;
+            OskPreferences::load_for_settings_at(&path)
+        }), Some(true));
+        assert_eq!(settings.osk_prefs, newer);
+        assert_eq!(keyboard_review_frame(ctx), Some(ctx.cumulative_frame_nr()));
+        assert_eq!(recover_keyboard_read(&mut settings, ctx, owner, true, || panic!("second read")), None);
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), other_writer);
+    assert_eq!((reads, attempts), (1, 1));
+    paint(&mut |ctx| {
+        assert_ne!(keyboard_review_frame(ctx), Some(ctx.cumulative_frame_nr()));
+        assert!(commit_keyboard_rail(&mut settings.osk_prefs, &newer, Scale, ChoiceChange::Step(1), |a,b| {
+            attempts += 1;
+            OskPreferences::save_keyboard_rail_confirmed_at(&path, a, b)
+        }).unwrap());
+    });
+    assert_eq!((reads, attempts), (1, 2));
+    let final_record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(final_record["scale_pct"], 115);
+    assert_eq!(final_record["future_keyboard"], raw["future_keyboard"]);
+}
+
 fn ensure_keyboard_prefs(
     settings: &mut SettingsState, ctx: &egui::Context,
     visit: osk_position_dropdown::KeyboardPrefsVisit, now: f64,
@@ -3967,7 +4148,12 @@ fn ensure_keyboard_prefs(
 
 pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx);
-    if !ensure_keyboard_prefs(&mut bp.settings, ctx, visit, f.now, OskPreferences::load_for_settings) {
+    let owner = keyboard_read_owner(visit, f);
+    let live = (quick_chat::surface_live(bp, ctx) || dropdowns::keyboard_layout_picker::owns_conflict_read(bp, f, ctx))
+        && !f.app.demo && !f.app.exiting;
+    let ready = recover_keyboard_read(&mut bp.settings, ctx, owner, live, OskPreferences::load_for_settings)
+        .unwrap_or_else(|| ensure_keyboard_prefs(&mut bp.settings, ctx, visit, f.now, OskPreferences::load_for_settings));
+    if !ready {
         // Keep unrelated destinations available, but never render actionable
         // preferences from the runtime's unverified default. Retry on refresh.
         let mut rows = vec![Row::Info { label: t!("Keyboard").into(), value: t!("Unavailable").into() }];
