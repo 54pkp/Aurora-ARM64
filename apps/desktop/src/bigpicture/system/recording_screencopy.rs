@@ -379,21 +379,34 @@ impl Spec {
 struct FrameScratch(Vec<u8>);
 impl FrameScratch {
     fn retire(&mut self) { self.0 = Vec::new(); }
-    fn read(&mut self, bytes: usize, read: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> {
-        if bytes == 0 || bytes > MAX_FRAME {
-            self.retire();
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        if self.0.len() != bytes {
-            self.retire();
-            self.0.resize(bytes, 0);
-        }
-        let result = read(&mut self.0);
+    fn read_current(&mut self, bytes: usize, previous: u64, pts: u64,
+        current: impl FnOnce() -> Result<()>, read: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> std::result::Result<(), SnapshotReadError> {
+        let result = (|| {
+            read_continuous_surface(previous, pts, || {
+                if bytes == 0 || bytes > MAX_FRAME { return Err(io::ErrorKind::InvalidData.into()); }
+                if self.0.len() != bytes {
+                    self.retire();
+                    self.0.resize(bytes, 0);
+                }
+                Ok(())
+            }).map_err(SnapshotReadError::Surface)?;
+            // Changing stride can allocate/initialize a full snapshot. The
+            // earlier permission/freshness check predates that work. Admit the
+            // read of this held descriptor here, not just the later pipe write.
+            current().map_err(SnapshotReadError::Gate)?;
+            read(&mut self.0).map_err(SnapshotReadError::Surface)
+        })();
         if result.is_err() { self.retire(); }
         result
     }
     fn pixels(&self) -> &[u8] { &self.0 }
 }
+
+// A stop or stale timestamp while preparing scratch is not a malformed
+// surface. Preserve its ordinary finalization/recycle path.
+#[derive(Debug)]
+enum SnapshotReadError { Gate(io::Error), Surface(io::Error) }
 
 #[derive(Default)]
 struct FrameOrder {
@@ -2492,10 +2505,18 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                 result=>result?,
             }
             wake.ensure_current()?;
-            let read = read_continuous_surface(clock.completed(), frame.pts_ns, ||
-                pixels.read(size, |bytes| frame.file().read_exact_at(bytes, 0)));
-            if read.is_err() { pixels.retire(); }
-            retire_surface_fault(read, ledger, ready, || game.lose_source())?;
+            match pixels.read_current(size, clock.completed(), frame.pts_ns, || {
+                wake.ensure_current()?;
+                input_current(&game, grant, &stop, frame.pts_ns)
+            }, |bytes| frame.file().read_exact_at(bytes, 0)) {
+                Ok(()) => {}
+                Err(SnapshotReadError::Gate(e)) if e.kind() == io::ErrorKind::TimedOut => {
+                    frame.recycle(grant, || game.can_recycle(&stop, wake)); continue;
+                }
+                Err(SnapshotReadError::Gate(e)) => return Err(e),
+                Err(SnapshotReadError::Surface(e)) =>
+                    return retire_surface_fault(Err(e), ledger, ready, || game.lose_source()),
+            }
             wake.ensure_current()?;
             match input_current(&game,grant,&stop,frame.pts_ns){
                 Err(e) if e.kind()==io::ErrorKind::TimedOut => {
@@ -2745,6 +2766,60 @@ mod tests{
     }
 
     #[test]
+    fn w53_m43h_padded_snapshot_rechecks_stop_and_freshness_before_read() -> Result<()> {
+        use std::cell::Cell;
+        let tight = Spec { format: XR24, width: 2, height: 2, stride: 8 };
+        let padded = Spec { stride: 12, ..tight };
+        let mut scratch = FrameScratch::default();
+        let reads = Cell::new(0);
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + TIMEOUT;
+        for reason in [io::ErrorKind::Interrupted, io::ErrorKind::TimedOut] {
+            stop.store(false, Ordering::Release);
+            scratch.read_current(tight.size()?, 0, 1, || check(&stop, deadline), |dst| {
+                dst.fill(7);
+                Ok(())
+            }).unwrap();
+            check(&stop, deadline)?; // the outer admission was still current
+            let outcome = scratch.read_current(padded.size()?, 1, 2, || {
+                if reason == io::ErrorKind::Interrupted {
+                    stop.store(true, Ordering::Release);
+                    check(&stop, deadline)
+                } else {
+                    with_fresh_video(2, || Ok(2 + FRESH_NS + 1), || Ok(()))
+                }
+            }, |_| { reads.set(reads.get() + 1); Ok(()) });
+            assert!(matches!(outcome, Err(SnapshotReadError::Gate(e)) if e.kind() == reason));
+            assert_eq!(reads.get(), 0);
+            assert!(scratch.pixels().is_empty());
+            assert_eq!(scratch.0.capacity(), 0);
+        }
+
+        // A fresh admission reads only the new padded frame's two pixel rows.
+        stop.store(false, Ordering::Release);
+        let mut reopened = FrameOrder::default();
+        let size = reopened.admitted_size(None, padded, (8, 1, 1, 6))?;
+        scratch.read_current(size, 0, 6, || check(&stop, deadline), |dst| {
+            assert!(dst.iter().all(|&b| b == 0));
+            dst.fill(0xee);
+            dst[..8].fill(1);
+            dst[12..20].fill(2);
+            reads.set(reads.get() + 1);
+            Ok(())
+        }).unwrap();
+        assert_eq!(reads.get(), 1);
+        assert_eq!(padded.payload(scratch.pixels())?.flatten().copied().collect::<Vec<_>>(),
+            [1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2]);
+        // A supported format switch with identical allocation size is still
+        // not a stride change, and a late old-format descriptor cannot recover it.
+        let switched = Spec { format: AR24, ..padded };
+        assert_eq!(switched.size()?, size);
+        assert!(reopened.admitted_size(Some(padded), switched, (8, 2, 2, 7)).is_err());
+        assert!(reopened.admitted_size(Some(padded), padded, (8, 3, 3, 8)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn w52_m27e_damaged_or_resized_surface_retires_before_manual_or_replay_finalization() -> Result<()> {
         use std::cell::Cell;
         let layout = Spec { format: XR24, width: 2, height: 2, stride: 8 };
@@ -2760,23 +2835,24 @@ mod tests{
             let mut scratch = FrameScratch::default();
 
             let size = order.admitted_size(None, layout, (7, 1, 1, 1))?;
-            scratch.read(size, |bytes| { bytes.fill(4); Ok(()) })?;
+            scratch.read_current(size, 0, 1, || Ok(()), |bytes| { bytes.fill(4); Ok(()) }).unwrap();
             let size = order.admitted_size(Some(layout), padded, (7, 2, 2, 2))?;
-            scratch.read(size, |bytes| {
+            scratch.read_current(size, 1, 2, || Ok(()), |bytes| {
                 assert!(bytes.iter().all(|&b| b == 0)); // new stride, not old storage
                 bytes[..8].fill(1);
                 bytes[12..20].fill(2);
                 Ok(())
-            })?;
+            }).unwrap();
             assert_eq!(padded.payload(scratch.pixels())?.flatten().copied().collect::<Vec<_>>(),
                 [1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2]);
-            let damaged = scratch.read(size, |bytes| {
+            let damaged = scratch.read_current(size, 2, 3, || Ok(()), |bytes| {
                 bytes[..3].fill(9); // short/damaged input, never reuse untouched previous rows
                 Err(io::ErrorKind::UnexpectedEof.into())
             });
             assert!(scratch.pixels().is_empty());
             assert_eq!(scratch.0.capacity(), 0);
-            let failed = retire_surface_fault(damaged, ledger, &ready, || {
+            let Err(SnapshotReadError::Surface(damage)) = damaged else { panic!("expected surface read fault") };
+            let failed = retire_surface_fault(Err(damage), ledger, &ready, || {
                 assert!(!ready.load(Ordering::Acquire));
                 if let Some(ledger) = ledger {
                     assert_eq!(ledger.failure_reason(), Some("Replay capture ended unsuccessfully"));
