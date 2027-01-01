@@ -4451,14 +4451,19 @@ mod tests {
         buf
     }
 
-    fn w17_seed_output(e: &Engine) {
+    fn w17_seed_mixes(mixes: &mut [&mut Mixer]) {
         let mut enc = Encoder::new().unwrap();
-        let mut rx = e.shared.receive.lock().unwrap();
         for seq in 0..8 {
             let mut packet = [0; 500];
             let n = enc.encode(&synthetic_speech(seq), &mut packet).unwrap();
-            rx.mix.push(937, seq as u64, &packet[..n]);
+            for mix in mixes.iter_mut() {
+                mix.push(937, seq as u64, &packet[..n]);
+            }
         }
+    }
+
+    fn w17_seed_output(e: &Engine) {
+        w17_seed_mixes(&mut [&mut e.shared.receive.lock().unwrap().mix]);
     }
 
     fn w17_active(e: &Engine) -> Option<u64> {
@@ -4632,17 +4637,36 @@ mod tests {
         wait_for(|| f.old_output_entered.load(Ordering::SeqCst));
         // Do not stall transport/capture barriers behind the pending audio open.
         e.revoke_microphone();
-        w17_seed_output(&e);
+        // Probe ownership between worker polls. A real-time Pull intentionally
+        // returns silence if the worker is holding the output or receive lock.
+        let resume = pause_voice_worker(&f);
+        let mut reference = Mixer::new(1.0);
+        w17_seed_mixes(&mut [&mut e.shared.receive.lock().unwrap().mix, &mut reference]);
+        let mut expected = [0.0; FRAME];
         for _ in 0..16 {
-            assert_eq!(rms(&w17_sample_output(&f, 1)), 0.0);
+            assert_eq!(w17_sample_output(&f, 1), [0.0; FRAME]);
         }
-        assert!(rms(&w17_sample_output(&f, 0)) > 0.001);
+        let first = w17_sample_output(&f, 0);
+        reference.pull(&mut expected);
+        assert!(rms(&first) > 0.001);
+        assert_eq!(first, expected, "pending B must not consume any of A's first frame");
         f.release_old_output.store(true, Ordering::SeqCst);
+        resume.send(()).unwrap();
         assert!(matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(),
-            EngineEvent::OutputDeviceApplied { request: 61, result: Err(_), .. }));
+            EngineEvent::OutputDeviceApplied { request: 61, result: Err(error), .. } if error == "fake service refused B"));
+        // The event reports the selection, not a guarantee that the worker
+        // is idle. Observe the first post-rejection pull without retrying it.
+        let resume = pause_voice_worker(&f);
         assert_eq!(w17_active(&e), Some(0));
-        assert!(rms(&w17_sample_output(&f, 0)) > 0.001);
+        assert_eq!(e.with_active_output(|request, route| (request, route.id.clone())),
+            Some((None, "speaker-A".to_owned())));
+        assert_eq!(w17_sample_output(&f, 1), [0.0; FRAME], "late rejected B must stay silent");
+        let second = w17_sample_output(&f, 0);
+        reference.pull(&mut expected);
+        assert!(rms(&second) > 0.001);
+        assert_eq!(second, expected, "rejection must preserve A's next complete frame");
         assert_eq!(f.opens.load(Ordering::SeqCst), 0);
+        resume.send(()).unwrap();
     }
 
     #[test]
