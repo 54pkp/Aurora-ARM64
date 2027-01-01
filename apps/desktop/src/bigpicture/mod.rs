@@ -3005,6 +3005,35 @@ impl BigPicture {
         ctx.data(|d| d.get_temp::<u64>(Id::unique("bp-chat-back-frame"))) == Some(ctx.cumulative_frame_nr())
     }
 
+    // A return receipt describes the actual ordinary picker close, never
+    // a permission to act on the chat underneath it. Keep all scope inputs
+    // in a single hashed, transient identity; no message or anchor payload.
+    fn chat_picker_back_scope(&self, app: &SteamApp, ctx: &egui::Context, target: ChatTarget) -> Id {
+        Id::unique(("bp-chat-picker-back", app.state.steam_id, app.qam_identity_epochs().0,
+            app.state.launch_epoch, target, self.page_focus_epoch, ctx.viewport_id()))
+    }
+
+    fn chat_picker_back_paint_only(&self, app: &SteamApp, ctx: &egui::Context, target: ChatTarget) -> bool {
+        let scope = self.chat_picker_back_scope(app, ctx, target);
+        self.is_steam_skin() && !self.in_game() && ctx.viewport_id() == egui::ViewportId::ROOT
+            && self.chat_for == Some(target) && self.page() == Page::Chat(target)
+            && !self.chat_emoticon_picker && !self.drafts.quick_chat_open()
+            && Self::chat_picker_back_receipt_matches(ctx, scope, self.page_focus_epoch)
+    }
+
+    fn chat_picker_back_receipt_matches(ctx: &egui::Context, scope: Id, visit: u64) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data(|d| {
+            d.get_temp::<(u64, Id)>(Id::unique("bp-chat-picker-back-close")) == Some((frame, scope))
+                && d.get_temp::<(u64, u64)>(Id::unique("bp-chat-back-paint-only")) == Some((frame, visit))
+        })
+    }
+
+    fn chat_picker_back_new_input(ctx: &egui::Context) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data(|d| d.get_temp::<u64>(Id::unique("bp-chat-picker-back-new-input"))) == Some(frame)
+    }
+
     fn w41_chat_back_batch(presses: &mut Vec<(Press, bool)>, native_chat: bool, replay: bool) -> bool {
         if replay {
             presses.clear();
@@ -13149,6 +13178,14 @@ impl BigPicture {
 
     fn frame(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         let ctx = ui.ctx().clone();
+        // A pass can request discard after the transcript has drawn. Before
+        // any early return/cover in the next pass, revoke that provisional
+        // parking until this actual retained close paint proves it again.
+        if ctx.viewport_id() == egui::ViewportId::ROOT && ctx.current_pass_index() != 0
+            && Self::chat_back_frame(&ctx) && let Some(target) = self.page().chat_target()
+        {
+            screens::repaint_chat_picker_host_back(self, app, &ctx, target);
+        }
         input::retain_reader_view(&ctx,self.reader_view_scope(&ctx,app,false));
         if !self.queued.is_empty()||self.pointer_hint.is_some()||reader_view_raw_conflict(&ctx){
             input::cancel_reader_view_pending(&ctx);
@@ -14148,6 +14185,23 @@ impl BigPicture {
             ),
         );
         let had_user_input = !presses.is_empty();
+        // After a picker Back, a genuinely new input owns its position.
+        // Ignore the old Escape release/repeat and the fenced closing batch;
+        // record only edge metadata, never text or pointer contents.
+        if native_chat_back && !chat_back_frame && (had_user_input || ctx.input(|i| {
+            i.raw.events.iter().any(|event| match event {
+                egui::Event::Key { pressed: true, repeat: false, .. }
+                | egui::Event::PointerButton { pressed: true, .. }
+                | egui::Event::Touch { phase: egui::TouchPhase::Start, .. }
+                | egui::Event::Text(_) | egui::Event::Paste(_)
+                | egui::Event::Ime(egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_)) => true,
+                egui::Event::MouseWheel { delta, .. } => *delta != egui::Vec2::ZERO,
+                _ => false,
+            })
+        })) {
+            let frame = ctx.cumulative_frame_nr();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("bp-chat-picker-back-new-input"), frame));
+        }
         if let Some(owner) = shortcut_keyboard
             && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open
             && !self.launch_dialog && !self.launch_modal_owns_input() && !self.guide_chord_sheet
@@ -14571,7 +14625,36 @@ impl BigPicture {
                                 ctx.request_repaint();
                                 return;
                             }
+                            // The real host's one fresh Back can close the
+                            // ordinary, already-current picker only. The
+                            // boolean transition is checked after back(); a
+                            // variant/search/other cover that consumes B
+                            // cannot manufacture a transcript receipt.
+                            let picker_close = page.chat_target().filter(|&target| {
+                                fresh_chat_back && native_chat_back && !self.in_game()
+                                    && ctx.viewport_id() == egui::ViewportId::ROOT
+                                    && self.page_focus_frame_current(&page, input_page_epoch)
+                                    && !reader_cover_at_start && !private_beta_owned && !private_beta_fenced
+                                    && !settings_dropdown_frame.blocks_background && !view_layout_frame
+                                    && !self.chat_input_blocked && handoff::focused(&ctx)
+                                    && !app.demo && !app.exiting && app.state.online()
+                                    && app.state.phase == client::state::Phase::LoggedIn
+                                    && app.state.steam_id != 0
+                                    && self.chat_for == Some(target) && self.chat_visible(target, &ctx)
+                                    && self.chat_emoticon_picker && !self.chat_keys && !self.osk_open()
+                                    && !self.drafts.quick_chat_open() && !self.drafts.emoticon_search.editing
+                                    && self.drafts.accepts_picker_owner(&app.state)
+                            }).map(|target| (target, self.chat_picker_back_scope(app, &ctx, target)));
                             self.back(now);
+                            if let Some((target, scope)) = picker_close
+                                && self.page_focus_frame_current(&page, input_page_epoch)
+                                && self.page() == Page::Chat(target) && self.chat_for == Some(target)
+                                && !self.chat_emoticon_picker && !self.drafts.quick_chat_open()
+                                && scope == self.chat_picker_back_scope(app, &ctx, target)
+                            {
+                                let frame = ctx.cumulative_frame_nr();
+                                ctx.data_mut(|d| d.insert_temp(Id::unique("bp-chat-picker-back-close"), (frame, scope)));
+                            }
                         }
                         if chat_back_frame {
                             ctx.request_repaint();
@@ -21629,6 +21712,36 @@ mod layout_tests {
         assert_eq!(bp.tab, Tab::Library);
         assert_eq!(bp.route_shoulder_press(-1, 4.0), (true, false));
         assert_eq!(bp.tab, Tab::Home);
+    }
+
+    #[test]
+    fn m37k_native_chat_picker_back_receipt_requires_same_frame_scope_and_paint_only() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let scope = Id::unique("synthetic-current-picker-close");
+        let other = Id::unique("synthetic-different-picker-close");
+        let mut witnesses = Vec::new();
+        for step in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let c = ui.ctx();
+                let frame = c.cumulative_frame_nr();
+                let match_receipt = |scope, visit| BigPicture::chat_picker_back_receipt_matches(c, scope, visit);
+                // Deliberately synthetic stamps test the actual matching helper;
+                // the full host test creates the stamp only via real B/Esc.
+                if step == 0 {
+                    c.data_mut(|d| d.insert_temp(Id::unique("bp-chat-picker-back-close"), (frame, scope)));
+                    witnesses.push(match_receipt(scope, 8));
+                    c.data_mut(|d| d.insert_temp(Id::unique("bp-chat-back-paint-only"), (frame, 7_u64)));
+                    witnesses.push(match_receipt(scope, 8));
+                    c.data_mut(|d| d.insert_temp(Id::unique("bp-chat-back-paint-only"), (frame, 8_u64)));
+                    witnesses.extend([match_receipt(scope, 8), match_receipt(other, 8), match_receipt(scope, 9)]);
+                } else {
+                    witnesses.push(match_receipt(scope, 8));
+                }
+            });
+            textures.finish(&mut out);
+        }
+        assert_eq!(witnesses, vec![false, false, true, false, false, false]);
     }
 
     #[test]

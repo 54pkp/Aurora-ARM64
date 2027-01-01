@@ -586,6 +586,9 @@ struct ReadingPosition {
 struct PickerReading {
     covered_frame: u64,
     position: ReadingPosition,
+    // A real host B/Esc closed the ordinary picker on a paint-only frame.
+    // This is a one-frame bridge, never another covered frame/opener.
+    host_back_frame: Option<u64>,
 }
 
 // A viewport clamped to a short/replaced history is not a user request to
@@ -854,20 +857,60 @@ impl History {
         // Every hidden frame must witness this same ordinary tray. A new
         // opener cannot inherit a different tray's suspended reading.
         self.picker_reading = if let Some(held) = previous {
-            (!reopened && held.covered_frame.checked_add(1) == Some(frame))
+            (!reopened && held.host_back_frame.is_none() && held.covered_frame.checked_add(1) == Some(frame))
                 .then_some(PickerReading { covered_frame: frame, ..held })
         } else {
             painted.filter(|row| !row.retried && origin == Some(row.frame)
                 && row.frame.checked_add(1) == Some(frame))
-                .map(|position| PickerReading { covered_frame: frame, position })
+                .map(|position| PickerReading { covered_frame: frame, position, host_back_frame: None })
         };
         self.picker_read_hold = self.picker_reading.is_some();
+    }
+
+    fn park_picker_host_back(&mut self, frame: u64, eligible: bool, interrupted: bool) -> bool {
+        let held = self.picker_reading.take();
+        self.picker_read_hold = false;
+        if !eligible || interrupted { return false; }
+        let Some(held) = held else { return false; };
+        // A repeated retained pass can witness the same closing frame, but
+        // cannot extend it. Only an adjacent previously painted tray owns it.
+        let adjacent = match held.host_back_frame {
+            None => held.covered_frame.checked_add(1) == Some(frame),
+            Some(closed) => closed == frame,
+        };
+        if !adjacent { return false; }
+        self.picker_reading = Some(PickerReading { host_back_frame: Some(frame), ..held });
+        self.picker_read_hold = true;
+        true
+    }
+
+    fn repaint_picker_host_back(&mut self, frame: u64) {
+        if let Some(held) = self.picker_reading && held.host_back_frame == Some(frame) {
+            // Demote only this closing frame's provisional paint: keep the
+            // old actually painted row until the new pass proves the same
+            // close. With no retained close, the normal adjacency expires.
+            self.picker_reading = Some(PickerReading { host_back_frame: None, ..held });
+        }
+    }
+
+    fn picker_host_back_pending(&self) -> bool {
+        self.picker_reading.is_some_and(|held| held.host_back_frame.is_some())
+    }
+
+    fn retire_unqualified_picker_host_back(&mut self) {
+        // A retained secondary pass without the exact close receipt cannot
+        // count as the original first-pass return or extend to another frame.
+        if self.picker_host_back_pending() {
+            self.picker_reading = None;
+            self.picker_read_hold = false;
+        }
     }
 
     fn take_picker_reading(&mut self, frame: u64, eligible: bool, interrupted: bool) -> Option<ReadingPosition> {
         if interrupted { self.picker_read_hold = false; }
         let held = self.picker_reading.take()?;
-        if !eligible || interrupted || held.covered_frame.checked_add(1) != Some(frame) {
+        let last = held.host_back_frame.unwrap_or(held.covered_frame);
+        if !eligible || interrupted || last.checked_add(1) != Some(frame) {
             self.picker_read_hold = false;
             return None;
         }
@@ -1089,6 +1132,22 @@ fn transcript_clip(ui: &super::Ui, area: egui::Rect) -> Option<(f32, f32)> {
     clip.is_positive().then(|| (clip.top() - area.top(), clip.bottom() - area.top()))
 }
 
+// Called at the root pass boundary, before any replacement cover can
+// prevent a second transcript draw. No anchor/scroll is applied here.
+pub(super) fn repaint_picker_host_back(bp: &super::BigPicture, app: &crate::app::SteamApp,
+    ctx: &egui::Context, target: super::ChatTarget) {
+    let key = history_key(bp, ctx);
+    let scope = super::Id::unique((reader_scope(app.state.steam_id, app.qam_identity_epochs().0,
+        app.state.launch_epoch, target), bp.page_focus_epoch));
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        if let Some(mut history) = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope)) {
+            history.repaint_picker_host_back(frame);
+            d.insert_temp(key, history);
+        }
+    });
+}
+
 // Called only on a skipped history surface. The caller provides the proof
 // that removing the actual ordinary tray would make this same parent paint.
 pub(super) fn picker_history_gap(
@@ -1115,24 +1174,30 @@ pub(super) fn picker_history_gap(
 pub(super) fn restore_prepend(
     bp: &super::BigPicture, ui: &super::Ui, f: &super::Frame, target: super::ChatTarget,
     area: egui::Rect, keep_input: bool, explicit_scroll: bool, picker_return: bool,
+    host_picker_back: Option<bool>, new_input: bool,
 ) -> Option<f32> {
     if f.app.demo || !is_signed_in(&f.app.state) { return None; }
     let ctx = ui.ctx();
     let key = history_key(bp, ctx);
     let scope = visit_scope(bp, f, target);
     let frame = ctx.cumulative_frame_nr();
-    let visible = bp.chat_visible(target, ctx) && super::super::handoff::focused(ctx)
-        && ui.opacity() >= 0.99 && ui.is_enabled() && ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let retained = !ctx.will_discard();
+    let visible_surface = bp.chat_visible(target, ctx) && super::super::handoff::focused(ctx)
+        && ui.opacity() >= 0.99;
+    let visible = visible_surface && ui.is_enabled() && ctx.current_pass_index() == 0 && retained;
+    let input_or_motion = keep_input;
     let keep_input = keep_input || !visible;
     // A parked bookmark is not an old gesture or a request. Let only a
     // current authorized transcript resolve it; explicit wheel/D-pad input
     // wins over restoration and a covered pass does not spend it.
     let current = f.app.chat_tab_restore_session.reader_position(
         &f.app.state, &f.app.prefs.chat_tab_restore, target.into());
-    let first_pass = ctx.current_pass_index() == 0 && !ctx.will_discard();
-    let picker_eligible = picker_return && visible && f.app.state.online()
-        && transcript_clip(ui, area).is_some();
-    let (bookmark, picker) = ctx.data_mut(|d| {
+    let first_pass = ctx.current_pass_index() == 0 && retained;
+    let clip_visible = transcript_clip(ui, area).is_some();
+    let picker_eligible = picker_return && visible && f.app.state.online() && clip_visible;
+    let host_close_eligible = host_picker_back == Some(true) && visible_surface
+        && ui.is_visible() && !ui.is_enabled() && clip_visible && f.app.state.online() && !f.app.exiting;
+    let (bookmark, picker, parked) = ctx.data_mut(|d| {
         let mut history = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope))?;
         let dormant = f.app.chat_tab_restore_session.has_dormant_reader(
             &f.app.state, &f.app.prefs.chat_tab_restore, target.into());
@@ -1143,13 +1208,29 @@ pub(super) fn restore_prepend(
             history.forget_prepend_origin();
         }
         let pending = history.bookmark_candidate(current, dormant, user_scroll);
-        let picker = if first_pass {
-            history.take_picker_reading(frame, picker_eligible && pending.is_none(),
-                keep_input || !f.app.state.online())
-        } else { None };
+        let mut parked = false;
+        let hosted = history.picker_host_back_pending();
+        let interrupted = input_or_motion || !f.app.state.online() || (hosted && new_input);
+        let picker = if host_picker_back.is_some() {
+            // The original host disabled this exact paint. Never relocate or
+            // consume here; a discarded pass cannot certify the bridge.
+            if retained {
+                parked = history.park_picker_host_back(frame,
+                    host_close_eligible && pending.is_none() && !history.bookmark_waiting, interrupted);
+            }
+            None
+        } else if first_pass {
+            history.take_picker_reading(frame,
+                picker_eligible && pending.is_none() && (!hosted || !history.bookmark_waiting),
+                keep_input || interrupted)
+        } else {
+            if retained { history.retire_unqualified_picker_host_back(); }
+            None
+        };
         d.insert_temp(key, history);
-        Some((pending, picker))
+        Some((pending, picker, parked))
     })?;
+    if parked { ctx.request_repaint(); }
     if let Some(bookmark) = bookmark {
         if !visible { return None; }
         let clip = transcript_clip(ui, area)?;
@@ -2653,6 +2734,206 @@ mod tests {
     }
 
     #[test]
+    fn m37k_native_chat_host_back_restores_reader_after_paint_only() {
+        use super::super::{BigPicture, ChatTarget, Frame, Page};
+        use super::super::super::{input::Press, steam_skin_switch::ActiveSkin, PictureSurface};
+        use egui::{Event, Key, Modifiers, Rect, pos2, vec2};
+        use system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference};
+        // Real painter only in an isolated synthetic profile. The fixture
+        // never attaches a real client or installs a network image loader.
+        const CHILD: &str = "AURORA_M37K_NATIVE_CHAT_BACK_CHILD";
+        const DONE: &str = "M37K_NATIVE_CHAT_BACK_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::m37k_native_chat_host_back_restores_reader_after_paint_only");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &name, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let mut app = Box::new(crate::app::SteamApp::new(
+            &eframe::CreationContext::_new_kittest(egui::Context::default()), None));
+        assert!(app.demo);
+        app.demo = false;
+        app.prefs.ui_nav_sounds = false;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        let (owner, peer) = (76_561_000_000_000_041, 76_561_000_000_000_042);
+        let message = |i: u64| format!("synthetic-row-{i} {}", "synthetic words ".repeat(12));
+        let dm = |time, text| model::ChatMessage { friend: peer, from: peer, time, text,
+            invite: None, group_invite: None, media: vec![] };
+        let group = |time, ordinal, text| model::GroupMessage { group_id: 3, chat_id: 4,
+            from: peer, time, ordinal, text, invite: None, group_invite: None, deleted: false,
+            server_msg: None, reactions: vec![], mentioned_me: false, media: vec![] };
+        for (mode, scale) in [(0, 1.0), (1, 1.5), (2, 1.0), (3, 1.5)] {
+        for target in [ChatTarget::Friend(peer), ChatTarget::Group(3, 4)] {
+            let mut proved = false;
+            // Geometry search over fixed short actual viewports, not timing or
+            // warm-up retries. Both kinds must have a real omitted parent paint.
+            for height in [520.0, 560.0, 600.0, 640.0, 680.0, 720.0, 760.0] {
+                app.state = client::State::default();
+                app.state.steam_id = owner;
+                app.state.launch_epoch = 17;
+                app.state.phase = client::state::Phase::LoggedIn;
+                app.state.link = client::Link::Online;
+                app.state.friends.insert(peer, model::Relationship::Friend);
+                app.state.inventories.insert((owner, 753, 6), model::Inventory {
+                    steam_id: owner, app_id: 753, context_id: 6, ..Default::default()
+                });
+                match target {
+                    ChatTarget::Friend(_) => for i in 0..10 {
+                        app.state.chats.get_or_default(peer).push(dm(100 + i, message(i)));
+                    },
+                    ChatTarget::Group(..) => {
+                        app.state.chat_groups.insert(3, model::ChatGroup {
+                            id: 3, my_rank: 20, time_joined: 1, default_role_id: 7,
+                            role_actions: vec![model::ChatRoleActions { role_id: 7, can_view_history: true, ..Default::default() }],
+                            rooms: vec![model::ChatRoomChannel { id: 4, ..Default::default() }],
+                            ..Default::default()
+                        });
+                        app.state.group_more_history.insert((3, 4), false);
+                        for i in 0..10 {
+                            app.state.group_messages.get_or_default((3, 4)).push(group(100 + i, 2, message(i)));
+                        }
+                    }
+                }
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ctx.data_mut(|d| d.insert_temp(super::super::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+                ui::install_fonts_with(&ctx, false);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = Box::new(BigPicture::default());
+                bp.active = true;
+                bp.surface = PictureSurface::Launcher;
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.settings.publish_view_scale_config(AccessibilityConfig {
+                    ui_view_scale: Some(ViewScalePreference::Manual(scale)), ..Default::default()
+                });
+                bp.bind_chat_account(owner);
+                bp.open(Page::Chat(target), 0.0);
+                bp.chat_for = Some(target);
+                bp.chat_follow = false;
+                bp.drafts.bind(owner);
+                bp.drafts.select(Some(target));
+                let opener = super::super::chat_emoticons::button_id();
+                let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, height));
+                let key = history_key(&bp, &ctx);
+                let scroll_key = format!("chat-{target:?}");
+                let mut step = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, seed: bool,
+                    presses: Vec<Press>, events: Vec<Event>| {
+                    let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                    let mut actions = Vec::new();
+                    let mut paint_only = false;
+                    bp.queued.extend(presses);
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
+                        time: Some(now), events, ..Default::default() }, |ui| {
+                        if seed {
+                            let f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                                s: scale, view, pad: 12.0, now, x: false, y: false, lb: false, rb: false,
+                                lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                            let mut history = History::default();
+                            history.bind_scope(visit_scope(bp, &f, target));
+                            history.requested = Instant::now().checked_sub(RETRY_AFTER);
+                            history.bookmark_checked = true;
+                            ui.ctx().data_mut(|d| d.insert_temp(key, history));
+                        }
+                        // Real root host entry, not a direct bp.back, a
+                        // direct chat_page draw or a manually minted receipt.
+                        bp.frame(app, ui, &mut actions);
+                        paint_only = bp.chat_picker_back_paint_only(app, ui.ctx(), target);
+                    });
+                    textures.finish(&mut output);
+                    assert!(actions.is_empty());
+                    assert!(rx.try_recv().is_err(), "synthetic chat frame must not issue any client request");
+                    let history = ctx.data(|d| d.get_temp::<History>(key)).unwrap();
+                    (history, paint_only)
+                };
+                let _ = step(&mut bp, &mut app, true, vec![], vec![]);
+                let Some(layout) = bp.chat_layout_cache.as_ref().filter(|l| l.target == target) else { continue; };
+                let Some((top, ..)) = layout.laid.get(3) else { continue; };
+                let old_pos = (*top - 12.0).max(0.0);
+                let sc = bp.scroller(&scroll_key);
+                sc.pos = old_pos;
+                sc.target = old_pos;
+                bp.chat_follow = false;
+                let (painted, _) = step(&mut bp, &mut app, false, vec![], vec![]);
+                let Some(reading) = painted.reading.filter(|r| painted.picker_origin_frame == Some(r.frame)) else { continue; };
+                assert!(reading.anchors.iter().any(Option::is_some));
+                bp.focus.current = Some(opener);
+                let (covered, _) = step(&mut bp, &mut app, false, vec![Press::Y], vec![]);
+                if covered.picker_reading.is_none() { continue; }
+                let (covered, _) = step(&mut bp, &mut app, false, vec![], vec![]);
+                assert!(covered.picker_reading.is_some() && covered.reading.is_none());
+                assert!(bp.chat_emoticon_picker);
+                let long = "earlier synthetic row ".repeat(55);
+                match target {
+                    ChatTarget::Friend(_) => app.state.chats.get_or_default(peer).insert(0, dm(99, long)),
+                    ChatTarget::Group(..) => app.state.group_messages.get_or_default((3, 4)).insert(0, group(100, 1, long)),
+                }
+                let esc = |pressed| Event::Key { key: Key::Escape, physical_key: Some(Key::Escape),
+                    pressed, repeat: false, modifiers: Modifiers::NONE };
+                let (presses, events) = match mode {
+                    0 => (vec![Press::B], vec![]),
+                    1 => (vec![], vec![esc(true)]),
+                    2 => (vec![Press::Y], vec![]),
+                    _ => {
+                        assert!(bp.focus.exists(opener), "real enabled composer button is registered");
+                        bp.focus.current = Some(opener);
+                        (vec![Press::A], vec![])
+                    }
+                };
+                let (closing, host_receipt) = step(&mut bp, &mut app, false, presses, events);
+                assert_eq!(bp.page(), Page::Chat(target));
+                assert!(!bp.chat_emoticon_picker);
+                let returned = if mode < 2 {
+                    assert!(host_receipt && closing.picker_host_back_pending() && closing.reading.is_none(),
+                        "actual host B/Esc paints only and parks the exact last reader");
+                    assert_eq!(bp.focus.current, Some(opener));
+                    let (next, host_receipt) = step(&mut bp, &mut app, false, vec![],
+                        if mode == 1 { vec![esc(false)] } else { vec![] });
+                    assert!(!host_receipt);
+                    next
+                } else {
+                    assert!(!host_receipt, "ordinary enabled Y/button needs no host bridge");
+                    closing
+                };
+                let new = returned.reading.expect("first live uncovered parent really painted");
+                assert!(returned.picker_reading.is_none() && returned.picker_read_hold);
+                assert!(!bp.chat_follow);
+                assert!(new.pos > reading.pos + 25.0);
+                let old = reading.anchors[0].unwrap();
+                let restored = new.anchors.iter().flatten().find(|a| a.row == old.row)
+                    .expect("same unique visible row survived the earlier arrival");
+                assert!((restored.inset - old.inset).abs() <= 1.0);
+                if mode < 2 { assert_eq!(bp.focus.current, Some(opener)); }
+                // The subsequently independent wheel owns the read position.
+                let events = vec![Event::PointerMoved(view.center()), Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -1.0),
+                    modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                }];
+                let (scrolled, _) = step(&mut bp, &mut app, false, vec![], events);
+                assert!(scrolled.picker_reading.is_none() && !scrolled.picker_read_hold);
+                assert!(bp.scroller(&scroll_key).target > new.pos);
+                proved = true;
+                break;
+            }
+            assert!(proved, "no actual short ordinary-picker-covered parent for {target:?} mode {mode} scale {scale}");
+        }
+        }
+        println!("{DONE}");
+    }
+
+    #[test]
     fn m36v_picker_reader_rejects_gap_reopen_scope_scroll_and_nonunique_row() {
         let scope = super::super::Id::unique("synthetic-picker-reader");
         let old = AnchorRow { key: Some(((30, 1), 7)), top: 25.0, height: 40.0 };
@@ -2695,6 +2976,151 @@ mod tests {
         h.cover_reader_with_picker(11, true, true);
         h.bind_scope(scope.with("new-login-room-visit"));
         assert!(h.take_picker_reading(12, true, false).is_none());
+    }
+
+    #[test]
+    fn m37k_host_picker_back_parks_only_adjacent_painted_reader() {
+        let scope = super::super::Id::unique("synthetic-host-picker-reader");
+        let row = AnchorRow { key: Some(((30, 1), 7)), top: 220.0, height: 40.0 };
+        let clip = (2.0, 95.0);
+        let anchors = visible_anchors([row].into_iter(), 208.0, clip);
+        let fresh = || {
+            let mut h = History::default();
+            h.bind_scope(scope);
+            h.remember_reading(10, 208.0, anchors, false);
+            h.mark_picker_origin(10, true);
+            h.cover_reader_with_picker(11, true, true);
+            h.cover_reader_with_picker(12, true, false);
+            h
+        };
+        let mut h = fresh();
+        assert!(h.park_picker_host_back(13, true, false));
+        assert!(h.park_picker_host_back(13, true, false), "same retained close is idempotent");
+        assert!(h.picker_read_hold && h.reading.is_none());
+        let mut replay = h;
+        assert!(replay.take_picker_reading(13, true, false).is_none());
+        let held = h.take_picker_reading(14, true, false).unwrap();
+        let moved = AnchorRow { top: 280.0, ..row };
+        assert_eq!(relocated_reading([moved].into_iter(), held, clip), Some(Some(268.0)));
+        assert_eq!(visible_anchors([moved].into_iter(), 268.0, clip), anchors);
+        assert!(h.take_picker_reading(14, true, false).is_none());
+        assert!(h.picker_read_hold);
+        h.take_picker_reading(15, false, true);
+        assert!(!h.picker_read_hold);
+        // No receipt, nonadjacent close, real cover or fresh scroll cannot
+        // create a bridge. A second close, scope replacement or unqualified
+        // adjacent sizing pass cannot extend the one-shot lifetime.
+        for (frame, eligible, interrupted) in [(14, true, false), (13, false, false), (13, true, true)] {
+            let mut h = fresh();
+            assert!(!h.park_picker_host_back(frame, eligible, interrupted));
+            assert!(h.take_picker_reading(frame + 1, true, false).is_none() && !h.picker_read_hold);
+        }
+        for (frame, eligible, interrupted) in [(15, true, false), (14, false, false), (14, true, true)] {
+            let mut h = fresh();
+            assert!(h.park_picker_host_back(13, true, false));
+            assert!(h.take_picker_reading(frame, eligible, interrupted).is_none());
+            assert!(!h.picker_read_hold);
+        }
+        let mut h = fresh();
+        assert!(h.park_picker_host_back(13, true, false));
+        assert!(!h.park_picker_host_back(14, true, false));
+        let mut h = fresh();
+        assert!(h.park_picker_host_back(13, true, false));
+        h.cover_reader_with_picker(14, true, true);
+        assert!(h.take_picker_reading(15, true, false).is_none());
+        let mut h = fresh();
+        assert!(h.park_picker_host_back(13, true, false));
+        h.bind_scope(scope.with("new-visit"));
+        assert!(h.take_picker_reading(14, true, false).is_none());
+        let mut h = fresh();
+        assert!(h.park_picker_host_back(13, true, false));
+        h.retire_unqualified_picker_host_back();
+        assert!(h.take_picker_reading(15, true, false).is_none());
+        let mut h = fresh();
+        assert!(h.park_picker_host_back(13, true, false));
+        h.repaint_picker_host_back(13);
+        assert!(!h.picker_host_back_pending());
+        assert!(h.take_picker_reading(14, true, false).is_none(), "discarded close without retained proof expires");
+        let mut h = fresh();
+        assert!(h.park_picker_host_back(13, true, false));
+        h.repaint_picker_host_back(13);
+        assert!(h.park_picker_host_back(13, true, false));
+        assert!(h.take_picker_reading(14, true, false).is_some());
+    }
+
+    #[test]
+    fn m37k_host_picker_back_retained_pass_reflows_measured_anchor() {
+        use egui::{Color32, FontId, Pos2, Rect, Vec2};
+        for late_discard in [false, true] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 180.0));
+        let body = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(180.0, 100.0));
+        let clip = (2.0, 98.0);
+        let mut h = History::default();
+        h.bind_scope(super::super::Id::unique("synthetic-egui-picker-reader"));
+        let mut old = None;
+        let mut restored = None;
+        let mut park_passes = Vec::new();
+        let mut pass_reads = 0;
+        for stage in 0..4 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                time: Some(stage as f64 + 1.0), ..Default::default() }, |ui| {
+                let frame = ctx.cumulative_frame_nr();
+                let pass = ctx.current_pass_index();
+                if stage == 1 {
+                    // A genuinely painted synthetic tray replaces the reader.
+                    ui.painter().rect_filled(body, 0.0, Color32::DARK_GRAY);
+                    h.cover_reader_with_picker(frame, true, true);
+                    return;
+                }
+                if stage == 2 {
+                    if pass != 0 { h.repaint_picker_host_back(frame); }
+                    if pass == 0 && !late_discard { ctx.request_discard("synthetic exact host close sizing"); }
+                    ui.disable();
+                    ui.painter().rect_filled(body, 0.0, Color32::GRAY);
+                    if !ctx.will_discard() {
+                        park_passes.push((pass, h.park_picker_host_back(frame, !ui.is_enabled(), false)));
+                    }
+                    if pass == 0 && late_discard { ctx.request_discard("synthetic late close discard"); }
+                    return;
+                }
+                // Actual galley metrics and clipped row ink, not fixed row
+                // heights. Only the synthetic prefix's wrap changes.
+                let prefix = ui.painter().layout("synthetic prefix ".repeat(if stage == 0 { 2 } else { 16 }),
+                    FontId::proportional(16.0), Color32::WHITE, 148.0);
+                let anchor = ui.painter().layout("synthetic anchor row".into(), FontId::proportional(16.0),
+                    Color32::WHITE, 148.0);
+                let row = AnchorRow { key: Some(((31, 1), 7)), top: prefix.size().y + 12.0, height: anchor.size().y };
+                let first = AnchorRow { key: Some(((30, 1), 7)), top: 0.0, height: prefix.size().y };
+                let rows = [first, row];
+                let pos = if stage == 0 { row.top - 12.0 } else {
+                    let Some(pos) = h.take_picker_reading(frame, pass == 0 && !ctx.will_discard(), false)
+                        .and_then(|reading| relocated_reading(rows.into_iter(), reading, clip)).flatten() else { return; };
+                    pass_reads += 1;
+                    pos
+                };
+                let painter = ui.painter().with_clip_rect(body.shrink(2.0));
+                painter.galley(Pos2::new(body.left(), body.top() - pos), prefix, Color32::WHITE);
+                painter.galley(Pos2::new(body.left(), body.top() + row.top - pos), anchor, Color32::WHITE);
+                let anchors = visible_anchors(rows.into_iter(), pos, clip);
+                if stage == 0 {
+                    old = Some((pos, anchors));
+                    h.remember_reading(frame, pos, anchors, false);
+                    h.mark_picker_origin(frame, true);
+                } else { restored = Some((pos, anchors)); }
+            });
+            textures.finish(&mut out);
+        }
+        assert_eq!(park_passes, if late_discard { vec![(0, true), (1, true)] } else { vec![(1, true)] });
+        assert_eq!(pass_reads, 1);
+        let (old_pos, old_anchors) = old.unwrap();
+        let (new_pos, new_anchors) = restored.unwrap();
+        assert!(new_pos > old_pos + 25.0);
+        assert_eq!(new_anchors[0], old_anchors[0]);
+        assert!(h.picker_reading.is_none() && h.picker_read_hold);
+        }
     }
 
     #[test]
