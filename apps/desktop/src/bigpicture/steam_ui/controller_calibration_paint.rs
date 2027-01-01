@@ -20,7 +20,16 @@ pub(crate) fn gyro_calibration_pose_expiry(
         *invalid_through = Some(invalid_through.map_or(now, |previous| previous.max(now)));
         return None;
     };
-    invalid_through.is_none_or(|boundary| observed > boundary).then_some(expires)
+    if invalid_through.is_some_and(|boundary| observed <= boundary) {
+        return None;
+    }
+    // Keep the current packet eligible for paint-only repeats up to its
+    // unchanged deadline, but do not allow an older report to replace it.
+    // The same exclusive floor also retires equal stamps across a gap.
+    if let Some(before_observed) = observed.checked_sub(std::time::Duration::from_nanos(1)) {
+        *invalid_through = Some(invalid_through.map_or(before_observed, |old| old.max(before_observed)));
+    }
+    Some(expires)
 }
 
 /// Format a gyro calibration readback only during its host-verified pose
@@ -537,6 +546,12 @@ pub(crate) fn paint_stick_deadzone_gauge(
     }
     let travel = (gauge.outer_radius - gauge.dot_radius).max(0.0);
     let dot_pos = gauge.center + vec2(sx * travel, sy * travel);
+    let dot_bounds = Rect::from_center_size(dot_pos, vec2(gauge.dot_radius * 2.0, gauge.dot_radius * 2.0));
+    // A clipped marker must not look like a different measured position.
+    // Do not relocate it into the clip; the backdrop remains visible.
+    if !p.clip_rect().contains_rect(dot_bounds) {
+        return;
+    }
     p.circle_filled(dot_pos, gauge.dot_radius, CALIBRATION_DOT_FILL);
     p.circle_filled(dot_pos, gauge.dot_radius * 0.70, CALIBRATION_DOT_HALO);
     p.circle_filled(dot_pos, gauge.dot_radius * 0.42, CALIBRATION_DOT_FILL);
@@ -1189,6 +1204,76 @@ mod tests {
         assert_eq!(pose(Some(4), 4), Some(t(154)));
         assert_eq!(pose(Some(1), 5), None);
         assert_eq!(pose(Some(4), 154), None);
+    }
+
+    #[test]
+    fn w53_m42h_gyro_pose_rejects_late_report_after_recovery_without_extending_repeats() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let report = |n| Some((ms(n), ms(n + 150)));
+        let mut floor = None;
+
+        assert_eq!(gyro_calibration_pose_expiry(&mut floor, report(10), ms(11)), Some(ms(160)));
+        assert_eq!(gyro_calibration_pose_expiry(&mut floor, None, ms(12)), None);
+        assert_eq!(gyro_calibration_pose_expiry(&mut floor, report(12), ms(13)), None);
+        assert_eq!(gyro_calibration_pose_expiry(&mut floor, report(20), ms(21)), Some(ms(170)));
+
+        let retrograde = gyro_calibration_pose_expiry(&mut floor, report(19), ms(22));
+        assert_eq!(retrograde, None, "a fresh-looking older packet cannot revive a stale offset");
+        assert_eq!(gyro_calibration_readback_for_frame(retrograde, ms(22), || Some("old")), None);
+
+        let repaint = gyro_calibration_pose_expiry(&mut floor, report(20), ms(169));
+        assert_eq!(repaint, Some(ms(170)), "same packet does not move the deadline");
+        assert_eq!(gyro_calibration_readback_for_frame(repaint, ms(170), || Some("old")), None);
+        assert_eq!(gyro_calibration_pose_expiry(&mut floor, report(20), ms(170)), None);
+        assert_eq!(gyro_calibration_pose_expiry(&mut floor, report(170), ms(171)), None);
+        assert_eq!(gyro_calibration_pose_expiry(&mut floor, report(171), ms(171)), Some(ms(321)));
+    }
+
+    #[test]
+    fn w53_m42h_live_stick_marker_keeps_measured_position_or_stays_unpainted() {
+        for scale in [1.0, 1.42, 1.5] {
+            for side in [StickCalibrationSide::Left, StickCalibrationSide::Right] {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let view = Rect::from_min_size(pos2(17.0, 11.0), vec2(680.0, 700.0));
+                let page = CalibrationPageLayout::compute_for_side(view, side, scale);
+                let gauge = StickDeadzoneGaugeLayout::compute(page.stage, side, scale);
+                let cutoff = gauge.center.y + (gauge.outer_radius - gauge.dot_radius) * std::f32::consts::FRAC_1_SQRT_2;
+                let cropped = Rect::from_min_max(view.min, pos2(view.right(), cutoff));
+                let sample = (f32::MAX, f32::MAX);
+                let frames = [(view, sample, true), (cropped, sample, false),
+                    (view, (f32::NAN, 0.25), false), (view, sample, true)];
+                let mut first = None;
+                for (clip, input, live) in frames {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                        let painter = ui.painter().with_clip_rect(clip);
+                        paint_stick_deadzone_gauge(&painter, &gauge, side, 10_000, input);
+                    });
+                    textures.finish(&mut out);
+                    let marker = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        Shape::Circle(c) if c.fill == CALIBRATION_DOT_FILL => Some((c, shape.clip_rect)),
+                        _ => None,
+                    });
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
+                        if c.fill == CALIBRATION_OUTER_FILL)));
+                    assert_eq!(marker.is_some(), live, "scale {scale}, side {side:?}");
+                    if let Some((circle, marker_clip)) = marker {
+                        let diameter = circle.radius * 2.0;
+                        assert!(marker_clip.contains_rect(Rect::from_center_size(circle.center, vec2(diameter, diameter))));
+                        let displacement = circle.center - gauge.center;
+                        assert!(displacement.x > 0.0 && displacement.y > 0.0);
+                        assert!((displacement.length() + circle.radius - gauge.outer_radius).abs() < 0.01);
+                        if let Some(first) = first {
+                            assert_eq!(first, circle.center, "reopening the clip does not relocate the data");
+                        }
+                        first = Some(circle.center);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
