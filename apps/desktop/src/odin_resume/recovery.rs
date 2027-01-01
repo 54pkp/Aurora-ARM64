@@ -438,6 +438,8 @@ pub(crate) enum GameReconciliation {
     BigPictureActive,
     DesktopActive,
     GameSurvived { app_id: Option<AppId> },
+    /// A fresh awake snapshot after an observation gap, not evidence of a pre-sleep game.
+    GameActiveAfterGap { app_id: Option<AppId> },
     GameReplaced { app_id: Option<AppId> },
     GameExitedRestoreBigPicture { app_id: Option<AppId> },
     GameExitedRestoreDesktop { app_id: Option<AppId> },
@@ -2119,7 +2121,7 @@ impl Recovery {
         overtook_prepare: bool,
     ) -> WakeEffects {
         self.sleep_downloads.wake(now);
-        self.finish_wake(now, current, overtook_prepare)
+        self.finish_wake(now, current, overtook_prepare, false)
     }
 
     /// Handle `Action::Reconnected` after a `logind` observation gap.
@@ -2137,7 +2139,7 @@ impl Recovery {
         // through a monitor gap. Retire physical controls before reprobe.
         WakeEffects {
             needs_neutral_pad_flush: true,
-            ..self.finish_wake(now, current, false)
+            ..self.finish_wake(now, current, false, true)
         }
     }
 
@@ -2165,6 +2167,7 @@ impl Recovery {
         now: Instant,
         current: CurrentState,
         overtook_prepare: bool,
+        monitor_reconnect: bool,
     ) -> WakeEffects {
         let had_prepare = self.pre_sleep.is_some();
         self.wake_epoch = self.wake_epoch.saturating_add(1);
@@ -2191,6 +2194,13 @@ impl Recovery {
                     self.pending_reconcile = None;
                     self.last_awake = Some(live);
                     (GameReconciliation::GameReplaced { app_id: live.activity.app_id() },
+                        PadRefreshAction::LiveResyncOnly, false)
+                } else if game_running_now && monitor_reconnect && !had_prepare {
+                    // An awake snapshot after loss can recheck live devices, but cannot
+                    // establish that this game survived a sleep. Do not create a new
+                    // exit/focus waiter for it (including a coalesced loss/reconnect).
+                    self.pending_reconcile = None;
+                    (GameReconciliation::GameActiveAfterGap { app_id },
                         PadRefreshAction::LiveResyncOnly, false)
                 } else if game_running_now {
                     self.pending_reconcile = Some(PendingReconcile {
@@ -2885,6 +2895,100 @@ mod tests {
         recovery.on_prepare_for_sleep(game.as_snapshot());
         assert!(!recovery.on_wake(now, game, false).needs_neutral_pad_flush);
     }
+
+    #[test]
+    fn m43j_monitor_reconnect_without_prepare_does_not_rearm_game_exit_waiter() {
+        let t = Instant::now();
+        let game = big_picture_state(Some(620), true);
+        let home = big_picture_state(None, true);
+        let builtin = PadDeviceSnapshot {
+            device_id: "odin-builtin-0".into(),
+            transport: PadTransport::BuiltIn,
+            connected: true,
+        };
+        for explicit_loss in [true, false] {
+            let mut recovery = Recovery::default();
+            recovery.observe_connected_pads(&[builtin.clone()]);
+            recovery.begin_sleep_pads(&[builtin.clone()]);
+            recovery.on_prepare_for_sleep(game.as_snapshot());
+            recovery.on_wake(t, game, false);
+            assert!(recovery.next_reconcile_wait(t).is_some());
+            // The watch may deliver MonitorLost separately, or coalesce it into Reconnected.
+            if explicit_loss {
+                recovery.on_monitor_lost();
+                assert!(recovery.next_reconcile_wait(t).is_none());
+                assert!(recovery.tick_pad_rebind(t, true, false, || panic!("retired pad probe")).is_none());
+            }
+            let reconnect_t = t + Duration::from_millis(100);
+            let rec = recovery.on_reconnected(reconnect_t, game);
+            assert_eq!(rec.reconciliation, GameReconciliation::GameActiveAfterGap { app_id: Some(620) });
+            assert!(!rec.restore_bigpicture_focus);
+            assert_eq!(rec.pad_refresh, PadRefreshAction::LiveResyncOnly);
+            assert!(recovery.next_reconcile_wait(reconnect_t).is_none(),
+                "an awake snapshot after a gap must not arm an exit waiter for this game");
+            // During the old thaw window a delayed stop must not trigger a new cleanup.
+            recovery.observe_awake(home.as_snapshot());
+            assert!(recovery.tick_game_reconciliation(t + Duration::from_millis(200), home).is_none());
+            // The new pad inventory still settles once, even after the old waiter is retired.
+            assert!(matches!(recovery.tick_pad_rebind(t + Duration::from_millis(200), false, false, || vec![builtin.clone()]),
+                Some(PadRebindStep::Settled { .. })));
+            assert!(recovery.tick_pad_rebind(reconnect_t + PAD_REBIND_BUDGET, false, false,
+                || panic!("settled pad probe repeated")).is_none());
+            assert!(recovery.tick_game_reconciliation(reconnect_t + PAD_REBIND_BUDGET, home).is_none());
+
+            // A fresh, real prepare/wake retains the original same-game one-shot exit policy.
+            let fresh = CurrentState { playing_revision: 3, ..game };
+            let fresh_home = CurrentState { playing_revision: 4, ..home };
+            let wake2_t = reconnect_t + PAD_REBIND_BUDGET + Duration::from_secs(1);
+            recovery.on_prepare_for_sleep(fresh.as_snapshot());
+            recovery.on_monitor_lost();
+            let fresh_wake = recovery.on_reconnected(wake2_t, fresh);
+            assert_eq!(fresh_wake.reconciliation, GameReconciliation::GameSurvived { app_id: Some(620) });
+            assert!(recovery.next_reconcile_wait(wake2_t).is_some());
+            recovery.observe_awake(fresh_home.as_snapshot());
+            let exit = recovery.tick_game_reconciliation(wake2_t + Duration::from_millis(200), fresh_home).unwrap();
+            assert_eq!(exit.app_id, Some(620));
+            assert!(exit.restore_bigpicture_focus);
+            assert_eq!(exit.pad_refresh, PadRefreshAction::FullRescan);
+            assert!(recovery.tick_game_reconciliation(wake2_t + Duration::from_millis(250), fresh_home).is_none());
+            assert!(recovery.next_reconcile_wait(wake2_t + GAME_RECONCILE_WINDOW).is_none());
+            assert_eq!(recovery.dpms_toggles(), 0);
+        }
+    }
+
+
+    #[test]
+    fn m43j_old_deadline_cannot_consume_current_reconciliation() {
+        let t0 = Instant::now();
+        let old = CurrentState { playing_revision: 41, ..big_picture_state(Some(620), true) };
+        let current = CurrentState { playing_revision: 43, ..old };
+        let stopped = CurrentState { playing_revision: 44, ..big_picture_state(None, true) };
+        let mut recovery = Recovery::default();
+
+        recovery.on_prepare_for_sleep(old.as_snapshot());
+        recovery.on_wake(t0, old, false);
+        let old_deadline = t0 + GAME_RECONCILE_WINDOW;
+        // A second real sleep/wake has its own deadline, even on the same AppID.
+        let t1 = t0 + Duration::from_millis(500);
+        recovery.on_prepare_for_sleep(current.as_snapshot());
+        assert!(recovery.next_reconcile_wait(t1).is_none());
+        recovery.on_wake(t1, current, false);
+        recovery.observe_awake(current.as_snapshot());
+        assert!(recovery.tick_game_reconciliation(old_deadline, current).is_none());
+        assert!(recovery.next_reconcile_wait(old_deadline).is_some());
+
+        // The old timer must not retire the current waiter; only the new game
+        // exiting inside its current window owns the one shot.
+        let stop_at = old_deadline + Duration::from_millis(100);
+        recovery.observe_awake(stopped.as_snapshot());
+        let exit = recovery.tick_game_reconciliation(stop_at, stopped).unwrap();
+        assert_eq!(exit.app_id, Some(620));
+        assert!(exit.restore_bigpicture_focus);
+        assert_eq!(exit.pad_refresh, PadRefreshAction::FullRescan);
+        assert!(recovery.tick_game_reconciliation(t1 + GAME_RECONCILE_WINDOW, stopped).is_none());
+        assert!(recovery.next_reconcile_wait(t1 + GAME_RECONCILE_WINDOW).is_none());
+    }
+
 
     #[test]
     fn w52_monitor_gap_retires_old_game_focus_and_hotplug_rebind() {
