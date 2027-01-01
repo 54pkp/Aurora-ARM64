@@ -933,6 +933,92 @@ mod software {
 }
 #[cfg(test)]
 pub(crate) use software::{blur_rgba8, blur_rgba8_pair};
+
+#[cfg(test)]
+pub(crate) mod veil_evidence {
+    use super::*;
+    use egui::epaint::{ClippedShape, Primitive, RectShape, WHITE_UV};
+
+    // (paint-list index, raw ink, owning scissor, black alpha). A clipped
+    // composite inherits one scissor, not an independent scissor per leaf.
+    pub(crate) type Part = (usize, Rect, Rect, u8);
+
+    pub(crate) fn parts(
+        ctx: &egui::Context, out: &egui::FullOutput,
+        select: impl Fn(usize, &RectShape, Rect) -> bool,
+    ) -> Vec<Part> {
+        fn leaves<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a RectShape>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push(r),
+                egui::Shape::Vec(children) => children.iter().for_each(|s| leaves(s, out)),
+                _ => {}
+            }
+        }
+        let mut result = Vec::new();
+        for (index, entry) in out.shapes.iter().enumerate() {
+            let mut rects = Vec::new();
+            leaves(&entry.shape, &mut rects);
+            for r in rects {
+                if r.fill.a() == 0 || r.fill != Color32::from_black_alpha(r.fill.a())
+                    || !select(index, r, entry.clip_rect) { continue; }
+                assert!(r.rect.is_positive() && entry.clip_rect.contains_rect(r.rect));
+                assert_eq!(r.corner_radius, egui::CornerRadius::ZERO);
+                assert_eq!((r.stroke.width, r.blur_width, r.angle), (0.0, 0.0, 0.0));
+                assert!(r.brush.is_none(), "a textured quad is not the solid veil");
+                // Read the actual egui tessellation, including the inherited
+                // clip. The center must lie inside a triangle of solid veil ink.
+                let mesh = ctx.tessellate(vec![ClippedShape {
+                    shape: egui::Shape::Rect(r.clone()), ..entry.clone()
+                }], out.pixels_per_point);
+                assert_eq!(mesh.len(), 1);
+                assert_eq!(mesh[0].clip_rect, entry.clip_rect);
+                let Primitive::Mesh(m) = &mesh[0].primitive else { panic!("not veil triangles") };
+                let p = r.rect.center();
+                let cross = |a: egui::Pos2, b: egui::Pos2, q: egui::Pos2| {
+                    (b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x)
+                };
+                assert!(m.indices.chunks_exact(3).any(|ix| {
+                    let v = [ix[0], ix[1], ix[2]].map(|i| &m.vertices[i as usize]);
+                    let [a, b, c] = v.map(|v| v.pos);
+                    let edges = [cross(a, b, p), cross(b, c, p), cross(c, a, p)];
+                    v.iter().all(|v| v.color == r.fill && v.uv == WHITE_UV)
+                        && cross(a, b, c) != 0.0
+                        && (edges.iter().all(|x| *x >= 0.0) || edges.iter().all(|x| *x <= 0.0))
+                }), "no solid {:?} mesh at {p:?}", r.fill);
+                result.push((index, r.rect, entry.clip_rect, r.fill.a()));
+            }
+        }
+        result
+    }
+
+    pub(crate) fn assert_coverage(parts: &[Part], viewport: Rect, claims: &[(Rect, u8)]) {
+        // Both observed boundaries and expected ones partition the plane.
+        // Checking entire half-open cell interiors detects even a thin gap,
+        // duplicate, or off-by-one strip: no center sampling or area tolerance.
+        let mut xs = vec![viewport.left(), viewport.right()];
+        let mut ys = vec![viewport.top(), viewport.bottom()];
+        for r in parts.iter().map(|(_, r, clip, _)| r.intersect(*clip))
+            .chain(claims.iter().map(|&(r, _)| r))
+        {
+            assert!(r.is_finite() && r.is_positive() && viewport.contains_rect(r));
+            xs.extend([r.left(), r.right()]);
+            ys.extend([r.top(), r.bottom()]);
+        }
+        xs.sort_by(f32::total_cmp); xs.dedup();
+        ys.sort_by(f32::total_cmp); ys.dedup();
+        for x in xs.windows(2) {
+            for y in ys.windows(2) {
+                let cell = Rect::from_min_max(egui::pos2(x[0], y[0]), egui::pos2(x[1], y[1]));
+                let ink: Vec<_> = parts.iter().filter(|(_, r, clip, _)| r.intersect(*clip).contains_rect(cell))
+                    .map(|part| part.3).collect();
+                let expected = claims.iter().filter(|(r, alpha)| *alpha != 0 && r.contains_rect(cell))
+                    .map(|&(_, alpha)| alpha).max();
+                assert_eq!(ink.as_slice(), expected.as_slice(), "veil coverage at {cell:?}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
