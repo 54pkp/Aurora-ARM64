@@ -623,15 +623,19 @@ impl ClaimedReturn {
         now < self.expires && self.shown_in.is_none()
     }
 
-    fn status(&mut self, current: &Key, menu: u64, now: Instant,
-        still_current: impl FnOnce() -> bool) -> Option<(u64, Option<Outcome>)> {
+    fn matches_recording(&self, current: &Key, now: Instant) -> bool {
         // Only the read side may ignore the visit. Never relax Key/CopyScope
         // equality at either of the original worker authorization boundaries.
         let origin = &self.source;
-        if !self.session(current.scope.owner, current.scope.login, &current.steam_root, now)
-            || current.scope.visit == 0 || current.scope.game != origin.scope.game
-            || current.app != origin.app || current.media_root != origin.media_root
-            || current.path != origin.path || current.stamp != origin.stamp
+        self.session(current.scope.owner, current.scope.login, &current.steam_root, now)
+            && current.scope.visit != 0 && current.scope.game == origin.scope.game
+            && current.app == origin.app && current.media_root == origin.media_root
+            && current.path == origin.path && current.stamp == origin.stamp
+    }
+
+    fn status(&mut self, current: &Key, menu: u64, now: Instant,
+        still_current: impl FnOnce() -> bool) -> Option<(u64, Option<Outcome>)> {
+        if !self.matches_recording(current, now)
             || self.shown_in.is_some_and(|shown| shown != menu) || !still_current() {
             return None;
         }
@@ -654,6 +658,17 @@ impl ClaimedReturn {
             self.shown_in = Some(menu);
         }
     }
+}
+
+fn install_modal(gallery: &mut Gallery, modal: Modal) {
+    // A successfully opened newer chooser supersedes the old Options result
+    // for this recording, even if the new chooser is then cancelled. Do not
+    // consume a returned job belonging to another recording.
+    if gallery.clip_receipt.as_ref().is_some_and(|old|
+        old.matches_recording(&modal.source.key, Instant::now())) {
+        gallery.clip_receipt = None;
+    }
+    gallery.clip_export = Some(modal);
 }
 
 pub(super) fn retire_modal(gallery: &mut Gallery) -> bool {
@@ -781,7 +796,7 @@ pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId) -> b
     bp.media.pending_focus = None;
     bp.focus.take_press();
     restore_focus(&mut bp.focus, modal.button());
-    bp.media.clip_export = Some(modal);
+    install_modal(&mut bp.media, modal);
     ui.ctx().request_repaint();
     true
 }
@@ -2125,16 +2140,29 @@ mod tests {
         // Cancel before claim: the actual page's early exit remains
         // Cancelled; never creates a claimed receipt or starts copy.
         let source = Source::project(&bp.media, app, scope(&app.state, game, visit)).unwrap();
+        let mut old_key = source.key.clone();
+        old_key.scope.visit += 1;
+        let old_permit = Permit::new();
+        old_permit.pulse();
+        assert!(old_permit.claim());
+        let (old_tx, old_rx) = oneshot::channel();
+        let mut old_stage = Stage::Copying { outcome: old_rx, allow_link: None };
+        *instance += 1;
+        bp.media.clip_receipt = ClaimedReturn::detach(
+            &old_key, *instance, &old_permit, &mut old_stage, false, Instant::now());
+        assert!(bp.media.clip_receipt.is_some());
+
         let permit = Arc::new(Permit::new());
         permit.pulse();
         let (_tx, rx) = oneshot::channel();
         *instance += 1;
         let origin = Id::new(("cancel-original", *instance));
-        bp.media.clip_export = Some(Modal {
+        install_modal(&mut bp.media, Modal {
             source, origin, instance: *instance, stage: Stage::Copying { outcome: rx, allow_link: None },
             permit: Arc::clone(&permit), selection: None, fence: Default::default(), leaving: None,
             status_scroll: None, terminal_presented: false, terminal_seen: None, terminal_candidate: None,
         });
+        assert!(old_tx.send(Outcome::Saved).is_err(), "the old success must have no receiver");
         app.toasts.clear();
         assert!(back(&mut bp.media));
         assert!(step(bp, app, None, area));
@@ -2143,6 +2171,66 @@ mod tests {
         assert!(!permit.claim());
         assert_eq!(app.toasts.last().unwrap().title, Outcome::Cancelled.message());
         assert_eq!(bp.focus.current, Some(origin));
+    }
+
+    #[test]
+    fn w53_m43a_fresh_clip_copy_does_not_inherit_prior_readback() {
+        let key = recording_key();
+        let old_job = 11;
+        let new_job = 12;
+        let source = || Source { key: key.clone(),
+            dir: Arc::new(super::super::tests::inert_gallery_handle()) };
+        let make_modal = |source, instance, stage, permit| Modal {
+            source, origin: Id::new(("m43a-clip-copy", instance)), instance, stage, permit,
+            selection: None, fence: Default::default(), leaving: None, status_scroll: None,
+            terminal_presented: false, terminal_seen: None, terminal_candidate: None,
+        };
+        for old_outcome in [Outcome::Saved, Outcome::TargetExists, Outcome::Unconfirmed] {
+            let mut gallery = Gallery::default();
+            let permit = Arc::new(Permit::new());
+            permit.pulse();
+            assert!(permit.claim());
+            let (old_tx, old_rx) = oneshot::channel();
+            install_modal(&mut gallery, make_modal(source(), old_job,
+                Stage::Copying { outcome: old_rx, allow_link: None }, permit));
+            assert!(retire_modal(&mut gallery));
+
+            // Same filename, but a different identity must not consume the
+            // original worker's receipt or project it to the new recording.
+            let mut different = source();
+            different.key.stamp.1 += 1;
+            let different_key = different.key.clone();
+            install_modal(&mut gallery, make_modal(different, new_job,
+                Stage::Finished(Outcome::Cancelled), Arc::new(Permit::new())));
+            assert!(retire_modal(&mut gallery));
+            let receipt = gallery.clip_receipt.as_mut().unwrap();
+            assert_eq!(receipt.status(&different_key, 1, Instant::now(),
+                || panic!("different recording")), None);
+            assert_eq!(receipt.status(&key, 1, Instant::now(), || true), Some((old_job, None)));
+            old_tx.send(old_outcome).unwrap(); // truly late to the original view
+
+            // The next attempt for the original recording supersedes that
+            // buffered result. Its own first completion still travels back.
+            let mut reopened = source();
+            reopened.key.scope.visit += 1;
+            let back = reopened.key.clone();
+            let permit = Arc::new(Permit::new());
+            permit.pulse();
+            assert!(permit.claim());
+            let (fresh_tx, fresh_rx) = oneshot::channel();
+            install_modal(&mut gallery, make_modal(reopened, new_job + 1,
+                Stage::Copying { outcome: fresh_rx, allow_link: None }, permit));
+            assert!(gallery.clip_receipt.is_none());
+            fresh_tx.send(Outcome::Saved).unwrap();
+            assert!(retire_modal(&mut gallery));
+            let receipt = gallery.clip_receipt.as_mut().unwrap();
+            assert_eq!(receipt.status(&back, 2, Instant::now(), || true),
+                Some((new_job + 1, Some(Outcome::Saved))));
+            receipt.notice(old_job, 1); // stale paint cannot acknowledge the new job
+            assert!(receipt.carry(Instant::now()));
+            receipt.notice(new_job + 1, 2);
+            assert!(!receipt.carry(Instant::now()));
+        }
     }
 
     #[test]
