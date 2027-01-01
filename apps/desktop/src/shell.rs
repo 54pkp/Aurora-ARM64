@@ -2217,13 +2217,49 @@ fn friend_list_inner(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut V
     let owner = if desktop { desktop_friend_owner(&app.state, app.demo) } else { None };
     let categories = if owner.is_some() && filter.is_empty() { desktop_friend_categories(&app.state) } else { None };
     let sections = friend_sections(&app.state, &app.prefs, list, &filter, owner, categories.as_ref());
+    let label = if desktop {
+        FriendRowLabel::Desktop { owner, nickname_parens: app.prefs.friends_nickname_parens }
+    } else {
+        FriendRowLabel::Shared
+    };
     let clicked = paint_friend_sections(ui, t, list.is_empty(), &sections, |ui, p, style, column| {
-        friend_row(app, ui, t, p, actions, selected == Some(p.steam_id), style, column)
+        friend_row(app, ui, t, p, actions, selected == Some(p.steam_id), style, column, label)
     });
     if let Some(id) = clicked && selected.is_none() {
         actions.push(Action::OpenChat(id));
     }
     clicked
+}
+
+#[derive(Clone, Copy)]
+enum FriendRowLabel {
+    Shared,
+    Desktop { owner: Option<model::SteamId>, nickname_parens: bool },
+}
+
+impl FriendRowLabel {
+    fn name(self, state: &client::State, row: &Persona) -> String {
+        match self {
+            Self::Shared => row.display_name(),
+            Self::Desktop { owner, nickname_parens } => {
+                use crate::bigpicture::steam_skin_views::friend_display_name;
+
+                // A row snapshot supplies the peer identity, not a private
+                // nickname. Read nicknames only from the current accepted roster.
+                let current = if owner == desktop_friend_owner(state, false) && owner.is_some()
+                    && state.friends.get(&row.steam_id) == Some(&model::Relationship::Friend)
+                {
+                    state.personas.get(&row.steam_id).filter(|p| p.steam_id == row.steam_id)
+                } else {
+                    None
+                };
+                match current {
+                    Some(persona) => friend_display_name(persona, true, nickname_parens),
+                    None => friend_display_name(row, false, nickname_parens),
+                }
+            }
+        }
+    }
 }
 
 fn friend_row_id(parent: egui::Id, state: &client::State, peer: model::SteamId) -> egui::Id {
@@ -2265,6 +2301,7 @@ fn friend_clicked(response: &egui::Response) -> bool {
 fn paint_friend_row(
     ui: &mut Ui, t: &Theme, state: &client::State, p: &Persona,
     actions: &mut Vec<Action>, selected: bool, style: FriendRowStyle, column: egui::Rangef,
+    label: FriendRowLabel,
 ) -> Option<(egui::Response, String, Option<model::AppId>)> {
     // A rename, sort/filter or presence-bucket transition cannot hand a
     // pressed row (or its nested game link/context menu) to a different peer.
@@ -2285,7 +2322,7 @@ fn paint_friend_row(
     let offline = !presence.online();
     let color = presence.color(t);
     let game = current_friend_row_game(state, p, presence);
-    let name = p.display_name();
+    let name = label.name(state, p);
     let status = if presence.online() && state.is_typing(p.steam_id) { t!("typing…").to_string() } else { presence.text(state, p) };
     let unread = state.unread.get(&p.steam_id).copied().unwrap_or(0);
 
@@ -2340,8 +2377,10 @@ fn paint_friend_row(
     Some((resp, name, game))
 }
 
-fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: &mut Vec<Action>, selected: bool, style: FriendRowStyle, column: egui::Rangef) -> bool {
-    let Some((resp, name, game)) = paint_friend_row(ui, t, &app.state, p, actions, selected, style, column) else {
+fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: &mut Vec<Action>, selected: bool,
+    style: FriendRowStyle, column: egui::Rangef, label: FriendRowLabel,
+) -> bool {
+    let Some((resp, name, game)) = paint_friend_row(ui, t, &app.state, p, actions, selected, style, column, label) else {
         return false;
     };
     let persona = p;
@@ -2353,7 +2392,12 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
     }
     menu.show(|ui| {
         ui.label(w::text_semibold(&name, 14.0, t.text));
-        if persona.nickname.is_some() && !persona.name.is_empty() {
+        let show_profile = match label {
+            FriendRowLabel::Shared => persona.nickname.is_some() && !persona.name.is_empty(),
+            FriendRowLabel::Desktop { .. } => persona.nickname.as_deref() == Some(name.as_str())
+                && !persona.name.trim().is_empty() && persona.name.trim() != name.trim(),
+        };
+        if show_profile {
             ui.label(w::text(&persona.name, 12.0, t.text_dim));
         }
         ui.separator();
@@ -5775,7 +5819,8 @@ mod tests {
                     ui.set_clip_rect(viewport.intersect(ui.clip_rect()));
                     rows.clear();
                     clicked = paint_friend_sections(ui, &theme, false, &sections, |ui, p, style, column| {
-                        let Some((response, _, _)) = paint_friend_row(ui, &theme, state, p, &mut actions, false, style, column)
+                        let Some((response, _, _)) = paint_friend_row(ui, &theme, state, p, &mut actions, false, style, column,
+                            FriendRowLabel::Desktop { owner, nickname_parens: prefs.friends_nickname_parens })
                         else { return false; };
                         rows.push((p.steam_id, style, response.id, response.rect, ui.clip_rect(), response.interact_rect));
                         friend_clicked(&response)
@@ -5846,6 +5891,114 @@ mod tests {
         let guest = friend_sections(&state, &prefs, &list, "",
             desktop_friend_owner(&state, false), Some(&groups));
         assert!(guest.iter().all(|s| matches!(s.style, FriendRowStyle::Standard)));
+    }
+
+    #[test]
+    fn w53_desktop_friend_labels_follow_saved_pref_not_peer_identity() {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "synthetic-a".into() });
+        state.link = client::Link::Online;
+        state.launch_epoch = 9;
+        let mut prefs = crate::app::Prefs::default();
+        let person = |id, profile: &str, alias: &str, game| Persona {
+            steam_id: id, name: profile.into(), nickname: Some(alias.into()),
+            state: PersonaState::Online, game_app_id: game, ..Default::default()
+        };
+        for p in [
+            person(8, "Alpha", "Shared", Some(730)),
+            person(9, "Bravo", "Shared", None),
+            person(10, "Same", "Same", None),
+            person(11, "", "Only alias", None),
+            person(12, "Public", "   ", None),
+        ] {
+            state.friends.insert(p.steam_id, model::Relationship::Friend);
+            state.personas.insert(p.steam_id, p);
+        }
+        state.unread.insert(8, 7);
+        let list = state.friend_list();
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(310.0, 440.0));
+        let theme = Theme::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut time = 0.0;
+        let mut frame = |state: &client::State, prefs: &crate::app::Prefs, list: &[Persona], events| {
+            let owner = desktop_friend_owner(state, false);
+            let label = FriendRowLabel::Desktop { owner, nickname_parens: prefs.friends_nickname_parens };
+            let sections = friend_sections(state, prefs, list, "", owner, None);
+            let mut rows = Vec::new();
+            let mut clicked = None;
+            let mut actions = Vec::new();
+            time += 0.02;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), focused: true, events,
+                ..Default::default()
+            }, |ui| {
+                rows.clear();
+                clicked = paint_friend_sections(ui, &theme, list.is_empty(), &sections, |ui, p, style, column| {
+                    let Some((response, name, game)) = paint_friend_row(ui, &theme, state, p, &mut actions,
+                        false, style, column, label)
+                    else { return false; };
+                    rows.push((p.steam_id, response.id, response.interact_rect, name, game));
+                    friend_clicked(&response)
+                });
+            });
+            textures.finish(&mut out);
+            assert!(actions.is_empty(), "row presses must not trigger a message or a game link");
+            (rows, clicked)
+        };
+        let find_row = |rows: &[(u64, egui::Id, Rect, String, Option<model::AppId>)], id| {
+            let (_, response_id, rect, name, game) = rows.iter().find(|r| r.0 == id).unwrap();
+            (*response_id, *rect, name.clone(), *game)
+        };
+        let off = frame(&state, &prefs, &list, vec![]).0;
+        assert_eq!(find_row(&off, 8).2, "Shared");
+        assert_eq!(find_row(&off, 9).2, "Shared");
+        prefs.friends_nickname_parens = true;
+        let on = frame(&state, &prefs, &list, vec![]).0;
+        let (id, hit, name, game) = find_row(&on, 8);
+        assert_eq!(id, find_row(&off, 8).0);
+        assert_eq!(game, Some(730));
+        assert_eq!(name, "Alpha (Shared)");
+        assert_eq!(find_row(&on, 9).2, "Bravo (Shared)");
+        assert_eq!(find_row(&on, 10).2, "Same");
+        assert_eq!(find_row(&on, 11).2, "Only alias");
+        assert_eq!(find_row(&on, 12).2, "Public");
+        assert_ne!(id, find_row(&on, 9).0);
+        assert!(hit.is_positive());
+        assert_eq!(state.unread.get(&8), Some(&7));
+
+        let pos = hit.left_center() + vec2(10.0, 0.0);
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(&state, &prefs, &list,
+            vec![egui::Event::PointerMoved(pos), pointer(true)]).1, None);
+        // Revoke A while it is down and render its stale snapshot as a
+        // negative control. The live roster must no longer return it.
+        state.friends.remove(&8);
+        let remaining = state.friend_list();
+        assert!(!remaining.iter().any(|p| p.steam_id == 8));
+        let (live, stale_release) = frame(&state, &prefs, &remaining, vec![pointer(false)]);
+        assert_eq!(stale_release, None);
+        let target = find_row(&live, 9).1.left_center() + vec2(10.0, 0.0);
+        let target_pointer = |pressed| egui::Event::PointerButton {
+            pos: target, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(&state, &prefs, &remaining,
+            vec![egui::Event::PointerMoved(target), target_pointer(true)]).1, None);
+        assert_eq!(frame(&state, &prefs, &remaining, vec![target_pointer(false)]).1, Some(9));
+        assert_eq!(find_row(&frame(&state, &prefs, &list, vec![]).0, 8).2, "Alpha");
+
+        let old_label = FriendRowLabel::Desktop { owner: Some(7), nickname_parens: true };
+        let old_peer = list.iter().find(|p| p.steam_id == 9).unwrap();
+        state.apply(&client::Event::LoggedIn { steam_id: 20, account: "synthetic-b".into() });
+        state.launch_epoch = 10;
+        state.friends.insert(9, model::Relationship::Friend);
+        state.personas.insert(9, person(9, "Bravo", "New alias", None));
+        assert_eq!(old_label.name(&state, old_peer), "Bravo");
+        let (_, _, name, _) = find_row(&frame(&state, &prefs, &list, vec![]).0, 9);
+        assert_eq!(name, "Bravo (New alias)");
     }
 
     #[test]
