@@ -69,15 +69,15 @@ pub(crate) struct RecordingRecoveryPreview {
 }
 
 impl RecordingRecoveryPreview {
-    fn add_review(&mut self, note: &Note) {
+    fn add_review(&mut self, note: &Note) -> Option<usize> {
         self.review += 1;
-        if let Some(i) = self.details.iter().position(|detail| detail.is_none_or(|d| d.job < note.job)) {
-            let last = self.details.len() - 1;
-            self.details.copy_within(i..last, i + 1);
-            self.details[i] = Some(RecordingRecoveryDetail {
-                job: note.job, duration_ms: note.duration_ms, bytes: note.stamp.len,
-            });
-        }
+        let i = self.details.iter().position(|detail| detail.is_none_or(|d| d.job < note.job))?;
+        let last = self.details.len() - 1;
+        self.details.copy_within(i..last, i + 1);
+        self.details[i] = Some(RecordingRecoveryDetail {
+            job: note.job, duration_ms: note.duration_ms, bytes: note.stamp.len,
+        });
+        Some(i)
     }
 }
 
@@ -297,6 +297,9 @@ mod local {
         owner: u64,
         entries: Names,
         result: RecordingRecoveryPreview,
+        // Retain the original evidence for visible rows only, not an
+        // unbounded catalogue of notes or media. Indices mirror details.
+        review_notes: [Option<Note>; 4],
     }
 
     impl ColdScan {
@@ -330,22 +333,49 @@ mod local {
             }
             let entries = names(&descriptor)?;
             let scan = Self { root:root.to_owned(), original, dir, identity, descriptor,
-                owner, entries, result:RecordingRecoveryPreview::default() };
+                owner, entries, result:RecordingRecoveryPreview::default(),
+                review_notes: [const { None }; 4] };
             if !scan.still_here(current) { return Err(io::ErrorKind::Interrupted.into()); }
             Ok(Some(scan))
         }
 
-        pub(in crate::bigpicture::system::recording) fn still_here(&self, current: &impl Fn()->bool) -> bool {
+        fn directory_still_here(&self, current: &impl Fn()->bool) -> bool {
             current() && publication_root(&self.root).ok().as_ref() == Some(&self.original)
                 && fs::symlink_metadata(&self.dir).ok().as_ref().and_then(directory_stamp) == Some(self.identity)
+        }
+
+        fn stage_evidence(&self, note: &Note) -> FileEvidence {
+            let work = self.root.join(&note.work);
+            match fs::symlink_metadata(&work) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => FileEvidence::Missing,
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink()
+                    && m.mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() }
+                    => object_evidence(&work.join(&note.stage), note.stamp),
+                _ => FileEvidence::Other,
+            }
+        }
+
+        pub(in crate::bigpicture::system::recording) fn still_here(&self, current: &impl Fn()->bool) -> bool {
+            // A staged object can be lost or replaced inside its worker
+            // directory without changing the journal directory's identity.
+            // Retire the whole snapshot before publishing mixed progress;
+            // no same-name substitute inherits an old row.
+            self.directory_still_here(current)
+                && self.review_notes.iter().flatten().all(|note| {
+                    let target = self.root.join(&note.destination);
+                    classify(self.stage_evidence(note), object_evidence(&target, note.stamp),
+                        IndexEvidence::Missing) == Candidate::Review
+                })
+                && self.directory_still_here(current)
         }
 
         pub(super) fn step(&mut self, current: &impl Fn()->bool, more: &impl Fn()->bool)
             -> io::Result<RecordingRecoveryPreview> {
             let stop = || io::Error::from(io::ErrorKind::Interrupted);
+            if !self.still_here(current) { return Err(stop()); }
             self.result.incomplete = true;
             for _ in 0..SCAN_MAX {
-                if !self.still_here(current) { return Err(stop()); }
+                if !self.directory_still_here(current) { return Err(stop()); }
                 if !more() { break; }
                 let Some(name) = self.entries.next() else { self.result.incomplete = false; break; };
                 let name = name?;
@@ -357,7 +387,7 @@ mod local {
                     continue;
                 };
                 if note.writer == writer() { continue; } // not a cold interruption
-                if !self.still_here(current) { return Err(stop()); }
+                if !self.directory_still_here(current) { return Err(stop()); }
 
                 let target = self.root.join(&note.destination);
                 let index_path = self.dir.join(format!("{}-{job}.json", self.owner));
@@ -372,17 +402,14 @@ mod local {
                     _ => IndexEvidence::Other,
                 };
                 if index == IndexEvidence::Exact { continue; }
-                let work = self.root.join(&note.work);
-                let stage = match fs::symlink_metadata(&work) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => FileEvidence::Missing,
-                    Ok(m) if m.is_dir() && !m.file_type().is_symlink()
-                        && m.mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() }
-                        => object_evidence(&work.join(&note.stage), note.stamp),
-                    _ => FileEvidence::Other,
-                };
-                match classify(stage, object_evidence(&target,note.stamp), index) {
+                match classify(self.stage_evidence(&note), object_evidence(&target,note.stamp), index) {
                     Candidate::AlreadySaved => {}
-                    Candidate::Review => self.result.add_review(&note),
+                    Candidate::Review => {
+                        if let Some(i) = self.result.add_review(&note) {
+                            self.review_notes[i..].rotate_right(1);
+                            self.review_notes[i] = Some(note);
+                        }
+                    }
                     Candidate::Unavailable => self.result.unavailable += 1,
                 }
             }
@@ -487,8 +514,8 @@ mod tests {
         assert_eq!(classify(Missing,SameLink,IndexEvidence::Other),Unavailable); // bad manifest
         assert_eq!(classify(SameLink,Missing,IndexEvidence::Missing),Unavailable); // modified stage
         let mut summary = RecordingRecoveryPreview::default();
-        for job in [3,9,2,8,7,11] {
-            summary.add_review(&Note { job, ..note() });
+        for (job, slot) in [(3, 0), (9, 0), (2, 2), (8, 1), (7, 2), (11, 0)] {
+            assert_eq!(summary.add_review(&Note { job, ..note() }), Some(slot));
         }
         assert_eq!(summary.review, 6);
         assert_eq!(summary.details.map(|entry| entry.map(|detail| detail.job)),
@@ -792,6 +819,84 @@ mod tests {
         assert!(!review_target.exists());
         assert!([11, 13, 17, 19, 23].into_iter().all(|job| journal(job).exists()));
         assert!(receipt_path.exists());
+
+        // Revisit with a partial snapshot containing job 17. Swap just
+        // its staged object inside the same private work directory. None
+        // of the journal names, root entries or the later job 23 change.
+        let mut cursor = open();
+        let budget = Cell::new(0);
+        let first = preview_step(root, owner, &mut cursor, || true, || {
+            let used = budget.get();
+            budget.set(used + 1);
+            used < 3
+        })
+        .unwrap();
+        assert_eq!(
+            witness(first),
+            (1, 1, true, [Some((17, 1_700, 88)), None, None, None])
+        );
+        let original_stage = TrimSourceStamp::read(&review_stage).unwrap();
+        let held = review_stage.with_file_name("held-fixture.mp4");
+        fs::rename(&review_stage, &held).unwrap();
+        let substitute = private_file(&review_stage);
+        substitute.set_len(original_stage.len).unwrap();
+        substitute.set_times(FileTimes::new().set_modified(fixture_time)).unwrap();
+        drop(substitute);
+        let replacement = TrimSourceStamp::read(&review_stage).unwrap();
+        assert_eq!((replacement.len, replacement.modified), (original_stage.len, original_stage.modified));
+        assert!(!replacement.same_file(original_stage));
+        assert!(!cursor.as_ref().unwrap().still_here(&|| true),
+            "retained partial review still points at an artifact that no longer exists at its original path");
+        assert_eq!(
+            preview_step(root, owner, &mut cursor, || true, || true).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(cursor.is_none());
+
+        // Separate directory-iterator read failure, after an actual valid
+        // row. A successor cannot turn that failed prior scan into success.
+        let mut failed = local::ColdScan::open_with(root, owner, &|| true, |_| {
+            Ok(Box::new([
+                Ok(OsString::from(format!("recovery-{owner}-23.json"))),
+                Err(io::ErrorKind::PermissionDenied.into()),
+                Ok(OsString::from(format!("recovery-{owner}-17.json"))),
+            ].into_iter()))
+        })
+        .unwrap();
+        let budget = Cell::new(0);
+        let before_failure = preview_step(root, owner, &mut failed, || true, || {
+            let used = budget.get();
+            budget.set(used + 1);
+            used == 0
+        })
+        .unwrap();
+        assert_eq!(
+            witness(before_failure),
+            (1, 0, true, [Some((23, 2_300, 88)), None, None, None])
+        );
+        assert_eq!(
+            preview_step(root, owner, &mut failed, || true, || true).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(failed.is_none());
+
+        // Back revokes this visit; a new acquisition is a real rescan from
+        // the original directory. The valid successor alone stays visible.
+        let mut returning = open();
+        assert!(preview_step(root, owner, &mut returning, || true, || false).unwrap().incomplete);
+        assert_eq!(
+            preview_step(root, owner, &mut returning, || false, || true).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(returning.is_none());
+        let rescanned = preview_step(root, owner, &mut returning, || true, || true).unwrap();
+        assert_eq!(
+            witness(rescanned),
+            (1, 3, false, [Some((23, 2_300, 88)), None, None, None])
+        );
+        assert_eq!(TrimSourceStamp::read(&shared_name).unwrap(), shared_stamp);
+        assert_eq!(TrimSourceStamp::read(&review_stage).unwrap(), replacement);
+        assert!(held.exists() && !review_target.exists());
     }
 
     #[test]
