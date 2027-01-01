@@ -712,6 +712,18 @@ impl Panel {
             .map(plugin_id).unwrap_or_else(|| qa_id("decky-refresh"))
     }
 
+    fn take_picker_return_target(&mut self, active_pass: bool) -> Option<Id> {
+        // A retained snapshot during checking is not the list we are
+        // returning to: its rows can be wholly absent until the new probe
+        // settles. Do not let a temporary Refresh focus consume this anchor.
+        if !active_pass || self.pending.is_some() || self.snapshot.is_none() {
+            return None;
+        }
+        let identity = self.picker_return_focus.take()?;
+        self.picker_input_fence = true;
+        Some(self.picker_return_target(&identity))
+    }
+
     fn steam_reserved(&self) -> bool {
         self.snapshot
             .as_ref()
@@ -1437,15 +1449,12 @@ impl Panel {
         // Keep navigation and the row registered, but never open on the
         // first painted frame that replaces the input's source list/detail.
         let active_picker_pass = rows.active && context_ready && !rows.ui.ctx().will_discard();
-        if active_picker_pass && self.snapshot.is_some()
-            && let Some(identity) = self.picker_return_focus.take()
-        {
-            // Context loading can temporarily remove every plugin row. Keep
-            // the B destination until the real list can register it again.
-            rows.focus.current = Some(self.picker_return_target(&identity));
+        if let Some(target) = self.take_picker_return_target(active_picker_pass && !rows.ui.is_sizing_pass()) {
+            rows.focus.current = Some(target);
             rows.focus.by_pointer = false;
+            // Resolve the current row geometry (including reordering) through
+            // the parent's existing sticky header/scroll focus-follow path.
             rows.focus.moved = true;
-            self.picker_input_fence = true;
         }
         let block_picker_action = self.picker_activation_blocked(
             rows.ui.ctx().cumulative_frame_nr(), active_picker_pass,
@@ -7575,6 +7584,93 @@ mod tests {
         panel.navigate(Navigation::Open(0), &mut section);
         panel.cancel();
         assert!(panel.detail.is_none());
+    }
+
+    #[tokio::test]
+    async fn m43a_decky_back_consumes_anchor_only_on_settled_picker() {
+        use super::super::super::focus::Place;
+
+        let wanted = loaded_plugin("Synthetic Decky return");
+        let other = loaded_plugin("Synthetic Decky peer");
+        let replaced = Plugin { api_version: Some(999), ..wanted.clone() };
+        let refresh = qa_id("decky-refresh");
+
+        for (plugins, target, fresh) in [
+            (vec![other.clone(), wanted.clone()], plugin_id(&wanted), wanted.clone()),
+            (vec![other.clone(), replaced.clone()], refresh, replaced.clone()),
+            (vec![other.clone()], refresh, other.clone()),
+            (vec![wanted.clone(), other.clone(), replaced.clone()], refresh, other.clone()),
+        ] {
+            let mut panel = Panel::default();
+            let mut section = SectionState::default();
+            section.scroll.pos = 51.0;
+            section.scroll.target = 110.0;
+            section.focus.current = Some(plugin_id(&wanted));
+            panel.snapshot = Some(Snapshot {
+                local: Inventory { plugins: vec![wanted.clone(), other.clone()], ..Default::default() },
+                runtime: Ok(()),
+            });
+            let original = PickerPluginIdentity::from(&wanted);
+            panel.navigate(Navigation::OpenPlugin((&wanted).into()), &mut section);
+            assert!(panel.detail.is_some());
+            // Model the current managed probe; it has withdrawn the old
+            // actionable snapshot before B backs out of the detail.
+            let (tx, rx) = mpsc::channel();
+            panel.pending = Some((rx, tokio::spawn(async {})));
+            let cached = panel.snapshot.as_mut().unwrap();
+            cached.runtime = Err(Failure::Interrupted);
+            withdraw_loaded_state(&mut cached.local);
+            assert!(panel.back(&mut section));
+            assert_eq!((section.scroll.pos, section.scroll.target), (51.0, 51.0));
+            assert!(panel.take_picker_return_target(true).is_none());
+            assert_eq!(panel.picker_return_focus.as_ref(), Some(&original));
+            assert!(panel.picker_activation_blocked(11, true));
+            // Until the probe proves the list, only the header may register.
+            section.focus.current = Some(refresh);
+
+            assert!(tx.send((Snapshot {
+                local: Inventory { plugins, ..Default::default() },
+                runtime: Ok(()),
+            }, PanelAux::default())).is_ok());
+            panel.collect();
+            assert!(panel.take_picker_return_target(false).is_none()); // inactive/discarded
+            assert_eq!(panel.picker_return_focus.as_ref(), Some(&original));
+            assert_eq!(panel.take_picker_return_target(true), Some(target));
+            assert!(panel.take_picker_return_target(true).is_none()); // consumed once
+            section.focus.current = Some(target);
+            section.focus.moved = true;
+            assert!(panel.picker_activation_blocked(12, true));
+            assert!(panel.picker_activation_blocked(12, true)); // same frame rerender
+
+            let ctx = wave10_test_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let theme = ui::Theme::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 640.0));
+            let mut cache = std::collections::HashMap::new();
+            let mut draw = |section: &mut SectionState, local: &Inventory, press: bool, blocked: bool| {
+                let mut action = PickerAction::None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    section.focus.begin_drawer(ui, None, press, |_| false, false);
+                    if blocked {
+                        section.focus.retire_drawer_pointer_for_repaint();
+                    }
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus: &mut section.focus, clip: screen,
+                        span: screen.x_range(), y: 0.0, s: 1.0, active: true,
+                        place: Place::Page, open_style: true,
+                    };
+                    action = render_picker_body(false, &mut rows, local, true, false,
+                        None, &[], &mut cache, true, true, false, true, blocked, false);
+                });
+                textures.finish(&mut out);
+                action
+            };
+            assert_eq!(draw(&mut section, &panel.snapshot.as_ref().unwrap().local, true, true), PickerAction::None);
+            assert!(!panel.picker_activation_blocked(13, true));
+            section.focus.current = Some(plugin_id(&fresh));
+            assert_eq!(draw(&mut section, &panel.snapshot.as_ref().unwrap().local, false, false), PickerAction::None);
+            assert_eq!(draw(&mut section, &panel.snapshot.as_ref().unwrap().local, true, false), PickerAction::Open((&fresh).into()));
+        }
     }
 
     #[test]
