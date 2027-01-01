@@ -1027,6 +1027,8 @@
 "Used: {size}" = "Используется: {size}"
 "Syncing…" = "Синхронизация…"
 "Sync now" = "Синхронизировать"
+"Sync all subscriptions for this game" = "Синхронизировать все подписки этой игры"
+"Syncing this game's subscriptions" = "Синхронизация подписок этой игры"
 "Backups of replaced saves" = "Копии заменённых сохранений"
 "{n} files changed both here and in the cloud" = "файлов изменено и здесь, и в облаке: {n}"
 "Synced {when}: {up} up, {down} down" = "Синхронизировано {when}: отправлено {up}, получено {down}"

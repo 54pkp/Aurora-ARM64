@@ -945,6 +945,8 @@
 "Used: {size}" = "Utilisé : {size}"
 "Syncing…" = "Synchronisation…"
 "Sync now" = "Synchroniser maintenant"
+"Sync all subscriptions for this game" = "Synchroniser tous les abonnements de ce jeu"
+"Syncing this game's subscriptions" = "Synchronisation des abonnements de ce jeu"
 "Backups of replaced saves" = "Copies des sauvegardes remplacées"
 "{n} files changed both here and in the cloud" = "{n} fichiers modifiés à la fois ici et dans le cloud"
 "Synced {when}: {up} up, {down} down" = "Synchronisé {when} : {up} envoyés, {down} reçus"

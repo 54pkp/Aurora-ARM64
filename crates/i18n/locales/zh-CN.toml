@@ -948,6 +948,8 @@
 "Used: {size}" = "已用空间 {size}"
 "Syncing…" = "正在同步…"
 "Sync now" = "立即同步"
+"Sync all subscriptions for this game" = "同步此游戏的所有订阅"
+"Syncing this game's subscriptions" = "正在同步此游戏的订阅"
 "Backups of replaced saves" = "被替换存档的备份"
 "{n} files changed both here and in the cloud" = "有 {n} 个文件在本地和云端都发生了更改"
 "Synced {when}: {up} up, {down} down" = "已于 {when} 同步 · 上传 {up}，下载 {down}"
