@@ -398,6 +398,15 @@ impl LiveBrowse {
                 .then(|| op(settings, ctx))
         }).flatten()
     }
+
+    pub(super) fn filter_return(&self, row: client::CommunityLayout,
+        device: super::CommunityDevice, show_all: bool) -> FilterRow {
+        FilterRow::Remote(RemoteOpener {
+            row, query: self.query.clone(), scope: self.scope,
+            live_visit: Arc::downgrade(&self.token), device, show_all, scroll: 0.0,
+        })
+    }
+
     pub(super) fn snapshot(&self, f: &mut Frame, visit: Visit) -> Option<NativeCommunityPage> {
         self.via(f, visit, |settings, ctx| settings.native_community_snapshot(ctx.state, self.scope, &self.token)).flatten()
     }
@@ -539,6 +548,49 @@ impl<T> ScopedRead<T> {
         true
     }
 }
+
+/// A compatibility toggle is a paint-only handoff, not a preview lease.
+/// Match the entire current projection before reusing a row or scroll offset.
+#[derive(PartialEq)]
+pub(super) struct FilterProjection {
+    pub(super) visit: Visit,
+    pub(super) login: (u64, u64),
+    pub(super) device: Option<super::CommunityDevice>,
+    pub(super) query: client::CommunityQuery,
+    pub(super) tab: usize,
+    pub(super) epoch: u64,
+    pub(super) revision: u64,
+    pub(super) show_all: bool,
+    pub(super) viewport: egui::ViewportId,
+    pub(super) frame: u64,
+}
+
+pub(super) enum FilterRow {
+    Cached(super::Item),
+    Remote(RemoteOpener),
+    Official(client::BindingOption),
+}
+
+pub(super) struct FilterReturn {
+    pub(super) projection: FilterProjection,
+    pub(super) row: Option<FilterRow>,
+    pub(super) scroll: f32,
+}
+
+impl FilterReturn {
+    pub(super) fn current(&self, projection: &FilterProjection, surface: bool) -> bool {
+        surface && &self.projection == projection
+    }
+
+    pub(super) fn position(&self, exact: bool) -> f32 {
+        if exact && self.row.is_some() && self.scroll.is_finite() {
+            self.scroll.max(0.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 pub(super) struct RemoteOpener {
     pub(super) row: client::CommunityLayout,
     query: client::CommunityQuery,
