@@ -7,12 +7,13 @@
 //! winit's Wayland connection with an event queue of its own. The surface is
 //! resolved from the current frame each time so remapping can replace it.
 
+use crate::tray::{ActivationDispatch, finish_activation_dispatch, valid_activation_token};
 use std::ffi::c_void;
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_registry::WlRegistry, wl_surface::WlSurface};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::{Request, XdgActivationV1};
 
 pub struct Activator {
     conn: Connection,
@@ -51,25 +52,42 @@ impl Activator {
     }
 
     /// Ask the compositor to raise (and un-minimize) the window.
-    pub fn activate(&self, frame: &eframe::Frame, token: &str) {
+    pub(crate) fn activate(&self, frame: &eframe::Frame, token: &str) -> ActivationDispatch {
         use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
+        if !valid_activation_token(token) {
+            return ActivationDispatch::InvalidToken;
+        }
         let Ok(handle) = frame.window_handle() else {
-            return;
+            return ActivationDispatch::NotDispatched;
         };
         let RawWindowHandle::Wayland(handle) = handle.as_raw() else {
-            return;
+            return ActivationDispatch::NotDispatched;
         };
         // SAFETY: the borrowed frame keeps the current Wayland window alive.
         let Ok(id) = (unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) }) else {
-            return;
+            return ActivationDispatch::NotDispatched;
         };
         let Ok(surface) = WlSurface::from_id(&self.conn, id) else {
-            return;
+            return ActivationDispatch::NotDispatched;
         };
-        self.activation.activate(token.to_owned(), &surface);
-        if let Err(e) = self.conn.flush() {
-            tracing::warn!("Wayland activation failed: {e}");
+        if !self.activation.is_alive() || !surface.is_alive() {
+            return ActivationDispatch::NotDispatched;
         }
+        // The generated convenience method discards send_request's Result.
+        // Use the typed request to distinguish rejection from actual enqueue.
+        let accepted = self.activation.send_request(Request::Activate {
+            token: token.to_owned(),
+            surface,
+        }).is_ok();
+        finish_activation_dispatch(accepted, || {
+            if self.conn.flush().is_err() {
+                // Never log the opaque token or claim that the compositor raised us.
+                tracing::warn!("Wayland activation request flush not confirmed");
+                false
+            } else {
+                true
+            }
+        })
     }
 }

@@ -29,14 +29,94 @@ pub enum TrayCmd {
     Exit,
 }
 
+/// One gesture's opaque token. Deliberately neither Clone nor Debug: the
+/// callback transfers it to this one show attempt; retries never own one.
+pub(crate) enum ActivationToken {
+    Absent,
+    Invalid,
+    Valid(String),
+}
+
+pub(crate) fn valid_activation_token(token: &str) -> bool {
+    !token.is_empty() && !token.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+impl ActivationToken {
+    pub(crate) fn classify(token: Option<String>) -> Self {
+        match token {
+            None => Self::Absent,
+            Some(token) if valid_activation_token(&token) => Self::Valid(token),
+            Some(_) => Self::Invalid,
+        }
+    }
+}
+
+/// A transport receipt, not proof the compositor granted focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationDispatch {
+    InvalidToken,
+    NotDispatched,
+    /// Existing one-shot frame handoff, consumed by the next remap attempt.
+    QueuedForReattach,
+    Dispatched,
+    /// The request was accepted locally, but flush did not confirm delivery.
+    DispatchUnconfirmed,
+}
+
+impl ActivationDispatch {
+    pub(crate) fn allows_attention_fallback(self) -> bool {
+        matches!(self, Self::InvalidToken | Self::NotDispatched)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationRoute {
+    Attached,
+    Detached,
+}
+
+fn route_activation(
+    wayland: bool,
+    attached: bool,
+    token: ActivationToken,
+    dispatch: impl FnOnce(ActivationRoute, String) -> ActivationDispatch,
+) -> ActivationDispatch {
+    match token {
+        ActivationToken::Invalid => ActivationDispatch::InvalidToken,
+        ActivationToken::Absent => ActivationDispatch::NotDispatched,
+        ActivationToken::Valid(token) if !valid_activation_token(&token) => ActivationDispatch::InvalidToken,
+        ActivationToken::Valid(_) if !wayland => ActivationDispatch::NotDispatched,
+        ActivationToken::Valid(token) => dispatch(
+            if attached { ActivationRoute::Attached } else { ActivationRoute::Detached },
+            token,
+        ),
+    }
+}
+
+/// Keep failure before enqueue distinct from uncertain delivery after enqueue.
+pub(crate) fn finish_activation_dispatch(
+    accepted: bool,
+    flush: impl FnOnce() -> bool,
+) -> ActivationDispatch {
+    if !accepted {
+        ActivationDispatch::NotDispatched
+    } else if flush() {
+        ActivationDispatch::Dispatched
+    } else {
+        ActivationDispatch::DispatchUnconfirmed
+    }
+}
+
 pub struct TrayEvent {
     pub command: TrayCmd,
-    pub activation_token: Option<String>,
+    pub(crate) activation_token: ActivationToken,
+    // Capture at the gesture, before waiting for the host's token.
+    pub(crate) requested_at: std::time::Instant,
 }
 
 impl From<TrayCmd> for TrayEvent {
     fn from(command: TrayCmd) -> Self {
-        Self { command, activation_token: None }
+        Self { command, activation_token: ActivationToken::Absent, requested_at: std::time::Instant::now() }
     }
 }
 
@@ -176,19 +256,27 @@ impl Tray {
         self.wayland
     }
 
-    pub fn activate_window(&self, frame: &mut eframe::Frame, token: Option<String>) {
+    pub(crate) fn activate_window(&self, frame: &mut eframe::Frame, token: ActivationToken) -> ActivationDispatch {
         #[cfg(target_os = "linux")]
-        if self.wayland && let Some(token) = token {
-            if frame.is_window_attached() {
-                if let Some(activator) = &self.activator {
-                    activator.activate(frame, &token);
+        {
+            route_activation(self.wayland, frame.is_window_attached(), token, |route, token| {
+                match route {
+                    ActivationRoute::Attached => self.activator.as_ref().map_or(
+                        ActivationDispatch::NotDispatched,
+                        |activator| activator.activate(frame, &token),
+                    ),
+                    ActivationRoute::Detached => {
+                        frame.set_window_activation_token(token);
+                        ActivationDispatch::QueuedForReattach
+                    }
                 }
-            } else {
-                frame.set_window_activation_token(token);
-            }
+            })
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = (frame, token);
+        {
+            let _ = frame;
+            route_activation(false, false, token, |_, _| unreachable!("non-Wayland activation"))
+        }
     }
 
     /// Open the menu with its bottom-right corner at `at` (for previews).
@@ -221,6 +309,49 @@ impl Tray {
 #[cfg(test)]
 mod offline_tests {
     use super::*;
+
+    #[test]
+    fn m40l_tray_activation_routes_only_valid_current_gesture_tokens() {
+        use ActivationDispatch::*;
+        for input in ["", " ", "\t", "synthetic\0token", "synthetic\n", "synthetic\u{0085}token", "synthetic token"] {
+            assert!(matches!(ActivationToken::classify(Some(input.into())), ActivationToken::Invalid));
+        }
+        for token in [ActivationToken::Invalid, ActivationToken::Valid(" ".into())] {
+            assert_eq!(route_activation(true, true, token, |_, _| panic!("invalid token routed")), InvalidToken);
+        }
+        assert_eq!(route_activation(true, true, ActivationToken::Absent, |_, _| panic!("absent token routed")), NotDispatched);
+        assert_eq!(route_activation(false, true, ActivationToken::classify(Some("synthetic".into())), |_, _| panic!("non-Wayland")), NotDispatched);
+        let mut calls = 0;
+        let receipt = route_activation(true, false, ActivationToken::classify(Some("synthetic-click".into())), |route, token| {
+            calls += 1;
+            assert_eq!(route, ActivationRoute::Detached);
+            assert_eq!(token, "synthetic-click");
+            QueuedForReattach
+        });
+        assert_eq!(receipt, QueuedForReattach);
+        assert_eq!(calls, 1);
+        // A subsequent retry contains no token, not a clone or stale handoff.
+        assert_eq!(route_activation(true, false, ActivationToken::Absent, |_, _| panic!("retry reused token")), NotDispatched);
+        for result in [NotDispatched, Dispatched, DispatchUnconfirmed] {
+            assert_eq!(route_activation(true, true, ActivationToken::classify(Some("synthetic-fresh".into())), |route, _| {
+                assert_eq!(route, ActivationRoute::Attached);
+                result
+            }), result);
+        }
+        assert!(InvalidToken.allows_attention_fallback());
+        assert!(NotDispatched.allows_attention_fallback());
+        assert!(!QueuedForReattach.allows_attention_fallback());
+        assert!(!Dispatched.allows_attention_fallback());
+        assert!(!DispatchUnconfirmed.allows_attention_fallback());
+    }
+
+    #[test]
+    fn m40l_activation_dispatch_distinguishes_rejection_and_uncertain_flush() {
+        use ActivationDispatch::*;
+        assert_eq!(finish_activation_dispatch(false, || panic!("unsent request flushed")), NotDispatched);
+        assert_eq!(finish_activation_dispatch(true, || false), DispatchUnconfirmed);
+        assert_eq!(finish_activation_dispatch(true, || true), Dispatched);
+    }
 
     #[test]
     fn offline_tray_has_no_platform_resources_and_independent_memory() {
