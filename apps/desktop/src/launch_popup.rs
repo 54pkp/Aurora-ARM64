@@ -1133,6 +1133,28 @@ fn scoped_popup_failure_copy(
     {
         return Some(kind.advice().to_owned());
     }
+    // The ordinary Linux spawn route also forwards the exact read-only
+    // Proton preflight result. Keep the actionable copy on the bound card,
+    // without broadening the absent-card toast or enabling any recovery action.
+    if !native
+        && scope.phase == client::LaunchPhase::Spawn
+        && let client::LaunchOutcome::Failed(reason) = outcome
+    {
+        match reason.as_str() {
+            "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools." =>
+                return Some(t!("The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.").to_owned()),
+            "Cannot read the compatibility tool or its runtime. Check library permissions and refresh." =>
+                return Some(t!("Cannot read the compatibility tool or its runtime. Check library permissions and refresh.").to_owned()),
+            "The compatibility tool cannot be executed. Check the library mount and file permissions, or reinstall the selected tool." =>
+                return exact_launch_dependency_copy(reason, zh_cn, false).map(str::to_owned),
+            _ => {}
+        }
+        if client::missing_compat_tool_name(reason).is_some()
+            || reason == "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."
+        {
+            return Some(t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.").to_owned());
+        }
+    }
     // Exact current terminal only. A tool key can be sensitive even when
     // syntactically valid; offer the nameless recovery, never echo that key.
     if native && let client::LaunchOutcome::Failed(reason) = outcome {
@@ -1277,6 +1299,70 @@ fn w52_shader_terminal_cannot_claim_replaced_popup_or_unapplied_outcome() {
     assert!(matches!(popup.as_ref().unwrap().stage, Stage::Failed { preformatted: true, .. }));
     assert_eq!(progress.observe_scoped(&mut popup, &state, &scope, &failure, 2.0), None);
 }
+#[test]
+fn m49r_desktop_spawn_preserves_local_tool_diagnosis() {
+    use client::{LaunchOutcome as O, LaunchPhase, LaunchScope};
+    let spawn = LaunchScope {
+        owner: 7,
+        login_epoch: 2,
+        app_id: 42,
+        turn: 9,
+        phase: LaunchPhase::Spawn,
+    };
+    let generic = t!("Launch failed. The game was not started.");
+    for (raw, copy) in [
+        (
+            "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.".to_owned(),
+            t!("The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools."),
+        ),
+        (
+            "Cannot read the compatibility tool or its runtime. Check library permissions and refresh.".to_owned(),
+            t!("Cannot read the compatibility tool or its runtime. Check library permissions and refresh."),
+        ),
+        (
+            "The compatibility tool cannot be executed. Check the library mount and file permissions, or reinstall the selected tool.".to_owned(),
+            t!("The compatibility tool cannot be executed. Check the library mount and file permissions, or reinstall the selected tool."),
+        ),
+        (
+            client::format_missing_compat_tool("m49r-fixture-selected-tool"),
+            t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."),
+        ),
+        (
+            client::format_missing_compat_tool("D:fixture-private"),
+            t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."),
+        ),
+    ] {
+        let failed = O::Failed(raw.clone());
+        assert_eq!(
+            scoped_popup_failure_copy(&spawn, &failed, false, false).as_deref(),
+            Some(copy)
+        );
+        // A different phase, missing-card notice, or arbitrary legacy detail
+        // must not inherit the current Spawn failure's diagnosis.
+        let prepare = LaunchScope { phase: LaunchPhase::Prepare, ..spawn };
+        assert_eq!(
+            scoped_popup_failure_copy(&prepare, &failed, false, false).as_deref(),
+            Some(generic)
+        );
+        assert_eq!(scoped_failure_copy_for_target(&failed, false, false), Some(generic));
+        assert_eq!(
+            scoped_popup_failure_copy(
+                &spawn, &O::Failed(format!("{raw} /fixture/private")), false, false
+            ).as_deref(),
+            Some(generic)
+        );
+        assert_ne!(
+            scoped_popup_failure_copy(&spawn, &O::CloudFailed(raw), false, false).as_deref(),
+            Some(copy)
+        );
+    }
+    let malformed = O::Failed("Selected compatibility tool 'D:fixture-private' is unavailable. Reset to Automatic or choose an installed tool.".into());
+    assert_eq!(
+        scoped_popup_failure_copy(&spawn, &malformed, false, false).as_deref(),
+        Some(generic)
+    );
+}
+
 #[test]
 fn w33_scoped_launch_dependency_copy_uses_only_exact_backend_faults() {
     use client::LaunchOutcome as O;

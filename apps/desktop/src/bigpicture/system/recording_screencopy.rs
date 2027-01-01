@@ -4582,6 +4582,182 @@ mod tests{
     }
 
     #[test]
+    fn m49r_replay_late_first_close_cannot_poison_replacement_tail_retry() -> Result<()> {
+        use super::super::{REPLAY_SEGMENT_REQUESTED, ReplayReadLease, ReplaySegmentSave};
+
+        const OLD: &str = "ring_1700000041_";
+        const NEW: &str = "ring_1700000042_";
+        const OLD_ORIGIN_NS: u64 = 1_000_000_000;
+        const NEW_ORIGIN_NS: u64 = 120_000_000_000;
+        let dir = tempfile::tempdir()?;
+        let retired = Arc::new(ReplayLedger::new(dir.path().to_owned(), OLD.into()));
+        let live = Arc::new(ReplayLedger::new(dir.path().to_owned(), NEW.into()));
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let source_frame = |ledger: &ReplayLedger, origin, ms| {
+            ledger
+                .note_source_frame(at(ms), origin + ms * 1_000_000)
+                .map_err(io::Error::other)
+        };
+        assert_eq!(
+            retired.admit_at(30, at(0)).err(),
+            Some("Replay has no live frame timeline yet")
+        );
+        source_frame(&retired, OLD_ORIGIN_NS, 0)?;
+        assert_eq!(
+            retired.admit_at(30, at(0)).err(),
+            Some("Replay has no live frame timeline yet")
+        );
+        source_frame(&retired, OLD_ORIGIN_NS, 100)?;
+        assert!(!replay_ring_ready(&retired)?);
+        let old_read = retired.admit_at(30, at(100)).map_err(io::Error::other)?;
+        let pending = |lease: &ReplayReadLease| -> Result<()> {
+            let ticket = lease.ticket.as_ref().unwrap();
+            let now = Instant::now();
+            ticket
+                .deadline
+                .set(now + Duration::from_secs(u64::from(LIVE_SEGMENT_SECS) + 4))
+                .unwrap();
+            assert!(
+                ticket
+                    .proved_segments(&lease.ledger.state.lock().unwrap(), now)
+                    .map_err(io::Error::other)?
+                    .is_none()
+            );
+            Ok(())
+        };
+        pending(&old_read)?;
+
+        // Capture exits before a first approved closed segment. Its late work
+        // cannot warm the fresh ring, even with the same relative frame times.
+        let ready = AtomicBool::new(false);
+        latch_capture_fault(
+            Some(&retired),
+            &ready,
+            true,
+            "No first approved recording frame",
+        );
+        assert_eq!(
+            old_read.wait_closed().err(),
+            Some("No first approved recording frame")
+        );
+        drop(old_read);
+        assert_eq!(retired.state.lock().unwrap().readers, 0);
+        assert!(!replay_ring_ready(&live)?);
+        let old_name = format!("{OLD}000000.ts");
+        std::fs::write(dir.path().join(&old_name), b"synthetic retired segment")?;
+        let old_row = format!("{old_name},0.000,2.000");
+        assert!(retired.append_closed(&old_row).is_err());
+        assert_eq!(live.append_closed(&old_row), Err("Foreign replay segment"));
+        assert_eq!(
+            live.admit_at(30, at(100)).err(),
+            Some("Replay has no live frame timeline yet")
+        );
+
+        let close = |seq, start_ms, end_ms| {
+            let name = format!("{NEW}{seq:06}.ts");
+            std::fs::write(dir.path().join(&name), b"synthetic current segment")?;
+            live.append_closed(&format!(
+                "{name},{}.{:03},{}.{:03}",
+                start_ms / 1000,
+                start_ms % 1000,
+                end_ms / 1000,
+                end_ms % 1000
+            ))
+            .map_err(io::Error::other)
+        };
+        for ms in (0..=30_000).step_by(100) {
+            source_frame(&live, NEW_ORIGIN_NS, ms)?;
+            if ms > 0 && ms % 2000 == 0 {
+                close(ms / 2000 - 1, ms - 2000, ms)?;
+            }
+        }
+        assert!(replay_ring_ready(&live)?);
+        source_frame(&live, NEW_ORIGIN_NS, 30_100)?;
+        let a = live.admit_at(30, at(30_100)).map_err(io::Error::other)?;
+        source_frame(&live, NEW_ORIGIN_NS, 30_200)?;
+        let b = live.admit_at(30, at(30_200)).map_err(io::Error::other)?;
+        assert_eq!((a.begin, a.end, b.begin, b.end), (100, 30_100, 200, 30_200));
+        pending(&a)?;
+        pending(&b)?;
+
+        for ms in (30_300..=32_000).step_by(100) {
+            source_frame(&live, NEW_ORIGIN_NS, ms)?;
+        }
+        close(15, 30_000, 32_000)?;
+        let a_parts = a.wait_closed().map_err(io::Error::other)?;
+        let b_parts = b.wait_closed().map_err(io::Error::other)?;
+        assert_eq!(
+            a_parts.iter().map(|p| p.seq).collect::<Vec<_>>(),
+            (0..=15).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            b_parts.iter().map(|p| p.seq).collect::<Vec<_>>(),
+            (0..=15).collect::<Vec<_>>()
+        );
+        let cuts_are_frozen = |read: &ReplayReadLease| {
+            let coverage = &read.coverage.as_ref().unwrap().pts_ms;
+            assert_eq!(coverage.len(), 300);
+            assert_eq!((coverage[0], coverage[299]), (read.begin, read.end - 100));
+        };
+        cuts_are_frozen(&a);
+        cuts_are_frozen(&b);
+        let a_tail = a_parts.last().unwrap();
+        let b_tail = b_parts.last().unwrap();
+        assert_eq!(a_tail.path, dir.path().join(format!("{NEW}000015.ts")));
+        assert_eq!(a_tail.path, b_tail.path);
+        // Distinct admitted windows converge on this identical physical
+        // tail. The export's pre-link failure drops only its own claim.
+        let fail_before_link = || {
+            let _claim = ReplaySegmentSave::claim(&live, a_tail.seq)?;
+            assert_eq!(
+                ReplaySegmentSave::claim(&live, b_tail.seq).err(),
+                Some(REPLAY_SEGMENT_REQUESTED)
+            );
+            assert_eq!(
+                live.admit_at(30, at(32_000)).err(),
+                Some(REPLAY_SEGMENT_REQUESTED)
+            );
+            Err::<(), _>("synthetic export failed before link")
+        };
+        assert_eq!(
+            fail_before_link(),
+            Err("synthetic export failed before link")
+        );
+        drop(a);
+        drop(b);
+        assert_eq!(live.state.lock().unwrap().readers, 0);
+
+        let retry = live.admit_at(30, at(32_000)).map_err(io::Error::other)?;
+        assert_eq!((retry.begin, retry.end), (2000, 32_000));
+        cuts_are_frozen(&retry);
+        let retry_parts = retry.wait_closed().map_err(io::Error::other)?;
+        assert_eq!(
+            retry_parts.iter().map(|p| p.seq).collect::<Vec<_>>(),
+            (1..=15).collect::<Vec<_>>()
+        );
+        let mut winner = ReplaySegmentSave::claim(&live, retry_parts.last().unwrap().seq)
+            .map_err(io::Error::other)?;
+        winner.mark_linked(); // state transition only; no publishing or encoder
+        drop(winner);
+        drop(retry);
+        assert_eq!(
+            live.admit_at(30, at(32_000)).err(),
+            Some(REPLAY_SEGMENT_REQUESTED)
+        );
+        assert!(
+            retired
+                .state
+                .lock()
+                .unwrap()
+                .saved_replay_segments
+                .is_empty()
+        );
+        assert_eq!(live.state.lock().unwrap().readers, 0);
+        Ok(())
+    }
+
+    #[test]
     fn ui_w22_iris_first_packet_evidence_fails_closed() {
         let good = "packet|pts=0|flags=K__\npacket|pts=37|flags=___\npacket|pts=112|flags=___\nstream|codec_name=h264|width=64|height=48|time_base=1/1000|extradata_size=38\n";
         assert!(probe_mux_evidence(good, 64, 48) && iris_h264_header(good));

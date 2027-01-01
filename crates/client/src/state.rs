@@ -2636,6 +2636,14 @@ impl State {
                     }
                     next.insert(merged.id, merged);
                 }
+                // Search rows belong to the membership that supplied them,
+                // not merely the same group ID. A reconnect snapshot can
+                // withdraw or replace it without an explicit leave event.
+                let old = &self.chat_groups;
+                let roster = &self.group_text_roster;
+                self.group_member_search.retain(|id, _| roster.contains_key(id)
+                    && next.get(id).zip(old.get(id)).is_some_and(|(new, old)|
+                        new.time_joined != 0 && new.time_joined == old.time_joined));
                 self.chat_groups = next;
             }
             Event::ChatGroupUpdated(g) => {
@@ -2646,6 +2654,7 @@ impl State {
                 if self.chat_groups.get(&g.id).is_some_and(|old| group_membership_changed(g, old)) {
                     self.retain_room_pages(|(gid, _)| *gid != g.id);
                     self.group_text_roster.remove(&g.id); // wait for authenticated GetMy, not a preview
+                    self.group_member_search.remove(&g.id);
                 } else if g.full_loaded && let Some(rooms) = self.group_text_roster.get_mut(&g.id) {
                     *rooms = crate::chat_groups::unique_text_rooms(&g.rooms);
                 }
@@ -2977,7 +2986,10 @@ impl State {
                 self.group_bans.insert(*group_id, result.clone());
             }
             Event::GroupMemberSearch { group_id, results } => {
-                self.group_member_search.insert(*group_id, results.clone());
+                // Do not re-seed a departed group's cache while absent.
+                if self.chat_groups.get(group_id).is_some_and(|g| g.time_joined != 0) {
+                    self.group_member_search.insert(*group_id, results.clone());
+                }
             }
             // A developer attaching a game by hand: nothing to show.
             Event::GameAttached { .. }
@@ -6750,6 +6762,81 @@ mod group_tests {
         s.apply(&change(7));
         assert!(s.chat_groups[&9].members.is_empty());
         assert_eq!(s.chat_groups[&9].active_member_count, 0);
+    }
+
+
+    mod m49w_member_search_turn_tests {
+        use super::*;
+
+        fn group(id: GroupChatId, time_joined: u32) -> ChatGroup {
+            ChatGroup { id, time_joined, my_rank: 50,
+                rooms: vec![ChatRoomChannel { id: 71, ..Default::default() }],
+                ..Default::default()
+            }
+        }
+
+        fn search(s: &mut State, group_id: GroupChatId, steam_id: u64) {
+            s.apply(&Event::GroupMemberSearch { group_id, results: vec![
+                Persona { steam_id, ..Default::default() }
+            ] });
+        }
+
+        #[test]
+        fn m49w_authoritative_roster_omission_does_not_reuse_visible_search() {
+            let mut s = State::default();
+            s.apply(&Event::ChatGroups(vec![group(7, 100), group(8, 100)]));
+            search(&mut s, 7, 11);
+            search(&mut s, 8, 81);
+            s.apply(&Event::ChatGroups(vec![group(8, 100)]));
+            s.apply(&Event::ChatGroups(vec![group(7, 200), group(8, 100)]));
+            assert!(!s.group_member_search.contains_key(&7));
+            assert_eq!(s.group_member_search[&8][0].steam_id, 81);
+        }
+
+        #[test]
+        fn m49w_roster_rotated_membership_does_not_borrow_old_search() {
+            let mut s = State::default();
+            s.apply(&Event::ChatGroups(vec![group(7, 100)]));
+            search(&mut s, 7, 11);
+            s.apply(&Event::ChatGroups(vec![group(7, 200)]));
+            assert!(!s.group_member_search.contains_key(&7));
+            search(&mut s, 7, 21);
+            assert_eq!(s.group_member_search[&7][0].steam_id, 21);
+        }
+
+        #[test]
+        fn m49w_detail_rotation_clears_only_the_changed_membership() {
+            let mut s = State::default();
+            s.apply(&Event::ChatGroups(vec![group(7, 100), group(8, 100)]));
+            search(&mut s, 7, 11);
+            search(&mut s, 8, 81);
+            s.apply(&Event::ChatGroupUpdated(group(7, 0)));
+            assert_eq!(s.group_member_search[&7][0].steam_id, 11);
+            s.apply(&Event::ChatGroupUpdated(group(7, 200)));
+            assert!(!s.group_member_search.contains_key(&7));
+            assert_eq!(s.group_member_search[&8][0].steam_id, 81);
+        }
+
+        #[test]
+        fn m49w_late_search_after_leave_cannot_reappear_on_rejoin() {
+            let mut s = State::default();
+            s.apply(&Event::ChatGroups(vec![group(7, 100)]));
+            search(&mut s, 7, 11);
+            s.apply(&Event::ChatGroupRemoved(7));
+            assert!(!s.group_member_search.contains_key(&7));
+            search(&mut s, 7, 11);
+            s.apply(&Event::ChatGroups(vec![group(7, 200)]));
+            assert!(!s.group_member_search.contains_key(&7));
+        }
+
+        #[test]
+        fn m49w_same_membership_retains_current_search_across_get_my() {
+            let mut s = State::default();
+            s.apply(&Event::ChatGroups(vec![group(7, 100)]));
+            search(&mut s, 7, 11);
+            s.apply(&Event::ChatGroups(vec![group(7, 100)]));
+            assert_eq!(s.group_member_search[&7][0].steam_id, 11);
+        }
     }
 
     mod m48k_join_change_tests {

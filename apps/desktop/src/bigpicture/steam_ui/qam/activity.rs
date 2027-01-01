@@ -2879,6 +2879,110 @@ mod tests {
         assert_eq!(notice_roster_transition(Some(&retired), &stamp(&model), true, 4), (true, false));
     }
 
+
+    #[test]
+    fn m49r_notice_tab_return_reconciles_only_current_rows() {
+        use super::super::rail::{self, RailInput};
+
+        // Two section-local Focus owners mirror the drawer's selection storage.
+        // This headless replay exercises the rail and notice painter, not native B dispatch.
+        for (width, scale) in [(450.0, 1.0), (329.0, 1.5)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+            let pane = Rect::from_min_size(pos2(102.0, 48.0), vec2(width, 600.0));
+            let span = Rangef::new(pane.left() + 12.0, pane.right() - 12.0);
+            let settings_row = qa_id("notification-preferences");
+            let notice_tab = Id::unique(("bp-qa-tab", "notice-test"));
+            let system_tab = Id::unique(("bp-qa-tab", "system-test"));
+            let tabs = [notice_tab, system_tab];
+            let surviving = notice_id(77, 0);
+            let tail = notice_id(42, 1);
+            let mut focus = Focus::default();
+            focus.current = Some(tail);
+            let mut system_focus = Focus::default();
+            system_focus.current = Some(system_tab);
+            let mut model = fixture();
+            model.pending_friends = 0;
+            model.pending_gifts = 0;
+            model.confirmations = 0;
+            model.hide_chat_previews = false;
+            model.items[0].index = 1;
+            model.items[0].time = 1_767_225_601;
+            model.items[0].is_chat = false;
+            let mut head = model.items[0].clone();
+            head.id = 77;
+            head.index = 0;
+            head.time += 1;
+            model.items.insert(0, head);
+            model.unread = 2;
+            let mut time = 0.0;
+            let mut frame = |notice: bool, model: &NotificationsModel, confirm| {
+                time += 0.1;
+                let (tab, focus) = if notice {
+                    (notice_tab, &mut focus)
+                } else {
+                    (system_tab, &mut system_focus)
+                };
+                let mut result = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    time: Some(time), screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    rail::begin_focus(ui, focus, RailInput {
+                        preferred_entry: &[], visible_tabs: &tabs, active_tab: tab,
+                        decky_subpage: false, dir: None, pressed: confirm, active: true,
+                    });
+                    for (index, id) in tabs.into_iter().enumerate() {
+                        let rect = Rect::from_min_size(pos2(35.0, 50.0 + index as f32 * 52.0), vec2(50.0, 50.0));
+                        rail::register_rail_slot(ui, focus, id, rect, screen, screen, true);
+                    }
+                    let action = if notice {
+                        draw_notifications(ui, focus, pane, span, 64.0, scale, true, Place::Page,
+                            model, false, |_, _, _, _| {}).1
+                    } else {
+                        // No notice subtree is drawn/registered on a different tab.
+                        None
+                    };
+                    let painted_anchor = focus.current;
+                    focus.end(&[tab], tab);
+                    result = Some((action, focus.current, focus.exists(tail), focus.exists(surviving),
+                        focus.focused().is_some_and(|(row, place)| place == Place::Page && pane.contains_rect(row)), painted_anchor));
+                });
+                textures.with_frame(&mut out, |_, out| {
+                    let empty = out.shapes.iter().any(|s| has_text(&s.shape, t!("You're all caught up.")));
+                    let (action, current, tail, survivor, visible, painted_anchor) = result.unwrap();
+                    ((action, current, tail, survivor, visible), empty, painted_anchor)
+                })
+            };
+
+            assert_eq!(frame(true, &model, false).0, (None, Some(tail), true, true, true));
+            assert_eq!(frame(false, &model, false).0, (None, Some(system_tab), false, false, false));
+            assert_eq!(frame(true, &model, false).0, (None, Some(tail), true, true, true),
+                "switching alone keeps the verified notification row");
+
+            frame(false, &model, false);
+            model.items.pop();
+            model.unread = 1;
+            model.refresh += 1;
+            let (after_tail, _, anchor) = frame(true, &model, true);
+            assert_eq!(after_tail, (None, Some(surviving), false, true, true),
+                "the vanished tail cannot spend confirm on its surviving neighbor");
+            assert_eq!(anchor, Some(surviving),
+                "the notice paint reanchors the survivor before generic Focus::end");
+            assert_eq!(frame(true, &model, true).0.0, Some(ActivityAction::OpenNotification { id: 77, index: 0 }),
+                "a new confirm on the presented survivor still works");
+
+            frame(false, &model, false);
+            model.items.clear();
+            model.unread = 0;
+            model.refresh += 1;
+            assert_eq!(frame(true, &model, true), ((None, Some(settings_row), false, false, true), true, Some(settings_row)),
+                "after clearing while away, focus belongs to the visible settings row, not a dead card");
+            assert_eq!(frame(true, &model, true).0.0, Some(ActivityAction::ToggleNotificationPreferences));
+        }
+    }
+
     fn has_text(shape: &Shape, expected: &str) -> bool {
         match shape {
             Shape::Text(text) => text.galley.job.text == expected,

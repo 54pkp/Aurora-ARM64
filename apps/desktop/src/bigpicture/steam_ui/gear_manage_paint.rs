@@ -643,3 +643,132 @@ fn m49c_gear_tail_fit_survives_top_only_host_clip_but_not_a_real_bottom_crop() {
         }));
     }
 }
+#[cfg(test)]
+#[test]
+fn m49v_manage_back_uses_current_smaller_aperture_and_tail_after_rows_retire() {
+    use super::game_menu_row_paint::{GearRowTone, paint_gear_row_face};
+
+    // The host supplies the row counts after applying current capabilities.
+    // Lose the installed action and another optional row in a new pass. The
+    // previous core aperture and tail scroll must not be used for the new
+    // Back geometry. Parent Manage remains only a painted breadcrumb.
+    let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
+    let back_id = egui::Id::unique("m49v-current-gear-back");
+    for (s, dpr) in [(0.94_f32, 1.42), (1.0, 1.5), (1.5, 1.5)] {
+        let bounds = Rect::from_min_max(pos2(0.0, 40.0 * s), pos2(1100.0, 710.0));
+        let row_h = 48.0 * s;
+        let gap = 2.0 * s;
+        let width = 280.0 * s;
+        let parent_h = 7.0 * row_h + 2.0 * gap;
+        let centered = Rect::from_min_size(
+            pos2(bounds.center().x - width * 0.5, 86.820_01),
+            vec2(width, parent_h),
+        );
+        let metrics = SideMetrics {
+            width,
+            row_h,
+            margin: 16.0 * s,
+            center_bias: 3.0 * s,
+        };
+        let mut previous = None;
+        for (total, gaps, core, core_gaps) in [(9, 3, 3, 1), (7, 2, 2, 0)] {
+            let (parent, child) = side_panels(
+                bounds,
+                centered,
+                metrics,
+                3.0 * row_h,
+                row_h * core as f32 + gap * core_gaps as f32,
+            )
+            .expect("both projected row sets fit a two-column aperture");
+            let scroll = (row_h * total as f32 + gap * gaps as f32) - child.height();
+            let clip = Rect::from_min_max(child.min + vec2(0.0, 2.0), child.max);
+            let edges = FlatGearRows::new(
+                (child.top(), child.bottom()),
+                false,
+                scroll,
+                (row_h, gap),
+                (total, gaps),
+                Some((core, core_gaps)),
+            );
+            let back = Rect::from_min_max(
+                pos2(child.left(), edges.edge(total - 1, gaps)),
+                pos2(child.right(), edges.edge(total, gaps)),
+            );
+            if let Some((old_child, old_scroll, old_back)) = previous {
+                assert_ne!(old_child, child);
+                assert!(scroll < old_scroll);
+                assert_ne!(old_back, back);
+            }
+            previous = Some((child, scroll, back));
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_max(egui::Pos2::ZERO, bounds.max)),
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(dpr);
+            let mut out = ctx.run_ui(raw, |ui| {
+                paint_parent(
+                    ui.painter(),
+                    bounds,
+                    parent,
+                    row_h,
+                    gap,
+                    s,
+                    [ParentRow {
+                        label: "Manage",
+                        manage: true,
+                        submenu: true,
+                        gap_after: false,
+                    }],
+                );
+                ui.set_clip_rect(clip);
+                ui.interact(back.intersect(clip), back_id, egui::Sense::click());
+                let p = ui.painter();
+                let ink = paint_gear_row_face(p, back, GearRowTone::Normal, true, 0.0);
+                paint_bounded_label(
+                    p,
+                    back.shrink2(vec2(14.0 * s, 0.0)),
+                    Align2::LEFT_CENTER,
+                    "Back",
+                    w::font(SpTypography::FIELD_LABEL * s),
+                    ink,
+                );
+            });
+            textures.finish(&mut out);
+            assert_eq!(
+                back.bottom(),
+                child.bottom(),
+                "current tail has exact lower edge"
+            );
+            assert!(
+                clip.contains_rect(back),
+                "Back must be fully visible, not merely hittable"
+            );
+            assert!(!parent.intersect(back).is_positive());
+            let hit = crate::test_textures::last_pass_widget(&ctx, back_id)
+                .expect("Back has a registered current-frame hit box");
+            assert_eq!(hit.interact_rect, back);
+            assert!(out.shapes.iter().any(|item| matches!(&item.shape,
+                egui::Shape::Rect(r) if r.rect == parent && r.fill == SpPalette::GREYNEUTRAL_6
+            )));
+            assert!(!out.shapes.iter().any(|item| matches!(&item.shape,
+                egui::Shape::Rect(r) if parent.contains_rect(r.rect) && r.fill == SpPalette::FOCUS_BG
+            )));
+            let mut labels = out.shapes.iter().filter_map(|item| match &item.shape {
+                egui::Shape::Text(t) => Some((t.galley.text(), item.clip_rect, t.fallback_color)),
+                _ => None,
+            });
+            assert!(
+                labels
+                    .clone()
+                    .any(|(text, lane, _)| text == "Manage" && parent.contains_rect(lane))
+            );
+            assert!(labels.any(|(text, lane, ink)| {
+                text == "Back" && back.contains_rect(lane) && ink == SpPalette::FOCUS_INK
+            }));
+        }
+    }
+}

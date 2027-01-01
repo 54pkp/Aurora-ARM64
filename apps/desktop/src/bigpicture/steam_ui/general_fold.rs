@@ -1100,4 +1100,94 @@ mod tests {
         });
         textures.finish(&mut output);
     }
+
+    #[test]
+    fn m49v_reopened_resolution_row_needs_new_contact_before_use_global() {
+        use crate::bigpicture::settings::property_input::{PropertyCommit, commit_property_value};
+        use std::cell::Cell;
+
+        for s in [1.0, 1.42, 1.5] {
+            for label in ["Maximum game resolution", "游戏最大分辨率"] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 500.0));
+                let row = Rect::from_min_size(pos2(25.0, 50.0), vec2(560.0, 65.0) * s);
+                // Same visual row and geometry, but a different app or visit
+                // cannot use its predecessor's unconfirmed input.
+                let id = Id::unique("m49v-resolution-row");
+                let a = id.with((42u32, 1u64));
+                let b = id.with((43u32, 2u64));
+                let reopened = id.with((43u32, 3u64));
+                let at = row.center();
+                let button = |pressed| egui::Event::PointerButton {
+                    pos: at,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let app_a = Some("1280x720");
+                let app_b = Cell::new(Some("1600x900"));
+                let global = "1920x1080";
+                let writes = Cell::new(0);
+                let mut gate = CompleteRowInput::default();
+                let frames = [
+                    (Some(a), vec![], false),
+                    (Some(a), vec![egui::Event::PointerMoved(at), button(true)], false),
+                    (Some(b), vec![button(false)], false),
+                    (Some(b), vec![], false),
+                    (Some(b), vec![button(true)], false),
+                    (None, vec![button(false)], false), // host has retired the visit
+                    (Some(reopened), vec![], false),
+                    (Some(reopened), vec![button(true)], false),
+                    (Some(reopened), vec![button(false)], true),
+                    (Some(reopened), vec![], false),
+                ];
+                for (index, (scope, events, accepted)) in frames.into_iter().enumerate() {
+                    let mut actual = false;
+                    let mut layout_ok = false;
+                    let expected_value = if scope == Some(a) { app_a } else { app_b.get() };
+                    let label_value = expected_value.unwrap_or(global);
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), events,
+                        time: Some(index as f64 / 60.0), ..Default::default()
+                    }, |ui| {
+                        let frame = ui.ctx().cumulative_frame_nr();
+                        let (down, press, release) = ui.input(|i| (
+                            i.pointer.primary_down(), i.pointer.primary_pressed(),
+                            i.pointer.primary_released()));
+                        let signature = scope.filter(|_| complete_row_clip(row, screen));
+                        let ready = gate.observe(signature, frame, down, press, release, false);
+                        actual = ready && release && gate.pointer_press;
+                        if release { gate.consume(frame); }
+                        let painter = ui.painter();
+                        let field = resolution_field(
+                            painter, row, label, None, label_value, Color32::WHITE, s);
+                        layout_ok = !field.galley.elided && field.galley.job.text == label_value
+                            && row.contains_rect(field.well) && field.label.right() < field.well.left();
+                    });
+                    textures.finish(&mut output);
+                    assert!(layout_ok, "current resolution value must fit before confirmation");
+                    assert_eq!(actual, accepted, "wrong contact authorized at frame {index}");
+                    if actual {
+                        // The fixture is in memory; the same real CAS helper as
+                        // the resolution writer must reject the first app's value.
+                        assert_eq!(commit_property_value(&app_a, Some(app_b.get()), None,
+                            |_| -> Result<Option<Option<&str>>, ()> {
+                                panic!("a previous game's readback must not write")
+                            }), PropertyCommit::Stale);
+                        let shown = app_b.get();
+                        assert_eq!(commit_property_value(&shown, Some(app_b.get()), None, |next| {
+                            writes.set(writes.get() + 1);
+                            app_b.set(*next);
+                            Ok::<_, ()>(Some(app_b.get()))
+                        }), PropertyCommit::Verified);
+                    }
+                    assert_eq!(writes.get(), usize::from(index >= 8));
+                }
+                assert_eq!(app_b.get(), None);
+                assert_eq!(app_a, Some("1280x720"));
+                assert_eq!(global, "1920x1080");
+            }
+        }
+    }
 }

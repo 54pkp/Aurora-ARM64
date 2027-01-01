@@ -3317,4 +3317,142 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m49v_search_caret_and_candidate_ink_follow_live_page_then_retire() {
+        use crate::bigpicture::steam_ui::chrome::launcher_caret::{
+            launcher_caret_from_paint, visible_single_line_origin,
+        };
+
+        let ctx = text_only();
+        let mut fonts = FontDefinitions::empty();
+        fonts.font_data.insert(
+            "inter".into(),
+            Arc::new(FontData::from_static(include_bytes!(
+                "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"
+            ))),
+        );
+        fonts.font_data.insert(
+            "cjk".into(),
+            Arc::new(FontData::from_static(include_bytes!(
+                "sort_font_w52/DroidSansFallback-W52.ttf"
+            ))),
+        );
+        fonts.families.insert(FontFamily::Proportional, vec!["inter".into(), "cjk".into()]);
+        ctx.set_fonts(fonts);
+        let mut textures = crate::test_textures::FrameTextures::default();
+
+        let text = format!("{}\u{4f60}\u{597d}ZX", "long search draft ".repeat(20));
+        let end = text.chars().count();
+        let cases: [(&[&str], usize, usize, Option<CandidateBarFocus>, bool); 5] = [
+            (&["\u{4f60}", "\u{597d}", "\u{4f60}\u{597d}"], 1, 0,
+                Some(CandidateBarFocus::Word(2)), true),
+            (&["\u{597d}\u{4f60}"], 2, 0, Some(CandidateBarFocus::Word(0)), true),
+            (&[], 0, 0, None, true),
+            (&[], 0, 0, None, false),
+            (&["\u{597d}\u{597d}", "\u{4f60}"], 1, 1, Some(CandidateBarFocus::Word(0)), true),
+        ];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(780.0, 490.0));
+        let editor = Rect::from_min_max(pos2(42.5, 31.25), pos2(268.5, 77.25));
+
+        for (scale, dpr, width, text_factor) in [
+            (1.0, 1.0, 650.0, 1.0),
+            (1.42, 1.42, 490.0, 1.0),
+            (1.5, 1.5, 420.0, 1.5),
+        ] {
+            let rail = Rect::from_min_size(pos2(15.25, 288.75), vec2(width, 28.0 * scale));
+            for (step, &(labels, page, active, focus, shown)) in cases.iter().enumerate() {
+                let current = if shown { rail } else { Rect::NOTHING };
+                let page_count = if page > 0 { 2 } else { 0 };
+                let raw = if labels.is_empty() { "zz" } else { "ni" };
+                let stop = if step == 1 || step == 2 { end - 2 } else { end };
+                let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                input.viewports.entry(egui::ViewportId::ROOT).or_default()
+                    .native_pixels_per_point = Some(dpr);
+                let mut frame_data = None;
+                let mut out = ctx.run_ui(input, |ui| {
+                    let p = ui.painter();
+                    let editor_painter = p.with_clip_rect(editor);
+                    let galley = editor_painter.layout_no_wrap(
+                        text.clone(), FontId::proportional(15.0 * text_factor), Color32::WHITE,
+                    );
+                    let boundary = galley.pos_from_cursor(egui::text::CCursor::new(stop)).min.x;
+                    let origin = pos2(
+                        visible_single_line_origin(editor.left(), boundary, editor, 2.0, 4.0),
+                        editor.center().y - galley.size().y * 0.5,
+                    );
+                    let cursor = pos2(origin.x + boundary, editor.center().y);
+                    editor_painter.galley(origin, galley.clone(), Color32::WHITE);
+                    editor_painter.line_segment(
+                        [cursor - vec2(0.0, 8.0), cursor + vec2(0.0, 8.0)],
+                        egui::Stroke::new(2.0, Color32::WHITE),
+                    );
+                    let picked = [editor.top() + 1.0, editor.bottom() - 1.0].map(|y| {
+                        launcher_caret_from_paint(&text, &galley, origin, pos2(cursor.x, y))
+                    });
+
+                    let covered = labels.iter().all(|word| {
+                        p.fonts_mut(|f| f.has_glyphs(&ime_word_font(scale, text_factor), word))
+                    });
+                    let layout = layout_candidate_bar_measured(p, current, labels, page, page_count, scale, text_factor);
+                    paint_candidate_bar(p, &layout, CandidateBarStatus::Editing { spelling: raw, limit: None },
+                        labels, active, focus, page, page_count, scale);
+                    frame_data = Some((origin, cursor, picked, covered, layout));
+                });
+                textures.with_frame(&mut out, |_, output| {
+                    let (origin, cursor, picked, covered, layout) = frame_data.expect("rendered frame");
+                    assert!(covered, "checked-in font must cover visible Chinese words");
+                    assert!(origin.x < editor.left(), "long draft must actually scroll");
+                    assert_eq!(picked, [stop, stop], "painted caret lost touch column at step {step}");
+                    assert!(cursor.x - 1.0 >= editor.left() && cursor.x + 1.0 <= editor.right());
+                    assert!(output.shapes.iter().any(|s| {
+                        matches!(&s.shape, egui::Shape::Text(t)
+                            if t.galley.text() == text && t.pos == origin && s.clip_rect == editor)
+                    }), "editor's clip or paint origin changed");
+                    assert_eq!(layout.candidate_rects.len(), labels.len());
+                    let has_text = |needle: &str, cell: Rect| {
+                        output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                            if t.galley.text() == needle && !t.galley.elided
+                                && cell.contains_rect(s.clip_rect)
+                                && s.clip_rect.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2()))))
+                    };
+                    if !shown {
+                        assert!(!output.shapes.iter().any(|s| rail.intersect(s.clip_rect).is_positive()),
+                            "closed rail still emitted a candidate shape");
+                        return;
+                    }
+                    let has_face = |cell: Rect, ink: Color32| {
+                        output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                            if r.rect == cell && r.fill == ink && s.clip_rect.contains_rect(cell)))
+                    };
+                    if labels.is_empty() {
+                        assert!(has_text(raw, rail));
+                        for stale in ["1", "2", "3", "1/2", "2/2", "\u{597d}\u{4f60}"] {
+                            assert!(!has_text(stale, rail), "unmatched preedit leaked {stale}");
+                        }
+                    } else {
+                        let page_label = format!("{page}/{page_count}");
+                        assert!(has_text(&page_label, layout.page_rect));
+                        for (i, &slot) in layout.candidate_rects.iter().enumerate() {
+                            assert!(rail.contains_rect(slot) && slot.is_positive());
+                            assert_eq!(layout.candidate_rects.iter().position(|r| r.contains(slot.center())), Some(i));
+                            assert!(has_text(labels[i], slot), "candidate ink detached from hit slot {i} at step {step}");
+                            assert!(has_face(slot, if focus == Some(CandidateBarFocus::Word(i)) {
+                                Color32::WHITE
+                            } else if active == i {
+                                STEAM_OSK_ACCENT_BLUE
+                            } else {
+                                STEAM_OSK_DARK_INK
+                            }), "highlight not bound to current measured slot {i} at step {step}");
+                        }
+                        if step == 1 {
+                            assert!(!has_text("2", rail) && !has_text("3", rail),
+                                "short final page kept absent candidate ordinals");
+                        }
+                    }
+                });
+            }
+        }
+    }
+
 }

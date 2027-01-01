@@ -3,6 +3,10 @@ use client::LaunchMode;
 use i18n::t;
 
 pub(crate) fn preview(mode: Option<&LaunchMode>) -> String {
+    preview_for_surface(mode, false)
+}
+
+fn preview_for_surface(mode: Option<&LaunchMode>, detail: bool) -> String {
     match mode {
         Some(LaunchMode::OfficialSteam { anti_cheat }) => {
             let name = clean_hint_label(anti_cheat);
@@ -10,6 +14,7 @@ pub(crate) fn preview(mode: Option<&LaunchMode>) -> String {
             if name.is_empty() || name == "Steam for Linux" {
                 t!("Opening the official Steam client requires confirmation each time.").to_owned()
             } else {
+                let name = route_display_label(name, detail);
                 t!("Required for {name}. Aurora asks each time before opening the official Steam client.", name = name)
             }
         }
@@ -23,6 +28,7 @@ pub(crate) fn preview(mode: Option<&LaunchMode>) -> String {
             // identify a plan. Never turn an unrecognized error into success.
             let tool = reason.strip_prefix("Runs with ").map(clean_hint_label);
             if let Some(tool) = tool.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let tool = route_display_label(tool, detail);
                 t!("{tool} without the Steam client. Launch requirements are checked when you press Play.", tool = tool)
             } else if reason.trim().is_empty() {
                 pending()
@@ -45,6 +51,20 @@ fn clean_hint_label(label: &str) -> String {
     label.chars().filter(|&c| visible_hint_char(c)).collect()
 }
 
+// Keep room in the bounded Game Info card for wording that says a route
+// still needs checking (or confirmation). Keep both ends of a long label:
+// an architecture marker is often appended to the registered display name.
+fn route_display_label(label: &str, detail: bool) -> std::borrow::Cow<'_, str> {
+    const KEEP_START: usize = 224;
+    const KEEP_END: usize = 31;
+    if !detail || label.chars().nth(KEEP_START + KEEP_END + 1).is_none() {
+        return std::borrow::Cow::Borrowed(label);
+    }
+    let end_of_start = label.char_indices().nth(KEEP_START).unwrap().0;
+    let start_of_end = label.char_indices().rev().nth(KEEP_END - 1).unwrap().0;
+    std::borrow::Cow::Owned(format!("{}\u{2026}{}", &label[..end_of_start], &label[start_of_end..]))
+}
+
 /// An update-required current copy has no launch route to advertise. This
 /// passive reason never implies that a route, dependency, or Play is ready.
 pub(crate) fn detail_update_required_preview() -> String {
@@ -56,7 +76,7 @@ pub(crate) fn detail_update_required_preview() -> String {
 /// failure or a successful launch. Preserve localized known reasons and trim
 /// control/directional formatting from any local opaque diagnostic text.
 pub(crate) fn detail_copy_preview(mode:Option<&LaunchMode>)->String {
-    preview(mode).chars().filter(|&c| visible_hint_char(c)).take(1024).collect()
+    preview_for_surface(mode, true).chars().filter(|&c| visible_hint_char(c)).take(1024).collect()
 }
 
 /// Only known local preflight contracts may select a recovery destination.
@@ -360,5 +380,47 @@ mod tests {
         let unrecognized = LaunchMode::NoSteam { reason: "Runs\u{200f} with Fixture".into() };
         assert_eq!(preview(Some(&unrecognized)), i18n::tr_dyn("Runs with Fixture"));
         assert_ne!(preview(Some(&unrecognized)), preview(Some(&LaunchMode::NoSteam { reason: "Runs with Fixture".into() })));
+    }
+
+    #[test]
+    fn m49v_detail_long_runtime_label_keeps_verification_and_host_hint() {
+        let head = format!("Fixture Proton 99.4 {}", "\u{754c}".repeat(224 - 20));
+        assert_eq!(head.chars().count(), 224);
+        let tail = " (ARM64)";
+        let raw = format!("{head}{}{}{}", "\u{202e}\u{0000}", "x".repeat(1400), tail);
+        let mode = LaunchMode::NoSteam { reason: format!("Runs with {raw}") };
+        let label = format!("{head}{}{}{}", "\u{2026}", "x".repeat(31 - tail.len()), tail);
+        let expected = t!("{tool} without the Steam client. Launch requirements are checked when you press Play.", tool = label);
+        assert_eq!(detail_copy_preview(Some(&mode)), expected,
+            "the display label must not crowd out the localized Play-time verification");
+        assert!(preview(Some(&mode)).contains(&"x".repeat(1400)), "the Library label is unchanged");
+
+        let normal = LaunchMode::NoSteam { reason: "Runs with Fixture Proton 99.4 (ARM64)".into() };
+        assert_eq!(detail_copy_preview(Some(&normal)), preview(Some(&normal)));
+
+        // The official-client route must keep its confirmation as well.
+        let official = LaunchMode::OfficialSteam { anti_cheat: raw };
+        let official_expected = t!("Required for {name}. Aurora asks each time before opening the official Steam client.", name = label);
+        assert_eq!(detail_copy_preview(Some(&official)), official_expected);
+    }
+
+    #[test]
+    fn m49v_detail_current_arm64_rejection_is_not_an_older_tool_or_ready_route() {
+        let old = LaunchMode::NoSteam { reason: "Runs with Old Fixture Proton 99.4 (ARM64)".into() };
+        let new = LaunchMode::NoSteam { reason: "Runs with Current Fixture Proton 11.0 (ARM64)".into() };
+        let denied = "Selected Wine version is unavailable or conflicts with the per-game ARM64 Proton. Refresh the Wine selection or clear it.";
+        let wrong = "This ARM64 compatibility tool cannot run on this x86-64 Linux host. Select an installed x86-64 tool in the game's Compatibility settings.";
+        let show = |reason: &str| detail_copy_preview(Some(&LaunchMode::NoSteam { reason: reason.into() }));
+        assert_eq!(show(denied), i18n::tr_dyn(denied));
+        assert_eq!(show(wrong), i18n::tr_dyn(wrong));
+        assert_ne!(show(denied), show(wrong));
+        assert!(compatibility_recovery(denied, false).is_none());
+        let pending = detail_copy_preview(None);
+        let current = detail_copy_preview(Some(&new));
+        assert!(detail_copy_preview(Some(&old)).contains("Old Fixture"));
+        assert!(current.contains("Current Fixture Proton 11.0 (ARM64)"));
+        for text in [pending, show(denied), show(wrong), current] {
+            assert!(!text.contains("Old Fixture") && !text.contains("99.4"));
+        }
     }
 }
