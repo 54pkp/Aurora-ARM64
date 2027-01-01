@@ -1808,6 +1808,9 @@ pub struct BigPicture {
     chat_tab_restore_input: Option<(crate::app::chat_tab_restore::Scope, u64)>,
     chat_tab_restore_open: Option<(crate::app::chat_tab_restore::Scope, u64, ChatTarget, u64)>,
     home_manage: Option<(SteamId, Id, AppId)>,
+    // Transient only: replay never enters first-launch or device setup.
+    home_replay: Option<steam_ui::home::HomeReplay>,
+    home_replay_retired: Option<u64>,
     scroll: HashMap<String, Scroller>,
     /// When the page changed, and from which side it slides in (-1, 0, 1).
     page_since: f64,
@@ -5219,6 +5222,28 @@ impl BigPicture {
         true
     }
 
+    fn begin_home_replay(&mut self, now: f64, frame: u64,
+        owner: (Option<SteamId>, u64, u64), viewport: egui::ViewportId) -> bool {
+        if !self.active || self.home_replay.is_some() || self.in_game() || self.playback != Playback::Idle
+            || !self.is_steam_skin() || self.pin_modal_open() || self.is_lock_screen_active()
+            || !matches!(self.focus_arbitrator.active_layer(), focus_arbitrator::ForegroundLayer::LauncherBase | focus_arbitrator::ForegroundLayer::RightQam)
+            || self.launch_modal_owns_input()
+        { return false; }
+        let Some(tour) = steam_ui::home::HomeReplay::after_navigation(frame, owner, viewport, |tab| {
+            self.try_switch_tab(tab,now,true).then_some(self.page_focus_epoch)
+        }) else { return false };
+        if self.focus_arbitrator.active_layer() == focus_arbitrator::ForegroundLayer::RightQam {
+            self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
+        }
+        self.handoff_tap = None;
+        self.queued.clear();
+        self.osk.cancel_confirm();
+        self.focus.current = Some(tour.tab().id());
+        self.focus.by_pointer = false;
+        self.home_replay = Some(tour);
+        true
+    }
+
     pub(super) fn browse_soundtracks_from_qam(&mut self, now: f64) -> bool {
         // Even a same-tab browse changes the filter, focus and scroll. The
         // ordinary same-tab navigation itself need not park a chat draft.
@@ -5427,6 +5452,7 @@ impl BigPicture {
             self.retire_launcher_magnifier(ctx);
         }
         if launched {
+            self.home_replay = None;
             self.qam_return_section = None;
             self.qam_support_return = None;
             self.qam_bluetooth_return = None;
@@ -14392,7 +14418,28 @@ impl BigPicture {
             presses.clear();
             retire_root_return_events(&ctx);
         }
-        let detail_editor_allowed = !root_return_replay && !drawer_open && !osk_active
+        // Own this entire input batch before any Home action, global shortcut
+        // or footer can treat a replay control as a game launch or navigation.
+        let replay_frame = ctx.cumulative_frame_nr();
+        let replay_owner = (app.state.steam_id, app.qam_identity_epochs().0, app.state.launch_epoch);
+        let replay_clear = self.can_restore_qam() && self.page() == Page::Tab(Tab::Home)
+            && self.is_steam_skin() && !app.exiting && !app.overlay.is_visible() && app.state.playing.is_none()
+            && !app.login.cancelling && app.login.signing_in.is_none() && !self.launch_modal_owns_input()
+            && !self.is_lock_screen_active() && quick_access::native_qam_uncovered(self, &ctx)
+            && handoff::focused(&ctx);
+        if self.home_replay.as_ref().is_some_and(|t| !replay_clear
+            || !t.matches(self.page_focus_epoch, replay_owner, ctx.viewport_id())) {
+            self.home_replay = None;
+            self.home_replay_retired = Some(replay_frame);
+        }
+        let home_replay_owns = self.home_replay.is_some() || self.home_replay_retired == Some(replay_frame);
+        if let Some(tour) = self.home_replay.as_mut() {
+            tour.capture(replay_frame, &presses);
+            presses.clear();
+        } else if home_replay_owns && replay_clear {
+            presses.clear();
+        }
+        let detail_editor_allowed = !home_replay_owns && !root_return_replay && !drawer_open && !osk_active
             && !conflict_open && !activate_open && !pin_open && !self.launch_dialog
             && !self.launch_modal_owns_input() && !menu_fenced && !family_owns_input
             && !embedded_typing && !private_beta_owned && !private_beta_fenced && !quick_chat_owned;
@@ -15409,7 +15456,7 @@ impl BigPicture {
         let drawer_open = other_drawer_open || self.library_filter_drawer.is_some();
         let (other_cover_blocks_bg, mut overlay_blocks_bg) = self.launcher_background_covers(
             other_drawer_open || osk_active || conflict_open || activate_open || pin_open
-                || settings_dropdown_frame.blocks_background || reader_frame_covered,
+                || settings_dropdown_frame.blocks_background || reader_frame_covered || home_replay_owns,
         );
         // A single viewer consumer arbitrates controller, pointer and wheel.
         // Never mutate the page index here or let old-page input open a shot.
@@ -15763,6 +15810,10 @@ impl BigPicture {
             pos
         };
         let height = screens::draw(self, &mut content, &mut f, pos);
+        // Use the undimmed host for the tour, not the disabled background.
+        if home_replay_owns && replay_clear && self.home_replay.is_some() {
+            screens::paint_home_replay(self, ui, &mut f);
+        }
         // C12 certifies the actual one-pass review admission. It can navigate
         // to the existing review UI, so the original page's post-draw receipt,
         // not the destination page or the raw X/Y edge, owns the cue.

@@ -5576,6 +5576,7 @@ pub struct QuickAccess {
     help_owner: Option<model::SteamId>,
     help_support_identity: Option<HelpSupportIdentity>,
     help_support_gate: QamPresentedGate<Id>,
+    home_tour_gate: QamPresentedGate<Id>,
     native_help_paint: Option<NativeHelpPaint>,
     steam_mode: bool,
     tab_motion: QamTabMotion,
@@ -5733,6 +5734,7 @@ impl QuickAccess {
             help_owner: None,
             help_support_identity: None,
             help_support_gate: QamPresentedGate::default(),
+            home_tour_gate: QamPresentedGate::default(),
             native_help_paint: None,
             // Input can arrive before the first paint publishes a context skin.
             steam_mode: super::steam_skin_switch::ActiveSkin::default().is_steam_game_mode(),
@@ -6522,6 +6524,14 @@ impl QuickAccess {
         drawer.select_steam_tab(SteamRailTab::Help);
         drawer.help_state.focus.current = Some(HelpEntry::Support.id());
         drawer.pending_sound = None;
+        drawer
+    }
+
+    pub(super) fn from_replay_shortcuts(now: f64) -> Self {
+        let mut drawer = Self::from_support_back(now);
+        drawer.body_input_gate.selected(SteamRailTab::Help);
+        drawer.help_visit = HelpVisit::Guide { shortcuts: true };
+        enter_help_view(&mut drawer.help_state, qa_id("help-detail-back"));
         drawer
     }
 
@@ -10536,6 +10546,7 @@ fn show_with_geometry(
     let mut close = header_close;
     let mut voice_origin = None;
     let mut soundtrack_opened = false;
+    let mut home_tour_opened = false;
     if pinned && drawer.pad_order.page.is_none() {
         let bounds = Rect::from_min_max(pos2(content_pane.left(), banner_top), pos2(content_pane.right(), body_top));
         let clip = bounds.intersect(outer_clip);
@@ -10843,10 +10854,46 @@ fn show_with_geometry(
         }
 
 
-        dispatch_local_help_support(&mut help_nav, help_support, |owner| {
-            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
-            bp.open_support_from_qam(owner, f.now);
-        })
+        // A launcher Help row may hand off only after a complete, neutral
+        // presentation of this same root. Never replace a running game.
+        let launcher = steam_skin && !drawer_surface && !bp.in_game()
+            && bp.playback == super::Playback::Idle && f.app.state.playing.is_none();
+        let ctx = rows.ui.ctx();
+        let admit = launcher && matches!(drawer.help_visit, HelpVisit::Root)
+            && drawer.closing.is_none() && steam_tab_clicked.is_none() && tab_clicked.is_none() && scoped_input_active
+            && rows.active && source_active && focused && modal_clear && !animating && !editing
+            && !body_input_blocked && !manual_scroll && !close && !f.app.exiting
+            && !f.app.overlay.is_visible() && !f.app.login.cancelling && f.app.login.signing_in.is_none()
+            && native_qam_uncovered(bp, ctx) && ctx.current_pass_index() == 0
+            && !ctx.will_discard() && rows.ui.is_visible() && !rows.ui.is_sizing_pass()
+            && rows.ui.is_enabled() && rows.ui.opacity() >= 0.99;
+        let row = ctx.viewport(|v| v.this_pass.widgets.get(HelpEntry::Guide.id()).map(|w|(w.rect,w.interact_rect,w.enabled)))
+            .filter(|(rect,hit,enabled)| admit && *enabled && rect.is_positive() && rect == hit
+                && body_clip.intersect(rows.ui.clip_rect()).contains_rect(*rect));
+        let scope = row.map(|(rect,_,_)| Id::unique((drawer.instance, drawer.visit, drawer.footer_help_visit,
+            help_identity, wake_epoch, bp.page_focus_epoch, ctx.viewport_id(),
+            [rect.min.x.to_bits(), rect.min.y.to_bits(), rect.max.x.to_bits(), rect.max.y.to_bits()])));
+        let ready = drawer.home_tour_gate.observe(scope, input_frame);
+        let neutral = !input.press && !input.help_back && !input.block_activate && input.dir.is_none()
+            && input.stick == 0.0 && super::steam_ui::home::replay_input_neutral(ctx);
+        if drawer.home_tour_gate.presented(input_frame, row.is_some(), neutral) { ctx.request_repaint(); }
+        let edge = !input.help_back && !input.block_activate && input.dir.is_none() && input.stick == 0.0
+            && (input.press || ctx.input(|i| i.pointer.primary_released()));
+        if let Some(opened) = route_home_replay(&mut help_nav, launcher, ready && row.is_some() && edge, || {
+            drawer.home_tour_gate.spend(input_frame);
+            bp.begin_home_replay(f.now, input_frame,
+                (f.app.state.steam_id, f.app.qam_identity_epochs().0, f.app.state.launch_epoch),
+                ctx.viewport_id())
+        }) {
+            home_tour_opened = opened;
+            if opened { play_sound(ctx, bp, f, Cue::Confirm); }
+            opened
+        } else {
+            dispatch_local_help_support(&mut help_nav, help_support, |owner| {
+                play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
+                bp.open_support_from_qam(owner, f.now);
+            })
+        }
     } else {
         match active_section {
             Section::System => {
@@ -11933,7 +11980,7 @@ fn show_with_geometry(
     }
     if let Some(origin) = voice_origin {
         bp.qam_voice_return = Some(super::QamVoiceReturn { drawer, origin });
-    } else if !soundtrack_opened {
+    } else if !soundtrack_opened && !home_tour_opened {
         bp.quick_access = Some(drawer);
     }
     native_paint
@@ -23793,6 +23840,32 @@ fn help_button(rows: &mut DrawerRows<'_>, style: Option<Gap12>, id: Id, label: &
 }
 
 // Local navigation only. The Support page still owns all external confirmation.
+// Even a refused launcher navigation consumes this local proposal; the game
+// drawer always retains its existing guide and shortcut fallback.
+fn route_home_replay(nav: &mut Option<HelpNav>, launcher: bool, presented_edge: bool,
+    open: impl FnOnce() -> bool) -> Option<bool> {
+    if !launcher || *nav != Some(HelpNav::Enter(HelpEntry::Guide)) { return None; }
+    *nav = None;
+    Some(presented_edge && open())
+}
+
+#[test]
+fn m44j_guide_route_refusal_keeps_drawer_game_retains_local_shortcuts() {
+    let guide = Some(HelpNav::Enter(HelpEntry::Guide));
+    let mut nav = guide;
+    assert_eq!(route_home_replay(&mut nav, true, false, || panic!("stale")), Some(false));
+    assert!(nav.is_none());
+    nav = guide; assert_eq!(route_home_replay(&mut nav, true, true, || false), Some(false));
+    assert!(nav.is_none()); // rejected navigation does not enter the drawer fallback
+    nav = guide; assert_eq!(route_home_replay(&mut nav, false, true, || panic!("game")), None);
+    assert_eq!(nav, guide);
+    let mut visit=HelpVisit::Root; let mut page=SectionState::default();
+    apply_help_nav(&mut visit,&mut page,nav.unwrap(),HelpSupport::Offline);
+    assert!(matches!(visit,HelpVisit::Guide {shortcuts:false}));
+    apply_help_nav(&mut visit,&mut page,HelpNav::ShowShortcuts,HelpSupport::Offline);
+    assert!(matches!(visit,HelpVisit::Guide {shortcuts:true}));
+}
+
 fn dispatch_local_help_support(nav: &mut Option<HelpNav>, support: HelpSupport, open: impl FnOnce(SteamId)) -> bool {
     if *nav == Some(HelpNav::Enter(HelpEntry::Support)) && let HelpSupport::Local(owner) = support {
         *nav = None;
@@ -24549,7 +24622,8 @@ fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {
         assert_eq!(paint_frame(None, false, true, vec![]), None);
         for (i, entry) in HelpEntry::ALL.into_iter().enumerate() {
             let entered = Some(HelpNav::Enter(entry));
-            assert_eq!(paint_frame(Some(entry.id()), true, true, vec![]), entered);
+            let pad_event=paint_frame(Some(entry.id()), true, true, vec![]);
+            assert_eq!(pad_event, entered);
             assert_eq!(paint_frame(Some(entry.id()), true, false, vec![]), None);
             let pos = pos2((span.min + span.max) * 0.5, y + row_step * i as f32 + row_height * 0.5);
             assert!(clip.contains(pos));
@@ -24558,7 +24632,22 @@ fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {
             };
             assert_eq!(paint_frame(None, false, true, vec![]), None);
             assert_eq!(paint_frame(None, false, true, vec![egui::Event::PointerMoved(pos), pointer(true)]), None);
-            assert_eq!(paint_frame(None, false, true, vec![pointer(false)]), entered);
+            let tap_event=paint_frame(None, false, true, vec![pointer(false)]);
+            assert_eq!(tap_event, entered);
+            if entry == HelpEntry::Guide {
+                for mut event in [pad_event,tap_event] {
+                    let mut replay=None;
+                    let frame=ctx.cumulative_frame_nr();
+                    assert_eq!(route_home_replay(&mut event,true,true,|| {
+                        replay=super::steam_ui::home::HomeReplay::after_navigation(frame,(None,1,1),ctx.viewport_id(),|tab| {
+                            assert!(matches!(tab,super::Tab::Home)); Some(9)
+                        });
+                        replay.is_some()
+                    }),Some(true));
+                    assert!(event.is_none());
+                    super::steam_ui::home::replay_tests::require_first_visible(&ctx,replay.unwrap());
+                }
+            }
         }
     }
 }

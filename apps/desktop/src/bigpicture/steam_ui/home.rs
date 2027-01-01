@@ -181,6 +181,220 @@ impl HomeTab {
     }
 }
 
+// Replay is a private, explicit visit. It never reads/writes an onboarding setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayCmd { Next, Previous, Cancel, Shortcuts }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayEffect { Stay, Finish, Shortcuts }
+
+pub(crate) struct HomeReplay {
+    page: u64, opened: u64, owner: (Option<SteamId>, u64, u64), viewport: egui::ViewportId,
+    step: usize, source: Option<(u64, Rect, Rect, Rect)>, strip: Option<(u64,Rect,Rect)>,
+    last_frame: Option<u64>, armed: Option<u64>, shown: Option<(Rect, Option<Rect>, Rect)>,
+    captured: Option<u64>, pad: Option<ReplayCmd>, busy: bool,
+}
+
+pub(crate) fn replay_input_neutral(ctx: &egui::Context) -> bool {
+    ctx.input(|i| !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
+        && !i.key_down(egui::Key::Enter) && !i.key_down(egui::Key::Space)
+        && !i.key_down(egui::Key::Escape))
+}
+
+impl HomeReplay {
+    pub(crate) fn new(page: u64, frame: u64, owner: (Option<SteamId>, u64, u64), viewport: egui::ViewportId) -> Self {
+        Self { page, opened: frame, owner, viewport, step: 0, source: None, strip: None, last_frame: None,
+            armed: None, shown: None, captured: None, pad: None, busy: false }
+    }
+    pub(crate) fn after_navigation(frame: u64, owner: (Option<SteamId>,u64,u64), viewport: egui::ViewportId,
+        switch: impl FnOnce(super::super::Tab) -> Option<u64>) -> Option<Self> {
+        let accepted_page = switch(super::super::Tab::Home)?;
+        Some(Self::new(accepted_page,frame,owner,viewport))
+    }
+    pub(crate) fn matches(&self, page: u64, owner: (Option<SteamId>, u64, u64), viewport: egui::ViewportId) -> bool {
+        self.page == page && self.owner == owner && self.viewport == viewport
+    }
+    pub(crate) fn tab(&self) -> HomeTab { HomeTab::ALL[self.step] }
+    pub(crate) fn clear_landmark(&mut self) { self.source = None; self.strip = None; }
+    pub(crate) fn observe_landmark(&mut self, pass: u64, rect: Rect, clip: Rect, strip: Rect) {
+        self.source = (rect.is_positive() && rect.is_finite()).then_some((pass, rect, clip, strip));
+    }
+    pub(crate) fn landmark(&self, pass: u64) -> Option<(Rect,Rect)> {
+        self.source.filter(|s| s.0 == pass).map(|(_, r, c, _)| (r,c))
+            .or_else(|| self.strip.filter(|s| s.0 == pass).map(|(_,r,c)|(r,c)))
+    }
+    pub(crate) fn capture(&mut self, frame: u64, presses: &[(super::super::Press, bool)]) {
+        use super::super::Press;
+        if self.captured == Some(frame) { return; }
+        self.captured = Some(frame);
+        self.busy = !presses.is_empty();
+        self.pad = match presses {
+            [(Press::A | Press::Rb, _)] => Some(ReplayCmd::Next),
+            [(Press::Lb, _)] => Some(ReplayCmd::Previous),
+            [(Press::B, _)] => Some(ReplayCmd::Cancel),
+            [(Press::X, _)] => Some(ReplayCmd::Shortcuts),
+            _ => None,
+        };
+    }
+    fn respond(&mut self, c: ReplayCmd) -> ReplayEffect {
+        self.armed = None; self.shown = None; self.pad = None;
+        match c {
+            ReplayCmd::Cancel => ReplayEffect::Finish,
+            ReplayCmd::Shortcuts => ReplayEffect::Shortcuts,
+            ReplayCmd::Previous => { self.step = self.step.saturating_sub(1); ReplayEffect::Stay }
+            ReplayCmd::Next if self.step + 1 == HomeTab::ALL.len() => ReplayEffect::Finish,
+            ReplayCmd::Next => { self.step += 1; ReplayEffect::Stay }
+        }
+    }
+    pub(crate) fn paint(&mut self, ctx: &egui::Context, view: Rect) -> ReplayEffect {
+        let frame = ctx.cumulative_frame_nr();
+        if ctx.viewport_id() != self.viewport || !ctx.input(|i| i.focused) { return ReplayEffect::Finish; }
+        let once = self.last_frame != Some(frame) && ctx.current_pass_index() == 0 && !ctx.will_discard();
+        let target = self.source.filter(|&(p,r,c,s)| p == ctx.cumulative_pass_nr()
+            && c.intersect(s).contains_rect(r) && view.contains_rect(r)).map(|s|s.1);
+        let above = target.is_none_or(|r| r.center().y > view.center().y);
+        let pivot = if above { Align2::CENTER_TOP } else { Align2::CENTER_BOTTOM };
+        let here = pos2(view.center().x, if above {view.top()+6.0} else {view.bottom()-6.0});
+        let lease = Id::unique(("bp-explicit-home-replay", self.opened, self.page, self.step, self.viewport));
+        if let Some(rect) = target {
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, lease.with("mark")))
+                .with_clip_rect(view).rect_stroke(rect, 3.0, Stroke::new(3.0, Color32::LIGHT_BLUE), StrokeKind::Inside);
+        }
+        let mut choice = None;
+        let mut covered_card = true;
+        let panel = egui::Area::new(lease).order(egui::Order::Foreground).movable(false)
+            .pivot(pivot).fixed_pos(here).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width((view.width()-36.0).clamp(1.0, 405.0));
+                covered_card = !ui.is_visible() || ui.is_sizing_pass() || !ui.is_enabled();
+                if target.is_none() {
+                    ui.label(t!("Waiting for this Home tab to be visible."));
+                } else {
+                    ui.heading(format!("{} / {}   {}", self.step+1, HomeTab::ALL.len(), self.tab().label()));
+                ui.label(match self.tab() {
+                    HomeTab::WhatsNew => t!("Read news and updates for your games here."),
+                    HomeTab::Friends => t!("See your friends and their activity here."),
+                    HomeTab::Recommended => t!("Find recommendations here."),
+                });
+                }
+                ui.small(t!("Confirm: Continue / LB: Previous / Back: Cancel / X: Shortcuts"));
+                ui.horizontal_wrapped(|ui| {
+                    for (cmd,label,enabled) in [
+                        (ReplayCmd::Previous,t!("Previous"),self.step>0 && target.is_some()),
+                        (ReplayCmd::Next,if self.step+1 == HomeTab::ALL.len(){t!("Finish")}else{t!("Continue")},target.is_some()),
+                        (ReplayCmd::Cancel,t!("Cancel"),true), (ReplayCmd::Shortcuts,t!("STEAM Shortcuts"),true)
+                    ] {
+                        let response = ui.add_enabled(enabled, egui::Button::new(label));
+                        let key = lease.with(("pointer",cmd as u8));
+                        if primitives::visible_selection_pointer(ui, key, response.rect, ui.clip_rect(),
+                            enabled && !covered_card && view.contains_rect(response.rect),
+                            response.clicked_by(egui::PointerButton::Primary), response.is_pointer_button_down_on()).0 {
+                            choice = Some(cmd);
+                        }
+                    }
+                });
+            });
+        }).response.rect;
+        let stamp = (view,target,panel);
+        let consecutive = self.last_frame.is_some_and(|last| last.checked_add(1) == Some(frame));
+        let qualify = once && !ctx.will_discard() && !covered_card && view.contains_rect(panel)
+            && target.is_none_or(|r| !r.intersects(panel)) && frame > self.opened;
+        let same = self.shown == Some(stamp);
+        if !same || !consecutive || !qualify {
+            // A discarded pass or missing frame can never qualify another pass.
+            self.armed = None;
+        }
+        let ready = qualify && consecutive && same && self.armed.is_some_and(|f| f < frame);
+        let repeat = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key{pressed:true,repeat:true,..})));
+        let pointer_busy = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_down() || i.pointer.any_released());
+        let action = if ready && !repeat && self.captured == Some(frame) {
+            if self.busy && !pointer_busy { self.pad }
+            else if !self.busy { choice } else { None }
+        } else { None };
+        self.last_frame = Some(frame); self.shown = Some(stamp);
+        if let Some(cmd) = action.filter(|c| matches!(c,ReplayCmd::Cancel|ReplayCmd::Shortcuts) || target.is_some()) {
+            ctx.request_repaint(); return self.respond(cmd);
+        }
+        if qualify && self.armed.is_none() && !self.busy && replay_input_neutral(ctx) {
+            self.armed = Some(frame); ctx.request_repaint();
+        }
+        ReplayEffect::Stay
+    }
+}
+
+fn capture_replay_target(tour: &mut HomeReplay, focus: &Focus, pass: u64, strip: Rect, clip: Rect) {
+    // The measured strip can request reveal even if a painter culled its
+    // cells, but only the actual focused cell qualifies a visible step.
+    tour.strip = Some((pass, strip, clip));
+    if focus.current == Some(tour.tab().id()) && let Some((r,Place::Page)) = focus.focused() {
+        tour.observe_landmark(pass,r,clip,strip);
+    }
+}
+
+
+#[cfg(test)]
+pub(crate) mod replay_tests {
+    use super::*;
+    use super::super::super::Press;
+    fn paint_example(ctx:&egui::Context,view:Rect,visit: &mut HomeReplay,input:Option<Press>,visible:bool) -> ReplayEffect {            let mut effect = ReplayEffect::Stay;
+            let mut out = ctx.run_ui(egui::RawInput { focused:true, screen_rect:Some(view), ..Default::default() }, |ui| {
+                let r=Rect::from_min_size(pos2(40.,450.),vec2(252.,48.));
+                let labels=HomeTab::ALL.map(HomeTab::label);
+                let tabs:[SpTabItem<'_>;3]=std::array::from_fn(|i|SpTabItem{id:HomeTab::ALL[i].id(),label:&labels[i],count:None,unread_dot:false});
+                let mut focus=Focus::default(); focus.current=Some(visit.tab().id()); focus.pause_frame();
+                let clip=if visible {view} else {Rect::from_min_size(view.min,vec2(24.,24.))};
+                assert_eq!(overflow_home_tabs(ui,&mut focus,r,clip,&tabs,0,1.,0.,Some(&[175.,175.,175.])),Some(None));
+                visit.clear_landmark();capture_replay_target(visit,&focus,ctx.cumulative_pass_nr(),r,clip);
+                let p:Vec<_>=input.into_iter().map(|p|(p,false)).collect();
+                visit.capture(ctx.cumulative_frame_nr(), &p);
+                effect=visit.paint(&ctx, view);
+            });
+            crate::test_textures::finish_frame(&ctx,&mut out);
+            effect
+    }
+    pub(crate) fn require_first_visible(ctx:&egui::Context, mut visit:HomeReplay) {
+        let view=Rect::from_min_size(egui::Pos2::ZERO,vec2(960.,720.));
+        for _ in 0..5 {assert_eq!(paint_example(ctx,view,&mut visit,None,true),ReplayEffect::Stay);}
+        assert_eq!(visit.tab(),HomeTab::WhatsNew);
+        assert!(matches!(visit.shown,Some((_,Some(r),p)) if r.is_positive() && !r.intersects(p)));
+        assert!(visit.armed.is_some(), "the genuine visible first card must accept a subsequent edge");
+    }
+    // Synthetic platform input, real egui Area, marker, frame lifetime and source IDs.
+    #[test]
+    fn m44j_three_real_home_tab_ids_replay_previous_finish_cancel_and_stale_edges() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.,720.));
+        let owner = (None, 7, 19);
+        let fresh = |frame| HomeReplay::new(3, frame, owner, egui::ViewportId::ROOT);
+        assert!(HomeReplay::after_navigation(0,owner,ctx.viewport_id(),|tab| {
+            assert!(matches!(tab,super::super::super::Tab::Home)); None
+        }).is_none());
+        let mut visit = fresh(0);
+        let draw = |visit: &mut HomeReplay,input:Option<Press>,visible:bool| paint_example(&ctx,view,visit,input,visible);
+        let settle=|v:&mut HomeReplay|{for _ in 0..5 {assert_eq!(draw(v,None,true),ReplayEffect::Stay);}};
+        assert_ne!(HomeTab::ALL[0].id(), HomeTab::ALL[1].id());
+        assert_eq!(draw(&mut visit, Some(Press::A),true),ReplayEffect::Stay);
+        assert_eq!(visit.tab(),HomeTab::WhatsNew);settle(&mut visit);
+        assert_eq!(draw(&mut visit,Some(Press::A),false),ReplayEffect::Stay); // clipped/replaced control
+        assert_eq!(visit.tab(),HomeTab::WhatsNew);settle(&mut visit);
+        assert_eq!(draw(&mut visit,Some(Press::A),true),ReplayEffect::Stay);
+        assert_eq!(visit.tab(),HomeTab::Friends);
+        assert_eq!(draw(&mut visit,Some(Press::A),true),ReplayEffect::Stay); // held into new step
+        assert_eq!(visit.tab(),HomeTab::Friends);settle(&mut visit);
+        assert_eq!(draw(&mut visit,Some(Press::Lb),true),ReplayEffect::Stay);
+        assert_eq!(visit.tab(),HomeTab::WhatsNew);
+        settle(&mut visit);draw(&mut visit,Some(Press::Rb),true);
+        settle(&mut visit);draw(&mut visit,Some(Press::A),true);
+        assert_eq!(visit.tab(),HomeTab::Recommended);settle(&mut visit);
+        assert_eq!(draw(&mut visit,Some(Press::A),true),ReplayEffect::Finish);
+        let mut replay=fresh(ctx.cumulative_frame_nr()); assert_eq!(replay.tab(),HomeTab::WhatsNew);
+        assert!(!replay.matches(4,owner,ctx.viewport_id()));
+        assert!(!replay.matches(3,(None,8,19),ctx.viewport_id()));
+        settle(&mut replay);assert_eq!(draw(&mut replay,Some(Press::B),true),ReplayEffect::Finish);
+        let mut aux=fresh(ctx.cumulative_frame_nr());settle(&mut aux);
+        assert_eq!(draw(&mut aux,Some(Press::X),true),ReplayEffect::Shortcuts);
+    }
+}
+
 // ---------- Read-Only Presentation View-Models ----------
 
 /// View-model for a single game capsule in the Home "Recent Games" carousel.
@@ -4617,7 +4831,10 @@ fn draw_lower_tabs(
             input.glyph_family, s,
         )
     };
-    if let Some(idx) = activated && action.is_none() {
+    if let Some(tour) = bp.home_replay.as_mut() {
+        capture_replay_target(tour, &bp.focus, ui.ctx().cumulative_pass_nr(), visible_tabs, clip.intersect(view));
+    }
+    if let Some(idx) = activated && action.is_none() && bp.home_replay.is_none() {
         action = Some(HomeAction::SelectTab(HomeTab::from_index(idx)));
     }
 

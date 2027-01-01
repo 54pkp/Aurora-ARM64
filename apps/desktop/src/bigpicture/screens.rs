@@ -6199,6 +6199,38 @@ fn w33_home_recs_retry_and_hidden_scope(){
     assert_ne!(old,new);assert_eq!(HiddenView::fresh(new).filter,HiddenFilter::All);
 }
 
+pub(super) fn paint_home_replay(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
+    use super::steam_ui::home::ReplayEffect;
+    let ctx = ui.ctx();
+    if bp.page() != Page::Tab(Tab::Home) || bp.in_game() || f.app.state.playing.is_some()
+        || !bp.can_restore_qam() || !super::quick_access::native_qam_uncovered(bp, ctx) { return; }
+    let Some(mut tour) = bp.home_replay.take() else { return };
+    let frame = ctx.cumulative_frame_nr();
+    let rect = tour.landmark(ctx.cumulative_pass_nr());
+    if let Some((target, clip)) = rect
+        && !clip.contains_rect(target) && target.is_finite() && clip.is_positive()
+    {
+        let sc = bp.scroller("page");
+        let delta = if target.bottom() > clip.bottom() {target.bottom() - clip.bottom() + 4.0}
+            else if target.top() < clip.top() {target.top() - clip.top() - 4.0} else {0.0};
+        let next = (sc.pos + delta).max(0.0);
+        if delta.abs()>0.5 && (sc.target-next).abs()>0.5 { sc.target = next; ctx.request_repaint(); }
+    }
+    match tour.paint(ctx, f.view) {
+        ReplayEffect::Stay => bp.home_replay = Some(tour),
+        effect @ (ReplayEffect::Finish | ReplayEffect::Shortcuts) => {
+            bp.home_replay_retired = Some(frame);
+            bp.queued.clear();
+            bp.handoff_tap = None;
+            if effect == ReplayEffect::Shortcuts && bp.can_restore_qam() {
+                bp.quick_access = Some(super::quick_access::QuickAccess::from_replay_shortcuts(f.now));
+                bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenRightQam);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
 fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let mut manage = None;
     let s = f.s;
@@ -6208,7 +6240,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let installed = folders.ready.get();
     let recent = cached_recent_games(ui, f.app, &hidden);
     if bp.is_steam_skin() {
-        maybe_request_home_store_recs(ui.ctx(), f.app);
+        if bp.home_replay.is_none() { maybe_request_home_store_recs(ui.ctx(), f.app); }
         // Steam Home uses the Options menu, not the Aurora shelf's Y shortcut.
         bp.home_manage = None;
         let updates_only = f.app.prefs.bp_home_updates_only && !bp.in_game();
@@ -6220,7 +6252,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let owner = home_friend_owner(f.app);
         let language = i18n::language().steam_name();
         let activity = if bp.steam_home_tab == HomeTab::Friends {
-            request_home_friends_activity(ui.ctx(), f.app, owner, language, false);
+            if bp.home_replay.is_none() { request_home_friends_activity(ui.ctx(), f.app, owner, language, false); }
             home_friends_activity(&f.app.state, owner, language)
         } else {
             HomeFriendActivity::Inactive
@@ -6278,7 +6310,15 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
         }
         let notice = home_recs_notice(ui.ctx(), f.app, bp.steam_home_tab, model.store_unconfirmed, confirmed_empty);
+        let touring = bp.home_replay.is_some();
+        if let Some(tour) = bp.home_replay.as_mut() {
+            tour.clear_landmark();
+            if bp.focus.current != Some(tour.tab().id()) { bp.focus.moved = true; }
+            bp.focus.current = Some(tour.tab().id());
+            bp.focus.by_pointer = false;
+        }
         let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, model.as_ref(), notice);
+        let action = action.filter(|_| !touring); // annotate, never activate an underlying control
         let current_scope = home_news_source_scope(bp, f.app, updates_only);
         finish_home_news_source(ui.ctx(), source_scope.filter(|scope| Some(scope) == current_scope.as_ref()), &news);
         if let Some(act) = action {
