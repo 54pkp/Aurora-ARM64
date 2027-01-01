@@ -19511,6 +19511,27 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, mut top: f32) 
     y - top + 24.0 * s
 }
 
+// Keep the app construction and the independent page out of the frame that drives
+// the real UI. In a debug build a T-sized return slot can otherwise stay reserved
+// through every nested draw, even after the source-level local's final use.
+#[cfg(test)]
+#[inline(never)]
+fn boxed_screen_replay_app(init: egui::Context) -> Box<SteamApp> {
+    Box::new(SteamApp::new(&eframe::CreationContext::_new_kittest(init), None))
+}
+
+#[cfg(test)]
+#[inline(never)]
+fn boxed_screen_replay_page() -> Box<BigPicture> {
+    Box::new(BigPicture::default())
+}
+
+#[cfg(test)]
+#[inline(never)]
+fn reset_screen_replay_state(app: &mut SteamApp) {
+    app.state = client::State::default();
+}
+
 #[cfg(test)]
 mod m30zp_screens_anchor_tests {
     use super::*;
@@ -19546,6 +19567,7 @@ mod m30zp_screens_anchor_tests {
                 "--skip", "--no-local", "--skip", "--no-auto-login"])
                 .env(CHILD, selector).env("AURORA_WAYLAND_PROBE", "1");
             if let Some(size) = stack { child.env("RUST_MIN_STACK", size); }
+            else { child.env_remove("RUST_MIN_STACK"); }
             for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"]
             {
@@ -19559,11 +19581,11 @@ mod m30zp_screens_anchor_tests {
         let profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
         let init = egui::Context::default();
-        let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(init), None);
+        let mut app = boxed_screen_replay_app(init);
         assert!(app.demo);
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         app.client = client::Client::from_sender(tx);
-        app.state = client::State::default();
+        reset_screen_replay_state(&mut app);
         app.local.steam_root = profile.path().to_path_buf();
         app.registry = extensions::Registry::default();
         app.prefs = crate::app::Prefs::default();
@@ -19615,6 +19637,18 @@ mod m30zp_screens_anchor_tests {
         result.unwrap()
     }
 
+    // Build and move the wide reducer result before any page, painter or pointer
+    // frame is live. Keep the original reducer and every sample unchanged.
+    #[inline(never)]
+    fn seed_rowless_publication(app: &mut SteamApp) -> (
+        crate::builtin::downloads::NativeQueueFrame,
+        Vec<crate::builtin::downloads::NativeCancelledObservation>,
+    ) {
+        let (state, frame, observations) = crate::builtin::downloads::cancelled_observation_readout_fixture();
+        app.state = state;
+        (frame, observations)
+    }
+
     // Reuse the very same reducer publication as the Settings readout test.
     // Only the producer boundary is substituted; the fixed Downloads page,
     // its active hero, actionable rows, painter, input and command sink run.
@@ -19622,9 +19656,7 @@ mod m30zp_screens_anchor_tests {
     fn w53_m39p_rowless_cancel_fixed_downloads_page_no_release_or_command() {
         isolated_process("w53_m39p_rowless_cancel_fixed_downloads_page_no_release_or_command", None,
             |ctx, app, commands| {
-            use crate::builtin::downloads::cancelled_observation_readout_fixture;
-            let (state, frame, observations) = cancelled_observation_readout_fixture();
-            app.state = state;
+            let (frame, observations) = seed_rowless_publication(app);
             app.state.apply(&client::Event::Apps(vec![
                 model::OwnedApp {app_id:91, name:"Historical A".into(), kind:"game".into(), ..Default::default()},
                 model::OwnedApp {app_id:92, name:"Current B".into(), kind:"game".into(), ..Default::default()},
@@ -19635,7 +19667,7 @@ mod m30zp_screens_anchor_tests {
             assert_eq!((h.network.unwrap().done, h.disk.unwrap().done), (96,32));
             let duplicate = vec![h, h];
             let mut textures = crate::test_textures::FrameTextures::default();
-            let mut bp = BigPicture::default();
+            let mut bp = boxed_screen_replay_page();
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
             publish_active_skin(ctx, ActiveSkin::SteamGameMode);
             bp.tab = Tab::Downloads;
@@ -27343,7 +27375,7 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
 mod m33j_install_entry_tests {
     use super::*;
     use crate::builtin::library::{CurrentInstallEstimate, InstallPlan, install_storage::{Picker, Probe, launcher_fixture}};
-    use crate::bigpicture::manage::install::{fixture_install_target_key, scoped_install_location_readout, with_install_probe_readback};
+    use crate::bigpicture::manage::install::{fixture_install_presented_target, fixture_install_target_key, scoped_install_location_readout, with_install_probe_readback};
     use crate::bigpicture::settings::apply_live_skin_with_path;
     use crate::bigpicture::steam_skin_switch::ActiveSkin;
     use crate::bigpicture::steam_ui::chrome::top_search_id;
@@ -27366,7 +27398,8 @@ mod m33j_install_entry_tests {
         Child = b'c', Construct = b'h', Constructed = b'H',
         FindTarget = b't', TargetVisible = b'T', Reprobe = b'p',
         LatestProbe = b'P', ScrimRelease = b'x', Cancelled = b'X',
-        Reopen = b'r', FreshSubmit = b's',
+        Reopen = b'r', FreshSubmit = b's', TargetAccepted = b'a',
+        OriginalDown = b'd', StaleUp = b'u', FreshPick = b'f',
     }
 
     impl InstallCase {
@@ -27387,7 +27420,7 @@ mod m33j_install_entry_tests {
         fn last_phase(self, stderr: &[u8]) -> Option<InstallPhase> {
             use InstallPhase::*;
             const PHASES: &[InstallPhase] = &[Child, Construct, Constructed, FindTarget,
-                TargetVisible, Reprobe, LatestProbe, ScrimRelease, Cancelled, Reopen, FreshSubmit];
+                TargetVisible, TargetAccepted, OriginalDown, StaleUp, FreshPick, Reprobe, LatestProbe, ScrimRelease, Cancelled, Reopen, FreshSubmit];
             stderr.split_inclusive(|b| *b == b'\n').rev().find_map(|line| {
                 let line = line.strip_suffix(b"\n")?;
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -27418,6 +27451,15 @@ mod m33j_install_entry_tests {
         assert_eq!(InstallCase::Scrim.last_phase(bytes), Some(InstallPhase::ScrimRelease));
         assert_eq!(InstallCase::Churn.last_phase(b"M38J/install/churn:?\n"), None);
         assert_eq!(InstallCase::Churn.last_phase(DONE.as_bytes()), None);
+        for (code, expected) in [(b'a', InstallPhase::TargetAccepted), (b'd', InstallPhase::OriginalDown),
+            (b'u', InstallPhase::StaleUp), (b'f', InstallPhase::FreshPick)] {
+            let mut record = b"M41Y/install/resize:".to_vec();
+            record.push(code);
+            assert_eq!(InstallCase::Resize.last_phase(&record), None);
+            record.extend_from_slice(b"\r\n");
+            assert_eq!(InstallCase::Resize.last_phase(&record), Some(expected));
+            assert_eq!(InstallCase::Scrim.last_phase(&record), None);
+        }
     }
 
     fn private_case(case: InstallCase, run: impl FnOnce()) {
@@ -27429,7 +27471,7 @@ mod m33j_install_entry_tests {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child.args(["--exact", test, "--nocapture", "--skip", "--demo",
                 "--skip", "--no-local", "--skip", "--no-auto-login"])
-                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env_remove("RUST_MIN_STACK");
             for key in ["HOME","USERPROFILE","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME",
                 "XDG_DATA_HOME","XDG_CACHE_HOME","STEAM_ROOT"] { child.env(key,home.path()); }
             let out = child.output().unwrap();
@@ -27458,9 +27500,9 @@ mod m33j_install_entry_tests {
     struct Harness {
         ctx: egui::Context,
         textures: crate::test_textures::FrameTextures,
-        app: crate::app::SteamApp,
+        app: Box<crate::app::SteamApp>,
         commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
-        bp: BigPicture,
+        bp: Box<BigPicture>,
         estimate: CurrentInstallEstimate,
         screen: Rect,
         view: Rect,
@@ -27473,11 +27515,11 @@ mod m33j_install_entry_tests {
             i18n::set_language(lang);
             INSTALL_DISPATCH_FIXTURE.with(|s| s.set(Some(0)));
             let init = egui::Context::default();
-            let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(init), None);
+            let mut app = boxed_screen_replay_app(init);
             assert!(app.demo);
             let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
             app.client = client::Client::from_sender(tx);
-            app.state = client::State::default();
+            reset_screen_replay_state(&mut app);
             app.state.apply(&client::Event::ConnectingScoped { attempt: 1 });
             app.state.apply(&client::Event::LoggedIn { steam_id: OWNER, account: "fixture".into() });
             app.state.apply(&client::Event::LaunchEpoch { owner: OWNER, epoch: LOGIN });
@@ -27493,7 +27535,7 @@ mod m33j_install_entry_tests {
             let ctx = egui::Context::default();
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
             ui::install_fonts_with(&ctx, false);
-            let mut bp = BigPicture::default();
+            let mut bp = boxed_screen_replay_page();
             bp.active = true;
             apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
             bp.sync_skin_with_ctx(&ctx);
@@ -27620,6 +27662,7 @@ mod m33j_install_entry_tests {
             assert!(self.bp.focus.exists(key) && logical_rect(self,key).is_some(),
                 "same current logical row registered by actual install drawing");
             assert!(full_rect(self,key).is_none(),"negative target is not fully revealed");
+            assert!(self.presented_target(&target).is_none(), "a clipped row cannot own input");
             self.frame(true,Some(key),vec![]);
             let _=current_key(self);
             assert_eq!(self.chosen(),chosen_before,"unrevealed target must not authorize selection");
@@ -27633,7 +27676,7 @@ mod m33j_install_entry_tests {
             // frames re-acquire the current key from the painted probe.
             let restored_key=current_key(self);
             self.frame(false,Some(restored_key),vec![]); // actual first normal-size layout
-            let mut previous=None::<(Id,Rect,u64,u64)>;
+            let mut previous=None::<(Id,Rect,Rect,u64,u64,u64)>;
             let mut previous_logical=None::<(Id,Rect)>;
             let mut witnessed=None;
             for _ in 0..10 {
@@ -27664,11 +27707,16 @@ mod m33j_install_entry_tests {
                 let now_key=current_key(self);
                 let stamp=full_rect(self,now_key)
                     .filter(|_| now_key==key && !self.bp.focus.by_pointer && !self.bp.focus.moved)
-                    .map(|rect|(now_key,rect,self.tick,self.ctx.cumulative_frame_nr()));
+                    .and_then(|rect| {
+                        let (drawn, actual, clip, retained) = self.presented_target(&target)?;
+                        (drawn==now_key && actual==rect && clip.contains_rect(rect))
+                            .then_some((drawn,actual,clip,retained,self.tick,self.ctx.cumulative_frame_nr()))
+                    });
                 if let (Some(old),Some(now))=(previous,stamp)
-                    && old.0==now.0 && old.1==now.1
-                    && old.2.checked_add(1)==Some(now.2)
+                    && old.0==now.0 && old.1==now.1 && old.2==now.2
                     && old.3.checked_add(1)==Some(now.3)
+                    && old.4.checked_add(1)==Some(now.4)
+                    && old.5.checked_add(1)==Some(now.5)
                 {
                     witnessed=Some(now);
                     break;
@@ -27677,9 +27725,10 @@ mod m33j_install_entry_tests {
                 assert!(!self.ready() && self.picker().checked(&target).is_err(),
                     "focus and scroll are not storage consent");
             }
-            let (key,rect,tick,frame)=witnessed.expect("two adjacent fully revealed identical current row responses");
+            let (key,rect,clip,retained,tick,frame)=witnessed.expect("two adjacent fully revealed identical current row responses");
             assert_eq!(current_key(self),key);
             assert_eq!(full_rect(self,key),Some(rect));
+            assert_eq!(self.presented_target(&target),Some((key,rect,clip,retained)));
             assert_eq!((self.tick,self.ctx.cumulative_frame_nr()),(tick,frame));
             assert!(!self.ready());
             // Exactly one fresh affirmative A after the two real visible
@@ -27689,11 +27738,18 @@ mod m33j_install_entry_tests {
             let _=current_key(self);
             assert_eq!(self.chosen(),target);
             assert_eq!(self.picker().checked(&target).expect("fresh real selected volume").0,&volume);
+            case.mark(InstallPhase::TargetAccepted);
             self.frame(false,Some(key),vec![]);
             let _=current_key(self);
             assert_eq!(self.picker().checked(&target).expect("same selected volume remains current").0,&volume);
             assert_eq!(self.dispatched(),0,"location selection alone is not install dispatch");
             assert!(self.ready(), "only a fresh real storage selection authorizes the new batch");
+        }
+        // A path-derived ID may exist even for a clipped or inactive row. Read the
+        // picker's retained input-eligible result; do not grant it or set geometry.
+        fn presented_target(&self, path: &Path) -> Option<(Id,Rect,Rect,u64)> {
+            fixture_install_presented_target(&self.ctx, &self.estimate,
+                self.bp.page_focus_epoch, self.picker(), path)
         }
         fn footer(&mut self) -> Id {
             for _ in 0..2 { self.neutral(); }
@@ -27867,6 +27923,9 @@ mod m33j_install_entry_tests {
                     let r = h.ctx.read_response(second).expect("second real location");
                     assert!(r.enabled() && r.rect.is_positive() && h.view.contains_rect(r.rect));
                     assert_eq!(r.interact_rect, r.rect);
+                    let (live, rect, clip, _) = h.presented_target(&b).expect("retained input-eligible second row");
+                    assert_eq!((live,rect),(second,r.rect));
+                    assert!(clip.contains_rect(rect));
                     r.rect
                 };
                 CASE.mark(InstallPhase::TargetVisible);
@@ -27880,6 +27939,7 @@ mod m33j_install_entry_tests {
                 assert!(h.ctx.read_response(second).unwrap().is_pointer_button_down_on());
                 assert_eq!(h.bp.focus.current, Some(first));
                 assert_eq!(row(&h), before);
+                CASE.mark(InstallPhase::OriginalDown);
 
                 // Same visit, probe, ID and pointer. Only the centered card has moved.
                 let visit = h.bp.page_focus_epoch;
@@ -27898,6 +27958,7 @@ mod m33j_install_entry_tests {
                 assert!(h.picker().checked(&b).is_err());
                 assert_eq!(h.dispatched(), 0);
 
+                CASE.mark(InstallPhase::StaleUp);
                 // No idle frame or forced focus between the rejected up and the next down.
                 h.frame(false, None, Harness::touch(at, true));
                 assert_eq!(row(&h), shifted);
@@ -27907,6 +27968,7 @@ mod m33j_install_entry_tests {
                 assert!(h.picker().checked(&b).is_ok());
                 assert!(h.picker().checked(&a).is_err());
                 assert_eq!(h.dispatched(), 0);
+                CASE.mark(InstallPhase::FreshPick);
                 let go = h.footer();
                 assert!(h.ready());
                 let action = if cancel { Id::unique(("bp-install-cancel", GAME)) } else { go };
