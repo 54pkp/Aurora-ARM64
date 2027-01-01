@@ -404,6 +404,7 @@ impl ViewNotice {
 
 struct View {
     lease: Lease,
+    mount: Arc<()>,
     receiver: Option<watch::Receiver<PrefState>>,
     pending: Option<Pending>,
     notice: Option<ViewNotice>,
@@ -419,18 +420,22 @@ impl View {
             drop(slot.take());
         }
         let view = slot.get_or_insert_with(|| Self {
-            lease, receiver: open(), pending: None, notice: None,
+            lease, mount: Arc::new(()), receiver: open(), pending: None, notice: None,
         });
         view.lease = lease;
         view
     }
 
+    fn matches_rendered(&self, lease: Lease, mount: &Arc<()>) -> bool {
+        self.lease == lease && Arc::ptr_eq(&self.mount, mount)
+    }
+
     // Explicit retry of this exact presented, unavailable view. Like a new
     // visit, retire its old watch and notice before opening the actor watch.
-    fn retry_unavailable(slot: &mut Option<Self>, lease: Lease,
+    fn retry_unavailable(slot: &mut Option<Self>, lease: Lease, mount: &Arc<()>,
         open: impl FnOnce() -> Option<watch::Receiver<PrefState>>) -> bool
     {
-        if !slot.as_ref().is_some_and(|view| view.lease == lease
+        if !slot.as_ref().is_some_and(|view| view.matches_rendered(lease, mount)
             && view.pending.is_none() && matches!(view.read(), PrefState::Unavailable(_)))
         {
             return false;
@@ -445,14 +450,34 @@ impl View {
             .map(|rx| rx.borrow().clone()).unwrap_or(PrefState::Unavailable(PrefError::ReadUnavailable))
     }
 
-    fn take_receipt(&mut self) -> Option<&'static str> {
-        let outcome = match self.pending.as_mut()?.result.try_recv() {
+    fn snapshot_for_activation(
+        &self, lease: Lease, mount: &Arc<()>, painted: &Snapshot, kind: i32, mask: u32,
+    ) -> Option<Snapshot> {
+        if !self.matches_rendered(lease, mount) || self.pending.is_some()
+            || painted.owner() != lease.scope.owner || painted.login_epoch() != lease.scope.epoch
+        {
+            return None;
+        }
+        let PrefState::Ready(now) = self.read() else { return None; };
+        // A push refresh can replace the actor witness without changing a
+        // single visible bit. Admit the explicit gesture only in the same
+        // mounted watch against the unchanged complete table, using the NEW
+        // witness. The actor still checks that witness and preflights the SET.
+        (current_snapshot(&now, lease)
+            && now.preferences() == painted.preferences()
+            && now.preferences().iter().any(|row|
+                row.notification_type == kind && row.notification_targets == mask))
+            .then_some(now)
+    }
+
+    fn record_receipt(&mut self) -> bool {
+        let Some(pending) = self.pending.as_mut() else { return false; };
+        let outcome = match pending.result.try_recv() {
             Ok(outcome) => outcome,
-            Err(oneshot::error::TryRecvError::Empty) => return None,
+            Err(oneshot::error::TryRecvError::Empty) => return false,
             Err(oneshot::error::TryRecvError::Closed) => Err(PrefError::WriteUnconfirmed),
         };
         self.pending = None;
-        let state = self.read();
         let notice = match outcome {
             // The actor did verify this write. If newer watch data has
             // superseded it, neither announce success nor invent a failure.
@@ -467,9 +492,8 @@ impl View {
                 ViewNotice::Feedback(t!("The notification preference changed or is no longer available. Try again."))
             }
         };
-        let text = notice.text(&state, self.lease);
         self.notice = Some(notice);
-        text
+        true
     }
 }
 
@@ -536,12 +560,12 @@ fn activation_is_current(expected: Lease, bp: &BigPicture, f: &Frame, ctx: &egui
         && current_lease(bp, f, ctx) == Some(expected)
 }
 
-fn retry_row(lease: Lease) -> Row {
+fn retry_row(lease: Lease, mount: Arc<()>) -> Row {
     action_row("notif-account-retry", icons::BELL, t!("Try again"), act(move |bp, f, ctx| {
         if !activation_is_current(lease, bp, f, ctx) { return; }
         let Some(handle) = current_handle(ctx) else { return; };
         let Ok(mut guard) = handle.lock() else { return; };
-        if View::retry_unavailable(&mut guard, lease, ||
+        if View::retry_unavailable(&mut guard, lease, &mount, ||
             f.app.client.try_watch_notification_preferences(lease.scope.owner, lease.scope.epoch))
         {
             drop(guard);
@@ -556,7 +580,7 @@ fn mask_row(
     category: Category,
     channel: Delivery,
     mask: u32,
-    snapshot: Option<&Snapshot>,
+    snapshot: Option<(&Snapshot, &Arc<()>)>,
 ) {
     let on = channel.enabled(mask);
     let linked = channel.linked_feed(mask);
@@ -565,24 +589,19 @@ fn mask_row(
         (_, true) => t!("The Steam feed is required while pop-ups or mobile app notifications are on."),
         _ => "",
     };
-    let action = match snapshot.filter(|_| !linked).cloned() {
-        Some(snapshot) => act(move |bp, f, ctx| {
-            if !activation_is_current(lease, bp, f, ctx) || !current_snapshot(&snapshot, lease)
+    let action = match snapshot.filter(|_| !linked).map(|(snapshot, mount)|
+        (snapshot.clone(), mount.clone()))
+    {
+        Some((painted, mount)) => act(move |bp, f, ctx| {
+            if !activation_is_current(lease, bp, f, ctx)
                 || !category.applies(role_for(lease.scope.family)) {
                 return;
             }
             let Some(handle) = current_handle(ctx) else { return; };
             let Ok(mut guard) = handle.lock() else { return; };
-            let Some(view) = guard.as_mut().filter(|view| view.lease == lease && view.pending.is_none()) else { return; };
-            // Check the visible readback again before handing the exact one-shot
-            // snapshot to the actor. It independently verifies the witness, full
-            // preflight GET, login and transport before transmitting any SET.
-            if !matches!(view.read(), PrefState::Ready(ref now)
-                if current_snapshot(now, lease) && now.preferences() == snapshot.preferences()
-                    && now.preferences().iter().any(|row|
-                        row.notification_type == category.kind && row.notification_targets == mask)) {
-                return;
-            }
+            let Some(view) = guard.as_mut() else { return; };
+            let Some(snapshot) = view.snapshot_for_activation(lease, &mount, &painted, category.kind, mask)
+            else { return; };
             view.notice = None;
             match f.app.client.try_set_notification_preference(&snapshot, category.kind, channel as u32, !on) {
                 Some(result) => view.pending = Some(Pending { result, before: snapshot }),
@@ -632,14 +651,15 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
     };
     let view = View::for_lease(&mut guard, lease, ||
         f.app.client.try_watch_notification_preferences(lease.scope.owner, lease.scope.epoch));
-    if let Some(receipt) = view.take_receipt() {
-        f.actions.push(Action::Toast(receipt.into()));
-    }
-    // A watch receiver requires no blocking work from the paint thread.
-    // Request the existing repaint after releasing the view's mutex.
+    let received = view.record_receipt();
+    // Sample the watch once after polling the result. Both the toast and
+    // rows must use this projection, not two revisions straddling a push.
     let state = view.read();
     let pending = view.pending.as_ref();
     let notice = view.notice.as_ref().and_then(|notice| notice.text(&state, lease));
+    if received && let Some(receipt) = notice {
+        f.actions.push(Action::Toast(receipt.into()));
+    }
     let (current, snapshot) = match (&state, pending) {
         (PrefState::Ready(snap), None) if current_snapshot(snap, lease) => {
             rows.push(info(title, notice.unwrap_or("")));
@@ -651,7 +671,7 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
         }
         (PrefState::Unavailable(_), None) => {
             rows.push(info(title, notice.unwrap_or(t!("Could not read account notification preferences from Steam."))));
-            rows.push(retry_row(lease));
+            rows.push(retry_row(lease, view.mount.clone()));
             drop(guard);
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
@@ -670,7 +690,7 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
             group = Some(category.group);
         }
         for channel in CHANNELS {
-            mask_row(rows, lease, category, channel, mask, snapshot);
+            mask_row(rows, lease, category, channel, mask, snapshot.map(|snap| (snap, &view.mount)));
         }
     }
     if group.is_none() {
@@ -762,7 +782,7 @@ mod tests {
         assert!(prior.presented(tuple, 9, witness));
         let (tx, rx) = watch::channel(PrefState::Loading);
         let old_handle = Arc::new(Mutex::new(Some(View {
-            lease: Lease { scope, frame: 8, pass: 8 }, receiver: Some(rx), pending: None, notice: None,
+            lease: Lease { scope, frame: 8, pass: 8 }, mount: Arc::new(()), receiver: Some(rx), pending: None, notice: None,
         })));
         let watch_key = id(&ctx);
         let receipt_key = account_matrix_receipt_key(viewport);
@@ -816,7 +836,7 @@ mod tests {
         assert!(prior.presented(tuple, 9, witness));
         let (tx, rx) = watch::channel(PrefState::Loading);
         let handle = Arc::new(Mutex::new(Some(View {
-            lease: Lease { scope, frame: 8, pass: 8 }, receiver: Some(rx), pending: None, notice: None,
+            lease: Lease { scope, frame: 8, pass: 8 }, mount: Arc::new(()), receiver: Some(rx), pending: None, notice: None,
         })));
         let handle_key = id(&ctx);
         let receipt_key = account_matrix_receipt_key(viewport);
@@ -884,16 +904,19 @@ mod tests {
         let (old, rx) = watch::channel(PrefState::Loading);
         let previous = View::for_lease(&mut slot, first, || Some(rx));
         previous.notice = Some(ViewNotice::Feedback("previous visit"));
+        let prior_stamp = previous.mount.clone();
         let still_here = View::for_lease(&mut slot, first, || panic!("same visit reopened"));
         assert!(still_here.notice.is_some());
+        assert!(still_here.matches_rendered(first, &prior_stamp));
         let next = Lease { scope: Scope { visit: 20, ..scope }, frame: 9, pass: 9 };
         let (fresh, rx) = watch::channel(PrefState::Loading);
         let mounted = View::for_lease(&mut slot, next, || {
             assert!(old.is_closed());
             Some(rx)
         });
+        assert!(!mounted.matches_rendered(next, &prior_stamp));
         old.send_replace(PrefState::Unavailable(PrefError::WriteUnconfirmed));
-        assert!(mounted.notice.is_none() && mounted.pending.is_none() && mounted.take_receipt().is_none());
+        assert!(mounted.notice.is_none() && mounted.pending.is_none() && !mounted.record_receipt());
         assert!(matches!(mounted.read(), PrefState::Loading) && !fresh.is_closed());
     }
 
@@ -902,23 +925,24 @@ mod tests {
         let mut slot = None;
         let scope = Scope { owner: 7, epoch: 4, visit: 19, viewport: egui::ViewportId::ROOT, family: None };
         let lease = Lease { scope, frame: 8, pass: 8 };
-        assert!(!View::retry_unavailable(&mut slot, lease, || panic!("missing view reopened")));
+        assert!(!View::retry_unavailable(&mut slot, lease, &Arc::new(()), || panic!("missing view reopened")));
         let (old, rx) = watch::channel(PrefState::Loading);
         let view = View::for_lease(&mut slot, lease, || Some(rx));
         view.notice = Some(ViewNotice::Feedback("previous failure"));
-        assert!(!View::retry_unavailable(&mut slot, lease, || panic!("loading view reopened")));
+        let mount = view.mount.clone();
+        assert!(!View::retry_unavailable(&mut slot, lease, &mount, || panic!("loading view reopened")));
         assert!(!old.is_closed());
         old.send_replace(PrefState::Unavailable(PrefError::ReadUnavailable));
         for stale in [Lease { frame: 7, ..lease }, Lease { pass: 7, ..lease },
             Lease { scope: Scope { owner: 8, ..scope }, ..lease },
             Lease { scope: Scope { epoch: 5, ..scope }, ..lease },
             Lease { scope: Scope { visit: 20, ..scope }, ..lease }] {
-            assert!(!View::retry_unavailable(&mut slot, stale, || panic!("stale lease reopened")));
+            assert!(!View::retry_unavailable(&mut slot, stale, &mount, || panic!("stale lease reopened")));
             assert!(!old.is_closed());
             assert!(slot.as_ref().unwrap().notice.is_some());
         }
         let (fresh, rx) = watch::channel(PrefState::Loading);
-        assert!(View::retry_unavailable(&mut slot, lease, || {
+        assert!(View::retry_unavailable(&mut slot, lease, &mount, || {
             assert!(old.is_closed(), "retire before requesting the new watch");
             Some(rx)
         }));
@@ -926,12 +950,14 @@ mod tests {
         let mounted = View::for_lease(&mut slot, lease, || panic!("same visit opened twice"));
         assert_eq!(mounted.lease, lease);
         assert!(matches!(mounted.read(), PrefState::Loading));
-        assert!(mounted.notice.is_none() && mounted.pending.is_none() && mounted.take_receipt().is_none());
+        assert!(mounted.notice.is_none() && mounted.pending.is_none() && !mounted.record_receipt());
         assert!(!fresh.is_closed());
-        assert!(!View::retry_unavailable(&mut slot, lease, || panic!("duplicate retry during loading")));
+        let mounted_stamp = mounted.mount.clone();
+        assert!(!View::retry_unavailable(&mut slot, lease, &mounted_stamp, || panic!("duplicate retry during loading")));
         // A closed receiver is an actual read failure, not a cached Loading.
         drop(fresh);
-        assert!(View::retry_unavailable(&mut slot, lease, || None));
+        assert!(!View::retry_unavailable(&mut slot, lease, &mount, || panic!("retired Retry reactivated")));
+        assert!(View::retry_unavailable(&mut slot, lease, &mounted_stamp, || None));
         let mounted = slot.as_ref().unwrap();
         assert!(matches!(mounted.read(), PrefState::Unavailable(PrefError::ReadUnavailable)));
         assert!(mounted.notice.is_none() && mounted.pending.is_none());
@@ -956,7 +982,7 @@ mod tests {
             // isolated in-memory watch. End-pass retirement is the real hook.
             let view = ensure_handle(ctx);
             *view.lock().unwrap() = Some(View {
-                lease, receiver: Some(receiver), pending: None, notice: None,
+                lease, mount: Arc::new(()), receiver: Some(receiver), pending: None, notice: None,
             });
             assert!(Arc::ptr_eq(&view, &current_handle(ctx).unwrap()));
         });
