@@ -4758,6 +4758,10 @@ struct PropertiesPickerReturn {
     viewport: egui::ViewportId,
     closed_frame: u64,
     opener: Id,
+    // Updates can return in the B frame or on the frame after mouse Cancel.
+    // A same-frame replay still owns the fence, but a later independent edge
+    // must not be consumed once the real parent has been registered.
+    restored_frame: Option<u64>,
 }
 
 impl PropertiesPickerReturn {
@@ -4766,8 +4770,12 @@ impl PropertiesPickerReturn {
     ) -> Self {
         Self {
             scope, login, focus_epoch: bp.page_focus_epoch, viewport: ctx.viewport_id(),
-            closed_frame: ctx.cumulative_frame_nr(), opener,
+            closed_frame: ctx.cumulative_frame_nr(), opener, restored_frame: None,
         }
+    }
+
+    fn fences_parent_frame(self, frame: u64) -> bool {
+        self.restored_frame.is_none_or(|restored| frame <= restored)
     }
 
     fn current_parent(
@@ -4816,13 +4824,64 @@ fn properties_picker_return_opener(
         let pending = d.get_temp::<PropertiesPickerReturn>(key)?;
         // Egui may run more than one pass of the returning frame. Reapply
         // only the same focus intent, never the old confirm or pointer edge.
-        if pending.current(scope, login, bp.page_focus_epoch, viewport, frame) {
+        if pending.current(scope, login, bp.page_focus_epoch, viewport, frame)
+            && pending.fences_parent_frame(frame)
+        {
             Some(pending.opener)
         } else {
             d.remove::<PropertiesPickerReturn>(key);
             None
         }
     })
+}
+
+// Only actual current-pass registrations of both complete live Updates wells
+// certify the returning parent. Neither retained parent ink nor a prior-pass
+// response is evidence. An incomplete/discarded repeated pass revokes that
+// frame's witness; the return itself continues fencing that frame.
+fn finish_updates_picker_return(
+    bp: &mut BigPicture, ui: &Ui, clip: Rect, scope: Option<PropertiesDropdownScope>,
+    login: u64, opener: Id, rows: [Id; 2],
+) {
+    let ctx = ui.ctx();
+    let key = properties_picker_return_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let viewport = ctx.viewport_id();
+    let layer = ui.layer_id();
+    let clip = clip.intersect(ui.clip_rect()).intersect(ctx.content_rect());
+    let complete = ui.is_visible() && ui.is_enabled() && ui.opacity() >= 0.99 && !ctx.will_discard()
+        && super::super::handoff::focused(ctx)
+        && rows.contains(&opener)
+        && rows.iter().all(|&row| bp.focus.exists(row))
+        && ctx.viewport(|v| rows.iter().all(|&row| {
+            v.this_pass.widgets.get(row).is_some_and(|w| {
+                w.id == row && w.layer_id == layer && w.enabled && w.visible
+                    && w.rect == w.interact_rect && w.rect.is_positive()
+                    && clip.contains_rect(w.rect)
+            })
+        }));
+    // Motion is allowed to seed egui's next pointer hit but is not a new
+    // selection during handoff. Restore the actual opener rather than the
+    // rail, sibling or pointer hovered on the returning frame.
+    bp.focus.redirect_direction(opener);
+    bp.focus.take_press();
+    bp.focus.last_dir = None;
+    bp.focus.by_pointer = false;
+    bp.focus.set_first_page_entry(false);
+    ctx.data_mut(|d| {
+        if let Some(mut pending) = d.get_temp::<PropertiesPickerReturn>(key)
+            && pending.opener == opener
+            && pending.current(scope, login, bp.page_focus_epoch, viewport, frame)
+            && pending.fences_parent_frame(frame)
+        {
+            if complete {
+                pending.restored_frame = Some(frame);
+            } else if pending.restored_frame == Some(frame) {
+                pending.restored_frame = None;
+            }
+            d.insert_temp(key, pending);
+        }
+    });
 }
 
 fn properties_launch_return_key(ctx: &egui::Context) -> Id {
@@ -4855,20 +4914,34 @@ fn restore_properties_picker_opener(focus: &mut Focus, opener: Id) {
     restore_properties_parent_input(focus, opener, None);
 }
 
+fn updates_return_pointer_registration(
+    old_press: bool, old_direction: bool, contact: bool, invalid_event: bool,
+    moved: bool, only_motion: bool,
+) -> bool {
+    !contact && !invalid_event && (!moved || (only_motion && !old_press && !old_direction))
+}
+
 fn restore_properties_parent_input(focus: &mut Focus, opener: Id, live_updates: Option<&Ui>) {
+    let old_press = focus.take_press();
+    let old_direction = focus.last_dir.is_some();
     focus.redirect_direction(opener);
-    focus.take_press();
     focus.last_dir = None;
     focus.set_first_page_entry(false);
-    // Cancel clears the child's geometry. On a quiet live Updates return, keep
-    // Focus::begin's own fences: the real wells drawn below seed egui's next
-    // down, but the child's button edge/confirm never belongs to the parent.
-    let neutral = live_updates.is_some_and(|ui| ui.is_enabled() && ui.is_visible() && ui.input(|i| {
-        !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
-            && !i.raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) |
-                egui::Event::PointerGone | egui::Event::Touch { .. } | egui::Event::WindowFocused(false)))
+    // The real wells must seed the very next down. Isolated passive motion
+    // without an old confirm/direction or contact is safe to register, just
+    // like the neutral return. Keep Focus::begin's own fences. Motion combined
+    // with any retired input still cannot register the parent's pointer hit.
+    let register = live_updates.is_some_and(|ui| ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && super::super::handoff::focused(ui.ctx()) && ui.input(|i| {
+        let moved = i.raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_)));
+        let only_motion = i.raw.events.iter().all(|e| matches!(e, egui::Event::PointerMoved(_)));
+        updates_return_pointer_registration(old_press, old_direction,
+            i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released(),
+            i.raw.events.iter().any(|e| matches!(e,
+                egui::Event::PointerGone | egui::Event::Touch { .. } | egui::Event::WindowFocused(false))),
+            moved, only_motion)
     }));
-    if !neutral { focus.suppress_drawer_pointer(); }
+    if !register { focus.suppress_drawer_pointer(); }
 }
 
 fn properties_dropdown_key() -> Id {
@@ -7563,6 +7636,76 @@ fn m39t_return_registers_both_real_update_wells_before_next_tap() {
     for reason in ["Busy", "Unavailable"] {
         let blocked = tick(None, Some(rows[1]), false, Some(reason), true, vec![]);
         assert_eq!((blocked.0, blocked.1, blocked.2), ([None; 2], [false; 2], [false; 2]));
+    }
+}
+
+#[test]
+fn m39z_updates_return_motion_registers_without_old_edges() {
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(screen.right(), screen.bottom() - 72.0));
+    let rows = [PropertiesDropdownKind::AutoUpdate, PropertiesDropdownKind::BackgroundDownloads]
+        .map(|kind| kind.origin(900_038_381));
+    let point = pos2(910.0, 295.0);
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+    };
+    // Each independent route uses one actual egui context and one consumer.
+    // Deliberately no prewarm for the return, unlike unrelated existing cases.
+    for case in 0..7 {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut focus = Focus::default();
+        focus.current = Some(rows[0]);
+        if case == 2 || case == 3 {
+            let mut down = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                events: vec![egui::Event::PointerMoved(point), pointer(true)], ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, false);
+                // Real old child target, not either of the parent IDs.
+                let _ = focus.item(ui, Id::unique("m39z-retired-child"),
+                    Rect::from_center_size(point, vec2(100.0, 50.0)), view, Place::Page);
+            });
+            textures.finish(&mut down);
+        }
+        let events = match case {
+            0 | 1 => vec![egui::Event::PointerMoved(point)],
+            2 => vec![], // old still-down contact
+            3 => vec![pointer(false)], // release from old contact
+            4 => vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                phase: egui::TouchPhase::Cancel, pos: point, force: None }],
+            5 => vec![egui::Event::WindowFocused(false)],
+            _ => vec![], // existing external suppression
+        };
+        let mut hits = [None; 2];
+        let mut actions = [false; 2];
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+            focused: case != 5, events, ..Default::default() }, |ui| {
+            focus.begin(ui, None, case == 1);
+            let panel = menu::clipped_child(ui, view, view);
+            if case == 6 { focus.suppress_drawer_pointer(); }
+            restore_properties_parent_input(&mut focus, rows[0], Some(&panel));
+            let form = WideBody { top: view.top(), unit: 1.0 };
+            let (a, bottom) = wide_update_selector(&panel, &mut focus, rows[0], view,
+                480.0, form.first(), 840.0, "Automatic updates", None, "On launch", None, None, form);
+            actions[0] = a;
+            actions[1] = background_update_selector(&panel, &mut focus, rows[1], view,
+                480.0, bottom + 28.0*form.unit, 840.0, "Download other updates?",
+                "Allow", None, None, form).0;
+            hits = rows.map(|row| updates_hit_this_pass(&panel, row));
+        });
+        textures.finish(&mut output);
+        assert_eq!(actions, [false; 2], "old edge or motion alone cannot activate either selector");
+        if case == 0 {
+            assert!(hits.iter().all(|r| r.is_some_and(|r| r.is_positive() && view.contains_rect(r))));
+            let wells: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if (r.fill == Color32::from_rgb(68,70,77)
+                    || r.fill == SpPalette::FOCUS_BG) && s.clip_rect.contains_rect(r.rect) => Some(r.rect),
+                _ => None,
+            }).collect();
+            assert_eq!(wells.as_slice(), &[hits[0].unwrap(), hits[1].unwrap()]);
+        } else {
+            assert_eq!(hits, [None; 2], "held/up/touch-cancel/unfocused/covered/old-A remains fenced");
+        }
     }
 }
 
@@ -13724,12 +13867,14 @@ fn draw_properties_inner(
                 opener
             }
         });
-    if let Some(opener) = returning_opener {
-        let live_update_return = reflow_opener.is_none() && returned_opener == Some(opener)
+    let live_update_return = returning_opener.filter(|&opener| {
+        reflow_opener.is_none() && returned_opener == Some(opener)
             && bp.manage.property_tab == GamePropertiesTab::Updates && update_block.is_none()
             && [PropertiesDropdownKind::AutoUpdate, PropertiesDropdownKind::BackgroundDownloads]
-                .into_iter().any(|kind| kind.origin(id) == opener);
-        restore_properties_parent_input(&mut bp.focus, opener, live_update_return.then_some(&*ui));
+                .into_iter().any(|kind| kind.origin(id) == opener)
+    });
+    if let Some(opener) = returning_opener {
+        restore_properties_parent_input(&mut bp.focus, opener, live_update_return.map(|_| &*ui));
     }
     let perf_scope = properties_owner.filter(|_| {
         // The old local-profile diagnostic is not part of native Odin
@@ -15346,7 +15491,13 @@ fn draw_properties_inner(
                 ui, &mut bp.focus, background_id, clip, left, background_top, width, &help,
                 background_label, background_source, update_block, fields,
             );
-            if auto || bg {
+            if let Some(opener) = live_update_return {
+                // The returning frame registers current hit geometry but
+                // cannot reopen a selector from an old contact or A, even
+                // if a widget itself reports activation in a repeated pass.
+                finish_updates_picker_return(bp, ui, clip, live_scope,
+                    f.app.state.launch_epoch, opener, [auto_id, background_id]);
+            } else if auto || bg {
                 active_dropdown = Some(if auto { PropertiesDropdownKind::AutoUpdate } else { PropertiesDropdownKind::BackgroundDownloads });
                 ui.ctx().request_repaint();
             }
@@ -17581,9 +17732,16 @@ mod tests {
         run_properties_frames_fixture(PropertiesFixture::UpdatesRetire);
     }
 
+    #[test]
+    fn m39z_updates_return_passive_motion_and_back_fresh_a() {
+        run_properties_frames_fixture(PropertiesFixture::UpdatesReturnEdges);
+    }
+
     // A genuine parent/page/child sequence in the existing isolated preview
     // process, with one app, one Context and one texture consumer throughout.
-    fn exercise_updates_parent_return(app: &mut crate::app::SteamApp, ctx: &egui::Context, open_sheet_busy: bool) {
+    fn exercise_updates_parent_return(app: &mut crate::app::SteamApp, ctx: &egui::Context,
+        open_sheet_busy: bool, return_edges: bool,
+    ) {
         use super::super::compat_feedback::discovery_probe::{Origin, Probe, Read};
         use extensions::Extension;
         use PropertiesDropdownKind::{AutoUpdate, BackgroundDownloads};
@@ -17657,6 +17815,8 @@ mod tests {
             child_registered: Vec<bool>,
             watched_hit: Vec<Option<Rect>>,
             watched_registered: Vec<bool>,
+            back_consumed: bool,
+            return_witness: Option<u64>,
         }
         impl Painted {
             fn matching(&self, caption: &str) -> Vec<Rect> {
@@ -17687,6 +17847,7 @@ mod tests {
         // Sample the previous child's exact IDs even after the session no
         // longer exists. This is not a response-cache or option-index guess.
         let watch_picker = std::cell::Cell::new(None::<(Id,usize)>);
+        let prepaint_back = std::cell::Cell::new(false);
         let probe = Probe::install(ctx, rx);
         let next_read = std::cell::Cell::new(Some(Origin::First));
         let (login, launch, visit_epoch, viewport) =
@@ -17702,6 +17863,9 @@ mod tests {
                 ..Default::default()
             }, |ui| {
                 bp.focus.begin(ui, None, a);
+                if return_edges && prepaint_back.replace(false) {
+                    painted.back_consumed = consume_properties_physical_back(bp, ui.ctx(), Some(owner));
+                }
                 let mut child = menu::clipped_child(ui, view, view);
                 let mut f = Frame { app: &mut *app, actions: &mut actions,
                     t: ui::Theme::default(), s: 1.0, view, pad: 24.0, now,
@@ -17709,7 +17873,7 @@ mod tests {
                     start: false, stick_scroll: 0.0 };
                 painted.frame = ctx.cumulative_frame_nr();
                 painted.review = property_update_review(&mut f, owner, APP);
-                if open_sheet_busy {
+                if open_sheet_busy || return_edges {
                     let viewer = identity::viewer(&f.app.state);
                     painted.scope = live_properties_dropdown_scope(bp,&child,APP,viewer,false);
                     painted.preference = property_preference_key(bp,&child,APP,viewer,&f.app.state,false);
@@ -17722,7 +17886,12 @@ mod tests {
                 painted.session = ctx.data(|d| d.get_temp::<PropertiesDropdownSession>(
                     properties_dropdown_key()));
                 painted.sheet = painted.session.map(|sheet| sheet.kind);
-                if open_sheet_busy {
+                if return_edges {
+                    let return_key = properties_picker_return_key(ctx);
+                    painted.return_witness = ctx.data(|d| d.get_temp::<PropertiesPickerReturn>(
+                        return_key)).and_then(|r| r.restored_frame);
+                }
+                if open_sheet_busy || return_edges {
                     if let Some((picker,count)) = painted.session.and_then(|s| {
                         Some((s.input.shown?.scope,update_picker_labels(s.kind,s.update_policy_review?).len()))
                     }) {
@@ -17797,6 +17966,102 @@ mod tests {
         tick(app, &mut bp, false, vec![]);
         available(&tick(app, &mut bp, false, vec![]));
         let visit = bp.page_since.to_bits();
+
+        if return_edges {
+            // The first actual returning parent frame is the only one allowed
+            // to establish the next hit; no neutral prewarm after Cancel or B.
+            // All snapshots/commands and actual child witnesses use the
+            // existing isolated full-page probe.
+            let assert_live_wells = |p: &Painted| {
+                available(p);
+                for hit in p.hit.into_iter().flatten() {
+                    assert!(p.rects.iter().any(|(r, clip, fill)|
+                        *r == hit && clip.contains_rect(*r)
+                            && (*fill == Color32::from_rgb(68, 70, 77) || *fill == SpPalette::FOCUS_BG)),
+                        "the actual this_pass hit must match its fully painted well");
+                }
+            };
+            let mut first_return = true;
+            for (i, kind) in kinds.into_iter().enumerate() {
+                let row = rows[i];
+                // Existing initial live page paint; then open the real child.
+                let live = tick(app, &mut bp, false, vec![]);
+                assert_live_wells(&live);
+                let original_hits = live.hit.map(|h| h.unwrap());
+                bp.focus.current = Some(row);
+                assert_eq!(tick(app, &mut bp, true, vec![]).sheet, Some(kind));
+                tick(app, &mut bp, false, vec![]);
+                tick(app, &mut bp, false, vec![]);
+                let child = tick(app, &mut bp, false, vec![]);
+                let (picker, count) = child.picker.expect("actual live child");
+                watch_picker.set(Some((picker, count)));
+                let cancel = child.child_hits[count].expect("actual child Cancel").center();
+                assert!(child.child_registered[count]);
+                assert_eq!(tick(app, &mut bp, false, pointer(cancel, true)).sheet, Some(kind));
+                let close = tick(app, &mut bp, false, pointer(cancel, false));
+                assert!(close.sheet.is_none());
+                assert_eq!(close.hit, [None, None]);
+                if first_return {
+                    next_read.set(Some(Origin::Recover));
+                    first_return = false;
+                }
+                // Move over the SIBLING, not the returned opener. It must
+                // neither change the owner nor throw away the real hit map.
+                let moved = tick(app, &mut bp, false,
+                    vec![egui::Event::PointerMoved(original_hits[1-i].center())]);
+                assert_eq!(moved.frame, close.frame + 1);
+                assert_live_wells(&moved);
+                assert_eq!(moved.return_witness, Some(moved.frame));
+                assert_eq!(bp.focus.current, Some(row));
+                assert_eq!(moved.watched_hit, vec![None; count+1]);
+                assert_eq!(moved.watched_registered, vec![false; count+1]);
+                let at = moved.hit[i].unwrap().center();
+                let down = tick(app, &mut bp, false, pointer(at, true));
+                assert_eq!(down.frame, moved.frame + 1);
+                assert_live_wells(&down);
+                let opened = tick(app, &mut bp, false, pointer(at, false));
+                assert_eq!(opened.frame, down.frame + 1);
+                assert_eq!(opened.sheet, Some(kind), "first tap after passive motion opens the exact selector");
+                assert_ne!(opened.session.unwrap().opened_frame, child.session.unwrap().opened_frame);
+
+                // Actual physical-B arbiter before the same frame's parent
+                // draw, after the child is presented, no intervening parent
+                // paint. The very next fresh A should reopen immediately.
+                tick(app, &mut bp, false, vec![]);
+                tick(app, &mut bp, false, vec![]);
+                let child = tick(app, &mut bp, false, vec![]);
+                let (picker, count) = child.picker.expect("actual live child before B");
+                watch_picker.set(Some((picker, count)));
+                prepaint_back.set(true);
+                let back = tick(app, &mut bp, false, vec![]);
+                assert!(back.back_consumed);
+                assert_live_wells(&back);
+                assert_eq!(back.return_witness, Some(back.frame));
+                assert_eq!(bp.focus.current, Some(row));
+                assert_eq!(back.watched_hit, vec![None; count+1]);
+                let fresh_a = tick(app, &mut bp, true, vec![]);
+                assert_eq!(fresh_a.frame, back.frame + 1);
+                assert_eq!(fresh_a.sheet, Some(kind), "the next independent A after actual B restoration must not be swallowed");
+                assert_eq!(fresh_a.return_witness, None);
+                assert_ne!(fresh_a.session.unwrap().opened_frame, child.session.unwrap().opened_frame);
+
+                // A coincident with B is NOT a fresh action; same-frame B+A
+                // cannot open a sheet. The original readback remains unchanged.
+                tick(app, &mut bp, false, vec![]);
+                tick(app, &mut bp, false, vec![]);
+                let _ = tick(app, &mut bp, false, vec![]);
+                prepaint_back.set(true);
+                let old_a = tick(app, &mut bp, true, vec![]);
+                assert!(old_a.back_consumed);
+                assert_live_wells(&old_a);
+                assert_eq!(old_a.return_witness, Some(old_a.frame));
+                assert_eq!(bp.focus.current, Some(row));
+                assert_eq!(bp.page_since.to_bits(), visit);
+                watch_picker.set(None);
+            }
+            assert_eq!(probe.verified_counts(), (1, 1));
+            return;
+        }
 
         if open_sheet_busy {
             // This is a separate exact real-app test, not an alteration of the
@@ -18097,6 +18362,7 @@ mod tests {
         CompatCatalog,
         UpdatesReturn,
         UpdatesRetire,
+        UpdatesReturnEdges,
     }
 
     fn run_properties_frames_fixture(case: PropertiesFixture) {
@@ -18116,6 +18382,7 @@ mod tests {
                 PropertiesFixture::CompatCatalog => "m35g_compat_catalog_policy_retires_real_properties_picker",
                 PropertiesFixture::UpdatesReturn => "m38m_updates_parent_same_id_block_return",
                 PropertiesFixture::UpdatesRetire => "m38u_updates_open_sheet_busy_retires_before_old_release",
+                PropertiesFixture::UpdatesReturnEdges => "m39z_updates_return_passive_motion_and_back_fresh_a",
             };
             let test = format!("{module}::{fixture}");
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -18146,7 +18413,7 @@ mod tests {
         let mut app = crate::app::SteamApp::new(&cc, None);
         assert!(app.demo);
         #[cfg(target_os = "linux")]
-        if !cloud_only && !matches!(case,PropertiesFixture::UpdatesReturn | PropertiesFixture::UpdatesRetire) {
+        if !cloud_only && !matches!(case,PropertiesFixture::UpdatesReturn | PropertiesFixture::UpdatesRetire | PropertiesFixture::UpdatesReturnEdges) {
             app.seed_properties_compatibility_fixture(profile.path());
         }
         // Select the normal presentation using synthetic account/library data.
@@ -18161,9 +18428,10 @@ mod tests {
         app.state.account = "properties-fixture".into();
         app.state.link = client::Link::Online;
         app.local.steam_root = profile.path().to_owned();
-        if matches!(case, PropertiesFixture::UpdatesReturn | PropertiesFixture::UpdatesRetire) {
+        if matches!(case, PropertiesFixture::UpdatesReturn | PropertiesFixture::UpdatesRetire | PropertiesFixture::UpdatesReturnEdges) {
             crate::builtin::with_language(i18n::Lang::English, ||
-                exercise_updates_parent_return(&mut app, &ctx, case == PropertiesFixture::UpdatesRetire));
+                exercise_updates_parent_return(&mut app, &ctx, case == PropertiesFixture::UpdatesRetire,
+                    case == PropertiesFixture::UpdatesReturnEdges));
             println!("{DONE}");
             return;
         }
@@ -23908,12 +24176,109 @@ mod tests {
     }
 
     #[test]
+    fn m39z_updates_return_witness_fences_same_frame_and_retires_only_after_complete() {
+        let scope = PropertiesDropdownScope {
+            owner: 7, app: 42, visit: 10, tab: GamePropertiesTab::Updates,
+        };
+        let root = egui::ViewportId::ROOT;
+        let pending = PropertiesPickerReturn {
+            scope, login: 3, focus_epoch: 5, viewport: root,
+            closed_frame: 20, opener: PropertiesDropdownKind::AutoUpdate.origin(42),
+            restored_frame: None,
+        };
+        assert!(pending.fences_parent_frame(20) && pending.fences_parent_frame(21),
+            "missing complete paint on close keeps close+1 fenced");
+        let b = PropertiesPickerReturn { restored_frame: Some(20), ..pending };
+        assert!(b.fences_parent_frame(20), "B's same frame/repeated pass stays fenced");
+        assert!(!b.fences_parent_frame(21), "next distinct frame gets its own fresh input");
+        let mouse = PropertiesPickerReturn { restored_frame: Some(21), ..pending };
+        assert!(mouse.fences_parent_frame(21), "mouse Cancel first parent paint still fences");
+        assert!(!mouse.fences_parent_frame(22));
+        assert!(b.current(Some(scope), 3, 5, root, 21));
+        assert!(!b.current(Some(scope), 4, 5, root, 21));
+        assert!(!b.current(None, 3, 5, root, 21));
+        assert!(!b.current(Some(scope), 3, 6, root, 21));
+        assert!(!mouse.current(Some(scope), 3, 5, root, 22));
+    }
+
+
+    #[test]
+    fn m39z_updates_return_real_witness_same_frame_repeated_pass() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        bp.open(Page::GameManage(42), 1.0);
+        bp.manage.property_tab = GamePropertiesTab::Updates;
+        let scope = PropertiesDropdownScope {
+            owner: 7, app: 42, visit: bp.page_since.to_bits(), tab: GamePropertiesTab::Updates,
+        };
+        let rows = [PropertiesDropdownKind::AutoUpdate, PropertiesDropdownKind::BackgroundDownloads]
+            .map(|kind| kind.origin(42));
+        let key = properties_picker_return_key(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0,76.0), pos2(screen.right(), screen.bottom()-72.0));
+        let rail = GamePropertiesTab::Updates.id();
+        let mut passes = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: true, ..Default::default()
+        }, |ui| {
+            let pass = ui.ctx().current_pass_index();
+            let frame = ui.ctx().cumulative_frame_nr();
+            bp.focus.begin(ui, None, true);
+            if pass == 0 {
+                queue_properties_picker_return(&mut bp, ui.ctx(), scope, 3, rows[0]);
+                ui.ctx().request_discard("repeat the protected Updates return paint");
+            }
+            let ret = properties_picker_return_opener(&bp, ui.ctx(), Some(scope), 3);
+            let panel = menu::clipped_child(ui, view, view);
+            if let Some(opener) = ret {
+                restore_properties_parent_input(&mut bp.focus, opener, Some(&panel));
+            }
+            let form = WideBody { top: view.top(), unit: 1.0 };
+            let (auto, bottom) = wide_update_selector(&panel, &mut bp.focus, rows[0], view,
+                480.0, form.first(), 840.0, "Automatic updates", None, "On launch", None, None, form);
+            let bg = background_update_selector(&panel, &mut bp.focus, rows[1], view,
+                480.0, bottom + 28.0 * form.unit, 840.0, "Download other updates?",
+                "Allow", None, None, form).0;
+            if let Some(opener) = ret {
+                finish_updates_picker_return(&mut bp, &panel, view, Some(scope), 3, opener, rows);
+            }
+            let hits = rows.map(|row| updates_hit_this_pass(&panel, row));
+            let restored = ctx.data(|d| d.get_temp::<PropertiesPickerReturn>(key))
+                .and_then(|r| r.restored_frame);
+            bp.focus.end(&[rows[0]], rail);
+            passes.push((pass,frame,ret,auto,bg,hits,restored,bp.focus.current));
+        });
+        textures.finish(&mut output);
+        assert_eq!(passes.len(), 2);
+        assert_eq!(passes[0].1, passes[1].1);
+        for (_,_,ret,auto,bg,_,_,focus) in &passes {
+            assert_eq!(*ret, Some(rows[0]), "same frame never retires the ticket");
+            assert!(!auto && !bg, "old A cannot become a selector action in either pass");
+            assert_eq!(*focus, Some(rows[0]));
+        }
+        assert_eq!(passes[0].6, None, "discarded pass cannot establish a witness");
+        assert!(passes[1].5.iter().all(|r| r.is_some_and(|r| view.contains_rect(r) && r.is_positive())));
+        assert_eq!(passes[1].6, Some(passes[1].1));
+        let mut next = None;
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: true, ..Default::default()
+        }, |ui| {
+            next = Some((ui.ctx().cumulative_frame_nr(),
+                properties_picker_return_opener(&bp, ui.ctx(), Some(scope), 3)));
+        });
+        textures.finish(&mut output);
+        assert_eq!(next, Some((passes[1].1+1,None)));
+    }
+
+    #[test]
     fn w36_properties_picker_return_rejects_different_scope_and_expired_frame() {
         let scope = PropertiesDropdownScope { owner: 7, app: 42, visit: 10, tab: GamePropertiesTab::General };
         let root = egui::ViewportId::ROOT;
         let pending = PropertiesPickerReturn {
             scope, login: 3, focus_epoch: 5, viewport: root,
-            closed_frame: 20, opener: PropertiesDropdownKind::Language.origin(42),
+            closed_frame: 20, opener: PropertiesDropdownKind::Language.origin(42), restored_frame: None,
         };
         assert!(pending.current(Some(scope), 3, 5, root, 20));
         assert!(pending.current(Some(scope), 3, 5, root, 21));
