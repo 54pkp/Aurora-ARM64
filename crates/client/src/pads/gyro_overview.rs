@@ -276,6 +276,50 @@ mod tests {
     }
 
     #[test]
+    fn w53_gyro_overview_replacement_source_cannot_reuse_selected_output_or_activation() {
+        use crate::pads::{
+            gyro_editor_capabilities_in, gyro::GyroActivation,
+            GyroActivationCapability::{Missing, Supported}, ScopedGyroMode,
+        };
+        let now = ActionDeviceInstant::now();
+        let old = endpoint("one", 1, "sdl3:9");
+        // Same id, connection generation, epoch and hardware; only the
+        // verified IMU lease and its paired capabilities have changed.
+        let new = endpoint("one", 1, "odin:21");
+        let mut detected = detection(vec![pad("one", "SDL3", true)]);
+        detected.controllers[0].live.raw_gyro_report =
+            Some(stamp(GyroReportSource::SdlEvent, 9, now));
+        let mut old_roster = roster_with_outputs(now, vec![(old.clone(), GyroOutputCapability::NativePad)]);
+        old_roster.2[0].back_paddle = Supported;
+        assert_eq!(overview(&detected, Some(&old), Some(&old_roster), now),
+            GyroOverview::Ready(old.clone()));
+        let old_caps = gyro_editor_capabilities_in(&old_roster, &old).unwrap();
+        assert!(old_caps.output.allows(ScopedGyroMode::AsMouse));
+        assert!(old_caps.output.allows(ScopedGyroMode::AsRightStick));
+        assert_eq!(old_caps.activation.for_mode(GyroActivation::BackPaddle), Supported);
+
+        let replacement_at = ActionDeviceInstant::now();
+        let mut new_roster =
+            roster_with_outputs(replacement_at, vec![(new.clone(), GyroOutputCapability::RelativeOnly)]);
+        new_roster.2[0].back_paddle = Missing;
+        assert_eq!(overview(&detected, None, Some(&new_roster), replacement_at),
+            GyroOverview::SensorOnly, "cached old-source report is not new-source evidence");
+        assert_eq!(overview(&detected, Some(&new), Some(&new_roster), replacement_at),
+            GyroOverview::Stale);
+        detected.controllers[0].live.raw_gyro_report =
+            Some(stamp(GyroReportSource::OdinEvdev, 21, replacement_at));
+        assert_eq!(overview(&detected, Some(&old), Some(&new_roster), replacement_at),
+            GyroOverview::Stale, "an old explicit selection must not retarget");
+        assert_eq!(gyro_editor_capabilities_in(&new_roster, &old), None);
+        assert_eq!(overview(&detected, Some(&new), Some(&new_roster), replacement_at),
+            GyroOverview::Ready(new.clone()));
+        let new_caps = gyro_editor_capabilities_in(&new_roster, &new).unwrap();
+        assert!(new_caps.output.allows(ScopedGyroMode::AsMouse));
+        assert!(!new_caps.output.allows(ScopedGyroMode::AsRightStick));
+        assert_eq!(new_caps.activation.for_mode(GyroActivation::BackPaddle), Missing);
+    }
+
+    #[test]
     fn w50_gyro_overview_contended_native_roster_never_waits_or_claims() {
         let now = ActionDeviceInstant::now();
         let a = endpoint("one", 1, "sdl3:1");

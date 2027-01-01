@@ -1712,6 +1712,85 @@ mod tests {
     }
 
     #[test]
+    fn same_number_backend_handoff_retires_only_the_old_reorder_gesture() {
+        let [builtin, first, mut second] = w52_reorder_fixture();
+        assert_eq!(first.name, second.name);
+        assert_ne!(first.physical_key, second.physical_key);
+        second.source = InputSourceKind::Evdev;
+        let saved = vec![
+            builtin.physical_key.clone(),
+            first.physical_key.clone(),
+            second.physical_key.clone(),
+        ];
+        let mut manager = ControllerSlotManager::with_saved_order(saved.clone());
+        let before = manager.reconcile(&[first.clone(), second.clone(), builtin.clone()]).slots;
+        let stale = manager.capture_reorder(1, 2).unwrap();
+
+        // No row moves and no displayed name, stream number or physical key
+        // changes. The destination nevertheless became a different input source.
+        second.source = InputSourceKind::Sdl3;
+        let handoff = manager.reconcile(&[second.clone(), builtin.clone(), first.clone()]);
+        let mut shown = before;
+        shown[2].source = InputSourceKind::Sdl3;
+        assert_eq!(handoff.slots, shown);
+        assert_eq!(handoff.disconnect_releases, [neutral_sample(30)]);
+        assert!(!manager.confirm_reorder(stale), "old backend's gesture was accepted");
+        assert_eq!(manager.slots(), shown);
+        assert_eq!(manager.preferred_order(), saved);
+
+        let fresh = manager.capture_reorder(1, 2).unwrap();
+        let replay = manager.capture_reorder(1, 2).unwrap();
+        assert_eq!(manager.reconcile(&[builtin, first, second]).slots, shown);
+        assert!(manager.confirm_reorder(fresh));
+        assert!(!manager.confirm_reorder(replay));
+        assert_eq!(manager.preferred_order(), [saved[0].clone(), saved[2].clone(), saved[1].clone()]);
+        assert_eq!(manager.slots().iter().map(|s| (s.slot, s.stream_id)).collect::<Vec<_>>(),
+            [(0, 10), (1, 30), (2, 20)]);
+    }
+
+    #[test]
+    fn ambiguous_same_name_stream_withdrawal_does_not_revive_old_reorder_on_aba() {
+        let [builtin, first, second] = w52_reorder_fixture();
+        assert_eq!(first.name, second.name);
+        assert_ne!(first.physical_key, second.physical_key);
+        let original = [builtin.clone(), first.clone(), second.clone()];
+        let mut manager = ControllerSlotManager::default();
+        let shown = manager.reconcile(&original).slots;
+        let mut frame = LauncherPadFrame {
+            connected: 3,
+            pads: vec![pad(10, 0), pad(20, 0), pad(30, 0)],
+        };
+        manager.filter_frame(&mut frame);
+        let stale = manager.capture_reorder(2, 1).unwrap();
+
+        // A recycled stream is briefly claimed by two physical controllers.
+        // Withdraw both rows instead of assigning the ambiguous sample to either.
+        let mut duplicate = second.clone();
+        duplicate.stream_id = first.stream_id;
+        let withdrawn = manager.reconcile(&[duplicate, builtin.clone(), first.clone()]);
+        assert_eq!(withdrawn.slots, [shown[0].clone()]);
+        assert_eq!(withdrawn.suppressed_stream_ids, [20]);
+        assert_eq!(withdrawn.disconnect_releases, [neutral_sample(20), neutral_sample(30)]);
+        assert!(manager.capture_reorder(0, 1).is_none());
+        frame.pads = vec![pad(20, 0x1000), pad(10, 0)];
+        assert!(manager.filter_frame(&mut frame).is_empty());
+        assert_eq!(frame.pads, [pad(10, 0)]);
+
+        // The visual roster is byte-for-byte the original again. Old positional
+        // intent must still fail; the fresh gesture moves only the chosen twin.
+        assert_eq!(manager.reconcile(&[second.clone(), first.clone(), builtin.clone()]).slots, shown);
+        assert!(!manager.confirm_reorder(stale), "withdrawn presentation revived its gesture");
+        assert_eq!(manager.slots(), shown);
+        assert!(manager.preferred_order().is_empty());
+        let fresh = manager.capture_reorder(2, 1).unwrap();
+        assert!(manager.confirm_reorder(fresh));
+        assert_eq!(manager.preferred_order(), [builtin.physical_key, second.physical_key, first.physical_key]);
+        frame.pads = vec![pad(20, 0), pad(30, 0), pad(10, 0)];
+        assert!(manager.filter_frame(&mut frame).is_empty());
+        assert_eq!(frame.pads, [pad(10, 0), pad(30, 0), pad(20, 0)]);
+    }
+
+    #[test]
     fn w52_reorder_layer_exit_and_manager_reset_reject_previous_gestures() {
         let all = w52_reorder_fixture();
         let mut m = ControllerSlotManager::default();

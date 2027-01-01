@@ -814,6 +814,64 @@ mod w42_independent_rear_tests {
     }
 
     #[test]
+    fn w53_rear_override_fast_release_and_same_title_reentry_drop_old_gestures() {
+        use R5Button::*;
+        let base = RearPrograms {
+            r4: Some(program(A, Unbound)),
+            ..RearPrograms::default()
+        };
+        let override_bank = RearPrograms {
+            l4: Some(R5Program {
+                press: R5Press::Release,
+                ..program(X, Y)
+            }),
+            ..base
+        };
+        let up = [false; 4];
+        let r4 = [true, false, false, false];
+        let l4 = [false, true, false, false];
+        let held = [true, true, false, true];
+        let l5 = [false, false, false, true];
+        let mut runtime = RearRuntime::default();
+        let mut legacy = RearLegacyGate::default();
+        runtime.bind("synthetic-controller");
+        // Match the virtual-pad projection: run the selected local rear
+        // programs and suppress just their physical sources at the legacy sink.
+        let mut frame = |app, bank, keys, valid, ms| {
+            let bank = if valid { bank } else { RearPrograms::default() };
+            (
+                runtime.tick(app, 2, bank, keys, 0, ms).mask(),
+                legacy.sample(bank, keys, keys, valid),
+            )
+        };
+        assert_eq!(frame(42, override_bank, up, true, 0), (0, up));
+        assert_eq!(frame(42, override_bank, held, true, 10), (A.mask(), l5));
+
+        // Pop just L4's override between samples. Neither R4 nor the unrelated
+        // legacy L5 is retired, and a still-held L4 cannot become a legacy press.
+        assert_eq!(frame(42, base, held, true, 11), (A.mask(), l5));
+        assert_eq!(frame(42, override_bank, held, true, 12), (A.mask(), l5));
+        let l4_up = [true, false, false, true];
+        assert_eq!(frame(42, override_bank, l4_up, true, 13), (A.mask(), l5));
+        assert_eq!(frame(42, override_bank, r4, true, 14), (A.mask(), up));
+
+        assert_eq!(frame(42, override_bank, l4, true, 15), (0, up));
+        assert_eq!(frame(42, override_bank, up, true, 16), (X.mask(), up));
+        // Leave before the delayed child is due, then enter the exact same title
+        // and set. No sampled release or delayed child survives the title exit.
+        assert_eq!(frame(0, override_bank, up, false, 20), (0, up));
+        assert_eq!(frame(42, override_bank, up, true, 86), (0, up));
+
+        // Positive control: the same binding fires only after a fresh press
+        // and fast release; its delayed child starts and expires on schedule.
+        assert_eq!(frame(42, override_bank, l4, true, 87), (0, up));
+        assert_eq!(frame(42, override_bank, up, true, 88), (X.mask(), up));
+        assert_eq!(frame(42, override_bank, up, true, 157), (0, up));
+        assert_eq!(frame(42, override_bank, up, true, 158), (Y.mask(), up));
+        assert_eq!(frame(42, override_bank, up, true, 238), (0, up));
+    }
+
+    #[test]
     fn never_sampled_missing_paddles_cannot_run_a_configured_command() {
         use R5Button::*;
         let cfg = RearPrograms {

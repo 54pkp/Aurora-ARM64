@@ -894,4 +894,153 @@ mod tests {
             expected
         );
     }
+
+
+    #[test]
+    fn m48x_delayed_page_and_reply_do_not_follow_the_reader_to_another_post() {
+        use std::{
+            future::{Future, poll_fn},
+            task::{Context, Poll, Waker},
+        };
+
+        for (pause_at_readback, reopen) in [(false, false), (true, true)] {
+            let a = target();
+            let mut b = a.clone();
+            b.post_id += 1;
+            b.view.reader_visit += 1;
+            let mut reopened_a = a.clone();
+            reopened_a.view.reader_visit += 2;
+            let active = Cell::new(&a);
+            let attempt = 10; // Deliberately reused across distinct visits.
+            let page_released = Cell::new(false);
+            let reply_released = Cell::new(false);
+            let thread_reads = Cell::new(0);
+            let writes = Cell::new(0);
+            let witness_reads: Cell<usize> = Cell::new(0);
+
+            let first = WirePage {
+                actor: Some(a.actor),
+                kind: Some(STATUS_THREAD),
+                feature: Some(u64::from(a.post_id)),
+                thread_id: Some(55),
+                start: Some(0),
+                count: Some(2),
+                total: Some(3),
+                comments: [17, 16]
+                    .into_iter()
+                    .map(|id| WireComment {
+                        id: Some(id),
+                        author: Some(a.actor),
+                        timestamp: Some(7),
+                        text: Some("synthetic page A".into()),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let cursor = checked_page(&a, None, first.clone()).unwrap().next.unwrap();
+            let mut tail = first;
+            tail.start = Some(1);
+            tail.comments[0].id = Some(16);
+            tail.comments[1].id = Some(15);
+            let completed_a = checked_page(&a, Some(&cursor), tail.clone()).unwrap();
+            assert_eq!(completed_a.comments[0].id, 15);
+
+            let mut page_a = std::pin::pin!(read_scoped(
+                &a, Some(&cursor), || *active.get() == a,
+                |req| {
+                    assert_eq!(req.postid, Some(u64::from(a.post_id)));
+                    ready(Ok(CPlayerGetPostedStatusResponse {
+                        accountid: Some(model::steam_id_to_account(a.actor)),
+                        postid: Some(u64::from(a.post_id)),
+                        appid: Some(a.app),
+                        status_text: Some("synthetic A".into()),
+                        ..Default::default()
+                    }))
+                },
+                |req| {
+                    assert_eq!(req.start, Some(1));
+                    thread_reads.set(thread_reads.get() + 1);
+                    poll_fn(|_| {
+                        if page_released.get() {
+                            Poll::Ready(Ok(tail.clone()))
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                },
+            ));
+            let offer = PreparedAction::new(
+                &a, reply(), &witness(&a, Some(true), None, None, false),
+            ).unwrap();
+            let mut action_a = std::pin::pin!(run(
+                &a, ActionPhase::Confirm(offer), || *active.get() == a,
+                || {
+                    let after = witness_reads.get() != 0;
+                    witness_reads.set(witness_reads.get() + 1);
+                    let (a, released) = (&a, &reply_released);
+                    poll_fn(move |_| {
+                        if !after || released.get() {
+                            Poll::Ready(Ok(witness(a, Some(true), None, None, after)))
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                },
+                |mutation| {
+                    assert!(matches!(mutation, Mutation::Reply(req)
+                        if req.feature == Some(u64::from(a.post_id))));
+                    writes.set(writes.get() + 1);
+                    poll_fn(|_| {
+                        if pause_at_readback || reply_released.get() {
+                            Poll::Ready(Ok(post_ack()))
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                },
+            ));
+
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(page_a.as_mut().poll(&mut cx).is_pending());
+            assert!(action_a.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(thread_reads.get(), 1);
+            assert_eq!(writes.get(), 1);
+            assert_eq!(witness_reads.get(), 1 + usize::from(pause_at_readback));
+
+            // Move to B with a new draft. Only B's own read-only review
+            // may carry it forward while the two previous A futures wait.
+            active.set(&b);
+            let mut action_b = std::pin::pin!(run(
+                &b, ActionPhase::Prepare(FriendThreadIntent::Reply("new B draft".into())),
+                || *active.get() == b,
+                || ready(Ok(witness(&b, Some(true), None, None, false))),
+                |_| { writes.set(writes.get() + 1); ready(Ok(post_ack())) },
+            ));
+            let Poll::Ready(Ok(ActionResult::Review(offer_b))) = action_b.as_mut().poll(&mut cx) else {
+                panic!("B needs its own read-only review");
+            };
+            let current = if reopen { &reopened_a } else { &b };
+            active.set(current);
+            assert!(FriendThreadReceipt {
+                owner: a.clone(), attempt, result: Ok(completed_a), confirmed_withdrawal: false,
+            }.into_current(Some((current, attempt))).is_none());
+            let mut reused_cursor = std::pin::pin!(read_scoped(
+                current, Some(&cursor), || true,
+                |_| -> std::future::Ready<_> { panic!("old cursor reached parent read"); },
+                |_| -> std::future::Ready<_> { panic!("old cursor reached thread read"); },
+            ));
+            assert!(matches!(reused_cursor.as_mut().poll(&mut cx),
+                Poll::Ready(Err(Failure::PageChanged))));
+            page_released.set(true);
+            reply_released.set(true);
+            assert!(matches!(page_a.as_mut().poll(&mut cx), Poll::Ready(Err(Failure::Retired))));
+            assert!(matches!(action_a.as_mut().poll(&mut cx), Poll::Ready(Err(Error::Retired))));
+            assert_eq!(writes.get(), 1);
+            assert_eq!(witness_reads.get(), 1 + usize::from(pause_at_readback));
+            assert!(offer_b.matches(&b));
+            assert!(!offer_b.matches(&reopened_a));
+            assert!(matches!(offer_b.intent(), FriendThreadIntent::Reply(text) if text == "new B draft"));
+        }
+    }
 }

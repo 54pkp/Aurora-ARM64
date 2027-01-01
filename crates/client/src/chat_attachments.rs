@@ -608,6 +608,173 @@ mod tests {
         }
     }
 
+
+    // Drive genuine Pending -> Ready/drop through the production upload state
+    // machine; no network, filesystem files, or runtime timers are needed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LifecycleStage {
+        Put(u8),
+        Commit(ChatRecipient, u8, bool),
+    }
+
+    struct StageResource<'a>(u8, &'a std::cell::RefCell<Vec<u8>>);
+
+    impl Drop for StageResource<'_> {
+        fn drop(&mut self) {
+            self.1.borrow_mut().push(self.0);
+        }
+    }
+
+    #[test]
+    fn canceled_pending_put_releases_local_resource_without_commit() {
+        use std::cell::RefCell;
+        use std::future::{Future, pending, ready};
+        use std::task::{Context, Poll, Waker};
+
+        let dropped = RefCell::new(Vec::new());
+        let stages = RefCell::new(Vec::new());
+        let mut cx = Context::from_waker(Waker::noop());
+        let friend = ChatRecipient::Friend(17);
+        let group = ChatRecipient::Group { group_id: 4, chat_id: 9 };
+        for (old, new) in [(friend, group), (group, friend)] {
+            let mut first = Box::pin(deliver_attachment_once(
+                old,
+                ready(Ok(StageResource(1, &dropped))),
+                |file| {
+                    stages.borrow_mut().push(LifecycleStage::Put(file.0));
+                    async move {
+                        // Keep the fixture live across the pending boundary,
+                        // as a PUT owns the payload while its future is live.
+                        pending::<()>().await;
+                        drop(file);
+                        (1, Ok(()))
+                    }
+                },
+                |recipient, ticket, success| {
+                    stages.borrow_mut().push(LifecycleStage::Commit(recipient, ticket, success));
+                    ready(CommitOutcome::Accepted)
+                },
+            ));
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(!dropped.borrow().contains(&1));
+            drop(first);
+            assert_eq!(*dropped.borrow(), [1]);
+            assert_eq!(*stages.borrow(), [LifecycleStage::Put(1)]);
+
+            // A new explicit attempt works independently, never reuses the
+            // old resource, and commits solely to the newly confirmed target.
+            let mut next = Box::pin(deliver_attachment_once(
+                new,
+                ready(Ok(StageResource(2, &dropped))),
+                |file| {
+                    stages.borrow_mut().push(LifecycleStage::Put(file.0));
+                    drop(file);
+                    ready((2, Ok(())))
+                },
+                |recipient, ticket, success| {
+                    stages.borrow_mut().push(LifecycleStage::Commit(recipient, ticket, success));
+                    ready(CommitOutcome::Accepted)
+                },
+            ));
+            assert_eq!(next.as_mut().poll(&mut cx), Poll::Ready(AttachmentDelivery::Accepted));
+            assert_eq!(*dropped.borrow(), [1, 2]);
+            assert_eq!(*stages.borrow(), [
+                LifecycleStage::Put(1),
+                LifecycleStage::Put(2),
+                LifecycleStage::Commit(new, 2, true),
+            ]);
+            dropped.borrow_mut().clear();
+            stages.borrow_mut().clear();
+        }
+    }
+
+    #[test]
+    fn delayed_old_cleanup_or_commit_does_not_touch_fresh_attempt() {
+        use std::cell::{Cell, RefCell};
+        use std::future::{Future, poll_fn, ready};
+        use std::task::{Context, Poll, Waker};
+
+        let friend = ChatRecipient::Friend(17);
+        let group = ChatRecipient::Group { group_id: 4, chat_id: 9 };
+        for (old, new) in [(friend, group), (group, friend)] {
+            for put_ok in [false, true] {
+                let settle = Cell::new(false);
+                let dropped = RefCell::new(Vec::new());
+                let stages = RefCell::new(Vec::new());
+                let mut cx = Context::from_waker(Waker::noop());
+                let mut first = Box::pin(deliver_attachment_once(
+                    old,
+                    ready(Ok(())),
+                    |()| {
+                        stages.borrow_mut().push(LifecycleStage::Put(1));
+                        let sent = if put_ok { Ok(()) } else { Err("expired PUT".to_owned()) };
+                        ready((StageResource(1, &dropped), sent))
+                    },
+                    |recipient, ticket, success| {
+                        stages.borrow_mut().push(LifecycleStage::Commit(recipient, ticket.0, success));
+                        let settle = &settle;
+                        async move {
+                            let status = poll_fn(|_| {
+                                if !settle.get() {
+                                    return Poll::Pending;
+                                }
+                                // Success=0 cleanup is not delivery, even if
+                                // its late receipt looks positive.
+                                Poll::Ready(if success {
+                                    CommitOutcome::Unconfirmed
+                                } else {
+                                    CommitOutcome::Accepted
+                                })
+                            }).await;
+                            drop(ticket);
+                            status
+                        }
+                    },
+                ));
+                for _ in 0..2 {
+                    assert!(first.as_mut().poll(&mut cx).is_pending());
+                    assert!(dropped.borrow().is_empty());
+                    assert_eq!(*stages.borrow(), [
+                        LifecycleStage::Put(1),
+                        LifecycleStage::Commit(old, 1, put_ok),
+                    ]);
+                }
+
+                let mut next = Box::pin(deliver_attachment_once(
+                    new,
+                    ready(Ok(())),
+                    |()| {
+                        stages.borrow_mut().push(LifecycleStage::Put(2));
+                        ready((StageResource(2, &dropped), Ok(())))
+                    },
+                    |recipient, ticket, success| {
+                        stages.borrow_mut().push(LifecycleStage::Commit(recipient, ticket.0, success));
+                        drop(ticket);
+                        ready(CommitOutcome::Accepted)
+                    },
+                ));
+                assert_eq!(next.as_mut().poll(&mut cx), Poll::Ready(AttachmentDelivery::Accepted));
+                assert_eq!(*dropped.borrow(), [2]);
+
+                settle.set(true);
+                let outcome = if put_ok {
+                    AttachmentDelivery::Unconfirmed
+                } else {
+                    AttachmentDelivery::NotSubmitted("expired PUT".into())
+                };
+                assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(outcome));
+                assert_eq!(*dropped.borrow(), [2, 1]);
+                assert_eq!(*stages.borrow(), [
+                    LifecycleStage::Put(1),
+                    LifecycleStage::Commit(old, 1, put_ok),
+                    LifecycleStage::Put(2),
+                    LifecycleStage::Commit(new, 2, true),
+                ]);
+            }
+        }
+    }
+
+
     #[test]
     fn verify_commit_response_accepts_only_true_or_one() {
         for ok in [

@@ -255,6 +255,14 @@ impl AcceptedMotor {
         if !self.route_is_current(cursor.0) || self.serial != cursor.1 {
             return MotorWrite::Blocked;
         }
+        // A queued refresh of this motor's last accepted game writer is not
+        // a new edge. Expiry, revocation and worker cleanup can end the lease
+        // without changing the cursor while the upload is in flight.
+        if self.game_signal.as_ref().is_some_and(|(writer, _)| *writer == source)
+            && !self.can_refresh_game(source, now)
+        {
+            return MotorWrite::Blocked;
+        }
         self.write(source, MotorTransport::Evdev, motors, ms, now, deliver)
     }
 
@@ -763,6 +771,119 @@ impl InstancePulses {
         let entry = self.entries.get(id)?;
         entry.state.observed(entry.age(now)?)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m48x_delayed_evdev_refresh_requires_the_original_live_motor_lease() {
+    use crate::vpad::LinkRecovery;
+    use std::sync::atomic::Ordering;
+
+    let t = Instant::now();
+    let end = t + Duration::from_millis(1);
+    let latest = end - Duration::from_micros(1);
+    let motors = (1000, 2000);
+    let epoch = (0, 0, 0);
+    // The real game-ticket source may remain valid across a motor's finite
+    // lifetime. Only the original per-open motor may renew the bounded write.
+    let mut attempts_after_end = Vec::new();
+    for transport in [MotorTransport::Sdl, MotorTransport::Evdev] {
+        let mut origin = LinkRecovery::default();
+        origin.game_scope(42, Some((1, 7)));
+        let (ticket, _, true) = origin.observe_game(Some((motors, true)), epoch, |m| m).unwrap()
+        else { panic!("new source edge"); };
+        let game = MotorSource::Game { origin: 1, ticket };
+        let signal = origin.owner_signal().unwrap();
+        let mut old = AcceptedMotor::default();
+
+        let MotorWrite::Accepted(Some(id)) = old.write(game, transport, motors, 1, t, || Some(t))
+        else { panic!("initial fake motor acceptance"); };
+        old.bind_game(game, signal.clone());
+        assert!(old.can_refresh_game(game, latest));
+        assert_eq!(origin.observe_game(Some((motors, false)), epoch, |m| m), Some((ticket, motors, false)));
+        assert_eq!(old.write(game, MotorTransport::Sdl, motors, 1, latest, || None), MotorWrite::Rejected);
+        let queued = old.cursor();
+        // A rejected driver callback during the live window must be attempted
+        // yet leave the current owner and queued cursor intact.
+        let mut calls = 0;
+        assert_eq!(old.write_pending_evdev(queued, game, motors, 1, latest, || {
+            calls += 1;
+            None
+        }), MotorWrite::Rejected);
+        assert_eq!(calls, 1);
+        assert_eq!(old.cursor(), queued);
+
+        if transport == MotorTransport::Evdev {
+            old.finish_evdev(id); // original worker has erased its own effect
+        }
+        assert!(!old.can_refresh_game(game, end));
+        assert!(signal.load(Ordering::Acquire));
+        let result = old.write_pending_evdev(queued, game, motors, 1, end, || {
+            calls += 1;
+            Some(end)
+        });
+        attempts_after_end.push((result, calls));
+
+        // Reopening the physical route does not transfer the old worker.
+        old.retire();
+        assert!(!signal.load(Ordering::Acquire));
+        origin.prepare_game_poll(epoch, true);
+        assert!(origin.observe_game(Some((motors, false)), epoch, |m| m).is_none());
+        let (ticket, _, true) = origin.observe_game(Some((motors, true)), epoch, |m| m).unwrap()
+        else { panic!("new edge after reconnect"); };
+        let fresh = MotorSource::Game { origin: 1, ticket };
+        assert_ne!(fresh, game);
+        let mut replacement = AcceptedMotor::default();
+        let cursor = replacement.cursor();
+        let MotorWrite::Accepted(Some(serial)) =
+            replacement.write_pending_evdev(cursor, fresh, motors, 1, end, || Some(end))
+        else { panic!("a fresh evdev fallback must still play"); };
+        replacement.bind_game(fresh, origin.owner_signal().unwrap());
+        old.finish_evdev(id);
+        assert_eq!(replacement.evdev_motors(serial, end), Some(motors));
+    }
+    assert_eq!(attempts_after_end, [(MotorWrite::Blocked, 1); 2],
+        "deadline and original FD cleanup must retire the delayed refresh without a play");
+}
+
+#[cfg(test)]
+#[test]
+fn m48x_large_game_pulse_rescales_in_place_but_stop_cannot_leave_a_fallback() {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let t = Instant::now();
+    let now = t + Duration::from_millis(1);
+    let stop = now + Duration::from_millis(1);
+    let game = MotorSource::Game { origin: 1, ticket: 7 };
+    let mut owner = AcceptedMotor::default();
+    let gain = (240, 120);
+    assert!(owner.write(game, MotorTransport::Sdl, (900, 450), u32::MAX, t, || Some(t)).accepted());
+    owner.bind_game(game, Arc::new(AtomicBool::new(true)));
+    let mut writes = Vec::new();
+    for _ in 0..2 {
+        owner.reconcile_game(now, |_, _| Some(gain), |m, ms| {
+            writes.push((m, ms));
+            true
+        });
+    }
+    assert_eq!(writes, [(gain, u32::MAX - 1)],
+        "rescaling transfers neither ownership nor the original deadline");
+    assert!(owner.can_refresh_game(game, stop));
+    let queued = owner.cursor();
+    owner.reconcile_game(stop, |_, _| None, |m, ms| {
+        writes.push((m, ms));
+        true
+    });
+    assert_eq!(writes, [(gain, u32::MAX - 1), ((0, 0), 0)]);
+    owner.reconcile_game(stop, |_, _| None, |_, _| panic!("stop must be one-shot"));
+    assert!(!owner.can_refresh_game(game, stop));
+    let mut plays = 0;
+    let result = owner.write_pending_evdev(queued, game, gain, 120, stop, || {
+        plays += 1;
+        Some(stop)
+    });
+    assert_eq!((result, plays), (MotorWrite::Blocked, 0),
+        "even a successful in-place stop must fence the deferred replay");
 }
 
 #[cfg(test)]

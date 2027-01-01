@@ -2062,6 +2062,80 @@ mod tests {
     }
 
     #[test]
+    fn m48x_odin_signed_subcounts_do_not_cross_a_control_only_release_route_or_gap() {
+        use crate::pads::gyro::{AimStream, GyroActivation, GyroBehavior, GyroConfig, MotionClock, TimedRate};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Boundary { Button, Output, Gap }
+        for activation in [GyroActivation::ButtonHold, GyroActivation::ButtonNotHeld] {
+            for sign in [-1_i16, 1] {
+                for boundary in [Boundary::Button, Boundary::Output, Boundary::Gap] {
+                    let cfg = GyroConfig {
+                        activation, sensitivity: 1., mouse_counts_per_deg: 1.,
+                        deadzone_deg_s: 0., ..held_mouse()
+                    };
+                    let active = activation == GyroActivation::ButtonHold;
+                    let start = Instant::now();
+                    let mut reports = Reports::default();
+                    let mut events = super::evidence::HostEvents::default();
+                    let mut aim = AimStream::default();
+                    // The initial queue is discarded; the next packet anchors transport.
+                    for seq in 0..=1 {
+                        reports.drain(&mut Feed::one(frame(seq, [1; 3])), start).unwrap();
+                    }
+                    let mut seq = 1;
+                    let mut step = |ms, tag: i16, pressed, config: GyroConfig| {
+                        seq += 1;
+                        let at = start + Duration::from_millis(ms);
+                        // Changing only wire yaw provides fresh IMU evidence, not extra
+                        // landscape motion. Pitch and roll yield opposite signed screen axes.
+                        let raw = [1024 * sign, i16::MIN + tag, -1024 * sign];
+                        let p = mouse_frame(seq, raw, pressed);
+                        aim.configure(42, Some(config), Default::default());
+                        reports.drain_game(&mut Feed::one(p), at, config).unwrap();
+                        assert!(events.observe_game(&mut reports, 7, at, ms * 1_000_000, at, None));
+                        let sample = events.take(7, at);
+                        let fresh = sample.is_some();
+                        let Some(gate) = reports.game_trigger.take() else {
+                            aim.retire_live();
+                            return (None, fresh, (0, 0));
+                        };
+                        let delta = if aim.admit_scoped_live(true, true, fresh, gate) {
+                            aim.relative_batch(sample.into_iter().map(|s| TimedRate {
+                                clock: MotionClock::OdinHost(s.generation), ns: s.host_event_ns,
+                                degrees_per_second: s.degrees_per_second,
+                            }), gate)
+                        } else { Default::default() };
+                        (Some(config.activation_active(gate)), fresh, (delta.dx, delta.dy))
+                    };
+                    let zero = (Some(true), true, (0, 0));
+                    let one = (Some(true), true, (i32::from(sign), -i32::from(sign)));
+                    assert_eq!(step(1, 1, active, cfg), zero); // activation edge
+                    assert_eq!(step(2, 2, active, cfg), zero); // time anchor
+                    assert_eq!(step(18, 3, active, cfg), one); // 62.5 deg/s * 16ms
+                    assert_eq!(step(24, 4, active, cfg), zero); // leave ±0.375 counts
+
+                    // Only the transport counter/control changes on this packet.
+                    let (ms, control, pressed, dest) = match boundary {
+                        Boundary::Button => (25, Some(false), !active, cfg),
+                        Boundary::Output => (25, None, active, GyroConfig {
+                            behavior: GyroBehavior::AsRightStick, ..cfg
+                        }),
+                        Boundary::Gap => (44, None, active, cfg), // exclusive 20ms cutoff
+                    };
+                    assert_eq!(step(ms, 4, pressed, dest), (control, false, (0, 0)));
+                    assert_eq!(step(ms + 1, 5, active, cfg), zero);
+                    assert_eq!(step(ms + 2, 6, active, cfg), zero);
+                    // If the old fraction leaked, the first 6ms would already emit
+                    // one count. The second must emit it, proving motion resumed.
+                    assert_eq!(step(ms + 8, 7, active, cfg), zero, "{activation:?} {boundary:?}");
+                    assert_eq!(step(ms + 14, 8, active, cfg), one);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w52_odin_same_report_exact_right_axes_prebias_gate_and_wrap() {
         use super::evidence::HostEvents;
         let start = Instant::now();

@@ -297,3 +297,86 @@ mod tuning_return_tests {
         assert_eq!(curve.inverse(1.), 1.);
     }
 }
+
+#[cfg(test)]
+mod tuning_boundary_tests {
+    use super::{Curve, GAMMA, Tuning};
+
+    fn p3_y(linear: [f64; 3]) -> f64 {
+        0.22897456406974875 * linear[0]
+            + 0.6917385218365064 * linear[1]
+            + 0.079286914093745 * linear[2]
+    }
+
+    fn check_wall(linear: [f64; 3], ev_step: usize, mid_step: usize, black_wall: bool) {
+        let encoded = linear.map(|v| v.powf(GAMMA.recip()));
+        let hard = Tuning::from_steps([ev_step, mid_step, 6, 0]).unwrap();
+        let widest = Tuning::from_steps([ev_step, mid_step, 6, 20]).unwrap();
+        let expected_rgb = if black_wall {
+            // +2 EV, mid=.5: the exact transfer is (4 p / (1 + 3 p))^2.
+            let peak = linear[0];
+            let out_peak = (4. * peak / (1. + 3. * peak)).powi(2);
+            linear.map(|v| v / peak * out_peak)
+        } else {
+            // Even at -2 EV and mid=2, the exact unit peak remains one.
+            linear
+        };
+        let expected_y = p3_y(expected_rgb);
+        let hard_rgb = hard.apply(encoded).map(|v| v.powf(GAMMA));
+        let soft_rgb = widest.apply(encoded).map(|v| v.powf(GAMMA));
+        let bound = if black_wall { 2 } else { 0 };
+        let boundary = if black_wall { 0. } else { 1. };
+        assert!((hard_rgb[bound] - boundary).abs() < 1e-12);
+        assert!((soft_rgb[bound] - boundary).abs() > 1e-5);
+        assert!(soft_rgb[0] > soft_rgb[1] && soft_rgb[1] > soft_rgb[2]);
+
+        for rgb in [hard_rgb, soft_rgb] {
+            assert!(rgb.into_iter().all(|v| (0.0..=1.0).contains(&v)));
+            assert!((p3_y(rgb) - expected_y).abs() < 2e-12,
+                    "black_wall={black_wall}: {rgb:?}, expected Y={expected_y}");
+        }
+        // Both red/green and green/blue distances contract by the same
+        // positive factor on the constant-luminance ray.
+        let r = (soft_rgb[0] - soft_rgb[1]) / (hard_rgb[0] - hard_rgb[1]);
+        let g = (soft_rgb[1] - soft_rgb[2]) / (hard_rgb[1] - hard_rgb[2]);
+        assert!(r > 0. && r < 1. && (r - g).abs() < 1e-10);
+    }
+
+    #[test]
+    fn m48y_high_saturation_shoulder_preserves_deep_shadow_luminance() {
+        check_wall([0.023, 0.002, 0.], 16, 0, true);
+    }
+
+    #[test]
+    fn m48y_high_saturation_shoulder_preserves_near_white_luminance() {
+        check_wall([1., 0.997, 0.979], 0, 6, false);
+    }
+
+    #[test]
+    fn m48y_all_joint_step_corners_match_soft_token_without_inheriting_reviewed_identity() {
+        let curve = Curve::new(100., 650.).unwrap();
+        for (e, ev) in [(0, "-2"), (16, "2")] {
+            for (m, mid) in [(0, ".5"), (6, "2")] {
+                for (s, sat) in [(0, "0"), (6, "1.5")] {
+                    for (k, shoulder) in [(0, "0"), (20, "1")] {
+                        let ui = Tuning::from_steps([e, m, s, k]).unwrap();
+                        // The named Soft defaults must not leak into a complete override.
+                        let token = format!("g22-auto:soft-highlights:sat={sat},mid={mid},shoulder={shoulder},ev={ev}");
+                        let parsed = Tuning::parse(&token).unwrap();
+                        assert_eq!(ui, parsed, "{token}");
+                        assert_eq!(parsed.reviewed_builtin_id(), None);
+                        for src in [[0.; 3], [1.; 3], [0.03, 0.01, 0.], [1., 0.97, 0.91]] {
+                            let mapped = parsed.map_source(curve, src);
+                            assert_eq!(mapped, ui.map_source(curve, src));
+                            assert!(mapped.into_iter().all(|v| (0.0..=1.0).contains(&v)));
+                            if src == [0.; 3] || src == [1.; 3] {
+                                assert_eq!(mapped, src);
+                            }
+                        }
+                        assert!(Tuning::parse(&format!("{token},ev=0")).is_err());
+                    }
+                }
+            }
+        }
+    }
+}

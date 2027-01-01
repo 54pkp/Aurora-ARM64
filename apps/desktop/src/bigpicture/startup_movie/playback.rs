@@ -465,6 +465,114 @@ impl Cover {
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+
+    #[test]
+    fn m48v_pointer_skip_at_terminal_deadline_retires_a_ready_probe_without_fallback() {
+        use super::super::{Attempt, Cause, Choice, FrameResult, Prefs, Runtime, Scope, LOAD_LIMIT, PLAY_LIMIT};
+        use std::sync::mpsc::TrySendError;
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        for shown in [false, true] {
+            let at = Instant::now();
+            let deadline = at + if shown { PLAY_LIMIT } else { LOAD_LIMIT };
+            let ctx = Context::default();
+            let mut pos = screen.center();
+            let (mut player, probe) = Movie::pending_fixture();
+            if shown { player.record_painted_frame(at); }
+            let mut runtime = Runtime {
+                active: Some(Attempt {
+                    scope: Scope { owner: 12, epoch: 4 },
+                    cause: Cause::Launch,
+                    prefs: Prefs { owner: 12, id: 9, shuffle: false, resume: false },
+                    at,
+                    retiring: false,
+                    retired_preview_origin: None,
+                    preview: None,
+                    selected: Some(Choice { id: 9, app_id: 10, url: "synthetic.mp4".into() }),
+                    source: None,
+                    player: Some(player),
+                }),
+                suppress_legacy: true,
+                ..Default::default()
+            };
+            for step in 0..3 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen), focused: true,
+                    time: Some(1.0 + step as f64 * 0.016), ..Default::default()
+                };
+                if step != 0 {
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    input.events.push(egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed: step == 1,
+                        modifiers: Default::default(),
+                    });
+                }
+                let mut frame = ctx.run_ui(input, |ui| {
+                    let cover = Cover::layout(ui, screen, 1.0).unwrap();
+                    pos = cover.back.center();
+                    let skip = cover.skip(ui, at);
+                    if step == 2 {
+                        assert!(skip, "actual release owns the movie's Back widget");
+                        probe.try_send(true).unwrap();
+                        assert_eq!(runtime.finish_if_due(skip, deadline), Some(FrameResult::Completed));
+                    } else {
+                        assert!(!skip);
+                        assert_eq!(runtime.finish_if_due(skip, deadline - Duration::from_millis(1)), None);
+                        cover.paint(1.0, None);
+                    }
+                });
+                crate::test_textures::finish_frame(&ctx, &mut frame);
+            }
+            assert!(matches!(probe.try_send(true), Err(TrySendError::Disconnected(true))));
+            assert!(runtime.failed_sources.is_empty(), "skip is not a decoder failure");
+            assert!(!runtime.legacy_intro(), "skip must not start the legacy intro");
+            assert_eq!(runtime.finish_if_due(false, deadline), None, "terminal result emitted only once");
+        }
+    }
+
+    #[test]
+    fn m48v_decode_failure_and_short_eof_distinguish_submitted_pixels_and_retire_once() {
+        use super::super::{Attempt, Cause, Choice, FrameResult, Prefs, Runtime, Scope};
+        use std::sync::mpsc::TrySendError;
+
+        for (shown, eof) in [(false, false), (false, true), (true, false), (true, true)] {
+            let at = Instant::now();
+            let (mut player, late_probe) = Movie::pending_fixture();
+            if shown { player.record_painted_frame(at); }
+            let mut runtime = Runtime {
+                active: Some(Attempt {
+                    scope: Scope { owner: 12, epoch: 4 },
+                    cause: Cause::Wake,
+                    prefs: Prefs { owner: 12, id: 9, shuffle: false, resume: true },
+                    at,
+                    retiring: false,
+                    retired_preview_origin: None,
+                    preview: None,
+                    selected: Some(Choice { id: 9, app_id: 10, url: "synthetic.mp4".into() }),
+                    source: None,
+                    player: Some(player),
+                }),
+                suppress_legacy: true,
+                ..Default::default()
+            };
+            let now = at + Duration::from_millis(16);
+            assert_eq!(runtime.finish_if_due(false, now), None);
+            let player = runtime.active.as_mut().unwrap().player.as_mut().unwrap();
+            let status = if eof { video::Status::Ended } else { video::Status::Failed };
+            // A decoded texture without a submitted cover must not count as playback.
+            let result = match player.sample(status, eof || shown, None, now) {
+                Progress::Failed => runtime.finish_failed_source(now),
+                Progress::Ended => runtime.finish(false),
+                _ => panic!("terminal decoder status did not retire the cover"),
+            };
+            assert_eq!(result, if shown { FrameResult::Completed } else { FrameResult::RestartIntro });
+            assert_eq!(runtime.legacy_intro(), !shown);
+            assert_eq!(runtime.failed_sources.len(), usize::from(!eof || !shown));
+            assert!(matches!(late_probe.try_send(false), Err(TrySendError::Disconnected(false))));
+            assert_eq!(runtime.finish_if_due(false, now), None);
+        }
+    }
+
     #[test]
     fn w52_movie_resume_audio_follows_current_cover_and_not_retained_pixels() {
         let options = startup_options();

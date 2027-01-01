@@ -197,6 +197,111 @@ mod tests {
     }
 
     #[test]
+    fn m48x_stick_ring_threshold_jitter_and_fast_reverse_release() {
+        use super::super::haptics::apply_stick_curve;
+
+        let [left, right] = NativeSource::RINGS.map(NativeSource::bit);
+        let both = left | right;
+        let linear = StickCurveConfig {
+            inner_deadzone: 0.0,
+            outer_deadzone: 1.0,
+            ..StickCurveConfig::default()
+        };
+        let mut gate = RingGate::default();
+        // These integer samples bracket 0.80 and 0.70 by exactly one count.
+        const ENTER_IN: i16 = 26_213;
+        const ENTER_OUT: i16 = 26_214;
+        const EXIT_IN: i16 = 22_936;
+        const EXIT_OUT: i16 = 22_937;
+        // Opposite signs and orthogonal axes are deliberate: both rings use radius.
+        for (index, (lx, ry, expected)) in [
+            (0, 0, (0, both)),
+            (ENTER_IN, -ENTER_OUT, (right, 0)),
+            (-ENTER_OUT, ENTER_IN, (both, 0)),
+            (-ENTER_IN, EXIT_OUT, (both, 0)),
+            (-EXIT_OUT, EXIT_IN, (left, 0)),
+            (EXIT_IN, -ENTER_IN, (0, 0)),
+            (-ENTER_IN, ENTER_IN, (0, 0)),
+            (ENTER_OUT, -ENTER_OUT, (both, 0)),
+            (0, 0, (0, 0)),
+            (-ENTER_OUT, ENTER_OUT, (both, 0)),
+            (0, 0, (0, 0)),
+            (0, 0, (0, 0)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let shape = |x: i16, y: i16| {
+                let (x, y) = apply_stick_curve(
+                    f32::from(x) / 32767.0,
+                    f32::from(y) / 32767.0,
+                    &linear,
+                );
+                [(x * 32767.0).round() as i16, (y * 32767.0).round() as i16]
+            };
+            let raw = [lx, 0, 0, ry];
+            let effective = [shape(lx, 0), shape(0, ry)];
+            assert_eq!(effective, [[lx, 0], [0, ry]], "linear fixture frame {index}");
+            assert_eq!(
+                gate.sample_with_response(raw, effective, both, 0, index == 0, [linear; 2]),
+                expected,
+                "ring state at frame {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn m48x_stick_ring_rearm_requires_raw_and_shaped_neutral() {
+        use super::super::haptics::apply_stick_curve;
+
+        let [left, right] = NativeSource::RINGS.map(NativeSource::bit);
+        let both = left | right;
+        let wide_inner = StickCurveConfig {
+            inner_deadzone: 0.50,
+            outer_deadzone: 1.0,
+            ..StickCurveConfig::default()
+        };
+        let raised_floor = StickCurveConfig {
+            inner_deadzone: 0.0,
+            outer_deadzone: 1.0,
+            anti_deadzone: 0.30,
+            ..StickCurveConfig::default()
+        };
+        let response = [wide_inner, raised_floor];
+        let mut gate = RingGate::default();
+        let mut sample = |lx: i16, ry: i16, menu, boundary| {
+            let raw = [lx, 0, 0, ry];
+            let effective = std::array::from_fn(|i| {
+                let (x, y) = apply_stick_curve(
+                    f32::from(raw[2 * i]) / 32767.0,
+                    f32::from(raw[2 * i + 1]) / 32767.0,
+                    &response[i],
+                );
+                [(x * 32767.0).round() as i16, (y * 32767.0).round() as i16]
+            });
+            gate.sample_with_response(raw, effective, both, menu, boundary, response)
+        };
+        // The two sides are on opposite sides of the physical 0.20 rearm
+        // threshold. Left is shaped to zero; right is raised above 0.20.
+        assert_eq!(sample(6_554, -6_553, 0, true), (0, both));
+        assert_eq!(sample(-32_767, 32_767, 0, false), (0, both));
+        // Left really enters neutral. The right remains retired even though
+        // the raw position is inside the threshold.
+        assert_eq!(sample(-6_553, 6_553, 0, false), (0, both));
+        assert_eq!(sample(32_767, -32_767, 0, false), (left, right));
+        assert_eq!(sample(32_767, 0, 0, false), (left, right));
+        assert_eq!(sample(0, -32_767, 0, false), (right, 0));
+        // Menu suppresses only the right side; reversing while still outside
+        // must not revive it when the menu closes.
+        assert_eq!(sample(-32_767, -32_767, 2, false), (left, right));
+        assert_eq!(sample(-32_767, 32_767, 0, false), (left, right));
+        assert_eq!(sample(0, 0, 0, false), (0, right));
+        assert_eq!(sample(0, 32_767, 0, false), (right, 0));
+        assert_eq!(sample(0, 0, 0, false), (0, 0));
+        assert_eq!(sample(0, 0, 0, false), (0, 0));
+    }
+
+    #[test]
     fn w52_stick_ring_dual_menu_retirement_requires_real_neutral() {
         let [left,right] = NativeSource::RINGS.map(NativeSource::bit);
         let both = left | right;

@@ -228,6 +228,10 @@ where
                 continue;
             }
             if status_fetches >= NEWS_COUNT as usize {
+                // No visibility receipt exists for this eligible status.
+                // Keep the RPC cap, but do not turn an unhydrated tail
+                // into an authoritative empty feed.
+                unresolved = true;
                 continue;
             }
             // SteamUI sp.js uses eventtime as GetPostedStatus postid.
@@ -1157,6 +1161,66 @@ mod tests {
         .await
         .unwrap();
         assert!(dos_rows.is_empty());
+    }
+
+
+    #[tokio::test]
+    async fn m48x_activity_budget_omission_cannot_confirm_an_empty_feed() {
+        use std::{cell::RefCell, future::ready};
+        let app = 42;
+        let actor = model::account_to_steam_id(7);
+        let cap = NEWS_COUNT;
+        for (has_unhydrated, has_ordinary) in [(true, false), (false, false), (true, true)] {
+            let mut events: Vec<_> = (1..=cap)
+                .map(|time| activity_fixture(16, app, actor, time))
+                .collect();
+            events.push(activity_fixture(16, app, actor, cap)); // resolved duplicate
+            events.push(activity_fixture(16, app + 1, actor, cap + 1)); // foreign app
+            if has_unhydrated {
+                events.push(activity_fixture(16, app, actor, cap + 1));
+            }
+            if has_ordinary {
+                events.push(activity_fixture(30, app, actor, cap + 2));
+            }
+            let posts = RefCell::new(Vec::new());
+            let rows = hydrate_news(
+                events, &Default::default(), app, || true,
+                |who, post| {
+                    assert_eq!(who, actor);
+                    posts.borrow_mut().push(post);
+                    ready(Err(net::Error::EResult(net::eresult::ACCESS_DENIED, "private fixture".into())))
+                },
+                tokio::time::Instant::now() + NEWS_HYDRATION_BUDGET,
+            ).await;
+            assert_eq!(posts.into_inner(), (1..=u64::from(cap)).collect::<Vec<_>>());
+            let expected = if has_ordinary {
+                Ok(vec![AppUserNewsEvent {
+                    app_id: app, actor, time: u64::from(cap + 2),
+                    kind: AppUserNewsKind::PlayedGameFirstTime,
+                }])
+            } else if has_unhydrated {
+                Err(NEWS_HYDRATION_FAILED.into())
+            } else {
+                Ok(vec![])
+            };
+            assert_eq!(rows, expected);
+        }
+
+        // A fresh load with the previously omitted status inside its own
+        // budget can resolve it normally; the prior failure is not sticky.
+        let later = cap + 1;
+        let rows = hydrate_news(
+            [activity_fixture(16, app, actor, later)], &Default::default(), app, || true,
+            |who, post| {
+                assert_eq!((who, post), (actor, u64::from(later)));
+                ready(Ok(status_fixture(app, who, post, "new fixture")))
+            },
+            tokio::time::Instant::now() + NEWS_HYDRATION_BUDGET,
+        ).await;
+        assert_eq!(rows, Ok(vec![AppUserNewsEvent {
+            app_id: app, actor, time: u64::from(later),
+            kind: AppUserNewsKind::UserStatus("new fixture".into()),
+        }]));
     }
 
     #[tokio::test]
