@@ -9342,6 +9342,7 @@ struct Online {
     inbox: Inbox,
     cart: cart_scope::Scope,
     inventory_writes: inventory_scope::Scope,
+    inventory_reads: inventory_scope::Reads,
     review_scope: review_scope::Scope,
     wishlist: wishlist_sync::Worker,
     /// Pipe that games with our steamclient DLL talk to.
@@ -12200,6 +12201,7 @@ async fn online(
         inbox: Inbox::default(),
         cart: Default::default(),
         inventory_writes: Default::default(),
+        inventory_reads: Default::default(),
         review_scope: Default::default(),
         wishlist: Default::default(),
         ipc: ipc_server,
@@ -19736,6 +19738,11 @@ impl Online {
     }
 
     fn load_inventory(&mut self, steam_id: SteamId, app_id: AppId, context_id: u64, language: String, sink: &Sink) {
+        if self.link != Link::Online || self.me == 0 || steam_id == 0 || app_id == 0 || context_id == 0 {
+            return;
+        }
+        let Some(read) = self.inventory_reads.begin(inventory_scope::ReadKey::Items(steam_id, app_id, context_id),
+            || sink(Event::InventoryReadStarted { steam_id, app_id, context_id })) else { return };
         let (conn, sink) = (self.conn.clone(), sink.clone());
         let evidence = (steam_id == self.me && self.link == Link::Online).then(|| {
             let cell = std::sync::Arc::new(std::sync::OnceLock::new());
@@ -19792,7 +19799,7 @@ impl Online {
                 let _ = cell.set(inv.items.iter().filter(|i| i.marketable && !i.market_hash_name.is_empty())
                     .map(|i| (i.asset_id, (i.market_hash_name.clone(), i.market_fee, i.amount))).collect());
             }
-            sink(Event::Inventory(inv));
+            read.publish(|| sink(Event::Inventory(inv)));
         });
     }
 
@@ -19833,6 +19840,9 @@ impl Online {
     }
 
     fn load_inventory_apps(&self, steam_id: SteamId, sink: &Sink) {
+        if self.link != Link::Online || self.me == 0 || steam_id == 0 { return; }
+        let Some(read) = self.inventory_reads.begin(inventory_scope::ReadKey::Directory(steam_id),
+            || sink(Event::InventoryAppsReadStarted { steam_id })) else { return };
         let fees = self.quote_events.as_ref().map(|q| (self.wallet_currency, q.events.clone()));
         self.with_web(sink, move |web, sink| async move {
             let (result, rules) = crate::market::inventory_apps_with_wallet(web.as_deref().ok(), steam_id).await;
@@ -19844,7 +19854,7 @@ impl Online {
             if let Err(e) = &result {
                 tracing::info!("inventory list for {steam_id}: {e}");
             }
-            sink(Event::InventoryApps { steam_id, result });
+            read.publish(|| sink(Event::InventoryApps { steam_id, result }));
         });
     }
 
@@ -21961,6 +21971,7 @@ impl Online {
                 self.legacy_link_floor = legacy_link_order();
             }
             if link!=Link::Online {
+                self.inventory_reads.retire();
                 self.recent_players_reads.retire();
                 self.workshop_subscribed_reads.retire();
                 self.workshop_browse_reads.retire();

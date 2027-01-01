@@ -333,6 +333,13 @@ fn scoped_inventory(
         .filter(|i| (i.steam_id, i.app_id, i.context_id) == (owner, app, cx))
 }
 
+/// Refreshing and a successful empty result are distinct even when an older
+/// successful snapshot for the same key is still cached.
+fn visible_inventory(state: &client::State, owner: SteamId, app: AppId, cx: u64) -> Option<&model::Inventory> {
+    if state.inventory_refreshing(owner, app, cx) { return None; }
+    scoped_inventory(state, owner, app, cx)
+}
+
 /// A read-only navigation intent is never proof that an item still exists,
 /// belongs to the owner, or is the currently visible app/context.
 fn linked_inventory_item(
@@ -582,7 +589,9 @@ impl Inventory {
             ctx.send(Command::LoadPlayerGames { steam_id: owner, language: lang.clone() });
         }
 
-        if ctx.state.online() && self.apps_requested.insert(owner) {
+        let directory_refreshing = ctx.state.inventory_apps_refreshing(owner);
+        let directory_sent = ctx.state.online() && self.apps_requested.insert(owner) && !directory_refreshing;
+        if directory_sent {
             ctx.send(Command::LoadInventoryApps { steam_id: owner });
         }
         // One tab per inventory section, from Steam's own list of games with
@@ -593,9 +602,11 @@ impl Inventory {
         let exact_category = self.want_asset.is_some() && self.app.is_some();
         // Explicit asset routes already know the category. Only speculative
         // probing has to await the directory.
-        if !exact_category && listed.is_none() && !tabs.iter().any(|(a, c, _, _)| {
-            scoped_inventory(ctx.state, owner, *a, *c).is_some_and(|i| i.error.is_none() && !i.items.is_empty())
-        }) {
+        if !exact_category && (listed.is_none() || (directory_refreshing || directory_sent) && tabs.is_empty())
+            && !tabs.iter().any(|(a, c, _, _)| {
+                visible_inventory(ctx.state, owner, *a, *c).is_some_and(|i| i.error.is_none() && !i.items.is_empty())
+            })
+        {
             self.select_item(None);
             egui::Frame::new().inner_margin(Margin::symmetric(28, 22)).show(ui, |ui| {
                 self.header(ui, &t, ctx, owner, mine, &[]);
@@ -616,9 +627,12 @@ impl Inventory {
             self.external_handoff_dialog(ui, &t, owner, ctx);
             return;
         }
-        if matches!(listed, Some(Err(_))) {
+        if ctx.state.online() && !directory_refreshing && !directory_sent && matches!(listed, Some(Err(_))) {
             for (app, cx, _, _) in &tabs {
-                if scoped_inventory(ctx.state, owner, *app, *cx).is_none() && self.requested.insert((owner, *app, *cx)) {
+                if !ctx.state.inventory_refreshing(owner, *app, *cx)
+                    && scoped_inventory(ctx.state, owner, *app, *cx).is_none()
+                    && self.requested.insert((owner, *app, *cx))
+                {
                     ctx.send(Command::LoadInventory { steam_id: owner, app_id: *app, context_id: *cx, language: lang.clone() });
                 }
             }
@@ -635,10 +649,10 @@ impl Inventory {
             if !fallback {
                 self.app = tabs.first().map(|x| (x.0, x.1));
             } else if let Some((a, c, _, _)) = tabs.first().filter(|(a, c, _, _)| {
-                scoped_inventory(ctx.state, owner, *a, *c).is_some_and(|i| i.error.is_none() && !i.items.is_empty())
+                visible_inventory(ctx.state, owner, *a, *c).is_some_and(|i| i.error.is_none() && !i.items.is_empty())
             }) {
                 self.app = Some((*a, *c));
-            } else if tabs.iter().all(|(a, c, _, _)| scoped_inventory(ctx.state, owner, *a, *c).is_some()) {
+            } else if tabs.iter().all(|(a, c, _, _)| visible_inventory(ctx.state, owner, *a, *c).is_some()) {
                 self.app = Some((753, 6));
             }
         }
@@ -671,9 +685,10 @@ impl Inventory {
         }
         let (app, cx) = self.app.unwrap_or((753, 6));
         let inventory = scoped_inventory(ctx.state, owner, app, cx);
-        if inventory.is_some_and(|i| i.error.is_none()) {
+        let refreshing = ctx.state.inventory_refreshing(owner, app, cx);
+        if !refreshing && inventory.is_some_and(|i| i.error.is_none()) {
             self.requested.remove(&(owner, app, cx));
-        } else if inventory.is_none() && self.requested.insert((owner, app, cx)) {
+        } else if ctx.state.online() && !refreshing && inventory.is_none() && self.requested.insert((owner, app, cx)) {
             ctx.send(Command::LoadInventory { steam_id: owner, app_id: app, context_id: cx, language: lang.clone() });
         }
 
@@ -687,11 +702,15 @@ impl Inventory {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 for (a, c, title, listed) in &tabs {
                     let inv = scoped_inventory(ctx.state, owner, *a, *c);
-                    let count = match (listed, inv) {
-                        (Some(n), _) => n.to_string(),
-                        (None, Some(i)) if i.error.is_some() => "—".to_string(),
-                        (None, Some(i)) => i.total.to_string(),
-                        (None, None) => "…".to_string(),
+                    let count = if ctx.state.inventory_refreshing(owner, *a, *c) {
+                        "…".to_string()
+                    } else {
+                        match (listed, inv) {
+                            (Some(n), _) => n.to_string(),
+                            (None, Some(i)) if i.error.is_some() => "—".to_string(),
+                            (None, Some(i)) => i.total.to_string(),
+                            (None, None) => "…".to_string(),
+                        }
                     };
                     // Steam's own icon for the game, else its header art.
                     let icon = match ctx.state.inventory_apps.get(&owner) {
@@ -728,7 +747,7 @@ impl Inventory {
             }
             ui.add_space(18.0);
 
-            let Some(inv) = scoped_inventory(ctx.state, owner, app, cx).cloned() else {
+            let Some(inv) = visible_inventory(ctx.state, owner, app, cx).cloned() else {
                 self.select_item(None);
                 if self.want_asset.is_some() {
                     ui.label(w::text(t!("Loading items…"), 13.5, t.text_faint));
@@ -1110,7 +1129,7 @@ impl Inventory {
         if self.read_visit != ReadVisit::Active || (!state.online() && owner != state.steam_id) {
             return Vec::new();
         }
-        let Some(inv) = scoped_inventory(state, owner, app, cx).filter(|i| i.error.is_none()) else { return Vec::new(); };
+        let Some(inv) = visible_inventory(state, owner, app, cx).filter(|i| i.error.is_none()) else { return Vec::new(); };
         if self.want_asset.is_some() && self.app != Some((app, cx)) {
             // Do not emit a page of items from the strip's guessed category
             // while the requested category is unresolved.
@@ -2114,6 +2133,59 @@ mod inventory_write_tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn m44g_inventory_visible_refresh_is_not_empty_with_unavailable_wallet() {
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 90, account: "fixture".into() });
+        let item_read = |context_id| Event::InventoryReadStarted { steam_id: 90, app_id: 730, context_id };
+        let empty = |app_id, context_id| Event::Inventory(model::Inventory {
+            steam_id: 90, app_id, context_id, ..Default::default()
+        });
+        let app_read = Event::InventoryAppsReadStarted { steam_id: 90 };
+        let directory = Event::InventoryApps { steam_id: 90, result: Ok(Vec::new()) };
+        for event in [empty(730, 2), empty(730, 6), empty(440, 2), directory.clone()] {
+            state.apply(&event);
+        }
+        state.apply(&item_read(2));
+        state.apply(&app_read);
+        assert!(state.inventory_apps_refreshing(90));
+        assert!(!state.inventory_apps_refreshing(91));
+        assert!(state.inventory_apps.get(&90).unwrap().as_ref().unwrap().is_empty());
+        assert!(scoped_inventory(&state, 90, 730, 2).unwrap().items.is_empty());
+        assert!(visible_inventory(&state, 90, 730, 2).is_none());
+
+        // Changing currency cannot complete, cancel or synthesize item reads.
+        for currency in [1, 0, 9999] {
+            state.apply(&Event::Wallet { balance: 0, currency, pending: 0 });
+            assert!(visible_inventory(&state, 90, 730, 2).is_none());
+            assert!(visible_inventory(&state, 90, 730, 6).unwrap().items.is_empty());
+            assert!(visible_inventory(&state, 90, 440, 2).unwrap().items.is_empty());
+            assert!(state.inventory_apps_refreshing(90));
+        }
+        assert!(state.market_currency().is_none());
+        state.apply(&empty(730, 6)); // The sibling must not settle the selected context.
+        assert!(visible_inventory(&state, 90, 730, 2).is_none());
+        state.apply(&directory);
+        assert!(!state.inventory_apps_refreshing(90));
+        assert!(visible_inventory(&state, 90, 730, 2).is_none());
+        state.apply(&empty(730, 2));
+        assert!(visible_inventory(&state, 90, 730, 2).unwrap().items.is_empty());
+
+        state.apply(&app_read);
+        state.apply(&item_read(2));
+        state.apply(&Event::Link(client::Link::Offline));
+        assert!(!state.inventory_apps_refreshing(90));
+        assert!(!state.inventory_refreshing(90, 730, 2));
+        state.apply(&Event::Link(client::Link::Online));
+        state.apply(&app_read);
+        state.apply(&item_read(2));
+        state.apply(&Event::LoggedIn { steam_id: 91, account: "next".into() });
+        assert!(!state.inventory_apps_refreshing(90));
+        assert!(!state.inventory_refreshing(90, 730, 2));
+        assert!(visible_inventory(&state, 90, 730, 2).is_none());
+        assert!(state.inventory_apps.get(&90).is_none());
     }
 
     #[test]
