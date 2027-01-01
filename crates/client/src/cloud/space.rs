@@ -482,4 +482,83 @@ mod tests {
             assert_eq!(b.observe(backup, |_, _| Some((1, u64::MAX))), None);
         }
     }
+
+    #[test]
+    fn m44g_equal_volume_totals_do_not_mask_swapped_mounts_or_unknown_unselected_parent() {
+        let a = Path::new("fixture/a");
+        let b = Path::new("fixture/b");
+        let c = Path::new("fixture/companion");
+        let backups = Path::new("fixture/rollback");
+        let mut batch = Batch::default();
+        batch.add(Some("alpha"), &a.join("slot"), Some(50), Some(10));
+        batch.add(Some("beta"), &b.join("slot"), Some(50), Some(10));
+        batch.add(None, &c.join("ordinary"), Some(5), None);
+
+        // Equal aggregate requirements and free space do not identify which
+        // parent was on which device. Both mounts can swap in one refresh.
+        let sample_both = |swapped| {
+            batch.observe_plan(backups, None, |p, _| {
+                Some(if p == a { (if swapped { 8 } else { 7 }, 50) }
+                    else if p == b { (if swapped { 7 } else { 8 }, 50) }
+                    else if p == c { (9, 5) }
+                    else if p == backups { (10, 20) }
+                    else { panic!("unexpected restore location") })
+            }).unwrap()
+        };
+        let reviewed = sample_both(false);
+        let replaced = sample_both(true);
+        assert_eq!(reviewed.totals, replaced.totals);
+        assert_eq!(reviewed.summary(), replaced.summary());
+        assert!(reviewed.materially_differs(&replaced), "equal per-device totals cannot certify swapped destination mounts");
+        assert!(!reviewed.materially_differs(&sample_both(false)));
+
+        // Unknown unselected parent invalidates the full preview, not the
+        // price of a valid selected subset. Duplicate names are membership,
+        // not two copies; mandatory ordinary transfers remain present.
+        let names = ["alpha".into(), "alpha".into()];
+        for free in [10, 9] {
+            let mut reads = BTreeMap::new();
+            let (shown, actual) = batch.observe_selection(backups, Some(&names), |p, exists| {
+                *reads.entry(p.to_owned()).or_insert(0) += 1;
+                assert_eq!(exists, p == a || p == b);
+                if p == b { None }
+                else if p == a { Some((7, 51)) }
+                else if p == c { Some((9, 6)) }
+                else if p == backups { Some((10, free)) }
+                else { panic!("unexpected restore location") }
+            });
+            assert!(shown.is_none());
+            assert_eq!(actual, RestoreSpace::Measured { required: 10, available: free });
+            assert_eq!(actual.insufficient(), free == 9);
+            assert_eq!(reads.len(), 4);
+            assert!(reads.into_values().all(|n| n == 1), "selected retry must reuse the full-plan samples");
+        }
+        let (shown, actual) = batch.observe_selection(backups, Some(&names), |p, _| {
+            (p != b && p != backups).then_some((7, u64::MAX))
+        });
+        assert!(shown.is_none());
+        assert_eq!(actual, RestoreSpace::Unknown, "missing required rollback capacity cannot reuse an earlier sample");
+    }
+
+    #[test]
+    fn m44g_overflowing_full_preview_does_not_poison_exact_selected_same_volume_cost() {
+        let backups = Path::new("fixture/rollback");
+        let mut batch = Batch::default();
+        batch.add(Some("alpha"), Path::new("fixture/a/slot"), Some(u64::MAX - 15), Some(11));
+        batch.add(Some("beta"), Path::new("fixture/b/slot"), Some(1), None);
+        batch.add(None, Path::new("fixture/c/ordinary"), Some(4), None);
+        let names = ["alpha".into(), "alpha".into()];
+        for free in [u64::MAX, u64::MAX - 1] {
+            let mut reads = BTreeMap::new();
+            let (shown, actual) = batch.observe_selection(backups, Some(&names), |p, _| {
+                *reads.entry(p.to_owned()).or_insert(0) += 1;
+                Some((7, if p == backups { free } else { u64::MAX }))
+            });
+            assert!(shown.is_none(), "a full price larger than u64::MAX must stay unknown");
+            assert_eq!(actual, RestoreSpace::Measured { required: u64::MAX, available: free });
+            assert_eq!(actual.insufficient(), free == u64::MAX - 1);
+            assert_eq!(reads.len(), 4);
+            assert!(reads.into_values().all(|n| n == 1));
+        }
+    }
 }
