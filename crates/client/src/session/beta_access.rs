@@ -160,7 +160,7 @@ impl BetaAccess {
         let Some(p) = request.take() else { return; };
         if p.reply.is_closed() { return; }
         if !online || owner == 0 || p.owner != owner || p.epoch != epoch
-            || !conn.is_logged_on() || conn.steam_id() != owner {
+            || live_beta_owner(conn) != Some(owner) {
             p.complete(AppBetaResult::SessionChanged); return;
         }
         if p.request_id <= self.last_request { p.complete(AppBetaResult::Unavailable); return; }
@@ -179,6 +179,14 @@ impl Drop for BetaAccess {
     fn drop(&mut self) { self.revoked.send_replace(true); }
 }
 
+// A closed transport keeps its last login header until the actor observes
+// the link change. Those fields alone do not prove a current beta session.
+fn live_beta_owner(conn: &Connection) -> Option<SteamId> {
+    if !conn.is_logged_on() { return None; }
+    let owner = conn.steam_id();
+    (!conn.is_closed()).then_some(owner)
+}
+
 fn result_for_live_session(
     result: AppBetaResult, revoked: bool, authenticated_owner: Option<SteamId>, requested_owner: SteamId,
 ) -> AppBetaResult {
@@ -192,7 +200,7 @@ fn result_for_live_session(
 async fn execute(p: Pending, conn: Connection, mut revoked: watch::Receiver<bool>, _life: Arc<()>) {
     let Pending { owner, epoch, app_id, request_id, secret, mut reply } = p;
     let emit = |result| AppBetaReceipt {owner,epoch,app_id,request_id,result};
-    if *revoked.borrow() || reply.is_closed() {
+    if *revoked.borrow() || live_beta_owner(&conn) != Some(owner) || reply.is_closed() {
         let _ = reply.send(emit(AppBetaResult::SessionChanged)); return;
     }
     let Some(password) = secret.into_text() else {
@@ -223,10 +231,11 @@ async fn execute(p: Pending, conn: Connection, mut revoked: watch::Receiver<bool
         value.into_bytes().fill(0); // best-effort; transport buffers have their own lifetime
     }
     if let Some(result) = result.filter(|_| !reply.is_closed()) {
-        let authenticated_owner = conn.is_logged_on().then(|| conn.steam_id());
-        // No await between the revocation observation and publication.
+        // Hold the generation read guard through publication. Observe
+        // transport liveness as well: a reply may already be buffered when
+        // the close occurs, before the actor can send the revocation.
         let revocation = revoked.borrow();
-        let result = result_for_live_session(result, *revocation, authenticated_owner, owner);
+        let result = result_for_live_session(result, *revocation, live_beta_owner(&conn), owner);
         let _ = reply.send(emit(result));
     }
 }
@@ -279,6 +288,46 @@ mod tests {
         assert_eq!(result_for_live_session(result.clone(), false, None, 7), AppBetaResult::SessionChanged);
         assert_eq!(result_for_live_session(result.clone(), false, Some(8), 7), AppBetaResult::SessionChanged);
         assert_eq!(result_for_live_session(result.clone(), false, Some(7), 7), result);
+    }
+
+    #[test]
+    fn w53_beta_closed_transport_with_login_header_is_not_admitted() {
+        let mut gate = BetaAccess::default();
+        let conn = Connection::closed();
+        conn.set_session(7, 11);
+        assert!(conn.is_closed() && conn.is_logged_on());
+        let (request, mut reply) = AppBetaRequest::new(7, 11, 42, 1, "synthetic".into()).unwrap();
+        let mut catalog_consulted = false;
+        gate.submit(request, 7, 11, &conn, true, |_| {
+            catalog_consulted = true;
+            false
+        });
+        let receipt = reply.try_recv().expect("synchronous retired transport receipt");
+        assert_eq!(receipt.result, AppBetaResult::SessionChanged);
+        assert_eq!((receipt.owner, receipt.epoch, receipt.app_id, receipt.request_id), (7, 11, 42, 1));
+        assert!(!catalog_consulted);
+        assert_eq!(gate.last_request, 0);
+        assert!(gate.running.upgrade().is_none());
+    }
+
+    #[test]
+    fn w53_beta_buffered_grant_on_closed_transport_is_retired_before_actor_notification() {
+        let conn = Connection::closed();
+        conn.set_session(7, 11);
+        let mut gate = BetaAccess::default();
+        let old_generation = gate.revoked.subscribe();
+        let packet = [vec![0x08, 1], field(0x22, &field(0x0a, b"fixture-preview"))].concat();
+        let decoded = decode_metadata(RESPONSE_EMSG, &packet);
+        assert!(matches!(decoded, AppBetaResult::Granted(_)));
+        assert!(!*old_generation.borrow());
+        assert_eq!(result_for_live_session(decoded.clone(), *old_generation.borrow(), live_beta_owner(&conn), 7),
+            AppBetaResult::SessionChanged);
+        gate.retire();
+        assert!(*old_generation.borrow());
+        let new_generation = gate.revoked.subscribe();
+        assert_eq!(result_for_live_session(decoded.clone(), *old_generation.borrow(), Some(7), 7),
+            AppBetaResult::SessionChanged);
+        assert_eq!(result_for_live_session(decoded.clone(), *new_generation.borrow(), Some(7), 7), decoded);
     }
 
     #[test]
