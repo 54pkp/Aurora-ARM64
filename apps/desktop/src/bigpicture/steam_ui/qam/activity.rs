@@ -265,6 +265,15 @@ pub(crate) struct NotificationRowItem {
     pub read: bool,
 }
 
+/// Only the ordinary friend-request's effective native destination; never
+/// preview text, a relative age, a typed chat invitation or an authority grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FriendRequestRouteWitness {
+    Unavailable,
+    Invites,
+    Profile(SteamId),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct NotificationsModel {
     /// Receiving scope from current host, never reconstructed from preview data.
@@ -279,6 +288,9 @@ pub(crate) struct NotificationsModel {
     pub pending_friends: u32,
     pub confirmations: u32,
     pub items: Vec<NotificationRowItem>,
+    /// Kind-5 destinations of the same current service slots. Separate from
+    /// typed-invite identity/aliasing; used only for input continuity.
+    pub friend_request_routes: std::collections::HashMap<usize, FriendRequestRouteWitness>,
     /// Service slots with both a live open route and an exact typed invite witness.
     /// Presentation only; original service identities and counts stay intact.
     pub invite_alias_slots: std::collections::HashSet<usize>,
@@ -482,6 +494,7 @@ struct NoticeRowStamp {
     is_chat: bool,
     invite_identity: Option<Id>,
     alias_identity: Option<Id>,
+    friend_request_route: Option<FriendRequestRouteWitness>,
     selectable: bool,
 }
 
@@ -516,7 +529,9 @@ impl NoticeRoster {
                 let n = row.item;
                 NoticeRowStamp {
                     id: n.id, index: n.index, time: n.time, day: row.day, read: n.read, is_chat: n.is_chat,
-                    invite_identity: n.invite_identity, alias_identity: row.alias_identity, selectable: row.selectable,
+                    invite_identity: n.invite_identity, alias_identity: row.alias_identity,
+                    friend_request_route: model.friend_request_routes.get(&n.index).copied(),
+                    selectable: row.selectable,
                 }
             }).collect(),
             owner_epoch: model.owner_epoch,
@@ -622,6 +637,28 @@ struct VisibleNoticeRoster {
     retired_frame: Option<u64>,
 }
 
+/// Distinguish authority continuity from layout/focus continuity. This is the
+/// same exact comparison used immediately before retiring an actual gesture.
+fn notice_roster_transition(previous: Option<&VisibleNoticeRoster>, roster: &NoticeRoster,
+    preferences_open: bool, frame: u64) -> (bool, bool) {
+    let changed = previous.is_some_and(|p| p.roster != *roster
+        || p.preferences_open != preferences_open);
+    let retired = changed || previous.is_some_and(|p| p.retired_frame == Some(frame));
+    // A new server refresh or a changed ordinary friend-request route
+    // invalidates gestures even with identical geometry. A route-only
+    // change must not retarget or scroll the focused row.
+    let layout_key = |n: &NoticeRowStamp| (
+        n.id, n.index, n.time, n.day, n.is_chat, n.selectable, n.invite_identity, n.alias_identity,
+    );
+    let reflow = previous.is_some_and(|p|
+        p.roster.items.iter().map(layout_key).ne(roster.items.iter().map(layout_key))
+            || p.roster.owner_epoch != roster.owner_epoch || p.roster.summary_counts != roster.summary_counts
+            || p.roster.service_available != roster.service_available
+            || p.roster.mark_all_present() != roster.mark_all_present()
+            || p.preferences_open != preferences_open);
+    (retired, reflow)
+}
+
 fn notification_preference_child(id: Id) -> bool {
     ["mark-all", "notification-toasts", "chat-toasts", "hide-chat-previews", "notifications-page"]
         .into_iter().any(|key| qa_id(key) == id)
@@ -643,20 +680,7 @@ fn observe_presented_notice_roster(ui: &Ui, focus: &mut Focus, roster: NoticeRos
     let current = focus.current;
     let (retired, destination) = ctx.data_mut(|data| {
         let previous = data.get_temp::<VisibleNoticeRoster>(key);
-        let changed = previous.as_ref().is_some_and(|p| p.roster != roster
-            || p.preferences_open != preferences_open);
-        let retired = changed || previous.as_ref().is_some_and(|p| p.retired_frame == Some(frame));
-        // A new server refresh invalidates read gestures even if all painted
-        // rows look alike; only a semantic reorder/owner change scrolls focus.
-        let layout_key = |n: &NoticeRowStamp| (
-            n.id, n.index, n.time, n.day, n.is_chat, n.selectable, n.invite_identity, n.alias_identity,
-        );
-        let reflow = previous.as_ref().is_some_and(|p|
-            p.roster.items.iter().map(layout_key).ne(roster.items.iter().map(layout_key))
-                || p.roster.owner_epoch != roster.owner_epoch || p.roster.summary_counts != roster.summary_counts
-                || p.roster.service_available != roster.service_available
-                || p.roster.mark_all_present() != roster.mark_all_present()
-                || p.preferences_open != preferences_open);
+        let (retired, reflow) = notice_roster_transition(previous.as_ref(), &roster, preferences_open, frame);
         let destination = if reflow {
             previous.as_ref().and_then(|p| current.and_then(|current| {
                 if p.preferences_open && !preferences_open && notification_preference_child(current) {
@@ -2144,6 +2168,105 @@ mod tests {
     use egui::{Pos2, Shape};
 
     #[test]
+    fn m42c_notice_toggle_binds_exact_layout_paint_response_and_contact() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        use crate::test_textures::FrameTextures;
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let mut focus = Focus::default();
+        let id = qa_id("hide-chat-previews");
+        focus.current = Some(id);
+        let screen = Rect::from_min_max(pos2(0., 0.), pos2(1600., 1280.));
+        // Match the 1600pt native host and walk its real header, gap, toolbar and
+        // two preceding preference pitches. The expected fill comes from layout,
+        // not from egui's registration or the receipt that we are checking.
+        use super::super::{Gap12, panel_paint};
+        let scale = panel_paint::qam_calibrated_scale(screen, 1.25, 1., 100, false);
+        let shell = panel_paint::compute_steam_qam_layout_for_output(screen, 0., 0., scale, 1., true, 1.);
+        let gap = Gap12::for_surface(screen, screen, 1., scale, true).unwrap();
+        let span = shell.content_span_x;
+        let field = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, scale);
+        let head = shell.viewport.top() + gap.px(20.);
+        let top = ((head + paint::row_height(36., scale)) + field) + field;
+        let want = Rect::from_min_max(pos2(span.min, top), pos2(span.max, top + field));
+        let p = want.center();
+        let bits = |r: Rect| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()];
+        let edge = |n, phase: TouchPhase| {
+            let pressed = phase == TouchPhase::Start;
+            let touch = Event::Touch { device_id: TouchDeviceId(41), id: TouchId(n), phase, pos: p, force: None };
+            let button = Event::PointerButton { pos:p, button:PointerButton::Primary, pressed, modifiers:Modifiers::NONE };
+            if pressed { vec![touch, Event::PointerMoved(p), button] } else { vec![touch, button, Event::PointerGone] }
+        };
+        struct Seen {
+            response: Option<(Rect, Rect, bool)>,
+            held: Option<(Id, Rect, u64, Option<(TouchDeviceId, TouchId)>)>,
+            focus: Option<(Rect, Place)>,
+            frame: u64,
+            fired: bool,
+            fills: Vec<Rect>,
+        }
+        let mut frame = |events, y, confirm| {
+            let mut snap = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), events, focused:true, ..Default::default() }, |ui| {
+                focus.begin(ui, None, confirm);
+                let mut rows = Rows { ui, focus: &mut focus, clip:shell.viewport, viewport:shell.viewport,
+                    span, y, scale, active:true, place:Place::Page, gap12:None,
+                    press_domain:ActivityPressDomain::Notice };
+                let fire = rows.toggle("hide-chat-previews", "Hide chat previews", false);
+                let response = ui.ctx().read_response(id).map(|r| (r.rect, r.interact_rect, r.is_pointer_button_down_on()));
+                let native = ui.ctx().viewport(|v| v.this_pass.widgets.get(id)
+                    .filter(|w| w.visible && w.enabled).map(|w| (w.rect, w.interact_rect)));
+                snap = Some((Seen {
+                    response, held: existing_notice_press(ui), focus: rows.focus.focused(),
+                    frame: ui.ctx().cumulative_frame_nr(), fired: fire, fills: Vec::new(),
+                }, native));
+            });
+            let painted = textures.with_frame(&mut out, |_, o| o.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(shape) if shape.fill == SpPalette::GREYNEUTRAL_8 && s.clip_rect.contains_rect(shape.rect) => Some(shape.rect),
+                _ => None,
+            }).collect::<Vec<_>>());
+            let (mut seen, native) = snap.unwrap();
+            assert_eq!(native, seen.response.map(|(r, hit, _)| (r, hit)),
+                "read this pass's registration, including after a one-ULP move");
+            seen.fills = painted;
+            seen
+        };
+        let armed = |d: &Seen, finger| {
+            let (key, bounds, serial, contact) = d.held.expect("a new native touch owns the toggle");
+            assert_eq!((key, serial, contact), (id, d.frame, Some((TouchDeviceId(41), TouchId(finger)))));
+            assert!(!d.fired, "down alone must not activate");
+            bounds
+        };
+        frame(vec![], top, false); // Register before egui resolves the next raw edge.
+        let live = frame(vec![], top, false);
+        let (widget, interact, _) = live.response.expect("native widget");
+        let (logical, place) = live.focus.expect("focused row");
+        let down = frame(edge(2, TouchPhase::Start), top, false);
+        let held = armed(&down, 2);
+        eprintln!("M42C widget={:08x?} interact={:08x?} focus={:08x?} layout={:08x?} held={:08x?}",
+            bits(widget), bits(interact), bits(logical), bits(want), bits(held));
+        assert!(live.fills.contains(&want), "the real fill covers the complete layout row");
+        assert_eq!(held, widget, "the next press must exactly match the preceding native hit");
+        assert_eq!((widget, interact, logical, place), (want, want, want, Place::Page));
+        assert_eq!(down.response, Some((want, want, true)));
+        assert!(frame(edge(2, TouchPhase::End), top, false).fired);
+
+        for (finger, end_id, phase, end_y, reason) in [
+            (3, 4, TouchPhase::End, top, "different finger"),
+            (5, 5, TouchPhase::End, f32::from_bits(top.to_bits() + 1), "one-ULP move"),
+            (6, 6, TouchPhase::Cancel, top, "native cancellation"),
+        ] {
+            frame(vec![], top, false);
+            assert_eq!(armed(&frame(edge(finger, TouchPhase::Start), top, false), finger), want);
+            let end = frame(edge(end_id, phase), end_y, false);
+            assert!(!end.fired && end.held.is_none(), "{reason} must retire the armed receipt");
+        }
+        frame(vec![], top, false);
+        assert!(frame(vec![], top, true).fired, "a fresh controller confirm still works");
+    }
+
+    #[test]
     fn w52_lobby_wrapped_confirmation_real_geometry_and_fresh_pointer() {
         use egui::{Event,Modifiers,PointerButton};
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1000.0,750.0));
@@ -2685,6 +2808,7 @@ mod tests {
 
     fn fixture() -> NotificationsModel {
         NotificationsModel {
+            friend_request_routes: Default::default(),
             invite_alias_slots: Default::default(),
             owner_epoch: Some((1, 1)), refresh: 1,
             unread: 1,
@@ -2707,6 +2831,31 @@ mod tests {
             }],
             service_available: true,
         }
+    }
+
+    #[test]
+    fn m41z_friend_request_route_only_retires_contact_not_layout() {
+        use FriendRequestRouteWitness as Route;
+        let mut model = fixture();
+        model.items[0].is_chat = false;
+        model.items[0].read = true;
+        model.items[0].time = 100;
+        let index = model.items[0].index;
+        model.friend_request_routes.insert(index, Route::Invites);
+        let stamp = |m: &NotificationsModel| NoticeRoster::from_model(m, &[(Some(1), &m.items[0])]);
+        let previous = VisibleNoticeRoster { roster: stamp(&model), preferences_open: true, retired_frame: None };
+        assert_eq!(notice_roster_transition(Some(&previous), &stamp(&model), true, 3), (false, false));
+        model.items[0].age_label = "another synthetic age".into();
+        model.items[0].preview_text = "another synthetic label".into();
+        assert_eq!(notice_roster_transition(Some(&previous), &stamp(&model), true, 3), (false, false));
+        model.friend_request_routes.insert(index, Route::Profile(75));
+        let replaced = stamp(&model);
+        assert_eq!(notice_roster_transition(Some(&previous), &replaced, true, 3), (true, false));
+        let retired = VisibleNoticeRoster { roster: replaced.clone(), preferences_open: true, retired_frame: Some(3) };
+        assert_eq!(notice_roster_transition(Some(&retired), &replaced, true, 3), (true, false));
+        assert_eq!(notice_roster_transition(Some(&retired), &replaced, true, 4), (false, false));
+        model.friend_request_routes.insert(index, Route::Unavailable);
+        assert_eq!(notice_roster_transition(Some(&retired), &stamp(&model), true, 4), (true, false));
     }
 
     fn has_text(shape: &Shape, expected: &str) -> bool {

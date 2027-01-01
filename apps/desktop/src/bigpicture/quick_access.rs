@@ -20865,6 +20865,26 @@ fn m24k_notification_return_uses_current_slot_without_reusing_old_scale_or_anoth
     assert_eq!(expired.scroll, 0.0);
 }
 
+/// Mirror the existing shell kind-5 destination classification for continuity
+/// only. Both callers have already resolved a current inbox row/slot; this
+/// witness cannot authorize navigation or a read, which still use the host.
+fn qam_friend_request_route_witness(
+    state: &client::State, notice: &model::Notification,
+) -> Option<super::steam_ui::qam::activity::FriendRequestRouteWitness> {
+    use super::steam_ui::qam::activity::FriendRequestRouteWitness as Route;
+    if notice.kind != 5 { return None; }
+    let demo = state.account == "demo" && state.phase == client::state::Phase::LoggedIn
+        && state.notifications.is_some();
+    if state.steam_id == 0 || !(state.notification_live() || demo) {
+        return Some(Route::Unavailable);
+    }
+    let profile = notice.from.filter(|&id| id != 0 && id != state.steam_id && notice.id != 0
+        && state.notifications.as_ref().is_some_and(|inbox| inbox.items.iter().any(|row|
+            row.id == notice.id && row.kind == 5 && row.from == Some(id) && row.time == notice.time))
+        && matches!(state.friends.get(&id), Some(model::Relationship::Friend)));
+    Some(profile.map_or(Route::Invites, Route::Profile))
+}
+
 fn steam_notification_rows(
     rows: &mut DrawerRows<'_>,
     bp: &mut BigPicture,
@@ -20964,6 +20984,8 @@ fn steam_notification_rows_with_policy(
                 read: notice.read,
             }
         }).collect(),
+        friend_request_routes: window.rows().filter_map(|(index, notice)|
+            qam_friend_request_route_witness(state, notice).map(|route| (index, route))).collect(),
         invite_alias_slots,
         service_available: data.is_some(),
     };
@@ -21122,7 +21144,9 @@ fn steam_notification_rows_with_policy(
             };
             let route = invite_index.resolve(notice, &incoming);
             if model.items.iter().find(|row| (row.id, row.index) == (id, index))
-                .is_none_or(|row| row.invite_identity != route.identity()) {
+                .is_none_or(|row| row.invite_identity != route.identity())
+                || model.friend_request_routes.get(&index).copied()
+                    != qam_friend_request_route_witness(&f.app.state, notice) {
                 return false;
             }
             let navigated = match route {
@@ -21393,7 +21417,11 @@ pub(in crate::bigpicture) mod m41n_notice {
             let down = self.frame(None, edge(p, touch, true));
             down.quiet(false);
             let d = down.live();
-            assert_eq!(d.held, Some((hide(), rect, d.frame, Some((TouchDeviceId(41), TouchId(touch))))));
+            let bits = |r: Rect| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()];
+            assert_eq!(d.held, Some((hide(), rect, d.frame, Some((TouchDeviceId(41), TouchId(touch))))),
+                "exact hide geometry only; frame={} previous={:08x?} current_response={:08x?} current_interact={:08x?} held={:08x?}",
+                d.frame, bits(rect), d.hits[1].map(|h| bits(h.rect)), d.hits[1].map(|h| bits(h.intersect)),
+                d.held.map(|p| bits(p.1)));
             let accepted = self.frame(None, edge(p, touch, false));
             accepted.quiet(true);
             assert_eq!(accepted.settings, live.settings, "only the selected preference can change");
@@ -21414,6 +21442,111 @@ pub(in crate::bigpicture) mod m41n_notice {
             accepted
         }
     }
+    pub(super) fn run_friend_request_route() {
+        use super::super::steam_ui::qam::activity::FriendRequestRouteWitness as Route;
+        const PERSON: u64 = 76561197960265807;
+        // The same real Notifications drawer and one FrameTextures per case.
+        // A separate pending case proves that unchanged destinations still open.
+        for (scale, changed) in [(1.0, false), (1.0, true), (1.25, false), (1.25, true)] {
+            let mut r = Rig::new(scale, false);
+            r.app.state.apply(&client::Event::Personas(vec![model::Persona {
+                steam_id: PERSON, name: "M41N ordinary".into(), ..Default::default()
+            }]));
+            r.app.state.apply(&client::Event::Friends(vec![(PERSON, model::Relationship::RequestRecipient)]));
+            r.app.state.apply(&client::Event::NotificationSnapshot { owner: 7, login_epoch: 2, refresh: 2,
+                ticket: Arc::downgrade(&r.ticket), data: model::Notifications {
+                    items: vec![
+                        model::Notification { id: ORIGINAL, kind: 5, time: 1_767_225_600,
+                            from: Some(PERSON), read: true, ..Default::default() },
+                        model::Notification { id: 41003, kind: 13, time: 1_767_225_599,
+                            read: true, from: Some(76561197960265730),
+                            text: Some("M41N private".into()), ..Default::default() },
+                    ], ..Default::default()
+                } });
+            let source = |r: &Rig| {
+                let n = &r.app.state.notifications.as_ref().unwrap().items[0];
+                assert_eq!((n.id, n.kind, n.from, n.read), (ORIGINAL, 5, Some(PERSON), true));
+                assert!(r.app.state.notification_live());
+                (r.app.state.steam_id, r.app.state.launch_epoch, r.app.state.notification_refresh,
+                    n.id, n.kind, n.from, n.time, n.read)
+            };
+            let before = source(&r);
+            let age = ui::ago(before.6);
+            let route = |r: &Rig| qam_friend_request_route_witness(&r.app.state,
+                &r.app.state.notifications.as_ref().unwrap().items[0]);
+            assert_eq!(route(&r), Some(Route::Invites));
+            let stable = r.warm();
+            let hidden = r.fresh_hide(&stable, 71);
+            // Real recovery via the very same toggle, not a direct flag write.
+            let restore_rect = hidden.exact_hit(1);
+            let down = r.frame(None, edge(restore_rect.center(), 72, true));
+            down.quiet(true);
+            let d = down.live();
+            assert_eq!(d.held, Some((hide(), restore_rect, d.frame, Some((TouchDeviceId(41), TouchId(72))))));
+            let restored = r.frame(None, edge(restore_rect.center(), 72, false));
+            restored.quiet(false);
+            assert_eq!(restored.live().action, Some(ActivityAction::ToggleHideChatPreviews));
+            assert_eq!(restored.draws.len(), 1);
+            assert_eq!(restored.settings, stable.settings);
+            // The accepted restore deliberately presents the old redacted frame
+            // once. The next real frame is the current projection.
+            let recovered = r.idle();
+            recovered.quiet(false);
+            assert!(recovered.public_label);
+            let second = r.fresh_hide(&recovered, 73);
+            assert!(r.bp.quick_access.as_ref().is_some_and(|drawer|
+                drawer.closing.is_none() && drawer.notification_preferences_open));
+            assert_eq!(before, source(&r));
+            let (rect, point) = r.hold(&second, 74);
+            if changed {
+                // No NotificationSnapshot, time, ID, slot, preview policy or
+                // drawer visit changes; only the real relationship event.
+                r.app.state.apply(&client::Event::Friends(vec![(PERSON, model::Relationship::Friend)]));
+                assert_eq!(r.app.state.friends.get(&PERSON), Some(&model::Relationship::Friend));
+                assert_eq!(before, source(&r));
+                assert_eq!(ui::ago(before.6), age);
+                assert_eq!(route(&r), Some(Route::Profile(PERSON)));
+                let stale = r.frame(None, edge(point, 74, false));
+                stale.quiet(true);
+                assert_eq!((stale.live().action, stale.live().held), (None, None));
+                assert_eq!(stale.exact_hit(0), rect, "same full card, not a clipped/missing negative");
+                assert!(stale.public_label);
+                let (fresh_rect, fresh) = r.hold(&stale, 75);
+                assert_eq!(fresh_rect, rect);
+                let opened = r.frame(None, edge(fresh, 75, false));
+                assert_eq!(opened.live().action, Some(ActivityAction::OpenNotification { id: ORIGINAL, index: 0 }));
+                assert!(matches!(opened.actions.as_slice(), [Action::Navigate { page, arg: Some(arg) }]
+                    if page == "profile" && arg == &PERSON.to_string()));
+                assert_eq!(opened.commands, 0, "already-read notification must not issue a new read");
+                assert!(opened.flag);
+            } else {
+                assert_eq!(route(&r), Some(Route::Invites));
+                let opened = r.frame(None, edge(point, 74, false));
+                assert_eq!(opened.live().action, Some(ActivityAction::OpenNotification { id: ORIGINAL, index: 0 }));
+                assert!(matches!(opened.actions.as_slice(), [Action::Navigate { page, arg: Some(arg) }]
+                    if page == "community" && arg == "invites"));
+                assert_eq!(opened.commands, 0);
+                assert!(opened.flag);
+            }
+            let consumed = r.idle();
+            consumed.quiet(true);
+            assert!(consumed.draws.iter().all(|d| d.action.is_none() && d.held.is_none()),
+                "a consumed contact cannot replay a route");
+            // The actual drawer has closed for the accepted destination. Open
+            // a new visit, then Back; neither the new paint nor the old release
+            // is permission to navigate/read again.
+            assert!(r.bp.quick_access.is_none());
+            r.open();
+            r.idle().quiet(true);
+            let returned = r.idle();
+            returned.quiet(true);
+            assert_eq!(returned.exact_hit(0), rect);
+            assert_eq!(returned.live().held, None);
+            r.frame(Some(Press::B), edge(point, if changed { 75 } else { 74 }, false)).quiet(true);
+            r.idle().quiet(true);
+        }
+    }
+
     pub(super) fn run() {
         // Each positive sequence owns its own real drawer. Never repair a missing hit by seeding Focus.
         for (controller, scale) in [(false, 1.0), (true, 1.25)] {
@@ -21505,6 +21638,16 @@ fn m41n_native_notice_accepted_repaint_and_independent_next_inputs() {
     println!("W53_QAM_PAINTER_OK:{NAME}");
 }
 
+
+#[test]
+fn m41z_native_notice_same_refresh_friend_route_retires_old_release() {
+    const NAME: &str = "m41z_native_notice_same_refresh_friend_route_retires_old_release";
+    if !qam_painter_test_child(NAME) { return; }
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+    m41n_notice::run_friend_request_route();
+    println!("W53_QAM_PAINTER_OK:{NAME}");
+}
 
 #[test]
 fn w53_native_qam_hide_preview_repaints_commit_and_retires_old_contact() {

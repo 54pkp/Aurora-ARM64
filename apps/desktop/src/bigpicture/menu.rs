@@ -8133,6 +8133,103 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m41w_steam_quit_cancel_reflow_rejects_the_old_up_and_returns_once_on_fresh_click() {
+        use steam_ui::modals::{PowerModalItemAction, SpConfirmModalSpec};
+        use egui::{Event, Modifiers, PointerButton};
+        let edge = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        // Exercise both a retained hit from the old pass and a reflow that
+        // has already painted underneath a stationary held mouse.
+        for reflow_on_up in [true, false] {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            super::super::paint::set_reduced_motion_ctx(&ctx, true);
+            let mut menu = Menu::new(0.0);
+            menu.nav_sounds = false;
+            menu.open_action_view(View::Power, true);
+            let opener = menu_id("quit-client");
+            let child = View::ConfirmClient { restart: false };
+            let (title, label, icon, _) = client_confirmation(false);
+            let spec = SpConfirmModalSpec {
+                title: title.into(), body_lines: vec![], warning_callout: None,
+                cancel_id: menu_id("cancel"), cancel_label: t!("Cancel").into(),
+                confirm_id: child.confirm_id().unwrap(), confirm_icon: Some(icon),
+                confirm_label: label.into(), destructive: true,
+            };
+            let model = steam_power_model(false, &PowerStatus::default(), true, false);
+            let original = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 640.0));
+            let larger = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 800.0));
+            let mut counts = [0; 3]; // review opened, Cancel, affirmative; no dispatcher
+            let mut frame = |menu: &mut Menu, bounds, events| {
+                let mut responses = (None, None);
+                let mut selected = None;
+                let mut confirmation = None;
+                let mut outside = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(bounds), events, focused: true, ..Default::default()
+                }, |ui| {
+                    let cancelled = menu.take_frame_cancellation();
+                    let (down, up) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+                    let blocked = menu.pointer_quarantined(down, up);
+                    let active = !cancelled && !blocked;
+                    let (dir, press) = menu.take_navigation(active);
+                    menu.focus.begin_drawer(ui, dir, press, |_| false, false);
+                    if menu.view == View::Power {
+                        (selected, outside) = steam_ui::modals::draw_power_modal_for_client(ui,
+                            &mut menu.focus, &mut menu.scroll, bounds, 1.0, 1.0, 1.0, 0.0,
+                            active, &model, [true, false]);
+                        responses.0 = ui.ctx().read_response(opener);
+                    } else {
+                        let hit = steam_ui::modals::draw_confirm_modal(ui, &mut menu.focus,
+                            &mut menu.scroll, bounds, 1.0, 1.0, 0.0, active, &spec);
+                        outside = hit.dismissed_outside;
+                        confirmation = steam_confirm_intent(hit, active, true, false, client_confirmation(false).3);
+                        responses = (ui.ctx().read_response(spec.cancel_id), ui.ctx().read_response(spec.confirm_id));
+                    }
+                });
+                textures.finish(&mut out);
+                assert!(!outside, "the held mouse stays inside the dialog, not on the scrim");
+                if let Some(action) = selected {
+                    assert_eq!(action, PowerModalItemAction::QuitClient);
+                    counts[0] += 1;
+                    menu.open_action_view(child, true);
+                }
+                match confirmation {
+                    Some(MenuAction::Cancel) => { counts[1] += 1; assert!(menu.leave_to_parent()); }
+                    Some(MenuAction::ClientLifecycle(false)) => { counts[2] += 1; }
+                    None => {}
+                    _ => panic!("unexpected Steam menu intent"),
+                }
+                (responses.0, responses.1, counts)
+            };
+            frame(&mut menu, original, vec![]);
+            let quit = frame(&mut menu, original, vec![]).0.expect("real enabled Quit row").rect.center();
+            frame(&mut menu, original, vec![Event::PointerMoved(quit), edge(quit, true)]);
+            assert_eq!(frame(&mut menu, original, vec![edge(quit, false)]).2, [1, 0, 0]);
+            assert_eq!(menu.view, child);
+            frame(&mut menu, original, vec![]);
+            let initial = frame(&mut menu, original, vec![]).0.unwrap();
+            assert_eq!(initial.rect, initial.interact_rect);
+            let old = initial.rect.center();
+            let down = frame(&mut menu, original, vec![Event::PointerMoved(old), edge(old, true)]).0.unwrap();
+            assert!(down.is_pointer_button_down_on(), "the native down belongs to the old Cancel");
+            if !reflow_on_up { frame(&mut menu, larger, vec![]); }
+            let (cancel, confirm, intents) = frame(&mut menu, larger, vec![edge(old, false)]);
+            let (cancel, confirm) = (cancel.unwrap(), confirm.unwrap());
+            assert!(larger.contains_rect(cancel.rect) && cancel.rect == cancel.interact_rect);
+            assert!(!cancel.rect.contains(old) && !confirm.rect.contains(old));
+            assert_eq!(intents, [1, 0, 0], "stale up must not leave the current review or issue Quit");
+            assert_eq!(menu.view, child);
+            let fresh = cancel.rect.center();
+            frame(&mut menu, larger, vec![Event::PointerMoved(fresh), edge(fresh, true)]);
+            assert_eq!(frame(&mut menu, larger, vec![edge(fresh, false)]).2, [1, 1, 0]);
+            assert_eq!((menu.view, menu.focus.current), (View::Power, Some(opener)));
+            assert_eq!(frame(&mut menu, larger, vec![]).2, [1, 1, 0]);
+        }
+    }
+
+    #[test]
     fn closing_layer_respects_physical_pixels_and_transparency() {
         assert!(!retracted(false, 0.0, 560.0, 1.0));
         assert!(!retracted(true, 0.01, 20.0, 1.0));

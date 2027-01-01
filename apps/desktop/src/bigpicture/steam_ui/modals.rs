@@ -961,11 +961,13 @@ fn confirm_card_padding(viewport: Vec2, width: f32, scale: f32) -> Vec2 {
 }
 
 // The review text scrolls; the action row never scrolls out with it.
-fn confirm_footer(card_top: f32, card_bottom: f32, padding: f32, button_h: f32) -> (f32, f32) {
+fn confirm_footer(card_top: f32, card_bottom: f32, padding: f32, button_h: f32) -> egui::emath::Rangef {
     let height = (card_bottom - card_top).max(0.0);
     let h = button_h.min(height).max(0.0);
     let bottom = card_bottom - padding.max(0.0).min(height - h);
-    (bottom - h, h)
+    // Keep the measured trailing edge. Reconstructing it as (bottom - h) + h
+    // can land outside the card by one ULP and retire both otherwise visible actions.
+    egui::emath::Rangef::new((bottom - h).max(card_top), bottom)
 }
 
 // Preserve the full button row and a complete disclosure line. Spend the
@@ -1363,8 +1365,8 @@ fn confirm_button_rects(area: Rect, s: f32, presentation: ConfirmPresentation) -
     } * s).min(area.width() * 0.25);
     let width = ((area.width() - gap) * 0.5).max(1.0);
     [
-        Rect::from_min_size(area.min, vec2(width, area.height())),
-        Rect::from_min_size(pos2(area.left() + width + gap, area.top()), vec2(width, area.height())),
+        Rect::from_min_max(area.min, pos2(area.left() + width, area.bottom())),
+        Rect::from_min_max(pos2(area.left() + width + gap, area.top()), area.max),
     ]
 }
 
@@ -1391,13 +1393,15 @@ fn paint_cancel_confirm_pair(
 ) -> (SpConfirmOutcome, bool) {
     let [cancel_rect, confirm_rect] = confirm_button_rects(area, s, presentation);
     let live_clip = clip.intersect(ui.clip_rect());
-    let fully_visible = |rect: Rect| {
-        rect.is_positive()
-            && live_clip.contains_rect(rect)
-            && live_clip.contains_rect(modal_touch_rect(rect))
+    let fully_visible = |rect: Rect, target: Rect| {
+        rect.is_positive() && live_clip.contains_rect(rect) && live_clip.contains_rect(target)
     };
-    let interaction_clip = |rect| {
-        if !pointer_blocked && fully_visible(rect) { live_clip } else { Rect::NOTHING }
+    let cancel_target = modal_touch_rect(cancel_rect);
+    let cancel_visible = fully_visible(cancel_rect, cancel_target);
+    let confirm_target = modal_touch_rect(confirm_rect);
+    let confirm_visible = fully_visible(confirm_rect, confirm_target);
+    let interaction_clip = |visible| {
+        if !pointer_blocked && visible { live_clip } else { Rect::NOTHING }
     };
     if active {
         let painter = ui.painter();
@@ -1414,29 +1418,24 @@ fn paint_cancel_confirm_pair(
         (
             paint_uninstall_button(
                 ui, focus, live_clip, cancel_rect, cancel_id, cancel_label, false, s, text_s,
-                pointer_blocked || !fully_visible(cancel_rect),
+                pointer_blocked || !cancel_visible,
             ),
             paint_uninstall_button(
                 ui, focus, live_clip, confirm_rect, confirm_id, confirm_label, destructive, s, text_s,
-                pointer_blocked || !fully_visible(confirm_rect),
+                pointer_blocked || !confirm_visible,
             ),
         )
     } else {
         let cancel_scale = standard_action_scale(ui.painter(), cancel_rect, cancel_label, None, text_s);
         let confirm_scale = standard_action_scale(ui.painter(), confirm_rect, confirm_label, confirm_icon, text_s);
         labels_fit = cancel_scale.is_some() && confirm_scale.is_some();
-        let cancel_hit = primitives::sp_button(
-            ui,
-            focus,
-            cancel_id,
-            cancel_rect,
-            interaction_clip(cancel_rect),
-            None,
-            cancel_label,
-            SpButtonKind::Neutral,
-            None,
-            cancel_scale.unwrap_or(0.5),
-        );
+        let cancel_hit = if presentation == ConfirmPresentation::Standard {
+            primitives::sp_modal_cancel(ui, focus, cancel_id, cancel_rect, cancel_target,
+                interaction_clip(cancel_visible), cancel_label, cancel_scale.unwrap_or(0.5))
+        } else {
+            primitives::sp_button(ui, focus, cancel_id, cancel_rect, interaction_clip(cancel_visible),
+                None, cancel_label, SpButtonKind::Neutral, None, cancel_scale.unwrap_or(0.5))
+        };
         let confirm_kind = if destructive {
             SpButtonKind::Danger
         } else {
@@ -1447,7 +1446,10 @@ fn paint_cancel_confirm_pair(
             focus,
             confirm_id,
             confirm_rect,
-            interaction_clip(confirm_rect),
+            // The generic button centers its minimum hit box. At fractional scales
+            // its rounded top can cross the disclosure boundary; keep the pointer
+            // registration inside the same target the modal reserved and validated.
+            interaction_clip(confirm_visible).intersect(confirm_target),
             confirm_icon,
             confirm_label,
             confirm_kind,
@@ -1457,16 +1459,16 @@ fn paint_cancel_confirm_pair(
         (cancel_hit, confirm_hit)
     };
     focus.end(&[cancel_id], cancel_id);
-    let cancelled = active && fully_visible(cancel_rect) && cancel_hit.activated;
+    let cancelled = active && cancel_visible && cancel_hit.activated;
     // Focus still drains a blocked A on this frame, but clipped actions
     // cannot activate. The owner's direct Back route remains independent.
     let confirm_activated = active && confirm_ready && labels_fit && !cancelled
-        && fully_visible(confirm_rect) && confirm_hit.activated;
-    if !confirm_ready || !labels_fit || !fully_visible(confirm_rect) {
+        && confirm_visible && confirm_hit.activated;
+    if !confirm_ready || !labels_fit || !confirm_visible {
         focus.take_press();
     }
     let both_actions_visible = active && labels_fit && !pointer_blocked
-        && fully_visible(cancel_rect) && fully_visible(confirm_rect);
+        && cancel_visible && confirm_visible;
     (SpConfirmOutcome {
         cancel_activated: cancelled,
         confirm_activated,
@@ -2064,8 +2066,12 @@ fn draw_confirm_modal_frame(
         &mut exit_ui
     } else { ui };
     let clip = card.intersect(aperture);
-    let (button_y, visible_button_h) = confirm_footer(card.top(), card.bottom(), pad_y, btn_h);
-    let buttons = Rect::from_min_size(pos2(card.left() + pad_x, button_y), vec2(inner_w, visible_button_h));
+    let footer = confirm_footer(card.top(), card.bottom(), pad_y, btn_h);
+    let button_y = footer.min;
+    let visible_button_h = footer.span();
+    let buttons = Rect::from_min_max(
+        pos2(card.left() + pad_x, button_y), pos2(card.right() - pad_x, footer.max),
+    );
     let touch_top = if stop_information.is_some() {
         modal_touch_rect(buttons).top()
     } else {
@@ -5676,12 +5682,13 @@ mod tests {
     #[test]
     fn w34_confirm_actions_stay_in_both_logical_viewports() {
         for height in [720.0_f32, 800.0] {
-            let (y, h) = confirm_footer(24.0, height - 24.0, 30.0, 72.0);
-            assert_eq!(y + h, height - 54.0);
-            assert_eq!(h, 72.0);
-            assert!(y > 500.0);
+            let footer = confirm_footer(24.0, height - 24.0, 30.0, 72.0);
+            assert_eq!(footer.max, height - 54.0);
+            assert_eq!(footer.span(), 72.0);
+            assert!(footer.min > 500.0);
         }
-        assert_eq!(confirm_footer(10.0, 38.0, 30.0, 72.0), (10.0, 28.0));
+        let short = confirm_footer(10.0, 38.0, 30.0, 72.0);
+        assert_eq!((short.min, short.span()), (10.0, 28.0));
     }
 
     #[test]
@@ -7570,24 +7577,29 @@ mod tests {
 
     #[test]
     fn w52_compact_confirm_uses_live_clip_and_keyboard_without_cropping_actions() {
-        for scale in [0.85, 1.0, 1.15, 1.25, 1.42, 1.5] {
+        let cases = [0.85, 1.0, 1.15, 1.25, 1.42, 1.5].map(|s| (s, 0.0, 116.0));
+        // A fractional nested viewport forces the footer's inverse arithmetic
+        // to round differently. Both real actions must still be registered.
+        for (scale, inset, height_at_1x) in cases.into_iter().chain([(1.15, 31.3, 87.0)]) {
             for presentation in [ConfirmPresentation::Standard, ConfirmPresentation::Uninstall] {
                 for keyboard_at_top in [None, Some(false), Some(true)] {
                     let ctx = egui::Context::default();
                     let mut textures = crate::test_textures::FrameTextures::default();
                     crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
                     let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 450.0));
-                    let box_height = 116.0 * scale;
+                    let box_height = height_at_1x * scale;
+                    let top = screen.top() + inset;
+                    let bottom = screen.bottom() - inset;
                     let left = screen.left() + 18.0;
                     let right = screen.right() - 22.0;
                     let live = match keyboard_at_top {
                         Some(true) => Rect::from_min_max(
-                            pos2(left, screen.bottom() - box_height), pos2(right, screen.bottom()),
+                            pos2(left, bottom - box_height), pos2(right, bottom),
                         ),
-                        _ => Rect::from_min_max(pos2(left, screen.top()), pos2(right, screen.top() + box_height)),
+                        _ => Rect::from_min_max(pos2(left, top), pos2(right, top + box_height)),
                     };
                     let owner_clip = if keyboard_at_top.is_some() {
-                        Rect::from_min_max(pos2(left, screen.top()), pos2(right, screen.bottom()))
+                        Rect::from_min_max(pos2(left, top), pos2(right, bottom))
                     } else { live };
                     let keyboard = keyboard_at_top.map(|top| {
                         if top {
@@ -7606,6 +7618,7 @@ mod tests {
                     let mut scroll = Scroller::default();
                     let mut footer = None;
                     for (frame, delta) in [0.0, 20_000.0, 0.0].into_iter().enumerate() {
+                        let mut samples = Vec::new();
                         let mut out = ctx.run_ui(egui::RawInput {
                             screen_rect: Some(screen), focused: true, ..Default::default()
                         }, |ui| {
@@ -7618,18 +7631,23 @@ mod tests {
                                 ui, &mut focus, &mut scroll, screen, scale, 1.0, delta, true,
                                 &spec, presentation, Some(Id::new("synthetic reviewed copy")),
                             );
+                            samples.push((hit, focus.current, ui.ctx().read_response(spec.cancel_id),
+                                ui.ctx().read_response(spec.confirm_id)));
+                        });
+                        textures.finish(&mut out);
+                        assert!(!samples.is_empty(), "modal drawn");
+                        for (hit, current, cancel, action) in samples {
                             assert!(!hit.cancel_activated && !hit.confirm_activated);
-                            assert_eq!(focus.current, Some(spec.cancel_id));
-                            let cancel = ui.ctx().read_response(spec.cancel_id).expect("live cancel");
-                            let action = ui.ctx().read_response(spec.confirm_id).expect("live action");
+                            assert_eq!(current, Some(spec.cancel_id));
+                            let cancel = cancel.expect("live cancel");
+                            let action = action.expect("live action");
                             assert!(live.contains_rect(cancel.rect) && live.contains_rect(action.rect));
                             assert!(cancel.rect.right() <= action.rect.left());
                             assert_eq!(cancel.interact_rect, cancel.rect);
                             assert_eq!(action.interact_rect, action.rect);
                             let pair = (cancel.rect, action.rect);
                             assert_eq!(*footer.get_or_insert(pair), pair);
-                        });
-                        textures.finish(&mut out);
+                        }
                         let sought = if frame == 0 { "REVIEW DEVICE AND PATH" } else { error.as_str() };
                         let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
                             egui::Shape::Text(text) if text.galley.job.text.as_str() == sought =>
@@ -7639,7 +7657,11 @@ mod tests {
                         let bottom = text.pos.y + text.galley.size().y;
                         assert!(text.pos.y >= clip.top() - 1.0 && bottom <= clip.bottom() + 1.0,
                             "complete disclosure line at {scale}, frame {frame}");
-                        assert!(live.contains_rect(clip) && clip.bottom() <= footer.unwrap().0.top());
+                        let (cancel, action) = footer.expect("live footer");
+                        assert!(live.contains_rect(clip) && clip.bottom() <= cancel.top(),
+                            "disclosure outside owner or over Cancel: scale={scale} frame={frame} inset={inset} clip={clip:?} cancel={cancel:?}");
+                        assert!(clip.bottom() <= action.top(),
+                            "disclosure over Confirm: scale={scale} frame={frame} inset={inset} clip_bottom={} confirm_top={}", clip.bottom(), action.top());
                         assert!(!text.galley.elided);
                     }
                 }
@@ -7992,6 +8014,61 @@ mod tests {
             });
             textures.finish(&mut out);
         }
+    }
+
+    #[test]
+    fn m41w_standard_quit_cancel_requires_release_in_the_current_complete_button() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let spec = SpConfirmModalSpec {
+            title: "Quit Aurora?".into(), body_lines: vec!["Quit the client?".into()],
+            warning_callout: None, cancel_id: menu_id("cancel"), cancel_label: "Cancel".into(),
+            confirm_id: menu_id("confirm-client-quit"), confirm_icon: Some(icons::SIGN_OUT),
+            confirm_label: "Quit Aurora".into(), destructive: true,
+        };
+        let first = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 640.0));
+        let taller = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
+        let edge = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut frame = |bounds, events| {
+            let mut outcome = None;
+            let mut raw = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(bounds), events, focused: true, ..Default::default()
+            }, |ui| {
+                focus.begin_drawer(ui, None, false, |_| false, false);
+                outcome = Some(draw_confirm_modal(ui, &mut focus, &mut scroll, bounds,
+                    1.0, 1.0, 0.0, true, &spec));
+                raw = ui.ctx().read_response(spec.cancel_id).zip(ui.ctx().read_response(spec.confirm_id));
+            });
+            textures.finish(&mut out);
+            let (cancel, confirm) = raw.expect("both real Standard buttons are registered");
+            assert!(bounds.contains_rect(cancel.rect) && cancel.rect == cancel.interact_rect);
+            assert!(bounds.contains_rect(confirm.rect) && confirm.rect == confirm.interact_rect);
+            let outcome = outcome.unwrap();
+            assert!(!outcome.confirm_activated && !outcome.dismissed_outside);
+            (outcome.cancel_activated, cancel, confirm.rect)
+        };
+        frame(first, vec![]);
+        let (_, initial, _) = frame(first, vec![]);
+        let old = initial.rect.center();
+        let (cancelled, pressed, _) = frame(first, vec![Event::PointerMoved(old), edge(old, true)]);
+        assert!(!cancelled && pressed.is_pointer_button_down_on());
+        // Reflow the same open confirmation while the native mouse stays still.
+        let (cancelled, moved, confirm) = frame(taller, vec![]);
+        assert!(!cancelled && !moved.rect.contains(old) && !confirm.contains(old));
+        let (stale, _, _) = frame(taller, vec![edge(old, false)]);
+        assert!(!stale, "old up outside the current Cancel must not return to Power");
+        let fresh = moved.rect.center();
+        let (cancelled, pressed, _) = frame(taller, vec![Event::PointerMoved(fresh), edge(fresh, true)]);
+        assert!(!cancelled && pressed.is_pointer_button_down_on());
+        assert!(frame(taller, vec![edge(fresh, false)]).0, "fresh Cancel works without a dead frame");
+        assert!(!frame(taller, vec![]).0, "one press produces one Cancel");
     }
 
     #[test]
