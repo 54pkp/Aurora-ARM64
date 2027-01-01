@@ -165,27 +165,6 @@ fn paint_unfocused_tab_surface(
     }
 }
 
-// The headless source adapter uses only the painter clip.
-#[allow(dead_code, clippy::too_many_arguments)]
-pub(super) fn paint_tab_bar(
-    p: &Painter,
-    rect: Rect,
-    tabs: &[SpTabItem<'_>],
-    active_idx: usize,
-    family: GlyphFamily,
-    scale: f32,
-    addon: Option<SpTabAddon>,
-    style: SpTabStyle,
-    high_contrast: bool,
-    flanks: [SteamGlyph; 2],
-    state: impl FnMut(usize, Rect, Rect) -> TabState,
-) {
-    paint_tab_bar_in_viewport(
-        p, rect, p.clip_rect(), tabs, active_idx, family, scale, addon, style,
-        high_contrast, flanks, state,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_tab_bar_in_viewport(
     p: &Painter,
@@ -789,8 +768,8 @@ mod w37_tab_band_tests {
                 let band = Rect::from_min_size(pos2(35.0, 40.0), vec2(width, 32.0 * scale));
                 let mut hits = Vec::new();
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    paint_tab_bar(
-                        ui.painter(), band, &tabs, selected, GlyphFamily::SteamDeck, scale,
+                    paint_tab_bar_in_viewport(
+                        ui.painter(), band, ui.painter().clip_rect(), &tabs, selected, GlyphFamily::SteamDeck, scale,
                         None, SpTabStyle::Standard, false, [SteamGlyph::Lb, SteamGlyph::Rb],
                         |idx, hit, clip| {
                             assert!(hit.is_positive());
@@ -843,8 +822,8 @@ mod w37_tab_band_tests {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
                     ..Default::default() }, |ui| {
                     let painter = ui.painter().with_clip_rect(clip);
-                    paint_tab_bar(
-                        &painter, band, &tabs, active, GlyphFamily::SteamDeck, scale,
+                    paint_tab_bar_in_viewport(
+                        &painter, band, painter.clip_rect(), &tabs, active, GlyphFamily::SteamDeck, scale,
                         None, SpTabStyle::Standard, false, [SteamGlyph::Lb, SteamGlyph::Rb],
                         |i, rect, actual_clip| {
                             assert_eq!(actual_clip, band.intersect(clip));
@@ -896,7 +875,7 @@ mod w37_tab_band_tests {
                         paint_detail_tab_strip(ui.painter(),band,band,&tabs,1,GlyphFamily::SteamDeck,
                             DetailTabStyle{scale,high_contrast:false,native_rail:true},None,state);
                     } else {
-                        paint_tab_bar(ui.painter(),band,&tabs,1,GlyphFamily::SteamDeck,scale,None,
+                        paint_tab_bar_in_viewport(ui.painter(),band,ui.painter().clip_rect(),&tabs,1,GlyphFamily::SteamDeck,scale,None,
                             SpTabStyle::Standard,false,[SteamGlyph::Lb,SteamGlyph::Rb],state);
                     }
                 });
@@ -1039,7 +1018,7 @@ mod w37_tab_band_tests {
                                         scale, high_contrast: true, native_rail: true,
                                     }, None, state);
                             } else {
-                                paint_tab_bar(&p, band, &tabs, active, GlyphFamily::SteamDeck,
+                                paint_tab_bar_in_viewport(&p, band, p.clip_rect(), &tabs, active, GlyphFamily::SteamDeck,
                                     scale, None, style, true,
                                     [SteamGlyph::Lb, SteamGlyph::Rb], state);
                             }
@@ -1128,8 +1107,8 @@ mod w37_tab_band_tests {
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| {
                     let band = Rect::from_min_size(pos2(50.0, 100.0), vec2(900.0, 60.0 * scale));
-                    paint_tab_bar(
-                        ui.painter(), band, &tabs, 0, GlyphFamily::SteamDeck, scale,
+                    paint_tab_bar_in_viewport(
+                        ui.painter(), band, ui.painter().clip_rect(), &tabs, 0, GlyphFamily::SteamDeck, scale,
                         None, SpTabStyle::Library, false,
                         [SteamGlyph::Lb, SteamGlyph::Rb], |i, rect, _| {
                             if i == 0 {

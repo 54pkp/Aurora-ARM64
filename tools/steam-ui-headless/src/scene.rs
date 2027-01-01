@@ -1165,8 +1165,9 @@ fn paint_bound_library(
             unread_dot: false,
         });
         let rail = snapshot_rect(screen, canvas, [38.0, 49.5, 1277.5, 38.0]);
-        tab_band_paint::paint_tab_bar(
+        tab_band_paint::paint_tab_bar_in_viewport(
             &p.with_clip_rect(rail),
+            rail,
             rail,
             &tabs,
             2,
