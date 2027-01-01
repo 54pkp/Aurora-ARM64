@@ -5067,6 +5067,7 @@ pub(in crate::bigpicture) struct Picker {
     calibration_visit: Option<CalibrationVisit>,
     gyro_calibration: Option<crate::bigpicture::settings::LayoutGyroCalibration>,
     gyro_calibration_origin: Option<GyroEditorPaint>,
+    gyro_calibration_lease: Option<gyro_scope::CalibrationLease>,
     gyro_calibration_pose_floor: Option<std::time::Instant>,
     gyro_calibration_error: Option<String>,
     calibration_opener: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
@@ -5977,6 +5978,7 @@ impl Picker {
         if view != View::Calibration { self.calibration_visit = None; }
         if view != View::GyroCalibration {
             self.gyro_calibration_origin = None;
+            self.gyro_calibration_lease = None;
             self.gyro_calibration_pose_floor = None;
             self.gyro_calibration = None;
             self.gyro_calibration_error = None;
@@ -8983,6 +8985,9 @@ fn draw_steam_configurator_editor(
                 picker.calibration_opener = Some((Tab::Gyro,1));
                 picker.switch(View::GyroCalibration);
                 picker.gyro_calibration_origin = origin;
+                picker.gyro_calibration_lease = Some(gyro_scope::CalibrationLease::new(
+                    scope, picker.epoch, gyro_scope::calibration_stamp(f, scope.game),
+                ));
                 bp.focus.current = None;
                 bp.focus.moved = true;
                 ui.ctx().request_repaint();
@@ -14048,7 +14053,35 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             && !bp.is_surface_pin_restricted(RestrictedSurface::Settings)
             && !bp.osk_open() && !bp.pin_modal_open() && !bp.cloud_conflict.is_open()
             && !bp.activate_product.is_open();
-        if !admitted {
+        let current_stamp = || gyro_scope::calibration_stamp(f, id);
+        let exact_origin_pad = picker.gyro_calibration_origin.as_ref().and_then(|origin| {
+            let endpoint = selected_gyro_endpoint(&sampled_snapshot, picker.gyro_native_endpoint.as_ref());
+            if !native_gyro_review_current(
+                (&origin.endpoint, &origin.saved, origin.stamp),
+                (endpoint.as_ref(), Some(&saved), current_stamp()),
+                origin.visit == scope,
+            ) { return None; }
+            let mut pads = sampled_snapshot.controllers.iter().filter(|pad| pad.id == origin.endpoint.id());
+            let pad = pads.next()?;
+            (pads.next().is_none() && client::pads::native_gyro_edit_endpoint(pad).as_ref()
+                == Some(&origin.endpoint)).then_some(pad)
+        });
+        // A general connection diagnostic may have no painted scoped editor.
+        // Keep its existing explicit target proof in the backend; a native
+        // page that did capture an editor must never fall back to that path.
+        let editor_current = !client::STANDALONE_ARM || gyro_scope::CalibrationLease::retain_current(
+            &mut picker.gyro_calibration_lease, scope, epoch, current_stamp(),
+            !devices_changed && (picker.gyro_calibration_origin.is_none() || exact_origin_pad.is_some()),
+        );
+        if !editor_current { picker.gyro_calibration_pose_floor = None; }
+        let lease = picker.gyro_calibration_lease;
+        let original_endpoint = picker.gyro_calibration_origin.as_ref().map(|origin| &origin.endpoint);
+        let visit_current = || !client::STANDALONE_ARM
+            || (lease.is_some_and(|lease| lease.current(scope, epoch, current_stamp()))
+                && original_endpoint.is_none_or(|endpoint| exact_origin_pad.is_some_and(|pad| {
+                    client::pads::native_gyro_edit_endpoint(pad).as_ref() == Some(endpoint)
+                })));
+        if !admitted || !editor_current {
             picker.gyro_calibration = None;
             picker.gyro_calibration_error = None;
         }
@@ -14064,15 +14097,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             ui.ctx().request_repaint();
         } else if !admitted {
             note(ui, f, &mut y, t!("Available when no game is running and controller settings are unlocked."));
+        } else if !editor_current {
+            note(ui, f, &mut y, t!("The selected controller or motion source changed. Select it again."));
         } else {
             note(ui, f, &mut y, t!("Put the controller on a stable surface, then calibrate it. This applies only to the current connection."));
             if let Some(session) = picker.gyro_calibration.as_mut() {
                 // Only authorize the backend's short write/readback with the
                 // wake stamp; never request repaint or subscribe under it.
-                session.tick(ui.ctx(), |commit| match (input.as_ref(), wake) {
-                    (Some(source), Some(stamp)) => source.if_current(stamp, commit).unwrap_or(false),
-                    (None, None) => commit(),
-                    _ => false,
+                session.tick(ui.ctx(), |commit| {
+                    // Read revisions outside the wake lock; the callee also
+                    // rechecks its own exact sensor generation before writing.
+                    if !visit_current() { return false; }
+                    match (input.as_ref(), wake) {
+                        (Some(source), Some(stamp)) => source.if_current(stamp, commit).unwrap_or(false),
+                        (None, None) => commit(),
+                        _ => false,
+                    }
                 });
                 note(ui, f, &mut y, &session.message());
             }
@@ -14085,23 +14125,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 // Use the current input frame, not the Settings roster cache,
                 // to decide whether the measured offset can still be painted.
                 let current_pad = if client::STANDALONE_ARM {
-                    let stamp = (f.app.state.launch_epoch, f.app.qam_identity_epochs().0,
-                        client::preferences_revision(), client::ActionSetSummary::selection_revision(id));
-                    let endpoint = selected_gyro_endpoint(&sampled_snapshot, picker.gyro_native_endpoint.as_ref());
-                    picker.gyro_calibration_origin.as_ref().filter(|origin| {
-                        native_gyro_review_current(
-                            (&origin.endpoint, &origin.saved, origin.stamp),
-                            (endpoint.as_ref(), Some(&saved), stamp),
-                            origin.visit == scope && origin.identity["gyro_set_version"].as_u64() == Some(1)
-                                && !client::pads::gyro_source_review_pending(&origin.expected.native_axes, &origin.identity),
-                        )
-                    }).and_then(|origin| {
-                        let mut pads = sampled_snapshot.controllers.iter()
-                            .filter(|pad| pad.id == origin.endpoint.id());
-                        let pad = pads.next()?;
-                        (pads.next().is_none() && client::pads::native_gyro_edit_endpoint(pad).as_ref()
-                            == Some(&origin.endpoint)).then_some(pad)
-                    })
+                    exact_origin_pad.filter(|_| picker.gyro_calibration_origin.as_ref().is_some_and(|origin| {
+                        origin.identity["gyro_set_version"].as_u64() == Some(1)
+                            && !client::pads::gyro_source_review_pending(&origin.expected.native_axes, &origin.identity)
+                    }))
                 } else if let [pad] = sampled_snapshot.controllers.as_slice() {
                     Some(pad)
                 } else {
@@ -14162,7 +14189,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             _ => false,
                         };
                         // Opening the passive reader never mutates a device.
-                        let selected = current.then(|| LayoutGyroCalibration::start(&choice, ui.ctx()));
+                        let selected = (current && visit_current())
+                            .then(|| LayoutGyroCalibration::start(&choice, ui.ctx()));
                         match selected {
                             Some(Ok(session)) => {
                                 picker.gyro_calibration = Some(session);
@@ -14190,10 +14218,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             && ui.is_rect_visible(clear_rect) && !ui.ctx().will_discard()
                             && super::super::handoff::focused(ui.ctx())
                         {
-                            let result = choice.clear_bias(readback, |commit| match (input.as_ref(), wake) {
-                                (Some(source), Some(stamp)) => source.if_current(stamp, commit).unwrap_or(false),
-                                (None, None) => commit(),
-                                _ => false,
+                            let result = choice.clear_bias(readback, |commit| {
+                                if !visit_current() { return false; }
+                                match (input.as_ref(), wake) {
+                                    (Some(source), Some(stamp)) => source.if_current(stamp, commit).unwrap_or(false),
+                                    (None, None) => commit(),
+                                    _ => false,
+                                }
                             });
                             match result {
                                 Ok(()) => {
@@ -22311,13 +22342,17 @@ mod ui_w14_calibration_route_tests {
 
     #[test]
     fn ui_w14_gyro_calibration_back_returns_to_its_exact_editor_row() {
+        let visit = Visit { owner: 7, game: 42, opened: 1 };
         let mut picker = Picker { view: View::GyroCalibration, calibration_opener: Some((Tab::Gyro, 1)),
-            steam_nav_tab: Some(Tab::Joysticks), gyro_calibration_error: Some("retired".into()), ..Picker::default() };
+            steam_nav_tab: Some(Tab::Joysticks), gyro_calibration_error: Some("retired".into()),
+            gyro_calibration_lease: Some(gyro_scope::CalibrationLease::new(visit, 0, (1, 2, 3, 4))),
+            ..Picker::default() };
         assert!(picker.back());
         assert!(picker.view == View::Browse);
         assert_eq!(picker.steam_nav_tab, Some(Tab::Gyro));
         assert_eq!(picker.calibration_restore, Some((Tab::Gyro, 1)));
         assert!(picker.gyro_calibration_error.is_none());
+        assert!(picker.gyro_calibration_lease.is_none());
         assert!(!picker.return_to_entry);
     }
 }
