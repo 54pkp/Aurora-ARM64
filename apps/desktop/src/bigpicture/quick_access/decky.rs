@@ -1054,15 +1054,17 @@ impl Panel {
                 if retain_picker_on_failure(
                     self.picker_principal, self.picker_install.as_ref(), aux.picker_install.as_ref(), failure,
                 ) && let Some(old) = &mut self.snapshot {
-                    // Keep exact order, hidden/disabled decisions and row IDs.
-                    // Local scan diagnostics are fresh; new rows are not.
+                    // Keep original order and hidden/disabled decisions for
+                    // surviving rows. Fresh disk evidence can retire a stale
+                    // row, but never admit a new or replacement row.
                     let mut local = std::mem::take(&mut old.local);
+                    let changed = local.prune_stale_picker_rows(&snapshot.local);
                     local.loader_installed = snapshot.local.loader_installed;
                     local.unreadable = snapshot.local.unreadable;
                     local.truncated |= snapshot.local.truncated;
                     withdraw_loaded_state(&mut local);
                     snapshot.local = local;
-                    false
+                    changed
                 } else {
                     self.picker_install = None;
                     // The explicitly isolated synthetic probe keeps its
@@ -7478,6 +7480,56 @@ mod tests {
         assert!(send_picker_fixture(&mut panel, back, Some(root)));
         panel.navigate(Navigation::OpenPlugin((&z).into()), &mut section);
         assert!(panel.detail.is_some());
+    }
+
+    #[tokio::test]
+    async fn m43f_picker_failed_refresh_retires_removed_replaced_and_ambiguous_rows() {
+        let root = scoped_picker_root(11, 22);
+        let mut panel = Panel::default();
+        panel.sync_picker_principal(scoped_picker_principal());
+        let keep = loaded_plugin("Zulu");
+        let gone = loaded_plugin("Gone");
+        let old_twin = loaded_plugin("Twin");
+        let ambiguous = loaded_plugin("Duplicate");
+        let mut disabled = loaded_plugin("Alpha");
+        disabled.status = Status::Disabled;
+        let original = Inventory {
+            plugins: vec![keep.clone(), gone.clone(), old_twin.clone(), ambiguous.clone(), disabled.clone()],
+            hidden_count: 1,
+            ..Default::default()
+        };
+        let anchor = PickerFocusAnchor::Manifest((&gone).into());
+        assert!(send_picker_fixture(&mut panel, Snapshot { local: original, runtime: Ok(()) }, Some(root.clone())));
+
+        let readback = Inventory {
+            plugins: vec![disabled.clone(), Plugin { version: Some("2.0".into()), ..old_twin },
+                          loaded_plugin("New"), keep.clone()],
+            ambiguous_names: [ambiguous.name].into_iter().collect(),
+            unreadable: 2,
+            ..Default::default()
+        };
+        assert!(send_picker_fixture(&mut panel, Snapshot {
+            local: readback,
+            runtime: Err(Failure::Timeout),
+        }, Some(root.clone())));
+        let retained = &panel.snapshot.as_ref().unwrap().local;
+        assert_eq!(retained.plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Zulu", "Gone", "Alpha"]);
+        assert_eq!(retained.hidden_count, 1);
+        assert_eq!(retained.plugins[2].status, Status::Disabled);
+        assert!(retained.plugins.iter().all(|p| p.loaded_version.is_none() && !ready(p)));
+
+        // Only a complete successful disk enumeration proves absence.
+        assert!(send_picker_fixture(&mut panel, Snapshot {
+            local: Inventory { plugins: vec![disabled, keep], ..Default::default() },
+            runtime: Err(Failure::Timeout),
+        }, Some(root)));
+        let retained = &panel.snapshot.as_ref().unwrap().local;
+        assert_eq!(retained.plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Zulu", "Alpha"]);
+        assert_eq!(anchor.target(Some(retained), false), qa_id("decky-refresh"));
+        assert!(panel.picker_activation_blocked(22, true));
+        let mut section = SectionState::default();
+        panel.navigate(Navigation::OpenPlugin((&gone).into()), &mut section);
+        assert!(panel.detail.is_none());
     }
 
     #[tokio::test]

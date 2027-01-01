@@ -40,6 +40,9 @@ pub(super) struct Inventory {
     pub plugins: Vec<Plugin>,
     // Display only. Never use a manifest's author for identity or permissions.
     pub(super) authors: std::collections::HashMap<String, String>,
+    // Positively observed ambiguous names can be retired even if another
+    // directory failed to read. A generic read failure cannot prove absence.
+    pub(super) ambiguous_names: std::collections::HashSet<String>,
     pub hidden_count: usize,
     pub unreadable: usize,
     pub truncated: bool,
@@ -292,6 +295,7 @@ impl Inventory {
                 Entry::Vacant(e) => { e.insert(Some((plugin, author))); }
                 Entry::Occupied(mut e) => {
                     result.unreadable += 1 + usize::from(e.get().is_some());
+                    result.ambiguous_names.insert(e.key().clone());
                     e.insert(None);
                 }
             }
@@ -304,6 +308,40 @@ impl Inventory {
             result.plugins.push(plugin);
         }
         result
+    }
+
+    // A same-root Loader refresh failure may retain previously verified rows
+    // as read-only. The disk scan can only retire old rows, never admit a
+    // new row, replace its identity, reorder it, or certify its runtime status.
+    pub(super) fn prune_stale_picker_rows(&mut self, observed: &Self) -> bool {
+        if observed.unavailable || observed.truncated {
+            return false;
+        }
+        let mut retired = Vec::new();
+        self.plugins.retain(|old| {
+            let mut matches = observed.plugins.iter().filter(|p| p.name == old.name);
+            let current = matches.next();
+            let stale = observed.ambiguous_names.contains(&old.name)
+                || matches.next().is_some()
+                || match current {
+                    Some(current) => {
+                        // A bad/missing package.json produces no version.
+                        // That is not affirmative evidence of replacement.
+                        current.api_version != old.api_version
+                            || current.root != old.root
+                            || (current.version.is_some() && current.version != old.version)
+                    }
+                    None => observed.unreadable == 0,
+                };
+            if stale {
+                retired.push(old.name.clone());
+            }
+            !stale
+        });
+        for name in &retired {
+            self.authors.remove(name);
+        }
+        !retired.is_empty()
     }
 
     // This is the disk half of an opening receipt, not a Loaded status or
@@ -366,6 +404,8 @@ mod tests {
         assert_eq!(inv.plugins[0].name, "Okay");
         assert_eq!(inv.unreadable, 3);
         assert!(!inv.authors.contains_key("Conflict"));
+        assert!(inv.ambiguous_names.contains("Conflict"));
+        assert!(!inv.ambiguous_names.contains("Okay"));
     }
 
     #[test]
@@ -423,6 +463,68 @@ mod tests {
         assert!(!list.selection_is_current(&target));
         list.plugins.remove(index);
         assert!(!list.selection_is_current(&target));
+    }
+
+    #[test]
+    fn failed_runtime_refresh_retires_only_stale_local_identities() {
+        let mk = |name: &str, version: &str| {
+            Plugin::parse(
+                format!(r#"{{"name":"{name}","api_version":1}}"#).as_bytes(),
+                Some(format!(r#"{{"version":"{version}"}}"#).as_bytes()),
+            ).unwrap()
+        };
+        let keep = mk("Zulu", "1.0");
+        let mut disabled = mk("Alpha", "1.0");
+        disabled.status = Status::Disabled;
+        let replaced = mk("Twin", "1.0");
+        let removed = mk("Removed", "1.0");
+        let ambiguous = mk("Ambiguous", "1.0");
+        let fresh = || Inventory {
+            plugins: vec![
+                disabled.clone(), mk("New", "2.0"), mk("Twin", "2.0"),
+                Plugin { version: None, ..keep.clone() },
+            ],
+            ambiguous_names: ["Ambiguous".into()].into_iter().collect(),
+            ..Default::default()
+        };
+        let old = || Inventory {
+            plugins: vec![keep.clone(), disabled.clone(), replaced.clone(), removed.clone(), ambiguous.clone()],
+            authors: [
+                ("Zulu".into(), "Keeper".into()),
+                ("Removed".into(), "Old".into()),
+                ("Ambiguous".into(), "Conflicted".into()),
+            ].into_iter().collect(),
+            hidden_count: 3,
+            ..Default::default()
+        };
+
+        // Partial directory errors do not prove removal, but the specific
+        // replacement and duplicate are positive evidence. No other rows vanish.
+        let mut retained = old();
+        assert!(retained.prune_stale_picker_rows(&Inventory { unreadable: 3, ..fresh() }));
+        assert_eq!(retained.plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["Zulu", "Alpha", "Removed"]);
+        assert_eq!(retained.plugins[1].status, Status::Disabled);
+        assert_eq!(retained.hidden_count, 3);
+        assert!(!retained.authors.contains_key("Ambiguous"));
+        assert!(retained.authors.contains_key("Zulu"));
+
+        let fully_read = Inventory {
+            plugins: vec![disabled.clone(), mk("New", "2.0"), keep.clone()],
+            ..Default::default()
+        };
+        assert!(retained.prune_stale_picker_rows(&fully_read));
+        assert_eq!(retained.plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Zulu", "Alpha"]);
+        assert!(!retained.authors.contains_key("Removed"));
+        assert!(!retained.prune_stale_picker_rows(&fully_read));
+
+        for unavailable in [true, false] {
+            let mut retained = old();
+            assert!(!retained.prune_stale_picker_rows(&Inventory {
+                unavailable, truncated: !unavailable, ..fresh()
+            }));
+            assert_eq!(retained.plugins.len(), 5);
+        }
     }
 
     #[test]
