@@ -82,6 +82,7 @@ struct Pending {
     origin: Id,
     room_members: Option<RoomMembership>,
     microphone_fault_at_open: bool,
+    direct_input_at_open: Option<DirectInputReview>,
 }
 
 impl Pending {
@@ -92,8 +93,10 @@ impl Pending {
     }
 
     fn microphone_current(&self, state: &State) -> bool {
-        !matches!(self.action, Confirm::Microphone(..)) || state.voice.call.as_ref()
-            .is_some_and(|call| microphone_fault(call) == self.microphone_fault_at_open)
+        let Confirm::Microphone(call, _) = self.action else { return true };
+        state.voice.call.as_ref().is_some_and(|c| microphone_fault(c) == self.microphone_fault_at_open)
+            && (!matches!(call.target, CallTarget::Friend(_)) || self.direct_input_at_open.as_ref()
+                .is_some_and(|review| review.current(state)))
     }
 
     fn members_current(&self, state: &State) -> bool {
@@ -859,6 +862,57 @@ pub(super) fn call_device_change_pending(state: &State, scope: VoiceCallScope, i
         })
 }
 
+// A device list does not open a stream. Conversely, once this direct call
+// has an inventory, a saved explicit ID absent (or ambiguous) in that
+// direction cannot identify the old route. A system-default preference is
+// not a device ID: accepted graph proof remains authoritative there.
+fn direct_preference_present(state: &State, call: VoiceCallScope, input: bool) -> bool {
+    if !matches!(call.target, CallTarget::Friend(_)) { return true; }
+    let settings = &state.voice_settings;
+    let Some(selected) = (if input { &settings.input } else { &settings.output }).as_deref()
+        else { return true; };
+    match (&state.voice_devices, settings.readback.inventory_revision) {
+        (None, None) => true, // never require enumeration merely to read independent graph proof
+        (Some((inputs, outputs)), Some(_)) => !selected.is_empty()
+            && (if input { inputs } else { outputs }).iter()
+                .filter(|d| d.id == selected).take(2).count() == 1,
+        _ => false, // invalidated/incomplete snapshot cannot revive a retired explicit choice
+    }
+}
+
+#[derive(Clone)]
+struct DirectInputReview {
+    selected: Option<String>,
+    inventory: Option<u64>,
+    default_inputs: Option<Vec<String>>,
+}
+
+impl DirectInputReview {
+    // Devices and Settings are separate actor events. A System default review
+    // has no explicit ID: bind it to input identities, never labels or output order.
+    fn default_inputs(state: &State) -> Option<Vec<&str>> {
+        if state.voice_settings.input.is_some() { return None; }
+        let (inputs, _) = state.voice_devices.as_ref()?;
+        let mut ids: Vec<_> = inputs.iter().map(|device| device.id.as_str()).collect();
+        ids.sort_unstable();
+        Some(ids)
+    }
+
+    fn capture(state: &State) -> Self {
+        Self { selected: state.voice_settings.input.clone(), inventory: state.voice_settings.readback.inventory_revision,
+            default_inputs: Self::default_inputs(state).map(|ids| ids.into_iter().map(str::to_owned).collect()) }
+    }
+
+    fn current(&self, state: &State) -> bool {
+        self.selected == state.voice_settings.input && self.inventory == state.voice_settings.readback.inventory_revision
+            && match (&self.default_inputs, Self::default_inputs(state)) {
+                (None, None) => true,
+                (Some(old), Some(now)) => old.iter().map(String::as_str).eq(now),
+                _ => false,
+            }
+    }
+}
+
 fn microphone_readiness(state: &State, selected: VoiceCallScope) -> Option<MicrophoneReadiness> {
     let call = state.voice.call.as_ref()?;
     if !may_grant(selected.session, session_scope(state), selected, call_scope(state), call.phase, call.muted)
@@ -872,7 +926,7 @@ fn microphone_readiness(state: &State, selected: VoiceCallScope) -> Option<Micro
     // An accepted input change revokes capture before the actor publishes its
     // pending Settings snapshot. The independent mute/capture update can lag.
     // Do not let that older capture revision arm the review during the switch.
-    if call_device_change_pending(state, selected, true) {
+    if call_device_change_pending(state, selected, true) || !direct_preference_present(state, selected, true) {
         return Some(MicrophoneReadiness::WaitingForCapture);
     }
     // State/Scope may arrive before the independent Settings event. This is
@@ -2981,6 +3035,10 @@ impl Controls {
         } else { None };
         self.pending = Some(Pending { view: self.view, session, action,
             visit: self.visit, armed_frame: self.frame, seen_frame: self.frame, origin, room_members,
+            // Re-enumeration may change even the system default without
+            // changing the capture revision. Never move the old consent.
+            direct_input_at_open: matches!(action, Confirm::Microphone(scope, _) if matches!(scope.target, CallTarget::Friend(_)))
+                .then(|| DirectInputReview::capture(state)),
             microphone_fault_at_open: matches!(action, Confirm::Microphone(..))
                 && state.voice.call.as_ref().is_some_and(microphone_fault) });
         bp.preferred = Some(confirmation_id(action, "confirm-cancel"));
@@ -3365,8 +3423,9 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, state: &State, now: f64,
 // State and Settings are separate actor events. A member activity sample
 // must not turn into an audible/capture indication while that direction's
 // exact call proof is missing, cleared or belongs to the previous room.
-// The verified route is actor-owned, not dependent on opening the device
-// picker or on the availability of an inventory row.
+// Graph proof comes from the actor, never from opening or selecting a picker
+// row. A known inventory contradiction retires an explicit direct endpoint;
+// the system default is not itself an endpoint ID.
 pub(super) fn activity_route_current(state: &State, scope: VoiceCallScope, input: bool) -> bool {
     let settings = &state.voice_settings;
     let readback = &settings.readback;
@@ -3380,7 +3439,7 @@ pub(super) fn activity_route_current(state: &State, scope: VoiceCallScope, input
     // The actor may retain the old route for rollback. A current in-flight
     // switch, even System default -> System default, is not proof that
     // this direction is active on the newly opened route.
-    if call_device_change_pending(state, scope, input) {
+    if call_device_change_pending(state, scope, input) || !direct_preference_present(state, scope, input) {
         return false;
     }
     let selected = if input { &settings.input } else { &settings.output };
@@ -7018,7 +7077,7 @@ mod tests {
         let original = scope(7, 1, 1);
         let pending = Pending { view: View::Friend(Some(9)), session: original.session,
             action: Confirm::Microphone(original, 1), visit: 5, armed_frame: 10, seen_frame: 10, origin: Id::NULL,
-            room_members: None, microphone_fault_at_open: false };
+            room_members: None, microphone_fault_at_open: false, direct_input_at_open: None };
         assert!(pending.valid(View::Friend(Some(9)), Some(original.session), 5, 11));
         assert!(pending.accept(10).is_none());
         assert!(Pending { seen_frame: 11, ..pending.clone() }.accept(11).is_some());
@@ -7034,7 +7093,7 @@ mod tests {
         let session = VoiceSessionScope { account: 7, epoch: 1 };
         let ticket = VoiceRoomTicket { session, group: 9, room: 8, lease: 10 };
         let pending = Pending { view: View::Group(9), session, action: Confirm::JoinRoom(ticket),
-            visit: 4, armed_frame: 10, seen_frame: 10, origin: Id::NULL, room_members: None, microphone_fault_at_open: false };
+            visit: 4, armed_frame: 10, seen_frame: 10, origin: Id::NULL, room_members: None, microphone_fault_at_open: false, direct_input_at_open: None };
         let fresh = VoiceRoomTicket { lease: 11, ..ticket };
         assert!(pending.valid(View::Group(9), Some(session), 4, 11));
         assert!(pending.accept(10).is_none());
@@ -7120,7 +7179,7 @@ mod tests {
         let view = View::Friend(Some(9));
         let origin = voice_id((a, "accept"));
         let dismissed = DismissedReview::Confirmation(Pending { view, session,
-            action: Confirm::Accept(a), visit: 5, armed_frame: 10, seen_frame: 11, origin, room_members: None, microphone_fault_at_open: false });
+            action: Confirm::Accept(a), visit: 5, armed_frame: 10, seen_frame: 11, origin, room_members: None, microphone_fault_at_open: false, direct_input_at_open: None });
         let mut state = State::default();
         state.link = client::Link::Online;
         state.steam_id = session.account;
@@ -7324,7 +7383,7 @@ mod tests {
         assert!(!up.permit(&fresh, true, false));
         // This is only the opening gesture. The next action is a separate review.
         let review = Pending { view, session, action: Confirm::Microphone(scope, 7), visit: 5,
-            armed_frame: 13, seen_frame: 13, origin: microphone_row_id(scope, revision), room_members: None, microphone_fault_at_open: false };
+            armed_frame: 13, seen_frame: 13, origin: microphone_row_id(scope, revision), room_members: None, microphone_fault_at_open: false, direct_input_at_open: None };
         assert!(review.accept(13).is_none());
         assert!(Pending { seen_frame: 14, ..review.clone() }.accept(14).is_some());
 
@@ -7870,6 +7929,70 @@ mod tests {
         state.voice.call.as_mut().unwrap().muted = true;
         assert_eq!(device_route_feedback(&state, session, true, &options).status,
             DeviceRouteStatus::SelectedUnverified);
+    }
+
+    #[test]
+    fn m42b_direct_hotplug_retires_mic_review_but_fresh_device_selection_is_not_a_grant() {
+        let (mut state, session, call, view) = w40_mic_state(CallTarget::Friend(9));
+        state.voice_settings.readback.capture = Some((call, 7));
+        let action = Confirm::Microphone(call, 7);
+        let original = Pending { view, session, action, visit: 1, armed_frame: 1, seen_frame: 2,
+            origin: microphone_row_id(call, Some(7)), room_members: None, microphone_fault_at_open: false,
+            direct_input_at_open: Some(DirectInputReview::capture(&state)) };
+        assert!(original.microphone_current(&state));
+        let mut devices = state.voice_devices.clone().unwrap();
+        devices.0 = vec![AudioDevice { id: "new".into(), name: "Same name".into() }];
+        state.apply(&client::Event::Voice(model::voice::VoiceEvent::Devices { inputs: devices.0, outputs: devices.1 }));
+        let mut updated = state.voice_settings.clone();
+        updated.readback.inventory_revision = Some(6);
+        updated.readback.revision = 6;
+        state.apply(&client::Event::Voice(model::voice::VoiceEvent::Settings(updated)));
+        assert!(!original.microphone_current(&state));
+        assert!(!confirm_allowed(&state, action, |_| false));
+        // Back dismisses the retired review once, without a route command. Restored
+        // focus is not a second click, and selecting a replacement is not consent.
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::Voice(session, VoiceRoute::Friends(Some(9))));
+        let visit = bp.page_focus_epoch;
+        let mut textures = FrameTextures::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let frame = ui.ctx().cumulative_frame_nr();
+            let retired = Pending { visit, armed_frame: frame, seen_frame: frame, ..original.clone() };
+            ui.ctx().data_mut(|d| d.insert_temp(voice_id("confirmation"), retired));
+            assert!(cancel_pending(&mut bp, ui.ctx(), session, visit));
+            assert!(!cancel_pending(&mut bp, ui.ctx(), session, visit));
+            assert!(ui.ctx().data(|d| d.get_temp::<Pending>(voice_id("confirmation"))).is_none());
+            assert_eq!(bp.focus.current, Some(original.origin));
+            assert!(!bp.focus.controller_press_on(original.origin));
+        });
+        textures.finish(&mut out);
+        assert!(state.voice.call.as_ref().unwrap().muted);
+        let select = |id: Option<&str>, inventory| Intent::Device {
+            input: true, selected: id.map(str::to_owned), inventory, call: Some(call),
+        };
+        assert!(route(&state, session, select(Some("new"), 5), |_| false).is_none());
+        assert!(route(&state, session, select(Some("a"), 6), |_| false).is_none());
+        for choice in [Some("new"), None] {
+            assert!(matches!(route(&state, session, select(choice, 6), |_| false),
+                Some(Command::VoiceSessionScoped(_, VoiceOp::ChangeSettings {
+                    change: VoiceSettingsChange::Input(id), ..
+                })) if id.as_deref() == choice));
+        }
+        state.voice_settings.input = None;
+        let reviewed_default = Pending { direct_input_at_open: Some(DirectInputReview::capture(&state)), ..original };
+        assert!(reviewed_default.microphone_current(&state));
+        // Devices can arrive before the new Settings revision. Same label and
+        // literal default do not transfer consent to the replacement.
+        state.apply(&client::Event::Voice(model::voice::VoiceEvent::Devices {
+            inputs: vec![AudioDevice { id: "different".into(), name: "Same name".into() }], outputs: vec![],
+        }));
+        assert!(!reviewed_default.microphone_current(&state));
+        let fresh_default = Pending { direct_input_at_open: Some(DirectInputReview::capture(&state)), ..reviewed_default };
+        assert!(fresh_default.microphone_current(&state));
+        state.voice_settings.readback.inventory_revision = Some(7);
+        assert!(!fresh_default.microphone_current(&state));
+        assert!(state.voice.call.as_ref().unwrap().muted);
     }
 
     #[test]
@@ -9388,7 +9511,7 @@ mod tests {
         let ticket = VoiceRoomTicket { session, group: 22, room: 8, lease: 4 };
         let action = Confirm::JoinRoom(ticket);
         let pending = Pending { view, session, action, visit: 8, armed_frame: 9, seen_frame: 10,
-            origin: voice_id((ticket, "room")), room_members: None, microphone_fault_at_open: false };
+            origin: voice_id((ticket, "room")), room_members: None, microphone_fault_at_open: false, direct_input_at_open: None };
         let page = Page::Voice(session, VoiceRoute::Group(22));
         assert_eq!(View::from_voice_page(page, session), Some(view));
         assert_eq!(View::from_voice_page(Page::Voice(session, VoiceRoute::Friends(Some(9))),
@@ -9427,7 +9550,7 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let frame = ui.ctx().cumulative_frame_nr();
             let pending = Pending { view, session, action, visit, armed_frame: frame, seen_frame: frame,
-                origin, room_members: None, microphone_fault_at_open: false };
+                origin, room_members: None, microphone_fault_at_open: false, direct_input_at_open: None };
             ui.ctx().data_mut(|d| d.insert_temp(voice_id("confirmation"), pending));
             bp.focus.current = Some(confirmation_id(action, "confirm-cancel"));
             assert!(cancel_pending(&mut bp, ui.ctx(), session, visit));
@@ -9554,7 +9677,8 @@ mod tests {
                     let old_row = microphone_row_id(scope, Some(7));
                     let pending_row = microphone_row_id(scope, None);
                     let review = Pending { view, session, action, visit: place.visit, origin: old_row,
-                        armed_frame: 9, seen_frame: 9, room_members: None, microphone_fault_at_open: false };
+                        armed_frame: 9, seen_frame: 9, room_members: None, microphone_fault_at_open: false,
+                        direct_input_at_open: Some(DirectInputReview::capture(&state)) };
                     let apply = confirmation_id(action, "confirm-apply");
                     assert!(review.microphone_current(&state));
                     state.voice.call.as_mut().unwrap().mic_problem = Some("synthetic fault".into());
@@ -9874,7 +9998,7 @@ mod tests {
         roster(&mut state, vec![55, 44, 0, 44]);
         let pending = Pending { view: place.view, session, visit: place.visit, action: Confirm::JoinRoom(ticket),
             origin: room_row_id(Some(session), 22, 8, Some(ticket)), armed_frame: place.frame - 1,
-            seen_frame: place.frame, room_members: RoomMembership::read(&state, ticket), microphone_fault_at_open: false };
+            seen_frame: place.frame, room_members: RoomMembership::read(&state, ticket), microphone_fault_at_open: false, direct_input_at_open: None };
         let intent = || pending.accept(place.frame).unwrap();
         let submit = |state: &State, intent: Intent| route_visible(state, place.view, session, intent, |t| t == ticket);
         roster(&mut state, vec![44, 55]);
@@ -9981,7 +10105,7 @@ mod tests {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let frame = ui.ctx().cumulative_frame_nr();
                 let pending = Pending { session, view, visit, action, origin, armed_frame: frame, seen_frame: frame,
-                    room_members: RoomMembership::read(&state, ticket), microphone_fault_at_open: false };
+                    room_members: RoomMembership::read(&state, ticket), microphone_fault_at_open: false, direct_input_at_open: None };
                 ui.ctx().data_mut(|d| d.insert_temp(voice_id("confirmation"), pending));
                 assert!(cancel_pending(&mut bp, ui.ctx(), session, visit));
                 assert!(!cancel_pending(&mut bp, ui.ctx(), session, visit));

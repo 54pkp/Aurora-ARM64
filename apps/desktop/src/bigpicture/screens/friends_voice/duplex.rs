@@ -219,6 +219,56 @@ mod tests {
     }
 
     #[test]
+    fn m42b_direct_duplex_same_caption_replacement_never_borrows_old_graph_or_receipt() {
+        let read = sample();
+        let call = read.scope.call;
+        let mut state = friend_fixture(read);
+        state.link = client::Link::Online;
+        state.voice_settings.input = Some("mic".into());
+        state.voice_settings.output = Some("out".into());
+        state.voice_settings.output_volume = 1.0;
+        state.voice_settings.readback.inventory_revision = Some(3);
+        state.voice_settings.readback.input_device.verified_route = Some((call, "mic".into()));
+        state.voice_settings.readback.output_device.verified_route = Some((call, "out".into()));
+        let endpoint = |id: &str| AudioDevice { id: id.into(), name: "USB headset".into() };
+        let inventory = |s: &mut State, ins: &[&str], outs: &[&str]| {
+            s.apply(&client::Event::Voice(model::voice::VoiceEvent::Devices {
+                inputs: ins.iter().map(|id| endpoint(id)).collect(),
+                outputs: outs.iter().map(|id| endpoint(id)).collect(),
+            }));
+        };
+        let visible = |s: &State| observed_at(s, read.sampled_at, read.sampled_wall).is_some();
+        inventory(&mut state, &["mic"], &["out"]);
+        assert!(visible(&state) && reference_current(&state, read));
+        inventory(&mut state, &["mic"], &["new-out"]);
+        assert!(visible(&state));
+        assert!(!reference_current(&state, read));
+        inventory(&mut state, &["new-mic"], &["new-out"]);
+        let mut old = state.voice_settings.clone();
+        old.readback.input_device.receipt = Some(model::voice::VoiceSettingsReceipt {
+            ticket: VoiceSettingsTicket { session: call.session, call: Some(call), revision: 1, request: 1 },
+            change: VoiceSettingsChange::Input(Some("mic".into())), outcome: VoiceSettingsOutcome::Preference,
+        });
+        state.apply(&client::Event::Voice(model::voice::VoiceEvent::Settings(old)));
+        assert!(!visible(&state) && !reference_current(&state, read));
+        assert!(!change_allowed_at(&state, false, false, read.scope, read.sampled_at, read.sampled_wall));
+        // Explicit replacement is selectable; neither selection nor its receipt is active graph proof.
+        state.voice_settings.input = Some("new-mic".into());
+        assert!(!visible(&state));
+        state.voice_settings.readback.input_device.verified_route = Some((call, "new-mic".into()));
+        let fresh = VoiceDuplexReadback { scope: VoiceDuplexScope { stream: read.scope.stream + 1, ..read.scope }, ..read };
+        state.voice_settings.readback.duplex_stream = fresh.scope.stream;
+        state.voice_settings.readback.duplex = Some(fresh);
+        assert!(visible(&state));
+        assert!(!change_allowed_at(&state, false, false, read.scope, read.sampled_at, read.sampled_wall));
+        state.voice_settings.output = None;
+        state.voice_settings.readback.output_device.verified_route = None;
+        assert!(!reference_current(&state, fresh), "default and an input grant cannot prove playback");
+        state.voice_settings.readback.output_device.verified_route = Some((call, "new-out".into()));
+        assert!(reference_current(&state, fresh));
+    }
+
+    #[test]
     fn w52_duplex_ui_press_uses_only_same_current_capture_and_route() {
         let r = sample();
         let call = r.scope.call;
