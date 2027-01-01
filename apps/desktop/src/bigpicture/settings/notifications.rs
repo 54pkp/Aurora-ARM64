@@ -1906,6 +1906,83 @@ fn notification_game_picker_entries(state: &client::State) -> Vec<(model::AppId,
     out
 }
 
+/// The picker projects only the current licensed catalogue supplied by
+/// notification_game_picker_entries, never a second source of entitlement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NotificationGameOption {
+    Entry(String),
+    Search,
+    Cancel,
+}
+
+pub(super) fn notification_game_options(entries: &[(String, String)], query: &str)
+    -> Vec<(NotificationGameOption, String)>
+{
+    let filter = query.trim().to_lowercase();
+    let mut visible = entries.iter().filter(|(key, label)| {
+        filter.is_empty() || (key != "none" &&
+            (label.to_lowercase().contains(&filter) ||
+                key.strip_prefix("app:").is_some_and(|id| {
+                    let typed = filter.strip_prefix('#').unwrap_or(&filter);
+                    !typed.is_empty() && id == typed
+                })))
+    }).map(|(key, label)| (NotificationGameOption::Entry(key.clone()), label.clone()))
+        .collect::<Vec<_>>();
+    let search = if !filter.is_empty() && visible.is_empty() {
+        format!("{} · {}", t!("Search"), t!("No matching games"))
+    } else if !filter.is_empty() {
+        format!("{}: {}", t!("Search"), query.trim())
+    } else { t!("Search").to_owned() };
+    visible.push((NotificationGameOption::Search, search));
+    visible.push((NotificationGameOption::Cancel, t!("Cancel").to_owned()));
+    visible
+}
+
+pub(super) fn notification_game_catalogue(entries: &[(String, String)]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    entries.first().is_some_and(|(key, _)| key == "none")
+        && entries.iter().enumerate().all(|(index, (key, label))|
+            !label.is_empty() && seen.insert(key.as_str()) && (index == 0 ||
+                key.strip_prefix("app:").and_then(|id| id.parse::<model::AppId>().ok())
+                    .is_some_and(|id| id != 0 && *key == format!("app:{id}"))))
+}
+
+pub(super) fn notification_game_option_index(
+    entries: &[(String, String)], option: &NotificationGameOption,
+) -> Option<usize> {
+    let NotificationGameOption::Entry(key) = option else { return None; };
+    let mut matches = entries.iter().enumerate().filter(|(_, (candidate, _))| candidate == key);
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
+#[test]
+fn w53_notify_multi_query_exact_target_and_no_match_navigation_only() {
+    use NotificationGameOption::{Cancel, Entry, Search};
+    let old = vec![("none".into(), "Choose".into()), ("app:12".into(), "#12 · Same".into()),
+        ("app:21".into(), "#21 · Same".into()), ("app:70".into(), "Zed".into())];
+    let current = vec![old[0].clone(), old[3].clone(), old[2].clone(), old[1].clone()];
+    assert!(notification_game_catalogue(&old) && notification_game_catalogue(&current));
+    let matching = notification_game_options(&old, " SaMe ");
+    assert_eq!(matching.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+        [Entry("app:12".into()), Entry("app:21".into()), Search, Cancel]);
+    assert_eq!(notification_game_option_index(&current, &matching[0].0), Some(3));
+    let with_new = [old.clone(), vec![("app:91".into(), "#91 · Same".into())]].concat();
+    let after = notification_game_options(&with_new, "same");
+    assert_eq!(after.iter().position(|(key, _)| key == &matching[1].0), Some(1));
+    let partial = notification_game_options(&old, "#21");
+    assert_eq!(partial[0].0, Entry("app:21".into()));
+    assert_eq!(notification_game_options(&old, "unknown").into_iter().map(|(key, _)| key)
+        .collect::<Vec<_>>(), [Search, Cancel]);
+    assert_eq!(notification_game_option_index(&old, &Search), None);
+    assert_eq!(notification_game_option_index(&old, &Cancel), None);
+    assert_eq!(notification_game_option_index(&old, &Entry("app:99".into())), None);
+    let duplicate = [old.clone(), vec![old[1].clone()]].concat();
+    assert!(!notification_game_catalogue(&duplicate));
+    assert_eq!(notification_game_option_index(&duplicate, &matching[0].0), None);
+    assert_eq!(notification_game_options(&old, "").first().unwrap().0, Entry("none".into()));
+}
+
 fn notification_app_rows(
     bp: &BigPicture, frame: &Frame<'_>, ctx: &egui::Context,
     observation: Option<&notif_rules::PolicyObservation>, flags: AppFlags,

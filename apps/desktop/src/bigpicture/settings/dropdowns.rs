@@ -1510,7 +1510,136 @@ pub(super) fn picker_pointer_active(ui: &Ui) -> bool {
 }
 
 #[derive(Default)]
+struct NotificationGamePicker {
+    query: String,
+    draft: Option<NotificationGameDraft>,
+    input: crate::bigpicture::osk::OskInput,
+    revision_pending: bool,
+}
+
+struct NotificationGameDraft {
+    text: String,
+    keyboard: crate::bigpicture::osk::OskState,
+    opened: u64,
+}
+
+fn notification_game_row(origin: &ListedChoiceOrigin) -> bool {
+    (origin.section, origin.row) == (NOTIFICATIONS, Id::unique(("bp-set-row", NOTIFICATIONS, "notif-game")))
+}
+
+fn notification_game_origin(origin: &ListedChoiceOrigin) -> bool {
+    notification_game_row(origin) && origin.options.denied.is_none()
+        && super::notifications::notification_game_catalogue(&origin.options.entries)
+        && origin.options.selected.and_then(|i| origin.options.entries.get(i))
+            .is_some_and(|(_, label)| label == &origin.value)
+}
+
+fn notification_game_selected(origin: &ListedChoiceOrigin) -> Option<&str> {
+    origin.options.selected.and_then(|i| origin.options.entries.get(i))
+        .map(|(key, _)| key.as_str())
+}
+
+fn notification_game_anchor(
+    old: &[(super::notifications::NotificationGameOption, String)],
+    new: &[(super::notifications::NotificationGameOption, String)],
+    old_focus: Option<usize>, selected: Option<&str>,
+) -> Option<usize> {
+    use super::notifications::NotificationGameOption::{Entry, Search};
+    old_focus.and_then(|i| old.get(i)).and_then(|(key, _)|
+        new.iter().position(|(candidate, _)| candidate == key))
+        .or_else(|| selected.and_then(|key| new.iter().position(|(item, _)|
+            matches!(item, Entry(candidate) if candidate == key))))
+        .or_else(|| new.iter().position(|(item, _)| *item == Search))
+}
+
+#[test]
+fn w53_notify_multi_remap_retains_key_and_search_cancel_has_no_write() {
+    use super::notifications::{notification_game_options, NotificationGameOption::{Entry, Search}};
+    let ctx = egui::Context::default();
+    let origin = |entries: Vec<(String, String)>, selected| ListedChoiceOrigin {
+        section: NOTIFICATIONS, row: Id::unique(("bp-set-row", NOTIFICATIONS, "notif-game")),
+        title: "fixture".into(), value: entries[selected].1.clone(),
+        options: ChoiceOptions { entries, selected: Some(selected), denied: None },
+    };
+    let entries = vec![("none".into(), "Choose".into()), ("app:12".into(), "#12 · Same".into()),
+        ("app:21".into(), "#21 · Same".into())];
+    let old = origin(entries.clone(), 1usize);
+    let current = origin(vec![entries[0].clone(), ("app:77".into(), "Earlier".into()),
+        entries[1].clone(), entries[2].clone()], 2);
+    assert!(notification_game_origin(&old) && notification_game_origin(&current));
+    let old_view = notification_game_options(&old.options.entries, "");
+    let new_view = notification_game_options(&current.options.entries, "");
+    assert_eq!(notification_game_anchor(&old_view, &new_view, Some(2), Some("app:12")), Some(3));
+    assert_eq!(new_view[3].0, Entry("app:21".into()));
+    let no_match = notification_game_options(&current.options.entries, "nothing");
+    assert_eq!(notification_game_anchor(&new_view, &no_match, Some(3), Some("app:12")), Some(0));
+    assert_eq!(no_match[0].0, Search);
+    let mut list = ListedDropdown::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 640.0));
+    let mut turn = |origin: &ListedChoiceOrigin, open: bool, inspect: bool, list: &mut ListedDropdown| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused:true,
+            ..Default::default() }, |ui| {
+            super::super::steam_ui::settings_paint::publish_native_text_scale(ui.ctx(), 150);
+            list.route_row(ui.ctx(), origin.clone(),
+                keyed_menu_step(origin.options.entries.clone(), origin.options.selected,
+                    |_, _, _, _| panic!("search/navigation may not rewrite a policy")), open);
+            if inspect {
+                let (live, at) = list.opened.as_ref().unwrap();
+                let sheet = live.row.with(("listed-options", live.section, *at));
+                assert_eq!(list.focus.current, Some(sheet.with(3)));
+                assert!(list.notification_game.revision_pending);
+            }
+            let _ = list.draw(ui, screen, 1.0, &SettingsDropdownFrame::default(), None);
+        });
+        textures.finish(&mut out);
+        fn paint_labels(shape: &egui::Shape, clip: Rect, output: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) if text.visual_bounding_rect().intersect(clip).is_positive() =>
+                    output.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(children) => {
+                    for child in children { paint_labels(child, clip, output); }
+                }
+                _ => {}
+            }
+        }
+        let mut labels = Vec::new();
+        for shape in &out.shapes { paint_labels(&shape.shape, shape.clip_rect, &mut labels); }
+        labels
+    };
+    turn(&old, true, false, &mut list);
+    turn(&old, false, false, &mut list);
+    let (live, at) = list.opened.as_ref().unwrap();
+    list.focus.current = Some(live.row.with(("listed-options", live.section, *at)).with(2));
+    turn(&current, false, true, &mut list);
+    // The no-hit return has a real measured search and Cancel face, never
+    // a synthetic game or the old highlighted app's outgoing StepAct.
+    list.notification_game.query = "nothing".into();
+    list.notification_game_reflow(&ctx, Some(0));
+    let mut labels = Vec::new();
+    for _ in 0..3 { labels = turn(&current, false, false, &mut list); }
+    assert!(labels.iter().any(|label| label.contains(t!("No matching games"))));
+    assert!(labels.iter().any(|label| label == t!("Cancel")));
+    assert!(!labels.iter().any(|label| label.contains("#21") || label.contains("#12")));
+    assert!(list.notification_game_back(&ctx));
+    assert_eq!(list.notification_game.query, "");
+    // Exercise actual local draft cancel (no game-policy step consumed).
+    list.notification_game.query = "same".into();
+    list.notification_game.draft = Some(NotificationGameDraft { text: "nothing".into(),
+        keyboard: crate::bigpicture::osk::OskState::local_draft(), opened: ctx.cumulative_frame_nr() });
+    assert!(list.notification_game_back(&ctx));
+    assert_eq!(list.notification_game.query, "same");
+    assert!(list.notification_game.draft.is_none());
+    assert!(list.notification_game_back(&ctx));
+    assert_eq!(list.notification_game.query, "");
+    assert!(list.is_open());
+    assert_eq!(list.opened.as_ref().unwrap().0.options.selected, Some(2));
+    assert_eq!(list.close(&ctx), Some((NOTIFICATIONS, old.row)));
+}
+
+#[derive(Default)]
 pub(super) struct ListedDropdown {
+    notification_game: NotificationGamePicker,
     pub(super) opened: Option<(ListedChoiceOrigin, u64)>,
     position_visit: Option<osk_position_dropdown::PositionPrefsVisit>,
     keyboard_layout: Option<keyboard_layout_picker::LayoutDraft>,
@@ -1694,6 +1823,10 @@ impl ListedDropdown {
     pub(super) fn route_row(&mut self, ctx: &egui::Context, origin: ListedChoiceOrigin, step: StepAct, open: bool) {
         if self.wishlist_categories.is_some() { return; }
         let frame = ctx.cumulative_frame_nr();
+        if notification_game_row(&origin) && !notification_game_origin(&origin) {
+            self.retire_row(origin.section, origin.row);
+            return;
+        }
         let region=(DOWNLOADS,download_region_row_id());
         let badges=((origin.section,origin.row)==region)
             .then(||super::downloads::take_native_region_badges(&origin.options)).flatten();
@@ -1722,6 +1855,22 @@ impl ListedDropdown {
                 self.guarded_revision = Some(frame);
                 self.retire_guarded_pointer = true;
                 ctx.request_repaint();
+            } else if notification_game_origin(opened) && notification_game_origin(&origin)
+                && opened.title == origin.title
+                && notification_game_selected(opened) == notification_game_selected(&origin)
+            {
+                let opened_frame = *opened_frame;
+                let sheet = opened.row.with(("listed-options", opened.section, opened_frame));
+                let old = super::notifications::notification_game_options(
+                    &opened.options.entries, &self.notification_game.query);
+                let next = super::notifications::notification_game_options(
+                    &origin.options.entries, &self.notification_game.query);
+                let focused = old.iter().enumerate().find_map(|(i, _)|
+                    (self.focus.current == Some(sheet.with(i))).then_some(i));
+                let target = notification_game_anchor(&old, &next, focused, notification_game_selected(&origin));
+                self.opened = Some((origin, opened_frame));
+                self.fresh = Some((frame, step));
+                self.notification_game_reflow(ctx, target);
             } else if (opened.section, opened.row) == (origin.section, origin.row) {
                 // Only a proven new homonym badge may replace the visible
                 // same-request presentation, retaining the exact focused key.
@@ -1776,6 +1925,7 @@ impl ListedDropdown {
         self.guarded_revision = None;
         self.retire_guarded_pointer = false;
         self.region_revision_pending=false;
+        self.notification_game=NotificationGamePicker::default();
         self.region_locale=((origin.section,origin.row)==(DOWNLOADS,download_region_row_id()))
             .then(||i18n::language().steam_name().to_owned());
         self.resolution_more_parent = None;
@@ -1807,6 +1957,7 @@ impl ListedDropdown {
         self.fresh = None;
         self.region_locale=None;
         self.region_revision_pending=false;
+        self.notification_game=NotificationGamePicker::default();
         self.position_visit = None;
         self.reader_language_owner = None;
         self.reader_language_paint = None;
@@ -1843,6 +1994,166 @@ impl ListedDropdown {
         true
     }
 
+    fn notification_game_reflow(&mut self, ctx: &egui::Context, focus: Option<usize>) {
+        let frame = ctx.cumulative_frame_nr();
+        if let Some((origin, opened)) = self.opened.as_ref() {
+            let sheet = origin.row.with(("listed-options", origin.section, *opened));
+            self.focus = crate::bigpicture::focus::Focus::default();
+            self.focus.current = focus.map(|i| sheet.with(i));
+            self.focus.moved = self.focus.current.is_some();
+        }
+        self.notification_game.revision_pending = true;
+        self.guarded_revision = Some(frame);
+        self.geometry.retired_pointer = true;
+        self.geometry.retired_contact_frame = Some(frame);
+        self.retire_guarded_pointer = true;
+        ctx.request_repaint();
+    }
+
+    // Cancel edits without altering the accepted query. A second Back from a
+    // filtered list clears it, and only the unfiltered picker returns to Settings.
+    fn notification_game_back(&mut self, ctx: &egui::Context) -> bool {
+        let Some((origin, _)) = self.opened.as_ref() else { return false; };
+        if !notification_game_origin(origin) { return false; }
+        let editing = self.notification_game.draft.take().is_some();
+        if !editing && self.notification_game.query.is_empty() { return false; }
+        if !editing { self.notification_game.query.clear(); }
+        self.notification_game.input = Default::default();
+        let visible = super::notifications::notification_game_options(
+            &origin.options.entries, &self.notification_game.query);
+        let focus = notification_game_anchor(&[], &visible, None, notification_game_selected(origin));
+        if let Some((_, opened)) = self.opened.as_mut() { *opened = ctx.cumulative_frame_nr(); }
+        self.notification_game_reflow(ctx, focus);
+        true
+    }
+
+    fn draw_notification_game(&mut self, ui: &Ui, screen: Rect, s: f32,
+        input: &SettingsDropdownFrame) -> Option<(usize, Id, Option<(StepAct, usize)>)> {
+        use super::notifications::{notification_game_options, notification_game_option_index,
+            NotificationGameOption::{Entry, Search, Cancel}};
+        use crate::bigpicture::osk;
+        let ctx = ui.ctx();
+        let frame = ctx.cumulative_frame_nr();
+        let (origin, opened) = self.opened.as_ref()?.clone();
+        if ctx.viewport_id() != egui::ViewportId::ROOT || !ui.is_visible() {
+            return self.close(ctx).map(|(section, row)| (section, row, None));
+        }
+        let sheet = origin.row.with(("listed-options", origin.section, opened));
+        if let Some(draft) = self.notification_game.draft.as_mut() {
+            // A private local search draft never enters app policy or OS clipboard.
+            if draft.opened == frame || ctx.current_pass_index() != 0 || ctx.will_discard() {
+                ctx.request_repaint();
+                return None;
+            }
+            let nav = std::mem::take(&mut self.notification_game.input);
+            draft.keyboard.sync_target(sheet.with("search-draft"), &draft.text);
+            osk::edit_alias_physical(&mut draft.keyboard, &mut draft.text, ctx, 96);
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+            let header = Rect::from_min_max(screen.min + vec2(16.0*s, 8.0*s),
+                pos2(screen.right()-16.0*s, screen.top()+((screen.height()*0.2).min(110.0*s))));
+            if header.is_positive() {
+                let p = ui.painter().with_clip_rect(header);
+                let text = format!("{}: {}", t!("Search"), draft.text);
+                let galley = p.layout(text, w::font(20.0*s), Color32::WHITE, header.width());
+                p.galley(header.min, galley, Color32::WHITE);
+            }
+            let now = ui.input(|i| i.time);
+            let result = osk::draw_bounded_overlay(&mut draft.keyboard, &draft.text, 96,
+                ui, &ui::Theme::default(), s, screen, now, t!("Search"), nav)
+                .apply(&mut draft.keyboard, &mut draft.text, true);
+            if result.submitted || result.hide {
+                let draft = self.notification_game.draft.take().expect("current search draft");
+                if result.submitted { self.notification_game.query = draft.text.trim().to_owned(); }
+                let visible = notification_game_options(&origin.options.entries, &self.notification_game.query);
+                let focus = notification_game_anchor(&[], &visible, None, notification_game_selected(&origin));
+                if let Some((_, at)) = self.opened.as_mut() { *at = frame; }
+                self.notification_game_reflow(ctx, focus);
+            }
+            ctx.request_repaint();
+            return None;
+        }
+        let visible = notification_game_options(&origin.options.entries, &self.notification_game.query);
+        let selected = notification_game_selected(&origin).and_then(|key| visible.iter().position(|(item, _)|
+            matches!(item, Entry(candidate) if candidate == key)));
+        let names: Vec<_> = visible.iter().map(|(_, label)| label.as_str()).collect();
+        let cancel = visible.iter().position(|(item, _)| *item == Cancel);
+        let unit = option_sheet::css_unit(screen, s, ctx.pixels_per_point());
+        let pointer = picker_pointer_active(ui);
+        let (geometry_reflow, retire_pointer) = self.geometry.observe_surface(ctx, screen, s, Some(unit), pointer);
+        if !pointer { self.retire_guarded_pointer = false; }
+        let pending = self.notification_game.revision_pending;
+        let reflow = geometry_reflow || pending || self.guarded_revision == Some(frame);
+        let retired = retire_pointer || self.retire_guarded_pointer;
+        let moved = input.raw_move || input.dir.is_some();
+        let dir = input.dir.filter(|dir| !pointer && !reflow && matches!(dir, Dir::Up | Dir::Down));
+        self.focus.begin_drawer(ui, dir, input.confirm && !moved && !pointer && !reflow && !retired,
+            |_| false, false);
+        if reflow || retired {
+            self.focus.take_press();
+            self.focus.moved = self.focus.current.is_some();
+            self.focus.by_pointer = false;
+            if pointer { self.focus.suppress_drawer_pointer(); }
+        }
+        let prior = self.focus.current;
+        let shown = if pending {
+            // Same measured engine as the stable-key remapped region list.
+            // This function preserves a caller-proven remapped index, not a region-specific authority.
+            crate::bigpicture::steam_ui::gap5_picker::show_remapped_region_options(
+                ui, &mut self.focus, screen, sheet, &names, selected, unit, s, cancel)
+        } else {
+            // Same option snapshot and measured row geometry as the remap
+            // pass. Search is dispatched only to the local editor below.
+            crate::bigpicture::steam_ui::gap5_picker::show_settings_options(
+                ui, &mut self.focus, screen, sheet, &names, selected, unit, s, cancel)
+        };
+        if (moved || reflow || retired) && matches!(shown, primitives::SpDropdownOutcome::Selected(_))
+            || (pointer && (reflow || retired) && shown == primitives::SpDropdownOutcome::Cancelled)
+        {
+            self.focus.current = prior;
+            self.focus.by_pointer = false;
+            ctx.request_repaint();
+            return None;
+        }
+        if pending && shown == primitives::SpDropdownOutcome::Open && ctx.current_pass_index() == 0
+            && !ctx.will_discard() && self.focus.current.is_some()
+            && self.focus.reader_visible_focus(ctx) == self.focus.current {
+            self.notification_game.revision_pending = false;
+            self.guarded_revision = Some(frame);
+            ctx.request_repaint();
+        }
+        match shown {
+            primitives::SpDropdownOutcome::Open => None,
+            primitives::SpDropdownOutcome::Cancelled => {
+                if self.notification_game_back(ctx) { None }
+                else { self.close(ctx).map(|(section, row)| (section, row, None)) }
+            }
+            primitives::SpDropdownOutcome::Selected(index) => {
+                match visible.get(index).map(|(item, _)| item)? {
+                    Search => {
+                        self.notification_game.draft = Some(NotificationGameDraft {
+                            text: self.notification_game.query.clone(), keyboard: osk::OskState::local_draft(),
+                            opened: frame,
+                        });
+                        self.notification_game.input = Default::default();
+                        self.focus.take_press();
+                        ctx.request_repaint();
+                        None
+                    }
+                    Cancel => {
+                        if self.notification_game_back(ctx) { None }
+                        else { self.close(ctx).map(|(section, row)| (section, row, None)) }
+                    }
+                    entry @ Entry(_) => {
+                        let index = notification_game_option_index(&origin.options.entries, entry)?;
+                        let valid = Some(index) != origin.options.selected;
+                        let pick = self.fresh.take().filter(|_| valid).map(|(_, step)| (step, index));
+                        self.close(ctx).map(|(section, row)| (section, row, pick))
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn draw(
         &mut self, ui: &Ui, screen: Rect, scale: f32, input: &SettingsDropdownFrame, gap4_unit: Option<f32>,
     ) -> Option<(usize, Id, Option<(StepAct, usize)>)> {
@@ -1859,7 +2170,7 @@ impl ListedDropdown {
             return self.close(ctx).map(|(section, row)| (section, row, None));
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.back_from_resolution_more(ctx) {
+            if self.notification_game_back(ctx) || self.back_from_resolution_more(ctx) {
                 return None;
             }
             return self.close(ctx).map(|(section, row)| (section, row, None));
@@ -1867,6 +2178,12 @@ impl ListedDropdown {
         if *opened_frame == frame {
             ctx.request_repaint();
             return None; // the opening A or pointer click is never a selection
+        }
+        if notification_game_row(origin) {
+            if !notification_game_origin(origin) {
+                return self.close(ctx).map(|(section, row)| (section, row, None));
+            }
+            return self.draw_notification_game(ui, screen, s, input);
         }
         let official_sheet = option_sheet::applies(origin.section, origin.row);
         let menu = if official_sheet {
@@ -2216,6 +2533,7 @@ pub(super) fn consume_listed_back(bp: &mut BigPicture) -> bool {
         return true;
     }
     if wishlist_category_picker::cancel(bp, &ctx) { return true; }
+    if bp.settings.listed_dropdown.notification_game_back(&ctx) { return true; }
     if bp.settings.listed_dropdown.back_from_resolution_more(&ctx) {
         return true;
     }
@@ -5079,6 +5397,14 @@ pub(in crate::bigpicture) fn capture_settings_dropdown(
             consume_osk_position_back(bp);
         }
     } else {
+        if is_listed && bp.settings.listed_dropdown.notification_game.draft.is_some() {
+            let mut nav = crate::bigpicture::osk::OskInput::default();
+            for &(press, from_keys) in presses.iter() { nav.handle_press(press, from_keys); }
+            if nav.dir.is_some() { nav.confirm=false; nav.rt=false; }
+            bp.settings.listed_dropdown.notification_game.input=nav;
+            presses.clear();
+            return frame;
+        }
         // The entire batch belongs to the picker. A before Move is just as
         // ambiguous as A after Move, including Left/Right (filtered below)
         // and a vertical step that hits a boundary without moving focus.
