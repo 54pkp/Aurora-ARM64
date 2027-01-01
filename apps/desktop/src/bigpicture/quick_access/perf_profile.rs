@@ -30,7 +30,7 @@ use super::{
     DrawerRows, Frame, Step, game_name, paint, qa_button, qa_caption, qa_choice, qa_id, qa_tile,
     qa_notch_slider, qa_perf_reset, qa_steam_perf_notches, qa_steam_perf_preset, qa_toggle, stepped,
 };
-use super::super::focus::{Dir, Focus};
+use super::super::focus::{Dir, Focus, Place};
 use super::super::input::Press;
 use super::super::steam_ui::primitives::{SpDropdownOutcome, sp_dropdown_overlay_with_backdrop};
 use client::perf_profile::{
@@ -46,7 +46,7 @@ use client::perf_profile::{RuntimeEnvBaseline, load_from_path, save_to_path, tra
 use client::perf_profile::{PluginConflictKind, PluginConflictNotice};
 #[cfg(target_os = "linux")]
 use client::perf_profile::{PluginConflictSeverity, PluginOverlapInput, evaluate_plugin_overlaps, read_armada_tweaks_active};
-use egui::{Align2, Rect, pos2, vec2};
+use egui::{Align2, Id, Rect, pos2, vec2};
 use i18n::t;
 use model::AppId;
 use std::collections::BTreeMap;
@@ -6759,6 +6759,16 @@ impl Panel {
         } else {
             persisted
         };
+        if steam_skin && let Some(label) = current_hud_reader_label(
+            rows, &self.store, active_app,
+            save_session.allows_retry() && self.save_session == Some(save_session)
+                && !self.corrupt_fallback && !scope_transition,
+            &persisted,
+        ) {
+            // Metadata only: the existing reader owns opt-in, focus and actual
+            // effect dispatch. Never announce runtime application here.
+            super::offer_qam_reader(rows, qa_id("perf-profile-overlay"), &label);
+        }
         match persisted {
             ProfilePersistenceStatus::Selected => {
                 if show_advanced {
@@ -9510,6 +9520,290 @@ pub(super) fn profile_notch_slider(
     qa_notch_slider(rows, step, key, icon, label, value, count, selected, labels, None)
 }
 
+/// One actual retained QAM HUD slider paint. A prior pass, owner/profile
+/// replacement, uncovered game HUD, or saved-store value alone cannot supply it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct HudReaderPaint {
+    frame: u64,
+    pass: u64,
+    viewport: egui::ViewportId,
+    owner: Id,
+    profile: (Option<AppId>, bool, bool),
+    row: Rect,
+    field: Rect,
+    bar: Rect,
+    level: PerfOverlayLevel,
+    locale: HudLocale,
+    language: i18n::Lang,
+}
+
+fn record_hud_reader_paint(rows: &DrawerRows<'_>, row: Rect, bar: Rect, level: OverlayLevel, emitted: bool) {
+    let ctx = rows.ui.ctx();
+    let frame_number = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    let viewport = ctx.viewport_id();
+    let item = qa_id("perf-profile-overlay");
+    let track = item.with("hud-track");
+    let ui_clip = rows.ui.clip_rect();
+    let painter_clip = rows.ui.painter().clip_rect();
+    let content = ctx.content_rect();
+    let locale = HudLocale::current();
+    let language = i18n::language();
+    // A selected-stop value is metadata of the real complete painted row,
+    // not the looser decorative-bleed input rectangle or last visible thumb.
+    let visible = emitted && rows.active && rows.ui.is_visible() && rows.ui.is_enabled()
+        && rows.ui.opacity() >= 0.99 && super::super::handoff::focused(ctx)
+        && ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && row.is_finite() && row.is_positive() && bar.is_finite() && bar.is_positive()
+        && rows.clip.is_finite() && ui_clip.is_finite() && painter_clip.is_finite()
+        && rows.clip.contains_rect(row) && ui_clip.contains_rect(row) && painter_clip.contains_rect(row)
+        && content.contains_rect(row) && row.contains_rect(bar);
+    ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<super::QamPerfEditGate>(super::qam_perf_edit_key());
+        let Some(frame) = gate.current.as_mut() else { return; };
+        frame.hud_reader_paint = None;
+        if !visible || !frame.input.eligible || frame.number != frame_number
+            || frame.boundary.is_some() || !frame.viewport.is_finite()
+            || !frame.viewport.contains_rect(row) || !frame.rows.contains(&(track, bar)) {
+            return;
+        }
+        let Some(profile) = frame.profile else { return; };
+        let Some((_, field)) = frame.rows.iter().find(|(id, _)| *id == item) else { return; };
+        if !field.contains_rect(bar) { return; }
+        frame.hud_reader_paint = Some(HudReaderPaint {
+            frame: frame_number, pass, viewport, owner: frame.owner, profile, row, field: *field,
+            bar, level: PerfOverlayLevel::from_profile_level(level), locale, language,
+        });
+    });
+}
+
+fn current_hud_reader_label(
+    rows: &DrawerRows<'_>, store: &ProfileStore, app: Option<AppId>, readable: bool,
+    persisted: &ProfilePersistenceStatus,
+) -> Option<String> {
+    let ctx = rows.ui.ctx();
+    let item = qa_id("perf-profile-overlay");
+    let frame_number = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    let viewport = ctx.viewport_id();
+    if !readable || !rows.active || !rows.ui.is_visible() || !rows.ui.is_enabled()
+        || rows.ui.opacity() < 0.99 || !super::super::handoff::focused(ctx)
+        || ctx.current_pass_index() != 0 || ctx.will_discard()
+        || rows.focus.reader_visible_focus(ctx) != Some(item)
+    { return None; }
+    let proof = ctx.data(|data| {
+        let gate = data.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())?;
+        let frame = gate.current?;
+        let proof = frame.hud_reader_paint?;
+        (frame.number == frame_number && frame.input.eligible && frame.boundary.is_none()
+            && frame.owner == proof.owner && frame.profile == Some(proof.profile)
+            && proof.frame == frame_number && proof.pass == pass && proof.viewport == viewport
+            && frame.rows.contains(&(item, proof.field))
+            && frame.rows.contains(&(item.with("hud-track"), proof.bar))).then_some(proof)
+    })?;
+    let (focused, place) = rows.focus.focused()?;
+    let current = PerfOverlayLevel::from_profile_level(store.active_profile(app).overlay_level);
+    let response = ctx.read_response(item)?;
+    if place != Place::Page || focused != proof.row || !response.enabled()
+        || !response.interact_rect.is_finite() || !response.interact_rect.contains_rect(proof.row)
+        || !rows.clip.is_finite() || !rows.ui.clip_rect().is_finite()
+        || !rows.clip.contains_rect(proof.row) || !rows.ui.clip_rect().contains_rect(proof.row)
+        || fps_scope_key(store.active_scope(app)) != proof.profile.0 || current != proof.level
+        || proof.locale != HudLocale::current() || proof.language != i18n::language()
+    { return None; }
+    // Speak a bounded, public selected preference only. A store save (even a
+    // verified one) does not certify actual presentation in the covered game.
+    // Pending/failed/unverified preserve the existing truthful selected note.
+    let title = t!("Performance overlay level");
+    let label = proof.level.label(proof.locale);
+    Some(if matches!(persisted, ProfilePersistenceStatus::Verified) {
+        format!("{title}, {label}")
+    } else {
+        format!("{title}, {label}, {}", t!("Selected, not yet verified"))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn w53_hud_reader_metadata_uses_only_the_current_complete_typed_paint() {
+    use super::super::focus::{reader::{self, Effect}, Focus};
+    use super as qa;
+    let item = qa_id("perf-profile-overlay");
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || {
+            // Auto resolved100, manual100, manual high. A narrow high-scale
+            // row uses the actual localized title's measured height.
+            for (model, s) in [("auto", 1.0_f32), ("manual100", 1.0), ("manual150", 1.5)] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(560.0, 720.0));
+                let theme = ui::Theme::daylight();
+                let mut focus = Focus::default();
+                let mut store = ProfileStore::default();
+                let _ = store.update_active(None, |p| p.overlay_level = OverlayLevel::ALL[4]);
+                // mode: 0 actual paint; 1 covered; 2 no paint; 3 replaced
+                // owner/profile after paint; 4 value replaced without paint;
+                // 5 discarded + repeat; 6 unavailable owner/readback.
+                let mut run = |focus: &mut Focus, store: &mut ProfileStore, visit, mode,
+                    clip: Rect, persisted: ProfilePersistenceStatus, opt_in: bool| {
+                    let scope = reader::Scope { owner: 1, login: 2, visit, layer: reader::Layer::Qam };
+                    let owner = Id::new(("hud-reader", visit, model));
+                    let mut metadata = None;
+                    let mut rect = Rect::NOTHING;
+                    let mut effects = Vec::new();
+                    let mut changed = false;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                        focused: true, ..Default::default() }, |ui| {
+                        let ctx = ui.ctx();
+                        let pass = ctx.current_pass_index();
+                        if mode == 5 && pass == 0 { ctx.request_discard("synthetic HUD reader reflow"); }
+                        crate::bigpicture::steam_skin_switch::publish_active_skin(ctx,
+                            crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                        reader::begin(ctx, opt_in);
+                        let top = if mode == 1 { None } else { Some(scope) };
+                        reader::begin_layer(ctx, top);
+                        focus.current = Some(item);
+                        focus.begin(ui, None, false);
+                        let active = mode != 1;
+                        qa::begin_qam_perf_edits(ctx, owner, screen, qa::QamPerfEditInput {
+                            eligible: active, focus: Some(item), ..Default::default()
+                        });
+                        qa::qam_perf_edit_profile(ctx, store.active_scope(None), false, false);
+                        let mut rows = DrawerRows { ui, theme: &theme, focus, clip,
+                            span: egui::Rangef::new(110.0, 360.0), y: 80.0,
+                            s, active, place: Place::Page, open_style: true };
+                        if mode != 2 {
+                            changed |= steam_overlay_choice(&mut rows, Step { item: None, delta: 0 }, store, None);
+                        }
+                        if mode == 3 {
+                            let successor = owner.with("new-owner");
+                            qa::begin_qam_perf_edits(ctx, successor, screen, qa::QamPerfEditInput {
+                                eligible: true, focus: Some(item), ..Default::default()
+                            });
+                            qa::qam_perf_edit_profile(ctx, ProfileScope::PerGame(42), false, false);
+                        }
+                        if mode == 4 {
+                            let previous = store.active_profile(None).overlay_level;
+                            let replacement = if previous == OverlayLevel::Off { OverlayLevel::ALL[4] } else { OverlayLevel::Off };
+                            let _ = store.update_active(None, |p| p.overlay_level = replacement);
+                        }
+                        rect = rows.focus.focused().map(|(rect, _)| rect).unwrap_or(Rect::NOTHING);
+                        metadata = current_hud_reader_label(&rows, store, None, mode != 6, &persisted);
+                        if let Some(label) = metadata.as_ref() {
+                            // The genuine offer path creates only reader metadata;
+                            // no reader effect is dispatched or audio generated.
+                            qa::offer_qam_reader(&rows, item, label);
+                        }
+                        let selection = reader::select_public(ctx, top, rows.focus.current,
+                            rows.focus.reader_visible_focus(ctx));
+                        let retained = reader::end(ctx, true);
+                        effects.push(if selection == Effect::None { retained } else { selection });
+                        let _ = qa::end_qam_perf_edits(ctx);
+                    });
+                    textures.finish(&mut out);
+                    assert!(!changed, "pure metadata cannot change the store");
+                    if mode == 5 { assert_eq!(effects.len(), 2); }
+                    (metadata, effects, rect)
+                };
+                let selected = |level: OverlayLevel| format!("{}, {}", t!("Performance overlay level"), overlay_level_label(level));
+                let four = selected(OverlayLevel::ALL[4]);
+                let off = selected(OverlayLevel::Off);
+                assert_ne!(four, off);
+                let first = run(&mut focus, &mut store, 10, 0, screen, ProfilePersistenceStatus::Verified, true);
+                assert_eq!(first.0.as_deref(), Some(four.as_str()), "{lang:?} {model}");
+                assert!(first.1.contains(&Effect::Speak(four.clone())));
+                let current_rect = first.2;
+                assert!(current_rect.is_positive() && screen.contains_rect(current_rect));
+                let clipped = Rect::from_min_max(screen.min, pos2(screen.right(), current_rect.bottom() - 0.75));
+                for (mode, visit, clip) in [(1, 10, screen), (2, 11, screen), (3, 11, screen),
+                    (0, 11, clipped), (5, 11, screen), (6, 11, screen)] {
+                    let result = run(&mut focus, &mut store, visit, mode, clip, ProfilePersistenceStatus::Verified, true);
+                    assert!(result.0.is_none(), "unpresented/covered old HUD mode={mode} {model}");
+                    assert!(!result.1.iter().any(|e| matches!(e, Effect::Speak(_))));
+                }
+                // Cover, then reopen the same visit with the independent true
+                // selected Off state. Previously spoken 4 cannot be lent back.
+                let _ = store.update_active(None, |p| p.overlay_level = OverlayLevel::Off);
+                let covered = run(&mut focus, &mut store, 11, 1, screen, ProfilePersistenceStatus::Verified, true);
+                assert!(covered.0.is_none());
+                let returned = run(&mut focus, &mut store, 11, 0, screen, ProfilePersistenceStatus::Verified, true);
+                assert_eq!(returned.0.as_deref(), Some(off.as_str()));
+                assert!(returned.1.contains(&Effect::Speak(off.clone())));
+                for status in [ProfilePersistenceStatus::Selected, ProfilePersistenceStatus::Pending, ProfilePersistenceStatus::Failed] {
+                    let result = run(&mut focus, &mut store, 11, 0, screen, status, true);
+                    assert_eq!(result.0, Some(format!("{off}, {}", t!("Selected, not yet verified"))));
+                    assert!(!result.1.iter().any(|e| matches!(e, Effect::Speak(v) if v.contains(t!("Applied to this game")))));
+                }
+                let mismatch = run(&mut focus, &mut store, 11, 4, screen, ProfilePersistenceStatus::Verified, true);
+                assert!(mismatch.0.is_none(), "final store is not the typed value actually painted");
+                assert!(!mismatch.1.iter().any(|e| matches!(e, Effect::Speak(_))));
+                let opted_out = run(&mut focus, &mut store, 11, 0, screen, ProfilePersistenceStatus::Verified, false);
+                assert_eq!(opted_out.0.as_deref(), Some(four.as_str()));
+                assert!(!opted_out.1.iter().any(|e| matches!(e, Effect::Speak(_))), "reader opt-out unchanged");
+                // The remaining three public typed levels use their existing
+                // localized meanings too; no dynamically sourced text.
+                for level in OverlayLevel::ALL {
+                    let _ = store.update_active(None, |p| p.overlay_level = level);
+                    let value = run(&mut focus, &mut store, 11, 0, screen, ProfilePersistenceStatus::Verified, true);
+                    let label = value.0.expect("real current typed paint");
+                    assert_eq!(label, selected(level));
+                    assert!(!label.chars().any(char::is_control) && label.len() <= 512);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_hud_reader_accepted_repaint_reports_new_selection_without_application_claim() {
+    use super as qa;
+    let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    ui::install_fonts(&ctx);
+    paint::set_reduced_motion_ctx(&ctx, true);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let theme = ui::Theme::daylight();
+    let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(620.0, 520.0));
+    let mut store = ProfileStore::default();
+    let _ = store.update_active(None, |p| p.overlay_level = OverlayLevel::ALL[4]);
+    let item = qa_id("perf-profile-overlay");
+    let owner = Id::new("hud-reader-accepted-real-paint");
+    let mut focus = Focus::default();
+    for (press, selected) in [(false, OverlayLevel::ALL[4]), (true, OverlayLevel::Off)] {
+        let mut changed = false;
+        let mut label = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), focused: true,
+            ..Default::default() }, |ui| {
+            crate::bigpicture::steam_skin_switch::publish_active_skin(&ctx,
+                crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+            let _quiet = crate::bigpicture::nav_sound::mute_generic_focus_cues(&ctx);
+            focus.current = Some(item);
+            focus.begin(ui, None, press);
+            qa::begin_qam_perf_edits(&ctx, owner, bounds, qa::QamPerfEditInput {
+                eligible: true, focus: Some(item), a: press, ..Default::default()
+            });
+            qa::qam_perf_edit_profile(&ctx, store.active_scope(None), false, false);
+            let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: bounds,
+                span: egui::Rangef::new(36.0, 584.0), y: 30.0, s: 1.0,
+                active: true, place: Place::Page, open_style: true };
+            changed = steam_overlay_choice(&mut rows, Step { item: Some(item), delta: 0 }, &mut store, None);
+            // Current selected store matches the actual same-frame replacement
+            // thumb, not the removed first paint. No save/provider is invoked.
+            label = current_hud_reader_label(&rows, &store, None, true, &ProfilePersistenceStatus::Pending);
+            let _ = qa::end_qam_perf_edits(&ctx);
+        });
+        textures.finish(&mut out);
+        assert_eq!(changed, press);
+        assert_eq!(store.active_profile(None).overlay_level, selected);
+        assert_eq!(label, Some(format!("{}, {}, {}", t!("Performance overlay level"),
+            overlay_level_label(selected), t!("Selected, not yet verified"))));
+    }
+}
+
 fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut ProfileStore, active_app: Option<AppId>) -> bool {
     use super::{QamPerfEditGate, qam_perf_edit_key, steam_perf_track_pointer, visible_qam_tick};
     use super::super::steam_ui::{
@@ -9577,6 +9871,7 @@ fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut Profi
     // geometry or reserving Left/Right from the other drawer navigation.
     let hit = rows.focus.item(rows.ui, item, rect, if full { clip } else { egui::Rect::NOTHING }, rows.place);
     let Some((frame, owner, field, input, full, stable)) = binding else { return false };
+    record_hud_reader_paint(rows, rect, bar, overlay, row_shapes.start < row_shapes.end);
     if hit.focused != was_focused || (full && input.eligible && !stable) {
         ctx.request_repaint();
     }
@@ -9639,7 +9934,10 @@ fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut Profi
             list.mutate_shape(egui::layers::ShapeIdx(i), |entry| entry.shape = egui::Shape::Noop);
         }
     });
-    let _ = paint_level(store.active_profile(active_app).overlay_level);
+    let committed_level = store.active_profile(active_app).overlay_level;
+    let first = next_shape();
+    let bar = paint_level(committed_level);
+    record_hud_reader_paint(rows, rect, bar, committed_level, first < next_shape());
     true
 }
 
