@@ -10218,7 +10218,7 @@ mod row_renderer {
                             continue;
                         }
                         if steam_skin && steam_launcher && section == OVERLAY
-                            && let Some((caption,available))=super::in_game::hotkey_card_value(f.app,&key)
+                            && let Some((caption,available))=super::in_game::hotkey_card_in_visit(bp,f,child.ctx(),&key)
                         {
                             let u=control_scale;
                             let inset=(12.0*u).min(width*0.12);
