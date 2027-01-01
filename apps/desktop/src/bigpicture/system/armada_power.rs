@@ -5819,6 +5819,59 @@ mod w16_charge_transaction_tests{
     }
 
     #[test]
+    fn w53_m45e_charge_ticket_changes_during_final_settle_read() {
+        use ChargeProbe::{Unknown, Writable};
+        use ChargeResult::{Applied, Stale, Unconfirmed};
+
+        let old = request(); // 70% -> 80%
+        let next = ChargeRequest {
+            ticket: old.ticket + 1,
+            before: cap(1, 80),
+            policy: ChargeLimitPolicy { enabled: true, threshold_pct: 85 },
+        };
+        let live = Cell::new(old.ticket);
+        for delayed_pct in [80, 75] {
+            live.set(old.ticket);
+            let mut reads = [
+                (old.ticket, old.before.clone()),
+                (old.ticket, old.before.clone()),
+                // The target changes while the final read is in flight, not
+                // during its preceding wait. Neither success nor diagnostics
+                // from this ticket may describe the new request.
+                (next.ticket, cap(1, delayed_pct)),
+            ].into_iter();
+            let waits = Cell::new(0);
+            let result = run_charge_transaction_with_readback_settle(
+                &old,
+                || { let (ticket, sample) = reads.next().unwrap(); live.set(ticket); Writable(sample) },
+                || live.get() == old.ticket,
+                |_, level| { assert_eq!(level, 80); true },
+                1, || waits.set(waits.get() + 1),
+            );
+            assert_eq!((result, waits.get()), (Stale, 1));
+            assert!(reads.next().is_none());
+        }
+
+        // The new ticket starts with the old 80% now visible on the device.
+        // Its own fresh, same-device observation is the only proof of 85%.
+        for (last, expected) in [
+            (Writable(cap(1, 85)), Applied(85)),
+            (Writable(cap(1, 80)), Unconfirmed(Some(80))),
+            (Writable(cap(2, 85)), Unconfirmed(None)),
+            (Unknown, Unconfirmed(None)),
+        ] {
+            let mut reads = [Writable(next.before.clone()), Writable(next.before.clone()), last].into_iter();
+            let result = run_charge_transaction_with_readback_settle(
+                &next, || reads.next().unwrap(), || live.get() == next.ticket,
+                |generation, level| { assert_eq!(generation, &next.before.generation); assert_eq!(level, 85); true },
+                1, || {},
+            );
+            assert_eq!(result, expected);
+            assert!(reads.next().is_none());
+        }
+    }
+
+    #[test]
     fn w52_m27u_charge_readback_settle_handles_delay_rejection_clamp_and_stale() {
         // 1. Accepted write with delayed kernel readback converges on 2nd settle read without replaying write.
         let mut samples = [
