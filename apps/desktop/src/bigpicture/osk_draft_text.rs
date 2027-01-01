@@ -80,6 +80,27 @@ impl DraftTextInput {
 
     pub(super) fn composing(&self) -> bool { self.platform_preedit }
 
+    // Root Back runs before the private editor reads platform IME events.
+    // Observe only a live nonempty preedit, without taking the input or
+    // caching text. The usual rejected-frame drain still owns cancellation.
+    pub(super) fn pending_preedit_before_back(&self, ctx: &Context) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        if self.frame == Some(frame) || ctx.current_pass_index() != 0 || ctx.will_discard() {
+            return false;
+        }
+        let retired = if self.frame.is_none() {
+            let pending = Id::new(("native-osk-retired-ime", ctx.viewport_id()));
+            ctx.data(|data| data.get_temp::<bool>(pending).unwrap_or(false))
+        } else {
+            self.retired_preedit
+        };
+        (!retired || self.retired_boundary) && ctx.input(|input| {
+            input.events.iter().any(|e| matches!(e,
+                Event::Ime(ImeEvent::Preedit { text, .. }) if !text.is_empty()
+            ))
+        })
+    }
+
     fn read_frame(&mut self, ctx: &Context, accept: bool, take_backspace: bool, native_only: bool) -> (Vec<DraftEdit>, bool) {
         let frame = ctx.cumulative_frame_nr();
         // Keep only a Boolean ownership fence in the same viewport. A new
@@ -327,6 +348,56 @@ pub(super) mod tests {
         });
         crate::test_textures::finish_frame(ctx, &mut frame);
         result.unwrap()
+    }
+
+    #[test]
+    fn m43f_pending_preedit_for_back_is_observed_but_not_admitted_or_replayed() {
+        let ctx = Context::default();
+        let mut input = DraftTextInput::default();
+        let composing = "e\u{301}🇨🇳👍🏽👩‍💻中文";
+        let events = vec![preedit(composing), enter(), backspace(true, false), backspace(false, false)];
+        let mut observations = None;
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            if observations.is_none() {
+                let ctx = ui.ctx();
+                let prior = ui.input(|i| i.events.len());
+                let pending = input.pending_preedit_before_back(ctx);
+                let still_pending = ui.input(|i| i.events.len());
+                let cancelled = input.take_native_ime(ctx, false);
+                observations = Some((prior, pending, still_pending, cancelled,
+                    input.composing(), input.pending_preedit_before_back(ctx)));
+            }
+        });
+        crate::test_textures::finish_frame(&ctx, &mut output);
+        assert_eq!(observations, Some((4, true, 4, (String::new(), true), false, false)));
+
+        // A previous owner's nonempty continuation and mirrored terminal
+        // payload cannot hold a new draft open or edit its text.
+        let mut reopened = DraftTextInput::default();
+        let mut observations = None;
+        let events = vec![preedit("late"), Event::Ime(ImeEvent::Commit(composing.into())),
+            Event::Text(composing.into()), enter(), enter_up()];
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            if observations.is_none() {
+                let ctx = ui.ctx();
+                observations = Some((reopened.pending_preedit_before_back(ctx),
+                    reopened.take_native_ime(ctx, true)));
+            }
+        });
+        crate::test_textures::finish_frame(&ctx, &mut output);
+        assert_eq!(observations, Some((false, (String::new(), true))));
+
+        // An empty update or standalone already-committed text is not
+        // evidence of a preedit that should consume an independent Back.
+        let mut observations = None;
+        let events = vec![preedit(""), Event::Text("literal".into())];
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            if observations.is_none() {
+                observations = Some(reopened.pending_preedit_before_back(ui.ctx()));
+            }
+        });
+        crate::test_textures::finish_frame(&ctx, &mut output);
+        assert_eq!(observations, Some(false));
     }
 
     #[test]

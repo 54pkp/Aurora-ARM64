@@ -469,6 +469,11 @@ pub(in crate::bigpicture) fn preedit_back_this_frame(bp: &BigPicture, ctx: &egui
         .is_some_and(|d| d.preedit_back_frame == Some(ctx.cumulative_frame_nr()))
 }
 
+fn native_ime_offer_current(draft: &Draft, frame: u64) -> bool {
+    frame > draft.opened_frame
+        && draft.ime_offered.is_some_and(|at| at == frame || at.checked_add(1) == Some(frame))
+}
+
 fn consume_draft_back(bp: &mut BigPicture, ctx: &egui::Context, force: bool) -> bool {
     let Some(mut view) = read(ctx) else { return false; };
     let Some(mut draft) = view.draft.take() else { return false; };
@@ -479,7 +484,13 @@ fn consume_draft_back(bp: &mut BigPicture, ctx: &egui::Context, force: bool) -> 
     let frame = ctx.cumulative_frame_nr();
     let keyboard = draft.keyboard.clone();
     let mut state = keyboard.lock().unwrap_or_else(|e| e.into_inner());
-    match back_disposition(frame, draft.preedit_back_frame, state.composing() || draft.native_ime.composing(), force) {
+    // The root receives B before the editor processes this platform batch.
+    // A first preedit may already belong to the last painted native offer.
+    let pending_preedit = !force && draft.pending_save.is_none()
+        && native_ime_offer_current(&draft, frame)
+        && draft.native_ime.pending_preedit_before_back(ctx);
+    let composing = state.composing() || draft.native_ime.composing() || pending_preedit;
+    match back_disposition(frame, draft.preedit_back_frame, composing, force) {
         BackDisposition::AlreadyConsumed => {
             // ROOT and the editor can see the same Escape/re-pass.
             drop(state);
@@ -1194,7 +1205,7 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     // requires the previous visible, same-draft painted caret offer.
     // Rejected input is frame-local, not a failed preference publication.
     let mut input_rejected = false;
-    let native_accept=can_input && draft.ime_offered.is_some_and(|at|at==view.pass.frame || at.checked_add(1)==Some(view.pass.frame));
+    let native_accept = can_input && native_ime_offer_current(&draft, view.pass.frame);
     if !ctx.will_discard() && ctx.current_pass_index()==0 {
         let (commit,blocked)=draft.native_ime.take_native_ime(ctx,native_accept);
         if blocked {
@@ -2176,6 +2187,29 @@ mod tests {
             let draft=read(ctx).unwrap().draft.unwrap();
             assert_eq!(draft.text,phrase,"commit without Text path and adjacent echo applied exactly once");
             assert!(draft.pending_save.is_none() && actions.is_empty(),"no implicit Save or feedback");
+            // The first Preedit and B can arrive on the same ROOT frame,
+            // before draw_editor sets native_ime.composing(). Keep the
+            // already committed phrase and its selection, not the preedit.
+            assert!(frames.render(bp, vec![], Step::Paint, idle).0);
+            let (caret, selected_all) = {
+                let mut state = draft.keyboard.lock().unwrap();
+                state.caret = 2;
+                state.selected_all = true;
+                (state.caret, state.selected_all)
+            };
+            frames.render(bp, vec![preedit("first")], Step::Back, idle);
+            let kept = read(ctx).unwrap().draft.expect("first B cancels preedit only");
+            assert_eq!(kept.text, phrase);
+            assert!(!kept.native_ime.composing() && kept.pending_save.is_none());
+            {
+                let state = kept.keyboard.lock().unwrap();
+                assert_eq!((state.caret, state.selected_all), (caret, selected_all));
+            }
+            let (_, actions) = frames.render(bp, vec![Event::Ime(ImeEvent::Commit("late".into())),
+                Event::Text("late".into())], Step::Paint, idle);
+            assert!(actions.is_empty());
+            assert_eq!(read(ctx).unwrap().draft.unwrap().text, phrase);
+
             frames.render(bp,vec![preedit("old")],Step::Paint,idle);
             frames.render(bp,vec![],Step::Back,idle);
             assert!(!read(ctx).unwrap().draft.unwrap().native_ime.composing());
