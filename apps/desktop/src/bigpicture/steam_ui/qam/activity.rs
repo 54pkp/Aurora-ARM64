@@ -265,6 +265,15 @@ pub(crate) struct NotificationRowItem {
     pub read: bool,
 }
 
+/// Only the ordinary friend-request's effective native destination; never
+/// preview text, a relative age, a typed chat invitation or an authority grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FriendRequestRouteWitness {
+    Unavailable,
+    Invites,
+    Profile(SteamId),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct NotificationsModel {
     /// Receiving scope from current host, never reconstructed from preview data.
@@ -279,6 +288,9 @@ pub(crate) struct NotificationsModel {
     pub pending_friends: u32,
     pub confirmations: u32,
     pub items: Vec<NotificationRowItem>,
+    /// Kind-5 destinations of the same current service slots. Separate from
+    /// typed-invite identity/aliasing; used only for input continuity.
+    pub friend_request_routes: std::collections::HashMap<usize, FriendRequestRouteWitness>,
     /// Service slots with both a live open route and an exact typed invite witness.
     /// Presentation only; original service identities and counts stay intact.
     pub invite_alias_slots: std::collections::HashSet<usize>,
@@ -482,6 +494,7 @@ struct NoticeRowStamp {
     is_chat: bool,
     invite_identity: Option<Id>,
     alias_identity: Option<Id>,
+    friend_request_route: Option<FriendRequestRouteWitness>,
     selectable: bool,
 }
 
@@ -516,7 +529,9 @@ impl NoticeRoster {
                 let n = row.item;
                 NoticeRowStamp {
                     id: n.id, index: n.index, time: n.time, day: row.day, read: n.read, is_chat: n.is_chat,
-                    invite_identity: n.invite_identity, alias_identity: row.alias_identity, selectable: row.selectable,
+                    invite_identity: n.invite_identity, alias_identity: row.alias_identity,
+                    friend_request_route: model.friend_request_routes.get(&n.index).copied(),
+                    selectable: row.selectable,
                 }
             }).collect(),
             owner_epoch: model.owner_epoch,
@@ -622,6 +637,28 @@ struct VisibleNoticeRoster {
     retired_frame: Option<u64>,
 }
 
+/// Distinguish authority continuity from layout/focus continuity. This is the
+/// same exact comparison used immediately before retiring an actual gesture.
+fn notice_roster_transition(previous: Option<&VisibleNoticeRoster>, roster: &NoticeRoster,
+    preferences_open: bool, frame: u64) -> (bool, bool) {
+    let changed = previous.is_some_and(|p| p.roster != *roster
+        || p.preferences_open != preferences_open);
+    let retired = changed || previous.is_some_and(|p| p.retired_frame == Some(frame));
+    // A new server refresh or a changed ordinary friend-request route
+    // invalidates gestures even with identical geometry. A route-only
+    // change must not retarget or scroll the focused row.
+    let layout_key = |n: &NoticeRowStamp| (
+        n.id, n.index, n.time, n.day, n.is_chat, n.selectable, n.invite_identity, n.alias_identity,
+    );
+    let reflow = previous.is_some_and(|p|
+        p.roster.items.iter().map(layout_key).ne(roster.items.iter().map(layout_key))
+            || p.roster.owner_epoch != roster.owner_epoch || p.roster.summary_counts != roster.summary_counts
+            || p.roster.service_available != roster.service_available
+            || p.roster.mark_all_present() != roster.mark_all_present()
+            || p.preferences_open != preferences_open);
+    (retired, reflow)
+}
+
 fn notification_preference_child(id: Id) -> bool {
     ["mark-all", "notification-toasts", "chat-toasts", "hide-chat-previews", "notifications-page"]
         .into_iter().any(|key| qa_id(key) == id)
@@ -643,20 +680,7 @@ fn observe_presented_notice_roster(ui: &Ui, focus: &mut Focus, roster: NoticeRos
     let current = focus.current;
     let (retired, destination) = ctx.data_mut(|data| {
         let previous = data.get_temp::<VisibleNoticeRoster>(key);
-        let changed = previous.as_ref().is_some_and(|p| p.roster != roster
-            || p.preferences_open != preferences_open);
-        let retired = changed || previous.as_ref().is_some_and(|p| p.retired_frame == Some(frame));
-        // A new server refresh invalidates read gestures even if all painted
-        // rows look alike; only a semantic reorder/owner change scrolls focus.
-        let layout_key = |n: &NoticeRowStamp| (
-            n.id, n.index, n.time, n.day, n.is_chat, n.selectable, n.invite_identity, n.alias_identity,
-        );
-        let reflow = previous.as_ref().is_some_and(|p|
-            p.roster.items.iter().map(layout_key).ne(roster.items.iter().map(layout_key))
-                || p.roster.owner_epoch != roster.owner_epoch || p.roster.summary_counts != roster.summary_counts
-                || p.roster.service_available != roster.service_available
-                || p.roster.mark_all_present() != roster.mark_all_present()
-                || p.preferences_open != preferences_open);
+        let (retired, reflow) = notice_roster_transition(previous.as_ref(), &roster, preferences_open, frame);
         let destination = if reflow {
             previous.as_ref().and_then(|p| current.and_then(|current| {
                 if p.preferences_open && !preferences_open && notification_preference_child(current) {
@@ -2685,6 +2709,7 @@ mod tests {
 
     fn fixture() -> NotificationsModel {
         NotificationsModel {
+            friend_request_routes: Default::default(),
             invite_alias_slots: Default::default(),
             owner_epoch: Some((1, 1)), refresh: 1,
             unread: 1,
@@ -2707,6 +2732,31 @@ mod tests {
             }],
             service_available: true,
         }
+    }
+
+    #[test]
+    fn m41z_friend_request_route_only_retires_contact_not_layout() {
+        use FriendRequestRouteWitness as Route;
+        let mut model = fixture();
+        model.items[0].is_chat = false;
+        model.items[0].read = true;
+        model.items[0].time = 100;
+        let index = model.items[0].index;
+        model.friend_request_routes.insert(index, Route::Invites);
+        let stamp = |m: &NotificationsModel| NoticeRoster::from_model(m, &[(Some(1), &m.items[0])]);
+        let previous = VisibleNoticeRoster { roster: stamp(&model), preferences_open: true, retired_frame: None };
+        assert_eq!(notice_roster_transition(Some(&previous), &stamp(&model), true, 3), (false, false));
+        model.items[0].age_label = "another synthetic age".into();
+        model.items[0].preview_text = "another synthetic label".into();
+        assert_eq!(notice_roster_transition(Some(&previous), &stamp(&model), true, 3), (false, false));
+        model.friend_request_routes.insert(index, Route::Profile(75));
+        let replaced = stamp(&model);
+        assert_eq!(notice_roster_transition(Some(&previous), &replaced, true, 3), (true, false));
+        let retired = VisibleNoticeRoster { roster: replaced.clone(), preferences_open: true, retired_frame: Some(3) };
+        assert_eq!(notice_roster_transition(Some(&retired), &replaced, true, 3), (true, false));
+        assert_eq!(notice_roster_transition(Some(&retired), &replaced, true, 4), (false, false));
+        model.friend_request_routes.insert(index, Route::Unavailable);
+        assert_eq!(notice_roster_transition(Some(&retired), &stamp(&model), true, 4), (true, false));
     }
 
     fn has_text(shape: &Shape, expected: &str) -> bool {
