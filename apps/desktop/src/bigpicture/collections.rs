@@ -1098,6 +1098,15 @@ fn collection_row(
     hit
 }
 
+// Match the Steam and account-create surfaces: a draft containing only
+// Unicode whitespace is still cancellable, but cannot offer Create.
+fn compact_create_actions(draft: &str, mut row: impl FnMut(u8, &str, &str) -> bool) -> (bool, bool) {
+    let create = !draft.trim().is_empty()
+        && row(2, icons::CHECK, t!("Create and add this game"));
+    let cancel = row(3, icons::X, t!("Cancel"));
+    (create, cancel)
+}
+
 fn collection_label(name: &str, count: usize) -> String {
     format!("{name} ({count})")
 }
@@ -2669,10 +2678,13 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
                 ui.ctx().request_repaint();
             }
         } else if !draft.is_empty() {
-            if row(bp, 2, 0, icons::CHECK, t!("Create and add this game"), "") {
+            let (create, cancel) = compact_create_actions(&draft, |code, icon, label| {
+                row(bp, code, 0, icon, label, "")
+            });
+            if create {
                 edit = Some(Edit::Create(&draft, app));
             }
-            if row(bp, 3, 0, icons::X, t!("Cancel"), "") {
+            if cancel {
                 bp.local_groups.draft.clear();
                 bp.library_search_open = false;
                 bp.focus.current = Some(item(1, 0));
@@ -5887,6 +5899,47 @@ mod tests {
         editor.finish_keyboard(CreateField::Filter, true);
         assert_eq!(editor.page, 0);
         assert_ne!(editor.rearm_target(cancel), AccountCreateEditor::new(41, 100).field_id(CreateField::Filter));
+    }
+
+    #[test]
+    fn m46u_compact_create_only_offers_cancel_for_full_width_blank_draft() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 320.0));
+        let id = |code| egui::Id::unique(("m46u-compact-create", code));
+        let rect = |code| egui::Rect::from_min_size(
+            egui::pos2(16.0, f32::from(code) * 60.0), egui::vec2(210.0, 48.0));
+        let frame = |draft: &str, event| {
+            let mut actions = (false, false);
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, events: event, ..Default::default()
+            }, |ui| {
+                actions = compact_create_actions(draft, |code, _, _| {
+                    ui.interact(rect(code), id(code), egui::Sense::click()).clicked()
+                });
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            actions
+        };
+        let pointer = |code, pressed| vec![
+            egui::Event::PointerMoved(rect(code).center()),
+            egui::Event::PointerButton { pos: rect(code).center(), button: egui::PointerButton::Primary,
+                pressed, modifiers: egui::Modifiers::NONE },
+        ];
+
+        let blank = "\u{3000}\t\u{3000}";
+        assert_eq!(frame(blank, vec![]), (false, false));
+        assert!(crate::test_textures::last_pass_widget(&ctx, id(2u8)).is_none(),
+            "whitespace-only draft must not register Create as a focus/click target");
+        assert!(crate::test_textures::last_pass_widget(&ctx, id(3u8)).is_some());
+        assert_eq!(frame(blank, pointer(3, true)), (false, false));
+        assert_eq!(frame(blank, pointer(3, false)), (false, true));
+
+        // A fresh multilingual draft with full-width padding can still submit.
+        let name = "\u{3000}\u{6536}\u{85cf} Deck\u{3000}";
+        assert_eq!(frame(name, vec![]), (false, false));
+        assert!(crate::test_textures::last_pass_widget(&ctx, id(2u8)).is_some());
+        assert_eq!(frame(name, pointer(2, true)), (false, false));
+        assert_eq!(frame(name, pointer(2, false)), (true, false));
     }
 
     #[test]

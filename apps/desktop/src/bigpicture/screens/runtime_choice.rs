@@ -1087,10 +1087,24 @@ fn catalog_rows(
 fn finish_catalog_rows(mut rows:Vec<CatalogChoice>)->Vec<CatalogChoice>{
     let mut counts=std::collections::HashMap::new();
     for row in &rows {*counts.entry(row.label.clone()).or_insert(0usize)+=1;}
-    for row in &mut rows {
-        if counts.get(&row.label).copied().unwrap_or(0)>1 {
-            if let Some(key)=row.check.choice.as_deref(){row.label.push_str(&format!(" ({key})"));}
+    let mut duplicate_indices: Vec<_> = (0..rows.len())
+        .filter(|&i| counts[&rows[i].label] > 1)
+        .collect();
+    duplicate_indices.sort_by(|&a, &b| rows[a].check.choice.cmp(&rows[b].check.choice));
+    let mut assigned = std::collections::HashSet::new();
+    for idx in duplicate_indices {
+        let row = &mut rows[idx];
+        let Some(key) = row.check.choice.as_deref() else { continue; };
+        // A tool may already advertise the decorated title. Preserve raw
+        // titles, and pick a deterministic free label without changing keys.
+        let stem = format!("{} ({key})", row.label);
+        let mut label = stem.clone();
+        let mut suffix = 2;
+        while counts.contains_key(&label) || !assigned.insert(label.clone()) {
+            label = format!("{stem} [{suffix}]");
+            suffix += 1;
         }
+        row.label = label;
     }
     rows.sort_by_key(|r|(r.check.issue.is_some(),!r.check.witness.as_ref().is_some_and(|w|w.arm64)));
     rows
@@ -2843,6 +2857,43 @@ mod tests {
             }
         });
         textures.finish(&mut out);
+    }
+
+
+    #[test]
+    fn w53_runtime_refresh_disambiguates_predecorated_labels_without_rebinding_choices() {
+        let a = synthetic_registration("fixture-a", 101, true, 1, None);
+        let b = synthetic_registration("fixture-b", 102, true, 2, None);
+        let mut occupied = synthetic_registration("fixture-occupied", 103, true, 3, None);
+        let mut second = synthetic_registration("fixture-second-suffix", 104, true, 4, None);
+        assert_eq!(a.label, b.label);
+        let colliding = format!("{} (fixture-a)", a.label);
+        for (row, display) in [(&mut occupied, colliding.clone()), (&mut second, format!("{colliding} [2]"))] {
+            row.check.tool.as_mut().unwrap().display = display.clone();
+            row.check.witness.as_mut().unwrap().display = display;
+            row.label = catalog_label(row.check.tool.as_ref().unwrap(), true);
+        }
+        assert_eq!(occupied.label, colliding);
+        let labels_by_key = |rows: Vec<CatalogChoice>| {
+            finish_catalog_rows(rows).into_iter()
+                .map(|row| (row.check.choice.unwrap(), row.label))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let rows = labels_by_key(vec![a.clone(), b.clone(), occupied.clone(), second.clone()]);
+        assert_eq!(rows.values().collect::<std::collections::HashSet<_>>().len(), rows.len(),
+            "visible rows collide after adding their registration keys: {rows:?}");
+        assert_eq!(rows["fixture-occupied"], occupied.label);
+        assert_eq!(rows["fixture-second-suffix"], second.label);
+        assert!(rows["fixture-a"].contains("fixture-a"));
+        assert_eq!(rows, labels_by_key(vec![second, occupied.clone(), b, a.clone()]));
+        let visit = Id::new("fixture-visit");
+        let opener = catalog_focus_id(visit, a.check.choice.as_deref(), a.check.witness.as_ref());
+        let other = catalog_focus_id(visit, occupied.check.choice.as_deref(), occupied.check.witness.as_ref());
+        assert_ne!(opener, other);
+        assert!(!a.check.matches(occupied.check.choice.as_deref()));
+        assert!(!selection_still_shown(Some(&a.check), &occupied.check, true));
+        let refresh = visit.with("refresh");
+        assert_eq!(review_return_row(opener, refresh, |id| id == other || id == refresh), Some(refresh));
     }
 
     #[test]

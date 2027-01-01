@@ -347,6 +347,8 @@ impl ActivateProductModal {
     }
 
     fn open_deferred_osk(&mut self, frame: u64) -> bool {
+        // Do not consume a new visit entry while an older command owns the lock.
+        if self.outstanding { return false; }
         let Some(s) = self.session.as_mut() else { return false };
         if !s.gap7_deferred_osk || !s.armed(frame) { return false }
         s.gap7_deferred_osk = false;
@@ -403,7 +405,13 @@ impl ActivateProductModal {
     /// Observe `client::Event::KeyActivated`.
     pub(crate) fn on_key_activated(&mut self, result: &Result<Vec<String>, String>) {
         if !std::mem::take(&mut self.outstanding) { return; }
-        if let Some(s) = self.session.as_mut().filter(|s| s.busy) {
+        if let Some(s) = self.session.as_mut() {
+            if !s.busy {
+                // The dismissed request only unlocks this fresh visit. Restore
+                // the entry focus without displaying anything from the old visit.
+                s.focused = ModalControl::KeyField;
+                return;
+            }
             s.busy = false;
             s.result = Some(result.clone());
             if !s.can_edit_key() {
@@ -1381,6 +1389,97 @@ mod tests {
     fn fake_client() -> (client::Client, tokio::sync::mpsc::UnboundedReceiver<client::Command>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (client::Client::from_sender(tx), rx)
+    }
+
+
+    #[test]
+    fn m46u_cancel_pending_then_reopen_restores_fresh_input_after_old_receipt() {
+        for old_receipt in [
+            Ok(vec!["Synthetic old item".into()]),
+            Err("That key isn't valid".into()),
+            Err("Synthetic unconfirmed error".into()),
+        ] {
+            let (client, mut commands) = fake_client();
+            let mut modal = ActivateProductModal::default();
+            modal.open(7, 10);
+            *modal.key_mut().unwrap() = "FIXTURE-OLD".into();
+            assert!(modal.submit_with(&client, true, false, 11));
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(client::Command::ActivateKey { key }) if key == "FIXTURE-OLD"
+            ));
+            assert!(modal.close_on_back(&[(Press::B, false)], false, 12));
+            modal.open(7, 13);
+            let origin = Id::unique("synthetic-confirm-return");
+            modal.session.as_mut().unwrap().return_focus = Some(origin);
+            assert!(modal.is_busy() && !modal.field_focused());
+            assert!(modal.key_mut().is_none() && !modal.open_osk());
+            assert!(!modal.submit_with(&client, true, false, 14));
+
+            modal.on_key_activated(&old_receipt);
+            assert!(!modal.is_busy() && !modal.is_activated());
+            let session = modal.session.as_ref().unwrap();
+            assert!(session.result.is_none());
+            assert_eq!(session.return_focus, Some(origin));
+            assert!(modal.field_focused(), "the waiting-only Cancel focus must not strand the fresh visit");
+            assert!(modal.key_mut().unwrap().is_empty());
+            *modal.key_mut().unwrap() = "AB--CDE".into();
+            assert!(!modal.submit_with(&client, true, false, 15));
+            *modal.key_mut().unwrap() = "FIXTURE-NEW".into();
+            assert_eq!(modal.handle_press(Press::A, true, true, false, 16), ModalOutcome::None);
+            assert_eq!(modal.session.as_ref().unwrap().focused, ModalControl::Activate);
+            assert!(!modal.submit_with(&client, true, false, 16));
+            assert!(commands.try_recv().is_err());
+
+            assert_eq!(modal.handle_press(Press::A, true, true, false, 17), ModalOutcome::Submit);
+            assert!(modal.submit_with(&client, true, false, 17));
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(client::Command::ActivateKey { key }) if key == "FIXTURE-NEW"
+            ));
+            let new_receipt = Ok(vec!["Synthetic new item".into()]);
+            modal.on_key_activated(&new_receipt);
+            assert_eq!(modal.session.as_ref().unwrap().result.as_ref(), Some(&new_receipt));
+            assert_eq!(modal.session.as_ref().unwrap().focused, ModalControl::Cancel);
+            assert_eq!(modal.handle_press(Press::A, true, true, false, 18), ModalOutcome::Close);
+            assert_eq!(modal.session.as_ref().unwrap().return_focus, Some(origin));
+            assert!(commands.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn m46u_deferred_entry_waits_for_old_receipt_and_never_reopens_after_back() {
+        for cancel_while_waiting in [false, true] {
+            let (client, mut commands) = fake_client();
+            let mut modal = ActivateProductModal::default();
+            modal.open(7, 20);
+            *modal.key_mut().unwrap() = "FIXTURE-OLD".into();
+            assert!(modal.submit_with(&client, true, false, 21));
+            assert!(commands.try_recv().is_ok());
+            assert!(modal.close_on_back(&[], true, 22));
+            modal.open(7, 23);
+            modal.defer_gap7_osk();
+            assert!(!modal.open_deferred_osk(23));
+            assert!(!modal.open_deferred_osk(24));
+            assert!(!modal.osk_open() && !modal.can_submit(true, false, 24));
+            if cancel_while_waiting {
+                assert!(modal.close_on_back(&[(Press::A, true)], true, 25));
+            }
+            modal.on_key_activated(&Err("That key isn't valid".into()));
+            assert!(!modal.is_busy());
+            if cancel_while_waiting {
+                assert!(!modal.is_open() && !modal.open_deferred_osk(26));
+            } else {
+                assert!(modal.open_deferred_osk(26), "the new visit's deferred keyboard must survive the old wait");
+                assert!(!modal.open_deferred_osk(27));
+                assert!(modal.key_mut().unwrap().is_empty());
+                *modal.key_mut().unwrap() = "FIXTURE-NEW".into();
+                modal.on_osk_submit();
+                assert!(!modal.osk_open());
+                assert_eq!(modal.session.as_ref().unwrap().focused, ModalControl::Activate);
+            }
+            assert!(commands.try_recv().is_err(), "recovery and editing must not dispatch");
+        }
     }
 
     #[test]

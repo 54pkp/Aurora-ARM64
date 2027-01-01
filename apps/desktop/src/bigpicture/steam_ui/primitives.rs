@@ -1637,6 +1637,22 @@ fn paint_row_titles(
         .and_then(|sub| {
             layout_single_line(p, sub, w::font(SpTypography::FIELD_DESC * s), sub_color, avail_w)
         });
+    // Classic toggle and picker-opening action rows already reserve the control's
+    // column. Prefer the entire label when it fits the existing row height; never
+    // take space from a subtitle or enlarge what the user can activate.
+    let title_galley = title_galley.map(|one| {
+        let reserved = sub_galley.as_ref().map_or(0.0, |sub| sub.size().y + 2.0 * s);
+        let room = bounds.height() - reserved;
+        if one.elided && one.size().y * 2.0 <= room
+            && let Some(two) = layout_dropdown_option(
+                p, title, w::font_medium(SpTypography::FIELD_LABEL * s), title_color, avail_w, 2,
+            )
+            && two.rows.len() == 2 && two.size().y <= room && two.size().x <= avail_w
+        {
+            return two;
+        }
+        one
+    });
     match (title_galley, sub_galley) {
         (Some(tg), Some(sg)) => {
             let gap = 2.0 * s;
@@ -3943,6 +3959,115 @@ fn dropdown_overlay(
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+
+    #[test]
+    fn m46u_classic_field_titles_use_spare_line_without_covering_the_control() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 600.0));
+        for s in [1.0_f32, 1.42, 1.50] {
+            for (title, note, wide, tall, expected_rows, elided) in [
+                ("兼容工具 Steam Play / Proton Alpha", None, false, true, 2, false),
+                ("兼容工具 Steam Play / Proton Bravo", None, false, true, 2, false),
+                ("兼容工具 Steam Play / Proton Alpha", None, false, false, 1, true),
+                ("兼容工具 Steam Play / Proton Alpha", Some("已选 / selected"), false, false, 1, true),
+                ("兼容工具 Steam Play / Proton Alpha", None, true, true, 1, false),
+                ("Steam Play", None, false, true, 1, false),
+            ] {
+                let bounds = Rect::from_min_size(pos2(32.0, 24.0), vec2(
+                    if wide { 580.0 * s } else { 165.0 * s },
+                    if tall { 56.0 * s } else if note.is_some() { 46.0 * s } else { 27.0 * s },
+                ));
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| paint_row_titles(ui.painter(), bounds, title, note,
+                        (Color32::WHITE, Color32::GRAY), s));
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                let text = out.shapes.iter().find_map(|x| match &x.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == title => Some(t),
+                    _ => None,
+                }).expect("painted field title");
+                assert_eq!((text.galley.rows.len(), text.galley.elided), (expected_rows, elided),
+                    "title={title} s={s} wide={wide} tall={tall} note={note:?}");
+                let ink = Rect::from_min_size(text.pos, text.galley.size());
+                assert!(bounds.expand(1.0).contains_rect(ink), "title stayed within the allocated column");
+                if !elided {
+                    assert_eq!(text.galley.rows.last().unwrap().glyphs.last().unwrap().chr, title.chars().last().unwrap());
+                }
+                if let Some(note) = note {
+                    let desc = out.shapes.iter().find_map(|x| match &x.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == note => Some(t),
+                        _ => None,
+                    }).expect("retained subtitle");
+                    assert!(ink.bottom() < desc.pos.y, "unchanged subtitle must not be covered");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m46u_wrapped_classic_picker_opener_keeps_one_hit_and_return_focus() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let id = Id::unique("m46u-classic-picker-opener");
+        let mut now = 0.0;
+        for s in [1.0_f32, 1.42, 1.50] {
+            let rect = Rect::from_min_size(pos2(32.0, 24.0), vec2(290.0 * s, 56.0 * s));
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            let neighbor = id.with("neighbor");
+            let next_rect = rect.translate(vec2(0.0, rect.height()));
+            let label = "兼容工具 Steam Play / Proton Alpha";
+            let point = pos2(rect.left() + 45.0 * s, rect.center().y + 6.0 * s);
+            let edge = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let mut frame = |pause: bool, confirm: bool, live: bool, events: Vec<egui::Event>| {
+                now += 0.08;
+                let mut activated = (false, false);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), focused: true, events,
+                    ..Default::default()
+                }, |ui| {
+                    if pause { focus.pause_frame(); return; }
+                    if !live { ui.disable(); }
+                    focus.begin(ui, None, confirm);
+                    let hit = sp_row_action(ui, &mut focus, id, rect, screen, label, None,
+                        Some("Proton"), false, s);
+                    if let Some(response) = hit.response {
+                        assert_eq!(response.id, id);
+                        assert!((response.rect.min - rect.min).length() < 0.001
+                            && (response.rect.max - rect.max).length() < 0.001);
+                    }
+                    activated.0 |= hit.activated;
+                    let next = sp_row_action(ui, &mut focus, neighbor, next_rect, screen, "Next", None,
+                        None, false, s);
+                    activated.1 |= next.activated;
+                    assert!(!(activated.0 && activated.1), "one gesture cannot claim both rows");
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                (activated, focus.current)
+            };
+            let idle = ((false, false), Some(id));
+            assert_eq!(frame(false, false, true, vec![]), idle);
+            assert_eq!(frame(false, false, true, vec![egui::Event::PointerMoved(point), edge(point, true)]), idle);
+            assert_eq!(frame(false, false, true, vec![edge(point, false)]), ((true, false), Some(id)), "one fresh row tap");
+            assert_eq!(frame(false, false, true, vec![]), idle);
+            assert_eq!(frame(true, false, true, vec![]), idle);
+            assert_eq!(frame(false, true, true, vec![]), idle, "return paints before accepting held A");
+            assert_eq!(frame(false, true, true, vec![]), ((true, false), Some(id)), "fresh A reopens the same row");
+            assert_eq!(frame(false, true, false, vec![]), idle, "unavailable cannot activate");
+            assert_eq!(frame(false, false, true, vec![]), idle);
+            // In an empty gap egui can pick a nearby control by its own pointer
+            // proximity. Give this point a real neighboring row, as in the list.
+            let outside = pos2(point.x, rect.bottom() + 4.0);
+            assert_eq!(frame(false, false, true, vec![egui::Event::PointerMoved(outside), edge(outside, true)]).0,
+                (false, false));
+            assert_eq!(frame(false, false, true, vec![edge(outside, false)]), ((false, true), Some(neighbor)),
+                "the expanded label cannot claim the next row's contact or focus");
+        }
+    }
 
     #[test]
     fn m42c_toggle_only_enlarges_the_undersized_axis() {

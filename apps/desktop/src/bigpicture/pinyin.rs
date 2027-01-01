@@ -1306,4 +1306,87 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m46u_every_backspace_retires_the_old_page_and_keeps_word_offsets_in_sync() {
+        // Start a real composition, visit the last candidate page once before
+        // every repeated deletion, then compare the newly visible choices to
+        // an independently composed prefix. Exercise both explicit boundaries
+        // and v/umlaut normalization, including no-match and empty states.
+        for input in ["he", "chuansongmen", "ni'hao'you'xi", "xve'xi", "l\u{fc}xing"] {
+            let mut ime = compose(input);
+            let original = ime.preedit().to_owned();
+            assert!(ime.page_count() > 1, "{input}");
+            loop {
+                while ime.next_page() {}
+                let old_revision = ime.revision();
+                let old_raw = ime.preedit().to_owned();
+                if old_raw.is_empty() {
+                    assert!(!ime.backspace());
+                    assert_eq!(ime.revision(), old_revision);
+                    break;
+                }
+                assert!(ime.backspace());
+                assert_ne!(ime.revision(), old_revision, "{old_raw}");
+                let remaining = &old_raw[..old_raw.len() - 1];
+                let fresh = compose(remaining);
+                assert_eq!(ime.preedit(), remaining);
+                assert_eq!((ime.page(), ime.page_count()), (fresh.page(), fresh.page_count()));
+                assert_eq!(ime.candidates(), fresh.candidates(), "{old_raw}");
+                assert_eq!(ime.words, fresh.words);
+                assert_eq!(ime.consumed, fresh.consumed);
+                let mut selected = ime.clone();
+                let mut expected = fresh.clone();
+                if let Some(index) = fresh.candidates().len().checked_sub(1) {
+                    assert_eq!(selected.commit(index), expected.commit(index));
+                    assert_eq!(selected.preedit(), expected.preedit());
+                    assert_eq!(selected.candidates(), expected.candidates());
+                } else {
+                    assert_eq!(selected.commit(0), None);
+                    assert_eq!(selected.preedit(), remaining);
+                }
+            }
+            assert!(ime.is_empty());
+            assert_eq!((ime.page(), ime.page_count()), (0, 0));
+            assert!(ime.candidates().is_empty() && ime.consumed.is_empty());
+            let empty_revision = ime.revision();
+            assert_eq!(ime.commit(0), None);
+            assert!(!ime.next_page() && !ime.prev_page());
+            ime.clear();
+            assert_eq!(ime.revision(), empty_revision);
+            for ch in input.chars() { assert!(ime.push(ch)); }
+            assert_eq!(ime.preedit(), original);
+            assert_eq!(ime.candidates(), compose(input).candidates());
+        }
+    }
+
+    #[test]
+    fn m46u_repage_edit_then_cancel_and_retype_umlaut_multisyllable() {
+        // Independent literal expectation: deleting the final syllable suffix
+        // and retyping must not make old later-page words share the new slot.
+        for input in ["lvxing", "l\u{fc}xing"] {
+            let mut ime = compose(input);
+            assert!(ime.next_page());
+            let saved = ime.spelling().expect("paged preedit");
+            let saved_page = ime.page();
+            let saved_words = ime.candidates().to_vec();
+            let saved_revision = ime.revision();
+            assert!(ime.backspace() && ime.backspace());
+            assert_eq!(ime.preedit(), "lvxi");
+            assert_eq!(ime.page(), 1);
+            ime.restore(saved);
+            assert_eq!(ime.page(), saved_page);
+            assert_eq!(ime.candidates(), saved_words.as_slice());
+            assert_ne!(ime.revision(), saved_revision);
+            let restored_revision = ime.revision();
+            ime.clear();
+            assert!(!ime.backspace());
+            assert_eq!(ime.commit(0), None);
+            assert_ne!(ime.revision(), restored_revision);
+            for ch in input.chars() { assert!(ime.push(ch)); }
+            assert_eq!((ime.preedit(), ime.page()), ("lvxing", 1));
+            assert_eq!(ime.commit(0), Some("\u{65c5}\u{884c}"));
+            assert!(ime.is_empty());
+        }
+    }
 }

@@ -269,4 +269,41 @@ mod tests {
         assert!(compatibility_missing_tool_name(invalid_snapshot).is_none());
         assert!(compatibility_recovery(invalid_snapshot, true).is_none());
     }
+
+    #[test]
+    fn m46u_launch_hint_replaces_a_named_blocker_across_current_copy_transitions() {
+        let old_tool = "Synthetic-Previous-Tool";
+        let old_mode = LaunchMode::NoSteam { reason: client::format_missing_compat_tool(old_tool) };
+        let old = detail_copy_preview(Some(&old_mode));
+        assert!(old.contains(old_tool));
+        let stored_update = detail_update_required_preview();
+        let pending_after_update = detail_copy_preview(None);
+
+        // A verified mandatory update is not a route or a cache miss.
+        assert_eq!(
+            stored_update,
+            t!("An update is required before this game can launch. The launch method will be checked again after the update.")
+        );
+        assert_ne!(stored_update, pending_after_update);
+        assert!(pending_after_update.contains(t!("Checking…")));
+        for text in [&stored_update, &pending_after_update] {
+            assert!(!text.contains(old_tool));
+            assert!(!text.contains(t!("Selected compatibility tool '{name}' is unavailable. Reset to Automatic or choose an installed tool.", name = old_tool).as_str()));
+        }
+
+        // A live failure after a cold read remains specific, not a ready route.
+        let missing_copy = LaunchMode::NoSteam { reason: "Storage changed. Select the library again.".into() };
+        let absent = detail_copy_preview(Some(&missing_copy));
+        assert_eq!(absent, t!("Storage changed. Select the library again."));
+        assert_ne!(absent, pending_after_update);
+
+        let confirmed = LaunchMode::NoSteam { reason: "Runs with Synthetic-New-Tool".into() };
+        let fresh = detail_copy_preview(Some(&confirmed));
+        assert!(fresh.contains("Synthetic-New-Tool"));
+        assert!(!fresh.contains(old_tool));
+        assert_ne!(fresh, stored_update);
+        assert_ne!(fresh, absent);
+        assert_eq!(detail_copy_preview(None), pending_after_update);
+    }
+
 }

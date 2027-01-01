@@ -285,6 +285,7 @@ struct RuntimeHold {
     frame: Option<u64>,
     held: bool,
     waiting: bool,
+    spent_locally: bool,
     await_modifier_release: bool,
 }
 
@@ -300,6 +301,7 @@ fn modified_batch(held: Modifiers, events: &[Event]) -> bool {
 impl RuntimeHold {
     fn retire(&mut self, pair: Option<&MenuChords>) {
         self.waiting = true;
+        self.spent_locally = false;
         if let Some(pair) = pair {
             self.retire_legacy_tab |= pair.matches(Key::Tab, Modifiers::SHIFT).is_some();
             if self.retired_pair.is_none() {
@@ -310,6 +312,7 @@ impl RuntimeHold {
 
     fn clear_hold(&mut self) {
         self.waiting = false;
+        self.spent_locally = false;
         self.await_modifier_release = false;
         self.retired_pair = None;
         self.retire_legacy_tab = false;
@@ -345,15 +348,20 @@ pub(crate) fn take_scoped_press_with_source(ctx: &Context,
     if state.frame == Some(frame) { return None; }
     let changed = state.route.as_ref().map(|(owner, pair)| (*owner, pair)) != route;
     let gap = state.frame.is_none_or(|old| old.checked_add(1) != Some(frame));
-    let (held, modified, key_down, lost, released) = ctx.input(|i| (
-        i.modifiers != Modifiers::NONE,
-        modified_batch(i.modifiers, &i.events),
-        i.events.iter().any(|event| matches!(event, Event::Key { pressed: true, .. })),
-        !i.raw.focused || i.viewport().focused == Some(false) || i.viewport().minimized == Some(true)
-            || i.raw.events.iter().any(|event| matches!(event, Event::WindowFocused(false)))
-            || i.events.iter().any(|event| matches!(event, Event::WindowFocused(false))),
-        i.events.iter().any(|event| matches!(event, Event::ModifiersChanged(mods) if *mods == Modifiers::NONE)),
-    ));
+    let (held, modified, key_down, lost, released, ended_neutral) = ctx.input(|i| {
+        let release = i.events.iter().rposition(|event|
+            matches!(event, Event::ModifiersChanged(mods) if *mods == Modifiers::NONE));
+        (
+            i.modifiers != Modifiers::NONE,
+            modified_batch(i.modifiers, &i.events),
+            i.events.iter().any(|event| matches!(event, Event::Key { pressed: true, .. })),
+            !i.raw.focused || i.viewport().focused == Some(false) || i.viewport().minimized == Some(true)
+                || i.raw.events.iter().any(|event| matches!(event, Event::WindowFocused(false)))
+                || i.events.iter().any(|event| matches!(event, Event::WindowFocused(false))),
+            release.is_some(),
+            release.is_some_and(|at| !modified_batch(i.modifiers, &i.events[at + 1..])),
+        )
+    });
     if lost && (state.held || modified) || gap && state.held {
         // egui can clear its held snapshot on focus loss without receiving
         // a release. Do not mistake that synthetic neutral value for a
@@ -367,6 +375,9 @@ pub(crate) fn take_scoped_press_with_source(ctx: &Context,
         let previous = state.route.as_ref().map(|(_, pair)| pair.clone());
         state.retire(previous.as_ref());
         state.retire(route.map(|(_, pair)| pair));
+    }
+    if changed || gap || lost || route.is_none() {
+        state.spent_locally = false;
     }
     if changed {
         state.route = route.map(|(owner, pair)| (owner, pair.clone()));
@@ -388,7 +399,12 @@ pub(crate) fn take_scoped_press_with_source(ctx: &Context,
                             || p.matches_recording(*key, *modifiers).is_some())
                     || state.retire_legacy_tab && *key == Key::Tab && *modifiers == Modifiers::SHIFT)
             }));
-            if !lost && !modified && !key_down && !state.await_modifier_release {
+            // A locally spent hold can end in a release-only pass that
+            // still carries the old modifiers on the key-up. A retired
+            // owner must still see the existing quiet recovery pass.
+            if !lost && !state.await_modifier_release
+                && ((!modified && !key_down) || (state.spent_locally && ended_neutral))
+            {
                 state.clear_hold();
             }
             None
@@ -399,7 +415,13 @@ pub(crate) fn take_scoped_press_with_source(ctx: &Context,
                 Event::Key { key, pressed: true, modifiers, .. }
                     if pair.matches(*key, *modifiers).is_some())));
             let action = take_press_with_source(ctx, pair, true);
-            if matched { state.retire(Some(pair)); }
+            // A rapid complete tap can contain its real neutral edge in
+            // the very pass that spent the hold. Do not demand a later
+            // idle paint; the next physical hold is already independent.
+            if matched && !ended_neutral {
+                state.retire(Some(pair));
+                state.spent_locally = true;
+            }
             action
         }
     } else { None };
@@ -760,6 +782,101 @@ mod tests {
         });
         textures.finish(&mut out);
         result
+    }
+
+
+    #[test]
+    fn m46u_rapid_released_menu_taps_rearm_without_an_idle_frame() {
+        let pair = MenuChords::default();
+        let owner = ScreenshotUiScope::synthetic(42, 1, Some(2));
+        let route = Some((owner, &pair));
+        let shift_ctrl = Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE };
+        for (mods, expected) in [(Modifiers::SHIFT, Press::Guide), (shift_ctrl, Press::QuickAccess)] {
+            for split_release in [false, true] {
+                let ctx = Context::default();
+                let mut textures = FrameTextures::default();
+                let start = || [Event::ModifiersChanged(mods), runtime_key(Key::Tab, mods, true)];
+                let end = || [runtime_key(Key::Tab, mods, false), Event::ModifiersChanged(Modifiers::NONE)];
+                runtime_frame(&ctx, &mut textures, route, vec![], true, false);
+                let mut first = start().to_vec();
+                if !split_release {
+                    first.extend(end());
+                }
+                assert_eq!(runtime_frame(&ctx, &mut textures, route, first, true, false).0, Some(expected));
+                if split_release {
+                    assert_eq!(runtime_frame(&ctx, &mut textures, route, end().to_vec(), true, false).0, None);
+                }
+                let (second, residual) = runtime_frame(
+                    &ctx, &mut textures, route, start().into_iter().chain(end()).collect(), true, false);
+                assert_eq!(second, Some(expected), "fresh tap immediately after real neutral: {expected:?}, split={split_release}");
+                assert!(!residual.iter().any(|event| matches!(event, Event::Key { key: Key::Tab, pressed: true, .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn m46u_rapid_menu_taps_preserve_cancel_and_ambiguous_batch_fences() {
+        let pair = MenuChords::default();
+        let owner = ScreenshotUiScope::synthetic(42, 1, Some(2));
+        let new_owner = ScreenshotUiScope::synthetic(42, 1, Some(3));
+        let old_route = Some((owner, &pair));
+        let new_route = Some((new_owner, &pair));
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let mods = Modifiers::SHIFT;
+        let down = || runtime_key(Key::Tab, mods, true);
+        let up = || runtime_key(Key::Tab, mods, false);
+        let neutral = || Event::ModifiersChanged(Modifiers::NONE);
+        let tap = || vec![Event::ModifiersChanged(mods), down(), up(), neutral()];
+        runtime_frame(&ctx, &mut textures, old_route, vec![], true, false);
+        assert_eq!(runtime_frame(&ctx, &mut textures, old_route,
+            vec![Event::ModifiersChanged(mods), down()], true, false).0, Some(Press::Guide));
+
+        // No physical release was delivered with the cancelled scope.
+        let (lost, _) = runtime_frame(&ctx, &mut textures, None,
+            vec![Event::WindowFocused(false)], false, false);
+        assert_eq!(lost, None);
+        assert_eq!(runtime_frame(&ctx, &mut textures, new_route,
+            vec![Event::WindowFocused(true)], true, false).0, None);
+        assert_eq!(runtime_frame(&ctx, &mut textures, new_route, vec![], true, false).0, None);
+        let (stale, residual) = runtime_frame(&ctx, &mut textures, new_route, vec![down()], true, false);
+        assert_eq!(stale, None);
+        assert!(!residual.iter().any(|event| matches!(event, Event::Key { key: Key::Tab, pressed: true, .. })));
+        runtime_frame(&ctx, &mut textures, new_route, vec![up(), neutral()], true, false);
+        runtime_frame(&ctx, &mut textures, new_route, vec![], true, false);
+
+        // Two fully separate edges in one ambiguous consumer pass still
+        // cannot reserve two menus or fall through to the legacy shortcut.
+        let mut ambiguous = tap();
+        ambiguous.extend(tap());
+        let (sent, residual) = runtime_frame(&ctx, &mut textures, new_route, ambiguous, true, false);
+        assert_eq!(sent, None);
+        assert!(!residual.iter().any(|event| matches!(event, Event::Key { key: Key::Tab, pressed: true, .. })));
+    }
+
+    #[test]
+    fn m46u_later_modified_edge_cannot_use_earlier_neutral_to_rearm() {
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let owner = ScreenshotUiScope::synthetic(42, 1, Some(2));
+        let pair = MenuChords::default().replaced(
+            Which::Quick, Chord::new(Key::K, true, false, false)
+        ).unwrap();
+        let route = Some((owner, &pair));
+        let mods = Modifiers::SHIFT;
+        runtime_frame(&ctx, &mut textures, route, vec![], true, false);
+        let (sent, _) = runtime_frame(&ctx, &mut textures, route, vec![
+            Event::ModifiersChanged(Modifiers::NONE),
+            // ROOT can see a modified key snapshot even if the modifier
+            // change itself was not included in this frame.
+            runtime_key(Key::Tab, mods, true),
+        ], true, false);
+        assert_eq!(sent, Some(Press::Guide));
+        let (sent, residual) = runtime_frame(&ctx, &mut textures, route, vec![
+            runtime_key(Key::K, mods, true),
+        ], true, false);
+        assert_eq!(sent, None);
+        assert!(!residual.iter().any(|event| matches!(event, Event::Key { key: Key::K, pressed: true, .. })));
     }
 
     #[test]

@@ -842,12 +842,13 @@ impl WebInput {
             .iter()
             .any(|event| matches!(event, RawWebKey::ImeCommit(_)));
         let physical_allowed = physical && !waiting_for_dom && !input.back && ui.is_enabled();
+        let had_physical_preedit = draft.physical_preedit;
         let plan = plan_physical_web_frame(
             &batch.raw,
             fresh,
             physical_allowed,
             draft.secret,
-            draft.physical_preedit,
+            had_physical_preedit,
         );
         draft.physical_preedit = plan.preedit_active;
         if plan.cancel {
@@ -880,7 +881,8 @@ impl WebInput {
             draft.physical_backspace = None;
         }
         let physical_changed = !plan.edits.is_empty();
-        let physical_owner = physical_changed || plan.preedit_active || waiting_for_dom;
+        // A frame that retires preedit still owns any simultaneous release.
+        let physical_owner = physical_changed || had_physical_preedit || plan.preedit_active || waiting_for_dom;
         if physical_owner {
             draft.osk.reserve_physical_draft_frame(ui.ctx());
         }
@@ -1051,6 +1053,14 @@ fn collect_raw_web_keys(ctx: &egui::Context) -> RawWebKeyBatch {
                 egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
                     batch.distinct_input = true;
                     batch.raw.push(RawWebKey::ImePreedit(text.clone()));
+                    false
+                }
+                #[allow(deprecated)]
+                egui::Event::Ime(egui::ImeEvent::Disabled) => {
+                    batch.distinct_input = true;
+                    // Hosts may end composition without sending empty preedit.
+                    // Normalize it to the same non-submitting boundary.
+                    batch.raw.push(RawWebKey::ImePreedit(String::new()));
                     false
                 }
                 egui::Event::Ime(_) => {
@@ -2005,6 +2015,44 @@ mod tests {
         let done = pad.frame_with_events(&[], true, vec![enter_edge(), enter_up()]).unwrap();
         assert_eq!((done.focus, done.value.as_str(), done.caret), (2, "next", 4));
         assert!(!pad.editor.is_open());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn m46u_web_platform_composition_release_needs_a_fresh_submit() {
+        use egui::{Event, ImeEvent};
+        let preedit = |text: &str| Event::Ime(ImeEvent::Preedit {
+            text: text.into(), active_range_chars: None,
+        });
+        for terminal in [Event::Ime(ImeEvent::Disabled), preedit("")] {
+            let mut pad = Pad::default();
+            let req = json!({"type":"keyboard", "id": 63, "secret": false, "value": "base"});
+            assert!(pad.editor.message_with_ui_language(&req, EN).is_none());
+            for _ in 0..4 { assert!(pad.frame(&[], true).is_none()); }
+
+            let draft = pad.editor.draft.as_deref().unwrap();
+            let hit = draft.preview_tap.presented.unwrap().1;
+            let at = pos2(hit.clip.left() + 2.0, hit.clip.center().y);
+            assert!(pad.frame_with_events(&[], true, vec![w53_web_preview_edge(at, true)]).is_none());
+            assert!(pad.editor.draft.as_deref().unwrap().preview_tap.down.is_some());
+
+            // IME opens while the previous press is still down.
+            assert!(pad.frame_with_events(&[], true, vec![preedit("old")]).is_none());
+            assert!(pad.editor.draft.as_deref().unwrap().physical_preedit);
+            assert!(pad.frame_with_events(&[Press::Y, Press::Rt], true, vec![
+                w53_web_preview_edge(at, false), terminal, enter_edge(), enter_up()
+            ]).is_none());
+            let draft = pad.editor.draft.as_deref().unwrap();
+            assert!(!draft.physical_preedit);
+            assert!(draft.preview_tap.down.is_none());
+            assert_eq!((draft.value.as_str(), draft.osk.caret), ("base", 4));
+
+            let done = pad.frame_with_events(&[], true, vec![enter_edge(), enter_up()])
+                .expect("a fresh independent Enter can now confirm");
+            assert_eq!((done.focus, done.value.as_str(), done.caret), (1, "base", 4));
+            assert!(pad.frame_with_events(&[], true, vec![enter_edge(), enter_up()]).is_none());
+            assert!(!pad.editor.is_open());
+        }
     }
 
     #[test]

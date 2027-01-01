@@ -368,7 +368,10 @@ impl Catalog {
         }) else {
             return false;
         };
-        self.entries.iter().filter(|e| e.name == name).count() <= 1
+        // The inventory scanner removes duplicate manifests from plugins;
+        // a single Loader record is still ambiguous when that scan said so.
+        !self.local.ambiguous_names.contains(name)
+            && self.entries.iter().filter(|e| e.name == name).count() <= 1
             && self.local.plugins.iter().filter(|p| p.name == name).count() <= 1
     }
 }
@@ -6235,17 +6238,37 @@ mod refresh_return_tests {
             &[],
         );
         let previous = make_catalog(vec![entry(&same_v1), entry(&clean)]);
-        let refreshed = make_catalog(vec![entry(&same_v1), entry(&same_v2), entry(&same_v1), entry(&clean)]);
+        let duplicate_loader = make_catalog(vec![
+            entry(&same_v1), entry(&same_v2), entry(&same_v1), entry(&clean),
+        ]);
+        // Inventory::scan_at with two valid same-name manifests records the
+        // name and excludes both manifests, while Loader may still list one.
+        let duplicate_install = Catalog::new(
+            Inventory {
+                plugins: vec![clean.clone(), local_only.clone()],
+                ambiguous_names: [same_v1.name.clone()].into_iter().collect(),
+                unreadable: 2,
+                ..Default::default()
+            },
+            manage::Snapshot::test_snapshot("v3.3.1", vec![entry(&same_v1), entry(&clean)], false),
+            None,
+            &[],
+        );
         let old_id = Selection::Loader(0).id(&previous).unwrap();
-        let clean_id = Selection::Loader(3).id(&refreshed).unwrap();
-        let local_id = Selection::Local(2).id(&refreshed).unwrap();
-        for scale in [1.0, 1.42, 1.5] {
+        for (refreshed, clean_index, local_index, query, scale) in
+            [(&duplicate_loader, 3, 2, ""), (&duplicate_install, 1, 1, "synthetic")]
+                .into_iter()
+                .flat_map(|(catalog, clean, local, query)| [1.0, 1.42, 1.5]
+                    .map(|scale| (catalog, clean, local, query, scale)))
+        {
+            let clean_id = Selection::Loader(clean_index).id(refreshed).unwrap();
+            let local_id = Selection::Local(local_index).id(refreshed).unwrap();
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
             let screen = Rect::from_min_size(pos2(0., 0.), vec2(1300., 2000.));
             let span = egui::Rangef::new(80., 80. + 270. * scale);
-            let mut search = controls::PluginSearch::fixture("");
+            let mut search = controls::PluginSearch::fixture(query);
             let mut focus = Focus::default();
             let mut textures = crate::test_textures::FrameTextures::default();
             focus.current = Some(old_id);
@@ -6278,15 +6301,15 @@ mod refresh_return_tests {
             };
             assert!(draw(&mut focus, &previous, None, false,
                 vec![egui::Event::PointerMoved(pos), pointer(true)]).is_none());
-            assert!(draw(&mut focus, &refreshed, None, true, vec![pointer(false)]).is_none());
+            assert!(draw(&mut focus, refreshed, None, true, vec![pointer(false)]).is_none());
             assert_eq!(focus.current, Some(controls::catalog_search_id()));
-            assert!(draw(&mut focus, &refreshed, Some(Dir::Down), false, vec![]).is_none());
+            assert!(draw(&mut focus, refreshed, Some(Dir::Down), false, vec![]).is_none());
             assert_eq!(focus.current, Some(clean_id));
-            assert!(draw(&mut focus, &refreshed, Some(Dir::Down), false, vec![]).is_none());
+            assert!(draw(&mut focus, refreshed, Some(Dir::Down), false, vec![]).is_none());
             assert_eq!(focus.current, Some(local_id));
-            assert!(draw(&mut focus, &refreshed, Some(Dir::Up), false, vec![]).is_none());
-            assert!(matches!(draw(&mut focus, &refreshed, None, true, vec![]),
-                Some(controls::Intent::Select(Selection::Loader(3)))));
+            assert!(draw(&mut focus, refreshed, Some(Dir::Up), false, vec![]).is_none());
+            assert!(matches!(draw(&mut focus, refreshed, None, true, vec![]),
+                Some(controls::Intent::Select(Selection::Loader(index))) if index == clean_index));
         }
     }
 

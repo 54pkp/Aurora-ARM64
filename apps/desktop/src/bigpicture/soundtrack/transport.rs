@@ -1427,6 +1427,144 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m46u_replacement_peer_owns_seek_clock_and_eof_at_album_tail() {
+        struct MetadataPeer {
+            replies: io::Cursor<Vec<u8>>,
+            requests: Vec<u8>,
+        }
+        impl Read for MetadataPeer {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.replies.read(buf)
+            }
+        }
+        impl Write for MetadataPeer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.requests.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let peer = |rows: &[Value]| {
+            let replies = rows
+                .iter()
+                .map(|row| row.to_string() + "\n")
+                .collect::<String>();
+            BufReader::new(MetadataPeer {
+                replies: io::Cursor::new(replies.into_bytes()),
+                requests: Vec::new(),
+            })
+        };
+        let reply = |request_id, data: Value| {
+            json!({"request_id": request_id, "error": "success", "data": data})
+        };
+        let start = |id| json!({"event": "start-file", "playlist_entry_id": id});
+        let eof = |id| json!({"event": "end-file", "playlist_entry_id": id, "reason": "eof"});
+        let writes = |ipc: &BufReader<MetadataPeer>| {
+            std::str::from_utf8(&ipc.get_ref().requests)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap()["command"].clone())
+                .collect::<Vec<_>>()
+        };
+
+        // The first track has a real authenticated EOF. A manual/automatic
+        // handoff must give the successor independent request and EOF state.
+        let mut previous = PlaybackEvents::default();
+        previous.observe(&start(7), ClockStamp::now());
+        previous.note_readback(Some(false), ClockStamp::now());
+        previous.observe(&eof(7), ClockStamp::now());
+        let plan = PlaybackPlan::new(2);
+        assert!(matches!(previous.end_state(ClockStamp::now()), Ok(PlaybackEnd::Eof)));
+        assert_eq!(plan.after(PlaybackIntent::Album, 0), Some(1));
+
+        // This reaches the real pause -> seek preflight -> readback path.
+        // During duration polling a duplicate old request number arrives,
+        // followed by the successor's exact short or missing duration.
+        let retire = |duration: Value, target| {
+            let mut current = PlaybackEvents::default();
+            let mut serial = 0;
+            let output = json!({"format": "s16", "samplerate": 48_000, "channel-count": 2});
+            let mut ipc = peer(&[
+                start(8),
+                reply(1, Value::Null),
+                reply(2, json!(2.0)),
+                reply(2, json!(120.0)),
+                reply(3, duration.clone()),
+                reply(4, json!(true)),
+                reply(5, json!("fd://0")),
+                reply(6, json!("pipewire")),
+                reply(7, output),
+                reply(8, json!(true)),
+                reply(9, json!(2.0)),
+                reply(10, duration),
+                reply(11, json!(true)),
+                reply(12, json!(40.0)),
+                reply(13, json!(false)),
+                // Even a late end event for the old entry on the *current*
+                // connection is never a valid EOF or a paused recovery.
+                eof(7),
+                reply(14, Value::Null),
+            ]);
+            assert!(pause_peer(&mut ipc, &mut serial, &mut current, true).unwrap());
+            assert_eq!(
+                seek_peer(&mut ipc, &mut serial, &mut current, target, true, |_| {
+                    panic!("a retired or out-of-bounds clock must not reach live seek admission")
+                })
+                .unwrap(),
+                SeekOutcome::NotAccepted
+            );
+            assert!(current.paused_seek_at.is_none());
+            let PlaybackRead::State(Some((true, values, _))) =
+                truth_peer(&mut ipc, &mut serial, &mut current).unwrap()
+            else {
+                panic!("recover only the current peer's independently confirmed pause");
+            };
+            assert!(!values.admits(target));
+            assert!(truth_peer(&mut ipc, &mut serial, &mut current).is_err());
+            let commands = writes(&ipc);
+            assert_eq!(commands[0], json!(["set_property", "pause", true]));
+            assert_eq!(
+                &commands[1..4],
+                &[
+                    json!(["get_property", "time-pos"]),
+                    json!(["get_property", "duration"]),
+                    json!(["get_property", "seekable"]),
+                ]
+            );
+            assert!(!commands.iter().any(|command| command[0] == "seek"));
+        };
+        retire(json!(10.0), 10_000); // The exact exclusive upper bound.
+        retire(json!(0.0), 1); // Empty clock cannot arm seek or reload.
+        retire(Value::Null, 1); // Unknown clock is not a playable duration.
+
+        // An in-range press still reaches the same successor, and the
+        // matching paused end may reload that entry, never advance.
+        let mut current = PlaybackEvents::default();
+        let mut serial = 0;
+        let mut ipc = peer(&[
+            start(8),
+            reply(1, Value::Null),
+            reply(2, json!(2.0)),
+            reply(3, json!(10.0)),
+            reply(4, json!(true)),
+            eof(8),
+            reply(5, Value::Null),
+        ]);
+        assert!(pause_peer(&mut ipc, &mut serial, &mut current, true).unwrap());
+        assert_eq!(
+            seek_peer(&mut ipc, &mut serial, &mut current, 9_999, true, |_| true).unwrap(),
+            SeekOutcome::PausedEof
+        );
+        assert_eq!(writes(&ipc).last(), Some(&json!(["seek", 9.999, "absolute+exact"])));
+        assert!(matches!(current.end_state(ClockStamp::now()), Ok(PlaybackEnd::PausedSeekEof)));
+        assert_eq!(plan.after(PlaybackIntent::Album, 1), None);
+        assert_eq!(PlaybackPlan::new(0).after(PlaybackIntent::Album, 0), None);
+    }
+
+
+    #[test]
     fn w53_soundtrack_source_is_exact_disc_path_and_stamp_after_rescan() {
         // Synthetic metadata only: no paths are opened and there is no player.
         let current = Track {
