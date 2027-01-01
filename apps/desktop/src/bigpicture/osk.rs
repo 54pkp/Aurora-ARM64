@@ -695,6 +695,7 @@ struct NativeExtendedTouch {
     pos: Pos2,
     frame: u64,
     strip: Option<NativeExtendedStrip>,
+    tap: Option<ExtendedPointerCapture>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -707,8 +708,33 @@ enum NativeExtendedEdge {
 impl NativeExtendedTouch {
     fn begin(view: NativeExtendedView, cap: &RenderedCap, events: &[egui::Event],
         frame: u64, pressed: bool, down: bool, released: bool) -> Option<Self> {
+        if !pressed || !down || released {
+            return None;
+        }
+        let capture = Self::begin_contact(view, cap, events, frame)?;
+        cap.rect.contains(capture.pos).then_some(capture)
+    }
+
+    fn begin_popup_tap(view: NativeExtendedView, cap: &RenderedCap, events: &[egui::Event],
+        frame: u64, popup: Rect, clip: Rect, pills: &[Rect]) -> Option<Self> {
+        let mut capture = Self::begin_contact(view, cap, events, frame)?;
+        let mut presses = events.iter().filter_map(|event| match *event {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, pos, .. } =>
+                Some(pos),
+            _ => None,
+        });
+        if presses.next() != Some(capture.pos) || presses.next().is_some() {
+            return None;
+        }
+        capture.tap = Some(ExtendedPointerCapture::begin(capture.pos, popup, clip, pills)?);
+        capture.strip = Some(NativeExtendedStrip::new(popup, clip, pills)?);
+        Some(capture)
+    }
+
+    fn begin_contact(view: NativeExtendedView, cap: &RenderedCap, events: &[egui::Event],
+        frame: u64) -> Option<Self> {
         use egui::{Event, TouchPhase};
-        if !pressed || !down || released || !complete_cap(cap.rect, view.cap_clip) {
+        if !complete_cap(cap.rect, view.cap_clip) {
             return None;
         }
         let mut contacts = events.iter().filter_map(|event| match *event {
@@ -717,12 +743,12 @@ impl NativeExtendedTouch {
         });
         let (device, finger, phase, pos) = contacts.next()?;
         if phase != TouchPhase::Start || contacts.next().is_some()
-            || !cap.rect.contains(pos) || !view.surface_clip.contains(pos)
+            || !view.surface_clip.contains(pos)
             || events.iter().any(|e| matches!(e, Event::WindowFocused(false) | Event::PointerGone)) {
             return None;
         }
         Some(Self { view, device, finger, anchor: cap.id, anchor_rect: cap.rect,
-            base: cap.extended_base?, pos, frame, strip: None })
+            base: cap.extended_base?, pos, frame, strip: None, tap: None })
     }
 
     // Preserve an already-projected legitimate quick tap; do not invent
@@ -764,14 +790,25 @@ impl NativeExtendedTouch {
         if self.frame.checked_add(1) != Some(frame) || pressed {
             return NativeExtendedEdge::Retired;
         }
-        let region = self.strip.as_ref().map_or(self.anchor_rect, |strip|
-            self.anchor_rect.union(strip.popup).intersect(strip.clip));
+        let region = if let Some(tap) = &self.tap {
+            tap.clip
+        } else {
+            self.strip.as_ref().map_or(self.anchor_rect, |strip|
+                self.anchor_rect.union(strip.popup).intersect(strip.clip))
+        };
         let mut end = None;
         let mut gone = false;
+        let mut projected_end = None;
         for event in events {
             match *event {
                 Event::WindowFocused(false) => return NativeExtendedEdge::Retired,
                 Event::PointerGone => gone = true,
+                Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. }
+                    if self.tap.is_some() => {
+                    if projected_end.replace(pos).is_some() {
+                        return NativeExtendedEdge::Retired;
+                    }
+                }
                 Event::Touch { device_id, id, phase, pos, .. } => {
                     if self.device != device_id || self.finger != id || end.is_some()
                         || !pos.x.is_finite() || !pos.y.is_finite()
@@ -791,8 +828,12 @@ impl NativeExtendedTouch {
         if let Some(pos) = end {
             // A native end may have a matching projected PointerGone. A
             // second held mouse/finger or a standalone lost pointer is not it.
-            if down { NativeExtendedEdge::Retired } else { NativeExtendedEdge::End(pos) }
-        } else if gone || released || !down {
+            if down || (self.tap.is_some() && (!released || projected_end != Some(pos))) {
+                NativeExtendedEdge::Retired
+            } else {
+                NativeExtendedEdge::End(pos)
+            }
+        } else if gone || released || !down || projected_end.is_some() {
             NativeExtendedEdge::Retired
         } else { NativeExtendedEdge::Held }
     }
@@ -9203,8 +9244,8 @@ fn draw_panel(
             state.extended_popup = None;
         } else if let Some(mut capture) = state.native_extended_touch.take() {
             // The original touch can enter a pill only after the actual strip
-            // has painted. New mouse presses are handled by the old path,
-            // after this original contact has retired.
+            // has painted. A subsequent native tap owns its own contact
+            // and retains the tap origin rather than inheriting the slide.
             let same_anchor = native_view.is_some_and(|view| capture.current_anchor(view, caps))
                 && capture.anchor == popup.anchor_id && capture.base == popup.base_char;
             let geometry_ok = if let Some(strip) = &capture.strip {
@@ -9222,7 +9263,8 @@ fn draw_panel(
                     pressed, down, released));
                 match edge {
                     NativeExtendedEdge::Held => {
-                        if let Some(index) = capture.strip.as_ref().and_then(|strip| strip.variant(capture.pos))
+                        if capture.tap.is_none()
+                            && let Some(index) = capture.strip.as_ref().and_then(|strip| strip.variant(capture.pos))
                             && let Some(live) = state.extended_popup.as_mut() && live.selected != index {
                             live.selected = index;
                             ui.ctx().request_repaint();
@@ -9230,11 +9272,24 @@ fn draw_panel(
                         state.native_extended_touch = Some(capture);
                     }
                     NativeExtendedEdge::End(pos) => {
-                        if let Some(index) = capture.strip.as_ref().and_then(|strip| strip.variant(pos))
-                            && let Some(&ch) = popup.variants.get(index) {
-                            extended_chosen = Some(ch);
-                            state.extended_popup = None;
-                            play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
+                        let resolved = if let Some(tap) = capture.tap.take() {
+                            ui.input(|i| i.pointer.primary_clicked()
+                                && i.pointer.interact_pos() == Some(pos))
+                                .then(|| tap.finish(pos, popup_rect, clip, &pill_rects)).flatten()
+                        } else {
+                            capture.strip.as_ref().and_then(|strip| strip.variant(pos))
+                                .map(ExtendedPointerRelease::Variant)
+                        };
+                        match resolved {
+                            Some(ExtendedPointerRelease::Variant(index)) => {
+                                if let Some(&ch) = popup.variants.get(index) {
+                                    extended_chosen = Some(ch);
+                                    state.extended_popup = None;
+                                    play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
+                                }
+                            }
+                            Some(ExtendedPointerRelease::Dismiss) => state.extended_popup = None,
+                            None => {}
                         }
                         // Release without a full pill leaves the ordinary
                         // popup available to a fresh tap. This native release
@@ -9247,6 +9302,36 @@ fn draw_panel(
                         state.extended_popup = None;
                         native_extended_rejected = true;
                     }
+                }
+            }
+        } else if popup_at_start && native_view.is_some() && ui.input(|i|
+            i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))) {
+            // A native edge is never an independent mouse click or an A
+            // confirmation. Admit only a clean new projected press paired
+            // with one native Start on the current popup geometry.
+            if native_armed && !stale_pointer && pressed && down && !released
+                && popup.pointer_capture.is_none()
+                && let Some(view) = native_view
+                && let Some(cap) = caps.iter().find(|cap| cap.id == popup.anchor_id
+                    && cap.extended_base == Some(popup.base_char))
+            {
+                state.native_extended_touch = ui.input(|i| i.multi_touch().is_none().then(||
+                    NativeExtendedTouch::begin_popup_tap(view, cap, &i.raw.events, native_frame,
+                        popup_rect, clip, &pill_rects)).flatten());
+            }
+            if state.native_extended_touch.is_none() {
+                if let Some(live) = state.extended_popup.as_mut() {
+                    live.pointer_capture = None;
+                }
+                // A trailing raw End/Cancel with no new projected press
+                // has no owner. A conflicting press or confirm closes the
+                // strip and fences any later projection of that gesture.
+                let native_start = ui.input(|i| i.raw.events.iter().any(|e| matches!(e,
+                    egui::Event::Touch { phase: egui::TouchPhase::Start, .. })));
+                if native_start || pressed || down || native_extended_competing
+                    || popup.pointer_capture.is_some() {
+                    state.extended_popup = None;
+                    native_extended_rejected = true;
                 }
             }
         } else if popup_at_start {
@@ -18680,6 +18765,116 @@ mod tests {
             Rect::from_min_max(Pos2::ZERO, pos2(50.0, 40.0)), &[a, b]).unwrap();
         assert_eq!(strip.variant(a.center()), Some(0));
         assert_eq!(strip.variant(b.center()), None, "a partly clipped pill is not a live choice");
+    }
+
+    fn m45s_ext_tap_fixture(ctx: &egui::Context, scale: f32, dock: OskPositionMode) -> OskState {
+        let mut state = w52_native_extended_fixture(ctx, scale, dock);
+        let anchor = w41_cap_rect(&state, state.extended_popup().unwrap().anchor_id).center();
+        assert!(w41_steam_synthetic_frame(ctx, &mut state, scale, 1.7,
+            w52_native_extended_edge(anchor, 7, egui::TouchPhase::End), OskInput::default()).0.is_empty());
+        assert!(state.native_extended_touch.is_none());
+        assert_eq!(state.extended_popup().unwrap().base_char, 'a');
+        state
+    }
+
+    #[test]
+    fn m45s_osk_new_native_pill_tap_rejects_raw_second_finger_cancel_and_competing_confirm() {
+        use egui::{Event, TouchPhase};
+        for (scale, dock) in [(1.0, OskPositionMode::DockBottom), (1.5, OskPositionMode::DockTop)] {
+            for fault in 0..4 {
+                let ctx = m5_steam_context();
+                let mut state = m45s_ext_tap_fixture(&ctx, scale, dock);
+                let pos = w18_osk_pill_point(&ctx, &state, scale, 1);
+                let mut draft = "synthetic".to_owned();
+                state.caret = 3;
+                state.selected_all = true;
+                let mut batch = |state: &mut OskState, time, events, input| {
+                    let actions = w41_steam_synthetic_frame(&ctx, state, scale, time, events, input).0;
+                    for &action in &actions {
+                        let _ = apply_overlay_action(state, &mut draft, action, None, false);
+                    }
+                    actions
+                };
+                assert!(batch(&mut state, 1.8,
+                    w52_native_extended_edge(pos, 8, TouchPhase::Start), OskInput::default()).is_empty());
+                let raw = |finger, phase| Event::Touch {
+                    device_id: egui::TouchDeviceId(1), id: egui::TouchId(finger), phase, pos, force: None,
+                };
+                let mut release = w52_native_extended_edge(pos, 8, TouchPhase::End);
+                let mut during = vec![];
+                let mut input = OskInput::default();
+                match fault {
+                    0 => during = vec![raw(9, TouchPhase::Start), raw(9, TouchPhase::Cancel)],
+                    1 => during = vec![raw(8, TouchPhase::Cancel)],
+                    2 => { input.confirm = true; input.rt = true; }
+                    _ => { release.insert(0, raw(9, TouchPhase::Start)); }
+                }
+                assert!(batch(&mut state, 1.85, during, OskInput::default()).is_empty());
+                assert!(batch(&mut state, 1.9, release, input).is_empty(),
+                    "fault {fault}: a short egui projection after native revocation cannot edit or submit");
+                assert_eq!((draft.as_str(), state.caret, state.selected_all), ("synthetic", 3, true));
+            }
+        }
+    }
+
+    #[test]
+    fn m45s_osk_new_native_pill_tap_and_independent_mouse_or_pad_commit_once() {
+        use egui::TouchPhase;
+        for mode in 0..3 {
+            let ctx = m5_steam_context();
+            let mut state = m45s_ext_tap_fixture(&ctx, 1.0, OskPositionMode::DockBottom);
+            let pos = w18_osk_pill_point(&ctx, &state, 1.0, 1);
+            let chosen = state.extended_popup().unwrap().variants[1];
+            let frame = |state: &mut OskState, at, events, input|
+                w41_steam_synthetic_frame(&ctx, state, 1.0, at, events, input).0;
+            assert!(frame(&mut state, 1.75, w52_native_extended_edge(pos, 7, TouchPhase::End),
+                OskInput::default()).is_empty(), "old release does not enter the strip");
+            let actions = if mode == 2 {
+                assert!(frame(&mut state, 1.8, vec![], OskInput { dir: Some(Dir::Right),
+                    ..Default::default() }).is_empty());
+                frame(&mut state, 1.9, vec![], OskInput { confirm: true, ..Default::default() })
+            } else {
+                let edges = |down| if mode == 0 {
+                    w52_native_extended_edge(pos, 8, if down { TouchPhase::Start } else { TouchPhase::End })
+                } else {
+                    w18_osk_pointer_edge(pos, down)
+                };
+                assert!(frame(&mut state, 1.8, edges(true), OskInput::default()).is_empty());
+                frame(&mut state, 1.9, edges(false), OskInput::default())
+            };
+            assert_eq!(actions, [OverlayAction::Char(chosen)], "independent mode {mode}");
+            assert!(state.extended_popup().is_none());
+            assert!(frame(&mut state, 2.0, vec![], OskInput::default()).is_empty());
+        }
+    }
+
+    #[test]
+    fn m45s_osk_new_native_pill_tap_does_not_cross_owner_page_or_scale() {
+        use egui::TouchPhase;
+        for change in 0..3 {
+            let ctx = m5_steam_context();
+            let mut state = m45s_ext_tap_fixture(&ctx, 1.0, OskPositionMode::DockBottom);
+            let pos = w18_osk_pill_point(&ctx, &state, 1.0, 1);
+            let frame = |state: &mut OskState, scale, time, events, input|
+                w41_steam_synthetic_frame(&ctx, state, scale, time, events, input).0;
+            assert!(frame(&mut state, 1.0, 1.8,
+                w52_native_extended_edge(pos, 8, TouchPhase::Start), OskInput::default()).is_empty());
+            let mut scale = 1.0;
+            match change {
+                0 => { state.sync_target(Id::unique("m45s-new-owner"), "synthetic"); }
+                1 => { state.set_steam_extra_page(SteamExtraPage::Symbols); }
+                _ => {
+                    scale = 1.5;
+                    state.apply_preferences(OskPreferences { scale_pct: 150,
+                        position: OskPositionMode::DockBottom, enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+                        ..Default::default() });
+                }
+            }
+            assert!(frame(&mut state, scale, 1.85, vec![], OskInput::default()).is_empty());
+            assert!(frame(&mut state, scale, 1.9,
+                w52_native_extended_edge(pos, 8, TouchPhase::End), OskInput { rt: true,
+                    ..Default::default() }).is_empty(), "retired owner/page/scale edge must not submit");
+        }
     }
 
     #[test]
