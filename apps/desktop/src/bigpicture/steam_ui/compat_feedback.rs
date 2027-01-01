@@ -398,7 +398,7 @@ impl DetailVisit {
         });
         update(self);
         let after = self.controls();
-        let receipt_changed = stage == Stage::Result && self.stage == Stage::Result && event != self.event;
+        let receipt_changed = self.result_receipt_changed(stage, event);
         if before != after || self.revision != revision || receipt_changed {
             if self.revision == revision { self.retire_rows(); }
             if let Some(action) = focused {
@@ -411,6 +411,10 @@ impl DetailVisit {
                 retire_feedback_press(bp, Some(target));
             }
         }
+    }
+
+    fn result_receipt_changed(&self, stage: Stage, event: Event) -> bool {
+        stage == Stage::Result && self.stage == Stage::Result && event != self.event
     }
 
     fn row_id(&self, index: usize) -> Id {
@@ -1305,7 +1309,14 @@ impl PropertiesVisit {
         (self.eligible && !self.blocked) || (active && self.selected)
     }
     fn poll(&mut self, bp: &mut BigPicture, state: &client::State, ctx: &egui::Context) {
+        self.update_rows(bp, ctx, |flow| flow.poll(state, ctx));
+    }
+
+    fn update_rows(
+        &mut self, bp: &mut BigPicture, ctx: &egui::Context, update: impl FnOnce(&mut DetailVisit),
+    ) {
         let stage = self.flow.stage;
+        let event = self.flow.event;
         let was_unverified = self.flow.unverified;
         let revision = self.flow.revision;
         let old_rows = self.flow.controls();
@@ -1313,7 +1324,7 @@ impl PropertiesVisit {
             old_rows.iter().enumerate().find_map(|(index, (_, _, action))|
                 (bp.focus.current == Some(self.flow.action_row_id(index, *action))).then_some(*action))
         } else { None };
-        self.flow.poll(state, ctx);
+        update(&mut self.flow);
         self.observe_initial_discovery(ctx);
         if self.flow.unverified {
             self.eligible = false;
@@ -1323,7 +1334,11 @@ impl PropertiesVisit {
             self.eligible = false;
         }
         let rows = self.flow.controls();
-        if old_rows != rows || self.flow.revision != revision || was_unverified != self.flow.unverified {
+        // An in-flight and a verified result can both show only Close.
+        // A press witnessed on the former must not dismiss the new receipt.
+        if old_rows != rows || self.flow.revision != revision || was_unverified != self.flow.unverified
+            || self.flow.result_receipt_changed(stage, event)
+        {
             if self.flow.revision == revision { self.flow.retire_rows(); }
             if let Some(old_focus) = old_focus {
                 // Match the action, not the old ordinal: Retry can move Close.
@@ -1824,6 +1839,41 @@ mod tests {
                 assert!(!continuing(flow.presented.as_ref(), 10, &[scaled]));
                 assert_eq!(flow.controls().iter().any(|(_, _, i)| *i == Intent::Retry), close_index == 1);
                 assert!(flow.apply(&state, Intent::Confirm).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn m44d_properties_late_receipt_retires_old_close_even_when_rows_match() {
+        let ctx = egui::Context::default();
+        let seen = State { prompt: Some(false), eligible: Some(true), existing: Some(Opinion::Agree) };
+        for received in [Event::ConfirmedOpinion(seen), Event::AlreadyRecordedOpinion(seen)] {
+            for focus_in_result in [true, false] {
+                let (mut bp, _, mut visit) = property_fixture();
+                visit.flow.event = Event::Submitting;
+                visit.flow.set_stage(Stage::Result);
+                let rows = visit.flow.controls();
+                let close = visit.flow.action_row_id(0, Intent::Close);
+                let rail = GamePropertiesTab::Feedback.id();
+                let before = visit.flow.revision;
+                visit.flow.visible = true;
+                visit.flow.current_rows = vec![witnessed(close)];
+                visit.flow.presented = Some(Presented { frame: 8, rows: visit.flow.current_rows.clone() });
+                visit.flow.intent = Some(Intent::Close);
+                bp.focus.current = Some(if focus_in_result { close } else { rail });
+                // The same update/retirement runs whether the mailbox is polled
+                // before paint or between paint and the final intent gate.
+                visit.update_rows(&mut bp, &ctx, |flow| flow.project_event(received, &ctx));
+                assert!(visit.flow.event == received && visit.flow.stage == Stage::Result);
+                assert_eq!(visit.flow.controls(), rows, "this transition has identical Close rows");
+                let fresh_close = visit.flow.action_row_id(0, Intent::Close);
+                assert_ne!(before, visit.flow.revision, "finish_properties must reject the old revision");
+                assert_ne!(fresh_close, close);
+                assert!(visit.flow.presented.is_none() && visit.flow.intent.is_none());
+                assert_eq!(bp.focus.current, Some(if focus_in_result { fresh_close } else { rail }));
+                let revision = visit.flow.revision;
+                visit.update_rows(&mut bp, &ctx, |flow| flow.project_event(received, &ctx));
+                assert_eq!(revision, visit.flow.revision, "early receipt is not retired again on repoll");
             }
         }
     }
