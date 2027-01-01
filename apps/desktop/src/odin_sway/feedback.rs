@@ -147,7 +147,10 @@ pub(super) fn current_mode_fields(output: &Value) -> Option<(u32, u32, Option<u3
     Some((dimension("width")?, dimension("height")?, mode_refresh_mhz(output)))
 }
 
-fn current_output_mode(data: &Value) -> Option<CurrentOutputMode> {
+// Connector and power are explicit compositor metadata, independent of the
+// nominal mode. Do not select a connector from two active entries, an
+// unknown lifecycle, or even an inactive duplicate of the selected name.
+fn unique_powered_physical_output(data: &Value) -> Option<&Value> {
     let outputs = data.as_array()?;
     let mut active = outputs.iter().filter(|o| o["active"] != false);
     let selected = active.next()?;
@@ -158,8 +161,19 @@ fn current_output_mode(data: &Value) -> Option<CurrentOutputMode> {
     if !["DSI-", "eDP-", "DP-", "HDMI-", "DVI-", "VGA-"].iter().any(|p| name.starts_with(p))
         || outputs.iter().filter(|o| o["name"].as_str() == Some(name)).count() != 1
     { return None; }
-    let (width_px, height_px, refresh_mhz) = current_mode_fields(selected)?;
-    Some(CurrentOutputMode { connector: name.to_owned(), width_px, height_px, refresh_mhz: refresh_mhz? })
+    Some(selected)
+}
+
+fn physical_output_mode(output: &Value) -> Option<CurrentOutputMode> {
+    let (width_px, height_px, refresh_mhz) = current_mode_fields(output)?;
+    Some(CurrentOutputMode {
+        connector: output.get("name")?.as_str()?.to_owned(),
+        width_px, height_px, refresh_mhz: refresh_mhz?,
+    })
+}
+
+fn current_output_mode(data: &Value) -> Option<CurrentOutputMode> {
+    physical_output_mode(unique_powered_physical_output(data)?)
 }
 
 /// Negative nominal-mode evidence is distinct from a failed query. Only a
@@ -469,9 +483,11 @@ struct DisplayObservation {
 }
 
 fn display_observation(data: &Value) -> Option<DisplayObservation> {
-    let mode = current_output_mode(data)?;
-    let outputs = data.as_array()?;
-    let out = outputs.iter().find(|o| o["name"].as_str() == Some(mode.connector.as_str()))?;
+    observe_physical_output(unique_powered_physical_output(data)?)
+}
+
+fn observe_physical_output(out: &Value) -> Option<DisplayObservation> {
+    let mode = physical_output_mode(out)?;
     // Old Sway reports no live field. Preserve the mode/HDR observation;
     // even twelve perfectly direct frozen before-menu frames are not live.
     let live = match out.get("aurora_live_output") {
@@ -493,8 +509,15 @@ fn display_observation(data: &Value) -> Option<DisplayObservation> {
 }
 
 fn joined_display_observation(before: &Value, after: &Value) -> Option<DisplayObservation> {
-    let first = display_observation(before)?;
-    let mut second = display_observation(after)?;
+    let first_out = unique_powered_physical_output(before)?;
+    let second_out = unique_powered_physical_output(after)?;
+    // A rotation, including a half-turn, can leave the native mode and
+    // logical axis order identical. Do not publish a torn observation while
+    // the OUTPUT event is still in flight. Legacy absence on both sides
+    // does not change the existing mode/HDR contract.
+    if first_out.get("transform") != second_out.get("transform") { return None; }
+    let first = observe_physical_output(first_out)?;
+    let mut second = observe_physical_output(second_out)?;
     if first.target != second.target || first.hdr != second.hdr { return None; }
     second.dsi_contract_seen |= first.dsi_contract_seen;
     match (first.live, second.live) {
@@ -1723,19 +1746,22 @@ fn parse_summary(data: &Value, virtual_output: bool) -> Option<OutputSummary> {
     if internal.is_none() && external.is_none() && virtual_out.is_none() { return None; }
     // Select only a unique explicit target. The topology flags can remain
     // true for both physical outputs without claiming either as primary.
-    let primary = if virtual_output { powered_output(data, true) } else {
-        current_output_mode(data).and_then(|mode| outputs.iter().find(|o|
-            o["name"].as_str() == Some(mode.connector.as_str())))
-    };
-    let view = primary.and_then(|_| parse(data, virtual_output));
+    let primary = if virtual_output { powered_output(data, true) }
+        else { unique_powered_physical_output(data) };
+    // Keep the powered connector visible while Sway omits current_mode.
+    // The connector alone must not promote an advertised refresh rate or
+    // fabricate HDR/scanout evidence during that gap.
+    let details = primary.filter(|out| virtual_output
+        || current_mode_fields(out).and_then(|(_, _, refresh)| refresh).is_some());
+    let view = details.and_then(|_| parse(data, virtual_output));
     Some(OutputSummary {
         view,
         internal_active: internal.is_some(),
         external_active: external.is_some(),
         virtual_active: virtual_out.is_some(),
         active_connector: primary.and_then(|o| o.get("name")?.as_str()).map(str::to_owned),
-        refresh_mhz: primary.and_then(mode_refresh_mhz),
-        hdr: primary.and_then(|o| o.get("hdr")?.as_bool()),
+        refresh_mhz: details.and_then(mode_refresh_mhz),
+        hdr: details.and_then(|o| o.get("hdr")?.as_bool()),
     })
 }
 
@@ -3271,6 +3297,90 @@ mod tests {
         assert_eq!(parse(&data, false), Some(View::Incomplete));
         data[0]["aurora_before_menu"].as_object_mut().unwrap().remove("xwayland_per_frame");
         assert_eq!(parse(&data, false), Some(View::Incomplete));
+    }
+
+    #[test]
+    fn m44r_powered_connector_survives_missing_mode_without_stale_rate() {
+        let internal = json!({"name":"DSI-1","id":17,"active":true,"power":true,
+            "transform":"normal","hdr":false,
+            "current_mode":{"width":1080,"height":1920,"refresh":120000}});
+        let external = json!({"name":"DP-1","id":31,"active":true,"power":true,
+            "transform":"90","hdr":true,
+            "current_mode":{"width":1920,"height":1080,"refresh":60000}});
+        let mut asleep = internal.clone();
+        asleep["active"] = json!(false);
+        asleep["power"] = json!(false);
+        let dual = json!([external.clone(), internal.clone()]);
+        let both = parse_summary(&dual, false).unwrap();
+        assert!(both.internal_active && both.external_active);
+        assert_eq!((both.active_connector, both.refresh_mhz, both.hdr, both.view),
+            (None, None, None, None));
+        let docked = json!([asleep.clone(), external.clone()]);
+        let docked_summary = parse_summary(&docked, false).unwrap();
+        assert_eq!(docked_summary.active_connector.as_deref(), Some("DP-1"));
+        assert_eq!(docked_summary.refresh_mhz, Some(60000));
+        assert_eq!(docked_summary.hdr, Some(true));
+
+        for (mut powered, expected_internal) in [(internal.clone(), true), (external, false)] {
+            let connector = powered["name"].as_str().unwrap().to_owned();
+            let node_id = powered["id"].as_u64();
+            let previous = json!([powered.clone()]);
+            assert_eq!(parse_summary(&previous, false).unwrap().refresh_mhz,
+                Some(if expected_internal {120000} else {60000}));
+            let mode = powered.as_object_mut().unwrap().remove("current_mode").unwrap();
+            // The advertised list is neither an active mode nor proof of power.
+            powered["modes"] = json!([mode]);
+            let mut gap = json!([powered.clone()]);
+            if !expected_internal { gap.as_array_mut().unwrap().push(asleep.clone()); }
+            let summary = parse_summary(&gap, false).unwrap();
+            assert_eq!((summary.internal_active, summary.external_active),
+                (expected_internal, !expected_internal));
+            assert_eq!(summary.active_connector.as_deref(), Some(connector.as_str()),
+                "a powered connector remains identified while mode is missing");
+            assert_eq!((summary.refresh_mhz, summary.hdr, summary.view), (None, None, None));
+            assert_eq!(joined_missing_nominal_mode(&gap, &gap, 11, 12, 10),
+                Some(MissingNominalMode::MissingMode { connector: connector.clone(), node_id }));
+            assert!(joined_display_observation(&previous, &gap).is_none());
+            assert!(joined_missing_nominal_mode(&previous, &gap, 11, 12, 10).is_none());
+
+            let mut unknown_power = powered.clone();
+            unknown_power["power"] = Value::Null;
+            let unknown = json!([unknown_power]);
+            assert!(parse_summary(&unknown, false).is_none());
+            assert!(missing_nominal_mode(&unknown).is_none());
+            powered["power"] = json!(false);
+            let off = json!([powered]);
+            assert!(parse_summary(&off, false).is_none());
+            assert_eq!(missing_nominal_mode(&off), Some(MissingNominalMode::NoUniqueOutput));
+        }
+        let mut returned = internal;
+        returned["transform"] = json!("270");
+        let fresh = json!([returned]);
+        let fresh_summary = parse_summary(&fresh, false).unwrap();
+        assert_eq!(fresh_summary.active_connector.as_deref(), Some("DSI-1"));
+        assert_eq!(fresh_summary.refresh_mhz, Some(120000));
+        assert_eq!(property_display_size(&fresh), Some((1920,1080)));
+        assert!(joined_display_observation(&docked, &fresh).is_none());
+    }
+
+    #[test]
+    fn m44r_bracket_rejects_rotation_on_same_native_mode() {
+        let mut panel = fixture_output("DSI-1", Some(false), 1920, 120000);
+        panel[0]["transform"] = json!("normal");
+        let mut rotated = panel.clone();
+        rotated[0]["transform"] = json!("180");
+        // The logical axis order and KMS mode are unchanged at 180°,
+        // but a bracket spanning a rotation is not continuous evidence.
+        assert_eq!(current_output_mode(&panel), current_output_mode(&rotated));
+        assert_eq!(property_display_size(&panel), property_display_size(&rotated));
+        assert!(joined_display_observation(&panel, &rotated).is_none());
+        assert!(joined_display_observation(&rotated, &panel).is_none());
+        assert_eq!(joined_display_observation(&rotated, &rotated).unwrap().hdr, Some(false));
+        let mut absent = rotated.clone();
+        absent[0].as_object_mut().unwrap().remove("transform");
+        assert!(joined_display_observation(&rotated, &absent).is_none());
+        assert!(joined_display_observation(&absent, &absent).is_some(),
+            "old compositor without transform on both readings remains supported");
     }
 
     #[test]
