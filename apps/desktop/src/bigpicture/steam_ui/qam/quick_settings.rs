@@ -645,6 +645,7 @@ fn w52_bluetooth_nav_real_paint_requires_current_whole_row_and_same_contact() {
             let mut focus = Focus::default();
             let mut now = 1.0;
             let frame_scale = std::cell::Cell::new(scale);
+            let navigation_available = std::cell::Cell::new(true);
             let mut frame = |focus: &mut Focus, visit: u64, active: bool, press: bool,
                 on: Option<bool>, viewport: Rect, events: Vec<Event>| {
                 now += 0.1;
@@ -660,7 +661,10 @@ fn w52_bluetooth_nav_real_paint_requires_current_whole_row_and_same_contact() {
                         bounds: viewport,
                     }), ..Default::default() };
                     got = draw_scoped_quick_settings_sections(ui, focus, None, 0, pane, viewport,
-                        pane.top(), frame_scale.get(), active, false, Place::Page, &current, availability, drag).1;
+                        pane.top(), frame_scale.get(), active, false, Place::Page, &current,
+                        QuickSettingsAvailability {
+                            bluetooth_navigation_available: navigation_available.get(), ..availability
+                        }, drag).1;
                     focus.end(&[row_id("system-bluetooth")], row_id("system-bluetooth"));
                 });
                 textures.finish(&mut out);
@@ -720,6 +724,19 @@ fn w52_bluetooth_nav_real_paint_requires_current_whole_row_and_same_contact() {
                 assert_eq!(frame(&mut focus, 7, true, true, Some(true), pane, vec![]),
                     Some(QuickSettingsSectionIntent::OpenBluetoothSettings(entry)));
             }
+            // Revoking navigation independently of the radio retires the old
+            // contact too. Restoring the same entry before up is not a new tap.
+            assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, vec![]), None);
+            assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, edge(5, true)), None);
+            navigation_available.set(false);
+            assert_eq!(frame(&mut focus, 7, true, true, Some(true), pane, vec![]), None);
+            assert!(!focus.exists(entry.id()));
+            navigation_available.set(true);
+            assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, edge(5, false)), None);
+            assert!(focus.exists(entry.id()));
+            assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, edge(6, true)), None);
+            assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, edge(6, false)),
+                Some(QuickSettingsSectionIntent::OpenBluetoothSettings(entry)));
             // The switch's established A still emits only its original toggle,
             // not the new Settings navigation.
             assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, vec![]), None);
@@ -1626,8 +1643,11 @@ fn prepare_row_reveal(
         && row.rect.height() <= clip.height() && row.rect.left() >= clip.left() && row.rect.right() <= clip.right())
         && super::super::super::handoff::focused(ctx)
     {
+        // Managed navigation availability can change independently of the
+        // confirmed radio bit. Follow the actual expansion, not just On/Off.
         let shifted = previous.is_none() && dir.is_none() && !clip.contains_rect(row.rect)
-            && prior_bt.is_some_and(|old| old.scope == bt_scope && old.expanded != bt_expanded && bt_readback == Some(!old.readback));
+            && prior_bt.is_some_and(|old| old.scope == bt_scope && old.expanded != bt_expanded
+                && bt_readback.is_some_and(|readback| readback || old.readback));
         if shifted || retained_bt.is_some() {
             let ready = clip.contains_rect(row.rect);
             if !ready {
@@ -3747,31 +3767,43 @@ mod tests {
                         assert_eq!(h.frame_with_events(scroll,None,false,false,
                             vec![egui::Event::WindowFocused(true)]).2,None);
                     }
-                    for (was_on,old_rect) in [(false,off_rows[5].unwrap().rect),(true,on_rows[5].unwrap().rect)] {
-                        // Enabling shifts the BT switch upward near the top;
-                        // disabling shifts it downward near the bottom.
-                        let scroll=if was_on {(old_rect.bottom()-view.top())/scale-170.+8.}
-                            else {(old_rect.top()-view.top())/scale-8.};
-                        h.model.bluetooth_enabled=Some(was_on);
-                        h.focus.current=Some(bt);
-                        assert_eq!(h.frame(scroll,None,false,false).2,None);
-                        assert!(h.focus.exists(bt) && h.focus.current==Some(bt));
-                        h.model.bluetooth_enabled=Some(!was_on);
-                        let (offer,settled,intent)=h.frame(scroll,None,true,false);
-                        let (id,target)=offer.expect("same scoped Bluetooth row reflow offer");
-                        assert_eq!((id,settled,intent),(bt,false,None));
-                        assert_eq!(h.focus.current,Some(bt));
-                        let adjusted=if was_on {(target.bottom()-view.height())/scale+4.}
-                            else {target.top()/scale-4.};
-                        assert_eq!(h.frame(adjusted,None,true,false),(None,true,None));
-                        assert!(h.focus.exists(bt) && h.focus.current==Some(bt));
-                        assert!(!h.focus.exists(row_id("system-airplane")));
-                        assert!(!h.focus.exists(row_id("system-wifi")));
-                        // A distinct fresh edge eventually toggles only BT, not
-                        // any guarded radio or adjacent navigation entry.
-                        assert_eq!(h.frame(adjusted,None,false,false).2,None);
-                        assert_eq!(h.frame(adjusted,None,true,false).2,
-                            Some(QuickSettingsSectionIntent::ToggleBluetooth(was_on)));
+                    for changes_radio in [true, false] {
+                        for (was_expanded, old_rect) in [(false, off_rows[5].unwrap().rect),
+                            (true, on_rows[5].unwrap().rect)]
+                        {
+                            // Expanding shifts the switch up; collapsing shifts
+                            // it down. The same layout change can come from the
+                            // navigation capability alone with the radio still On.
+                            let scroll = if was_expanded {
+                                (old_rect.bottom() - view.top()) / scale - 170. + 8.
+                            } else { (old_rect.top() - view.top()) / scale - 8. };
+                            h.model.bluetooth_enabled = Some(!changes_radio || was_expanded);
+                            h.availability.bluetooth_navigation_available = changes_radio || was_expanded;
+                            h.focus.current = Some(bt);
+                            assert_eq!(h.frame(scroll, None, false, false).2, None);
+                            assert!(h.focus.exists(bt) && h.focus.current == Some(bt));
+                            if changes_radio {
+                                h.model.bluetooth_enabled = Some(!was_expanded);
+                            } else {
+                                h.availability.bluetooth_navigation_available = !was_expanded;
+                            }
+                            let (offer, settled, intent) = h.frame(scroll, None, true, false);
+                            let (id, target) = offer.expect("same scoped Bluetooth row reflow offer");
+                            assert_eq!((id, settled, intent), (bt, false, None));
+                            assert_eq!(h.focus.current, Some(bt));
+                            let adjusted = if was_expanded {
+                                (target.bottom() - view.height()) / scale + 4.
+                            } else { target.top() / scale - 4. };
+                            assert_eq!(h.frame(adjusted, None, true, false), (None, true, None));
+                            assert!(h.focus.exists(bt) && h.focus.current == Some(bt));
+                            assert!(!h.focus.exists(row_id("system-airplane")));
+                            assert!(!h.focus.exists(row_id("system-wifi")));
+                            // A distinct fresh edge eventually toggles only the
+                            // observed radio bit, not a guarded or adjacent row.
+                            assert_eq!(h.frame(adjusted, None, false, false).2, None);
+                            assert_eq!(h.frame(adjusted, None, true, false).2,
+                                Some(QuickSettingsSectionIntent::ToggleBluetooth(changes_radio && was_expanded)));
+                        }
                     }
                 }
             });
