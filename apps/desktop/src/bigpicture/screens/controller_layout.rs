@@ -1150,6 +1150,7 @@ fn restore_private_cancel_rail(bp: &mut BigPicture, scope: Visit, epoch: u64,
 
 #[derive(Debug, PartialEq, Eq)]
 enum PrivateSetResult {
+    BindingsUnverified,
     Rejected,
     Unconfirmed,
     Saved { key: String, selected: bool },
@@ -6279,6 +6280,9 @@ impl Picker {
     }
 
     pub(in crate::bigpicture) fn back(&mut self) -> bool {
+        if self.template_copy.as_ref().is_some_and(|edit| !edit.cancel_before_publication()) {
+            return true;
+        }
         if let Some(edit) = self.template_copy.take() {
             self.template_copy_return = Some(edit.cancel());
             self.displayed = None;
@@ -12907,13 +12911,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             drop(pending);
             picker=Picker::retire_to_entry();
         }else if let Some(receipt)=pending.poll(ui.ctx()){
-            let result=if matches!(receipt.result,PrivateSetResult::Rejected|PrivateSetResult::Unconfirmed)
+            let result=if matches!(receipt.result,PrivateSetResult::BindingsUnverified|PrivateSetResult::Rejected|PrivateSetResult::Unconfirmed)
                 || pending.receipt_current(&receipt){receipt.result}else{PrivateSetResult::Unconfirmed};
             drop(pending);
             if let Some(mut edit)=picker.private_set_edit.take(){
                 let mut finish=true;
                 let mut added=None;
                 match result{
+                    PrivateSetResult::BindingsUnverified => {
+                        edit.failure=Some(if i18n::language()==i18n::Lang::SimplifiedChinese {
+                            "未更改动作层：无法核实当前布局、选中的动作集或已存绑定。"
+                        } else { "Layer unchanged: the current layout, selected set, or saved bindings could not be verified." });
+                        edit.confirm_after=ui.ctx().cumulative_frame_nr();finish=false;
+                    }
                     PrivateSetResult::Rejected=>{
                         edit.failure=Some(t!("Action set change not confirmed."));
                         edit.confirm_after=ui.ctx().cumulative_frame_nr();finish=false;

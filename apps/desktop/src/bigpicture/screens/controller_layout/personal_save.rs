@@ -153,12 +153,10 @@ impl Request {
                     A::guarded_private_set_copy(scope,choice,digest,parent,&self.draft,||live()
                         && controller_config_store().try_lock().ok().is_some_and(|store|
                             action_set_editor::copy_allowed(&self.source,&store.get(p.visit.game),parent))),
-                action_set_editor::Operation::AddLayer{parent}=>
-                    A::guarded_private_layer(scope,choice,digest,parent,None,Some(&self.draft),live),
+                action_set_editor::Operation::AddLayer{..} => Err("add requires scoped binding plan".into()),
                 action_set_editor::Operation::RenameLayer{parent,key}=>
                     A::guarded_private_layer(scope,choice,digest,parent,Some(key),Some(&self.draft),live),
-                action_set_editor::Operation::DeleteLayer{parent,key}=>
-                    A::guarded_private_layer(scope,choice,digest,parent,Some(key),None,live),
+                action_set_editor::Operation::DeleteLayer{..} => Err("delete requires scoped binding plan".into()),
                 action_set_editor::Operation::Ordinary{parent,layer,control}=>{
                     // The original pure author validator below binds the exact
                     // existing accepted output vocabulary before this parse.
@@ -293,7 +291,82 @@ fn copy_projection_matches(sets:&[client::ActionSetSummary],parent:&str,key:&str
         copy.title==title && source.bindings==copy.bindings)
 }
 
-fn work(request:&Request,lease:&Lease)->Receipt{
+
+fn edit_layer_membership(request: &Request, source: &ActionSetContext, parent: &str, remove: Option<&str>,
+    before: Option<&GameControllerConfig>, lease: &Lease) -> Receipt {
+    use sha2::{Digest, Sha256};
+    let blocked = || Receipt { result: PrivateSetResult::BindingsUnverified, revision: None };
+    let Some(before) = before else { return blocked(); };
+    let app = request.proof.visit.game;
+    let path = controller_config_path();
+    // Keep the selected set and all other native writers stable across the
+    // VDF publication and the independent config CAS. Never select a fallback.
+    let Ok(mut store) = controller_config_store().try_lock() else { return blocked(); };
+    if store.get(app) != *before || read_controller_config_strict(&path).ok().as_ref() != Some(&*store) {
+        return blocked();
+    }
+    if !before.native_bindings.is_empty() && !NativeBindingGroup::readback(&path,app,&before.native_bindings) { return blocked(); }
+    let mut planned = source.clone();
+    let added_title = remove.is_none().then_some(request.draft.as_str());
+    let key = match remove {
+        Some(key) => {
+            if planned.document.remove_authored_layer(parent,key).is_err() { return Receipt::rejected(); }
+            key.to_owned()
+        }
+        None => match planned.document.add_authored_layer(parent,&request.draft) {
+            Ok(key) => key, Err(_) => return Receipt::rejected(),
+        },
+    };
+    let text = planned.document.write();
+    planned.digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+    planned.scope["layout_sha256"] = planned.digest.clone().into();
+    planned.sets = client::parse_vdf_summary(&text).1;
+    let Ok(groups) = client::ActionSetSummary::layer_membership_native_groups(app, parent, &key, added_title,
+        &source.document, &planned.document, &source.scope, &planned.scope, &before.native_bindings)
+        else { return blocked(); };
+    let selected = source.selected(before);
+    let mut cfg = if selected.is_some() {
+        let Some((rebased, _, _)) = rename_selection_rebind(source, &planned, before, before)
+            else { return blocked(); };
+        rebased
+    } else {
+        // An unresolved saved selection for this document is not an empty
+        // selection. Nor may an unqualified selected set receive a new bank.
+        if groups != before.native_bindings || before.action_set_scope.iter()
+            .chain(before.action_set_history.iter()).any(|s| ["account","game","choice","layout_sha256"]
+                .iter().all(|k| s.get(*k) == source.scope.get(*k))) { return blocked(); }
+        before.clone()
+    };
+    cfg.native_bindings = groups;
+    let mut next = store.clone();
+    if cfg != *before && !next.set(app, cfg.clone()) { return blocked(); }
+    if !request.selection_current(source.revision, lease) { return Receipt::rejected(); }
+    let p = &request.proof;
+    let live = || lease.current() && read_controller_config_strict(&path).ok().as_ref() == Some(&*store);
+    let Ok((revision,digest,changed_key)) = client::ActionSetSummary::guarded_private_layer(
+        (p.visit.owner,p.actor_login,app,source.revision,source.preferences), &source.choice, &source.digest,
+        parent, remove, added_title, live) else { return blocked(); };
+    let unconfirmed = || Receipt::unconfirmed(revision);
+    let Some(readback) = request.read(revision) else { return unconfirmed(); };
+    if changed_key != key || digest != planned.digest || readback.digest != digest || readback.document != planned.document
+        || readback.scope != planned.scope || readback.sets != planned.sets { return unconfirmed(); }
+    let post = || request.selection_current(revision,lease) && client::preferences_revision() == readback.preferences;
+    if !post() || (next != *store && commit_controller_config_guarded_at(&path,&store,&next,&post).is_err())
+        || read_controller_config_strict(&path).ok().as_ref() != Some(&next)
+        || (!cfg.native_bindings.is_empty() && !NativeBindingGroup::readback(&path,app,&cfg.native_bindings)) { return unconfirmed(); }
+    if let Some(index) = selected {
+        let Some(new_index) = readback.selected(&cfg) else { return unconfirmed(); };
+        let Some(identity) = readback.identity(new_index) else { return unconfirmed(); };
+        if source.sets[index].name != readback.sets[new_index].name
+            || (before.action_set_scope == source.identity(index) &&
+                !client::ActionSetSummary::runtime_selection_readback(&path,app,&identity,new_index)) { return unconfirmed(); }
+    }
+    *store = next;
+    if !post() { return unconfirmed(); }
+    Receipt { result: request.author_success(&readback,key), revision: Some(revision) }
+}
+
+fn work(request:&Request,lease:&Lease,layer_config:Option<&GameControllerConfig>)->Receipt{
     let scope=request.proof.visit;
     if !lease.current(){return Receipt::rejected();}
     let Some(current)=request.read(request.source.revision)else{return Receipt::rejected();};
@@ -308,6 +381,12 @@ fn work(request:&Request,lease:&Lease)->Receipt{
         }else{Receipt::unconfirmed(revision)};
     }
     if !private_set_draft_valid(&current,&request.op,&request.draft){return Receipt::rejected();}
+    if let PrivateSetOperation::Author(action_set_editor::Operation::DeleteLayer{parent,key}) = &request.op {
+        return edit_layer_membership(request, &current, parent, Some(key), layer_config, lease);
+    }
+    if let PrivateSetOperation::Author(action_set_editor::Operation::AddLayer{parent}) = &request.op {
+        return edit_layer_membership(request, &current, parent, None, layer_config, lease);
+    }
     if let PrivateSetOperation::Author(action_set_editor::Operation::CopyBase{parent})=&request.op {
         let Some(store)=snapshot_config() else{return Receipt::rejected();};
         if read_controller_config_strict(&controller_config_path()).ok().as_ref()!=Some(&store)
@@ -480,6 +559,9 @@ impl Pending {
         let worker=Worker::acquire()?;
         let input_pair=match(input,wake){(Some(input),Some(stamp))=>Some((input.clone(),stamp)),(None,None)=>None,_=>return None};
         let request=Request::capture(edit);
+        let layer_config = if matches!(&edit.op, PrivateSetOperation::Author(action_set_editor::Operation::DeleteLayer{..} | action_set_editor::Operation::AddLayer{..})) {
+            controller_config_store().try_lock().ok().map(|store| store.get(scope.game))
+        } else { None };
         // Same-count device generation changes are as significant as a
         // different visible endpoint; keep the existing editor roster proof.
         let roster=roster.cloned();
@@ -507,7 +589,7 @@ impl Pending {
                 let Ok(request)=rx.try_recv()else{return Receipt::rejected();};
                 if gate.recv_timeout(check.until.saturating_duration_since(Instant::now())).is_err()
                     || !check.current(){return Receipt::rejected();}
-                work(&request,&check)
+                work(&request,&check,layer_config.as_ref())
             })).unwrap_or(Receipt{result:PrivateSetResult::Unconfirmed,revision:None});
             let _=send.try_send(result);drop(worker);
         });
@@ -678,6 +760,12 @@ impl TemplateCopySource {
         }
     }
 
+    fn can_overwrite(&self, target: &PersonalTemplate) -> bool {
+        matches!((self, &target.content),
+            (Self::Official(_), PersonalContent::Preview(_)) |
+            (Self::Community(..), PersonalContent::Document(_)))
+    }
+
     fn overwrite_payload(self, proof: &PersonalProof, title: &str) -> Option<(PersonalOrigin, PersonalContent)> {
         if !templates::personal_template_name_valid(title) {
             return None;
@@ -757,6 +845,12 @@ enum CopyReply {
     Failure(templates::PersonalCopyFailure),
 }
 
+fn copy_receipt_opener(receipt: &CopyReply, scope: &PersonalScope, source_current: bool) -> Option<PersonalRecordOpener> {
+    let CopyReply::Saved(record) = receipt else { return None; };
+    (source_current && &record.scope == scope && record.id != 0 && record.revision != 0)
+        .then(||PersonalRecordOpener { scope:scope.clone(),id:record.id,revision:record.revision,scroll:0.0 })
+}
+
 fn overwrite_copy_with(
     scope: &PersonalScope,
     existing: &PersonalTemplate,
@@ -821,6 +915,11 @@ pub(super) struct TemplateCopy {
 
 impl TemplateCopy {
     pub(super) fn pending(&self) -> bool { self.pending.is_some() }
+    // Back before publication revokes the write. Once the writer wins the
+    // publication boundary, Back is consumed until its actual receipt is shown.
+    pub(super) fn cancel_before_publication(&self) -> bool {
+        self.pending.as_ref().is_none_or(|job| job.publication.cancel())
+    }
     pub(super) fn cancel(self) -> TemplateCopyReturn { self.opener }
 }
 
@@ -864,8 +963,24 @@ impl TemplateCopyReturn {
     }
 }
 
+#[derive(Default)]
+struct CopyPublication(AtomicU8);
+impl CopyPublication {
+    const WRITING: u8 = 1;
+    const CANCELLED: u8 = 2;
+    fn begin(&self) -> bool {
+        self.0.compare_exchange(0, Self::WRITING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+    fn started(&self) -> bool { self.0.load(Ordering::Acquire) == Self::WRITING }
+    fn cancel(&self) -> bool {
+        !matches!(self.0.compare_exchange(0, Self::CANCELLED, Ordering::AcqRel, Ordering::Acquire),
+            Err(Self::WRITING))
+    }
+}
+
 struct TemplateCopyPending {
     gate: Gate,
+    publication: Arc<CopyPublication>,
     reply: mpsc::Receiver<CopyReply>,
 }
 
@@ -888,19 +1003,28 @@ impl TemplateCopyPending {
         let check = lease.clone();
         let (send, reply) = mpsc::sync_channel(1);
         let (authorize, gate) = mpsc::sync_channel(1);
+        let publication = Arc::new(CopyPublication::default());
+        let commit = publication.clone();
         let _worker = f.app._rt.spawn_blocking(move || {
             use templates::PersonalCopyFailure::{Duplicate, Invalid, Stale, Unconfirmed};
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if gate.recv_timeout(check.until.saturating_duration_since(Instant::now())).is_err() {
                     return CopyReply::Failure(Stale);
                 }
-                let current = || check.current() && client::preferences_revision() == proof.preferences
+                // HOLD prevents a new publication while the next UI pass is examined.
+                // It is not revocation of an already-published copy. The actual
+                // input/device generation, lifetime and document proof still apply.
+                let allowed = || check.current() || (commit.started() && Instant::now() < check.until
+                    && check.state.load(Ordering::Acquire) != RETIRED
+                    && check.input.as_ref().is_none_or(|(input,stamp)| input.accepts(*stamp))
+                    && check.native.as_ref().is_none_or(client::ActionSetSummary::private_action_native_current));
+                let current = || allowed() && client::preferences_revision() == proof.preferences
                     && client::ActionSetSummary::personal_copy_selection_current(
                         proof.visit.owner, proof.actor_login, proof.visit.game, proof.revision, &proof.choice)
-                    && source.managed_current(&proof) && check.current();
+                    && source.managed_current(&proof) && allowed();
                 if !current() { return CopyReply::Failure(Stale); }
                 if let Some(existing) = overwrite {
-                    if existing.scope != proof.scope {
+                    if existing.scope != proof.scope || !source.can_overwrite(&existing) {
                         return CopyReply::Failure(Stale);
                     }
                     let Some((origin, content)) = source.clone().overwrite_payload(&proof, &title) else {
@@ -912,13 +1036,13 @@ impl TemplateCopyPending {
                         &title,
                         &current,
                         || templates::personal_templates(&proof.scope),
-                        || templates::overwrite_personal_template_copy(
-                            &proof.scope, &existing, &title, origin, content, &current,
+                        || templates::overwrite_personal_template_copy_with_commit(
+                            &proof.scope, &existing, &title, origin, content, &current, || commit.begin(),
                         ),
                     )
                 } else {
                     let (origin, content) = source.clone().payload(&proof);
-                    match templates::create_personal_template_copy(&proof.scope, origin, content, &title, &current) {
+                    match templates::create_personal_template_copy_with_commit(&proof.scope, origin, content, &title, &current, || commit.begin()) {
                         Ok(saved) => CopyReply::Saved(saved),
                         Err(Duplicate) => {
                             if !current() {
@@ -926,7 +1050,7 @@ impl TemplateCopyPending {
                             } else {
                                 match templates::personal_templates(&proof.scope) {
                                     Ok(rows) if current() => match find_duplicate_target(&rows, &proof.scope, &title) {
-                                        DuplicateMatch::Unique(existing) => CopyReply::Duplicate(Some(existing)),
+                                        DuplicateMatch::Unique(existing) => CopyReply::Duplicate(source.can_overwrite(&existing).then_some(existing)),
                                         DuplicateMatch::None | DuplicateMatch::Ambiguous => CopyReply::Duplicate(None),
                                     },
                                     Ok(_) => CopyReply::Failure(Stale),
@@ -941,7 +1065,7 @@ impl TemplateCopyPending {
             let _ = send.try_send(result);
             drop(worker);
         });
-        Some(Self { gate: Gate::new(ui.ctx(), lease, authorize), reply })
+        Some(Self { gate: Gate::new(ui.ctx(), lease, authorize), publication, reply })
     }
 
     fn poll(&self, ctx: &egui::Context) -> Option<CopyReply> {
@@ -994,8 +1118,13 @@ pub(super) fn draw_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &
             Stale | Unconfirmed => t!("Could not verify the saved copy. Reopen the layout."),
         });
     }
+    if edit.failure == Some(Duplicate) && edit.overwrite.is_none() {
+        note(ui, f, y, if i18n::language() == i18n::Lang::SimplifiedChinese {
+            "已保留同名副本。请为可编辑布局换一个名称。"
+        } else { "The existing copy was kept. Choose a different name for the editable layout." });
+    }
     let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-    let mut close = escape;
+    let mut close = escape && edit.cancel_before_publication();
     let field = key(97_001);
     let save_id = key(97_002);
     let overwrite_id = key(97_003);
@@ -1040,14 +1169,16 @@ pub(super) fn draw_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &
         let target = rect(*y);
         let cancel = layout_action_row(bp, ui, f, key(97_000), target, icons::CARET_LEFT, t!("Cancel"), "");
         *y += step;
-        close = personal_action_ready(ui, f, can_press, &cancel, target);
+        close = personal_action_ready(ui, f, can_press, &cancel, target) && edit.cancel_before_publication();
         if !close && edit.pending.is_some() {
             note(ui, f, y, t!("Saving…"));
             if let Some(receipt) = edit.pending.as_ref().and_then(|pending| pending.poll(ui.ctx())) {
                 edit.pending = None;
                 edit.after = frame;
+                let opener = copy_receipt_opener(&receipt,&edit.opener.proof.scope,
+                    matches!(&receipt,CopyReply::Saved(_)) && edit.opener.opener_source_current(bp,f,picker));
                 match receipt {
-                    CopyReply::Saved(record) if edit.opener.opener_source_current(bp, f, picker) => {
+                    CopyReply::Saved(record) if opener.is_some() => {
                         match &edit.opener.source {
                             TemplateCopySource::Community(..) => if let Some(opener) = picker.catalog_opener.take() {
                                 picker.personal_catalog_opener = Some(PersonalCatalogOpener {
@@ -1065,9 +1196,7 @@ pub(super) fn draw_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &
                             },
                         }
                         picker.switch(View::PersonalTemplates);
-                        picker.personal_record_opener = Some(PersonalRecordOpener {
-                            scope: record.scope.clone(), id: record.id, revision: record.revision, scroll: 0.0,
-                        });
+                        picker.personal_record_opener = opener;
                         picker.personal_record = Some(record);
                         picker.notice = Some(Notice::TemplateApplied);
                         bp.focus.take_press();
@@ -1081,7 +1210,7 @@ pub(super) fn draw_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &
                     }
                     CopyReply::Duplicate(Some(existing))
                         if edit.opener.opener_source_current(bp, f, picker)
-                            && existing.scope == edit.opener.proof.scope =>
+                            && existing.scope == edit.opener.proof.scope && edit.opener.source.can_overwrite(&existing) =>
                     {
                         edit.overwrite = Some(OverwriteConfirm {
                             existing,
@@ -1561,6 +1690,51 @@ mod tests {
 
     // Complements w43_private_action_set_editor_uses_stable_readback_and_retires_cancelled_proof:
     // exercise the real parsed receipt and the production config projection.
+
+    #[test]
+    fn m45s_layer_receipt_returns_selected_walk_to_ordinary_editor_and_view() {
+        let mut doc=LayoutDocument::automatic();
+        let walk=doc.add_action_set("Walk").unwrap();
+        let mut with_aux=doc.clone();
+        let aux=with_aux.add_authored_layer(&walk,"Aux").unwrap();
+        let mut final_doc=with_aux.clone();
+        final_doc.remove_authored_layer(&walk,&aux).unwrap();
+        let make=|doc:LayoutDocument,rev| {
+            let mut ctx=base_rename_fixture(LayoutDocument::parse(&doc.write()).unwrap(),rev);
+            ctx.scope=serde_json::json!({"scope_version":2,"owner":76561197960265735_u64,"account":7,"login_epoch":3,
+                "game":42,"choice":&ctx.choice,"layout_sha256":&ctx.digest,"copy_sha256":"a".repeat(64),
+                "device":{"id":"fake-pad","backend":"SDL3","generation":1,"epoch":"fixture","vendor":1,"product":2}});
+            ctx
+        };
+        let mut ctx=make(doc,10);
+        let index=ctx.sets.iter().position(|s|s.name==walk).unwrap();
+        let identity=ctx.identity(index).unwrap();
+        let program=NativeCommandProgram { commands:vec![NativeCommand{id:1,target:NativeTarget::Y,
+            activator:NativeActivator::LongPress {hold_ms:300},subcommands:vec![NativeTarget::X]}]};
+        let mut cfg=GameControllerConfig::default();
+        cfg.active_action_set=index;
+        cfg.action_set_scope=Some(identity.clone());
+        cfg.action_set_history.push(identity.clone());
+        cfg.native_bindings.push(NativeBindingGroup {scope:identity,entries:std::collections::BTreeMap::from([(NativeSource::LtSoft,NativeTarget::B)]),
+            commands:std::collections::BTreeMap::from([(NativeSource::RtSoft,program.clone())]),menus:Default::default()});
+        for (new,added) in [(make(with_aux,11),Some("Aux")),(make(final_doc,12),None)] {
+            let groups=client::ActionSetSummary::layer_membership_native_groups(42,&walk,&aux,added,
+                &ctx.document,&new.document,&ctx.scope,&new.scope,&cfg.native_bindings).unwrap();
+            let mut changed=cfg.clone();changed.active_action_set=usize::MAX;
+            assert!(rename_selection_rebind(&ctx,&new,&cfg,&changed).is_none());
+            let (mut next,_,_)=rename_selection_rebind(&ctx,&new,&cfg,&cfg).unwrap();
+            next.native_bindings=groups;
+            let wire=serde_json::to_vec(&next).unwrap();
+            cfg=serde_json::from_slice(&wire).unwrap();
+            ctx=new;
+            let at=ctx.selected(&cfg).expect("no fallback to the old fingerprint");
+            assert_eq!(ctx.sets[at].name,walk);
+            let selected=ctx.identity(at);
+            assert_eq!(native_saved_program(&cfg,selected.as_ref(),NativeSource::RtSoft),Some(&program));
+            assert_eq!(native_saved_target(&cfg,selected.as_ref(),NativeSource::LtSoft),Some(NativeTarget::B));
+        }
+    }
+
     #[test]
     fn w53_private_base_rename_rebinds_only_the_prior_verified_key() {
         let doc = LayoutDocument::parse(r#""controller_mappings" {
@@ -1730,6 +1904,66 @@ mod tests {
         }
     }
 
+
+
+    #[test]
+    fn m45s_committed_copy_receipt_is_consumed_once_and_anchors_exact_record() {
+        let scope=PersonalScope{owner:7,app:42,device:PersonalDevice{id:"pad".into(),backend:"SDL3".into(),vendor:1,product:2}};
+        let record=PersonalTemplate{id:11,revision:3,scope:scope.clone(),
+            origin:PersonalOrigin{choice:BindingChoice::Auto,revision:1,document:LayoutDocument::automatic().write()},
+            content:PersonalContent::Preview(GameControllerLayout::for_app(42,ControllerTemplateId::ALL[0]))};
+        let phase=CopyPublication::default();
+        let (tx,rx)=std::sync::mpsc::sync_channel(1);
+        assert!(phase.begin());
+        tx.send(CopyReply::Saved(record.clone())).unwrap(); // published and independently read, UI has not polled
+        assert!(!phase.cancel()); // B
+        assert!(!phase.cancel()); // Escape
+        assert!(!phase.cancel()); // on-screen Cancel
+        let receipt=rx.try_recv().unwrap();
+        let opener=copy_receipt_opener(&receipt,&scope,true).unwrap();
+        assert!(opener.matches(&record));
+        let mut stale=record.clone();stale.revision-=1;assert!(!opener.matches(&stale));
+        stale=record.clone();stale.id+=1;assert!(!opener.matches(&stale));
+        assert!(rx.try_recv().is_err());
+        for mut other in [scope.clone(),scope.clone(),scope.clone()].into_iter().enumerate() {
+            match other.0 {0=>other.1.owner+=1,1=>other.1.app+=1,_=>other.1.device.id.push('2')}
+            assert!(copy_receipt_opener(&receipt,&other.1,true).is_none());
+        }
+        assert!(copy_receipt_opener(&receipt,&scope,false).is_none()); // source generation retired
+        assert!(copy_receipt_opener(&CopyReply::Failure(templates::PersonalCopyFailure::Unconfirmed),&scope,true).is_none());
+    }
+
+    #[test]
+    fn m45s_copy_cancellation_has_one_publication_owner() {
+        use std::sync::{mpsc, Arc};
+        // The two channels independently release the final write and the UI poll.
+        // B/Esc/Cancel share the same cancel_before_publication decision.
+        for cancel_first in [true, false] {
+            let phase = Arc::new(CopyPublication::default());
+            let writer = phase.clone();
+            let (go, start) = mpsc::channel();
+            let (ready, published) = mpsc::channel();
+            let (reply, poll) = mpsc::channel();
+            let (deliver, delivery) = mpsc::channel();
+            let job = std::thread::spawn(move || {
+                start.recv().unwrap();
+                let committed = writer.begin();
+                ready.send(committed).unwrap();
+                delivery.recv().unwrap();
+                if committed { reply.send((42_u64, 11_u64, 3_u64)).unwrap(); }
+                assert!(!writer.begin(), "a second write is never admissible");
+            });
+            if cancel_first { assert!(phase.cancel()); }
+            go.send(()).unwrap();
+            assert_eq!(published.recv().unwrap(), !cancel_first);
+            assert_eq!(phase.cancel(), cancel_first, "cancel must not retire an already committed receipt");
+            deliver.send(()).unwrap();
+            job.join().unwrap();
+            assert_eq!(poll.try_recv().ok(), if cancel_first { None } else { Some((42,11,3)) });
+            assert!(poll.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn m28u_duplicate_target_isolates_game_owner_device_and_rejects_ambiguous() {
         let scope_a = PersonalScope {
@@ -1765,6 +1999,14 @@ mod tests {
             content: PersonalContent::Preview(GameControllerLayout::for_app(scope_a.app, builtin)),
         };
 
+
+        // A unique title across types is a collision, not an overwrite target.
+        let official = TemplateCopySource::Official(builtin);
+        assert!(official.can_overwrite(&preview));
+        let same_named_doc = make_doc(7,&scope_a,builtin.name_en());
+        assert!(!official.can_overwrite(&same_named_doc));
+        assert!(matches!(find_duplicate_target(&[same_named_doc.clone()],&scope_a,builtin.name_en()),DuplicateMatch::Unique(_)));
+        assert_eq!(find_duplicate_target(&[same_named_doc,preview.clone()],&scope_a,builtin.name_en()),DuplicateMatch::Ambiguous);
         let rows = vec![target.clone(), foreign_game, foreign_owner, foreign_device, preview.clone()];
         assert_eq!(find_duplicate_target(&rows, &scope_a, "STRAßE"), DuplicateMatch::Unique(target.clone()));
         assert_eq!(find_duplicate_target(&rows, &scope_a, builtin.name_en()), DuplicateMatch::Unique(preview));

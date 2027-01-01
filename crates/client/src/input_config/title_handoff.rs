@@ -70,11 +70,160 @@ impl ActionSetSummary {
         if !NativeBindingGroup::validate(app, &next) { return Err("native binding bank exceeds limit"); }
         Ok(next)
     }
+
+    /// Carry only ordinary mappings from demonstrably surviving scopes. A
+    /// native identity contains the document fingerprint and the *old* set
+    /// ordinal; neither a display title nor another device proves membership.
+    pub fn layer_membership_native_groups(
+        app: AppId, parent: &str, changed_key: &str, added_title: Option<&str>,
+        old: &LayoutDocument, new: &LayoutDocument,
+        old_base: &serde_json::Value, new_base: &serde_json::Value, groups: &[NativeBindingGroup],
+    ) -> Result<Vec<NativeBindingGroup>, &'static str> {
+        let mut expected = old.clone();
+        if let Some(title) = added_title {
+            if expected.add_authored_layer(parent, title)? != changed_key { return Err("new layer key changed"); }
+        } else { expected.remove_authored_layer(parent, changed_key)?; }
+        let digest = layout_sha256(new);
+        let mut expected_base = old_base.clone();
+        expected_base["layout_sha256"] = digest.into();
+        if expected != *new || old == new || !NativeBindingGroup::validate(app, groups)
+            || old_base["layout_sha256"].as_str() != Some(layout_sha256(old).as_str())
+            || expected_base != *new_base || old_base["game"].as_u64() != Some(u64::from(app))
+            || !serde_json::from_value::<BindingChoice>(old_base["choice"].clone())
+                .is_ok_and(|c| matches!(c, BindingChoice::Custom(_))) {
+            return Err("private layer edit not proven");
+        }
+        let related = |s: &serde_json::Value| ["account", "game", "choice", "layout_sha256"]
+            .iter().all(|k| s.get(*k) == old_base.get(*k));
+        if !scoped_native_v2(app, old_base) || !scoped_native_v2(app, new_base)
+            || old_base.get("set").is_some() || old_base.get("index").is_some()
+            || old_base["device"].get("gyro_source").is_some() {
+            return if groups.iter().any(|g| g.has_ordinary_bindings() && related(&g.scope)) {
+                Err("native binding endpoint not verified")
+            } else { Ok(groups.to_vec()) };
+        }
+        let (_, before) = summarize_layout_document(old);
+        let (_, after) = summarize_layout_document(new);
+        let mut next = groups.to_vec();
+        for g in groups.iter().filter(|g| g.has_ordinary_bindings() && related(&g.scope)) {
+            let mut base = g.scope.clone();
+            let fields = base.as_object_mut().ok_or("invalid binding scope")?;
+            let key = fields.remove("set");
+            let index = fields.remove("index");
+            if base != *old_base {
+                // Another independently qualified endpoint/copy is not ours.
+                // A legacy or incomplete bank cannot safely be identified as foreign.
+                if !scoped_native_v2(app, &g.scope) { return Err("unproven native binding owner"); }
+                continue;
+            }
+            let mut target = new_base.clone();
+            match (key, index) {
+                (None, None) => {}
+                (Some(k), Some(i)) => {
+                    let name = k.as_str().ok_or("invalid binding key")?;
+                    let old_index = i.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or("invalid binding index")?;
+                    let set = before.get(old_index).filter(|set| !set.is_layer && !name.is_empty() && set.name == name)
+                        .ok_or("source binding set not proven")?;
+                    if before.iter().filter(|s| s.name == name).count() != 1 { return Err("ambiguous source binding"); }
+                    let mut rows = after.iter().enumerate().filter(|(_, s)| s.name == name);
+                    let (j, found) = rows.next().ok_or("binding set no longer exists")?;
+                    if rows.next().is_some() || found.is_layer || found.bindings != set.bindings
+                        || !native_commands::unique_program_preset_at(old,name,old_index)
+                        || !native_commands::unique_program_preset_at(new,name,j) {
+                        return Err("set membership or bindings changed");
+                    }
+                    target["set"] = k;
+                    target["index"] = serde_json::json!(j);
+                }
+                _ => return Err("incomplete binding scope"),
+            }
+            if let Some(dest) = next.iter().find(|other| other.scope == target) {
+                // A remove can restore the precise digest preceding the add.
+                // Independently prove the complete ordinary projection; never
+                // reuse a destination just because its name/digest is familiar.
+                if dest.entries == g.entries && dest.commands == g.commands && dest.menus.is_empty() { continue; }
+                return Err("destination binding conflicts with the current bank");
+            }
+            next.push(NativeBindingGroup { scope: target, entries: g.entries.clone(),
+                commands: g.commands.clone(), menus: NativeMenus::new() });
+        }
+        if !NativeBindingGroup::validate(app, &next) { return Err("native bank limit exceeded"); }
+        Ok(next)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn m45s_private_aux_roundtrip_preserves_ordinary_program_not_foreign_scopes() {
+        let mut old = LayoutDocument::automatic();
+        let walk = old.add_action_set("Walk").unwrap();
+        let other = old.add_action_set("Other").unwrap();
+        let (app,owner) = (42,76561197960265735_u64);
+        let choice = BindingChoice::Custom(LayoutId::try_from("12345678901234567890123456789012".to_owned()).unwrap());
+        let device = serde_json::json!({"backend":"SDL3","id":"synthetic","generation":1,"epoch":"fixture","vendor":1,"product":2});
+        let base = |d:&LayoutDocument| scoped_native_base(owner,3,app,&choice,&layout_sha256(d),Path::new("fixture-A"),&device).unwrap();
+        let identity = |d:&LayoutDocument,name:&str| {
+            let (_,sets) = summarize_layout_document(d);
+            let mut s=base(d); s["set"]=name.into(); s["index"]=sets.iter().position(|set| !set.is_layer && set.name == name).unwrap().into(); s
+        };
+        let command = NativeCommandProgram { commands: vec![NativeCommand { id:1,target:NativeTarget::B,
+            activator:NativeActivator::LongPress{hold_ms:300},subcommands:vec![NativeTarget::Y] }] };
+        let walk_bank = NativeBindingGroup { scope:identity(&old,&walk),entries:BTreeMap::new(),
+            commands:BTreeMap::from([(NativeSource::RtSoft,command.clone())]),menus:NativeMenus::new() };
+        let independent = NativeBindingGroup { scope:identity(&old,&other),entries:BTreeMap::from([(NativeSource::LtSoft,NativeTarget::X)]),
+            commands:BTreeMap::new(),menus:NativeMenus::new() };
+        let mut foreign=walk_bank.clone(); foreign.scope["device"]["generation"]=2.into();
+        let mut replica=walk_bank.clone(); replica.scope["copy_sha256"]="5".repeat(64).into();
+        let initial=vec![walk_bank.clone(),independent.clone(),foreign.clone(),replica.clone()];
+        let mut with_aux=old.clone(); let aux=with_aux.add_authored_layer(&walk,"Aux").unwrap();
+        let carry=|a:&LayoutDocument,b:&LayoutDocument,k:Option<&str>,v:&[NativeBindingGroup]| {
+            ActionSetSummary::layer_membership_native_groups(app,&walk,&aux,k,a,b,&base(a),&base(b),v)
+        };
+        let staged=carry(&old,&with_aux,Some("Aux"),&initial).unwrap();
+        let added=LayoutDocument::parse(&with_aux.write()).unwrap();
+        assert_eq!(staged.iter().find(|g| g.scope==identity(&added,&walk)).unwrap().commands,walk_bank.commands);
+        let mut next=added.clone(); next.remove_authored_layer(&walk,&aux).unwrap();
+        let final_doc=LayoutDocument::parse(&next.write()).unwrap();
+        let rebound=carry(&added,&final_doc,None,&staged).unwrap();
+        let wire = serde_json::to_vec(&serde_json::json!({"native_bindings":&rebound})).unwrap();
+        let bank = NativeBindingGroup::from_entry(app,&serde_json::from_slice(&wire).unwrap()).unwrap();
+        let exact=bank.iter().find(|g|g.scope==identity(&final_doc,&walk)).unwrap();
+        assert_eq!(exact.commands.get(&NativeSource::RtSoft),Some(&command));
+        assert!(exact.menus.is_empty());
+        assert_eq!(rebound.iter().find(|g|g.scope==identity(&final_doc,&other)).unwrap().entries,independent.entries);
+        assert_eq!(&rebound[..initial.len()],&initial);
+        assert_eq!(rebound.iter().filter(|g|g.scope["device"]["generation"]==2 || g.scope["copy_sha256"]=="5".repeat(64)).count(),2);
+        assert!(carry(&added,&final_doc,None,&[]).unwrap().is_empty());
+        let mut conflict=staged.clone();
+        let target=identity(&final_doc,&walk);
+        if let Some(g)=conflict.iter_mut().find(|g|g.scope==target){g.commands.clear();g.entries.insert(NativeSource::RtSoft,NativeTarget::X);}
+        else {let mut g=walk_bank.clone();g.scope=target;g.commands.clear();g.entries.insert(NativeSource::RtSoft,NativeTarget::X);conflict.push(g);}
+        assert!(carry(&added,&final_doc,None,&conflict).is_err());
+        let mut unknown=staged.iter().find(|g|g.scope==identity(&added,&walk)).unwrap().clone();unknown.scope["set"]="missing".into();
+        assert!(carry(&added,&final_doc,None,&[unknown]).is_err());
+        let mut no_endpoint=base(&added); no_endpoint.as_object_mut().unwrap().remove("device");
+        let mut new_endpoint=no_endpoint.clone();new_endpoint["layout_sha256"]=layout_sha256(&final_doc).into();
+        assert!(ActionSetSummary::layer_membership_native_groups(app,&walk,&aux,None,&added,&final_doc,&no_endpoint,&new_endpoint,&staged).is_err());
+        let mut named=added.write();
+        let end=named.rfind('}').unwrap();
+        named.insert_str(end,&format!(r#" "vendor" {{ "binding" "hold_action_set_layer {aux}" }} "#));
+        let mut referenced=LayoutDocument::parse(&named).unwrap();
+        let unchanged=referenced.write();
+        assert!(referenced.remove_authored_layer(&walk,&aux).is_err());
+        assert_eq!(referenced.write(),unchanged);
+        let mut with_menu=walk_bank.clone();
+        with_menu.menus.insert(NativeMenuPage::Radial, NativeMenuBinding { source:None,
+            targets:vec![NativeTarget::A,NativeTarget::B,NativeTarget::X,NativeTarget::Y] });
+        let menu_bank=carry(&old,&with_aux,Some("Aux"),&[with_menu.clone()]).unwrap();
+        assert_eq!(menu_bank[0].menus,with_menu.menus);
+        assert!(menu_bank[1].menus.is_empty());
+        let mut unrelated=final_doc.clone();unrelated.add_action_set("Extra").unwrap();
+        assert!(carry(&added,&unrelated,None,&staged).is_err());
+    }
 
     #[test]
     fn w52_title_only_handoff_retains_ordinary_entries_and_rejects_foreign_or_conflicting_scope() {
