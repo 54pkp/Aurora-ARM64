@@ -4286,6 +4286,17 @@ fn trim_coarse_step_ms(total: u64) -> i64 {
     else if total < 5_000 { 500 } else { TrimModalState::STEP_MS }
 }
 
+fn trim_range_caption(selected_ms: u64, total_ms: u64, source_size_bytes: u64) -> String {
+    // This is the original recording's size, not an estimate of the re-encoded trim.
+    format!(
+        "{} / {} · {}: {}",
+        format_trim_ms(selected_ms),
+        format_trim_ms(total_ms),
+        t!("Original size"),
+        recording::format_size_bytes(source_size_bytes),
+    )
+}
+
 fn format_trim_ms(ms: u64) -> String {
     let whole=ms/1000;
     let hours=whole/3600;
@@ -10097,8 +10108,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             }
             let matching = source_current && current_key.as_ref().is_some_and(|k|
                 exact_review_ready(bp.media.trim_review.as_ref(), k));
-            let caption = format!("{} / {} · {}", format_trim_ms(current_range.duration_ms()),
-                format_trim_ms(total), recording::format_size_bytes(size));
+            let caption = trim_range_caption(current_range.duration_ms(), total, size);
             paint::line(&p, pos2(inner.left(), duration_y), Align2::LEFT_TOP, &caption,
                 w::font(16.0 * s), dim_col, inner.width());
             if rail_visible {
@@ -19346,6 +19356,29 @@ mod tests {
         assert!(draft.request_motion_preview(key.clone(),visit));
         assert_eq!(draft.take_motion_preview(visit,true,false),Some(key.clone()));
         assert_eq!(draft.review_key(),Some(key));
+    }
+
+    #[test]
+    fn w53_trim_caption_labels_source_size_for_subsecond_tail_and_full_range() {
+        const TOTAL: u64 = 431;
+        const ORIGINAL_BYTES: u64 = 8 * 1024 * 1024;
+        assert!(checked_trim_range_ms(TOTAL, TOTAL, TOTAL).is_none());
+        assert!(checked_trim_range_ms(TOTAL, TOTAL - 1, TOTAL).is_none());
+        assert!(checked_trim_range_ms(0, TOTAL + 1, TOTAL).is_none());
+
+        let tail = checked_trim_range_ms(TOTAL - 1, TOTAL, TOTAL).unwrap();
+        let fresh = checked_trim_range_ms(0, TOTAL, TOTAL).unwrap();
+        assert_eq!(tail.duration_ms(), 1);
+        let original = format!("{}: {}", t!("Original size"), recording::format_size_bytes(ORIGINAL_BYTES));
+        let total = format_trim_ms(TOTAL);
+        assert_eq!(
+            trim_range_caption(tail.duration_ms(), TOTAL, ORIGINAL_BYTES),
+            format!("{} / {total} · {original}", format_trim_ms(1)),
+        );
+        assert_eq!(
+            trim_range_caption(fresh.duration_ms(), TOTAL, ORIGINAL_BYTES),
+            format!("{total} / {total} · {original}"),
+        );
     }
 
     #[test]
