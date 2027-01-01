@@ -713,6 +713,147 @@ mod tests {
 
     use super::*;
 
+    fn w53_m43p_badge_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let numeric_fonts = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(egui::FontFamily::Name("bold".into()), numeric_fonts);
+        ctx.set_fonts(fonts);
+        ctx
+    }
+
+    #[test]
+    fn w53_m43p_rail_badges_retire_and_reflow_without_changing_contact() {
+        use super::super::panel_paint::{DEFAULT_RAIL_TABS_7, QamPalette, paint_qam_rail_tab};
+        use egui::{Event, Modifiers, PointerButton, Shape};
+
+        let ctx = w53_m43p_badge_context();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 360.0));
+        let normal = Rect::from_min_size(pos2(20.0, 20.0), vec2(60.0, 280.0));
+        let compact = Rect::from_min_size(pos2(20.0, 20.0), vec2(34.0, 160.0));
+        let marker_rects = |rail: Rect, clip: Rect, scale, count, update, selected| {
+            let slots = compute_calibrated_rail_slots(rail, &DEFAULT_RAIL_TABS_7, scale);
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    let p = ui.painter().with_clip_rect(clip);
+                    for (i, slot) in slots.iter().enumerate() {
+                        paint_qam_rail_tab(
+                            &p, slot.rect, slot.tab, i == selected, true,
+                            i == 6 && update, if i == 0 { count } else { 0 }, scale,
+                        );
+                    }
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let badges = out.shapes.iter().filter_map(|entry| match &entry.shape {
+                Shape::Rect(r) if r.fill == QamPalette::ACCENT_BLUE => Some(r.rect),
+                _ => None,
+            }).collect::<Vec<_>>();
+            let dots = out.shapes.iter().filter_map(|entry| match &entry.shape {
+                Shape::Circle(c) if c.fill == QamPalette::PLUGIN_DOT_ORANGE => {
+                    Some(Rect::from_center_size(c.center, egui::Vec2::splat(c.radius * 2.0)))
+                }
+                _ => None,
+            }).collect::<Vec<_>>();
+            let labels = out.shapes.iter().filter_map(|entry| match &entry.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), entry.clip_rect)),
+                _ => None,
+            }).collect::<Vec<_>>();
+            (slots, badges, dots, labels)
+        };
+
+        for (rail, scale) in [(normal, 1.0), (compact, 1.5)] {
+            let (slots, badges, dots, labels) = marker_rects(rail, screen, scale, 137, true, 0);
+            let notice = slots[0].rect;
+            let decky = slots[6].rect;
+            assert_eq!(badges.len(), 1);
+            assert_eq!(dots.len(), 1);
+            assert!(notice.contains_rect(badges[0]) && decky.contains_rect(dots[0]));
+            assert_eq!(labels, [("99+".to_owned(), badges[0])]);
+            let (reselected, still_badges, still_dots, _) =
+                marker_rects(rail, screen, scale, 137, true, 6);
+            assert_eq!(reselected, slots);
+            assert_eq!(still_badges, badges);
+            assert_eq!(still_dots, dots);
+
+            let clipped = Rect::from_min_max(screen.min, pos2(badges[0].center().x, screen.bottom()));
+            let (_, clipped_badges, _, clipped_labels) =
+                marker_rects(rail, clipped, scale, 137, true, 0);
+            assert!(clipped_badges.is_empty() && clipped_labels.is_empty());
+            assert!(!complete_rail_slot(notice, clipped, clipped));
+
+            // Clearing both readbacks on the same band does not move the hit
+            // face or revoke a continuous contact; hiding/reflow still does.
+            let (cleared, clear_badges, clear_dots, clear_labels) =
+                marker_rects(rail, screen, scale, 0, false, 5);
+            assert_eq!(cleared, slots);
+            assert!(clear_badges.is_empty() && clear_dots.is_empty() && clear_labels.is_empty());
+            assert!(complete_rail_slot(notice, screen, screen));
+            let p = badges[0].center();
+            let edge = |pressed| Event::PointerButton {
+                pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            let ppp = ctx.pixels_per_point().to_bits();
+            let first = RailContact::observe(None, 1, Some(notice), ppp, &[]);
+            let held = RailContact::observe(Some(first), 2, Some(notice), ppp, &[edge(true)]);
+            assert!(held.armed);
+            assert!(RailContact::observe(
+                Some(held), 3, Some(cleared[0].rect), ppp, &[edge(false)],
+            ).released);
+            assert!(!RailContact::observe(Some(held), 3, None, ppp, &[edge(false)]).released);
+        }
+    }
+
+    #[test]
+    fn w53_m43p_rail_unread_numerals_have_small_text_contrast() {
+        use super::super::panel_paint::{QamPalette, QamTabIcon, paint_qam_rail_tab};
+        use egui::{Color32, Shape};
+
+        fn luminance(c: Color32) -> f32 {
+            let linear = |n: u8| {
+                let s = f32::from(n) / 255.0;
+                if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            linear(c.r()) * 0.2126 + linear(c.g()) * 0.7152 + linear(c.b()) * 0.0722
+        }
+
+        let ctx = w53_m43p_badge_context();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(160.0, 160.0));
+        for (size, scale) in [(vec2(48.0, 64.0), 1.0), (vec2(30.0, 24.0), 1.5)] {
+            for (selected, focused) in [(false, false), (true, false), (true, true)] {
+                let slot = Rect::from_min_size(pos2(16.0, 16.0), size);
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| paint_qam_rail_tab(
+                        ui.painter(), slot, QamTabIcon::Notifications,
+                        selected, focused, false, 137, scale,
+                    ),
+                );
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                let badge = out.shapes.iter().find_map(|entry| match &entry.shape {
+                    Shape::Rect(r) if r.fill == QamPalette::ACCENT_BLUE => Some(r),
+                    _ => None,
+                }).expect("live unread badge");
+                let numerals = out.shapes.iter().find_map(|entry| match &entry.shape {
+                    Shape::Text(t) if t.galley.text() == "99+" => Some((t, entry.clip_rect)),
+                    _ => None,
+                }).expect("live unread numerals");
+                assert_eq!(numerals.1, badge.rect);
+                let glyph_ink = numerals.0.override_text_color.unwrap_or_else(|| {
+                    let color = numerals.0.galley.job.sections[0].format.color;
+                    if color == Color32::PLACEHOLDER { numerals.0.fallback_color } else { color }
+                });
+                assert_eq!(glyph_ink.a(), 255);
+                let (background, foreground) = (luminance(badge.fill), luminance(glyph_ink));
+                let contrast = (background.max(foreground) + 0.05)
+                    / (background.min(foreground) + 0.05);
+                assert!(contrast >= 4.5, "only {contrast:.2}:1 for selected={selected} focused={focused}");
+            }
+        }
+    }
+
+
     #[test]
     fn w52_qam_rail_presentation_retires_old_scope_geometry_and_set() {
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));

@@ -1110,7 +1110,8 @@ pub(crate) fn paint_qam_rail_tab_scaled(
             Align2::CENTER_CENTER,
             text,
             font_bold(10.0 * badge_scale),
-            QamPalette::WHITE,
+            // Opaque accent blue needs dark ink for small numerals in every focus state.
+            QamPalette::BUTTON_FOCUSED_INK,
         );
     }
 }
