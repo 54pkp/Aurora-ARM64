@@ -1042,12 +1042,19 @@ fn disambiguate_inventory_labels(labels: &mut [String], source_order: &[(&str, &
     }
 }
 
-fn personalized_inventory_cards(ctx: &egui::Context, pads: &[client::DetectedController]) -> Vec<Row> {
+pub(super) fn personalized_inventory_labels<'a>(
+    ctx: &Context, pads: &'a [client::DetectedController],
+) -> Vec<(&'a client::DetectedController, String)> {
     let inventory: Vec<_> = pad_details::inventory_devices(pads).collect();
     let mut labels: Vec<_> = inventory.iter().map(|pad| pad_details::personalized_label(ctx, pad, pads)).collect();
     let source_order: Vec<_> = inventory.iter().map(|pad| (pad.backend, pad.id.as_str())).collect();
     disambiguate_inventory_labels(&mut labels, &source_order);
-    inventory.into_iter().zip(labels).map(|(pad, label)| personalized_inventory_card(pad, pads, label)).collect()
+    inventory.into_iter().zip(labels).collect()
+}
+
+pub(super) fn personalized_inventory_cards(ctx: &Context, pads: &[client::DetectedController]) -> Vec<Row> {
+    personalized_inventory_labels(ctx, pads).into_iter()
+        .map(|(pad, label)| personalized_inventory_card(pad, pads, label)).collect()
 }
 
 fn personalized_inventory_card(pad: &client::DetectedController, pads: &[client::DetectedController], label: String) -> Row {
@@ -2436,7 +2443,7 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return rows;
             }
-            return controller_calibration_rows(bp, &devices);
+            return controller_calibration_rows_with_context(bp, ctx, &devices);
         }
         ControllerPanel::Guide(page) => {
             let card = page.card();
@@ -2468,7 +2475,7 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
                 Step::Gyro => {
                     out.extend(pad_test::wizard_gyro_cancel_row(bp, ctx));
                     let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
-                    out.extend(pad_test::wizard_gyro_rows(bp, &devices));
+                    out.extend(pad_test::wizard_gyro_rows(bp, ctx, &devices));
                     out.push(controller_refresh_row());
                 }
                 Step::Haptics => {
@@ -2897,8 +2904,17 @@ fn selected_calibration_inputs(tests: Vec<Row>, key: &str) -> Vec<Row> {
         Row::Button { key: actual, act: Act::TestController(_), .. } if actual == key)).collect()
 }
 
+#[cfg(test)]
 pub(super) fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::DetectionSnapshot) -> Vec<Row> {
-    calibration_rows_with_inputs(pad_test::device_rows(bp, snapshot, pad_test::TestOrigin::CalibrationReadOnly))
+    controller_calibration_rows_with_context(bp, &Context::default(), snapshot)
+}
+
+pub(super) fn controller_calibration_rows_with_context(
+    bp: &BigPicture, ctx: &Context, snapshot: &client::DetectionSnapshot,
+) -> Vec<Row> {
+    calibration_rows_with_inputs(pad_test::settings_device_rows(
+        bp, ctx, snapshot, pad_test::TestOrigin::CalibrationReadOnly,
+    ))
 }
 
 fn keep_selected_calibration_focus(bp: &mut BigPicture, key: &str, has_input: bool) {
