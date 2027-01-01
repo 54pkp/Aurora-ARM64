@@ -1360,6 +1360,8 @@ pub struct Prefs {
     pub ext_data: HashMap<String, String>,
     pub page: String,
     pub friends_open: bool,
+    /// Device-local social sign-in at client startup; independent of opening the Friends window.
+    pub(crate) sign_in_to_friends_on_startup: bool,
     /// Local layout and label options shared by the native friends surfaces.
     pub friends_compact: bool,
     pub friends_sort_status: bool,
@@ -2670,6 +2672,19 @@ impl Prefs {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn friends_startup_legacy_and_device_preference_round_trip() {
+    let mut prefs: Prefs = serde_json::from_str(r#"{"friends_open":false}"#).unwrap();
+    assert!(prefs.sign_in_to_friends_on_startup);
+    for on in [false, true] {
+        prefs.sign_in_to_friends_on_startup = on;
+        let restored: Prefs = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(restored.sign_in_to_friends_on_startup, on);
+        assert!(!restored.friends_open);
+    }
+}
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
@@ -2679,6 +2694,7 @@ impl Default for Prefs {
             ext_data: HashMap::new(),
             page: "library".into(),
             friends_open: true,
+            sign_in_to_friends_on_startup: true,
             friends_compact: false,
             friends_sort_status: true,
             friends_ignore_away_sort: false,
@@ -8402,7 +8418,7 @@ impl SteamApp {
         let client = if demo {
             crate::demo::spawn(rt.handle(), &local, sink)
         } else {
-            let c = Client::spawn(rt.handle(), sink);
+            let c = Client::spawn_with_friends_startup(rt.handle(), sink, prefs.sign_in_to_friends_on_startup);
             // Tell the session the setting before it signs in and would otherwise
             // resume saved downloads on its own.
             c.send(Command::SetAutoDownloads(prefs.auto_updates));

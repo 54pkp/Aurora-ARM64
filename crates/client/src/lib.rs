@@ -5326,10 +5326,17 @@ impl Client {
     /// Start the engine on `rt`. `sink` is called for every event, from a
     /// background thread.
     pub fn spawn(rt: &tokio::runtime::Handle, sink: Sink) -> Self {
+        Self::spawn_with_friends_startup(rt, sink, true)
+    }
+
+    /// Supply the saved device preference before the engine can accept its first login.
+    /// It seeds each new login; manual persona changes belong to that login across reconnects.
+    pub fn spawn_with_friends_startup(rt: &tokio::runtime::Handle, sink: Sink, sign_in: bool) -> Self {
+        let initial_persona = if sign_in { PersonaState::Online } else { PersonaState::Offline };
         let (tx, rx) = mpsc::unbounded_channel();
         let inbox = session::CloudInbox::default();
         let voice_rooms = VoiceRooms::default();
-        rt.spawn(session::run(rx, sink, inbox.clone(), voice_rooms.clone()));
+        rt.spawn(session::run(rx, sink, inbox.clone(), voice_rooms.clone(), initial_persona));
         Self { tx: ClientTx::Engine(tx, inbox), transfer_origin: Default::default(),
             legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms, current_controller: Default::default(), invite_lane: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

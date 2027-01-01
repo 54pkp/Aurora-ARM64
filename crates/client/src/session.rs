@@ -5775,7 +5775,8 @@ fn forget_account_storage(account: &str) {
     }
 }
 
-pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: CloudInbox, voice_rooms: crate::VoiceRooms) {
+pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: CloudInbox,
+    voice_rooms: crate::VoiceRooms, initial_persona: PersonaState) {
     let mut cmds = Cmds { rx, auto_downloads: true, remember_login: true, cloud, voice_rooms, deferred: Default::default() };
     // A login command that arrived while another login was waiting.
     let mut next: Option<Command> = None;
@@ -5901,7 +5902,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
         sink(Event::ConnectingScoped { attempt: login_attempt });
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         sink(Event::Connecting);
-        let outcome = session(login, &mut cmds, &sink, &mut next, &storage).await;
+        let outcome = session(login, &mut cmds, &sink, &mut next, &storage, initial_persona).await;
         cmds.deferred.clear();
         cmds.remember_login = true;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6930,13 +6931,14 @@ async fn reconnect(account: store::SavedAccount, preserve_offline: bool) -> Resu
     Ok((conn, events, info))
 }
 
-async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<Command>, storage: &SharedStorageJobs) -> Result<String, Error> {
+async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<Command>,
+    storage: &SharedStorageJobs, initial_persona: PersonaState) -> Result<String, Error> {
     if let Login::Offline(account) = &login {
         cmds.login_wait(next, std::future::ready(())).await?;
         if offline::load_account_for(account.steam_id, &account.account_name).is_none() {
             return Err(Error::Other("This account hasn't signed in online on this PC yet, so it can't start in offline mode.".into()));
         }
-        return online(None, cmds, sink, account, storage, next).await;
+        return online(None, cmds, sink, account, storage, next, initial_persona).await;
     }
     let auto_connect = matches!(login, Login::Saved { auto_connect: true, .. });
     let (conn, mut events) = if auto_connect {
@@ -6996,7 +6998,7 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
         store::remove(&account.account_name);
         let _ = offline::purge_account(account.steam_id);
     }
-    online(Some((conn, events, info)), cmds, sink, &account, storage, next).await
+    online(Some((conn, events, info)), cmds, sink, &account, storage, next, initial_persona).await
 }
 
 async fn guard_flow(
@@ -12051,6 +12053,7 @@ async fn online(
     account: &store::SavedAccount,
     storage: &SharedStorageJobs,
     next_login: &mut Option<Command>,
+    initial_persona: PersonaState,
 ) -> Result<String, Error> {
     // Workers outlive their spawning future. Revoke this generation on every
     // exit, before run() announces the end of the login. Reconnects stay here.
@@ -12270,7 +12273,9 @@ async fn online(
         generation: 0,
         last_rx: std::time::Instant::now(),
         probing: false,
-        persona_state: PersonaState::Online,
+        // Seed once per account session. connected() publishes this current state on every
+        // connection; a reconnect must not re-evaluate the startup preference.
+        persona_state: initial_persona,
         unconnected_play: HashMap::new(),
         auto_paused: false,
         auto_downloads: !cfg!(all(target_os = "linux", target_arch = "aarch64")) || cmds.auto_downloads,
