@@ -3614,7 +3614,6 @@ fn offer_system_device_version(
 // logical face and actual glyph mesh together, retaining a one-point internal
 // margin for final position rounding. No enlargement of the row or icon clip
 // and no font reduction. A truly impossible single glyph remains clipped.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn hard_row_text_bounds(g: &egui::Galley) -> Rect {
     let logical = g.rect | Rect::from_min_size(egui::Pos2::ZERO, g.size());
     if g.mesh_bounds.is_finite() && g.mesh_bounds.is_positive() {
@@ -3624,12 +3623,10 @@ fn hard_row_text_bounds(g: &egui::Galley) -> Rect {
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn hard_row_text_budget(lane: f32) -> f32 {
     (lane - 2.0).max(1.0)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn hard_row_text_layout(p: &Painter, mut job: egui::text::LayoutJob, lane: f32)
     -> std::sync::Arc<egui::Galley>
 {
@@ -3657,7 +3654,6 @@ fn hard_row_text_layout(p: &Painter, mut job: egui::text::LayoutJob, lane: f32)
     measured
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn hard_row_text_origin(g: &egui::Galley, lane: Rect, align_right: bool) -> egui::Pos2 {
     let bounds = hard_row_text_bounds(g);
     let margin = (lane.width() - bounds.width()).max(0.0).min(2.0) * 0.5;
@@ -4355,6 +4351,148 @@ fn settings_row_navigation_takes_precedence_over_same_frame_wheel() {
 // descendant of the settings host so private row/effect types stay private.
 mod row_renderer {
     // Steam rows use their measured text height; never silently elide the final CJK line.
+    struct LockedSelectorCopy {
+        title: std::sync::Arc<egui::Galley>,
+        note: std::sync::Arc<egui::Galley>,
+        value: std::sync::Arc<egui::Galley>,
+        height: f32,
+        face_height: f32,
+        audio: bool,
+    }
+
+    fn locked_selector_copy(p: &Painter, label: &str, note: &str, value: &str,
+        label_font: egui::FontId, note_font: egui::FontId, label_room: f32, box_w: f32,
+        u: f32, complete: bool, audio: bool, height: impl Fn(f32, f32, bool) -> f32) -> LockedSelectorCopy
+    {
+        let ink = SpPalette::GREYNEUTRAL_12;
+        // egui may round a wrapped row slightly wider than the requested
+        // width. For passive routes use the existing glyph-aware hard lanes;
+        // a distinguishing last glyph must not disappear behind the clip.
+        let wrap = |text: &str, font: egui::FontId, ink, lane: f32, rows: usize| {
+            if audio {
+                let job = egui::text::LayoutJob::simple(text.to_owned(),font,ink,lane.max(1.0));
+                hard_row_text_layout(p,job,lane)
+            } else {
+                layout_wrapped(p,text,font,ink,lane,rows)
+            }
+        };
+        let title = wrap(label,label_font.clone(),SpPalette::HIGH_EMPHASIS,label_room,
+            if complete { usize::MAX } else { 2 });
+        let why = wrap(note,note_font,ink,label_room,if complete { usize::MAX } else { 2 });
+        let text = wrap(value,label_font,ink,(box_w - 24.0*u).max(1.0),
+            if complete { usize::MAX } else { 1 });
+        let actual_h = |g: &egui::Galley| if audio { hard_row_text_bounds(g).height() } else { g.size().y };
+        let (h, face_height) = if complete {
+            let face = (40.0 * u).max(actual_h(&text) + 8.0 * u);
+            (height(actual_h(&title), actual_h(&why), !note.is_empty()).max(face + 18.0 * u), face)
+        } else {
+            (height(16.0 * u, if note.is_empty() { 0.0 } else { 12.0 * u },
+                !note.is_empty()), 40.0 * u)
+        };
+        LockedSelectorCopy { title, note: why, value: text, height: h, face_height, audio }
+    }
+
+    impl LockedSelectorCopy {
+        fn paint(self, q: &Painter, shown: Rect, row_clip: Rect, inset: f32, box_w: f32,
+            u: f32, full_copy: bool, has_note: bool) -> Rect {
+            let LockedSelectorCopy { title, note: why, value: text, face_height: selector_h, audio, .. } = self;
+            let ink = SpPalette::GREYNEUTRAL_12;
+            let p = q.with_clip_rect(shown.intersect(row_clip));
+            let selector = Rect::from_center_size(pos2(shown.right()-inset-box_w/2., shown.center().y),
+                vec2(box_w, selector_h.min(shown.height())));
+            p.rect_filled(selector, paint::radius(2.*u), Color32::from_rgb(47,52,61));
+            let value_at = pos2(selector.left()+8.*u, selector.center().y-text.size().y/2.);
+            if full_copy {
+                // Constrain any oversized fallback glyph to the actual label area
+                // instead of drawing into the caret or outside the passive face.
+                let value_clip = Rect::from_min_max(pos2(value_at.x, selector.top()),
+                    pos2(selector.right() - 16.0 * u, selector.bottom()));
+                if value_clip.is_positive() {
+                    let value_at = if audio { hard_row_text_origin(&text,value_clip,false) } else { value_at };
+                    p.with_clip_rect(value_clip.intersect(p.clip_rect())).galley(value_at, text, ink);
+                }
+            } else {
+                p.galley(value_at, text, ink);
+            }
+            let tip = pos2(selector.right()-10.*u, selector.center().y);
+            p.add(egui::Shape::line(vec![tip+vec2(-3.*u,-2.*u), tip+vec2(0.,1.*u), tip+vec2(3.*u,-2.*u)],
+                egui::Stroke::new(1.4*u,ink)));
+            let actual_h = |g: &egui::Galley| if audio { hard_row_text_bounds(g).height() } else { g.size().y };
+            let note_height = if !has_note { 0. } else { actual_h(&why) + 3.*u };
+            let yy = shown.center().y - (actual_h(&title) + note_height)/2.;
+            let bottom = yy + actual_h(&title);
+            let label_x = shown.left() + inset;
+            let label_p = if full_copy {
+                let label_clip = Rect::from_min_max(pos2(label_x, shown.top()),
+                    pos2(selector.left() - 12.0 * u, shown.bottom()));
+                p.with_clip_rect(label_clip.intersect(p.clip_rect()))
+            } else { p.clone() };
+            let origin = |g: &egui::Galley, y| if audio {
+                let lane = Rect::from_min_max(pos2(label_x,y),
+                    pos2(selector.left()-12.0*u,y+actual_h(g)));
+                hard_row_text_origin(g,lane,false)
+            } else { pos2(label_x,y) };
+            label_p.galley(origin(&title,yy),title,SpPalette::HIGH_EMPHASIS);
+            if has_note { label_p.galley(origin(&why,bottom+3.*u),why,ink); }
+            selector
+        }
+    }
+
+    #[test]
+    fn m44t_passive_audio_route_reflows_full_reason_and_distinct_device_suffix() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for scale in [1.0, 1.5] {
+            for (mic, suffix) in [(false, "speakers A"), (true, "microphone B")] {
+                let full = format!("External USB audio interface with a shared description {suffix}");
+                let reason = "The current device routing could not be verified.";
+                let Row::Choice { key, label, note, value, at_start, at_end, step, .. } =
+                    system::locked_route_fixture(mic, &full, reason, false) else { panic!("route row") };
+                assert!(step.menu.is_none() && at_start && at_end);
+                assert!(note.contains(reason) && note.contains(&full));
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 820.0));
+                let mut geometry = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let u = 1.0;
+                    let width = 260.0;
+                    let inset = steam_skin_settings::settings_field_inset(width,u);
+                    let box_w = (250.0_f32 * u).min(width * 0.44);
+                    let room = width - 2.0 * inset - box_w - 12.0*u;
+                    let copy = locked_selector_copy(ui.painter(), &label, &note, &value,
+                        egui::FontId::proportional(16.0*scale), egui::FontId::proportional(14.0*scale),
+                        room, box_w, u, true, true, |a,b,c| calibrated_native_field_height(a,b,c,u,false));
+                    let row = Rect::from_min_size(pos2(16.,80.), vec2(width,copy.height));
+                    let face = copy.paint(ui.painter(),row,screen,inset,box_w,u,true,!note.is_empty());
+                    geometry = Some((row,face));
+                });
+                textures.finish(&mut out);
+                let (row, face) = geometry.unwrap();
+                for (line, min_rows) in [(&label,1),(&note,3),(&value,2)] {
+                    let (clip,text) = out.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == line => Some((s.clip_rect,t)), _ => None,
+                    }).expect("real text was painted");
+                    assert!(!text.galley.elided && text.galley.rows.len() >= min_rows);
+                    let bounds = hard_row_text_bounds(&text.galley).translate(text.pos.to_vec2());
+                    assert!(clip.contains_rect(bounds) && row.contains_rect(bounds), "{line}: {bounds:?} / {clip:?}");
+                    if line == &value {
+                        assert!(face.contains_rect(bounds) && text.galley.text().contains(suffix));
+                    } else {
+                        assert!(bounds.right() < face.left() && bounds.bottom() < row.bottom()+4.);
+                    }
+                }
+                let id = Id::unique(("bp-set-row", AUDIO, &key));
+                let bounds = Some((id,row.top(),row.bottom()));
+                let mut paused = None;
+                assert!(SettingsPageLayout::follow_row(&mut paused,bounds,true,false).is_none());
+                assert_eq!(SettingsPageLayout::follow_row(&mut paused,bounds,false,true),
+                    Some((row.top(),row.bottom())));
+                let Row::Choice { step, .. } = system::locked_route_fixture(mic, "USB", "", true)
+                    else { panic!("healthy route row") };
+                assert!(step.menu.is_some(), "known short selector retains its menu");
+            }
+        }
+    }
+
     fn settings_text_rows(steam_skin: bool, default_limit: usize) -> usize {
         if steam_skin { usize::MAX } else { default_limit }
     }
@@ -4366,9 +4504,9 @@ mod row_renderer {
         assert_eq!(settings_text_rows(false, 3), 3);
     }
     use super::host::notification_provider;
+    use super::{hard_row_text_bounds, hard_row_text_layout, hard_row_text_origin};
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    use super::{hard_row_text_bounds, hard_row_text_layout, hard_row_text_origin,
-        offer_system_device_version, system_device_version_label};
+    use super::{offer_system_device_version, system_device_version_label};
     use super::{host::*, settings_paint::{self, RowColumn}};
     use super::{nickname_example_geometry, storage_row_whole, storage_tab_compact_galley, storage_tab_full_readout,
         storage_tab_neighbor, storage_tab_one_line, storage_tab_reach_height, storage_tab_readout_spans};
@@ -10071,23 +10209,12 @@ mod row_renderer {
                             let inset = steam_skin_settings::settings_field_inset(width, u);
                             let box_w = (250.0 * u).min(width * 0.44);
                             let room = (width - 2.0 * inset - box_w - 12.0 * u).max(1.0);
-                            let ink = SpPalette::GREYNEUTRAL_12;
-                            let rows = if disabled_compatibility_selector { usize::MAX } else { 2 };
-                            let title = layout_wrapped(&q, &label, field_label_font.clone(),
-                                SpPalette::HIGH_EMPHASIS, room, rows);
-                            let why = layout_wrapped(&q, &note, field_note_font.clone(), ink, room, rows);
-                            let text = layout_wrapped(&q, &value, field_label_font.clone(), ink,
-                                (box_w - 24.0 * u).max(1.0),
-                                if disabled_compatibility_selector { usize::MAX } else { 1 });
-                            let (h, selector_h) = if disabled_compatibility_selector {
-                                let selector_h = (40.0 * u).max(text.size().y + 8.0 * u);
-                                (field_height(title.size().y, why.size().y, !note.is_empty())
-                                    .max(selector_h + 18.0 * u), selector_h)
-                            } else {
-                                (field_height(16.0 * u, if note.is_empty() { 0.0 } else { 12.0 * u },
-                                    !note.is_empty()), 40.0 * u)
-                            };
-                            let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                            let passive_audio = section == AUDIO;
+                            let full_copy = passive_audio || disabled_compatibility_selector;
+                            let copy =
+                                locked_selector_copy(&q, &label, &note, &value, field_label_font.clone(),
+                                    field_note_font.clone(), room, box_w, u, full_copy, passive_audio, field_height);
+                            let r = Rect::from_min_size(pos2(x, y), vec2(width, copy.height));
                             let (hit, shown) = if disabled_update_selector || disabled_compatibility_selector {
                                 // An unavailable managed update provider is not an actionable focus stop.
                                 q.rect_filled(r, paint::radius(2.*u), Color32::from_rgb(36,39,46));
@@ -10097,37 +10224,8 @@ mod row_renderer {
                                     &mut first_row, &mut reveal, &key, r, paint::qa_choice_label(&label).unwrap_or(""));
                                 (Some((id, hit)), shown)
                             };
-                            let p = q.with_clip_rect(shown.intersect(row_clip));
-                            let selector = Rect::from_center_size(pos2(shown.right()-inset-box_w/2., shown.center().y),
-                                vec2(box_w, selector_h.min(shown.height())));
-                            p.rect_filled(selector, paint::radius(2.*u), Color32::from_rgb(47,52,61));
-                            let value_at = pos2(selector.left()+8.*u, selector.center().y-text.size().y/2.);
-                            if disabled_compatibility_selector {
-                                // Constrain any oversized fallback glyph to the actual label area
-                                // instead of drawing into the caret or outside the passive face.
-                                let value_clip = Rect::from_min_max(pos2(value_at.x, selector.top()),
-                                    pos2(selector.right() - 16.0 * u, selector.bottom()));
-                                if value_clip.is_positive() {
-                                    p.with_clip_rect(value_clip.intersect(p.clip_rect())).galley(value_at, text, ink);
-                                }
-                            } else {
-                                p.galley(value_at, text, ink);
-                            }
-                            let tip = pos2(selector.right()-10.*u, selector.center().y);
-                            p.add(egui::Shape::line(vec![tip+vec2(-3.*u,-2.*u), tip+vec2(0.,1.*u), tip+vec2(3.*u,-2.*u)],
-                                egui::Stroke::new(1.4*u,ink)));
-                            let note_height = if note.is_empty() { 0. } else { why.size().y + 3.*u };
-                            let yy = shown.center().y - (title.size().y + note_height)/2.;
-                            let bottom = yy + title.size().y;
-                            let label_x = shown.left() + inset;
-                            let label_p = if disabled_compatibility_selector {
-                                let label_clip = Rect::from_min_max(pos2(label_x, shown.top()),
-                                    pos2(selector.left() - 12.0 * u, shown.bottom()));
-                                p.with_clip_rect(label_clip.intersect(p.clip_rect()))
-                            } else { p.clone() };
-                            label_p.galley(pos2(label_x, yy), title, SpPalette::HIGH_EMPHASIS);
-                            if !note.is_empty() { label_p.galley(pos2(label_x, bottom+3.*u), why, ink); }
-                            if hit.as_ref().is_some_and(|(id, hit)|
+                            let selector = copy.paint(&q,shown,row_clip,inset,box_w,u,full_copy,!note.is_empty());
+                            if !passive_audio && hit.as_ref().is_some_and(|(id, hit)|
                                 body_input.activate(&child, *id, hit, r, Some(selector)) != Activation::None)
                                 && !skin_overlay && child.is_enabled() && shown.intersects(row_clip) && !note.is_empty() {
                                 f.actions.push(Action::Toast(note));

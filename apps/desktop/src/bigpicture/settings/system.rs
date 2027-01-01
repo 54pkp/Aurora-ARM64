@@ -3184,7 +3184,7 @@ fn audio_fallback_output_target(
 }
 
 #[cfg(test)]
-pub(super) use w50_audio_node_and_mixer_readback::rail_fixture;
+pub(super) use w50_audio_node_and_mixer_readback::{locked_route_fixture, rail_fixture};
 
 #[cfg(test)]
 mod w50_audio_node_and_mixer_readback {
@@ -3662,6 +3662,15 @@ mod w50_audio_node_and_mixer_readback {
         assert!(note.ends_with(snap.nodes[1].label.as_str()) && !menu);
     }
 
+    pub(in crate::bigpicture::settings) fn locked_route_fixture(mic: bool, label: &str,
+        why: &str, ready: bool) -> Row {
+        let mut snap = graph();
+        snap.nodes[usize::from(mic)].label = label.into();
+        let (key, title, kind) = if mic { ("audio-input-source", "Input device", SettingsAudioKind::Input) }
+            else { ("audio-output-device", "Output device", SettingsAudioKind::Output) };
+        audio_device_row(key, title, kind, Some(&snap), ready, why, "", None, 100)
+    }
+
     pub(in crate::bigpicture::settings) fn rail_fixture(ctx: &egui::Context, microphone: bool,
         percent: Option<u8>, mute: Option<bool>, ready: bool) -> Row
     {
@@ -3903,24 +3912,68 @@ mod w50_audio_node_and_mixer_readback {
     }
 }
 
-fn audio_mute_row(node: &SettingsAudioNode, microphone: bool, ready: bool, ticket: Option<AudioTicket>) -> Row {
-    let observed = node.mute;
-    let enabled = ready && node.target.serial > 0 && observed.is_some() && (!microphone || observed == Some(false));
-    let target = node.target.clone();
+fn audio_mute_row(snapshot: &SettingsAudioSnapshot, node: &SettingsAudioNode,
+    microphone: bool, ready: bool, ticket: Option<AudioTicket>) -> Row {
+    let target = &node.target;
     let title = if microphone { t!("Microphone mute").to_owned() }
         else { format!("{} · {}", t!("Mute"), node.label) };
+    // The stream parser clears the route name and readbacks for a reused index.
+    // A default mic may still have a colliding non-default sibling: its observed
+    // bit must not become either an Off/On mark or an actionable toggle.
+    let bound = target.server == snapshot.server && target.serial > 0 && !target.name.is_empty()
+        && (!microphone || snapshot.nodes.iter().filter(|n| n.target.kind == target.kind
+            && (n.target.index == target.index || n.target.serial == target.serial)).count() == 1);
+    let Some(was) = node.mute.filter(|_| bound) else {
+        return Row::Info { label: title, value: t!("Mute status unavailable").to_owned() };
+    };
+    let target = target.clone();
     let key = if microphone { "audio-mic-mute".to_owned() } else { format!("audio-stream-mute-{}", target.menu_key()) };
-    let why = if observed.is_none() { t!("Mute status unavailable") }
-        else if microphone { t!("Muting the microphone does not start capture.") }
-        else { "" };
-    toggle_enabled(key, &title, why, observed == Some(true), enabled,
-        act(move |bp, f, ctx| {
-            if enabled && let Some(was) = observed {
-                submit_settings_audio(bp, f, ctx, ticket, SettingsAudioRequest {
-                    target, edit: SettingsAudioEdit::Mute { was, to: !was },
-                });
+    let enabled = ready && (!microphone || !was);
+    let note = if microphone { t!("Muting the microphone does not start capture.") } else { "" };
+    toggle_enabled(key, &title, note, was, enabled, act(move |bp, f, ctx| {
+        if enabled {
+            submit_settings_audio(bp, f, ctx, ticket, SettingsAudioRequest {
+                target, edit: SettingsAudioEdit::Mute { was, to: !was },
+            });
+        }
+    }))
+}
+
+#[test]
+fn m44t_unverified_mute_is_not_an_off_switch() {
+    use serde_json::json;
+    let server = SettingsAudioServer { cookie: 1, socket_device: 2, socket_inode: 3 };
+    for (kind, mic) in [(SettingsAudioKind::Input, true), (SettingsAudioKind::Stream, false)] {
+        let entry = |serial: u64, mute: Option<bool>| {
+            let mut r = json!({"index":7,"sink":1,"client":2,"name":"fixture.mic",
+                "properties":{"object.serial": serial,"application.name":"Fixture"}});
+            if let Some(bit) = mute { r["mute"] = json!(bit); }
+            r
+        };
+        let snapshot = |raw| SettingsAudioSnapshot { server, policy: None, captures_idle: Some(true),
+            nodes: audio_mixer::settings_audio_nodes(&serde_json::Value::Array(raw).to_string(),
+                kind, server, Some("fixture.mic")).unwrap() };
+        let unknown = snapshot(vec![entry(20,None)]);
+        let reused = snapshot(vec![entry(20,Some(false)),entry(21,Some(true))]);
+        for g in [&unknown,&reused] {
+            for n in &g.nodes {
+                assert!(matches!(audio_mute_row(g,n,mic,true,None),
+                    Row::Info { value,.. } if value == t!("Mute status unavailable")),
+                    "a passive readout has neither a thumb nor a dispatch closure");
             }
-        }))
+        }
+        for bit in [false,true] {
+            let g = snapshot(vec![entry(20,Some(bit))]);
+            assert!(matches!(audio_mute_row(&g,&g.nodes[0],mic,true,None),
+                Row::Toggle { on,enabled,.. } if on == bit && enabled == (!mic || !bit)));
+            assert!(matches!(audio_mute_row(&g,&g.nodes[0],mic,false,None),
+                Row::Toggle { on,enabled:false,.. } if on == bit));
+            let late = SettingsAudioRequest { target:g.nodes[0].target.clone(),
+                edit:SettingsAudioEdit::Mute {was:bit,to:!bit}};
+            let next = snapshot(vec![entry(99,Some(bit))]);
+            assert!(late.command_if_fresh(&next).is_none());
+        }
+    }
 }
 
 fn current_settings_audio_prefs(bp: &BigPicture, ui_sounds: bool) -> audio_mixer::AudioUiPrefs {
@@ -4142,7 +4195,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     ];
     if let Some(snap) = live {
         if let Some(input) = input {
-            out.push(audio_mute_row(input, true, input_ready, ticket));
+            out.push(audio_mute_row(snap, input, true, input_ready, ticket));
         }
         for stream in snap.nodes.iter().filter(|r| r.target.kind == SettingsAudioKind::Stream) {
             let id = stream.target.menu_key();
@@ -4150,7 +4203,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             let mut row = audio_gain_row("audio-app-volume", &title, Some(stream), ceiling, ready, busy_or_unavailable, ctx, ticket);
             if let Row::Choice {key, ..} = &mut row { *key = format!("audio-stream-{id}"); }
             out.push(row);
-            out.push(audio_mute_row(stream, false, ready, ticket));
+            out.push(audio_mute_row(snap, stream, false, ready, ticket));
         }
         // The Odin control worker gives an internal-speaker fallback its
         // own target-bound safety sequence; a generic Route does not do that.
