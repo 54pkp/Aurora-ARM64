@@ -3957,9 +3957,15 @@ Details"}else{"Ready"};
                                         assert!(badge.is_some() && !outlined);
                                         let [a,b,c] = triangle.expect("actual input arrow");
                                         let points_match = match dir {
-                                            "click" => a.y == b.y && c.y > a.y,
+                                            // Click and south both point down. Their position relative to
+                                            // the pad legend distinguishes the two authored gestures.
+                                            "click" | "south" => {
+                                                let pad_y = badge.expect("painted pad legend").center().y;
+                                                a.y == b.y && a.x.min(b.x) < c.x && c.x < a.x.max(b.x)
+                                                    && c.y > a.y
+                                                    && if dir == "click" { c.y < pad_y } else { a.y > pad_y }
+                                            }
                                             "north" => a.y < b.y && b.y == c.y,
-                                            "south" => b.y > a.y && a.y == c.y,
                                             "west" => a.x < b.x && b.x == c.x,
                                             "east" => b.x > a.x && a.x == c.x,
                                             _ => false,

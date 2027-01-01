@@ -6637,7 +6637,17 @@ mod w53_m29k_notify_policy_tests {
                 assert!(text.galley.rows.len() > 1 && text.visible_text().starts_with(prefix));
             }
 
-            let narrow_screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(192.0, 150.0));
+            // The searchable Settings picker has no header and uses all available
+            // rows. The 150 pt view can fit the entire title in six lines. Keep
+            // that refit and then constrain the same list to force real elision.
+            let refit = Rect::from_min_size(egui::Pos2::ZERO, vec2(192.0, 150.0));
+            let (picked, texts) = drive_picker(&mut textures, &mut bp, app, refit, &mut now, false,
+                vec![(Press::A, false)], vec![]);
+            assert_eq!(picked, None, "old confirm cannot survive the refit");
+            let active = texts.iter().find(|t| t.galley.text() == label_2002)
+                .expect("selected app still visible after refit");
+            assert!(active.galley.rows.len() > 1 && active.visible_text().starts_with("#2002"));
+            let narrow_screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(192.0, 106.0));
             assert_eq!(drive_picker(&mut textures, &mut bp, app, narrow_screen, &mut now, false,
                 vec![(Press::A, false)], vec![]).0, None, "old confirm cannot survive the refit");
             let mut witnesses = Vec::new();
