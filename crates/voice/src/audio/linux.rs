@@ -1665,6 +1665,90 @@ mod tests {
         assert!(graph.pick(Direction::Output, Some("mic.usb")).is_err());
     }
 
+    // Exercise the input path, not the analogous output rebind fixture: two
+    // profiles can share an ordinary display label while the saved node.name
+    // is absent, ambiguous, or recreated after a graph refresh.
+    #[test]
+    fn m43t_source_profiles_refresh_keep_explicit_id_and_reject_old_pin() {
+        use serde_json::json;
+        let mut entries: Vec<Value> = serde_json::from_slice(GRAPH).unwrap();
+        let usb = entries.iter().position(|e| number(&e["id"]) == Some(12)).unwrap();
+        let builtin = entries.iter().position(|e| number(&e["id"]) == Some(11)).unwrap();
+        let metadata = entries.iter().position(|e| e["type"] == "PipeWire:Interface:Metadata").unwrap();
+        entries[usb]["info"]["props"]["node.description"] = json!("Headset");
+        entries[builtin]["info"]["props"]["node.description"] = json!("Headset");
+        let profile = json!({"id":16,"type":"PipeWire:Interface:Node","info":{"state":"idle","props":{
+            "media.class":"Audio/Source","node.name":"mic.usb-hfp","node.description":"Headset",
+            "object.serial":26}}});
+        entries.push(profile);
+        let parse = |rows: &[Value]| Graph::parse(&serde_json::to_vec(rows).unwrap()).unwrap();
+        let list_ids = |graph: &Graph| graph.list(Direction::Input).into_iter()
+            .map(|device| device.id).collect::<Vec<_>>();
+        let initial = parse(&entries);
+        assert_eq!(list_ids(&initial), ["mic.usb", "mic.builtin", "mic.usb-hfp"]);
+        let chosen = initial.pick(Direction::Input, Some("mic.usb")).unwrap().clone();
+        let pin = initial.route(&chosen).unwrap();
+
+        // Withdrawal of the default alone does not change explicit selection.
+        entries[metadata]["metadata"][0]["value"] = Value::Null;
+        let no_default = parse(&entries);
+        assert!(no_default.pick(Direction::Input, None).is_err());
+        assert!(no_default.check_route(&chosen, &pin, true).is_err());
+        assert!(no_default.check_route(&chosen, &pin, false).is_ok());
+
+        // A different default/profile with the same label must not replace
+        // the missing explicit choice. Neither aliasing monitor nor an
+        // endpoint whose serial is not known may masquerade as that choice.
+        entries[metadata]["metadata"][0]["value"] = json!({"name":"mic.usb-hfp"});
+        let mut absent = entries.clone();
+        absent.remove(usb);
+        for alias in [
+            json!({"id":51,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{
+                "media.class":"Audio/Source","node.name":"mic.usb","node.description":"Headset",
+                "object.serial":101,"device.class":"monitor"}}}),
+            json!({"id":52,"type":"PipeWire:Interface:Node","info":{"state":"idle","props":{
+                "media.class":"Audio/Source","node.name":"mic.usb","node.description":"Headset",
+                "object.serial":0}}}),
+        ] {
+            let mut rows = absent.clone();
+            rows.push(alias.clone());
+            let graph = parse(&rows);
+            assert_eq!(list_ids(&graph), ["mic.usb-hfp", "mic.builtin"]);
+            assert!(graph.pick(Direction::Input, Some("mic.usb")).is_err());
+            assert_eq!(graph.pick(Direction::Input, None).unwrap().device.id, "mic.usb-hfp");
+            assert!(graph.check_route(&chosen, &pin, false).is_err());
+
+            // A real source reappears while a same-name placeholder or
+            // monitor is still in the graph. It is not uniquely selectable.
+            rows.push(entries[usb].clone());
+            let ambiguous = parse(&rows);
+            assert!(ambiguous.pick(Direction::Input, Some("mic.usb")).is_err());
+            assert!(!list_ids(&ambiguous).iter().any(|id| id == "mic.usb"));
+        }
+
+        // Once the conflicting row is withdrawn, the exact saved profile
+        // can return with a new serial; the prior route remains unusable.
+        entries[usb]["info"]["props"]["object.serial"] = json!(220);
+        entries[usb]["info"]["props"]["node.description"] = json!("Headset (reconnected)");
+        let fresh = parse(&entries);
+        let selected = fresh.pick(Direction::Input, Some("mic.usb")).unwrap().clone();
+        let fresh_pin = fresh.route(&selected).unwrap();
+        assert_eq!(selected.device.id, chosen.device.id);
+        assert_ne!(fresh_pin, pin);
+        assert!(fresh.check_route(&chosen, &pin, false).is_err());
+        assert!(fresh.check_route(&selected, &fresh_pin, false).is_ok());
+        assert_eq!(fresh.pick(Direction::Input, None).unwrap().device.id, "mic.usb-hfp");
+        assert!(fresh.list(Direction::Input).iter().any(|d|
+            d.id == "mic.usb" && d.name == "Headset (reconnected)"));
+
+        // Metadata recovers to the explicit source; both modes may now use
+        // the fresh witness, never the pre-refresh pin.
+        entries[metadata]["metadata"][0]["value"] = json!({"name":"mic.usb"});
+        let restored = parse(&entries);
+        assert!(restored.check_route(&selected, &fresh_pin, true).is_ok());
+        assert!(restored.check_route(&chosen, &pin, true).is_err());
+    }
+
     #[test]
     fn audio_pipewire_reports_default_change_hot_unplug_and_serial_reuse() {
         let mut graph = Graph::parse(GRAPH).unwrap();
