@@ -108,6 +108,21 @@ pub(in crate::bigpicture) fn valid_reply(text: &str) -> bool {
 
 // The local keyboard's Done is review-only. A composition, physical
 // edit, or mixed overlay batch must not promote a draft in that same frame.
+// Called only for a committed, visible editor that still owns this input.
+// Rejected picker choices do not change the draft, just like oversized words.
+fn reply_edit_feedback(
+    feedback: &mut Option<&'static str>, physical_word: bool,
+    out: &osk::BoundedOverlayOutcome, changed: bool,
+) -> bool {
+    let rejected = physical_word || out.rejected_word || out.rejected_emoji;
+    if rejected {
+        *feedback = Some(REPLY_TOO_LONG);
+    } else if changed && *feedback == Some(REPLY_TOO_LONG) {
+        *feedback = None;
+    }
+    rejected
+}
+
 fn reply_review_allowed(
     submitted: bool, single: bool, composing_before: bool, composing_after: bool,
     unchanged: bool, physical_edit: bool,
@@ -364,10 +379,10 @@ impl Actions {
                 let single = ops.single_action();
                 let out = ops.apply(&mut ed.keyboard, &mut draft, single);
                 close |= out.hide;
-                let word_rejected = physical_word_rejected || out.rejected_word;
-                if word_rejected {
-                    self.feedback = Some(REPLY_TOO_LONG);
-                } else if !close && reply_review_allowed(out.submitted, single, composing,
+                let rejected = reply_edit_feedback(
+                    &mut self.feedback, physical_word_rejected, &out, self.draft != draft,
+                );
+                if !rejected && !close && reply_review_allowed(out.submitted, single, composing,
                     ed.keyboard.composing(), self.draft == draft, ed.keyboard.physical_draft_frame(ctx))
                 {
                     apply = true;
@@ -379,9 +394,6 @@ impl Actions {
                     ed.keyboard.discard_presses();
                     self.feedback = Some(REPLY_TOO_LONG);
                 } else {
-                    if !word_rejected && self.draft != draft && self.feedback == Some(REPLY_TOO_LONG) {
-                        self.feedback = None;
-                    }
                     self.draft = draft;
                 }
             }
@@ -946,6 +958,23 @@ fn w53_thread_reply_preserves_committed_selection_but_retires_preedit_on_blur() 
         });
         textures.finish(&mut out);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_reply_rejected_emoji_blocks_review_and_only_a_fresh_edit_clears_the_notice() {
+    let mut feedback = None;
+    let refused = osk::BoundedOverlayOutcome { rejected_emoji: true, ..Default::default() };
+    let idle = osk::BoundedOverlayOutcome::default();
+    assert!(reply_edit_feedback(&mut feedback, false, &refused, false));
+    assert_eq!(feedback, Some(REPLY_TOO_LONG));
+    assert!(!reply_edit_feedback(&mut feedback, false, &idle, false));
+    assert_eq!(feedback, Some(REPLY_TOO_LONG));
+    assert!(!reply_edit_feedback(&mut feedback, false, &idle, true));
+    assert_eq!(feedback, None);
+    feedback = Some("other");
+    assert!(!reply_edit_feedback(&mut feedback, false, &idle, true));
+    assert_eq!(feedback, Some("other"));
 }
 
 #[cfg(test)]

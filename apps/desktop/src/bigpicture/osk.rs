@@ -3398,6 +3398,8 @@ impl OskInput {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EditOutcome {
     pub changed: bool,
+    /// Only the first matching scalar of a live picker choice can report this.
+    pub(super) rejected_emoji: bool,
     pub submitted: bool,
     pub hide: bool,
     /// `1` for Tab (next field), `-1` for Shift+Tab (previous field), `0` for none.
@@ -4293,6 +4295,8 @@ pub fn apply_overlay_action(
                 if out.changed {
                     state.remember_emoji(edit.item);
                 }
+            } else {
+                out.rejected_emoji = true;
             }
         }
         edit.offset += ch.len_utf8();
@@ -5866,6 +5870,7 @@ pub(super) struct BoundedOverlayOutcome {
     pub hide: bool,
     pub submitted: bool,
     pub rejected_word: bool,
+    pub rejected_emoji: bool,
 }
 
 impl BoundedOverlayActions {
@@ -5937,6 +5942,7 @@ fn apply_bounded_overlay_edits(
             index = span.end;
         } else {
             let outcome = apply_overlay_action(state, text, action, Some(max), false);
+            result.rejected_emoji |= outcome.rejected_emoji;
             if outcome.hide { result.hide = true; break; }
             result.submitted |= outcome.submitted;
             if outcome.submitted && stop_on_submit { break; }
@@ -16623,6 +16629,41 @@ mod tests {
         assert_eq!(state.steam_emoji_recent,[item]);
         apply_overlay_action(&mut state,&mut value,OverlayAction::Backspace,None,false);
         assert!(value.is_empty());
+    }
+
+    #[test]
+    fn w53_reply_emoji_rejection_uses_live_selection_and_never_learns_a_prefix() {
+        let mut state = OskState::local_draft();
+        let mut text = "a1234b".to_owned();
+        let target = Id::unique("w53-reply-emoji");
+        state.bind_activity_cursor(target, &text, None);
+        state.set_emoji_learning(true);
+        state.remember_emoji(EMOJI_HEART);
+        let item = TINT_DEVELOPER[5];
+        assert_eq!(item.0.chars().count(), 4);
+        assert!(item.0.contains('\u{200d}'));
+        let choose = |state: &mut OskState, text: &mut String, anchor| {
+            state.restore_activity_cursor(text, ActivityCursor::capture(text, 1, anchor, false));
+            let mut actions = Vec::new();
+            emit_emoji_choice(state, item.id(), item, 1.0, &mut actions);
+            BoundedOverlayActions { actions, max: 6, edit: AliasOverlayEdit::new(6) }
+                .apply(state, text, true)
+        };
+        for anchor in [None, Some(2)] {
+            let out = choose(&mut state, &mut text, anchor);
+            assert!(out.rejected_emoji && !out.rejected_word && !out.submitted && !out.hide);
+            assert_eq!((text.as_str(), state.caret), ("a1234b", 1));
+            assert_eq!(state.activity_selection_range(&text), anchor.map(|end| 1..end));
+            assert_eq!(state.steam_emoji_recent, [EMOJI_HEART]);
+            assert!(state.pending_emoji_edit.is_none());
+            let idle = apply_bounded_overlay_edits(&mut state, &mut text, 6, &[], AliasOverlayEdit::new(0), true);
+            assert!(!idle.rejected_emoji && !idle.submitted);
+        }
+        let out = choose(&mut state, &mut text, Some(5));
+        assert!(!out.rejected_emoji && !out.rejected_word && !out.submitted && !out.hide);
+        assert_eq!(text, format!("a{}b", item.0));
+        assert_eq!((state.caret, state.activity_selection_range(&text)), (5, None));
+        assert_eq!(state.steam_emoji_recent, [item, EMOJI_HEART]);
     }
 
     #[test]
