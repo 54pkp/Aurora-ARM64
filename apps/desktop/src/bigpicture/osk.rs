@@ -5631,6 +5631,21 @@ pub(super) fn overlay_dock_at_top_for_ctx(
     }
 }
 
+/// Resting bottom/top panels for the standalone game editor. Match the
+/// panel geometry used by the painter, including the actual Steam width.
+pub(super) fn game_overlay_panels(ctx: &egui::Context, screen: Rect, s: f32, state: &OskState) -> [Rect; 2] {
+    if is_steam_skin(ctx) {
+        let geometry = SteamOskGeometry::measure(effective_steam_osk_scale(ctx, screen, s, state), state);
+        [geometry.panel(screen, false), geometry.panel(screen, true)]
+    } else {
+        let h = overlay_metrics(screen, s, state).0;
+        [
+            Rect::from_min_max(pos2(screen.left(), screen.bottom() - h), screen.max),
+            Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + h)),
+        ]
+    }
+}
+
 /// Explicit first-frame measurement for hosts (e.g. standalone game OSK)
 /// outside the Big Picture frame guard, including before any OSK has painted.
 pub(super) fn overlay_height_for_ctx(ctx: &egui::Context, screen: Rect, s: f32, state: &OskState) -> f32 {
@@ -5954,6 +5969,23 @@ pub fn draw_overlay(
     draw_overlay_for_chat(state, ui, t, s, screen, now, go_label, input, None).0
 }
 
+/// The independent game editor owns the measured side for this pass. The
+/// draft, paint and all keyboard hit targets must use that same side.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_game_overlay(
+    state: &mut OskState,
+    ui: &Ui,
+    t: &Theme,
+    s: f32,
+    screen: Rect,
+    now: f64,
+    go_label: &str,
+    input: OskInput,
+    dock: Option<bool>,
+) -> Vec<OverlayAction> {
+    draw_overlay_with_dock(state, ui, t, s, screen, now, go_label, input, None, dock).0
+}
+
 /// Prepared actions belong to this draw only; their owner must still verify
 /// visibility and focus before applying them, just as for an ordinary overlay.
 pub(super) struct BoundedOverlayActions {
@@ -6074,6 +6106,22 @@ pub(super) fn draw_overlay_for_chat<'a>(
     input: OskInput,
     assets: Option<ChatOskAssets<'a>>,
 ) -> (Vec<OverlayAction>, Option<&'a str>) {
+    draw_overlay_with_dock(state, ui, t, s, screen, now, go_label, input, assets, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_overlay_with_dock<'a>(
+    state: &mut OskState,
+    ui: &Ui,
+    t: &Theme,
+    s: f32,
+    screen: Rect,
+    now: f64,
+    go_label: &str,
+    input: OskInput,
+    assets: Option<ChatOskAssets<'a>>,
+    game_dock: Option<bool>,
+) -> (Vec<OverlayAction>, Option<&'a str>) {
     let assets = assets.filter(|_| !state.cancel_owner && !state.game_layer_back);
     let snapshot = assets
         .filter(|_| state.steam_extra_page == SteamExtraPage::Emoji
@@ -6082,7 +6130,7 @@ pub(super) fn draw_overlay_for_chat<'a>(
     state.sync_owned_asset_view(snapshot);
     let mut picked = None;
     let mut scratch = std::mem::take(&mut state.pass_scratch);
-    let actions = draw_overlay_pass(state, ui, t, s, screen, now, go_label, input, assets, &mut picked, &mut scratch);
+    let actions = draw_overlay_pass(state, ui, t, s, screen, now, go_label, input, assets, &mut picked, &mut scratch, game_dock);
     // Every exit (including an unarmed pass, popup or page change) returns
     // empty buffers. Only last_caps owns prior layout for focus/navigation.
     scratch.caps.clear();
@@ -6108,6 +6156,7 @@ fn draw_overlay_pass(
     assets: Option<ChatOskAssets<'_>>,
     picked: &mut Option<usize>,
     scratch: &mut OskPassScratch,
+    game_dock: Option<bool>,
 ) -> Vec<OverlayAction> {
     let _own_cues = super::nav_sound::mute_generic_focus_cues(ui.ctx());
     // Never acknowledge unconsumed input in a later render/owner.
@@ -6179,7 +6228,9 @@ fn draw_overlay_pass(
     };
     let steam_metrics = steam_skin.then(|| SteamOskGeometry::measure(effective_s, state));
     let planned_search_dock = state.take_current_search_dock(ui.ctx(), screen);
-    let dock_top_before_input = steam_metrics.map(|g| planned_search_dock.unwrap_or_else(|| g.dock_top(screen, state)));
+    let dock_top_before_input = game_dock.or_else(|| {
+        steam_metrics.map(|g| planned_search_dock.unwrap_or_else(|| g.dock_top(screen, state)))
+    });
     let surface_clip = screen.intersect(ui.clip_rect());
     let reduced_motion = is_reduced_motion(ui.ctx(), state);
     if reduced_motion || !steam_skin || state.cancel_owner || !ui.is_enabled() || !ui.is_visible()
