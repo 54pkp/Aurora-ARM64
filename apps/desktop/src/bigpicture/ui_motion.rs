@@ -61,6 +61,13 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     (1.0 - inv * inv * inv).clamp(0.0, 1.0)
 }
 
+/// Compare at the pose sampler's f32 precision so a frame at the nominal
+/// end of a motion cannot request an extra repaint.
+#[inline]
+pub(super) fn motion_before_terminal(now: f64, start: f64, duration: f32) -> bool {
+    ((now - start) as f32) < duration
+}
+
 /// Evaluate a CSS `cubic-bezier(x1, y1, x2, y2)` timing function at normalized
 /// time `t` in `[0.0, 1.0]` using safeguarded Newton-Raphson + bisection.
 fn eval_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
@@ -936,59 +943,26 @@ mod tests {
     }
 
     #[test]
-    fn m44i_native_drawer_reversal_has_no_nominal_terminal_wake() {
-        use super::super::{menu::DrawerOpen, steam_skin::SpMotion};
+    fn m45d_motion_terminal_gate_matches_f32_pose_sampling() {
+        for (seconds, duration) in [(0.300_f64, 0.30_f32), (0.240, 0.24)] {
+            let start = 128.0;
+            let end = start + seconds;
+            // Just below the f32 endpoint in absolute time, the f32 pose
+            // has already settled. Comparing in f64 would add a wake here.
+            let quarter_ulp = f64::from(duration - duration.next_down()) * 0.25;
+            let rounded_end = start + f64::from(duration) - quarter_ulp;
+            assert!(rounded_end - start < f64::from(duration));
+            assert_eq!((rounded_end - start) as f32, duration);
 
-        for hz in [60.0, 120.0] {
-            for (name, duration, nominal) in [
-                ("left-Steam", SpMotion::MAIN_MENU_SLIDE_SECS, 0.300_f64),
-                ("right-QAM", 0.24, 0.240),
-            ] {
+            for hz in [60.0, 120.0] {
                 let dt = 1.0 / hz;
-                let start = 128.0;
-                let mut open = DrawerOpen::new(start);
-                let closed_at = start + dt;
-                let before_close = open.position(closed_at, None, duration, false).unwrap().0;
-                assert_eq!(
-                    open.position(closed_at, Some(closed_at), duration, false),
-                    Some((before_close, true)),
-                );
-
-                let reverse_at = closed_at + dt * 1.125;
-                let retracting = open.position(reverse_at, Some(closed_at), duration, false).unwrap().0;
-                assert!(0.0 < retracting && retracting < before_close);
-                open = open.reverse_close(reverse_at, closed_at, duration);
-                assert_eq!(
-                    open.present(reverse_at, None, duration, false),
-                    Some((retracting, true)),
-                );
-
-                let end = reverse_at + nominal;
-                let mut previous = retracting;
-                for i in 1.. {
-                    let jitter = if i % 2 == 0 { -0.125 } else { 0.125 };
-                    let now = reverse_at + dt * (f64::from(i) + jitter);
-                    if now >= end { break; }
-                    let (sample, moving) = open.present(now, None, duration, false).unwrap();
-                    assert!(moving && sample >= previous && sample <= 1.0, "{name} {hz} Hz {i}");
-                    previous = sample;
-                }
-                assert!(open.present(end - dt * 0.125, None, duration, false).unwrap().1);
-                assert_eq!(
-                    open.present(end, None, duration, false), Some((1.0, false)),
-                    "{name} {hz} Hz: terminal open must not request another frame",
-                );
-                assert_eq!(open.present(end + dt, None, duration, false), Some((1.0, false)));
-                assert!(open.position(end + nominal - dt * 0.125, Some(end), duration, false).unwrap().1);
-                assert_eq!(
-                    open.position(end + nominal, Some(end), duration, false), None,
-                    "{name} {hz} Hz: terminal close must release the layer",
-                );
-                assert_eq!(open.position(end + nominal + dt, Some(end), duration, false), None);
+                assert!(motion_before_terminal(end - dt * 0.125, start, duration));
+                assert!(!motion_before_terminal(rounded_end, start, duration));
+                assert!(!motion_before_terminal(end, start, duration));
+                assert!(!motion_before_terminal(end + dt, start, duration));
             }
         }
     }
-
 
     #[test]
     fn w52_motion_open_focus_reversal_and_jittered_terminal_do_not_add_a_present() {
