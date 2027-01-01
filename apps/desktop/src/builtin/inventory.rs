@@ -252,6 +252,8 @@ pub struct Inventory {
     access: Option<std::sync::Arc<()>>,
     rendered_owner: SteamId,
     app: Option<(AppId, u64)>,
+    // Ordinary tab selection follows the directory; explicit route scopes do not.
+    directory_tab: bool,
     selected: Option<u64>,
     search: String,
     tradable_only: bool,
@@ -515,6 +517,7 @@ impl Extension for Inventory {
                 self.select_item(None);
             }
             self.want_asset = asset;
+            self.directory_tab = false;
         }
         if waiting_login && self.foreign_items(self.active_account) {
             self.read_visit = ReadVisit::WaitingLogin;
@@ -645,6 +648,9 @@ impl Inventory {
                 self.app = Some((want, KNOWN.iter().find(|k| k.0 == want).map(|k| k.1).unwrap_or(2)));
             }
         }
+        if !fallback && !directory_refreshing && !directory_sent && self.view == View::Items {
+            self.reconcile_directory_tab(&tabs);
+        }
         if self.app.is_none() {
             if !fallback {
                 self.app = tabs.first().map(|x| (x.0, x.1));
@@ -655,6 +661,7 @@ impl Inventory {
             } else if tabs.iter().all(|(a, c, _, _)| visible_inventory(ctx.state, owner, *a, *c).is_some()) {
                 self.app = Some((753, 6));
             }
+            self.directory_tab = self.app.is_some();
         }
         if tabs.is_empty() && !fallback && !exact_category {
             self.select_item(None);
@@ -1069,6 +1076,26 @@ impl Inventory {
             && self.view == View::Items && self.app.unwrap_or((753, 6)) == (app, cx)
     }
 
+    fn directory_tab_removed(&self, tabs: &[InventoryTab]) -> bool {
+        self.directory_tab && self.want_asset.is_none() && self.app.is_some_and(|active|
+            !tabs.iter().any(|(app, cx, _, _)| (*app, *cx) == active))
+    }
+
+    fn reconcile_directory_tab(&mut self, tabs: &[InventoryTab]) {
+        if !self.directory_tab_removed(tabs) { return; }
+        if let Some(&(app, cx, _, _)) = tabs.first() {
+            self.select_tab(app, cx);
+        } else {
+            // Confirmed empty directory, not a failed or pending response.
+            self.app = None;
+            self.directory_tab = false;
+            self.tags.clear();
+            self.price_queue.clear();
+            self.clear_drafts();
+            self.select_item(None);
+        }
+    }
+
     fn item_visible(&self, i: &InventoryItem, q: &str) -> bool {
         (!self.tradable_only || i.tradable)
             && (!self.marketable_only || i.marketable)
@@ -1127,6 +1154,14 @@ impl Inventory {
     pub(crate) fn strip_tiles<'a>(&self, state: &'a client::State, owner: SteamId,
         app: AppId, cx: u64) -> Vec<(&'a InventoryItem, u64)> {
         if self.read_visit != ReadVisit::Active || (!state.online() && owner != state.steam_id) {
+            return Vec::new();
+        }
+        if self.directory_tab && self.app == Some((app, cx))
+            && matches!(state.inventory_apps.get(&owner), Some(Ok(_)))
+            && !state.inventory_apps_refreshing(owner)
+            && self.directory_tab_removed(&inventory_tabs(state, owner))
+        {
+            // The controller strip may run before the page reconciles the tab.
             return Vec::new();
         }
         let Some(inv) = visible_inventory(state, owner, app, cx).filter(|i| i.error.is_none()) else { return Vec::new(); };
@@ -1405,6 +1440,7 @@ impl Inventory {
             self.clear_drafts();
         }
         self.app = Some((app, cx));
+        self.directory_tab = true;
         self.selected = None;
         self.view = View::Items;
     }
@@ -2455,6 +2491,116 @@ mod inventory_write_tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn m48a_confirmed_directory_removal_retires_old_category_and_details() {
+        crate::builtin::with_language(i18n::Lang::English, || {
+            const OWNER: SteamId = 90;
+            const APP: AppId = 730;
+            const REMOVED: &str = "Retired inventory item";
+            const CURRENT: &str = "Current inventory item";
+            let theme = Theme::default();
+            let local = Default::default();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let client = client::Client::from_sender(tx);
+            let mut registry = extensions::Registry::default();
+            registry.register(Inventory::default());
+            let gui = egui::Context::default();
+            ui::theme::install_fonts(&gui);
+            theme.apply(&gui);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut state = client::State::default();
+            state.steam_id = OWNER;
+            let directory = |contexts| Event::InventoryApps { steam_id: OWNER,
+                result: Ok(vec![model::InventoryApp {
+                    app_id: APP, name: "Synthetic inventory game".into(), icon: None, contexts,
+                }]),
+            };
+            state.apply(&directory(vec![(2, "Old category".into(), 1), (4, "Current category".into(), 1)]));
+            for (cx, label) in [(2, REMOVED), (4, CURRENT)] {
+                let item = InventoryItem {
+                    name: label.into(), kind: format!("{label} details"),
+                    context_id: cx, marketable: false, tradable: false, ..sample_item(42)
+                };
+                state.apply(&Event::Inventory(model::Inventory {
+                    steam_id: OWNER, app_id: APP, context_id: cx,
+                    total: 1, items: vec![item], error: None,
+                }));
+            }
+            let mut frame = |state: &client::State, registry: &mut extensions::Registry| {
+                let mut out = gui.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
+                    ..Default::default()
+                }, |ui| {
+                    let env = extensions::Env { state, local: &local, theme: &theme, zoom: 1.0,
+                        client: &client, actions: &mut Vec::new() };
+                    assert!(registry.show_page("inventory", ui, env));
+                });
+                textures.finish(&mut out);
+                let mut text = Vec::new();
+                let mut shapes: Vec<_> = out.shapes.iter().map(|shape| &shape.shape).collect();
+                while let Some(shape) = shapes.pop() {
+                    match shape {
+                        egui::Shape::Text(t) => text.push(t.galley.job.text.clone()),
+                        egui::Shape::Vec(nested) => shapes.extend(nested),
+                        _ => {}
+                    }
+                }
+                text
+            };
+            macro_rules! scope {
+                ($body:expr) => {{
+                    let env = extensions::Env { state: &state, local: &local, theme: &theme, zoom: 1.0,
+                        client: &client, actions: &mut Vec::new() };
+                    registry.with_ext::<Inventory, _>("inventory", env, $body).unwrap()
+                }};
+            }
+            let has = |texts: &[String], name: &str| texts.iter().any(|t| t == name);
+            registry.navigate("inventory", None);
+            assert!(has(&frame(&state, &mut registry), REMOVED));
+            scope!(|page, _| {
+                page.search = "inventory item".into();
+                page.tags.entry("synthetic".into()).or_default(); // No restriction until a value is chosen.
+                assert!(page.request_external_handoff(OWNER, Some(42), "fixture", "https://example.invalid/fixture"));
+            });
+
+            // Both categories happen to reuse numeric asset 42; old cache is deliberately retained.
+            state.apply(&directory(vec![(4, "Current category".into(), 1)]));
+            assert!(state.inventories.contains_key(&(OWNER, APP, 2)));
+            assert!(scope!(|page, ctx| page.strip_tiles(ctx.state, OWNER, APP, 2).is_empty()));
+            let shown = frame(&state, &mut registry);
+            assert!(!has(&shown, REMOVED));
+            assert!(has(&shown, CURRENT));
+            scope!(|page, ctx| {
+                assert_eq!(page.app, Some((APP, 4)));
+                assert!(page.external_handoff.is_none() && page.tags.is_empty());
+                assert_eq!(page.strip_selected_tile(ctx.state, OWNER)
+                    .map(|(app, cx, item)| (app, cx, item.asset_id)), Some((APP, 4, 42)));
+                page.search = "matches nothing".into();
+            });
+            let shown = frame(&state, &mut registry);
+            assert!(has(&shown, "No items match your filters."));
+            assert!(!has(&shown, CURRENT));
+            assert_eq!(scope!(|page, _| page.selected), None);
+            scope!(|page, _| page.search.clear());
+
+            // An error is not an authoritative removal, even if the other cached
+            // category ranks first in fallback inventory order; preserve the current tab.
+            state.apply(&Event::InventoryApps { steam_id: OWNER, result: Err("synthetic offline".into()) });
+            assert!(has(&frame(&state, &mut registry), CURRENT));
+            assert_eq!(scope!(|page, _| page.app), Some((APP, 4)));
+            state.apply(&Event::InventoryApps { steam_id: OWNER, result: Ok(Vec::new()) });
+            let shown = frame(&state, &mut registry);
+            assert!(has(&shown, "No items here"));
+            assert!(!has(&shown, CURRENT));
+            assert_eq!(scope!(|page, _| (page.app, page.selected)), (None, None));
+
+            // Explicit, fully scoped links still use exact matching item data.
+            registry.navigate("inventory", Some("90/730/@2/42"));
+            assert!(has(&frame(&state, &mut registry), REMOVED));
+            assert_eq!(scope!(|page, _| (page.app, page.want_asset)), (Some((APP, 2)), Some(42)));
+        });
     }
 
     #[test]

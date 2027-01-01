@@ -79,6 +79,8 @@ impl From<ExactOutputMode> for OutputMode {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct ConfirmedOutputMode {
     generation: u64, connector: String, mode: ExactOutputMode, automatic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
 }
 
 /// The exact candidate is durably saved before FINALIZE, retaining the old
@@ -94,6 +96,10 @@ struct PendingScaleSave {
     previous:ActiveOutputPlan, profile:Option<SavedDisplayProfile>, wanted:ScalingMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disk_active_plan: Option<ActiveOutputPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_active_owner: Option<String>,
 }
 #[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
 impl PendingScaleSave {
@@ -117,6 +123,7 @@ impl ConfirmedOutputMode {
 #[derive(Clone, Debug)]
 struct ModeTransaction {
     generation: u64, connector: String, ticket: u64,
+    owner: Option<String>,
     original: OutputMode, target: Option<OutputMode>,
     /// The entire advertised roster at the start of this preview. A still
     /// present original/target does not authorize a changed mode catalog.
@@ -136,7 +143,7 @@ impl ModeTransaction {
         if target.is_some_and(|mode| mode.width == 0 || mode.height == 0 || mode.mhz == 0 || !snap.modes.contains(&mode)) {
             return Err("Requested mode is not advertised on this output generation".into());
         }
-        Ok(Self { generation, connector: snap.connector.clone(), ticket: 0, original, target,
+        Ok(Self { generation, connector: snap.connector.clone(), ticket: 0, owner: None, original, target,
             modes: snap.modes.clone(),
             deadline: now + std::time::Duration::from_secs(15), confirm_requested: false, cancelled: false })
     }
@@ -159,7 +166,7 @@ impl ModeTransaction {
     fn confirmed_record(&self, snap: &ModeSnapshot, now: std::time::Instant) -> Option<ConfirmedOutputMode> {
         if !self.confirm_requested || self.cancelled || now >= self.deadline || snap.remaining_ms == 0 || snap.phase != ModePhase::Confirmed { return None; }
         Some(ConfirmedOutputMode { generation: self.generation, connector: self.connector.clone(),
-            mode: self.exact_target(snap)?.into(), automatic: self.target.is_none() })
+            mode: self.exact_target(snap)?.into(), automatic: self.target.is_none(), owner: self.owner.clone() })
     }
 }
 
@@ -285,10 +292,22 @@ pub(crate) struct DockStateMachine {
     active_plan: ActiveOutputPlan,
     handheld_plan: ActiveOutputPlan,
     saved_profiles: BTreeMap<String, SavedDisplayProfile>,
+    // Legacy connector-name records remain intact, but managed selections
+    // only consult a separately keyed, verified physical owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_profile_owner: Option<String>,
     confirmed_modes: BTreeMap<String, ConfirmedOutputMode>,
     pending_mode_save: Option<PendingModeSave>,
     #[serde(skip_serializing_if="Option::is_none")]
     pending_scale_save: Option<PendingScaleSave>,
+}
+
+fn profile_key(connector: &str, owner: Option<&str>) -> String {
+    owner.map_or_else(|| connector.to_owned(), |owner| format!("owner:{owner}"))
+}
+
+fn valid_profile_owner(owner: &str) -> bool {
+    owner.len() == 64 && owner.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 impl Default for DockStateMachine {
@@ -304,6 +323,7 @@ impl DockStateMachine {
             active_plan: handheld.clone(),
             handheld_plan: handheld,
             saved_profiles: BTreeMap::new(),
+            active_profile_owner: None,
             confirmed_modes: BTreeMap::new(),
             pending_mode_save: None,
             pending_scale_save: None,
@@ -312,6 +332,44 @@ impl DockStateMachine {
 
     pub(crate) fn active_plan(&self) -> &ActiveOutputPlan {
         &self.active_plan
+    }
+
+    pub(crate) fn active_profile_owner(&self) -> Option<&str> {
+        self.active_profile_owner.as_deref()
+    }
+
+    // Selection is driven by guardian proof, not the connector string or
+    // the rounded timing. A new owner starts from its own observed mode.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn select_owned_profile(&mut self, probe: &ExternalDisplayProbe, owner: &str,
+        mode: DisplayMode) -> bool {
+        if !valid_profile_owner(owner) || !probe.connected ||
+            !is_external_connector_name(&probe.connector_id) || !mode.is_valid() {
+            return false;
+        }
+        let key = profile_key(&probe.connector_id, Some(owner));
+        let profile = self.saved_profiles.entry(key).or_insert_with(|| SavedDisplayProfile {
+            connector_id: probe.connector_id.clone(), display_mode: mode,
+            scaling: ScalingMode::Auto,
+            audio_sink: format!("hdmi-dp-{}", probe.connector_id.to_ascii_lowercase()),
+            auto_hdr_preserved: false,
+        });
+        if profile.connector_id != probe.connector_id { return false; }
+        if probe.hdr_active { profile.auto_hdr_preserved = true; }
+        self.active_plan = ActiveOutputPlan {
+            mode_state: DockMode::Docked { connector_id: probe.connector_id.clone() },
+            connector_id: probe.connector_id.clone(), display_mode: mode,
+            scaling: profile.scaling, audio_sink: profile.audio_sink.clone(),
+            auto_hdr_preserved: profile.auto_hdr_preserved,
+        };
+        self.active_profile_owner = Some(owner.to_owned());
+        true
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn select_owned_handheld(&mut self) {
+        self.active_plan = self.handheld_plan.clone();
+        self.active_profile_owner = None;
     }
 
     /// Resolve the Aurora-local dock profiles store path:
@@ -377,7 +435,7 @@ impl DockStateMachine {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn stage_mode_save(&mut self, ticket: u64, candidate: ConfirmedOutputMode) -> Result<(), String> {
         if ticket == 0 || self.pending_mode_save.is_some() || self.pending_scale_save.is_some() { return Err("Previous mode preference recovery pending".into()); }
-        let previous = self.confirmed_modes.insert(candidate.connector.clone(), candidate.clone());
+        let previous = self.confirmed_modes.insert(profile_key(&candidate.connector, candidate.owner.as_deref()), candidate.clone());
         self.pending_mode_save = Some(PendingModeSave { ticket, previous, candidate });
         Ok(())
     }
@@ -386,13 +444,13 @@ impl DockStateMachine {
     fn settle_mode_save(&mut self, journal: &PendingModeSave, finalized: bool) -> bool {
         if self.pending_mode_save.as_ref() != Some(journal) { return false; }
         // Do not overwrite a preference changed independently since staging.
-        if self.confirmed_modes.get(&journal.candidate.connector) != Some(&journal.candidate) { return false; }
+        if self.confirmed_modes.get(&profile_key(&journal.candidate.connector, journal.candidate.owner.as_deref())) != Some(&journal.candidate) { return false; }
         if finalized {
             self.record_confirmed_mode(journal.candidate.clone());
         } else if let Some(previous) = journal.previous.as_ref() {
-            self.confirmed_modes.insert(previous.connector.clone(), previous.clone());
+            self.confirmed_modes.insert(profile_key(&previous.connector, previous.owner.as_deref()), previous.clone());
         } else {
-            self.confirmed_modes.remove(&journal.candidate.connector);
+            self.confirmed_modes.remove(&profile_key(&journal.candidate.connector, journal.candidate.owner.as_deref()));
         }
         self.pending_mode_save = None;
         true
@@ -403,13 +461,24 @@ impl DockStateMachine {
         let exact = record.mode;
         let rounded = DisplayMode::new(exact.width, exact.height, exact.mhz.saturating_add(500) / 1000);
         if rounded.is_valid() {
-            if let Some(profile) = self.saved_profiles.get_mut(&record.connector) { profile.display_mode = rounded; }
+            let key = profile_key(&record.connector, record.owner.as_deref());
+            if let Some(profile) = self.saved_profiles.get_mut(&key) {
+                profile.display_mode = rounded;
+            } else if record.owner.is_some() {
+                self.saved_profiles.insert(key, SavedDisplayProfile {
+                    connector_id: record.connector.clone(), display_mode: rounded,
+                    scaling: ScalingMode::Auto,
+                    audio_sink: format!("hdmi-dp-{}", record.connector.to_ascii_lowercase()),
+                    auto_hdr_preserved: false,
+                });
+            }
             if self.active_plan.connector_id == record.connector
+                && self.active_profile_owner == record.owner
                 && matches!(self.active_plan.mode_state, DockMode::Docked { .. }) {
                 self.active_plan.display_mode = rounded;
             }
         }
-        self.confirmed_modes.insert(record.connector.clone(), record);
+        self.confirmed_modes.insert(profile_key(&record.connector, record.owner.as_deref()), record);
     }
 
     #[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
@@ -417,8 +486,10 @@ impl DockStateMachine {
         if self.pending_scale_save.as_ref()!=Some(journal) {return false;}
         self.pending_scale_save=None;
         let expected_active = journal.disk_active_plan.as_ref().unwrap_or(&journal.previous);
+        let key = profile_key(&journal.previous.connector_id, journal.owner.as_deref());
         if !journal.final_receipt(snap) || &self.active_plan!=expected_active ||
-            self.saved_profiles.get(&journal.previous.connector_id)!=journal.profile.as_ref() {
+            self.active_profile_owner != journal.disk_active_owner ||
+            self.saved_profiles.get(&key)!=journal.profile.as_ref() {
             return false;
         }
         // A scale receipt is not authority to copy active audio, HDR or a
@@ -426,7 +497,8 @@ impl DockStateMachine {
         if journal.disk_active_plan.is_some() {
             self.active_plan = journal.previous.clone();
         }
-        if let Some(profile)=self.saved_profiles.get_mut(&journal.previous.connector_id) {
+        self.active_profile_owner = journal.owner.clone();
+        if let Some(profile)=self.saved_profiles.get_mut(&key) {
             profile.scaling=journal.wanted;
             self.active_plan.scaling=journal.wanted;
         } else {self.set_active_scaling(journal.wanted);}
@@ -453,6 +525,7 @@ impl DockStateMachine {
         probes: &[ExternalDisplayProbe],
     ) -> Option<ActiveOutputPlan> {
         debug_assert!(!ALLOW_USERLAND_DPMS_TOGGLE);
+        self.active_profile_owner = None;
         let active_external = match &self.active_plan.mode_state {
             DockMode::Docked { connector_id }
                 if connector_id == &self.active_plan.connector_id
@@ -568,7 +641,7 @@ impl DockStateMachine {
             }
             DockMode::Docked { connector_id } => {
                 self.saved_profiles.insert(
-                    connector_id.clone(),
+                    profile_key(connector_id, self.active_profile_owner.as_deref()),
                     SavedDisplayProfile {
                         connector_id: connector_id.clone(),
                         display_mode: self.active_plan.display_mode,
@@ -594,7 +667,7 @@ impl DockStateMachine {
             }
             DockMode::Docked { connector_id } => {
                 self.saved_profiles.insert(
-                    connector_id.clone(),
+                    profile_key(connector_id, self.active_profile_owner.as_deref()),
                     SavedDisplayProfile {
                         connector_id: connector_id.clone(),
                         display_mode: self.active_plan.display_mode,
@@ -661,7 +734,12 @@ mod managed_mode_adapter {
             }
             // A reconnect, failed turn or independent edit discards only our
             // intention. No recovery path issues a display configuration.
-            disk.settle_scale_save(&journal,snap);
+            if journal.owner.as_ref().is_some_and(|owner| backend::profile_owner(snap).as_ref() == Some(owner)) {
+                disk.settle_scale_save(&journal,snap);
+            } else {
+                // Old/unowned or replaced pending request: leave prior profile alone.
+                disk.pending_scale_save = None;
+            }
             disk.save_to_path(&path).map_err(|e|e.to_string())?;
         }
         if let Some(journal) = disk.pending_mode_save.clone() {
@@ -671,14 +749,15 @@ mod managed_mode_adapter {
                 state.recovery_ready = false;
                 return Ok(disk);
             }
-            let committed = finalized(&journal, snap);
+            let committed = journal.candidate.owner.as_ref().is_some_and(|owner| backend::profile_owner(snap).as_ref() == Some(owner)) && finalized(&journal, snap);
             settle_disk(&path, &journal, committed)?;
             state.settled = committed.then_some((journal.ticket, journal.candidate));
             disk = DockStateMachine::read_confirmable_store(&path).map_err(|e| e.to_string())?;
         }
         if snap.phase == ModePhase::Confirmed && snap.remaining_ms == 0
             && let Some(ticket) = snap.ticket
-            && let Some(saved) = disk.confirmed_modes.get(&snap.connector)
+            && let Some(owner) = backend::profile_owner(snap)
+            && let Some(saved) = disk.confirmed_modes.get(&profile_key(&snap.connector, Some(&owner)))
             && saved.matches_current(snap) && saved.automatic == snap.automatic {
             state.settled = Some((ticket, saved.clone()));
         }
@@ -768,6 +847,7 @@ mod managed_mode_adapter {
             return Err("External output changed since the mode selector opened".into());
         }
         let mut txn = ModeTransaction::prepare(&snap, reviewed.generation, target, Instant::now())?;
+        txn.owner = Some(backend::profile_owner(&snap).ok_or("External profile owner unavailable")?);
         // Never let an earlier scaling edit run during this ticket.
         state.scale_edits.clear();
         let ticket = backend::begin(reviewed.generation, target)?;
@@ -835,6 +915,8 @@ mod managed_mode_adapter {
             // The guardian is the race arbiter: a real finalized receipt wins
             // over local deadline/cancel observed after it completed.
             if let Some((path, journal)) = staged.as_ref().filter(|(_, journal)| finalized(journal, &snap)) {
+                let owned = journal.candidate.owner.as_ref().is_some_and(|owner| backend::profile_owner(&snap).as_ref() == Some(owner));
+                if !owned { failure(&mut state, &txn, "External profile owner changed".into(), staged.as_ref()); return; }
                 let cleanup = settle_disk(path, journal, true);
                 // Candidate is already durable/read-back. Cleanup only removes
                 // the recovery journal; failure can be revalidated on restart.
@@ -871,6 +953,7 @@ mod managed_mode_adapter {
                 let result = (|| -> Result<(PathBuf, PendingModeSave), String> {
                     let path = DockStateMachine::default_store_path().ok_or("Dock profile path unavailable")?;
                     let mut next = DockStateMachine::read_confirmable_store(&path).map_err(|e| e.to_string())?;
+                    if record.owner.as_ref().is_none_or(|owner| backend::profile_owner(&snap).as_ref() != Some(owner)) { return Err("External profile owner changed".into()); }
                     next.stage_mode_save(ticket, record)?;
                     let journal = next.pending_mode_save.clone().ok_or("Missing staged mode journal")?;
                     if let Err(err) = next.save_to_path(&path) {
@@ -1696,6 +1779,7 @@ enum ScopedScaleKind {
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 struct ScopedImageScale {
     source: ModeSnapshot,
+    owner: Option<String>,
     observed: super::display_ergonomics::live_output::Output,
     previous: ActiveOutputPlan,
     scale: ScalingMode,
@@ -1722,6 +1806,7 @@ pub(crate) fn enqueue_image_scale(
         scale_factors(observed.scale.ok_or("No native scale observation")?,factor,filter,wanted)?;
         managed_mode_adapter::enqueue_scale(ScopedImageScale {
             source: source.clone(),
+            owner: Some(crate::odin_sway::output_mode::profile_owner(source).ok_or("External profile owner unavailable")?),
             observed: observed.clone(),
             previous,
             scale,
@@ -1781,6 +1866,7 @@ pub(crate) fn enqueue_drift_image_scale(
         )?;
         managed_mode_adapter::enqueue_scale(ScopedImageScale {
             source: source.clone(),
+            owner: Some(crate::odin_sway::output_mode::profile_owner(source).ok_or("External profile owner unavailable")?),
             observed: observed.clone(),
             previous: drift.saved_plan.clone(),
             scale,
@@ -1833,6 +1919,7 @@ pub(crate) fn enqueue_observed_scale_rollback(
         )?;
         managed_mode_adapter::enqueue_scale(ScopedImageScale {
             source: source.clone(),
+            owner: Some(crate::odin_sway::output_mode::profile_owner(source).ok_or("External profile owner unavailable")?),
             observed: applied.clone(),
             previous,
             scale: restore_plan.scaling,
@@ -1988,21 +2075,22 @@ struct ValidatedScalePlan {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn disk_matches_saved_drift(disk: &DockStateMachine, connector: &str, saved: &ActiveOutputPlan) -> bool {
+fn disk_matches_saved_drift(disk: &DockStateMachine, connector: &str, saved: &ActiveOutputPlan, owner: Option<&str>) -> bool {
     if disk.active_plan.connector_id == connector
+        && disk.active_profile_owner.as_deref() == owner
         && matches!(disk.active_plan.mode_state, DockMode::Docked { .. })
         && disk.active_plan.scaling != saved.scaling
     {
         return false;
     }
-    match disk.saved_profiles.get(connector) {
+    match disk.saved_profiles.get(&profile_key(connector, owner)) {
         Some(profile) => {
             profile.connector_id == connector
                 && profile.scaling == saved.scaling
                 && profile.audio_sink == saved.audio_sink
                 && profile.auto_hdr_preserved == saved.auto_hdr_preserved
         }
-        None => saved.scaling == ScalingMode::Auto,
+        None => owner.is_none() && saved.scaling == ScalingMode::Auto,
     }
 }
 
@@ -2029,6 +2117,7 @@ fn validate_managed_scale_edit(
     match &edit.kind {
         ScopedScaleKind::Confirmed => {
             if disk_before.active_plan() != &edit.previous
+                || disk_before.active_profile_owner != edit.owner
                 || reviewed.image_scale_for(&edit.previous).is_none()
             {
                 return Err("Reviewed external output or dock preference changed".into());
@@ -2047,7 +2136,7 @@ fn validate_managed_scale_edit(
         }
         ScopedScaleKind::DriftRecovery { drift } => {
             if edit.previous != drift.saved_plan
-                || !disk_matches_saved_drift(disk_before, &old.connector, &drift.saved_plan)
+                || !disk_matches_saved_drift(disk_before, &old.connector, &drift.saved_plan, edit.owner.as_deref())
                 || reviewed.image_scale_for(&drift.saved_plan).is_some()
                 || classify_observed_scale_drift(&drift.saved_plan, old, before).as_ref() != Some(drift)
                 || exact_representable_scale_256(prior_scale)
@@ -2058,7 +2147,7 @@ fn validate_managed_scale_edit(
             }
             let (factor, filter) = output_scale(plan)?;
             let (from, to) = scale_factors(prior_scale, factor, row["scale_filter"].as_str(), filter)?;
-            let disk_active_plan = (disk_before.active_plan() != &drift.saved_plan)
+            let disk_active_plan = (disk_before.active_plan() != &drift.saved_plan || disk_before.active_profile_owner != edit.owner)
                 .then(|| disk_before.active_plan().clone());
             Ok(ValidatedScalePlan {
                 from,
@@ -2076,6 +2165,7 @@ fn validate_managed_scale_edit(
             restore_plan,
         } => {
             if disk_before.active_plan() != &edit.previous
+                || disk_before.active_profile_owner != edit.owner
                 || reviewed.image_scale_for(&edit.previous).is_none()
                 || restore_plan.managed_image_connector() != Some(old.connector.as_str())
             {
@@ -2105,6 +2195,10 @@ fn apply_managed_scale(plan:&ActiveOutputPlan, disk_before:&DockStateMachine,
     old:&ModeSnapshot, before:&serde_json::Value, edit:&ScopedImageScale,
 ) -> Result<(ModeSnapshot,DockStateMachine,Option<ObservedScaleDrift>,(f64,&'static str)),String> {
     use crate::odin_sway::output_mode;
+    let owner = edit.owner.as_ref().ok_or("External profile owner unavailable")?;
+    if output_mode::profile_owner(old).as_ref() != Some(owner) {
+        return Err("External profile owner changed".into());
+    }
     let validated = validate_managed_scale_edit(
         plan,
         disk_before,
@@ -2124,7 +2218,8 @@ fn apply_managed_scale(plan:&ActiveOutputPlan, disk_before:&DockStateMachine,
         let journal=PendingScaleSave{
             ticket,generation,source_generation:old.generation,mode:mode.into(),
             previous:validated.previous_plan.clone(),
-            profile:store.saved_profiles.get(&old.connector).cloned(),
+            profile:store.saved_profiles.get(&profile_key(&old.connector, Some(owner))).cloned(),
+            owner: Some(owner.clone()), disk_active_owner: store.active_profile_owner.clone(),
             wanted:validated.wanted_scaling,
             disk_active_plan:validated.disk_active_plan.clone(),
         };
@@ -2140,7 +2235,7 @@ fn apply_managed_scale(plan:&ActiveOutputPlan, disk_before:&DockStateMachine,
     if latest.generation==0 || latest.phase==ModePhase::Unavailable {
         return Err("Final scale receipt observed; preference recovery pending a live review".into());
     }
-    let committed=if same_dock_scope(&after,&latest) {store.settle_scale_save(&journal,&latest)}
+    let committed=if same_dock_scope(&after,&latest) && output_mode::profile_owner(&latest).as_ref() == Some(owner) {store.settle_scale_save(&journal,&latest)}
         else {store.pending_scale_save=None;false};
     store.save_to_path(&path).map_err(|e|e.to_string())?;
     if !committed {return Err("Scale preference not promoted: scope or saved profile changed".into());}
@@ -2220,6 +2315,38 @@ fn show_observed_dock_plan(
     }
 }
 
+// Unknown owner must never borrow a persisted connector-name preference.
+// Keep observed route pinning/timing, but start the presentation from an
+// empty external store; none of this transient state is saved.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn show_unowned_dock_plan(dock: &mut DockStateMachine, probes: &[ExternalDisplayProbe],
+    outputs: Option<&serde_json::Value>) {
+    let mut neutral = DockStateMachine::with_defaults();
+    neutral.handheld_plan = dock.handheld_plan.clone();
+    neutral.active_plan = neutral.handheld_plan.clone();
+    if let Some(connector) = dock.active_plan.managed_image_connector() {
+        neutral.active_plan = ActiveOutputPlan {
+            mode_state: DockMode::Docked { connector_id: connector.to_owned() },
+            connector_id: connector.to_owned(),
+            display_mode: DisplayMode::EXTERNAL_1080P_60,
+            scaling: ScalingMode::Auto,
+            audio_sink: format!("hdmi-dp-{}", connector.to_ascii_lowercase()),
+            auto_hdr_preserved: false,
+        };
+    }
+    show_observed_dock_plan(&mut neutral, probes, outputs);
+    dock.active_plan = neutral.active_plan;
+    dock.active_profile_owner = None;
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn owned_profile_drift(dock: &DockStateMachine, disk: &DockStateMachine,
+    snap: &ModeSnapshot, outputs: &serde_json::Value) -> Option<ObservedScaleDrift> {
+    let owner = dock.active_profile_owner()?;
+    disk.saved_profiles.get(&profile_key(&snap.connector, Some(owner)))?;
+    classify_observed_scale_drift(dock.active_plan(), snap, outputs)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProbe>) {
     use crate::odin_sway::output_mode;
@@ -2231,7 +2358,7 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
     let persisted = state.recover_for_refresh(&snap);
     let before = sway_outputs();
     state.observe_external_departure(&snap, before.as_ref().ok());
-    let probes = probe_with_outputs(before.as_ref().ok());
+    let mut probes = probe_with_outputs(before.as_ref().ok());
     let mut receipt = DockReceipt::for_source(&snap);
     let mut dock = match persisted {
         Ok(dock) => dock,
@@ -2241,7 +2368,7 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
             drop(state);
             super::panel_refresh::observe_panel_outputs_background(before.as_ref().ok());
             let mut dock = DockStateMachine::load_from_disk();
-            show_observed_dock_plan(&mut dock, &probes, before.as_ref().ok());
+            show_unowned_dock_plan(&mut dock, &probes, before.as_ref().ok());
             return (dock, probes); }
     };
     let disk_before = dock.clone();
@@ -2251,13 +2378,17 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
     if let (Ok(outputs), Some(output), Some(probe), Some(mode)) =
         (&before, verified, probed, snap.current.and_then(observed_legacy_mode))
     {
-        dock.reconcile_hotplug(std::slice::from_ref(probe));
-        // An observed mode is presentation state, not a new confirmed choice.
-        dock.active_plan.display_mode = mode;
         receipt = receipt.with_observed_output(outputs);
         state.retain_observed_output(&mut receipt);
         receipt.detail = snap.detail.clone();
-        if receipt.output_identity.is_some() {
+        let owner = output_mode::profile_owner(&snap);
+        let selected = receipt.output_identity.is_some() && !state.blocked(&snap)
+            && owner.as_ref().is_some_and(|owner| dock.select_owned_profile(probe, owner, mode));
+        if !selected {
+            receipt.output_identity = None;
+            show_unowned_dock_plan(&mut dock, &probes, Some(outputs));
+        }
+        if selected {
             receipt.native_policy=output["scale"].as_f64().zip(output["scale_filter"].as_str().map(str::to_owned));
             for exact in snap.modes.iter().copied().filter_map(observed_legacy_mode) {
                 if !receipt.modes.contains(&exact) { receipt.modes.push(exact); }
@@ -2301,7 +2432,22 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
                         }
                         receipt=next;
                     }
-                    Err(detail)=>{receipt.detail=detail;dock=previous;}
+                    Err(detail)=>{
+                        receipt.detail=detail;
+                        let latest = output_mode::snapshot();
+                        if same_managed_mode(&snap, &latest) &&
+                            output_mode::profile_owner(&latest) == owner {
+                            dock=previous;
+                        } else {
+                            // A failed edit cannot present the previous
+                            // external profile as the replacement's route.
+                            receipt.output_identity=None;
+                            let current=sway_outputs();
+                            probes=probe_with_outputs(current.as_ref().ok());
+                            dock=disk_before.clone();
+                            show_unowned_dock_plan(&mut dock,&probes,current.as_ref().ok());
+                        }
+                    }
                 }
             } else if output["scale"].as_f64().is_some_and(|v|
                 policy_matches_observed(dock.active_plan(), v, output["scale_filter"].as_str())) {
@@ -2316,7 +2462,8 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
                 // or let a concurrent independent preference be overwritten.
                 if dock != disk_before && dock.confirmed_modes == disk_before.confirmed_modes
                     && dock.pending_mode_save == disk_before.pending_mode_save && dock.pending_mode_save.is_none()
-                    && same_managed_mode(&snap, &output_mode::snapshot()) {
+                    && same_managed_mode(&snap, &output_mode::snapshot())
+                    && output_mode::profile_owner(&snap) == owner {
                     let saved = DockStateMachine::default_store_path().ok_or("Dock profile path unavailable".to_owned()).and_then(|path| {
                         let current = DockStateMachine::read_confirmable_store(&path).map_err(|e| e.to_string())?;
                         if current != disk_before { return Err("Dock preference independently changed".into()); }
@@ -2325,7 +2472,7 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
                     if let Err(err) = saved { receipt.detail.push_str(&format!("; profile not saved: {err}")); }
                 }
             } else if let Some(drift) = before.as_ref().ok().and_then(|all|
-                classify_observed_scale_drift(dock.active_plan(), &snap, all)) {
+                owned_profile_drift(&dock, &disk_before, &snap, all)) {
                 // Publish a separate drift witness without minting an applied
                 // receipt or issuing any automatic scale/mode/DPMS write.
                 let exact = snap.current.unwrap();
@@ -2342,7 +2489,7 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
     } else {
         // Read-only hotplug presentation while a safe protocol/identity or
         // precise current mode is not established. No internal fallback write.
-        show_observed_dock_plan(&mut dock, &probes, before.as_ref().ok());
+        show_unowned_dock_plan(&mut dock, &probes, before.as_ref().ok());
         receipt.detail = format!("Managed external output not confirmed: {}", snap.detail);
     }
     let mut last=RECEIPT.lock().unwrap_or_else(|e|e.into_inner());
@@ -2818,7 +2965,7 @@ mod tests {
             mode:Some(DisplayMode::new(3840,2160,60)),hdr_active:false}]);
         disk.set_active_scaling(ScalingMode::Native);
         disk.saved_profiles.get_mut("DP-1").unwrap().audio_sink="independent-saved-route".into();
-        let journal=PendingScaleSave{ticket:19,source_generation:22,generation:31,mode:mode.into(),
+        let journal=PendingScaleSave{owner:None,disk_active_owner:None,ticket:19,source_generation:22,generation:31,mode:mode.into(),
             previous:disk.active_plan.clone(),profile:disk.saved_profiles.get("DP-1").cloned(),wanted:ScalingMode::Integer,
             disk_active_plan:None};
         disk.pending_scale_save=Some(journal.clone());
@@ -2987,7 +3134,7 @@ mod tests {
         // Worker validation admits explicit drift recovery (both restoring Integer 2.00x
         // and selecting same-filter Native 1.00x), and rejects stale/replaced/cross-filter/old-category clicks.
         let observed_drift_out = scoped_image_output(&drift_outputs, &replug_snap, &id).unwrap();
-        let drift_edit = ScopedImageScale {
+        let drift_edit = ScopedImageScale {owner:None,
             source: replug_snap.clone(),
             observed: observed_drift_out.clone(),
             previous: saved_plan.clone(),
@@ -3004,7 +3151,7 @@ mod tests {
 
         let mut native_plan = saved_plan.clone();
         native_plan.scaling = ScalingMode::Native;
-        let native_edit = ScopedImageScale {
+        let native_edit = ScopedImageScale {owner:None,
             source: replug_snap.clone(),
             observed: observed_drift_out.clone(),
             previous: saved_plan.clone(),
@@ -3023,6 +3170,7 @@ mod tests {
         post_snap.phase = ModePhase::Idle;
         post_snap.remaining_ms = 0;
         let journal = PendingScaleSave {
+            owner:None, disk_active_owner:None,
             ticket: 7,
             generation: 15,
             source_generation: 9,
@@ -3053,7 +3201,7 @@ mod tests {
                 &bad_plan, &disk, &replug_snap, &replug_snap, &drift_outputs, &drift_edit,
             ).is_err());
         }
-        let stale_confirmed = ScopedImageScale {
+        let stale_confirmed = ScopedImageScale {owner:None,
             source: replug_snap.clone(),
             observed: observed_drift_out.clone(),
             previous: saved_plan.clone(),
@@ -3088,7 +3236,7 @@ mod tests {
         applied_row["scale"] = serde_json::json!(2.0);
         let applied_outputs = serde_json::json!([applied_row]);
         let applied_out = scoped_image_output(&applied_outputs, &post_snap, &id).unwrap();
-        let rollback_edit = ScopedImageScale {
+        let rollback_edit = ScopedImageScale {owner:None,
             source: post_snap.clone(),
             observed: applied_out,
             previous: saved_plan.clone(),
@@ -3132,7 +3280,7 @@ mod tests {
         disk.set_active_scaling(ScalingMode::Integer);
         let saved = disk.active_plan().clone();
         let drift = classify_observed_scale_drift(&saved,&source,&live(1.5)).unwrap();
-        let edit = ScopedImageScale {
+        let edit = ScopedImageScale {owner:None,
             source:source.clone(), observed:scoped_image_output(&live(1.5),&source,&id).unwrap(),
             previous:saved.clone(), scale:ScalingMode::Integer,
             kind:ScopedScaleKind::DriftRecovery{drift:drift.clone()},
@@ -3140,7 +3288,7 @@ mod tests {
         let checked = validate_managed_scale_edit(&saved,&disk,&source,&source,&live(1.5),&edit).unwrap();
         assert_eq!((checked.from,checked.to), (384,512));
         // Undo belongs to its own reviewed post-apply generation as well.
-        let rollback = ScopedImageScale {
+        let rollback = ScopedImageScale {owner:None,
             source:source.clone(), observed:scoped_image_output(&live(2.0),&source,&id).unwrap(),
             previous:saved.clone(), scale:ScalingMode::Integer,
             kind:ScopedScaleKind::RollbackObserved{target_scale:1.5,target_filter:ImageFilter::Nearest,
@@ -3156,7 +3304,7 @@ mod tests {
 
         // Even a delayed final receipt for the old edit cannot overwrite the
         // new output preference after the active profile changed.
-        let journal = PendingScaleSave {ticket:11,generation:12,source_generation:7,mode:uhd.into(),
+        let journal = PendingScaleSave {owner:None,disk_active_owner:None,ticket:11,generation:12,source_generation:7,mode:uhd.into(),
             previous:saved.clone(), profile:disk.saved_profiles.get("DP-1").cloned(),
             wanted:ScalingMode::Native, disk_active_plan:None};
         let post = ModeSnapshot {generation:12,ticket:Some(11),..source};
@@ -3297,7 +3445,7 @@ mod tests {
         assert!(!txn.may_confirm(&mode_fixture(7,Some(9),high,ModePhase::Preview,false),now));
         txn.confirm_requested=true;
         let candidate=txn.confirmed_record(&mode_fixture(7,Some(9),high,ModePhase::Confirmed,true),now).unwrap();
-        let prior=ConfirmedOutputMode{generation:7,connector:"DP-1".into(),mode:low.into(),automatic:false};
+        let prior=ConfirmedOutputMode{owner:None,generation:7,connector:"DP-1".into(),mode:low.into(),automatic:false};
         let mut store=DockStateMachine::with_defaults(); store.record_confirmed_mode(prior.clone());
         let initial=store.clone();
         store.stage_mode_save(9,candidate.clone()).unwrap();
@@ -3325,7 +3473,7 @@ mod tests {
         let path=dir.path().join("dock-profiles.json");
         let mode=OutputMode{width:1920,height:1080,mhz:59940};
         let mut store=DockStateMachine::with_defaults();
-        store.record_confirmed_mode(ConfirmedOutputMode{generation:8,connector:"HDMI-A-1".into(),mode:mode.into(),automatic:false});
+        store.record_confirmed_mode(ConfirmedOutputMode{owner:None,generation:8,connector:"HDMI-A-1".into(),mode:mode.into(),automatic:false});
         store.save_to_path(&path).unwrap();
         assert_eq!(DockStateMachine::read_confirmable_store(&path).unwrap(),store);
         let bad_target=dir.path().join("directory-not-file"); std::fs::create_dir(&bad_target).unwrap();
@@ -3946,4 +4094,127 @@ mod tests {
         };
         assert_eq!(resolve_audio_sink(&handheld, &external_only), None);
     }
+
+    #[test]
+    fn m48b_repro_same_named_replacement_cannot_publish_prior_preference_as_observed() {
+        let exact = OutputMode { width: 2560, height: 1440, mhz: 59_940 };
+        let make = |generation: u64| ModeSnapshot {
+            generation, connector:"DP-1".into(), current: Some(exact),
+            modes: vec![exact], automatic:false, ticket:None, phase:ModePhase::Idle,
+            remaining_ms:0, detail:String::new(),
+        };
+        let mut a = observed_dock_fixture(&make(7), "SYNTH-A");
+        a[0]["hdr"] = true.into();
+        let b = observed_dock_fixture(&make(9), "SYNTH-B");
+        let parse = |outs: &serde_json::Value| parse_sway_get_outputs_external(&outs.to_string());
+        let mut dock = DockStateMachine::with_defaults();
+        assert!(dock.select_owned_profile(&parse(&a)[0], &"a".repeat(64), DisplayMode::new(2560,1440,60)));
+        dock.set_active_scaling(ScalingMode::Fit);
+        dock.set_preferred_audio_sink("synthetic-A-audio");
+        let preferences = dock.saved_profiles.clone();
+        let panel = serde_json::json!([{"name":"DSI-1","active":true,"power":true,
+            "current_mode":{"width":1080,"height":1920,"refresh":59940},
+            "modes":[{"width":1080,"height":1920,"refresh":59940}]}]);
+        show_unowned_dock_plan(&mut dock, &parse(&panel), Some(&panel));
+        assert_eq!(dock.active_plan.connector_id, HANDHELD_CONNECTOR);
+        assert_eq!(dock.active_plan.display_mode.refresh_hz, 60);
+        assert_eq!(dock.saved_profiles, preferences);
+
+        show_unowned_dock_plan(&mut dock, &parse(&b), Some(&b));
+        assert_eq!(dock.active_plan.connector_id, "DP-1");
+        assert_eq!(dock.active_plan.display_mode, DisplayMode::new(2560,1440,60));
+        assert_eq!(dock.saved_profiles, preferences, "replacement must not erase the first display profile");
+        assert_eq!(
+            (dock.active_plan.scaling, dock.active_plan.audio_sink.as_str(), dock.active_plan.auto_hdr_preserved),
+            (ScalingMode::Auto, "hdmi-dp-dp-1", false),
+            "different EDID serial borrowed old display preferences",
+        );
+        // Once owner B is positively proven, only its own fresh plan is
+        // selected; switching back to A recovers all of A's fields.
+        assert!(dock.select_owned_profile(&parse(&b)[0], &"b".repeat(64), DisplayMode::new(2560,1440,60)));
+        assert_eq!(dock.active_plan.scaling, ScalingMode::Auto);
+        dock.set_active_scaling(ScalingMode::Integer);
+        dock.set_preferred_audio_sink("synthetic-B-audio");
+        assert!(dock.select_owned_profile(&parse(&a)[0], &"a".repeat(64), DisplayMode::new(2560,1440,60)));
+        assert_eq!((dock.active_plan.scaling,dock.active_plan.audio_sink.as_str(),dock.active_plan.auto_hdr_preserved),
+            (ScalingMode::Fit,"synthetic-A-audio",true));
+        assert!(dock.select_owned_profile(&parse(&b)[0], &"b".repeat(64), DisplayMode::new(2560,1440,60)));
+        assert_eq!((dock.active_plan.scaling,dock.active_plan.audio_sink.as_str(),dock.active_plan.auto_hdr_preserved),
+            (ScalingMode::Integer,"synthetic-B-audio",false));
+    }
+
+    #[test]
+    fn m48b_repro_fresh_guardian_receipt_cannot_authorize_an_old_connector_profile() {
+        let exact = OutputMode { width: 2560, height: 1440, mhz: 59_940 };
+        let source = ModeSnapshot { generation: 42, connector:"DP-1".into(),
+            current:Some(exact), modes:vec![exact], automatic:false, ticket:None,
+            phase:ModePhase::Idle, remaining_ms:0, detail:String::new() };
+        let a = observed_dock_fixture(&source, "SYNTH-A");
+        let next = ModeSnapshot { generation:44, ..source.clone() };
+        let mut b = observed_dock_fixture(&next, "SYNTH-B");
+        b[0]["scale"] = serde_json::json!(1.25);
+        b[0]["scale_filter"] = "linear".into();
+        let parse = |outs: &serde_json::Value| parse_sway_get_outputs_external(&outs.to_string());
+
+        let mut identity = DockOutputIdentity::new();
+        let mut receipt_a = DockReceipt::for_source(&source).with_observed_output(&a);
+        identity.retain(&mut receipt_a);
+        assert!(receipt_a.output_identity.is_some());
+        identity.observe_departure(&source, Some(&serde_json::json!([{"name":"DSI-1","active":true}])));
+        let mut late = DockReceipt::for_source(&source).with_observed_output(&a);
+        identity.retain(&mut late);
+        assert!(late.output_identity.is_none(), "guardian generation fencing itself still works");
+        assert!(exact_active_sway_output(&b,&next).is_some());
+        let mut receipt_b = DockReceipt::for_source(&next).with_observed_output(&b);
+        identity.retain(&mut receipt_b);
+        assert!(receipt_b.output_identity.is_some());
+        assert_ne!(receipt_a.output_identity, receipt_b.output_identity);
+
+        let mut dock = DockStateMachine::with_defaults();
+        assert!(dock.select_owned_profile(&parse(&a)[0], &"a".repeat(64), observed_legacy_mode(exact).unwrap()));
+        dock.set_active_scaling(ScalingMode::Fit);
+        dock.select_owned_handheld();
+        let disk = dock.clone();
+        // Exact same profile selection, observed mode and drift classification
+        // invoked by ARM64 refresh once fresh B has a separate valid receipt.
+        assert!(dock.select_owned_profile(&parse(&b)[0], &"b".repeat(64), observed_legacy_mode(exact).unwrap()));
+        dock.active_plan.display_mode = observed_legacy_mode(exact).unwrap();
+        let drift = owned_profile_drift(&dock,&disk,&next,&b);
+        assert!(drift.is_none(), "new physical witness reauthorizes a stale connector-keyed Fit profile: {drift:?}");
+    }
+
+
+    #[test]
+    fn m48b_owned_scale_journal_cannot_cross_same_connector_and_legacy_profiles_stay_unclaimed() {
+        let mode = OutputMode { width: 2560, height: 1440, mhz: 59_940 };
+        let probe = ExternalDisplayProbe {connector_id:"DP-1".into(),connected:true,
+            mode:Some(observed_legacy_mode(mode).unwrap()),hdr_active:false};
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let mut disk = DockStateMachine::with_defaults();
+        disk.reconcile_hotplug(std::slice::from_ref(&probe));
+        disk.set_active_scaling(ScalingMode::Fit);
+        let legacy = disk.saved_profiles["DP-1"].clone();
+        assert!(disk.select_owned_profile(&probe,&a,probe.mode.unwrap()));
+        assert_eq!(disk.active_plan.scaling,ScalingMode::Auto);
+        disk.set_active_scaling(ScalingMode::Integer);
+        let journal=PendingScaleSave {ticket:19,generation:31,source_generation:22,mode:mode.into(),
+            previous:disk.active_plan.clone(),profile:disk.saved_profiles.get(&profile_key("DP-1",Some(&a))).cloned(),
+            wanted:ScalingMode::Fit,disk_active_plan:None,owner:Some(a.clone()),disk_active_owner:Some(a.clone())};
+        disk.pending_scale_save=Some(journal.clone());
+        let mut snap=mode_fixture(31,Some(19),mode,ModePhase::Idle,false);
+        snap.modes=vec![mode];snap.remaining_ms=0;
+        let mut original=disk.clone();
+        assert!(original.settle_scale_save(&journal,&snap));
+        assert_eq!(original.active_plan.scaling,ScalingMode::Fit);
+        assert!(disk.select_owned_profile(&probe,&b,probe.mode.unwrap()));
+        let profiles=disk.saved_profiles.clone();
+        assert!(!disk.settle_scale_save(&journal,&snap));
+        assert_eq!(disk.saved_profiles,profiles);
+        assert_eq!(disk.active_plan.scaling,ScalingMode::Auto);
+        assert_eq!(disk.saved_profiles["DP-1"],legacy);
+        let typed: DockStateMachine=serde_json::from_str(&serde_json::to_string(&disk).unwrap()).unwrap();
+        assert_eq!(typed,disk);
+    }
+
 }

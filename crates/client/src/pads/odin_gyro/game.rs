@@ -699,6 +699,44 @@ mod owned_analog_tests {
     }
 
     #[test]
+    fn m48b_reassigned_game_stick_drops_old_activation_and_recenters() {
+        let base = Instant::now();
+        let at = |i| base + Duration::from_millis(i);
+        let old = OwnedAnalogTicket { compositor_instance: reassign_fixture::OLD.into(), ..ticket() };
+        for (instance, surface, seat) in reassign_fixture::REPLACEMENTS {
+            let next = OwnedAnalogTicket { compositor_instance: instance.into(), surface, seat, ..old.clone() };
+
+            let new = |t: &OwnedAnalogTicket, when| {
+                OwnedAnalogConsumer::new_fixture(t.clone(), config(), Default::default(), when).unwrap()
+            };
+            let mut a = new(&old, base);
+            assert_eq!(frame(&mut a, &old, base, 1, [0, 0], true), [0, 0]);
+            assert_ne!(frame(&mut a, &old, base, 2, [0, 0], true), [0, 0]);
+            assert_eq!(a.consume_frame(None, axes(&old, at(3), [41, -17]), None, at(3)),
+                Some([41, -17]), "focus loss must not center a held physical stick");
+            assert_eq!(frame(&mut a, &next, base, 4, [0, 0], true), [0, 0]);
+            assert_eq!(frame(&mut a, &old, base, 5, [0, 0], true), [0, 0]);
+
+            let mut b = new(&next, at(5));
+            // A late held report gets a plausible newer sequence and arrival.
+            // Neither its button nor its rate is an observation for the new game.
+            for k in [6, 7] {
+                assert_eq!(b.consume_frame(Some(&next), axes(&next, at(k), [0, 0]),
+                    Some(report(&old, base, k, true)), at(k)), Some([0, 0]));
+            }
+            assert_eq!(frame(&mut b, &next, base, 8, [0, 0], false), [0, 0]);
+            assert_eq!(frame(&mut b, &next, base, 9, [0, 0], true), [0, 0]);
+            assert_ne!(frame(&mut b, &next, base, 10, [0, 0], true), [0, 0]);
+            assert_eq!(frame(&mut b, &next, base, 11, [-800, 601], true), [-800, 601]);
+            assert_eq!(frame(&mut b, &next, base, 12, [0, 0], true), [0, 0]);
+            assert_eq!(b.consume_frame(Some(&next), axes(&next, at(13), [0, 0]),
+                None, at(13)), Some([0, 0]), "recenter must not replay the prior projection");
+            assert_eq!(frame(&mut b, &next, base, 14, [0, 0], true), [0, 0]);
+            assert_ne!(frame(&mut b, &next, base, 15, [0, 0], true), [0, 0]);
+        }
+    }
+
+    #[test]
     fn w52_owned_analog_receiver_preserves_manual_axes_and_gate_boundaries() {
         let t = ticket();
         let base = Instant::now();
@@ -989,8 +1027,12 @@ pub(super) fn gate(c: GyroConfig, bytes: &[u8]) -> Option<GyroTriggerState> {
 }
 
 fn retire(arm: &mut Option<Arm>) {
+    retire_output(arm, output());
+}
+
+fn retire_output(arm: &mut Option<Arm>, output: &Mutex<pads::GyroOutputState>) {
     if arm.take().is_some()
-        && let Ok(mut out) = output().lock()
+        && let Ok(mut out) = output.lock()
     {
         out.clear();
         out.endpoint = None;
@@ -1242,6 +1284,30 @@ fn same_target(
         && current.is_none_or(|(i, s, t)| i == instance && *s == surface && *t == seat)
 }
 
+// Synthetic compositor stamps use the isolated launch key's login=2, launch=4.
+// Game titles are deliberately absent: two windows may share one title.
+#[cfg(test)]
+mod reassign_fixture {
+    pub(super) const OLD: &str = "0000000000000002-0000000000000004-0000000c-0000000000000050";
+    pub(super) const REPLACEMENTS: [(&str, u32, u32); 3] = [
+        ("0000000000000002-0000000000000004-0000000d-0000000000000050", 10, 11), // PID
+        ("0000000000000002-0000000000000004-0000000c-0000000000000051", 10, 11), // PID reuse
+        (OLD, 12, 11), // window only
+    ];
+}
+
+// Identity is rechecked on every compositor reattachment. Keep retirement of
+// the arm and its outstanding relative request at the same decision point.
+fn arm_for_target<'a>(
+    arm: &'a mut Option<Arm>, target: (&str, u32, u32), output: &Mutex<pads::GyroOutputState>,
+) -> Option<&'a mut Arm> {
+    if !same_target(arm.as_ref()?.target.as_ref(), target) {
+        retire_output(arm, output);
+        return None;
+    }
+    arm.as_mut()
+}
+
 pub fn authorize_odin_gyro_game(
     key: Key,
     device: &pads::GyroInputEndpoint,
@@ -1250,11 +1316,7 @@ pub fn authorize_odin_gyro_game(
     live: Live,
 ) -> Option<pads::GyroForegroundLease> {
     let mut arm = ARMED.lock().ok()?;
-    if !same_target(arm.as_ref()?.target.as_ref(), target) {
-        retire(&mut arm);
-        return None;
-    }
-    let arm = arm.as_mut()?;
+    let arm = arm_for_target(&mut arm, target, output())?;
     let s = arm.selection;
     if !exact_managed_endpoint(s, key, device)
         || !supported(s.config)
@@ -1879,6 +1941,78 @@ pub(super) mod motion {
             assert!(!gate.load(Ordering::Acquire));
             assert_eq!(out.receipt,pads::GyroOutputReceipt::Unavailable);
             assert!(lane.epoch.is_none() && lane.scope.is_none());
+        }
+
+        #[test]
+        fn m48b_reassigned_game_retires_old_relative_request_and_activation() {
+            for target in reassign_fixture::REPLACEMENTS {
+                // Same game title, owner, launch and reader. Only its actual
+                // process instance or window changes at the next focus grant.
+                let s = Selection { key: (1, 2, 42, 4), generation: 7, config: config() };
+                let local = Mutex::new(pads::GyroOutputState::default());
+                let mut arm = Some(Arm { selection: s, live: Some(Arc::new(|| true)),
+                    target: Some((reassign_fixture::OLD.to_owned(), 10, 11)),
+                    source_revision: 1, bias: Default::default() });
+                let base = Instant::now();
+                let mut lane = Lane::default();
+                let (tx, rx) = mpsc::channel();
+                let install = |epoch| {
+                    let tx = tx.clone();
+                    let mut out = local.lock().unwrap();
+                    out.observe(42, 7, "odin-deck-motion:7", true);
+                    out.target = Some(pads::GyroOutputTarget {
+                        epoch, session: 4, app: 42, device: 7, id: "odin-deck-motion:7".into(),
+                        expires: base + Duration::from_secs(10),
+                        relative: Some(Arc::new(move |dx, dy, layer| {
+                            assert!(layer.is_none());
+                            let (ack, proof) = mpsc::channel();
+                            let gate = Arc::new(AtomicBool::new(true));
+                            tx.send((epoch, dx, dy, ack, gate.clone())).unwrap();
+                            Some(pads::GyroRelativePending::new(base + Duration::from_secs(10), proof, gate))
+                        })),
+                    });
+                };
+                let tick = |lane: &mut Lane, i: u64, pressed| {
+                    let at = base + Duration::from_millis(10 * i);
+                    let mut p = packet();
+                    if pressed { p[8] = 0x80; }
+                    lane.consume(s, &mut local.lock().unwrap(), at, gate(s.config, &p),
+                        Some(OdinGyroSample { generation: 7, received_at: at,
+                            host_event_ns: 10_000_000 * i, degrees_per_second: [0., -105., 0.] }));
+                };
+
+                install(1);
+                assert!(lane.reconcile_source_boundary(s, &mut local.lock().unwrap(), Default::default(), 1, 1));
+                assert!(arm_for_target(&mut arm, (reassign_fixture::OLD, 10, 11), &local).is_some());
+                for i in 1..=3 { tick(&mut lane, i, true); }
+                let (epoch, dx, dy, late_ack, old_gate) = rx.try_recv().unwrap();
+                assert_eq!(epoch, 1);
+                assert_ne!((dx, dy), (0, 0));
+                assert!(old_gate.load(Ordering::Acquire));
+                assert!(arm_for_target(&mut arm, target, &local).is_none());
+                assert!(arm.is_none() && !old_gate.load(Ordering::Acquire));
+                assert!(late_ack.send(Some(base)).is_err());
+                assert_eq!(local.lock().unwrap().readback(1, base), Default::default());
+                tick(&mut lane, 4, true);
+                assert!(arm_for_target(&mut arm, target, &local).is_none());
+                assert!(rx.try_recv().is_err());
+
+                // Separate new fixture grant. Reuse the same lane so leaking
+                // the old activation/fraction would be visible immediately.
+                arm = Some(Arm { selection: s, live: None, target: None,
+                    source_revision: 2, bias: Default::default() });
+                assert!(arm_for_target(&mut arm, target, &local).is_some());
+                install(2);
+                assert!(lane.reconcile_source_boundary(s, &mut local.lock().unwrap(), Default::default(), 2, 2));
+                tick(&mut lane, 5, false);
+                tick(&mut lane, 6, true);
+                tick(&mut lane, 7, true);
+                assert!(rx.try_recv().is_err(), "fresh press and first time anchor emit nothing");
+                tick(&mut lane, 8, true);
+                let (epoch, dx, dy, _, _) = rx.try_recv().unwrap();
+                assert_eq!(epoch, 2);
+                assert_ne!((dx, dy), (0, 0));
+            }
         }
 
         pub(in crate::pads::odin_gyro) fn check_relative() {

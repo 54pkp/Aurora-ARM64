@@ -111,6 +111,149 @@
                 }
             }
         }
+        // A full meter is not a terminal receipt, and a float conversion
+        // must not turn a partial, unknown, or inconsistent sample into 100%.
+        #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+        fn installed_progress_fraction(done: u64, total: u64) -> Option<f32> {
+            if total == 0 || done > total { return None; }
+            let f = (done as f64 / total as f64) as f32;
+            Some(if done == total { 1.0 } else { f.min(f32::from_bits(1.0_f32.to_bits()-1)) })
+        }
+
+        #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+        fn installed_parent_transfer_readout(
+            state: &client::State, id: AppId, installed: Option<&model::InstalledGame>,
+            phase: manage::PropertiesTransferState, allow_copy_bytes: bool,
+        ) -> Option<(String, Option<f32>)> {
+            use manage::PropertiesTransferState as S;
+            use model::DownloadPhase as P;
+            let (text, meter) = property_transfer_readout(state, id, installed, phase, allow_copy_bytes)?;
+            // Keep the parent's queue, recovery, error and identity precedence.
+            if phase != S::Active || state.download_queue.contains(&id) {
+                return Some((text, meter));
+            }
+            let Some(d) = state.downloads.get(&id).filter(|d| d.app_id == id && d.error.is_none())
+                else { return Some((text, None)); };
+            if d.phase == P::Downloading && !d.paused && !state.online() {
+                return Some((t!("Offline").to_owned(), None));
+            }
+            // Only the currently measured axis belongs to this phase.
+            // Preparing, Checking and Finishing may retain the old wire counters.
+            let bytes = match d.phase {
+                P::Downloading => Some((d.downloaded, d.download_total)),
+                P::Verifying => Some((d.disk_done, d.disk_total)),
+                _ => None,
+            };
+            let text = if d.phase == P::Verifying { t!("Verifying files…").to_owned() } else { text };
+            Some((text, meter.and_then(|_| bytes.and_then(|(done, total)| installed_progress_fraction(done, total)))))
+        }
+
+
+        #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+        fn installed_progress_copy_live(
+            id: AppId, game: Option<&model::InstalledGame>,
+            libraries: &[std::path::PathBuf], copies: &[model::InstalledGame],
+        ) -> bool {
+            game.is_some_and(|g| libraries.contains(&g.library) && properties_exact_inventory_row(id, g, copies))
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn w53_m48h_installed_parent_progress_uses_current_phase_and_copy() {
+            use client::Link;
+            use model::DownloadPhase as P;
+            let id = 7;
+            let library = std::path::PathBuf::from("/fixture/library");
+            let game = model::InstalledGame { app_id: id, name: "Fixture".into(),
+                install_dir: library.join("steamapps/common/game"), library: library.clone(),
+                size_on_disk: 100, last_updated: Some(1), last_update_bytes: None,
+                last_played: None, playtime_minutes: None, state: model::InstallState::Installed };
+            let twin = model::InstalledGame { app_id: 8, ..game.clone() };
+            let copies = [game.clone(), twin.clone()];
+            let volumes = [library];
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(0.0,0.0), vec2(520.0,380.0));
+            let mut state = client::State::default();
+            let d = model::DownloadStatus { app_id: id, install_dir: Some(game.install_dir.clone()),
+                speed: 81_000, ..Default::default() };
+            for scale in [1.0, 1.5] {
+                for (phase, link, net, disk, expected, label) in [
+                    (P::Downloading, Link::Online, (30,100), (50,100), Some(0.3), Some(t!("Downloading"))),
+                    (P::Finishing, Link::Online, (100,100), (100,100), None, None),
+                    (P::Checking, Link::Online, (100,100), (60,100), None, None),
+                    (P::Preparing, Link::Online, (100,100), (0,0), None, None),
+                    (P::Downloading, Link::Reconnecting { attempt: 1, retry_in: 0 },
+                        (100,100), (60,100), None, Some(t!("Offline"))),
+                    (P::Downloading, Link::Online, (18,0), (0,0), None, None),
+                    (P::Verifying, Link::Offline, (100,100), (8,32), Some(0.25), Some(t!("Verifying files…"))),
+                    (P::Verifying, Link::Online, (100,100), (10,0), None, Some(t!("Verifying files…"))),
+                    (P::Verifying, Link::Online, (100,100), (33,32), None, Some(t!("Verifying files…"))),
+                    (P::Downloading, Link::Online, (u64::MAX-1,u64::MAX), (0,0),
+                        Some(f32::from_bits(1.0_f32.to_bits()-1)), None),
+                ] {
+                    state.link = link;
+                    state.downloads.insert(id, model::DownloadStatus { phase, downloaded: net.0,
+                        download_total: net.1, disk_done: disk.0, disk_total: disk.1, ..d.clone() });
+                    let live = installed_progress_copy_live(id, Some(&game), &volumes, &copies);
+                    let state_kind = manage::properties_transfer_state(&state, id, Some(&game));
+                    let (text, fraction) = installed_parent_transfer_readout(&state, id, Some(&game), state_kind, live).unwrap();
+                    let mut y = 20.0;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        paint_property_transfer_readout(ui, screen, 12.0, &mut y, 244.0*scale, scale, &text, fraction);
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert_eq!(fraction, expected, "{phase:?}, {link:?}, {net:?}, {disk:?}");
+                    if let Some(label) = label { assert_eq!(text, label); }
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Text(t) if t.galley.text() == text)));
+                    assert_eq!(out.shapes.iter().filter(|shape| matches!(&shape.shape,
+                        egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6)).count(),
+                        usize::from(expected.is_some()));
+                }
+            }
+            // Equal synthetic paths alone don't link an old transfer to another title.
+            let other = manage::properties_transfer_state(&state, twin.app_id, Some(&twin));
+            assert!(installed_parent_transfer_readout(&state, twin.app_id, Some(&twin), other, true).is_none());
+            let kind = manage::properties_transfer_state(&state, id, Some(&game));
+            let unavailable = installed_progress_copy_live(id, Some(&game), &[], &copies);
+            assert!(!unavailable);
+            assert!(installed_parent_transfer_readout(&state, id, Some(&game), kind, unavailable).unwrap().1.is_none());
+            assert!(!installed_progress_copy_live(id, Some(&game), &volumes, &[game.clone(), game.clone()]));
+            state.downloads.insert(id, model::DownloadStatus {
+                phase: P::Failed, error: Some("operation cancelled.".to_owned()), ..d.clone()
+            });
+            let cancelled = manage::properties_transfer_state(&state, id, Some(&game));
+            assert!(installed_parent_transfer_readout(&state, id, Some(&game), cancelled, true).is_none());
+            state.downloads.insert(id, model::DownloadStatus {
+                phase: P::Failed, error: Some("fixture failure".to_owned()), ..d
+            });
+            let failed = manage::properties_transfer_state(&state, id, Some(&game));
+            assert_eq!(installed_parent_transfer_readout(&state, id, Some(&game), failed, true),
+                Some((t!("The last download did not finish.").to_owned(), None)));
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn w53_m48h_installed_moving_meter_does_not_fabricate_completion() {
+            let move_read = |done_bytes, total_bytes, live| {
+                let transfer = client::state::TransferProgress { done_bytes, total_bytes };
+                installed_work_state(false, Some(&transfer), None, false, false, None,
+                    None, None, false, false).copy_progress_readout(false, live).unwrap()
+            };
+            for (done, total) in [(10,0),(33,32)] {
+                assert_eq!(move_read(done,total,true), (t!("Moving game…").to_owned(), None));
+            }
+            assert_eq!(move_read(8,32,false), (t!("Moving game…").to_owned(), None));
+            assert_eq!(move_read(0,32,true).1, Some(0.0));
+            assert_eq!(move_read(8,32,true).1, Some(0.25));
+            let (almost, meter) = move_read(u64::MAX-1,u64::MAX,true);
+            assert!(almost.ends_with("99%") && meter.unwrap() < 1.0);
+            let (whole, meter) = move_read(32,32,true);
+            assert!(whole.ends_with("100%") && meter == Some(1.0));
+            let released = installed_work_state(false, None, None, false, false, None, None, None, false, false);
+            assert!(!released.conflicting() && released.copy_progress_readout(false, true).is_none());
+        }
+
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum InstalledWorkState {
             Idle,
@@ -138,15 +281,22 @@
                     Self::BackingUp(_) | Self::Restoring(_) | Self::Launching | Self::Busy => Some(t!("Busy")),
                 }
             }
-            #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+            #[cfg(test)]
             fn progress_readout(self, online: bool) -> Option<(String, Option<f32>)> {
-                let format_bytes = |label: &str, bytes: Option<(u64, u64)>| match bytes {
-                    Some((done, total)) if total > 0 => {
-                        let done = done.min(total);
-                        let fraction = (done as f32 / total as f32).clamp(0.0, 1.0);
-                        (format!("{label} · {} / {} · {:.0}%", ui::bytes(done), ui::bytes(total), f64::from(fraction) * 100.0), Some(fraction))
+                self.copy_progress_readout(online, true)
+            }
+
+            #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+            fn copy_progress_readout(self, online: bool, copy_live: bool) -> Option<(String, Option<f32>)> {
+                let format_bytes = |label: &str, bytes: Option<(u64, u64)>| {
+                    if copy_live && let Some((done, total)) = bytes
+                        && let Some(fraction) = installed_progress_fraction(done, total)
+                    {
+                        let percent = u128::from(done) * 100 / u128::from(total);
+                        (format!("{label} · {} / {} · {percent}%", ui::bytes(done), ui::bytes(total)), Some(fraction))
+                    } else {
+                        (label.to_owned(), None)
                     }
-                    _ => (label.to_owned(), None),
                 };
                 match self {
                     Self::Uninstalling => Some((t!("Uninstalling…").to_owned(), None)),
@@ -171,7 +321,7 @@
             launching: bool,
             op_busy: bool,
         ) -> InstalledWorkState {
-            let bytes = |done: u64, total: u64| (total > 0).then_some((done.min(total), total));
+            let bytes = |done: u64, total: u64| (total > 0 && done <= total).then_some((done, total));
             if uninstalling { return InstalledWorkState::Uninstalling; }
             if let Some(m) = moving { return InstalledWorkState::Moving(bytes(m.done_bytes, m.total_bytes)); }
             if let Some(reason) = scoped_verify_reason { return InstalledWorkState::ScopedVerifyBlocked(reason); }
@@ -807,10 +957,14 @@
             }
 
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        if let Some((text, fraction)) = property_transfer_readout(
-            &f.app.state, id, installed.as_ref(), transfer_state, true)
         {
-            paint_property_transfer_readout(ui, clip, left, &mut y, width, s, &text, fraction);
+            let copy_live = installed_progress_copy_live(id, installed.as_ref(),
+                &f.app.local.libraries, &f.app.local.games);
+            if let Some((text, fraction)) = installed_parent_transfer_readout(
+                &f.app.state, id, installed.as_ref(), transfer_state, copy_live)
+            {
+                paint_property_transfer_readout(ui, clip, left, &mut y, width, s, &text, fraction);
+            }
         }
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1845,7 +1999,7 @@
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if transfer_state == manage::PropertiesTransferState::Idle
-                && let Some((status, fraction)) = work_state.progress_readout(f.app.state.online())
+                && let Some((status, fraction)) = work_state.copy_progress_readout(f.app.state.online(), copy_live)
             {
                 let p = ui.painter().with_clip_rect(clip);
                 let galley = installed_verify_status_galley(&p, &status, width, s);

@@ -334,7 +334,16 @@ impl FamilyReadout {
         if self.scoped_mode && matches!(event, Event::Family { steam_id, .. } if Some(*steam_id) == me)
             && self.receipt.is_some()
         {
-            self.current(state, now);
+            // The client witness intentionally excludes presentation metadata.
+            // Check the bounded displayed projection on delivery, not on every paint.
+            let presentation_current = self.receipt.as_ref().zip(
+                state.family.as_ref().and_then(|live| live.as_ref().ok())
+            ).is_some_and(|(receipt, live)| receipt.snapshot.matches_presentation(live));
+            if presentation_current {
+                self.current(state, now);
+            } else {
+                self.receipt = None;
+            }
         }
         let roster = match event {
             Event::SettingsFamilyReadback { request, result } if self.scoped_mode
@@ -374,7 +383,11 @@ impl FamilyReadout {
                     // Keep only generic failure + freshness; never raw text.
                     self.failure = Some(received);
                 } else if let Some(snapshot) = result.as_ref().ok()
-                    .and_then(|status| Snapshot::verified(*steam_id, status)) {
+                    .and_then(|status| Snapshot::verified(*steam_id, status))
+                    // The readback is Settings-only and does not update State.family.
+                    // Do not bind an older visible catalogue to a newer client witness.
+                    .filter(|snapshot| !scoped || state.family.as_ref().and_then(|live| live.as_ref().ok())
+                        .is_some_and(|live| snapshot.matches_presentation(live))) {
                     let occupancy_scope = family_guard_scope(state)
                         .filter(FamilyGuardScope::has_connection_identity);
                     let authority=client::family::ScopedValue::new(state, ());
@@ -485,7 +498,7 @@ impl FamilyReadout {
                     // catalogue rows. Only this rare cold path inspects the
                     // actual compared readout; normal paint uses the witness.
                     None=>client::family::ScopedValue::new(state,()).is_none()
-                        && r.snapshot.matches_unscoped_catalog(live),
+                        && r.snapshot.matches_presentation(live),
                 }
         });
         let fresh = scoped.and_then(|r| remaining(r.received, now));
@@ -608,12 +621,13 @@ impl Snapshot {
         }
     }
 
-    fn matches_unscoped_catalog(&self,live:&FamilyStatus)->bool{
+    fn matches_presentation(&self,live:&FamilyStatus)->bool{
         match (self,&live.family){
             (Self::NoFamily { .. }, None) => true, // matches_roster already verified the live count
-            (Self::Family{shared,roles,..},Some(group))=>{
+            (Self::Family{ name, shared, roles, .. },Some(group))=>{
                 let members=roles.iter().map(|(id,_,_)|*id).collect::<BTreeSet<_>>();
-                shared.as_ref()==group.shared_available.then(||Catalog::verified(group,&members)).as_ref()
+                *name == caption(&group.name)
+                    && shared.as_ref() == group.shared_available.then(|| Catalog::verified(group, &members)).as_ref()
             },
             _=>false,
         }
@@ -2580,4 +2594,111 @@ mod tests {
         excludes(&final_rows, &["Old household", "Old game", "Old alias", "Narrowed household"]);
     }
 
+
+    #[test]
+    fn m48b_family_catalog_projection_retires_before_paint_and_requires_fresh_receipt() {
+        let start = FamilyReceiptStamp::now();
+        let at = |n| advance(start, Duration::from_secs(n));
+        let ctx = egui::Context::default();
+        let title = "Synthetic long family game ".repeat(5);
+        let original = fixture(&title, 7);
+        let projected = caption(&title);
+        let mut renamed = original.clone();
+        renamed.family.as_mut().unwrap().name = "Renamed family".into();
+        let mut missing_title = original.clone();
+        missing_title.family.as_mut().unwrap().shared[0].name = "\u{202e}\r\n".into();
+        let mut changed_owners = original.clone();
+        changed_owners.family.as_mut().unwrap().shared[0].owners = vec![9];
+
+        for changed in [renamed, missing_title, changed_owners] {
+            let mut state = State::default();
+            let mut page = FamilyReadout::default();
+            for event in [login(7), Event::Link(Link::Online),
+                Event::LaunchEpoch { owner: 7, epoch: 8 },
+                Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }] {
+                apply(&mut page, &mut state, event, None, start);
+            }
+            let enqueue = |page: &mut FamilyReadout, state: &State, now| {
+                let mut accepted = None;
+                assert!(page.submit_refresh(state, now, true, |request| {
+                    accepted = Some(request);
+                    true
+                }));
+                accepted.unwrap()
+            };
+            let passive = |status: &FamilyStatus| Event::Family { steam_id: 7, result: Ok(status.clone()) };
+            let exact = |request, status: &FamilyStatus| Event::SettingsFamilyReadback {
+                request, result: Ok(status.clone()),
+            };
+            let old = enqueue(&mut page, &state, start);
+            apply(&mut page, &mut state, passive(&original), Some(at(1)), at(1));
+            apply(&mut page, &mut state, exact(old.clone(), &original), Some(at(1)), at(1));
+            apply(&mut page, &mut state, Event::FamilyRunningApps {
+                steam_id: 7, family_id: 41, apps: vec![model::FamilyRunningApp {
+                    app_id: 71, playing_members: vec![model::FamilyPlayingMember { member: 9, owner: 7 }],
+                }],
+            }, None, at(1));
+            let read = |page: &mut FamilyReadout, state: &State, time| english(|| page.rows(&ctx, state, time));
+            let loaded = read(&mut page, &state, at(1));
+            assert!(loaded.iter().any(|(label, value)| label == &projected && value.contains("Your copy is in use")));
+            let mut equivalent = original.clone();
+            let group = equivalent.family.as_mut().unwrap();
+            group.members.reverse();
+            group.shared[0].owners.reverse();
+            group.name.push_str("  ");
+            apply(&mut page, &mut state, passive(&equivalent), Some(at(2)), at(2));
+            assert_eq!(read(&mut page, &state, at(2)), loaded);
+            assert_eq!(page.receipt.as_ref().unwrap().received.monotonic, at(1).monotonic);
+
+            // No intermediate paint: a contradiction then reversal cannot renew the old receipt.
+            apply(&mut page, &mut state, passive(&changed), Some(at(3)), at(3));
+            assert!(page.receipt.is_none(), "retire on accepted contradictory passive report");
+            apply(&mut page, &mut state, passive(&original), Some(at(4)), at(4));
+            apply(&mut page, &mut state, exact(old, &original), Some(at(4)), at(4));
+            assert_eq!(read(&mut page, &state, at(4)),
+                vec![("Family data".into(), "Not verified for this session".into())]);
+
+            let current = enqueue(&mut page, &state, at(6));
+            apply(&mut page, &mut state, passive(&changed), Some(at(7)), at(7));
+            apply(&mut page, &mut state, exact(current, &changed), Some(at(7)), at(7));
+            let rows = read(&mut page, &state, at(7));
+            assert!(rows.iter().any(|(label, _)| label == "Family members"));
+            assert!(!rows.iter().any(|(_, v)| v.contains("available to play") || v.contains("unlock")));
+            let group = changed.family.as_ref().unwrap();
+            if group.shared[0].owners == vec![9] {
+                assert!(rows.contains(&(projected.clone(), "1 copy · Copy use not verified".into())));
+            } else if caption(&group.shared[0].name).is_empty() {
+                assert!(!rows.iter().any(|(label, _)| label == &projected));
+                assert!(rows.contains(&("Shared library".into(), "Could not verify games".into())));
+            } else {
+                assert!(rows.contains(&("Steam Family".into(), "Renamed family".into())));
+            }
+        }
+    }
+
+    #[test]
+    fn m48b_family_exact_readback_cannot_borrow_the_newer_catalogue_witness() {
+        let start = FamilyReceiptStamp::now();
+        let now = advance(start, Duration::from_secs(1));
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        for event in [login(7), Event::Link(Link::Online), Event::LaunchEpoch { owner: 7, epoch: 8 },
+            Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }] {
+            apply(&mut page, &mut state, event, None, start);
+        }
+        let stale = fixture("Known title A", 7);
+        let mut current = stale.clone();
+        current.family.as_mut().unwrap().shared[0].owners = vec![9];
+        let mut req = None;
+        assert!(page.submit_refresh(&state, start, true, |r| { req = Some(r); true }));
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Ok(current),
+        }, Some(now), now);
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback {
+            request: req.unwrap(), result: Ok(stale),
+        }, Some(now), now);
+        assert_eq!(english(|| page.rows(&egui::Context::default(), &state, now)),
+            vec![("Family data".into(), "Not verified for this session".into())],
+            "same roster does not let an old two-owner projection borrow a new one-owner witness");
+    }
 }

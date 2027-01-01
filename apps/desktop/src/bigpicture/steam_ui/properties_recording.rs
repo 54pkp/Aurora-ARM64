@@ -652,7 +652,7 @@
                 global_mode,
                 observed_policy.or_else(|| master_off.then(|| try_recording_property_policy(owner, id)).flatten()),
             );
-            // The readback and the lock reason do not depend on rail profile.
+            // Both policy layouts render this readback once, as part of the cue.
             let cue_base = if master_off { t!("This game will not be recorded.") }
             else if !property_available { t!("Capture settings unavailable") }
             else if mode_hold.is_some() || policy_ready { policy_cue }
@@ -826,11 +826,6 @@
                 row.bottom() + if odin_body { card_gap } else { 0.0 }
             };
 
-            if !odin_body && !master_off {
-                if let Some((label, detail)) = &policy_detail {
-                    y = paint_recording_info(ui, y, label, detail);
-                }
-            }
             let visit = bp.page_since.to_bits();
             // Review lifetime requires at least one real complete row of the
             // review body, not policy availability alone. The native root

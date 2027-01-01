@@ -174,6 +174,12 @@ impl Editor {
                 self.native_batch_draft=Some(self.text.clone());
             }
             if has_ime&&!replay {self.ime_frame=Some(frame);}
+            // An admitted commit can be followed by the first preedit of
+            // the next composition in the same input batch. Only a trailing
+            // preedit after that known commit can reopen the stream. It
+            // cannot authorize a second commit from this batch.
+            let mut admitted_commit = false;
+            let mut trailing_preedit = false;
             for event in events {
                 match event {
                     Event::Ime(ImeEvent::Preedit{text,..}) if permitted
@@ -181,11 +187,18 @@ impl Editor {
                         if !text.is_empty(){self.native_retired=false;}
                         self.native_preedit=!text.is_empty();
                     }
+                    Event::Ime(ImeEvent::Preedit{text,..}) if admitted_commit=>{
+                        trailing_preedit = !text.is_empty();
+                    }
                     Event::Ime(ImeEvent::Commit(text))=>{
-                        if permitted&&!self.native_retired&&!text.is_empty(){input.events.push(Event::Text(text));}
+                        admitted_commit = permitted && !self.native_retired && !text.is_empty();
+                        trailing_preedit = false;
+                        if admitted_commit {input.events.push(Event::Text(text));}
                         if !replay {self.native_preedit=false;self.native_retired=true;}
                     }
                     Event::Ime(ImeEvent::Disabled|ImeEvent::DeleteSurrounding{..}) if !replay=>{
+                        admitted_commit = false;
+                        trailing_preedit = false;
                         self.native_preedit=false;self.native_retired=true;
                     }
                     Event::Ime(_)=>{}
@@ -200,6 +213,10 @@ impl Editor {
                     // one layer. Ordinary physical text remains unchanged.
                     other=>input.events.push(other),
                 }
+            }
+            if trailing_preedit {
+                self.native_retired=false;
+                self.native_preedit=true;
             }
             if cancel&&!replay {self.native_retired=true;self.native_preedit=false;}
         });
@@ -662,6 +679,99 @@ mod tests {
         let scope=Scope {friend:FriendInviteScope{owner:7,login:8,launch:9,visit:bp.page_focus_epoch,recipient:13},connection_floor:2};
         bp.friend_nickname=Some(Editor::new(scope,12,Some("旧备注 fixture".to_owned()),opener));
         (bp,opener)
+    }
+
+
+    #[test]
+    fn m48h_nickname_retains_trailing_preedit_after_owned_enter_commit() {
+        use egui::{Event, Key, Modifiers};
+        // A new native composition can start before the app drains the
+        // previous Enter/Commit batch. These are two separate candidates.
+        for enter_first in [true, false] {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let mut edit = m48h_nickname_ime_editor();
+            let before = edit.original.clone();
+            let mut first = vec![m48h_commit("\u{4e2d}"), m48h_preedit("wen")];
+            first.insert(usize::from(!enter_first), Event::Key {
+                key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            m48h_nickname_raw(&ctx, &mut textures, &mut edit, vec![m48h_preedit("zhong")], &[]);
+            m48h_nickname_raw(&ctx, &mut textures, &mut edit, first, &["\u{4e2d}"]);
+            assert!(edit.native_preedit, "the distinct trailing preedit must survive");
+            m48h_nickname_raw(&ctx, &mut textures, &mut edit,
+                vec![m48h_commit("\u{6587}"), Event::Text("\u{6587}".into())], &["\u{6587}"]);
+            m48h_nickname_raw(&ctx, &mut textures, &mut edit, vec![m48h_commit("\u{6587}")], &[]);
+            assert_eq!(edit.original, before, "native candidate commits do not change the accepted nickname");
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn m48h_nickname_trailing_preedit_never_reopens_a_retired_or_cancelled_batch() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        for (prime, batch, admitted) in [
+            (false, vec![m48h_commit("old"), m48h_preedit("new")], None),
+            (false, vec![m48h_preedit("new"), m48h_commit("old")], None),
+            (true, vec![m48h_commit("one"), m48h_preedit("new"), m48h_commit("older")], Some("one")),
+            (true, vec![m48h_commit("one"), m48h_preedit("new"),
+                Event::Ime(ImeEvent::Disabled), m48h_preedit("old")], Some("one")),
+            (true, vec![m48h_commit("one"), m48h_preedit("new"), m48h_preedit("")], Some("one")),
+            (true, vec![m48h_commit("one"), m48h_preedit("new"), Event::Key {
+                key: Key::Escape, physical_key: Some(Key::Escape), pressed: true, repeat: false,
+                modifiers: Modifiers::NONE,
+            }], None),
+        ] {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let mut edit = m48h_nickname_ime_editor();
+            if prime {
+                m48h_nickname_raw(&ctx, &mut textures, &mut edit, vec![m48h_preedit("first")], &[]);
+            }
+            m48h_nickname_raw(&ctx, &mut textures, &mut edit, batch, admitted.as_slice());
+            assert!(edit.native_retired && !edit.native_preedit);
+            m48h_nickname_raw(&ctx, &mut textures, &mut edit, vec![m48h_commit("late")], &[]);
+            m48h_nickname_raw(&ctx, &mut textures, &mut edit, vec![m48h_preedit("genuine")], &[]);
+            m48h_nickname_raw(&ctx, &mut textures, &mut edit, vec![m48h_commit("fresh")], &["fresh"]);
+        }
+    }
+
+    fn m48h_preedit(text: &str) -> egui::Event {
+        egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None })
+    }
+
+    fn m48h_commit(text: &str) -> egui::Event {
+        egui::Event::Ime(egui::ImeEvent::Commit(text.into()))
+    }
+
+    fn m48h_nickname_ime_editor() -> Editor {
+        Editor::new(Scope {
+            friend: FriendInviteScope { owner: 7, login: 8, launch: 9, visit: 10, recipient: 13 },
+            connection_floor: 2,
+        }, 0, Some("original fixture".into()), Id::unique("m48h-opener"))
+    }
+
+    fn m48h_nickname_raw(ctx: &egui::Context, textures: &mut FrameTextures, edit: &mut Editor,
+        events: Vec<egui::Event>, expected_literals: &[&str])
+    {
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |ui| {
+            edit.observe_ime(ui);
+            let frame = ctx.cumulative_frame_nr();
+            ui.input(|input| {
+                let literals: Vec<_> = input.events.iter().filter_map(|event| match event {
+                    egui::Event::Text(value) => Some(value.as_str()),
+                    _ => None,
+                }).collect();
+                assert_eq!(literals, expected_literals);
+                assert!(!input.events.iter().any(|event| matches!(event, egui::Event::Key {
+                    key: egui::Key::Enter, ..
+                })), "IME Enter cannot reach the launcher action owner");
+            });
+            assert!(edit.keyboard);
+            assert!(!edit.request_ready(Some(edit.scope), Some(&edit.original), frame, &edit.desired()));
+        });
+        textures.finish(&mut out);
     }
 
     // Keep the real painter, focus registry and Back routes. Demo/no-local

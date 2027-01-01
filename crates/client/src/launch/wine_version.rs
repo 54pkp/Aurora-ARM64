@@ -174,6 +174,30 @@ mod native {
         if routes.len() != 1 || fs::canonicalize(routes[0][2]).ok().as_deref() != Some(pin.dir.join("proton").as_path()) { return Err(DENIED.into()); }
         Ok(())
     }
+    #[cfg(test)]
+    #[test]
+    fn version_file_under_spaced_carrier_is_absent_then_readable_after_restore() {
+        let tmp = tempfile::Builder::new().prefix("Proton metadata ").tempdir().unwrap();
+        let dir = fs::canonicalize(tmp.path()).unwrap();
+        let (rel, executable) = FILES[4];
+        let entry = dir.join(rel);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        assert!(open(&dir, rel, executable).is_none());
+        let bytes = b"; Wine 11.0\n";
+        fs::write(&entry, bytes).unwrap();
+        let (file, stamp) = open(&dir, rel, executable).expect("space is part of the carrier path");
+        assert_eq!(payload(&file, stamp).as_deref(), Some(bytes.as_slice()));
+        assert_eq!(agree(bytes, b"Wine 11.0", b"wine-11.0").as_deref(), Some("11.0"));
+        fs::remove_file(&entry).unwrap();
+        assert!(open(&dir, rel, executable).is_none(), "a prior successful read is not a current file");
+        let updated = b"; Wine 11.1\n";
+        fs::write(&entry, updated).unwrap();
+        let (file, stamp) = open(&dir, rel, executable).unwrap();
+        let contents = payload(&file, stamp).unwrap();
+        assert!(agree(&contents, b"Wine 11.0", b"wine-11.0").is_none());
+        assert_eq!(agree(&contents, b"Wine 11.1", b"wine-11.1").as_deref(), Some("11.1"));
+    }
+
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -199,5 +223,29 @@ mod tests {
         assert!(agree(b"Wine 11.0", b"Wine 11.0", b"wine-11.0-rc1").is_none());
         assert!(agree(b"Wine 11.0; Wine 10.0", b"Wine 11.0", b"wine-11.0").is_none());
         assert!(agree(b"Wine 11.0", b"", b"wine-11.0").is_none());
+    }
+
+    #[test]
+    fn metadata_label_uses_utf16_inf_and_not_spaced_carrier_display() {
+        let carrier = "Fixture Proton 99 ARM64";
+        let directory = PathBuf::from("fixture library").join(carrier);
+        let mut inf = vec![0xff, 0xfe];
+        inf.extend("; Métadonnées\r\n\"Wine 11.0\"\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        let version = agree(&inf, b"\0Wine 11.0\0", b"\0wine-11.0\0").expect("the three native sources agree");
+        let p = Artifact { version, name: carrier.into(), dir: directory, stamps: vec![] };
+        assert_eq!(p.version, "11.0");
+        assert!(matches_selection(&p, "11.0", Some(carrier)));
+        assert!(!matches_selection(&p, "11.0", Some("Fixture Proton 99 ARM64 ")));
+        assert!(!matches_selection(&p, "99.0", Some(carrier)));
+    }
+
+    #[test]
+    fn missing_or_truncated_inf_never_inherits_a_label_from_the_payload_or_name() {
+        let server = b"\0Wine 11.0\0";
+        let ntdll = b"\0wine-11.0\0";
+        for inf in [b"".as_slice(), b"[Version]\r\n", b"Fixture Proton 11.0 ARM64", b"\xff\xfeW\x00i"] {
+            assert_eq!(agree(inf, server, ntdll), None, "unverified metadata: {inf:?}");
+        }
+        assert_eq!(agree(b"Wine 11.0\n", server, ntdll).as_deref(), Some("11.0"));
     }
 }

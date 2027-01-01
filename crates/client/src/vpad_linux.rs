@@ -216,6 +216,49 @@ pub(crate) fn recorded_feedback(raw:Motors) -> impl FnMut(Instant,bool,bool) -> 
     }
 }
 
+fn write_pad_state(
+    previous: &mut Option<VirtualPadState>,
+    state: VirtualPadState,
+    write: impl FnOnce(&[input_event]) -> io::Result<()>,
+) -> io::Result<bool> {
+    if *previous == Some(state) {
+        return Ok(false);
+    }
+    let mut events = [unsafe { std::mem::zeroed::<input_event>() }; 20];
+    let mut n = 0;
+    let mut emit = |kind, code, value| {
+        events[n].type_ = kind;
+        events[n].code = code;
+        events[n].value = value;
+        n += 1;
+    };
+    for (mask, key) in BUTTONS {
+        if previous.is_none_or(|s| (s.buttons ^ state.buttons) & mask != 0)
+        {
+            emit(EV_KEY, key, i32::from(state.buttons & mask != 0));
+        }
+    }
+    let old = previous.map(axis_values);
+    for (i, v) in axis_values(state).into_iter().enumerate() {
+        if old.is_none_or(|a| a[i] != v) {
+            emit(EV_ABS, AXES[i], v);
+        }
+    }
+    emit(0, 0, 0);
+    *previous = None; // A partial write requires a complete state refresh.
+    write(&events[..n])?;
+    *previous = Some(state);
+    Ok(true)
+}
+
+fn flush_pad_state(
+    previous: &mut Option<VirtualPadState>,
+    write: impl FnOnce(&[input_event]) -> io::Result<()>,
+) -> io::Result<()> {
+    *previous = None;
+    write_pad_state(previous, VirtualPadState::default(), write).map(|_| ())
+}
+
 pub struct VirtualXboxPad {
     file: File,
     previous: Option<VirtualPadState>,
@@ -275,44 +318,18 @@ impl VirtualXboxPad {
     }
     /// true means a complete event batch was written, not merely deduplicated.
     pub(crate) fn update_written(&mut self, state: VirtualPadState) -> Result<bool, String> {
-        if self.previous == Some(state) {
-            return Ok(false);
-        }
-        let mut events = [unsafe { std::mem::zeroed::<input_event>() }; 20];
-        let mut n = 0;
-        let mut emit = |kind, code, value| {
-            events[n].type_ = kind;
-            events[n].code = code;
-            events[n].value = value;
-            n += 1;
-        };
-        for (mask, key) in BUTTONS {
-            if self
-                .previous
-                .is_none_or(|s| (s.buttons ^ state.buttons) & mask != 0)
-            {
-                emit(EV_KEY, key, i32::from(state.buttons & mask != 0));
-            }
-        }
-        let old = self.previous.map(axis_values);
-        for (i, v) in axis_values(state).into_iter().enumerate() {
-            if old.is_none_or(|a| a[i] != v) {
-                emit(EV_ABS, AXES[i], v);
-            }
-        }
-        emit(0, 0, 0);
-        self.previous = None; // A partial write requires a complete state refresh.
-        write_records(&self.file, &events[..n]).map_err(|e| e.to_string())?;
-        self.previous = Some(state);
-        Ok(true)
+        let file = &self.file;
+        write_pad_state(&mut self.previous, state, |records| write_records(file, records))
+            .map_err(|e| e.to_string())
     }
     /// Force-write a complete neutral state (all buttons released, all sticks and
     /// triggers centered/zeroed) to `/dev/uinput`, bypassing the delta cache so
     /// no button or axis stays stuck across suspend/resume boundaries.
     pub fn flush_neutral(&mut self) -> Result<(), String> {
         self.effects.retire();
-        self.previous = None;
-        self.update(VirtualPadState::default())
+        let file = &self.file;
+        flush_pad_state(&mut self.previous, |records| write_records(file, records))
+            .map_err(|e| e.to_string())
     }
     pub fn poll_rumble(&mut self) -> Option<(u16, u16)> {
         match self.poll_rumble_checked() {
@@ -511,6 +528,139 @@ impl Drop for VirtualXboxPad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // In-memory writer stands in only for the kernel syscall. The event batch
+    // and cached state come from the helpers used by the real backend.
+    #[derive(Default)]
+    struct MemoryPad {
+        buttons: std::collections::BTreeMap<u16, i32>,
+        axes: std::collections::BTreeMap<u16, i32>,
+        syncs: usize,
+    }
+
+    impl MemoryPad {
+        fn receive(&mut self, events: &[input_event]) -> io::Result<()> {
+            for ev in events {
+                match (ev.type_, ev.code, ev.value) {
+                    (EV_KEY, code, value) => { self.buttons.insert(code, value); }
+                    (EV_ABS, code, value) => { self.axes.insert(code, value); }
+                    (0, 0, 0) => self.syncs += 1,
+                    _ => panic!("unexpected input record"),
+                }
+            }
+            Ok(())
+        }
+
+        fn assert_neutral(&self) {
+            assert_eq!((self.buttons.len(), self.axes.len()), (11, 8));
+            assert!(self.buttons.values().chain(self.axes.values()).all(|&v| v == 0));
+        }
+    }
+
+    fn all_held() -> VirtualPadState {
+        // All 11 key bits, right/up hat, both sticks and triggers.
+        VirtualPadState {
+            buttons: 0xfff9, lx: -160, ly: 270, rx: 380, ry: -490, lt: 73, rt: 91,
+        }
+    }
+
+    #[test]
+    fn m48a_cancel_flush_writes_full_neutral_even_when_already_neutral() {
+        let mut previous = None;
+        let mut endpoint = MemoryPad::default();
+        let held = all_held();
+        assert!(write_pad_state(&mut previous, held, |events| endpoint.receive(events)).unwrap());
+        assert!(endpoint.buttons.values().all(|&value| value == 1));
+        assert_eq!(endpoint.axes[&16], 1);
+        assert_eq!(endpoint.axes[&17], -1);
+        assert_eq!(endpoint.axes[&2], 73);
+        assert_eq!(endpoint.axes[&5], 91);
+        assert!(!write_pad_state(&mut previous, held, |_| panic!("duplicate write")).unwrap());
+        for syncs in 2..=3 {
+            flush_pad_state(&mut previous, |events| {
+                assert_eq!(events.len(), 20, "forced neutral must carry every key and axis plus sync");
+                assert_eq!(events.last().map(|e| (e.type_, e.code, e.value)), Some((0, 0, 0)));
+                endpoint.receive(events)
+            }).unwrap();
+            assert_eq!(previous, Some(VirtualPadState::default()));
+            endpoint.assert_neutral();
+            assert_eq!(endpoint.syncs, syncs);
+        }
+        assert!(!write_pad_state(&mut previous, VirtualPadState::default(), |_| panic!("duplicate neutral")).unwrap());
+    }
+
+    #[test]
+    fn m48a_failed_partial_release_invalidates_the_cache_before_retry() {
+        let mut previous = None;
+        let mut endpoint = MemoryPad::default();
+        let held = all_held();
+        write_pad_state(&mut previous, held, |events| endpoint.receive(events)).unwrap();
+        let err = flush_pad_state(&mut previous, |events| {
+            endpoint.receive(&events[..1])?; // short write before SYN_REPORT
+            Err(io::ErrorKind::WriteZero.into())
+        }).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(previous, None, "partial release is not a committed observation");
+        assert_eq!(endpoint.syncs, 1);
+        assert_eq!(endpoint.buttons[&0x130], 0);
+        assert_eq!(endpoint.buttons[&0x131], 1);
+        assert!(write_pad_state(&mut previous, VirtualPadState::default(), |events| {
+            assert_eq!(events.len(), 20);
+            endpoint.receive(events)
+        }).unwrap());
+        endpoint.assert_neutral();
+        assert_eq!(endpoint.syncs, 2);
+    }
+
+    #[test]
+    fn m48a_rebuilt_endpoint_gets_current_snapshot_without_old_held_state() {
+        let held = all_held();
+        let mut retired = None;
+        let mut old = MemoryPad::default();
+        write_pad_state(&mut retired, held, |events| old.receive(events)).unwrap();
+        let err = flush_pad_state(&mut retired, |_| Err(io::ErrorKind::BrokenPipe.into())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(retired, None);
+        // Rebuilt endpoint starts as open_device does: no prior observation.
+        let mut current = None;
+        let mut new = MemoryPad::default();
+        let first = VirtualPadState { buttons: 0x2000, rx: 42, ..VirtualPadState::default() };
+        assert!(write_pad_state(&mut current, first, |events| {
+            assert_eq!(events.len(), 20);
+            new.receive(events)
+        }).unwrap());
+        assert_eq!(new.syncs, 1);
+        assert_eq!(current, Some(first));
+        assert_eq!(new.buttons[&0x131], 1);
+        assert!(new.buttons.iter().filter(|&(&key, _)| key != 0x131).all(|(_, &value)| value == 0));
+        assert_eq!(new.axes[&3], 42);
+        assert!(new.axes.iter().filter(|&(&axis, _)| axis != 3).all(|(_, &value)| value == 0));
+        assert!(!write_pad_state(&mut current, first, |_| panic!("duplicate current state")).unwrap());
+        assert_eq!(old.syncs, 1);
+    }
+
+    #[test]
+    fn m48a_failed_delta_does_not_suppress_the_previously_seen_state() {
+        let held = all_held();
+        let mut previous = None;
+        let mut endpoint = MemoryPad::default();
+        write_pad_state(&mut previous, held, |events| endpoint.receive(events)).unwrap();
+        let released = VirtualPadState { buttons: held.buttons & !0x1000, ..held };
+        let err = write_pad_state(&mut previous, released, |events| {
+            endpoint.receive(&events[..1])?;
+            Err(io::ErrorKind::WriteZero.into())
+        }).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(endpoint.buttons[&0x130], 0);
+        assert_eq!(previous, None);
+        assert!(write_pad_state(&mut previous, held, |events| {
+            assert_eq!(events.len(), 20);
+            endpoint.receive(events)
+        }).unwrap(), "previously seen state must not deduplicate after an uncommitted delta");
+        assert_eq!(endpoint.buttons[&0x130], 1);
+        assert_eq!(endpoint.syncs, 2);
+    }
+
     fn effect(low: u16, high: u16, delay_ms: u16, length_ms: u16) -> RumbleEffect {
         RumbleEffect { motors: (low, high), delay_ms, length_ms }
     }

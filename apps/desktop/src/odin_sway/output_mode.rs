@@ -117,7 +117,17 @@ enum Request { Poll, Begin { generation: u64, ticket: u64, target: Option<Mode> 
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum GuardianReply { Internal(internal::Reply), External(Snapshot) }
+enum GuardianReply { Internal(internal::Reply), External(ExternalReply) }
+
+// Keep Snapshot's public Rust shape and the existing authenticated socket.
+// Older replies have no owner and cannot authorize a saved profile.
+#[derive(Serialize, Deserialize)]
+struct ExternalReply {
+    #[serde(flatten)]
+    snapshot: Snapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_owner: Option<String>,
+}
 
 /// Filter is a read-only guard: zwlr_output_configuration_head_v1 has
 /// set_scale but no setter for Sway's scale_filter.
@@ -238,6 +248,7 @@ pub(super) fn prepare(cmd: &mut Command, enabled: bool) -> io::Result<Option<(Ow
 struct Client {
     fd: OwnedFd, parent: Stamp, state: Snapshot, sequence: u64,
     awaiting: Option<u64>, scale_turn: Option<u64>, poll_at: Instant,
+    profile_owner: Option<String>,
     internal: internal::ClientState,
 }
 impl Client {
@@ -257,29 +268,32 @@ impl Client {
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 { return None; }
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         Some(Self { fd, parent, state: Snapshot::unavailable("Checking managed output"),
-            sequence: 0, awaiting: None, scale_turn: None, poll_at: Instant::now(),
+            sequence: 0, awaiting: None, scale_turn: None, poll_at: Instant::now(), profile_owner: None,
             internal: internal::ClientState::new() })
     }
     fn update(&mut self) {
         if stamp(self.parent.pid) != Some(self.parent) {
             self.state = Snapshot::unavailable("Output guardian disconnected");
+            self.profile_owner = None;
             self.internal.disconnect(); return;
         }
         for _ in 0..64 {
             match receive::<GuardianReply>(self.fd.as_raw_fd(), self.parent.pid) {
                 Ok(Some(GuardianReply::Internal(reply))) => self.internal.accept(reply.internal),
-                Ok(Some(GuardianReply::External(s))) => {
+                Ok(Some(GuardianReply::External(reply))) => {
+                    let s = reply.snapshot;
                     // A stale idle poll receipt cannot clear a newly accepted ticket.
                     if self.awaiting.is_none() || s.ticket == self.awaiting ||
                         s.generation != self.state.generation {
                         if s.ticket == self.awaiting || s.generation != self.state.generation {
                             self.awaiting = None;
                         }
+                        self.profile_owner = reply.profile_owner;
                         self.state = s;
                     }
                 },
                 Ok(None) => break,
-                Err(_) => { self.state = Snapshot::unavailable("Output guardian disconnected"); self.awaiting = None;
+                Err(_) => { self.state = Snapshot::unavailable("Output guardian disconnected"); self.awaiting = None; self.profile_owner = None;
                     self.internal.disconnect(); return; }
             }
         }
@@ -305,6 +319,22 @@ pub(crate) fn snapshot() -> Snapshot {
     }
     c.state.clone()
 }
+// The stored digest is a profile identity only, never a new mode authority.
+// A fresh read of the same physical connector rejects a late guardian sample
+// after an unplug or replacement. Generation and all existing guards remain.
+pub(crate) fn profile_owner(reviewed: &Snapshot) -> Option<String> {
+    let mut lock = client().try_lock().ok()?;
+    let c = lock.as_mut()?;
+    c.update();
+    if reviewed.generation == 0 || c.state.generation != reviewed.generation
+        || c.state.connector != reviewed.connector || c.state.phase == Phase::Unavailable {
+        return None;
+    }
+    let proof = c.profile_owner.as_ref()?;
+    let live = physical(&reviewed.connector)?.profile_owner();
+    (proof == &live).then_some(live)
+}
+
 pub(crate) fn begin(generation: u64, target: Option<Mode>) -> Result<u64,String> {
     let mut lock = client().try_lock().map_err(|_| "Output guardian busy")?;
     let c = lock.as_mut().ok_or("No managed output guardian")?;
@@ -397,6 +427,25 @@ pub(crate) fn finalize(ticket: u64) -> Result<(),String> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Physical { sysfs: PathBuf, connector_id: u32, edid: Vec<u8> }
+impl Physical {
+    fn profile_owner(&self) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        opaque_profile_owner(self.sysfs.as_os_str().as_bytes(), self.connector_id, &self.edid)
+    }
+}
+
+// This is a one-way local profile key, not a serialization of EDID.
+fn opaque_profile_owner(path: &[u8], connector_id: u32, edid: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"aurora-dock-profile-v1\0");
+        digest.update((path.len() as u64).to_be_bytes());
+        digest.update(path);
+        digest.update(connector_id.to_be_bytes());
+        digest.update((edid.len() as u64).to_be_bytes());
+        digest.update(edid);
+        format!("{:x}", digest.finalize())
+}
 fn external(name: &str) -> bool {
     name.len() <= 32 && (name.starts_with("DP-") || name.starts_with("HDMI-")) &&
         name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
@@ -1028,7 +1077,10 @@ impl Guard {
     fn publish(&self) {
         // Backpressure is not success or disconnection. The next Poll reads the
         // same current snapshot; the guardian deadline is never extended.
-        let _=send(self.fd.as_raw_fd(),&self.state);
+        let owner = self.observation.as_ref()
+            .filter(|o| self.state.generation != 0 && self.state.connector == o.head().name)
+            .map(|o| o.physical.profile_owner());
+        let _=send(self.fd.as_raw_fd(),&ExternalReply { snapshot: self.state.clone(), profile_owner: owner });
     }
     fn refresh(&mut self) {
         let Ok(obs)=self.native.observe() else {
@@ -1270,6 +1322,41 @@ impl Drop for Guardian {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn m48b_owner_uses_entire_physical_edid_and_port_not_the_display_label() {
+        // Identical synthetic display labels may still describe different EDIDs;
+        // all raw bytes, including extension blocks, contribute to the key.
+        let mut a = [0u8; 256];
+        a[0..8].copy_from_slice(&[0,255,255,255,255,255,255,0]);
+        let mut b = a;
+        b[140] = 1;
+        b[255] = 255;
+        let first = opaque_profile_owner(b"synthetic-card0/DP-1", 7, &a);
+        assert_eq!(first, opaque_profile_owner(b"synthetic-card0/DP-1", 7, &a));
+        assert_ne!(first, opaque_profile_owner(b"synthetic-card0/DP-1", 7, &b));
+        assert_ne!(first, opaque_profile_owner(b"synthetic-card1/DP-1", 7, &a));
+        assert_ne!(first, opaque_profile_owner(b"synthetic-card0/DP-1", 8, &a));
+        assert_eq!(first.len(), 64);
+    }
+
+    #[test]
+    fn m48b_wire_profile_owner_roundtrip_and_absent_legacy_owner() {
+        let snapshot=Snapshot { generation:7,connector:"DP-1".into(),current:Some(Mode{width:1920,height:1080,mhz:60000}),modes:vec![],automatic:false,ticket:None,phase:Phase::Idle,remaining_ms:0,detail:String::new()};
+        let old=serde_json::to_value(&snapshot).unwrap();
+        let upgraded:ExternalReply=serde_json::from_value(old).unwrap();
+        assert!(upgraded.profile_owner.is_none());
+        let owner=opaque_profile_owner(b"fixture",1,&[1,2,3]);
+        let reply=ExternalReply{snapshot:snapshot.clone(),profile_owner:Some(owner.clone())};
+        let wire=serde_json::to_value(&reply).unwrap();
+        assert_eq!(wire["profile_owner"].as_str(),Some(owner.as_str()));
+        assert!(wire.get("edid").is_none());
+        let legacy:Snapshot=serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(legacy,snapshot);
+        let current:ExternalReply=serde_json::from_value(wire).unwrap();
+        assert_eq!(current.snapshot,snapshot);
+        assert_eq!(current.profile_owner,Some(owner));
+    }
+
     #[test]
     fn mode_is_physical_millihertz_not_integer_hz() {
         let a=Mode::json(&serde_json::json!({"width":1920,"height":1080,"refresh":59940})).unwrap();

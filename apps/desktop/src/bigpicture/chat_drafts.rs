@@ -142,7 +142,9 @@ pub(super) fn has_visible_content(text: &str) -> bool {
 struct DraftDisk {
     dir: std::path::PathBuf,
     generation: u64,
-    seen: String,
+    // A prior readable checkpoint is still the CAS witness for a parked
+    // edit when the current file temporarily cannot be read.
+    seen: Option<String>,
     read_failed: bool,
     checked: Option<std::time::Instant>,
 }
@@ -181,7 +183,7 @@ impl DraftDisk {
             }
         }
         let generation = Self::current_generation(&dir)?;
-        Ok(Self { dir, generation, seen: String::new(), read_failed: false, checked: None })
+        Ok(Self { dir, generation, seen: None, read_failed: false, checked: None })
     }
 
     // Generation zero keeps the previous opt-in recovery format. Switching
@@ -254,25 +256,28 @@ impl DraftDisk {
         match self.read(target) {
             Ok(text) => {
                 self.read_failed = false;
-                self.seen = text;
+                self.seen = Some(text);
             }
             Err(_) => {
                 // An unreadable checkpoint cannot be treated as missing/empty
                 // for a later compare-and-swap.
                 self.read_failed = true;
-                self.seen.clear();
+                self.seen = None;
             }
         }
-        self.seen.clone()
+        self.seen.clone().unwrap_or_default()
     }
 
     fn checkpoint(&mut self, target: ChatTarget, text: &str, force: bool) -> std::io::Result<()> {
         use std::io::Write as _;
-        if self.read_failed { return Err(std::io::ErrorKind::PermissionDenied.into()); }
-        if self.seen == text {
-            if force && has_visible_content(text) && self.read(target)? != text {
+        let Some(seen) = self.seen.as_deref() else {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        };
+        if seen == text {
+            if (self.read_failed || (force && has_visible_content(text))) && self.read(target)? != text {
                 return Err(std::io::ErrorKind::AlreadyExists.into());
             }
+            self.read_failed = false;
             return Ok(());
         }
         if !force && self.checked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
@@ -284,21 +289,22 @@ impl DraftDisk {
         let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
             .open(self.dir.join("checkpoint.lock"))?;
         if lock.try_lock().is_err() { return Err(std::io::ErrorKind::WouldBlock.into()); }
-        if self.read(target)? != self.seen { return Err(std::io::ErrorKind::AlreadyExists.into()); }
+        if self.read(target)? != seen { return Err(std::io::ErrorKind::AlreadyExists.into()); }
         if has_visible_content(text) {
             let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
             temp.write_all(sanitize_draft(text).as_bytes())?;
             temp.flush()?;
             temp.persist(self.file(target)).map_err(|e| e.error)?;
-            self.seen = sanitize_draft(text).into_owned();
+            self.seen = Some(sanitize_draft(text).into_owned());
         } else {
             match std::fs::remove_file(self.file(target)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
-            self.seen.clear();
+            self.seen = Some(String::new());
         }
+        self.read_failed = false;
         Ok(())
     }
 }
@@ -759,7 +765,7 @@ impl Drafts {
         self.retire_chat_handoff();
         if let Some(disk) = self.disk.as_mut() {
             disk.read_failed = true;
-            disk.seen.clear();
+            disk.seen = None;
             disk.checked = None;
             self.checkpoint_problem = Some(DraftProblem::CheckpointUnavailable);
         }
@@ -836,7 +842,8 @@ impl Drafts {
         if let (Some(disk), Some(target)) = (self.disk.as_mut(), self.target) {
             let text = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
             match disk.checkpoint(target, text, force) {
-                Ok(()) if disk.seen == text || (!has_visible_content(text) && disk.seen.is_empty()) => {
+                Ok(()) if disk.seen.as_deref() == Some(text)
+                    || (!has_visible_content(text) && disk.seen.as_deref() == Some("")) => {
                     self.checkpoint_problem = None;
                 }
                 Ok(()) => {} // Throttled, not a successful new checkpoint.
@@ -857,7 +864,8 @@ impl Drafts {
     fn clear_waiting_for_checkpoint(&self, has_text: bool) -> bool {
         !has_text
             && self.target.is_some_and(|target| !self.retired_restore_targets.contains(&target))
-            && self.disk.as_ref().is_some_and(|disk| !disk.read_failed && has_visible_content(&disk.seen))
+            && self.disk.as_ref().and_then(|disk| disk.seen.as_deref())
+                .is_some_and(has_visible_content)
     }
 
     fn observe_composer_input(&mut self, ctx: &egui::Context, scope: ComposerScope) -> bool {
@@ -1119,7 +1127,7 @@ impl Drafts {
         let has_text = has_visible_content(current);
         let current_unsaved = has_text && (self.system_preedit
             || self.checkpoint_problem.is_some()
-            || self.disk.as_ref().is_none_or(|disk| disk.read_failed || disk.seen != current));
+            || self.disk.as_ref().is_none_or(|disk| disk.read_failed || disk.seen.as_deref() != Some(current)));
         current_unsaved || self.clear_waiting_for_checkpoint(has_text)
             || self.saved.iter().any(|(_, text, _, expected, problem, _)| {
                 if has_visible_content(text) {
@@ -1623,13 +1631,13 @@ impl Drafts {
         self.system_preedit = false;
         if !tried_clear { self.checkpoint(true); }
         let retain_clear = self.clear_waiting_for_checkpoint(has_text);
-        let prior_seen = self.disk.as_ref().filter(|disk| !disk.read_failed).map(|disk| disk.seen.clone());
+        let prior_seen = self.disk.as_ref().and_then(|disk| disk.seen.clone());
         let prior_problem = self.checkpoint_problem.take();
         let retired_destination = next.is_some_and(|target| self.retired_restore_targets.contains(&target));
         let recovered = next.and_then(|target| self.disk.as_mut().and_then(|disk| {
             if retired_destination {
                 disk.read_failed = true;
-                disk.seen.clear();
+                disk.seen = None;
                 disk.checked = None;
                 None
             } else { Some(disk.open(target)) }
@@ -1644,18 +1652,23 @@ impl Drafts {
             if let (Some(expected), Some(disk)) = (expected, self.disk.as_mut()) {
                 if !disk.read_failed && expected == text && !rejected && problem.is_none() {
                     // An unchanged parked copy must not replace another surface's edit.
-                    return Some((disk.seen.clone(), false, None, caret.filter(|_| disk.seen == text)));
+                    let observed = disk.seen.clone().unwrap_or_default();
+                    let caret = caret.filter(|_| observed == text);
+                    return Some((observed, false, None, caret));
                 }
-                if !disk.read_failed && disk.seen != expected {
+                if !disk.read_failed && disk.seen.as_deref() != Some(expected.as_str()) {
                     // Keep the divergent text, but preserve its original CAS
                     // expectation. Never overwrite the other window's draft.
-                    disk.seen = expected;
+                    disk.seen = Some(expected);
                     return Some((text, rejected, Some(DraftProblem::CheckpointConflict), caret));
                 }
-                disk.seen = expected;
+                disk.seen = Some(expected);
             } else if problem.is_some() {
                 // No readable old checkpoint can authorize an overwrite.
-                if let Some(disk) = self.disk.as_mut() { disk.read_failed = true; }
+                if let Some(disk) = self.disk.as_mut() {
+                    disk.read_failed = true;
+                    disk.seen = None;
+                }
             }
             Some((text, rejected, problem.or(load_problem), caret))
         }).unwrap_or_else(|| (recovered.unwrap_or_default(), false, load_problem, None));
@@ -3378,6 +3391,65 @@ mod tests {
         assert!(seed.read(room).unwrap().is_empty());
         assert_eq!(seed.read(same_room_number).unwrap(), "同名房间");
         assert_eq!(other_owner.read(room).unwrap(), "另一账号 👋");
+    }
+
+
+    #[test]
+    fn m48h_unreadable_reopen_keeps_parked_clear_until_readable_cas() {
+        let temp = tempfile::tempdir().unwrap();
+        let dm = Friend(3);
+        let room = Group(2, 3);
+        for (owner, changed) in [(11, false), (22, true)] {
+            let mut session = Drafts::default();
+            session.bind(owner);
+            let mut seed = DraftDisk::at(temp.path(), owner).unwrap();
+            seed.open(room);
+            seed.checkpoint(room, "old room e\u{301}", true).unwrap();
+            seed.open(dm);
+            seed.checkpoint(dm, "private to dm", true).unwrap();
+            session.disk = Some(DraftDisk::at(temp.path(), owner).unwrap());
+            assert!(session.try_select(Some(room)));
+            assert_eq!(session.text, "old room e\u{301}");
+
+            let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+                .open(seed.dir.join("checkpoint.lock")).unwrap();
+            lock.try_lock().unwrap();
+            session.text.clear();
+            session.cancel_confirmation();
+            session.render_connected(room, false);
+            assert!(session.try_select(Some(dm)));
+            assert_eq!(session.text, "private to dm");
+            drop(lock);
+
+            // Corrupt only this synthetic room checkpoint. The earlier readable
+            // value is still the sole witness of what the user actually cleared.
+            let room_path = seed.file(room);
+            std::fs::write(&room_path, [0xff]).unwrap();
+            assert!(session.try_select(Some(room)));
+            assert!(session.text.is_empty());
+            assert_eq!(session.draft_problem(room), Some(DraftProblem::CheckpointUnavailable));
+            assert!(session.exit_blocked(), "an unreadable reopen must not make a pending clear safe to exit");
+            assert_eq!(std::fs::read(&room_path).unwrap(), [0xff]);
+            assert!(session.try_select(Some(dm)));
+            assert_eq!(session.text, "private to dm");
+            assert!(session.exit_blocked(), "a second navigation must still park the pending clear");
+
+            let readable = if changed { "newer peer edit" } else { "old room e\u{301}" };
+            std::fs::write(&room_path, readable).unwrap();
+            assert!(session.try_select(Some(room)));
+            assert!(session.text.is_empty(), "a recovered checkpoint must not undo a local clear");
+            session.render_connected(room, true);
+            assert_eq!(seed.read(dm).unwrap(), "private to dm");
+            if changed {
+                assert_eq!(session.draft_problem(room), Some(DraftProblem::CheckpointConflict));
+                assert_eq!(seed.read(room).unwrap(), readable);
+                assert!(session.exit_blocked());
+            } else {
+                assert_eq!(session.draft_problem(room), None);
+                assert!(seed.read(room).unwrap().is_empty());
+                assert!(!session.exit_blocked());
+            }
+        }
     }
 
     #[test]

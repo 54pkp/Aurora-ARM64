@@ -1183,6 +1183,30 @@ struct TrayCursor {
     inventory_requested_at: Option<f64>,
 }
 
+impl TrayCursor {
+    fn matches_paint(&self, frame: u64, draft: Id, layout: (TrayLayout, f32),
+        tab: TrayTab, controls: &[(Id, Rect)],
+    ) -> bool {
+        self.frame.checked_add(1) == Some(frame) && self.layout == layout
+            && self.tab == tab && self.draft == draft && self.painted == controls
+    }
+}
+
+// A search/variant restoration already painted its final controls; fence its
+// own input and retire its old tap, but keep its current paint as a witness
+// for the next independent contact. Model changes whose final projection is
+// not on screen yet must instead discard both.
+fn finish_tray_input(
+    controls: &mut Vec<(Id, Rect)>, tap: &mut VisibleTap, retire_projection: bool, restored: bool,
+) {
+    if retire_projection {
+        controls.clear();
+    }
+    if retire_projection || restored {
+        *tap = VisibleTap::default();
+    }
+}
+
 fn current_tray_cursor(
     cached: Option<TrayCursor>, scope: Id, frame: u64, active: bool,
 ) -> Option<TrayCursor> {
@@ -1998,8 +2022,7 @@ pub(super) fn draw_tray(
         bp.focus.redirect_direction(id);
         if page_target == Some(id) { bp.preferred = Some(id); }
     }
-    let stable = prior.as_ref().filter(|p| p.frame.checked_add(1) == Some(frame)
-        && p.layout == (layout, s) && p.tab == tab && p.draft == draft && p.painted == controls);
+    let stable = prior.as_ref().filter(|p| p.matches_paint(frame, draft, (layout, s), tab, &controls));
     // A width/height/scale change or a vanished Clear button must not let
     // the global geometry fallback walk from this open tray to the composer.
     // This is restoration only; the old press/tap cannot act on the new row.
@@ -2242,10 +2265,9 @@ pub(super) fn draw_tray(
     {
         bp.drafts.emoticon_search.remember_token(id);
     }
-    if picked.is_some() || back_chosen || !can_input || restored || changed_tab || favorite_changed || open_search || clear_search {
-        controls.clear();
-        tap = VisibleTap::default();
-    }
+    let retire_projection = picked.is_some() || back_chosen || !can_input
+        || changed_tab || favorite_changed || open_search || clear_search;
+    finish_tray_input(&mut controls, &mut tap, retire_projection, restored);
     if first_pass && back_chosen {
         bp.drafts.back_from_emoticon_variants(target, bp.page_focus_epoch);
         bp.focus.retire_drawer_pointer_for_repaint();
@@ -3320,6 +3342,81 @@ mod tests {
     fn fixture_tray_layout() -> (TrayLayout, f32) {
         let bounds = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 340.0));
         (tray_layout(bounds, 1.0).unwrap(), 1.0)
+    }
+
+
+    #[test]
+    fn m48h_tray_restoration_preserves_fresh_contact_without_rearming_old_one() {
+        use egui::{Event, RawInput, TouchPhase::*};
+
+        for (scale, tab, replaced) in [
+            (1.0, TrayTab::All, false),
+            (1.5, TrayTab::Recent, false),
+            (1.5, TrayTab::Favorites, true),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            let mut textures = FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 340.0));
+            let layout = (tray_layout(screen, scale).unwrap(), scale);
+            let scope = Id::new("m48h-restore-tray");
+            let item = PickerItem::Emoticon { name: "fixture-restored".into() };
+            let id = cell_id(scope, tab, &item);
+            let rect = Rect::from_min_size(pos2(22.0, 163.0), vec2(56.0, 48.0) * scale);
+            let controls = vec![(id, rect)];
+            let draft = tray_projection_stamp(Id::new("full-filter-result"), std::slice::from_ref(&item));
+            let at = rect.center();
+            let contact = |serial, phase| Event::Touch {
+                device_id: egui::TouchDeviceId(41), id: egui::TouchId(serial), phase, pos: at, force: None,
+            };
+            let mut prior: Option<TrayCursor> = None;
+            let mut accepted = Vec::new();
+
+            // This replay starts at the real draw_tray receipt boundary,
+            // with an old captured contact retired by the restoration paint.
+            // The first new contact starts on the immediately following pass.
+            for (step, events) in [
+                (0, vec![]),
+                (1, vec![contact(18, Start)]),
+                (2, vec![contact(18, End)]),
+                (3, vec![contact(17, End)]),
+            ] {
+                let mut output = ctx.run_ui(RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    assert!(popup_fully_visible(rect, ui.clip_rect()));
+                    let response = ui.interact(rect, id, egui::Sense::click());
+                    assert!(response.enabled());
+                    let mut painted = controls.clone();
+                    let stable = prior.as_ref().filter(|p| p.matches_paint(frame, draft, layout, tab, &controls));
+                    let mut tap = prior.as_ref().map_or_else(VisibleTap::default, |p| p.tap);
+                    let restored = step == 0;
+                    if restored {
+                        tap.armed = Some((id, rect, TapSource::Touch(egui::TouchDeviceId(41), egui::TouchId(17))));
+                    }
+                    let released = if !restored && stable.is_some() {
+                        tap.tray_gesture(ui, &controls, PopupTouch::Tap, |_, _| false).released
+                    } else { None };
+                    let native = ui.input(|input| native_popup_release(released, &input.raw.events));
+                    if let Some(target) = native {
+                        assert!(exact_cell(prior.as_ref(), frame, draft, target, rect));
+                        assert_eq!(chosen_cell(Some(target), id, true, true), (true, true));
+                        accepted.push(target);
+                    }
+                    finish_tray_input(&mut painted, &mut tap, (restored && replaced) || native.is_some(), restored);
+                    if restored {
+                        assert_eq!(tap, VisibleTap::default(), "restore must retire the older contact");
+                    }
+                    prior = Some(TrayCursor { scope, frame, layout, tab, item: Some(item.clone()),
+                        selection: TrayAnchors::default(), focus: Some(id), painted, draft, tap,
+                        inventory_requested_at: None });
+                });
+                textures.finish(&mut output);
+            }
+            let expected = if replaced { vec![] } else { vec![id] };
+            assert_eq!(accepted, expected, "{scale} {tab:?}: restored tray must admit the first fresh tap once");
+        }
     }
 
     #[test]

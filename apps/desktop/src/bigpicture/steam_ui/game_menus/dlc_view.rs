@@ -255,23 +255,16 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
     owner:Option<model::SteamId>,loaded:bool,rows:&[(AppId,String)],sizes:&[Option<u64>],
     review:bool,clear:bool,rows_actionable:bool,transient_lock:bool,
     clip:Rect,left:f32,y:&mut f32,width:f32,s:f32)->Projection{
-    if f.stick_scroll != 0.0 {
-        // Stick scroll is carried by Frame, not by egui input. It owns the
-        // viewport even if the currently filtered DLC list has no rows.
-        let h = handle(ui.ctx());
-        let mut view = h.lock().unwrap_or_else(|e| e.into_inner());
-        view.painted_order = None;
-        view.empty_return = None;
-    }
     draw_inner(bp,ui,f.app.state.launch_epoch,&f.t,f.now,i18n::language(),app,
-        owner,loaded,rows,sizes,review,clear,rows_actionable,transient_lock,clip,left,y,width,s)
+        owner,loaded,rows,sizes,review,clear,rows_actionable,transient_lock,clip,left,y,width,s,
+        f.stick_scroll != 0.0)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Theme,now:f64,
     lang:i18n::Lang,app:AppId,owner:Option<model::SteamId>,loaded:bool,rows:&[(AppId,String)],
     sizes:&[Option<u64>],review:bool,clear:bool,rows_actionable:bool,transient_lock:bool,
-    clip:Rect,left:f32,y:&mut f32,width:f32,s:f32)->Projection{
+    clip:Rect,left:f32,y:&mut f32,width:f32,s:f32,stick_scrolling:bool)->Projection{
     let ctx=ui.ctx().clone();let frame=ctx.cumulative_frame_nr();
     let scope=binding(bp,owner,launch_epoch);
     let h=handle(&ctx);let mut guard=h.lock().unwrap_or_else(|e|e.into_inner());
@@ -295,6 +288,13 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
         v.empty_return = None;
     }
     v.drawn_frame = Some(frame);
+    if stick_scrolling {
+        // Frame stick scroll owns the viewport, including while the filtered
+        // catalog is empty or an installation refresh has parked the child.
+        v.painted_order = None;
+        v.empty_return = None;
+        v.suspended_child = None;
+    }
     let mut blocked=private_beta_input_fenced(&ctx);
     let mut reanchor=false;
     let mut sort_activated=false;
@@ -501,7 +501,7 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
             && !bp.pin_modal_open() && !bp.is_lock_screen_active()
             && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open() && bp.active;
         if !loaded || !rows_actionable || review || blocked || !exposed
-            || v.editor.is_some() || contact_or_navigation || reanchor
+            || v.editor.is_some() || contact_or_navigation || stick_scrolling || reanchor
             || (controls_visible && !clear)
         {
             v.empty_return = None;
@@ -537,7 +537,7 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
             v.suspended_child = None;
             next_focus = Some(anchor_target.map(|child| dlc_payload_row_id(app, child)).unwrap_or(field));
         } else {
-            v.suspended_child = transient_lock.then_some(anchor_target).flatten();
+            v.suspended_child = (transient_lock && !stick_scrolling).then_some(anchor_target).flatten();
             next_focus = Some(field);
         }
     } else if !stable {
@@ -553,7 +553,7 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
             // Only a known, still-present child behind a temporary busy gate
             // can be restored. Removal, an unverified copy, and complete loss
             // of the catalog go to a real control or the tab.
-            v.suspended_child = transient_lock.then_some(visible_child).flatten();
+            v.suspended_child = (transient_lock && !stick_scrolling).then_some(visible_child).flatten();
             next_focus = Some(if controls_visible { field } else { GamePropertiesTab::Dlc.id() });
         }
     } else if let Some(child) = v.suspended_child {
@@ -831,7 +831,7 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
         bp.sync_skin_with_ctx(&ctx);
         bp.open(Page::GameManage(parent),0.0);
-        let tick_full=|app:&mut crate::app::SteamApp,bp:&mut BigPicture,scale:f32,focused:bool,accept:bool,back:bool,events:Vec<egui::Event>|{
+        let tick_full=|app:&mut crate::app::SteamApp,bp:&mut BigPicture,scale:f32,focused:bool,accept:bool,back:bool,events:Vec<egui::Event>,stick_scroll:f32|{
             let now=1.0+ctx.cumulative_frame_nr() as f64/60.0;
             let mut raw=egui::RawInput{screen_rect:Some(screen),time:Some(now),focused,events,..Default::default()};
             let vp=raw.viewports.entry(egui::ViewportId::ROOT).or_default();
@@ -845,7 +845,7 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
                 bp.focus.begin(ui,None,accept&&!editing&&!back);
                 let mut actions=Vec::new();
                 let mut f=Frame{app:&mut *app,actions:&mut actions,t:ui::Theme::default(),s:scale,view,pad:24.0,now,
-                    x:false,y:false,lb:false,rb:false,lt:false,rt:false,start:false,stick_scroll:0.0};
+                    x:false,y:false,lb:false,rb:false,lt:false,rt:false,start:false,stick_scroll};
                 manage::page(bp,ui,&mut f,view.top(),parent);
                 let preferred=bp.preferred.unwrap_or(GamePropertiesTab::Dlc.id());
                 bp.focus.end(&[preferred],preferred);
@@ -854,7 +854,7 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
             textures.borrow_mut().finish(&mut out);
         };
         let tick=|app:&mut crate::app::SteamApp,bp:&mut BigPicture,accept:bool,back:bool,events:Vec<egui::Event>|{
-            tick_full(app,bp,base_scale,true,accept,back,events);
+            tick_full(app,bp,base_scale,true,accept,back,events,0.0);
         };
         tick(app,&mut bp,false,false,vec![]);
         bp.manage.property_tab=GamePropertiesTab::Dlc;
@@ -935,7 +935,7 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         tick(app,&mut bp,false,false,vec![]);
         assert_eq!(bp.focus.current,Some(field));
         assert_eq!(handle(&ctx).lock().unwrap().anchor,Some(deep),"OSK frames must not overwrite anchor with first row");
-        tick_full(app,&mut bp,base_scale,false,true,false,vec![egui::Event::Text("!".into()),enter_key(true),egui::Event::WindowFocused(false)]);
+        tick_full(app,&mut bp,base_scale,false,true,false,vec![egui::Event::Text("!".into()),enter_key(true),egui::Event::WindowFocused(false)],0.0);
         assert!(handle(&ctx).lock().unwrap().editor.is_none(),"focus loss cancels OSK");
         assert!(handle(&ctx).lock().unwrap().query.is_empty(),"focus loss discards unpublished draft");
         assert_eq!(bp.focus.current,Some(field),"focus loss keeps Search opener");
@@ -981,20 +981,20 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         tick(app,&mut bp,false,false,vec![]);tick(app,&mut bp,true,false,vec![]);
         tick(app,&mut bp,false,false,vec![egui::Event::Text(deep.to_string())]);
         assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,deep.to_string());
-        tick_full(app,&mut bp,other_scale,true,false,false,vec![egui::Event::Text("9".into()),enter_key(true)]);
+        tick_full(app,&mut bp,other_scale,true,false,false,vec![egui::Event::Text("9".into()),enter_key(true)],0.0);
         assert!(handle(&ctx).lock().unwrap().editor.is_some(),"scale change keeps OSK open while disarming reflow frame");
         assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,deep.to_string());
         assert!(handle(&ctx).lock().unwrap().query.is_empty());
         assert_eq!(handle(&ctx).lock().unwrap().anchor,Some(deep));
-        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_key(true)]);
+        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_key(true)],0.0);
         assert!(handle(&ctx).lock().unwrap().editor.is_some(),"held Enter auto-repeat must not submit after reflow");
         assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,deep.to_string());
         assert!(handle(&ctx).lock().unwrap().query.is_empty());
-        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_key(false)]);
+        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_key(false)],0.0);
         assert!(handle(&ctx).lock().unwrap().editor.is_some(),"Enter release alone must not submit");
         assert!(handle(&ctx).lock().unwrap().query.is_empty());
-        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_key(true)]);
-        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_key(false)]);
+        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_key(true)],0.0);
+        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_key(false)],0.0);
         assert_eq!(handle(&ctx).lock().unwrap().query,deep.to_string());
         assert_eq!(bp.focus.current,Some(deep_row));
         assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
@@ -1027,6 +1027,36 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         assert_eq!(bp.focus.current,Some(deep_row),"neutral frame after download restores anchored DLC row");
         assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
         assert!(bp.manage.dlc_plan.is_none());
+        // A manual scroll owns the filtered viewport. It must cancel not
+        // only the current unlock-frame return, but any deferred neutral
+        // return; it may not destroy the exact child used by explicit Clear.
+        for scroll_frame in 0..3 {
+            app.state.downloads.get_mut(&parent).unwrap().phase=DownloadPhase::Downloading;
+            tick_full(app,&mut bp,base_scale,true,false,false,vec![],
+                if scroll_frame==0 { -1.0 } else { 0.0 });
+            assert_eq!(bp.focus.current,Some(field));
+            assert_eq!(handle(&ctx).lock().unwrap().suspended_child,
+                if scroll_frame==0 { None } else { Some(deep) });
+            tick_full(app,&mut bp,base_scale,true,false,false,vec![],
+                if scroll_frame==1 { -1.0 } else { 0.0 });
+            app.state.downloads.get_mut(&parent).unwrap().phase=DownloadPhase::Done;
+            tick_full(app,&mut bp,base_scale,true,false,false,vec![],
+                if scroll_frame==2 { -1.0 } else { 0.0 });
+            tick(app,&mut bp,false,false,vec![]);
+            assert_eq!(bp.focus.current,Some(field),"manual scroll must win over download focus restoration");
+            {
+                let h=handle(&ctx);
+                let v=h.lock().unwrap();
+                assert_eq!(v.suspended_child,None);
+                assert_eq!(v.anchor,Some(deep));
+                assert_eq!(v.query,deep.to_string());
+            }
+            assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
+            assert!(bp.manage.dlc_plan.is_none());
+            // Re-select exactly this child to exercise the next transition.
+            bp.focus.current=Some(deep_row);
+            tick(app,&mut bp,false,false,vec![]);
+        }
         app.state.downloads.remove(&parent);
         if let Some(prev)=old_download{app.state.downloads.insert(parent,prev);}
         bp.focus.current=Some(clear);
@@ -1041,9 +1071,9 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         tick(app,&mut bp,false,false,vec![]);
         assert_eq!(handle(&ctx).lock().unwrap().focused_child,Some(child));
         bp.focus.current=Some(chrome::top_search_id());
-        tick_full(app,&mut bp,base_scale,false,false,false,vec![]);
+        tick_full(app,&mut bp,base_scale,false,false,false,vec![],0.0);
         let removed = app.state.apps.as_mut().unwrap().remove(&child).unwrap();
-        tick_full(app,&mut bp,base_scale,false,false,false,vec![]);
+        tick_full(app,&mut bp,base_scale,false,false,false,vec![],0.0);
         assert_eq!(handle(&ctx).lock().unwrap().focused_child,Some(child));
         bp.focus.current=Some(old_row);
         tick(app,&mut bp,true,false,vec![]);
@@ -1128,7 +1158,7 @@ mod tests{
                 let clear = controls_measured(ui.painter(), 24.0, y, 910.0, lang, scale).clear;
                 let projected = draw_inner(bp, ui, 1, &ui::Theme::default(), now, lang, app,
                     Some(7), true, rows, &[], false, true, true, false,
-                    clip, 24.0, &mut y, 910.0, scale);
+                    clip, 24.0, &mut y, 910.0, scale, false);
                 let mut rect = None;
                 let mut toggled = false;
                 if let Some((_, title)) = projected.indices.iter().filter_map(|&i| rows.get(i))
@@ -1220,7 +1250,7 @@ mod tests{
                         bp.focus.begin(ui,None,activate);
                         let mut y=30.0;
                         let result=draw_inner(&mut bp,ui,2,&ui::Theme::default(),now,lang,app,Some(7),
-                            true,&rows,&sizes,false,true,actionable,locked,screen,20.0,&mut y,1000.0,scale);
+                            true,&rows,&sizes,false,true,actionable,locked,screen,20.0,&mut y,1000.0,scale, false);
                         projection_blocked=result.blocked;
                         bp.focus.end(&[sort_id],sort_id);
                     });
@@ -1322,7 +1352,7 @@ mod tests{
                         let projection = draw_inner(&mut bp, ui, 2, &ui::Theme::default(),
                             frame as f64 / 60.0, i18n::Lang::English, parent, Some(7),
                             !rows.is_empty() || loaded, rows, &sizes, false, true,
-                            !rows.is_empty() || loaded, false, clip, 80.0, &mut y, 820.0, scale);
+                            !rows.is_empty() || loaded, false, clip, 80.0, &mut y, 820.0, scale, false);
                         let witness = if frame == 0 { copy } else { returned_copy };
                         let reflow = take_passive_reflow(ui.ctx(), &bp, parent,
                             Some(witness), rows, &projection.indices);
@@ -1505,7 +1535,7 @@ mod tests{
                             bp,ui,1,&ui::Theme::default(),now,lang,
                             42,Some(7),true,&rows,&sizes,
                             false,true,true,false,
-                            screen,24.0,&mut y,860.0,scale,
+                            screen,24.0,&mut y,860.0,scale, false,
                         );
                         let pref=bp.preferred.unwrap_or(GamePropertiesTab::Dlc.id());
                         bp.focus.end(&[pref],pref);
@@ -1681,7 +1711,7 @@ mod tests{
                         let mut y = 80.0;
                         let _ = draw_inner(bp, ui, 1, &ui::Theme::default(), now,
                             i18n::Lang::SimplifiedChinese, app, Some(7), true, &rows, &sizes,
-                            false, true, true, false, screen, 24.0, &mut y, 860.0, scale);
+                            false, true, true, false, screen, 24.0, &mut y, 860.0, scale, false);
                         let preferred = bp.preferred.unwrap_or(GamePropertiesTab::Dlc.id());
                         bp.focus.end(&[preferred], preferred);
                     });
@@ -1791,7 +1821,7 @@ mod tests{
                     bp,ui,1,&ui::Theme::default(),now,i18n::Lang::English,
                     42,Some(7),true,&rows,&sizes,
                     false,true,true,false,
-                    screen,24.0,&mut y,860.0,1.0,
+                    screen,24.0,&mut y,860.0,1.0, false,
                 );
                 blocked=proj.blocked;
                 assert_eq!(proj.indices.len(),500);

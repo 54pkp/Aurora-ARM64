@@ -790,20 +790,24 @@ impl Profile {
         }
         let Some(d) = self.edit.draft.as_mut() else { return };
         section_title(ui, t, t!("About"), t!("Set your profile name and details. Providing additional information like your real name can help friends find you on the Steam Community."));
-        let field = |ui: &mut Ui, label: &str, note: &str, value: &mut String, hint: &str| {
+        // A readback failure inserts Retry above these fields. Keep caret,
+        // undo and focus attached to the same field within this edit visit.
+        let field = |ui: &mut Ui, key: &str, label: &str, note: &str, value: &mut String, hint: &str| {
             ui.label(w::text_semibold(label, 13.0, t.text_dim));
             if !note.is_empty() {
                 ui.add(egui::Label::new(w::text(note, 12.0, t.text_faint)).wrap());
             }
-            ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(ui.available_width().min(520.0)).margin(vec2(10.0, 8.0))).with_edit_menu();
+            let id = ui.make_persistent_id(("profile-general", key));
+            ui.add(egui::TextEdit::singleline(value).id(id).hint_text(hint).desired_width(ui.available_width().min(520.0)).margin(vec2(10.0, 8.0))).with_edit_menu();
             ui.add_space(10.0);
         };
-        field(ui, &format!("{} *", t!("Profile name")), t!("The name everyone sees on your profile and in chat."), &mut d.persona_name, "");
-        field(ui, t!("Real name"), "", &mut d.real_name, t!("Optional"));
+        field(ui, "persona-name", &format!("{} *", t!("Profile name")), t!("The name everyone sees on your profile and in chat."), &mut d.persona_name, "");
+        field(ui, "real-name", t!("Real name"), "", &mut d.real_name, t!("Optional"));
         ui.label(w::text_semibold(t!("Custom URL"), 13.0, t.text_dim));
+        let url_id = ui.make_persistent_id(("profile-general", "custom-url"));
         ui.horizontal_wrapped(|ui| {
             ui.label(w::text("steamcommunity.com/id/", 13.0, t.text_faint));
-            ui.add(egui::TextEdit::singleline(&mut d.custom_url).desired_width(240.0).margin(vec2(10.0, 8.0))).with_edit_menu();
+            ui.add(egui::TextEdit::singleline(&mut d.custom_url).id(url_id).desired_width(240.0).margin(vec2(10.0, 8.0))).with_edit_menu();
         });
         let slug = d.custom_url.trim();
         if !slug.is_empty() {
@@ -853,6 +857,7 @@ impl Profile {
 
         section_title(ui, t, t!("Summary"), t!("A few words about you, shown under your name."));
         let summary_w = ui.available_width();
+        let summary_id = ui.make_persistent_id(("profile-general", "summary"));
         egui::Frame::new()
             .fill(t.raised)
             .stroke(Stroke::new(1.0, t.border))
@@ -862,6 +867,7 @@ impl Profile {
                 egui::ScrollArea::vertical().id_salt("profile-edit-summary").max_height(190.0).auto_shrink([false, true]).show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut d.summary)
+                            .id(summary_id)
                             .desired_rows(5)
                             .desired_width(summary_w)
                             .frame(egui::Frame::NONE)
@@ -1994,13 +2000,38 @@ mod tests {
             profile.edit_event(&client::Event::GeneralProfileSaved{ticket,values:values.clone(),outcome:GeneralOutcome::Accepted},&mut cx);
             let sent=capture();assert_eq!(sent.len(),1);
             let Command::ReadGeneralProfile{attempt,..}=sent[0] else{panic!()};
+            // A pending read must not steal focus from someone continuing to edit.
+            let labels=render(&mut profile,&mut cx,vec![]);
+            let name=locate(&labels," Edited ").expect("visible draft name");
+            render(&mut profile,&mut cx,click(name,true));render(&mut profile,&mut cx,click(name,false));
+            let focused=ctx.memory(|m| m.focused()).expect("draft name focused");
+            profile.edit.draft.as_mut().unwrap().theme = "independent draft".into();
             profile.edit_event(&client::Event::GeneralProfileRead{write:ticket,attempt,result:Err("fixture offline".into())},&mut cx);
             let labels=render(&mut profile,&mut cx,vec![]);
             assert!(locate(&labels,t!("Save")).is_none());
+            assert_eq!(ctx.memory(|m|m.focused()),Some(focused),"read failure must preserve text focus");
+            assert_eq!(profile.edit.base.as_ref().unwrap().persona_name,"Original");
+            assert_eq!(profile.edit.draft.as_ref().unwrap().persona_name," Edited ");
+            render(&mut profile,&mut cx,vec![egui::Event::Text("_more_".into())]);
+            assert!(profile.edit.draft.as_ref().unwrap().persona_name.contains("_more_"),"typing still edits name");
+            assert_eq!(profile.edit.draft.as_ref().unwrap().real_name,"");
             let retry=locate(&labels,t!("Retry")).expect("read-only retry beside existing draft");
             render(&mut profile,&mut cx,click(retry,true));render(&mut profile,&mut cx,click(retry,false));
             let sent=capture();assert!(matches!(&sent[..],[Command::ReadGeneralProfile{write,..}] if *write==ticket));
-            assert_eq!(profile.edit.draft.as_ref().unwrap().persona_name," Edited ");
+            let Command::ReadGeneralProfile{attempt:retry_attempt,..}=sent[0] else{unreachable!()};
+            let mut canonical=values;
+            canonical.name="Canonical".into();
+            profile.edit_event(&client::Event::GeneralProfileRead{write:ticket,attempt:retry_attempt,result:Ok(canonical)},&mut cx);
+            assert_eq!(profile.edit.base.as_ref().unwrap().persona_name,"Canonical");
+            assert!(profile.edit.draft.as_ref().unwrap().persona_name.contains("_more_"),"new delta survives readback");
+            capture(); // The successful read can refresh the profile preview.
+            render(&mut profile,&mut cx,vec![]);
+            let labels=render(&mut profile,&mut cx,vec![]);
+            let cancel=locate(&labels,t!("Cancel")).expect("Cancel after verified read");
+            render(&mut profile,&mut cx,click(cancel,true));render(&mut profile,&mut cx,click(cancel,false));
+            let draft=profile.edit.draft.as_ref().unwrap();
+            assert_eq!((&*draft.persona_name,&*draft.theme),("Canonical","independent draft"));
+            assert!(!capture().iter().any(|c|matches!(c,Command::SaveGeneralProfile{..}|Command::SaveProfileInfo(..))));
         }
         println!("M30U-general-buttons");
     }

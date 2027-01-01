@@ -413,6 +413,7 @@ impl AudioDockOrigin {
         let a = self.profile.active_plan();
         let b = other.profile.active_plan();
         self.revision == other.revision && self.generation == other.generation
+            && self.profile.active_profile_owner() == other.profile.active_profile_owner()
             && a.mode_state == b.mode_state && a.connector_id == b.connector_id
             && a.audio_sink == b.audio_sink
     }
@@ -440,7 +441,7 @@ fn audio_dock_store() -> Option<dock_profile::DockStateMachine> {
     let typed: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     // Do not rewrite a store with a managed display transaction journal,
     // even if the native guardian has already stopped previewing.
-    if typed.get("pending_mode_save").is_some_and(|pending| !pending.is_null()) { return None; }
+    if ["pending_mode_save", "pending_scale_save"].iter().any(|key| typed.get(*key).is_some_and(|pending| !pending.is_null())) { return None; }
     serde_json::from_value(typed).ok()
 }
 
@@ -473,7 +474,7 @@ fn audio_dock_reconcile(profile: &mut dock_profile::DockStateMachine) -> Option<
     }
     let guard = output_mode::snapshot();
     if external.is_empty() && panel && guard.generation == 0 {
-        profile.reconcile_hotplug(&[]);
+        profile.select_owned_handheld();
         return Some(0);
     }
     if external.len() != 1 || guard.generation == 0 || !external.contains(&guard.connector)
@@ -481,11 +482,11 @@ fn audio_dock_reconcile(profile: &mut dock_profile::DockStateMachine) -> Option<
         || guard.remaining_ms != 0 { return None; }
     let mode = guard.current?;
     let rounded = dock_profile::DisplayMode::new(mode.width, mode.height, mode.mhz.checked_add(500)? / 1000);
-    let probes = [dock_profile::ExternalDisplayProbe {
+    let probe = dock_profile::ExternalDisplayProbe {
         connector_id: guard.connector.clone(), connected: true, mode: Some(rounded), hdr_active: false,
-    }];
-    profile.reconcile_hotplug(&probes);
-    (profile.active_plan().connector_id == guard.connector).then_some(guard.generation)
+    };
+    let owner = output_mode::profile_owner(&guard)?;
+    profile.select_owned_profile(&probe, &owner, rounded).then_some(guard.generation)
 }
 
 fn capture_audio_dock(revision: u64) -> Option<AudioDockOrigin> {
@@ -556,6 +557,26 @@ fn persist_confirmed_audio_sink(bp: &mut BigPicture, sink: String, origin: Optio
         bp.settings.dock_revision = bp.settings.dock_revision.wrapping_add(1);
     }
     saved
+}
+
+// Exercise the same audio candidate transaction without touching a device.
+#[cfg(test)]
+#[test]
+fn m48b_audio_candidate_is_bound_to_the_verified_owner_not_the_port_label() {
+    let probe = dock_profile::ExternalDisplayProbe {
+        connector_id: "DP-1".into(), connected: true,
+        mode: Some(dock_profile::DisplayMode::EXTERNAL_1080P_60), hdr_active: false,
+    };
+    let mut a = dock_profile::DockStateMachine::with_defaults();
+    let mut b = a.clone();
+    assert!(a.select_owned_profile(&probe, &"a".repeat(64), probe.mode.unwrap()));
+    assert!(b.select_owned_profile(&probe, &"b".repeat(64), probe.mode.unwrap()));
+    let origin = AudioDockOrigin { revision: 2, generation: 9, profile: a };
+    let replacement = AudioDockOrigin { revision: 2, generation: 9, profile: b };
+    assert!(audio_dock_save_candidate(&origin,&replacement,"synthetic-sink").is_none());
+    let same = audio_dock_save_candidate(&origin,&origin,"synthetic-sink").unwrap();
+    assert_eq!(same.active_plan().audio_sink,"synthetic-sink");
+    assert_eq!(same.active_profile_owner(),origin.profile.active_profile_owner());
 }
 
 fn audio_save_feedback(saved: std::io::Result<()>) -> AudioFeedback {

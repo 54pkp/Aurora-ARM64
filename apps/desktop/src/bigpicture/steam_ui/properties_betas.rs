@@ -1830,6 +1830,14 @@
         }
     }
 
+    // Presence in the focus graph is independent of the fresh-input fence.
+    // Use the same opener for return focus and for the actual painted action.
+    fn beta_review_opener(switch: Option<Id>, live_signature: Option<Id>,
+        review_available: bool) -> Option<(Id, Id)>
+    {
+        switch.zip(live_signature).filter(|_| review_available)
+    }
+
     fn beta_focus_return(receipt: Option<PublicBetaReview>, live_switch: Option<(Id, Id)>,
         selected: Option<Id>, rail: Id) -> Id
     {
@@ -1872,6 +1880,50 @@
         assert!(!redrawn.accepts_new_input(22, first));
         assert_eq!(beta_focus_return(Some(redrawn), Some((opened.opener, scope)),
             None, Id::new("fixture-rail")), opened.opener); // Reflow did not replace its opener.
+    }
+
+    #[cfg(test)]
+    fn w53_m48h_beta_back_restores_live_opener_on_fenced_repaint() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let opener = Id::unique("fixture-m48h-switch");
+        let branch = Id::unique("fixture-m48h-current-branch");
+        let rail = Id::unique("fixture-m48h-betas-tab");
+        let scope = Id::unique("fixture-m48h-catalog-and-owner");
+        let receipt = PublicBetaReview { signature: scope, opened_frame: 7, opener,
+            presented_frame: 8, presentation: scope };
+
+        // Physical Back has already closed the review. Its first body paint
+        // may recreate the private section, consuming input for that frame.
+        // The same public action is nevertheless still present and must win
+        // over the rail. No native branch selection or check is attempted.
+        let mut observed = None;
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO, egui::vec2(480.0, 240.0))), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            let current = beta_review_opener(Some(opener), Some(scope), true);
+            let back = beta_focus_return(Some(receipt), current, None, rail);
+            ui.ctx().memory_mut(|memory| memory.request_focus(back));
+            let rect = egui::Rect::from_min_size(egui::pos2(20.0, 72.0), egui::vec2(128.0, 44.0));
+            let click = ui.interact(rect, opener, egui::Sense::click());
+            observed = Some((back, click.has_focus(), click.clicked()));
+        });
+        textures.finish(&mut output);
+        assert_eq!(observed, Some((opener, true, false)),
+            "do not lose the exact painted opener during the input fence");
+        assert!(!public_beta_can_send(true, true, false, false), "the fenced input cannot submit");
+        assert!(!public_beta_can_send(true, true, true, true), "Cancel always wins");
+
+        // A different release or owner cannot adopt the old review's focus.
+        let refreshed = beta_review_opener(Some(opener), Some(scope.with("refreshed-release")), true);
+        assert_eq!(beta_focus_return(Some(receipt), refreshed, Some(branch), rail), branch);
+        let other_owner = beta_review_opener(Some(opener), Some(scope.with("other-owner")), true);
+        assert_eq!(beta_focus_return(Some(receipt), other_owner, None, rail), rail);
+        let offline = beta_review_opener(Some(opener), None, true);
+        let private_busy = beta_review_opener(Some(opener), Some(scope), false);
+        for blocked in [offline, private_busy] {
+            assert_eq!(beta_focus_return(Some(receipt), blocked, None, rail), rail);
+        }
     }
 
     // Match the platform of Library's real preference and install-plan handlers.
@@ -3772,7 +3824,9 @@
     };
     let candidate = switch_id.map(|_| current_review(bp));
     let live = candidate.as_ref().and_then(|c| c.as_ref().ok());
-    let ready_switch = switch_id.filter(|_| live.is_some() && public_switch_allowed);
+    let live_opener = beta_review_opener(switch_id, live.map(|(_, signature)| *signature),
+        public_review_available);
+    let ready_switch = live_opener.map(|(id, _)| id);
     let presentation_scope = live_owner.filter(|_| has_manage_snapshot && online && visibility_ok
         && !defer_copy && !blocked_by_game && !snap.dlc_pending && bp.manage.dlc_plan.is_none()
         && !bp.in_game() && !f.app.demo && !exiting)
@@ -3792,9 +3846,7 @@
     let same_branch = visible_branches.iter().find(|branch| branch.name == chosen && pick_signature(branch).is_some())
         .map(|branch| beta_branch_id(id, &branch.name));
     let cancel_id = Id::unique(("bp-manage-beta-cancel", id));
-    let focus_return = beta_focus_return(receipt,
-        ready_switch.zip(live.map(|(_, signature)| *signature)),
-        same_branch, GamePropertiesTab::Betas.id());
+    let focus_return = beta_focus_return(receipt, live_opener, same_branch, GamePropertiesTab::Betas.id());
     let frozen = bp.manage.beta_preview.clone();
     let reviewing = frozen.is_some();
     let review_current = frozen.as_ref().is_some_and(|preview| {
@@ -4192,12 +4244,12 @@
             let layout = beta_action_layout(ui.painter(), pos2(left, y), width.min(280.0 * s),
                 s, action_label, icons::DOWNLOAD, true);
             let rect = layout.rect;
-            if let Some((_, scope)) = live.filter(|_|!editor_open && private.as_ref().is_none_or(|v|v.pending.is_none())) {
+            if let Some((_, scope)) = live_opener {
                 beta_restore_focus(&mut pending_focus, switch, &mut bp.preferred, &mut bp.focus);
                 let can_open = !no_reuse && !picked && public_switch_allowed
                     && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
                 beta_reveal_changed_placement(ui, &mut bp.focus, switch, rect, clip,
-                    Some(*scope), scroll_pos, scrolling, can_open);
+                    Some(scope), scroll_pos, scrolling, can_open);
                 beta_reveal_clipped_press(ui,&mut bp.focus,switch,rect,clip,can_open);
                 let activated = beta_guarded_public_row(
                     ui, &mut bp.focus, switch, rect, clip,

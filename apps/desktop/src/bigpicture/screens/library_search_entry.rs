@@ -2862,6 +2862,97 @@ mod card_activation_tests {
     }
 
     #[test]
+    fn m48h_search_fast_rewrite_across_five_tabs_keeps_the_current_back_anchor() {
+        use std::{cell::RefCell, rc::Rc};
+        type Receiver = Rc<RefCell<Option<Projection<Vec<AppId>>>>>;
+
+        fn poll(visit: &mut Visit, owner: &Owner, query: &str, edit: u64, submitted: &str,
+                receiver: &mut Receiver) -> bool {
+            let Some(fresh) = visit.store_poll(owner, (4, 5), query, edit, submitted, false)
+            else { return false; };
+            if fresh {
+                *receiver = Receiver::default();
+            }
+            let result = receiver.borrow();
+            let (result, count) = match result.as_ref() {
+                Some(result @ Projection::Ready(ids)) => (result, Some(ids.len())),
+                Some(result @ Projection::Empty) => (result, Some(0)),
+                _ => (&Projection::Loading, None),
+            };
+            visit.update_store_response(true, result, count);
+            true
+        }
+
+        let owner = Owner {
+            account: 42, language: "english", country: Some("US".into()),
+            online: true, demo: false, store_allowed: true,
+        };
+        let a = "station flight";
+        let b = "station beta flight";
+        let tabs = SearchTab::visible(a, 0);
+        let mut tab = SearchTab::All;
+        let mut visit = Visit::default();
+        let mut receiver = Receiver::default();
+        visit.sync_session((4, 5));
+        visit.sync(owner.clone(), a, 1, 10, false);
+        assert!(poll(&mut visit, &owner, a, 1, a, &mut receiver));
+        let late = receiver.clone();
+        let old = FocusAnchor::Row(visit.key(Source::Store, 17));
+
+        for expected in [SearchTab::Library, SearchTab::Friends, SearchTab::Store,
+            SearchTab::Tools, SearchTab::All]
+        {
+            let shoulder = tab.shoulder(false, true, tabs);
+            tab = selected_search_tab(tab, shoulder, None);
+            assert_eq!(tab, expected);
+            visit.scope = tab.projection_scope();
+            if tab == SearchTab::Library {
+                visit.sync(owner.clone(), b, 2, 10, false);
+                assert!(!poll(&mut visit, &owner, b, 2, a, &mut receiver));
+            } else if tab == SearchTab::Friends {
+                visit.sync(owner.clone(), a, 3, 10, false);
+                assert!(!poll(&mut visit, &owner, a, 3, "", &mut receiver));
+            }
+        }
+        assert!(poll(&mut visit, &owner, a, 3, a, &mut receiver));
+        assert!(!Rc::ptr_eq(&late, &receiver));
+        let local = FocusAnchor::Row(visit.key(Source::Library, 17));
+        visit.remember_focus(local);
+        let stamp = GridFocusStamp { tab, anchor: local, slot: 1 };
+        let focused = Some(focus_id(local));
+
+        // An old provider response even reusing this AppID is not the
+        // current result, and an unanswered current slot is not zero.
+        *late.borrow_mut() = Some(Projection::Ready(vec![17]));
+        assert!(poll(&mut visit, &owner, a, 3, a, &mut receiver));
+        assert_eq!(visit.pill_count(Scope::Store), None);
+        assert_eq!(visit.resolve_editor_result(EditorResult::App(Source::Store, 17), [old, local]), None);
+        let FocusAnchor::Row(old_key) = old else { unreachable!() };
+        assert!(!visit.current(old_key, &owner, a, 3));
+
+        // A confirmed empty Store must not remove an admitted local card,
+        // and Back relocates its semantic focus rather than its former slot.
+        *receiver.borrow_mut() = Some(Projection::Empty);
+        assert!(poll(&mut visit, &owner, a, 3, a, &mut receiver));
+        assert_eq!(visit.pill_count(Scope::Store), Some(0));
+        assert_eq!(visit.sync(owner.clone(), a, 3, 11, true), (false, true));
+        assert_eq!(visit.focus_anchor(), Some(local));
+        assert_eq!(grid_focus_change(Some(stamp), tab, focused, [(7, local)]),
+            GridFocusChange::Reveal(local));
+        // Later this AppID is Store-only. The previous Library position
+        // must retire rather than transfer selection to the new source.
+        *receiver.borrow_mut() = Some(Projection::Ready(vec![17]));
+        assert!(poll(&mut visit, &owner, a, 3, a, &mut receiver));
+        assert_eq!(visit.pill_count(Scope::Store), Some(1));
+        let new_store = FocusAnchor::Row(visit.key(Source::Store, 17));
+        assert_eq!(grid_focus_change(Some(stamp), tab, focused, [(1, new_store)]),
+            GridFocusChange::Retire);
+        assert_eq!(returned_grid_neighbor(&visit, stamp, [(1, new_store)]), None);
+        assert_eq!(grid_focus_change(Some(stamp), SearchTab::Store, focused, [(7, local)]),
+            GridFocusChange::Unchanged);
+    }
+
+    #[test]
     fn w52_search_keyboard_clip_retires_press_then_reveals_exact_focused_row_after_resize() {
         let ctx=egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
@@ -7592,6 +7683,58 @@ mod re5_search_geometry_tests {
     use super::*;
     // The IME/cover regressions share the existing real search Visit fixture.
     use super::tests::w19_friend_visit;
+
+    #[test]
+    fn m48h_search_title_and_hit_use_the_same_visible_card_after_text_scale_reflow() {
+        let ctx = search_paint_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.5, 761.5));
+        let title = "Synthetic station flight private relay ".repeat(6);
+        let hit_id = Id::unique("m48h-synthetic-result");
+        let mut prior_h = 0.0;
+        for pct in [100, 115, 125, 142, 150] {
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
+            let mut expected = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(screen);
+                let grid = SearchGridMetrics::measured(&p, 38.0, 104.0, 1.0);
+                assert!(grid.caption_h >= prior_h);
+                prior_h = grid.caption_h;
+                let card = grid.card(0);
+                let adjacent = grid.card(1);
+                assert!(card.container.contains_rect(card.art_rect));
+                assert!(card.container.right() < adjacent.container.left());
+                let partial = Rect::from_min_max(screen.min,
+                    pos2(screen.right(), card.art_rect.center().y + 12.0));
+                let clip = search_result_clip(screen, partial, screen, None);
+                ui.set_clip_rect(clip);
+                let hit = ui.interact(card.container, hit_id, egui::Sense::click());
+                assert_eq!(hit.interact_rect, card.container.intersect(clip));
+                assert!(hit.interact_rect.contains(card.art_rect.center()));
+                assert!(!hit.interact_rect.contains(card.caption_rect.center()));
+                assert!(!hit.interact_rect.contains(adjacent.art_rect.center()));
+
+                let p = ui.painter().with_clip_rect(clip);
+                re5_paint_art_title(&p, card.art_rect, &title, 1.0);
+                expected = Some((card.art_rect.shrink(8.0).intersect(clip), hit.interact_rect));
+            });
+            let (title_clip, hit_box) = expected.unwrap();
+            textures.with_frame(&mut out, |_, output| {
+                let (shape, clip) = output.shapes.iter().find_map(|entry| match &entry.shape {
+                    egui::Shape::Text(shape) if shape.galley.job.text == title.trim() =>
+                        Some((shape, entry.clip_rect)),
+                    _ => None,
+                }).expect("the actual title paint survives clipping");
+                assert_eq!(clip, title_clip, "text scale {pct}");
+                assert!(hit_box.contains_rect(clip));
+                let font_size = shape.galley.job.sections[0].format.font_id.size;
+                assert!((font_size - 14.0 * f32::from(pct) / 100.0).abs() < 0.01);
+                assert!(shape.galley.elided && shape.galley.rows.len() == 2);
+                assert!(shape.visual_bounding_rect().intersect(clip).is_positive());
+            });
+        }
+        assert!(prior_h > 22.0, "larger text must grow the live caption and hit extent");
+    }
 
     #[test]
     fn re5_search_exact_css_grid_and_tabs() {
