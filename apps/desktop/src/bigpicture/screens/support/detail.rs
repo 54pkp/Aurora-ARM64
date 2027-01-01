@@ -179,6 +179,12 @@ pub(super) struct Panel {
     pub(super) failure: Option<LaunchScope>,
 }
 
+impl Panel {
+    pub(super) fn has_content(self) -> bool {
+        self.install.is_some() || self.failure.is_some()
+    }
+}
+
 pub(super) fn expanded(saved: Option<Panel>, live: Panel, active: bool) -> bool {
     active && saved == Some(live)
 }
@@ -197,6 +203,10 @@ pub(super) struct OpenPanel {
 }
 
 impl OpenPanel {
+    pub(super) fn open_nonempty(panel: Panel, opener_fraction: Option<f32>, frame: u64) -> Option<Self> {
+        panel.has_content().then(|| Self::open(panel, opener_fraction, frame))
+    }
+
     pub(super) fn open(panel: Panel, opener_fraction: Option<f32>, frame: u64) -> Self {
         Self { panel, opener_fraction, last_seen: frame, returned: false, retired: false }
     }
@@ -226,6 +236,63 @@ impl OpenPanel {
         let returning = !self.returned && back_latch == Some(true);
         self.returned |= returning;
         Some((self, returning))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RetryPaint {
+    Action,
+    Scanning,
+    Unavailable,
+}
+
+impl RetryPaint {
+    pub(super) fn project(install: Option<InstallState>, found: Option<bool>, admissible: bool) -> Self {
+        if !admissible {
+            Self::Unavailable
+        } else if can_recheck(install, found, false) {
+            Self::Action
+        } else if found.is_none() && install.is_some_and(super::complete_manifest) {
+            Self::Scanning
+        } else {
+            Self::Unavailable
+        }
+    }
+}
+
+/// The retry row can retain focus while the fresh result cell is pending or
+/// after it succeeds. This carries only navigation, never missing-folder proof.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RetryAnchor {
+    scope: (SteamId, Option<AppId>),
+    epoch: u64,
+    visit: u64,
+    last_seen: u64,
+    pub(super) fraction: Option<f32>,
+    paint: RetryPaint,
+    found: Option<bool>,
+}
+
+impl RetryAnchor {
+    pub(super) fn new(panel: Panel, frame: u64, fraction: Option<f32>, paint: RetryPaint) -> Self {
+        Self { scope: panel.scope, epoch: panel.epoch, visit: panel.visit, last_seen: frame, fraction,
+            paint, found: Some(false) }
+    }
+
+    pub(super) fn relayout(&mut self, paint: RetryPaint, found: Option<bool>) -> bool {
+        let changed = (self.paint, self.found) != (paint, found);
+        (self.paint, self.found) = (paint, found);
+        changed
+    }
+
+    pub(super) fn observe(mut self, panel: Panel, active: bool, frame: u64) -> Option<Self> {
+        if !active || self.scope != panel.scope || self.epoch != panel.epoch || self.visit != panel.visit
+            || !frame.checked_sub(self.last_seen).is_some_and(|age| age <= 1)
+        {
+            return None;
+        }
+        self.last_seen = frame;
+        Some(self)
     }
 }
 
@@ -547,6 +614,50 @@ mod tests {
         let fresh = OpenPanel::open(changed, None, 105);
         let (same, returning) = fresh.observe(changed, true, 106, Some(false)).unwrap();
         assert!(!returning && same.current(changed, true, 106));
+    }
+
+    #[test]
+    fn w53_m43m_details_anchor_does_not_open_or_show_empty_diagnostics() {
+        let panel = Panel { scope: (7, Some(42)), epoch: 9, visit: 12,
+            install: Some(InstallIssue::FolderUnavailable), failure: None };
+        let empty = Panel { install: None, ..panel };
+        let open = OpenPanel::open_nonempty(panel, Some(0.25), 100).unwrap();
+        let (retired, _) = open.observe(empty, true, 101, Some(false)).unwrap();
+        assert!(!retired.current(panel, true, 101));
+        let (anchor, returning) = retired.observe(empty, true, 102, Some(true)).unwrap();
+        assert!(returning && anchor.returned && anchor.opener_fraction == Some(0.25));
+        assert!(OpenPanel::open_nonempty(empty, anchor.opener_fraction, 103).is_none());
+        assert!(OpenPanel::open_nonempty(panel, anchor.opener_fraction, 104).is_some());
+    }
+
+    #[test]
+    fn w53_m43m_retry_anchor_survives_scan_without_arming_a_second_probe() {
+        let missing = Panel { scope: (7, Some(42)), epoch: 9, visit: 12,
+            install: Some(InstallIssue::FolderUnavailable), failure: None };
+        let scanning = Panel { install: Some(InstallIssue::FolderUnconfirmed), ..missing };
+        let verified = Panel { install: None, ..missing };
+        let install = Some(InstallState::Installed);
+        let action = RetryPaint::project(install, Some(false), true);
+        assert_eq!(action, RetryPaint::Action);
+        let anchor = RetryAnchor::new(missing, 100, Some(0.55), action);
+        let mut pending = anchor.observe(scanning, true, 101).unwrap();
+        let paint = RetryPaint::project(install, None, true);
+        assert_eq!(paint, RetryPaint::Scanning);
+        assert!(pending.relayout(paint, None));
+        assert!(!pending.relayout(paint, None));
+        let mut settled = pending.observe(verified, true, 102).unwrap();
+        assert_eq!(settled.fraction, Some(0.55));
+        let paint = RetryPaint::project(install, Some(true), true);
+        assert_eq!(paint, RetryPaint::Unavailable);
+        assert!(settled.relayout(paint, Some(true)));
+        assert_eq!(RetryPaint::project(install, Some(false), false), RetryPaint::Unavailable);
+        assert_eq!(RetryPaint::project(Some(InstallState::Downloading), Some(false), true), RetryPaint::Unavailable);
+        assert!(pending.observe(Panel { visit: 13, ..verified }, true, 102).is_none());
+        assert!(pending.observe(Panel { epoch: 10, ..verified }, true, 102).is_none());
+        assert!(pending.observe(Panel { scope: (7, Some(43)), ..verified }, true, 102).is_none());
+        assert!(pending.observe(Panel { scope: (8, Some(42)), ..verified }, true, 102).is_none());
+        assert!(pending.observe(verified, false, 102).is_none());
+        assert!(pending.observe(verified, true, 103).is_none());
     }
 
     #[test]
