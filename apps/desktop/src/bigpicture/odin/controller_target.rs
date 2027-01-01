@@ -711,6 +711,54 @@ fn target_evidence_fresh(observed: Option<std::time::Instant>, now: std::time::I
         .is_some_and(|age| age < TARGET_EVIDENCE_TTL)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn scalar(raw: &str) -> Option<&str> { raw.trim().strip_prefix("s \"")?.strip_suffix('"') }
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) struct TargetSnapshot {
+    pub(crate) owner: String,
+    pub(crate) types: Vec<String>,
+    pub(crate) endpoints: Vec<String>,
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn read_target_snapshot(read: impl Fn(&[&str]) -> Option<String>) -> Option<TargetSnapshot> {
+    let lookup_owner = || read(&["call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "GetNameOwner", "s", INPUTPLUMBER_BUS]);
+    let response = lookup_owner()?;
+    let owner = scalar(&response)?;
+    if !owner.starts_with(':') { return None; }
+    let property = |path: &str, iface: &str, key: &str| read(&["get-property", owner, path, iface, key]);
+    if scalar(&property(DEFAULT_COMPOSITE_DEVICE_PATH, COMPOSITE_DEVICE_INTERFACE, "Name")?)? != "AYN Odin 3" { return None; }
+    let inventory = || property(DEFAULT_COMPOSITE_DEVICE_PATH, COMPOSITE_DEVICE_INTERFACE, "TargetDevices");
+    let raw = inventory()?;
+    let mut paths = diagnostic_target_paths(&raw)?;
+    let mut types = Vec::with_capacity(paths.len());
+    let mut endpoints = Vec::with_capacity(paths.len());
+    for &path in &paths {
+        let entry = property(path, "org.shadowblip.Input.Target", "DeviceType")?;
+        let kind = scalar(&entry)?;
+        if kind.is_empty() || kind.len() > 32 || !kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return None; }
+        types.push(kind.to_owned());
+        endpoints.push(format!("{owner} {path} {kind}"));
+    }
+    // Object paths may be reused by a different target mode while the
+    // property calls are in flight. A matching path list alone is not a
+    // matching capability observation (Deck/DS5 vs Xbox, rear buttons, etc.).
+    for (&path, expected) in paths.iter().zip(&types) {
+        let entry = property(path, "org.shadowblip.Input.Target", "DeviceType")?;
+        if scalar(&entry)? != expected { return None; }
+    }
+    if scalar(&property(DEFAULT_COMPOSITE_DEVICE_PATH, COMPOSITE_DEVICE_INTERFACE, "Name")?)? != "AYN Odin 3" {
+        return None;
+    }
+    let end = inventory()?;
+    let mut end_paths = diagnostic_target_paths(&end)?;
+    paths.sort_unstable();
+    end_paths.sort_unstable();
+    if paths != end_paths || scalar(&lookup_owner()?)? != owner { return None; }
+    endpoints.sort_unstable();
+    Some(TargetSnapshot { owner: owner.to_owned(), types, endpoints })
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod diagnostics {
     use super::*;
@@ -772,41 +820,7 @@ pub(crate) mod diagnostics {
             .args(args).output().ok()?;
         (out.status.success() && out.stdout.len() <= 4096).then(|| String::from_utf8(out.stdout).ok())?
     }
-    fn scalar(raw: &str) -> Option<&str> { raw.trim().strip_prefix("s \"")?.strip_suffix('"') }
-    pub(crate) struct TargetSnapshot {
-        pub(crate) owner: String,
-        pub(crate) types: Vec<String>,
-        pub(crate) endpoints: Vec<String>,
-    }
-    pub(crate) fn live_targets() -> Option<TargetSnapshot> {
-        let lookup_owner = || read(&["call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
-            "org.freedesktop.DBus", "GetNameOwner", "s", INPUTPLUMBER_BUS]);
-        let response = lookup_owner()?;
-        let owner = scalar(&response)?;
-        if !owner.starts_with(':') { return None; }
-        let property = |path: &str, iface: &str, key: &str| read(&["get-property", owner, path, iface, key]);
-        if scalar(&property(DEFAULT_COMPOSITE_DEVICE_PATH, COMPOSITE_DEVICE_INTERFACE, "Name")?)? != "AYN Odin 3" { return None; }
-        let inventory = || property(DEFAULT_COMPOSITE_DEVICE_PATH, COMPOSITE_DEVICE_INTERFACE, "TargetDevices");
-        let raw = inventory()?;
-        let mut paths = diagnostic_target_paths(&raw)?;
-        let mut types = Vec::with_capacity(paths.len());
-        let mut endpoints = Vec::with_capacity(paths.len());
-        for &path in &paths {
-            let entry = property(path, "org.shadowblip.Input.Target", "DeviceType")?;
-            let kind = scalar(&entry)?;
-            if kind.is_empty() || kind.len() > 32 || !kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return None; }
-            types.push(kind.to_owned());
-            endpoints.push(format!("{owner} {path} {kind}"));
-        }
-        // A target can be recreated with the same type while these reads are in flight.
-        let end = inventory()?;
-        let mut end_paths = diagnostic_target_paths(&end)?;
-        paths.sort_unstable();
-        end_paths.sort_unstable();
-        if paths != end_paths || scalar(&lookup_owner()?)? != owner { return None; }
-        endpoints.sort_unstable();
-        Some(TargetSnapshot { owner: owner.to_owned(), types, endpoints })
-    }
+    pub(crate) fn live_targets() -> Option<TargetSnapshot> { read_target_snapshot(read) }
     pub(crate) fn status(ctx: &egui::Context) -> Status {
         let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
         let epoch = crate::odin_resume::recovery::global_wake_epoch();
@@ -962,6 +976,98 @@ mod tests {
             fire();
             assert_eq!(count.load(Ordering::SeqCst), 1);
         }
+    }
+
+
+    // Fake bus properties exercise the actual read sequence without a bus/device.
+    fn fake_live_targets(
+        before: &[&str], after: &[&str], final_name: &str, final_owner: &str,
+    ) -> Option<TargetSnapshot> {
+        use std::cell::Cell;
+        assert_eq!(before.len(), after.len());
+        let owner_reads = Cell::new(0);
+        let name_reads = Cell::new(0);
+        let inv_reads = Cell::new(0);
+        let kind_reads: Vec<_> = before.iter().map(|_| Cell::new(0)).collect();
+        let paths: Vec<_> = (0..before.len()).map(|i|
+            format!("/org/shadowblip/InputPlumber/devices/target/target{i}")).collect();
+        read_target_snapshot(|args| {
+            let quoted = |x: &str| format!("s \"{x}\"\n");
+            match args {
+                ["call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus", "GetNameOwner", "s", INPUTPLUMBER_BUS] => {
+                    let n = owner_reads.get(); owner_reads.set(n + 1);
+                    Some(quoted(if n == 0 { ":1.4" } else { final_owner }))
+                }
+                ["get-property", ":1.4", DEFAULT_COMPOSITE_DEVICE_PATH,
+                    COMPOSITE_DEVICE_INTERFACE, "Name"] => {
+                    let n = name_reads.get(); name_reads.set(n + 1);
+                    Some(quoted(if n == 0 { "AYN Odin 3" } else { final_name }))
+                }
+                ["get-property", ":1.4", DEFAULT_COMPOSITE_DEVICE_PATH,
+                    COMPOSITE_DEVICE_INTERFACE, "TargetDevices"] => {
+                    let n = inv_reads.get(); inv_reads.set(n + 1);
+                    let mut ordered = paths.clone();
+                    if n != 0 { ordered.reverse(); }
+                    Some(format!("ao {} {}", ordered.len(), ordered.iter()
+                        .map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(" ")))
+                }
+                ["get-property", ":1.4", path, "org.shadowblip.Input.Target", "DeviceType"] => {
+                    let i = paths.iter().position(|p| p.as_str() == *path)?;
+                    let n = kind_reads[i].get(); kind_reads[i].set(n + 1);
+                    Some(quoted(if n == 0 { before[i] } else { after[i] }))
+                }
+                _ => panic!("Unexpected diagnostic read: {args:?}"),
+            }
+        })
+    }
+
+    #[test]
+    fn m44i_same_path_mode_switch_cannot_publish_old_native_capabilities() {
+        let f = |a: &[&str], b: &[&str]| fake_live_targets(a, b, "AYN Odin 3", ":1.4");
+        for (a,b) in [("deck-uhid","xb360"), ("ds5","xbox-series"),
+            ("xb360","deck-uhid"), ("deck-uhid","unknown"),
+            ("ds5","deck-uhid"), ("mouse","ds5")] {
+            let old = [a, "keyboard"];
+            let new = [b, "keyboard"];
+            assert!(f(&old, &new).is_none(), "torn read: {a} -> {b}");
+            let fresh = f(&new, &new).expect("stable next sample");
+            assert_eq!(fresh.types, new);
+        }
+        assert!(fake_live_targets(&["ds5"], &["ds5"], "Other device", ":1.4").is_none());
+        assert!(fake_live_targets(&["deck-uhid"], &["deck-uhid"], "AYN Odin 3", ":1.5").is_none());
+    }
+
+    #[test]
+    fn m44i_stable_target_and_exact_restore_keep_trusted_capability() {
+        use ArmadaControllerTarget::*;
+        let f = |a: &[&str]| fake_live_targets(a, a, "AYN Odin 3", ":1.4").unwrap();
+        for (target, gyro, paddles) in [(DeckUhid, true, 4), (Ds5, true, 0),
+            (Xb360, false, 0), (XboxSeries, false, 0)] {
+            let types = [target.id_str(), "keyboard", "mouse"];
+            let snapshot = f(&types);
+            assert_eq!(snapshot.types, types);
+            assert_eq!(snapshot.owner, ":1.4");
+            let parsed = ArmadaControllerTarget::from_armada_id(&snapshot.types[0]).unwrap();
+            assert_eq!((parsed.supports_gyro(), parsed.native_paddle_count()), (gyro,paddles));
+            assert_eq!(xbox_trial_source(&snapshot.types), target == Xb360);
+        }
+        let original = ["deck-uhid", "keyboard", "mouse", "xb360"];
+        let before = f(&original);
+        assert!(!xbox_trial_source(&before.types));
+        let guard = TargetSwitchGuard::new("/test", before.types.clone(), Xb360);
+        assert_eq!(f(&["xb360", "keyboard", "mouse"]).types[0], "xb360");
+        let restored = guard.finish();
+        assert_eq!(restored, original);
+        let back: Vec<_> = restored.iter().map(String::as_str).collect();
+        let returned = f(&back);
+        assert_eq!(returned.types, original);
+        let deck = ArmadaControllerTarget::from_armada_id(&returned.types[0]).unwrap();
+        assert!(deck.supports_gyro());
+        assert_eq!(deck.native_paddle_count(), 4);
+        let mixed = f(&["xb360", "unknown", "mouse"]);
+        assert!(!xbox_trial_source(&mixed.types));
+        assert!(ArmadaControllerTarget::from_armada_id(&mixed.types[1]).is_none());
     }
 
     #[test]
