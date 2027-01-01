@@ -659,6 +659,22 @@ fn relocated_reading(
     Some((reading.retried || (offset - reading.pos).abs() > 0.5).then_some(offset))
 }
 
+// Only the actually accepted paint-only host close may have spent an
+// intervening frame clamping the underlying live scroller. Do not compare
+// its restored row against the parked (pre-clamp) numeric position: even
+// identical geometry must reassert the resolved offset exactly once.
+// The ordinary picker/reader no-op and unique-row checks remain unchanged.
+fn relocated_picker_return(
+    rows: impl Iterator<Item = AnchorRow> + Clone, reading: ReadingPosition,
+    clip: (f32, f32), hosted: bool,
+) -> Option<f32> {
+    if hosted {
+        relocated_scroll(rows, reading.anchors, clip)
+    } else {
+        relocated_reading(rows, reading, clip).flatten()
+    }
+}
+
 fn oldest_cursor(group: u64, room: u64, m: &model::GroupMessage) -> Option<Cursor> {
     if (m.group_id, m.chat_id) != (group, room) || m.time == 0 {
         return None;
@@ -1228,7 +1244,10 @@ pub(super) fn restore_prepend(
             None
         };
         d.insert_temp(key, history);
-        Some((pending, picker, parked))
+        // Carry the already-qualified host provenance out of this same
+        // consume transaction. A parked-but-rejected receipt yields None,
+        // so it cannot widen the ordinary picker or reading branch.
+        Some((pending, picker.map(|position| (position, hosted)), parked))
     })?;
     if parked { ctx.request_repaint(); }
     if let Some(bookmark) = bookmark {
@@ -1263,11 +1282,11 @@ pub(super) fn restore_prepend(
     {
         return Some(offset);
     }
-    if let Some(picker) = picker {
+    if let Some((picker, hosted)) = picker {
         // Closed on this exact frame: the existing row key must still be
         // unique. Missing/duplicate rows are never retried as a picker return.
         return rows.as_deref().and_then(|rows|
-            relocated_reading(rows.iter().copied(), picker, clip)).flatten();
+            relocated_picker_return(rows.iter().copied(), picker, clip, hosted));
     }
     let reading = reading?;
     if let Some(offset) = rows.as_deref()
@@ -2750,8 +2769,11 @@ mod tests {
     fn m37k_native_chat_host_back_restores_reader_after_paint_only() {
         use super::super::{BigPicture, ChatTarget, Frame, Page};
         use super::super::super::{input::Press, steam_skin_switch::ActiveSkin, PictureSurface};
+        use crate::app::chat_tab_restore::{ReaderPosition, Saved, Session};
         use egui::{Event, Key, Modifiers, Rect, pos2, vec2};
-        use system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference};
+        use crate::bigpicture::system::{
+            accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference,
+        };
         // Real painter only in an isolated synthetic profile. The fixture
         // never attaches a real client or installs a network image loader.
         const CHILD: &str = "AURORA_M37K_NATIVE_CHAT_BACK_CHILD";
@@ -2788,14 +2810,29 @@ mod tests {
         let group = |time, ordinal, text| model::GroupMessage { group_id: 3, chat_id: 4,
             from: peer, time, ordinal, text, invite: None, group_invite: None, deleted: false,
             server_msg: None, reactions: vec![], mentioned_me: false, media: vec![] };
-        for (mode, scale) in [(0, 1.0), (1, 1.5), (2, 1.0), (3, 1.5)] {
+        // Preserve the original four arrival/ordinary-return cases. The
+        // additional modes keep every message identical through host close;
+        // only legal synthetic sticker projection changes the laid height.
+        for (mode, scale) in [(0, 1.0), (1, 1.5), (2, 1.0), (3, 1.5),
+            (4, 1.0), (5, 1.5), (6, 1.0), (7, 1.5), (8, 1.0), (9, 1.5),
+            (10, 1.0), (11, 1.5)] {
+        if mode >= 4 { app.prefs.bigpicture_instant_menus = true; }
         for target in [ChatTarget::Friend(peer), ChatTarget::Group(3, 4)] {
+            // The bookmark competitor uses the existing real typed group
+            // membership witness. Normal clamp/scroll/precedence cases run
+            // for both direct messages and group rooms.
+            if mode >= 10 && matches!(target, ChatTarget::Friend(_)) { continue; }
             let mut proved = false;
             // Geometry search over fixed short actual viewports, not timing or
             // warm-up retries. Both kinds must have a real omitted parent paint.
             for height in [520.0, 560.0, 600.0, 640.0, 680.0, 720.0, 760.0] {
                 app.state = client::State::default();
+                if mode >= 10 {
+                    app.chat_tab_restore_session = Session::default();
+                    app.prefs.chat_tab_restore = Saved::default();
+                }
                 app.state.steam_id = owner;
+                if mode >= 4 { app.state.account = "synthetic".into(); }
                 app.state.launch_epoch = 17;
                 app.state.phase = client::state::Phase::LoggedIn;
                 app.state.link = client::Link::Online;
@@ -2803,23 +2840,82 @@ mod tests {
                 app.state.inventories.insert((owner, 753, 6), model::Inventory {
                     steam_id: owner, app_id: 753, context_id: 6, ..Default::default()
                 });
+                let metadata = || model::chat::parse_message(
+                    "[sticker type=FixtureClamp_A][/sticker] [sticker type=FixtureClamp_B][/sticker] [sticker type=FixtureClamp_C][/sticker] [sticker type=FixtureClamp_D][/sticker]");
+                // Only the added cases qualify a real typed earlier page.
+                // Reuse exactly the client reducer's synthetic Window/Read
+                // path; no actor dispatch, live client, or old legacy DM page.
+                let mut direct = client::friend_history_cursor::Window::default();
                 match target {
+                    ChatTarget::Friend(_) if mode >= 4 => {
+                        let first = direct.recent(owner, 17, peer, 1).unwrap();
+                        app.state.apply(&client::Event::DirectHistoryStarted(first));
+                        let rows = (0..10).map(|i| {
+                            let mut row = dm(100 + i, message(i));
+                            let parsed = metadata();
+                            assert_eq!(parsed.media.len(), 4);
+                            row.media = parsed.media;
+                            (((100 + i) as u32, 0), row)
+                        }).collect();
+                        app.state.apply(&client::Event::DirectHistoryPage { read: first,
+                            rows: Some(rows), more: true });
+                        assert_eq!(direct.finish(first, Some((100, 0)), true, true), Some(true));
+                        assert_eq!(app.state.friend_history_page(peer), (Some((100, 0)), true, None));
+                    }
                     ChatTarget::Friend(_) => for i in 0..10 {
                         app.state.chats.get_or_default(peer).push(dm(100 + i, message(i)));
                     },
                     ChatTarget::Group(..) => {
-                        app.state.chat_groups.insert(3, model::ChatGroup {
+                        let roster = model::ChatGroup {
                             id: 3, my_rank: 20, time_joined: 1, default_role_id: 7,
+                            my_role_ids: if mode >= 4 { vec![7] } else { vec![] },
                             role_actions: vec![model::ChatRoleActions { role_id: 7, can_view_history: true, ..Default::default() }],
                             rooms: vec![model::ChatRoomChannel { id: 4, ..Default::default() }],
                             ..Default::default()
-                        });
-                        app.state.group_more_history.insert((3, 4), false);
-                        for i in 0..10 {
-                            app.state.group_messages.get_or_default((3, 4)).push(group(100 + i, 2, message(i)));
+                        };
+                        if mode >= 4 {
+                            app.state.apply(&client::Event::ChatGroups(vec![roster]));
+                            let messages = (0..10).map(|i| {
+                                let mut row = group(100 + i, 2, message(i));
+                                let parsed = metadata();
+                                assert_eq!(parsed.media.len(), 4);
+                                row.media = parsed.media;
+                                row
+                            }).collect();
+                            app.state.apply(&client::Event::GroupHistory { group_id: 3, chat_id: 4,
+                                prepend: false, more: true, messages });
+                            assert_eq!(page_cursor(&app.state, 3, 4), Some((100, 2)));
+                        } else {
+                            app.state.chat_groups.insert(3, roster);
+                            app.state.group_more_history.insert((3, 4), false);
+                            for i in 0..10 {
+                                app.state.group_messages.get_or_default((3, 4)).push(group(100 + i, 2, message(i)));
+                            }
                         }
                     }
                 }
+                let mut arrive_earlier = |app: &mut crate::app::SteamApp, cursor, text| {
+                    match target {
+                        ChatTarget::Friend(_) => {
+                            let Some(client::Command::ReadOlderDirectHistory(frontier)) =
+                                app.state.older_friend_history(peer, cursor) else {
+                                    panic!("real direct history frontier absent");
+                                };
+                            let read = direct.older(frontier, 2).unwrap();
+                            app.state.apply(&client::Event::DirectHistoryStarted(read));
+                            app.state.apply(&client::Event::DirectHistoryPage { read,
+                                rows: Some(vec![((99, 0), dm(99, text))]), more: false });
+                            assert_eq!(direct.finish(read, Some((99, 0)), false, true), Some(true));
+                            assert_eq!(app.state.friend_history_page(peer), (Some((99, 0)), false, None));
+                        }
+                        ChatTarget::Group(..) => {
+                            assert_eq!(page_cursor(&app.state, 3, 4), Some(cursor));
+                            app.state.apply(&client::Event::GroupHistory { group_id: 3, chat_id: 4,
+                                prepend: true, more: false, messages: vec![group(100, 1, text)] });
+                            assert_eq!(page_cursor(&app.state, 3, 4), Some((100, 1)));
+                        }
+                    }
+                };
                 let ctx = egui::Context::default();
                 ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
                 ctx.data_mut(|d| d.insert_temp(super::super::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
@@ -2875,6 +2971,17 @@ mod tests {
                 let Some(layout) = bp.chat_layout_cache.as_ref().filter(|l| l.target == target) else { continue; };
                 let Some((top, ..)) = layout.laid.get(3) else { continue; };
                 let old_pos = (*top - 12.0).max(0.0);
+                let alternate = if mode >= 8 {
+                    // Capture a genuinely painted different anchor, not the
+                    // parked position nor a fabricated receipt from the picker.
+                    let first = layout.laid[1].0;
+                    let sc = bp.scroller(&scroll_key);
+                    sc.pos = first;
+                    sc.target = first;
+                    bp.chat_follow = false;
+                    let (painted, _) = step(&mut bp, &mut app, false, vec![], vec![]);
+                    Some(painted.reading.expect("alternate actual reader before the picker"))
+                } else { None };
                 let sc = bp.scroller(&scroll_key);
                 sc.pos = old_pos;
                 sc.target = old_pos;
@@ -2882,22 +2989,30 @@ mod tests {
                 let (painted, _) = step(&mut bp, &mut app, false, vec![], vec![]);
                 let Some(reading) = painted.reading.filter(|r| painted.picker_origin_frame == Some(r.frame)) else { continue; };
                 assert!(reading.anchors.iter().any(Option::is_some));
+                let live_total = bp.chat_layout_cache.as_ref().unwrap().total;
+                let live_fingerprint = bp.chat_layout_cache.as_ref().unwrap().fingerprint;
+                if let Some(other) = alternate {
+                    assert!(other.pos < reading.pos - 25.0);
+                    assert_ne!(other.anchors[0].unwrap().row, reading.anchors[0].unwrap().row);
+                }
                 bp.focus.current = Some(opener);
                 let (covered, _) = step(&mut bp, &mut app, false, vec![Press::Y], vec![]);
                 if covered.picker_reading.is_none() { continue; }
                 let (covered, _) = step(&mut bp, &mut app, false, vec![], vec![]);
                 assert!(covered.picker_reading.is_some() && covered.reading.is_none());
                 assert!(bp.chat_emoticon_picker);
-                let long = "earlier synthetic row ".repeat(55);
-                match target {
-                    ChatTarget::Friend(_) => app.state.chats.get_or_default(peer).insert(0, dm(99, long)),
-                    ChatTarget::Group(..) => app.state.group_messages.get_or_default((3, 4)).insert(0, group(100, 1, long)),
+                if mode < 4 {
+                    let long = "earlier synthetic row ".repeat(55);
+                    match target {
+                        ChatTarget::Friend(_) => app.state.chats.get_or_default(peer).insert(0, dm(99, long)),
+                        ChatTarget::Group(..) => app.state.group_messages.get_or_default((3, 4)).insert(0, group(100, 1, long)),
+                    }
                 }
                 let esc = |pressed| Event::Key { key: Key::Escape, physical_key: Some(Key::Escape),
                     pressed, repeat: false, modifiers: Modifiers::NONE };
                 let (presses, events) = match mode {
-                    0 => (vec![Press::B], vec![]),
-                    1 => (vec![], vec![esc(true)]),
+                    0 | 4 | 6 | 8 | 10 => (vec![Press::B], vec![]),
+                    1 | 5 | 7 | 9 | 11 => (vec![], vec![esc(true)]),
                     2 => (vec![Press::Y], vec![]),
                     _ => {
                         assert!(bp.focus.exists(opener), "real enabled composer button is registered");
@@ -2908,35 +3023,152 @@ mod tests {
                 let (closing, host_receipt) = step(&mut bp, &mut app, false, presses, events);
                 assert_eq!(bp.page(), Page::Chat(target));
                 assert!(!bp.chat_emoticon_picker);
-                let returned = if mode < 2 {
+                let returned = if mode < 2 || mode >= 4 {
                     assert!(host_receipt && closing.picker_host_back_pending() && closing.reading.is_none(),
                         "actual host B/Esc paints only and parks the exact last reader");
                     assert_eq!(bp.focus.current, Some(opener));
-                    let (next, host_receipt) = step(&mut bp, &mut app, false, vec![],
-                        if mode == 1 { vec![esc(false)] } else { vec![] });
+                    let mut events = if mode % 2 == 1 { vec![esc(false)] } else { vec![] };
+                    if mode >= 4 {
+                        // Real disabled pass laid the same rows without
+                        // sticker previews: Q must be an actual clamp, not a
+                        // synthetic assignment to the live scroller.
+                        let short = bp.chat_layout_cache.as_ref().unwrap();
+                        assert_ne!(short.fingerprint, live_fingerprint);
+                        assert!(short.total < live_total - 100.0, "short host layout: {target:?}/{scale}");
+                        let q = bp.scroller(&scroll_key).pos;
+                        assert!((bp.scroller(&scroll_key).target - q).abs() <= 0.5);
+                        assert!(q < reading.pos - 25.0, "Q={q} P={} {target:?}/{scale}", reading.pos);
+                        if mode == 6 || mode == 7 {
+                            // New independent wheel on the first live pass
+                            // revokes the parked request, not restores P.
+                            events.extend([Event::PointerMoved(view.center()), Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, 1.0),
+                                modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move,
+                                source: egui::MouseWheelSource::Wheel,
+                            }]);
+                        }
+                        if let Some(other) = alternate.filter(|_| mode < 10) {
+                            // A genuine earlier cursor arrives on the first
+                            // live pass. Same History owns both requests;
+                            // valid ready prepend must win over parked picker.
+                            let cursor = if matches!(target, ChatTarget::Friend(_)) { (100, 0) } else { (100, 2) };
+                            ctx.data_mut(|d| {
+                                let mut h = d.get_temp::<History>(key).unwrap();
+                                h.begin_prepend(cursor, Instant::now());
+                                h.remember_prepend(other.anchors);
+                                d.insert_temp(key, h);
+                            });
+                            let long = "competing earlier synthetic row ".repeat(18);
+                            arrive_earlier(&mut app, cursor, long);
+                        }
+                        if mode >= 10 {
+                            let other = alternate.unwrap();
+                            let position = ReaderPosition { pos: other.pos, anchors: other.anchors };
+                            let session = &mut app.chat_tab_restore_session;
+                            let saved = &mut app.prefs.chat_tab_restore;
+                            let revision = saved.revision();
+                            assert!(saved.set_enabled(owner, revision, true));
+                            session.observe(&app.state, &client::Event::LaunchEpoch { owner, epoch: 17 }, saved);
+                            let roster = client::Event::ChatGroups(vec![app.state.chat_groups.get(&3).unwrap().clone()]);
+                            session.observe(&app.state, &roster, saved);
+                            let scope = session.current(&app.state).expect("same synthetic owner/epoch");
+                            let revision = saved.revision();
+                            assert!(session.record(&app.state, saved, scope, revision, target.into()));
+                            session.remember_reader(&app.state, saved, target.into(), Some(position));
+                            assert_eq!(session.reader_position(&app.state, saved, target.into()), Some(position));
+                            // Let the actual header take the current
+                            // bookmark from Session, not an invented pending
+                            // snapshot. This competing request wins.
+                            ctx.data_mut(|d| {
+                                let mut h = d.get_temp::<History>(key).unwrap();
+                                h.bookmark_checked = false;
+                                d.insert_temp(key, h);
+                            });
+                        }
+                    }
+                    let (next, host_receipt) = step(&mut bp, &mut app, false, vec![], events);
                     assert!(!host_receipt);
+                    if mode == 6 || mode == 7 {
+                        assert!(next.picker_reading.is_none() && !next.picker_read_hold);
+                        assert!(bp.scroller(&scroll_key).target < reading.pos - 25.0);
+                        proved = true;
+                        break;
+                    }
                     next
                 } else {
                     assert!(!host_receipt, "ordinary enabled Y/button needs no host bridge");
                     closing
                 };
                 let new = returned.reading.expect("first live uncovered parent really painted");
-                assert!(returned.picker_reading.is_none() && returned.picker_read_hold);
+                assert!(returned.picker_reading.is_none());
+                if mode >= 10 {
+                    assert!(!returned.picker_read_hold && returned.bookmark.is_none() && returned.bookmark_read_hold);
+                } else {
+                    assert!(returned.picker_read_hold);
+                }
                 assert!(!bp.chat_follow);
-                assert!(new.pos > reading.pos + 25.0);
-                let old = reading.anchors[0].unwrap();
+                if mode < 4 {
+                    assert!(new.pos > reading.pos + 25.0);
+                } else if alternate.is_none() {
+                    let restored = bp.chat_layout_cache.as_ref().unwrap();
+                    assert_eq!(restored.fingerprint, live_fingerprint);
+                    assert!((restored.total - live_total).abs() <= 0.5);
+                    assert!((new.pos - reading.pos).abs() <= 0.5,
+                        "first live must reassert exact P: {target:?}/{scale}");
+                    assert!((bp.scroller(&scroll_key).target - reading.pos).abs() <= 0.5);
+                } else {
+                    assert!((new.pos - reading.pos).abs() > 25.0);
+                    assert!(returned.prepend.is_none());
+                    if mode >= 10 {
+                        assert!((new.pos - alternate.unwrap().pos).abs() <= 0.5);
+                    }
+                }
+                let old = alternate.unwrap_or(reading).anchors[0].unwrap();
                 let restored = new.anchors.iter().flatten().find(|a| a.row == old.row)
                     .expect("same unique visible row survived the earlier arrival");
                 assert!((restored.inset - old.inset).abs() <= 1.0);
-                if mode < 2 { assert_eq!(bp.focus.current, Some(opener)); }
+                if mode < 2 || mode >= 4 { assert_eq!(bp.focus.current, Some(opener)); }
                 // The subsequently independent wheel owns the read position.
                 let events = vec![Event::PointerMoved(view.center()), Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -1.0),
                     modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
                 }];
-                let (scrolled, _) = step(&mut bp, &mut app, false, vec![], events);
+                let (scrolled, _) = if mode == 4 || mode == 5 {
+                    // Use a fresh discrete gamepad movement for the new
+                    // prepend witness, avoiding residual smooth-wheel packets.
+                    assert!(bp.focus.exists(super::chat_history_id()));
+                    bp.focus.current = Some(super::chat_history_id());
+                    step(&mut bp, &mut app, false,
+                        vec![Press::Move(super::super::super::Dir::Down)], vec![])
+                } else {
+                    step(&mut bp, &mut app, false, vec![], events)
+                };
                 assert!(scrolled.picker_reading.is_none() && !scrolled.picker_read_hold);
                 assert!(bp.scroller(&scroll_key).target > new.pos);
+                if mode == 4 || mode == 5 {
+                    // With the synthetic reduced-motion preference, one
+                    // independent no-input frame certifies the moved reader.
+                    // Replay an eligible newly arrived earlier page against
+                    // this new anchor, not the consumed picker receipt.
+                    let (settled, _) = step(&mut bp, &mut app, false, vec![], vec![]);
+                    let moved = settled.reading.expect("new independent scroll painted");
+                    assert!(moved.pos > new.pos && !settled.picker_read_hold);
+                    let cursor = if matches!(target, ChatTarget::Friend(_)) { (100, 0) } else { (100, 2) };
+                    ctx.data_mut(|d| {
+                        let mut h = d.get_temp::<History>(key).unwrap();
+                        h.begin_prepend(cursor, Instant::now());
+                        h.remember_prepend(moved.anchors);
+                        d.insert_temp(key, h);
+                    });
+                    let long = "new earlier synthetic row ".repeat(26);
+                    arrive_earlier(&mut app, cursor, long);
+                    let (arrived, _) = step(&mut bp, &mut app, false, vec![], vec![]);
+                    let retained = arrived.reading.expect("new prepend retained actual reader");
+                    assert!(retained.pos > moved.pos && arrived.prepend.is_none() && !arrived.picker_read_hold);
+                    let a = moved.anchors[0].unwrap();
+                    let b = retained.anchors.iter().flatten().find(|b| b.row == a.row).unwrap();
+                    assert!((a.inset - b.inset).abs() <= 1.0);
+                }
                 proved = true;
                 break;
             }
@@ -2991,6 +3223,48 @@ mod tests {
         assert!(h.take_picker_reading(12, true, false).is_none());
     }
 
+    #[test]
+    fn w53_hosted_picker_reasserts_equal_offset_once_without_broadening_reader() {
+        let scope = super::super::Id::unique("synthetic-host-clamp-anchor");
+        let row = AnchorRow { key: Some(((30, 1), 7)), top: 220.0, height: 40.0 };
+        let clip = (2.0, 95.0);
+        let anchors = visible_anchors([row].into_iter(), 208.0, clip);
+        let fresh = || {
+            let mut h = History::default();
+            h.bind_scope(scope);
+            h.remember_reading(10, 208.0, anchors, false);
+            h.mark_picker_origin(10, true);
+            h.cover_reader_with_picker(11, true, true);
+            h.cover_reader_with_picker(12, true, false);
+            h
+        };
+        let mut ordinary = fresh();
+        let ordinary_host = ordinary.picker_host_back_pending();
+        let direct = ordinary.take_picker_reading(13, true, false).unwrap();
+        assert!(!ordinary_host);
+        assert_eq!(relocated_picker_return([row].into_iter(), direct, clip, ordinary_host), None);
+        assert_eq!(relocated_reading([row].into_iter(), direct, clip), Some(None));
+
+        let mut parked = fresh();
+        assert!(parked.park_picker_host_back(13, true, false));
+        let host = parked.picker_host_back_pending();
+        let held = parked.take_picker_reading(14, true, false).unwrap();
+        assert!(host && !held.retried);
+        assert_eq!(relocated_picker_return([row].into_iter(), held, clip, host), Some(208.0));
+        assert_eq!(visible_anchors([row].into_iter(), 208.0, clip), anchors);
+        assert_eq!(relocated_picker_return([row, row].into_iter(), held, clip, host), None);
+        assert_eq!(relocated_picker_return(std::iter::empty(), held, clip, host), None);
+        assert!(parked.take_picker_reading(14, true, false).is_none());
+        assert!(!parked.picker_host_back_pending());
+
+        let mut fresh_input = fresh();
+        assert!(fresh_input.park_picker_host_back(13, true, false));
+        assert!(fresh_input.take_picker_reading(14, true, true).is_none());
+        assert!(!fresh_input.picker_read_hold);
+        let mut expired = fresh();
+        assert!(expired.park_picker_host_back(13, true, false));
+        assert!(expired.take_picker_reading(15, true, false).is_none());
+    }
     #[test]
     fn m37k_host_picker_back_parks_only_adjacent_painted_reader() {
         let scope = super::super::Id::unique("synthetic-host-picker-reader");
