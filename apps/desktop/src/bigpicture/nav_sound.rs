@@ -1419,10 +1419,24 @@ impl Mailbox {
     }
 
     fn record_playback_outcome(&self, item: &QueuedCue, outcome: PlaybackOutcome, now: Instant) {
+        self.record_playback_outcome_with(item, outcome, now, || self.backoff.lock().ok());
+    }
+
+    fn record_playback_outcome_with<'a>(
+        &self,
+        item: &QueuedCue,
+        outcome: PlaybackOutcome,
+        now: Instant,
+        lock_backoff: impl FnOnce() -> Option<std::sync::MutexGuard<'a, FailureBackoff>>,
+    ) {
         if !self.authorized(item) {
             return;
         }
-        if let Ok(mut backoff) = self.backoff.lock() {
+        // Waiting for the backoff lock can cross a mute, route change, or
+        // foreground retirement. Do not publish an old outcome afterwards.
+        if let Some(mut backoff) = lock_backoff()
+            && self.authorized(item)
+        {
             match outcome {
                 PlaybackOutcome::Finished => backoff.record_success_for(item.output_route),
                 PlaybackOutcome::Failed => {
@@ -1782,6 +1796,52 @@ use crate::test_textures::FrameTextures;
     fn audible() -> PlaybackPolicy {
         PlaybackPolicy { ui_nav_sounds: true, do_not_disturb: false,
             system_muted: false, volume_percent: Some(60) }
+    }
+
+    #[test]
+    fn m48v_departed_worker_failure_cannot_debounce_a_fresh_confirm_after_unmute() {
+        let mailbox = Mailbox::new();
+        let owner = InputEpoch::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let permit = |frame| owner.permit(mailbox.master_generation())
+            .with_navigation(frame, mailbox.focus_generation.load(Ordering::Acquire));
+        mailbox.observe_audio_readback(Some(17), false);
+
+        assert!(mailbox.try_enqueue_owned(Cue::Back, at(0), Some(permit(1))));
+        assert!(mailbox.try_enqueue_owned(Cue::FocusMove, at(1), Some(permit(2))));
+        // Holding the queue at the fence leaves both reservations physically
+        // pending. Only the navigation action owns the transition.
+        {
+            let pending = mailbox.pending.lock().unwrap();
+            mailbox.revoke_focus();
+            assert!(mailbox.authorized(pending.head.as_ref().unwrap()));
+            assert!(!mailbox.authorized(pending.successor.as_ref().unwrap()));
+        }
+        let action = wait_for_cue(&mailbox).unwrap();
+        assert_eq!(action.cue, Cue::Back);
+        assert!(mailbox.admit_playback(&action, at(2)));
+        let departed_move = wait_for_cue(&mailbox).unwrap();
+        assert!(!mailbox.admit_playback(&departed_move, at(2)));
+
+        let mut cutover = false;
+        mailbox.record_playback_outcome_with(&action, PlaybackOutcome::Failed, at(3), || {
+            // Deterministic scheduling point: the old outcome is ready, but
+            // the route's cooldown lock has not been acquired yet.
+            cutover = true;
+            mailbox.observe_audio_readback(Some(17), true);
+            mailbox.observe_audio_readback(Some(17), false);
+            mailbox.backoff.lock().ok()
+        });
+        assert!(cutover);
+        assert!(!mailbox.authorized(&action));
+        assert!(!mailbox.backoff.lock().unwrap().is_cooling_down_for(17, at(4)),
+            "retired outcome must not cool down the still-current route");
+        assert!(mailbox.try_enqueue_owned(Cue::Confirm, at(4), Some(permit(3))));
+        let current = wait_for_cue(&mailbox).unwrap();
+        assert_eq!(current.cue, Cue::Confirm);
+        assert!(mailbox.admit_playback(&current, at(4)));
+        assert!(mailbox.pending.lock().unwrap().is_none());
     }
 
     #[test]

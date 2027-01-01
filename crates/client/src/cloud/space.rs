@@ -87,18 +87,15 @@ impl Batch {
             let backups = crate::store::local_data_dir_for_read()
                 .join("cloud-backups")
                 .join(app.to_string());
-            if self.0.iter().any(|e| e.backup.is_some()) {
-                // An existing journal may reuse an already paid-for copy. Only
-                // the normal, validated journal code can decide that. Do not
-                // deny a retry based on a speculative second copy.
+            // An existing journal may reuse a previously paid-for copy. Only
+            // the verified journal path can price such a backup. This need
+            // not prevent measuring a selected plan with no replacements.
+            let defer_rollback = self.0.iter().any(|e| e.backup.is_some()) && {
                 let journal = backups.join(format!("retry-download-{account}.json"));
-                if !matches!(std::fs::symlink_metadata(journal),
+                !matches!(std::fs::symlink_metadata(journal),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-                {
-                    return (None, RestoreSpace::Unknown);
-                }
-            }
-            self.observe_selection(&backups, selected.as_deref(), volume)
+            };
+            self.observe_selection(&backups, selected.as_deref(), defer_rollback, volume)
         })
         .await
         .unwrap_or((None, RestoreSpace::Unknown))
@@ -108,6 +105,7 @@ impl Batch {
         &self,
         backups: &Path,
         selected: Option<&[String]>,
+        defer_rollback: bool,
         mut sample: impl FnMut(&Path, bool) -> Option<(u64, u64)>,
     ) -> (Option<Observation>, RestoreSpace) {
         // Price both the full visible plan and the actual selected subset
@@ -126,11 +124,11 @@ impl Batch {
             *samples.entry((parent.to_path_buf(), exists))
                 .or_insert_with(|| sample(parent, exists))
         };
-        let shown = self.observe_plan(backups, None, &mut sample_once);
+        let shown = self.observe_plan(backups, None, defer_rollback, &mut sample_once);
         let actual = if let Some(names) = selected.filter(|names| self.0.iter().any(|p| {
             p.selection.as_ref().is_some_and(|name| !names.contains(name))
         })) {
-            self.observe_plan(backups, Some(names), &mut sample_once)
+            self.observe_plan(backups, Some(names), defer_rollback, &mut sample_once)
                 .as_ref().map_or(RestoreSpace::Unknown, Observation::summary)
         } else {
             shown.as_ref().map_or(RestoreSpace::Unknown, Observation::summary)
@@ -144,13 +142,14 @@ impl Batch {
         backups: &Path,
         sample: impl FnMut(&Path, bool) -> Option<(u64, u64)>,
     ) -> Option<RestoreSpace> {
-        self.observe_plan(backups, None, sample).map(|observation| observation.summary())
+        self.observe_plan(backups, None, false, sample).map(|observation| observation.summary())
     }
 
     fn observe_plan(
         &self,
         backups: &Path,
         selected: Option<&[String]>,
+        defer_rollback: bool,
         mut sample: impl FnMut(&Path, bool) -> Option<(u64, u64)>,
     ) -> Option<Observation> {
         let pieces = self.0.iter().filter(|p| {
@@ -161,6 +160,12 @@ impl Batch {
         // separately to the full preview and to the chosen subset. Do not
         // merge colliding files or weaken the final download/upload check.
         if !super::separate_destinations(pieces.clone().map(|p| p.path.as_path()), std::iter::empty()) {
+            return None;
+        }
+        // Only a plan that actually needs a rollback copy inherits the
+        // journal's uncertainty. New companions still stage their incoming
+        // bytes, even when no selected target overwrites an existing save.
+        if defer_rollback && pieces.clone().any(|p| p.backup.is_some()) {
             return None;
         }
         // Count bytes without assuming that equal amounts of free space
@@ -260,7 +265,7 @@ mod tests {
         batch.add(Some("b"), &b.join("slot"), Some(257), None);
 
         let measure = |free, b_device| {
-            batch.observe_selection(backups, None, |p, _| {
+            batch.observe_selection(backups, None, false, |p, _| {
                 if p == a { Some((7, required)) }
                 else if p == b { Some((b_device, free)) }
                 else if p == backups { Some((8, 12)) }
@@ -285,7 +290,7 @@ mod tests {
         assert!(!space.insufficient());
         assert!(exact.materially_differs(&moved.unwrap()));
 
-        let (shown, actual) = batch.observe_selection(backups, None, |p, _| {
+        let (shown, actual) = batch.observe_selection(backups, None, false, |p, _| {
             (p != b).then_some((7, required))
         });
         assert!(shown.is_none());
@@ -327,7 +332,7 @@ mod tests {
     #[test]
     fn capacity_noise_keeps_confirmation_but_shortage_important_changes_and_remount_do_not() {
         let observe = |a_free, other_free, a_dev, other_dev| {
-            example().observe_plan(Path::new("local-data"), None, |p, _| {
+            example().observe_plan(Path::new("local-data"), None, false, |p, _| {
                 Some(if p == Path::new("a") || p == Path::new("b") { (a_dev, a_free) } else { (other_dev, other_free) })
             }).unwrap()
         };
@@ -373,7 +378,7 @@ mod tests {
             let reviewed = initial.publish(&mut report).unwrap();
             (reviewed, report)
         };
-        let observation = || example().observe_plan(Path::new("local-data"), None, |_, _| Some((7, 126)));
+        let observation = || example().observe_plan(Path::new("local-data"), None, false, |_, _| Some((7, 126)));
         let (reviewed, report) = publish(observation());
         assert_eq!(report.restore_space(), Some(RestoreSpace::Measured { required: 125, available: 126 }));
         let mut answer = Review::new(&target, Some(reviewed), report.review.as_ref());
@@ -400,7 +405,7 @@ mod tests {
     #[test]
     fn full_review_and_selected_restore_share_the_same_volume_observations() {
         let mut reads = BTreeMap::new();
-        let (shown, selected) = example().observe_selection(Path::new("local-data"), Some(&["two".into()]), |p, _| {
+        let (shown, selected) = example().observe_selection(Path::new("local-data"), Some(&["two".into()]), false, |p, _| {
             *reads.entry(p.to_owned()).or_insert(0) += 1;
             Some((7, 60))
         });
@@ -422,15 +427,15 @@ mod tests {
         batch.add(None, Path::new("game/companion"), Some(5), None);
         let sample = |_: &Path, _| Some((3, 90));
         let backups = Path::new("rollback");
-        let (preview, all) = batch.observe_selection(backups, None, sample);
+        let (preview, all) = batch.observe_selection(backups, None, false, sample);
         assert!(preview.is_none(), "overlapping targets must not be priced");
         assert_eq!(all, RestoreSpace::Unknown);
         let (preview, selected) =
-            batch.observe_selection(backups, Some(&["alias".into()]), sample);
+            batch.observe_selection(backups, Some(&["alias".into()]), false, sample);
         assert!(preview.is_none(), "choosing a valid subset does not certify the full preview");
         assert_eq!(selected, RestoreSpace::Measured { required: 90, available: 90 });
         assert!(!selected.insufficient());
-        let (_, short) = batch.observe_selection(backups, Some(&["alpha".into()]), |_, _| Some((3, 89)));
+        let (_, short) = batch.observe_selection(backups, Some(&["alpha".into()]), false, |_, _| Some((3, 89)));
         assert_eq!(short, RestoreSpace::Measured { required: 90, available: 89 });
         assert!(short.insufficient(), "one byte still matters for a valid subset");
     }
@@ -444,7 +449,7 @@ mod tests {
             batch.add(None, Path::new(paths[1]), Some(30), None);
 
             let reads = std::cell::Cell::new(0);
-            let (preview, selected) = batch.observe_selection(backups, Some(&["selected".into()]), |_, _| {
+            let (preview, selected) = batch.observe_selection(backups, Some(&["selected".into()]), false, |_, _| {
                 reads.set(reads.get() + 1);
                 Some((17, 40))
             });
@@ -464,9 +469,9 @@ mod tests {
         // extent reuse or old bytes becoming free before publication.
         batch.add(None, a, Some(10), Some(u64::MAX - 20));
         batch.add(None, b, Some(10), None);
-        let exact = batch.observe_plan(backups, None, |_, _| Some((3, u64::MAX))).unwrap();
+        let exact = batch.observe_plan(backups, None, false, |_, _| Some((3, u64::MAX))).unwrap();
         assert_eq!(exact.summary(), RestoreSpace::Measured { required: u64::MAX, available: u64::MAX });
-        let short = batch.observe_plan(backups, None, |p, _| {
+        let short = batch.observe_plan(backups, None, false, |p, _| {
             Some((3, if p == backups { u64::MAX - 1 } else { u64::MAX }))
         }).unwrap();
         assert!(short.summary().insufficient());
@@ -506,7 +511,7 @@ mod tests {
         // Equal aggregate requirements and free space do not identify which
         // parent was on which device. Both mounts can swap in one refresh.
         let sample_both = |swapped| {
-            batch.observe_plan(backups, None, |p, _| {
+            batch.observe_plan(backups, None, false, |p, _| {
                 Some(if p == a { (if swapped { 8 } else { 7 }, 50) }
                     else if p == b { (if swapped { 7 } else { 8 }, 50) }
                     else if p == c { (9, 5) }
@@ -527,7 +532,7 @@ mod tests {
         let names = ["alpha".into(), "alpha".into()];
         for free in [10, 9] {
             let mut reads = BTreeMap::new();
-            let (shown, actual) = batch.observe_selection(backups, Some(&names), |p, exists| {
+            let (shown, actual) = batch.observe_selection(backups, Some(&names), false, |p, exists| {
                 *reads.entry(p.to_owned()).or_insert(0) += 1;
                 assert_eq!(exists, p == a || p == b);
                 if p == b { None }
@@ -542,7 +547,7 @@ mod tests {
             assert_eq!(reads.len(), 4);
             assert!(reads.into_values().all(|n| n == 1), "selected retry must reuse the full-plan samples");
         }
-        let (shown, actual) = batch.observe_selection(backups, Some(&names), |p, _| {
+        let (shown, actual) = batch.observe_selection(backups, Some(&names), false, |p, _| {
             (p != b && p != backups).then_some((7, u64::MAX))
         });
         assert!(shown.is_none());
@@ -559,7 +564,7 @@ mod tests {
         let names = ["alpha".into(), "alpha".into()];
         for free in [u64::MAX, u64::MAX - 1] {
             let mut reads = BTreeMap::new();
-            let (shown, actual) = batch.observe_selection(backups, Some(&names), |p, _| {
+            let (shown, actual) = batch.observe_selection(backups, Some(&names), false, |p, _| {
                 *reads.entry(p.to_owned()).or_insert(0) += 1;
                 Some((7, if p == backups { free } else { u64::MAX }))
             });
@@ -587,7 +592,7 @@ mod tests {
             (None, RestoreSpace::Unknown),
         ] {
             let mut parent_reads = Vec::new();
-            let (shown, actual) = batch.observe_selection(backups, Some(&selected), |path, must_exist| {
+            let (shown, actual) = batch.observe_selection(backups, Some(&selected), false, |path, must_exist| {
                 if path == backups {
                     assert!(!must_exist);
                     return Some((3, u64::MAX));
@@ -605,7 +610,7 @@ mod tests {
         // A valid exact reading is reused; it does not permit a second,
         // potentially larger free-space snapshot for the selected files.
         let mut reads = 0;
-        let (shown, actual) = batch.observe_selection(backups, Some(&selected), |path, must_exist| {
+        let (shown, actual) = batch.observe_selection(backups, Some(&selected), false, |path, must_exist| {
             if path == backups {
                 return Some((3, 20));
             }
@@ -621,7 +626,7 @@ mod tests {
         // Keeping the replacement selected is not permitted to guess its
         // exact destination capacity from an ancestor.
         let selected = vec!["replace".into()];
-        let (shown, actual) = batch.observe_selection(backups, Some(&selected), |path, must_exist| {
+        let (shown, actual) = batch.observe_selection(backups, Some(&selected), false, |path, must_exist| {
             if path == backups {
                 return Some((3, 100));
             }
@@ -632,4 +637,52 @@ mod tests {
         assert!(shown.is_none());
         assert_eq!(actual, RestoreSpace::Unknown);
     }
+    #[test]
+    fn m48u_retry_journal_does_not_hide_a_new_only_selected_plan() {
+        let replacements = Path::new("fixture/replacements");
+        let new_files = Path::new("fixture/new");
+        let backups = Path::new("fixture/rollback");
+        let mut batch = Batch::default();
+        batch.add(Some("replace"), &replacements.join("old"), Some(20), Some(12));
+        batch.add(None, &new_files.join("companion"), Some(5), None);
+        batch.add(Some("new"), &new_files.join("slot"), Some(7), None);
+        let selected = ["new".to_owned()];
+
+        // An unpriced rollback in the full preview does not hide a real
+        // shortage in the new-file-only answer. Every recheck samples fresh.
+        for (free, expected) in [
+            (Some(11), RestoreSpace::Measured { required: 12, available: 11 }),
+            (None, RestoreSpace::Unknown),
+            (Some(12), RestoreSpace::Measured { required: 12, available: 12 }),
+        ] {
+            let mut reads = 0;
+            let (shown, actual) = batch.observe_selection(backups, Some(&selected), true, |p, must_exist| {
+                assert_eq!(p, new_files, "the discarded replacement and its rollback were not probed");
+                assert!(!must_exist);
+                reads += 1;
+                free.map(|available| (7, available))
+            });
+            assert!(shown.is_none(), "the unpriced whole plan stays unknown");
+            assert_eq!(actual, expected);
+            assert_eq!(actual.insufficient(), free == Some(11));
+            assert_eq!(reads, 1);
+        }
+
+        // Choosing any overwrite, even with ample destination capacity, must not
+        // invent a price; the verified journal must still decide reuse.
+        let selected = ["replace".to_owned(), "new".to_owned()];
+        let (shown, actual) = batch.observe_selection(backups, Some(&selected), true, |_, _| {
+            panic!("neither identical whole plan can be priced with an unverified journal")
+        });
+        assert!(shown.is_none());
+        assert_eq!(actual, RestoreSpace::Unknown);
+
+        // With no indicated journal, the complete plan and selected-only
+        // plan use shared current observations, not a cached retry reading.
+        let selected = ["new".to_owned()];
+        let (shown, actual) = batch.observe_selection(backups, Some(&selected), false, |_, _| Some((7, 44)));
+        assert_eq!(shown.unwrap().summary(), RestoreSpace::Measured { required: 44, available: 44 });
+        assert_eq!(actual, RestoreSpace::Measured { required: 12, available: 44 });
+    }
+
 }

@@ -235,4 +235,166 @@ mod tests {
             }
         }
     }
+
+    use super::super::{DelayEdge, Input, InputStamp, Transition, TransitionTracker, WAKE_DEBOUNCE, WakeDebouncer};
+    use std::time::{Duration, Instant};
+
+    // Same signal/debounce/watch path as the monitor and GUI, without a bus,
+    // hardware or a sleep operation. The time line is synthetic.
+    struct OfflineMonitor {
+        state: State,
+        debounce: WakeDebouncer,
+        input: Input,
+        publish: Box<dyn Fn(super::Action)>,
+        watch: tokio::sync::watch::Receiver<InputStamp>,
+        tracker: TransitionTracker,
+    }
+
+    impl OfflineMonitor {
+        fn awake() -> Self {
+            let (input, publish) = Input::test_pair();
+            let mut monitor = Self {
+                state: State::default(),
+                debounce: WakeDebouncer::default(),
+                watch: input.receiver(),
+                input,
+                publish: Box::new(publish),
+                tracker: TransitionTracker::default(),
+            };
+            assert_eq!(monitor.state.snapshot(false), None);
+            monitor
+        }
+
+        fn signal(&mut self, preparing: bool, now: Instant) -> DelayEdge {
+            let (action, delay) =
+                self.debounce.logind_signal(preparing, self.state.signal(preparing), now);
+            if let Some(action) = action {
+                (self.publish)(action);
+            }
+            delay
+        }
+
+        fn settle(&mut self, now: Instant) -> Option<super::Action> {
+            let action = self.debounce.poll_settled(now);
+            if let Some(action) = action {
+                (self.publish)(action);
+            }
+            action
+        }
+
+        fn take(&mut self) -> Option<Transition> {
+            let current = self.watch.borrow_and_update();
+            self.tracker.observe(current.has_changed(), *current)
+        }
+    }
+
+    #[test]
+    fn w53_cancelled_prepare_then_rapid_wake_never_accepts_first_completion() {
+        for gui_saw_second_prepare in [false, true] {
+            let now = Instant::now();
+            let mut monitor = OfflineMonitor::awake();
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, monitor.input.clone()));
+            Input::install_output_gate(&ctx);
+
+            // A cancelled preparation is the matching 'false' signal, not a
+            // second recovery or a permanently quiesced monitor.
+            assert_eq!(monitor.signal(true, now), DelayEdge::None);
+            assert_eq!(monitor.take().unwrap().action, PrepareForSleep);
+            assert!(Input::output_blocked(&ctx));
+            let cancel = now + Duration::from_millis(7);
+            assert_eq!(monitor.signal(false, cancel), DelayEdge::Rearm);
+            let first_due = cancel + WAKE_DEBOUNCE;
+            assert_eq!(
+                monitor.signal(false, first_due - Duration::from_millis(1)),
+                DelayEdge::None
+            );
+            assert_eq!(monitor.settle(first_due - Duration::from_millis(1)), None);
+            assert!(Input::output_blocked(&ctx));
+            assert_eq!(monitor.take(), None);
+            assert_eq!(monitor.settle(first_due), Some(Resume));
+            assert_eq!(
+                monitor.take(),
+                Some(Transition { action: Resume, overtook_prepare: false })
+            );
+            let old = monitor.input.stamp();
+            Input::output_cleanup(&ctx, old);
+            assert!(Input::output_blocked(&ctx));
+
+            // The recovery output for the first edge has not answered when the
+            // next prepare/resume arrives, including a bounce inside the window.
+            let prepare2 = first_due + Duration::from_millis(1);
+            assert_eq!(monitor.signal(true, prepare2), DelayEdge::None);
+            if gui_saw_second_prepare {
+                assert_eq!(monitor.take().unwrap().action, PrepareForSleep);
+            }
+            assert!(Input::output_blocked(&ctx));
+            let wake2 = prepare2 + Duration::from_millis(2);
+            assert_eq!(monitor.signal(false, wake2), DelayEdge::Rearm);
+            assert_eq!(
+                monitor.signal(true, wake2 + Duration::from_millis(2)),
+                DelayEdge::DropAlreadyQuiesced
+            );
+            assert_eq!(monitor.settle(wake2 + WAKE_DEBOUNCE), None);
+            assert!(Input::output_blocked(&ctx));
+
+            let last_false = wake2 + WAKE_DEBOUNCE + Duration::from_millis(1);
+            assert_eq!(monitor.signal(false, last_false), DelayEdge::Rearm);
+            let second_due = last_false + WAKE_DEBOUNCE;
+            assert_eq!(monitor.settle(second_due - Duration::from_millis(1)), None);
+            assert_eq!(monitor.settle(second_due), Some(Resume));
+            assert_eq!(
+                monitor.take(),
+                Some(Transition { action: Resume, overtook_prepare: !gui_saw_second_prepare })
+            );
+
+            let current = monitor.input.stamp();
+            assert_ne!(current, old);
+            Input::output_cleanup(&ctx, current);
+            Input::output_witness(&ctx, current, false, true);
+            Input::output_cleanup(&ctx, old);
+            Input::output_witness(&ctx, old, true, false);
+            assert!(Input::output_blocked(&ctx), "first completion cannot release a newer wake");
+            assert!(!Input::queued_native_edge_current(&ctx, Some(old)));
+
+            Input::output_witness(&ctx, current, true, false);
+            assert!(!Input::output_blocked(&ctx), "current completion must leave the busy gate");
+            assert!(!Input::queued_native_edge_current(&ctx, Some(old)));
+            assert!(Input::queued_native_edge_current(&ctx, Some(current)));
+            assert_eq!(monitor.signal(false, second_due), DelayEdge::None);
+            assert_eq!(monitor.settle(second_due + WAKE_DEBOUNCE), None);
+            assert_eq!(monitor.take(), None);
+            assert!(monitor.state.is_awake());
+        }
+    }
+
+    #[test]
+    fn w53_cancelled_prepare_then_monitor_gap_has_no_phantom_wake() {
+        let now = Instant::now();
+        let mut monitor = OfflineMonitor::awake();
+        assert_eq!(monitor.signal(true, now), DelayEdge::None);
+        assert_eq!(monitor.take().unwrap().action, PrepareForSleep);
+        let cancel = now + Duration::from_millis(1);
+        assert_eq!(monitor.signal(false, cancel), DelayEdge::Rearm);
+        let lost = monitor.state.disconnected().unwrap();
+        assert_eq!(lost, MonitorLost);
+        let gap = cancel + Duration::from_millis(1);
+        assert_eq!(monitor.debounce.on_action(lost, gap), Some(MonitorLost));
+        (monitor.publish)(lost);
+        assert_eq!(monitor.take().unwrap().action, MonitorLost);
+        assert_eq!(monitor.signal(false, gap), DelayEdge::None);
+
+        let connected = monitor.state.snapshot(false).unwrap();
+        assert_eq!(connected, Reconnected);
+        assert_eq!(monitor.debounce.on_action(connected, gap), Some(Reconnected));
+        (monitor.publish)(connected);
+        assert_eq!(
+            monitor.take(),
+            Some(Transition { action: Reconnected, overtook_prepare: false })
+        );
+        assert_eq!(monitor.settle(cancel + WAKE_DEBOUNCE), None);
+        assert_eq!(monitor.signal(false, cancel + WAKE_DEBOUNCE), DelayEdge::None);
+        assert_eq!(monitor.take(), None);
+        assert!(monitor.state.is_awake());
+    }
 }

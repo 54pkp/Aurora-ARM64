@@ -1152,3 +1152,73 @@ fn m44i_bluetooth_retires_a_contact_on_native_dpi_reflow() {
     assert!(!step(1.25, touch(3, TouchPhase::Start), true));
     assert!(step(1.25, touch(3, TouchPhase::End), true));
 }
+
+#[test]
+fn m48v_bluetooth_empty_scan_retires_contact_before_same_ticket_returns() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+    for (native_touch, dpi) in [(false, 1.0), (false, 1.5), (true, 1.0), (true, 1.5)] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let pane = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 280.0));
+        let top = Rect::from_min_size(egui::pos2(16.0, 40.0), egui::vec2(320.0, 52.0));
+        let bottom = top.translate(egui::vec2(0.0, 64.0));
+        // Same visible label, different physical identity. Keep the original
+        // ticket and its exact rectangle when the empty scan is replaced.
+        let a = Id::unique(("m48v-bt", "Wireless Controller", 1_u8));
+        let b = Id::unique(("m48v-bt", "Wireless Controller", 2_u8));
+        let rows = [(a, top), (b, bottom)];
+        let mut step = |rows: &[(Id, Rect)], events: Vec<Event>| {
+            let mut input = egui::RawInput {
+                focused: true,
+                screen_rect: Some(pane),
+                events,
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point =
+                Some(dpi);
+            let mut receipts = Vec::new();
+            let mut output = ctx.run_ui(input, |ui| {
+                assert_eq!(ui.ctx().pixels_per_point(), dpi);
+                for &(id, rect) in rows {
+                    if current_row_release(ui, id, rect, pane, true) {
+                        receipts.push(id);
+                    }
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            receipts
+        };
+        let events = |finger, pressed, row: Rect| {
+            let pos = row.center();
+            let mut events = Vec::new();
+            if native_touch {
+                events.push(Event::Touch {
+                    device_id: TouchDeviceId(1),
+                    id: TouchId(finger),
+                    phase: if pressed { TouchPhase::Start } else { TouchPhase::End },
+                    pos,
+                    force: None,
+                });
+            }
+            events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            events
+        };
+
+        assert!(step(&rows, vec![]).is_empty());
+        assert!(step(&rows, events(1, true, top)).is_empty());
+        // Empty scan means the parent makes no per-row helper call at all.
+        assert!(step(&[], vec![]).is_empty());
+        assert!(step(&rows, events(1, false, top)).is_empty());
+        assert!(step(&rows, events(1, false, bottom)).is_empty());
+        assert!(step(&rows, events(2, true, top)).is_empty());
+        assert_eq!(step(&rows, events(2, false, top)), vec![a]);
+        assert!(step(&rows, events(3, true, bottom)).is_empty());
+        assert_eq!(step(&rows, events(3, false, bottom)), vec![b]);
+    }
+}

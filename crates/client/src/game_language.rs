@@ -37,9 +37,18 @@ fn insert(out: &mut Vec<String>, language: &str) {
     }
 }
 
+// Use the same known metadata identities as Library facets, but only after
+// validating the stored key. An alias can disqualify an existing offer; it
+// cannot add a Steamworks choice or imply support for a neighboring variant.
+fn denied_language(denied: &[String], id: &str) -> bool {
+    denied.iter().any(|raw| {
+        token(raw).is_some_and(|name| i18n::library_languages_match(&name, id))
+    })
+}
+
 /// Return positive declarations and explicit modern refusals independently.
 /// Unknown or absent flags are neither; only a modern supported=false is a
-/// refusal. Refusals also win over contradictory case-variant duplicates.
+/// refusal. Refusals also win over contradictory known aliases and case variants.
 pub(crate) fn declared(common: &vdf::Obj) -> (Vec<String>, Vec<String>) {
     let mut result = Vec::new();
     let mut denied = Vec::new();
@@ -52,14 +61,14 @@ pub(crate) fn declared(common: &vdf::Obj) -> (Vec<String>, Vec<String>) {
                 .and_then(|v| v.str("supported"))
                 .or_else(|| value.as_str());
             if supported.is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true")) {
-                if !denied.contains(&name) && !result.contains(&name) {
+                if !denied_language(&denied, &name) && !result.contains(&name) {
                     result.push(name);
                 }
             } else if modern && supported.is_some_and(|s| s == "0" || s.eq_ignore_ascii_case("false")) {
                 insert(&mut denied, &name);
             }
         }
-        result.retain(|name| !denied.contains(name));
+        result.retain(|name| !denied_language(&denied, name));
         // Keep the original positive modern-list precedence over legacy.
         if !result.is_empty() {
             break;
@@ -69,7 +78,7 @@ pub(crate) fn declared(common: &vdf::Obj) -> (Vec<String>, Vec<String>) {
 }
 
 fn explicitly_denied(app: &OwnedApp, id: &str) -> bool {
-    app.denied_languages.iter().any(|raw| token(raw).as_deref() == Some(id))
+    denied_language(&app.denied_languages, id)
 }
 
 /// Language IDs accepted by the client API, distinct from store-only
@@ -789,6 +798,74 @@ mod tests {
         let (supported, denied) = declared(absent.obj("common").unwrap());
         assert!(supported.is_empty());
         assert!(denied.is_empty());
+    }
+
+    #[test]
+    fn m48v_modern_regional_refusals_hide_only_their_exact_language() {
+        let info = vdf::parse(r#"
+            "common" {
+                "supported_languages" {
+                    "Brazilian" { "supported" "true" }
+                    "PT_BR" { "supported" "false" }
+                    "Portuguese" { "supported" "1" }
+                    "ES-419" "false"
+                    "LATAM" "1"
+                    "Spanish" "1"
+                    "ZH_TW" "0"
+                    "tchinese" "1"
+                    "schinese" "1"
+                    "koreana" "true"
+                    " KO " "false"
+                    "DE" "true"
+                    "custom_pack" "true"
+                }
+            }
+        "#).unwrap();
+        let (supported_languages, denied_languages) = declared(info.obj("common").unwrap());
+        let app = OwnedApp { supported_languages, denied_languages, ..Default::default() };
+        assert_eq!(app.supported_languages,
+            ["portuguese", "spanish", "schinese", "de", "custom_pack"]);
+        assert_eq!(choices(&app), ["portuguese", "spanish", "schinese"]);
+        assert_eq!(in_game_only(&app), ["de", "custom_pack"]);
+        for (ui, expected) in [("pt-BR", "portuguese"), ("es-419", "spanish"), ("zh-TW", "schinese")] {
+            let runtime = for_runtime(Some(&app), None, Some(ui));
+            assert_eq!(runtime.current, expected, "{ui}");
+            assert_eq!(runtime.available, choices(&app));
+        }
+    }
+
+    #[test]
+    fn m48v_regional_refusal_survives_legacy_and_depot_fallback() {
+        let info = vdf::parse(r#"
+            "common" {
+                "supported_languages" { "brazilian" "1" "pt-br" "0" }
+                "languages" { "brazilian" "1" "english" "1" }
+            }
+        "#).unwrap();
+        let (supported, denied) = declared(info.obj("common").unwrap());
+        assert_eq!(supported, ["english"]);
+        assert_eq!(denied, ["pt-br"]);
+
+        // Raw cached records still go through the same refusal on projection.
+        let mut app = title(&["BRAZILIAN", "pt_BR", "Portuguese"]);
+        app.app_id = 42;
+        app.denied_languages = vec![" PT-br ".into(), "pt-custom".into()];
+        assert_eq!(choices(&app), ["portuguese"]);
+        assert!(in_game_only(&app).is_empty());
+        let depot = |id, language: &str| DepotInfo {
+            id, language: language.into(), os: "linux".into(),
+            manifests: vec![("public".into(), u64::from(id), 1)],
+            ..Default::default()
+        };
+        app.depots = vec![depot(2, "brazilian"), depot(3, "portuguese")];
+        assert_eq!(content_target(&app, "linux", "public", "pt-BR"), None);
+        assert_eq!(content_target(&app, "linux", "public", "PT_pt"), Some(vec![(3, 3)]));
+        assert!(mounted_content_proven(&app, "linux", "public", "pt-BR", &[(2, 2)]));
+        app.supported_languages.clear();
+        assert_eq!(choices(&app), ["portuguese"]);
+        // Unknown/custom tokens are not mapped through UI fallback.
+        app.denied_languages = vec!["pt-custom".into(), "Portuguese (Brazil)".into()];
+        assert_eq!(choices(&app), ["brazilian", "portuguese"]);
     }
 
     #[test]

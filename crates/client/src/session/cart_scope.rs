@@ -594,4 +594,98 @@ mod tests {
         assert!(scope.preconfirm.is_none() && scope.pending.is_none());
         assert!(scope.begin(Link::Online, &fresh_ticket, true, &sink));
     }
+
+    // Reproduce the engine's wait contract without an engine, account or RPC:
+    // when another select branch wins, only the borrowed wait is dropped.
+    fn poll_cart_once(scope: &mut Scope) -> std::task::Poll<Reply> {
+        let mut next = std::pin::pin!(scope.next());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        next.as_mut().poll(&mut cx)
+    }
+
+    fn cart_event_recorder() -> (Sink, std::sync::mpsc::Receiver<Event>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        (sink, rx)
+    }
+
+    #[test]
+    fn m48u_cart_abandoned_wait_does_not_drop_the_current_read() {
+        use std::task::Poll;
+
+        let (sink, events) = cart_event_recorder();
+        let mut cart = Scope::default();
+        cart.connected(&sink);
+        let Event::CartStatus(Status::Initial(ticket)) = events.try_recv().unwrap() else {
+            panic!("a connection starts with an initial read ticket");
+        };
+        assert!(cart.begin(Link::Online, &ticket, false, &sink));
+        assert!(matches!(events.try_recv(), Ok(Event::CartStatus(Status::Loading))));
+        let (complete, receiver) = tokio::sync::oneshot::channel();
+        cart.pending = Some(Box::pin(async move { receiver.await.unwrap_or(Err(())) }));
+
+        assert!(matches!(poll_cart_once(&mut cart), Poll::Pending));
+        assert!(!complete.is_closed(), "cancelling only the wait must retain the read");
+        assert!(!cart.begin(Link::Online, &ticket, false, &sink));
+        assert!(events.try_recv().is_err());
+        assert!(complete.send(Ok(vec![model::CartLine {
+            line_item_id: 31, package_id: 42, ..Default::default()
+        }])).is_ok());
+        let Poll::Ready(result) = poll_cart_once(&mut cart) else {
+            panic!("a new wait must receive the existing operation");
+        };
+        cart.finish(result, &sink);
+        assert!(matches!(events.try_recv(), Ok(Event::Cart(lines))
+            if lines.len() == 1 && (lines[0].line_item_id, lines[0].package_id) == (31, 42)));
+        assert!(matches!(events.try_recv(), Ok(Event::CartStatus(Status::Ready(key)))
+            if !Arc::ptr_eq(&ticket, &key)));
+        assert!(matches!(poll_cart_once(&mut cart), Poll::Pending));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn m48u_cart_connection_reset_retires_a_polled_operation_before_retry() {
+        use std::task::Poll;
+
+        let (sink, events) = cart_event_recorder();
+        let former = Arc::new(());
+        let mut cart = Scope { status: Status::Unconfirmed(former.clone()), ..Default::default() };
+        assert!(cart.begin(Link::Online, &former, false, &sink));
+        assert!(matches!(events.try_recv(), Ok(Event::CartStatus(Status::Loading))));
+        let (retired, receiver) = tokio::sync::oneshot::channel();
+        cart.pending = Some(Box::pin(async move { receiver.await.unwrap_or(Err(())) }));
+        assert!(matches!(poll_cart_once(&mut cart), Poll::Pending));
+        assert!(!retired.is_closed());
+
+        cart.connected(&sink);
+        assert!(retired.is_closed(), "reset must drop the owned operation, not just its wait");
+        let Event::CartStatus(Status::Initial(initial)) = events.try_recv().unwrap() else {
+            panic!("the reset must publish a fresh initial ticket");
+        };
+        assert!(!Arc::ptr_eq(&former, &initial));
+        assert!(!cart.begin(Link::Online, &former, false, &sink));
+        assert!(events.try_recv().is_err());
+
+        assert!(cart.begin(Link::Online, &initial, false, &sink));
+        assert!(matches!(events.try_recv(), Ok(Event::CartStatus(Status::Loading))));
+        cart.pending = Some(Box::pin(std::future::ready(Err(()))));
+        let Poll::Ready(first) = poll_cart_once(&mut cart) else { panic!("ready failure"); };
+        cart.finish(first, &sink);
+        let Event::CartStatus(Status::Failed(retry)) = events.try_recv().unwrap() else {
+            panic!("a fresh read failure must not inherit uncertainty from a retired edit");
+        };
+        assert!(!Arc::ptr_eq(&retry, &initial));
+        assert!(!cart.begin(Link::Online, &initial, false, &sink));
+        assert!(cart.begin(Link::Online, &retry, false, &sink));
+        assert!(matches!(events.try_recv(), Ok(Event::CartStatus(Status::Loading))));
+        cart.pending = Some(Box::pin(std::future::ready(Ok(Vec::new()))));
+        let Poll::Ready(second) = poll_cart_once(&mut cart) else { panic!("ready success"); };
+        cart.finish(second, &sink);
+        assert!(matches!(events.try_recv(), Ok(Event::Cart(lines)) if lines.is_empty()));
+        assert!(matches!(events.try_recv(), Ok(Event::CartStatus(Status::Ready(key)))
+            if !Arc::ptr_eq(&retry, &key)));
+        assert!(events.try_recv().is_err());
+        assert!(cart.pending.is_none());
+    }
+
 }

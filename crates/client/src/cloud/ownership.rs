@@ -961,6 +961,75 @@ mod cloud_ownership {
     }
 
     #[test]
+    fn m48u_pending_check_binds_the_current_owner_and_app_before_observation() {
+        let target = Target {
+            app_id: 9,
+            steam_id: A,
+            install_dir: PathBuf::from("synthetic/library"),
+            steam_root: None,
+            config: None,
+            cell_id: 0,
+            prefix_user: None,
+        };
+        let storage = Storage(Vec::new());
+        let mut proof = sample("a");
+        proof.scope = scope(&target, &storage).unwrap();
+        let claim = offline::Claim::Verified(proof.clone());
+
+        for current in [
+            Target { steam_id: B, ..target.clone() },
+            Target { app_id: 10, ..target.clone() },
+        ] {
+            assert_eq!(validate_claim_identity(current.steam_id, current.app_id, &claim), Err(PAUSED));
+            assert!(matches!(Check::new(&current, &storage, Some(proof.clone())), Err(PAUSED)));
+        }
+
+        let current = Check::new(&target, &storage, Some(proof)).expect("matching pending claim");
+        assert_eq!(validate_claim_identity(A, 9, &claim), Ok(()));
+        assert!(!current.complete(), "claim identity alone cannot complete a scan");
+    }
+
+    #[test]
+    fn m48u_fresh_pending_check_revalidates_all_slots_after_abandoning_partial_scan() {
+        let target = Target {
+            app_id: 9,
+            steam_id: A,
+            install_dir: PathBuf::from("synthetic/library"),
+            steam_root: None,
+            config: None,
+            cell_id: 0,
+            prefix_user: None,
+        };
+        let storage = Storage(Vec::new());
+        let mut initial = sample("f");
+        initial.scope = scope(&target, &storage).unwrap();
+        let mut queued = sample("a");
+        queued.scope.clone_from(&initial.scope);
+        queued.authorize(&initial, None).unwrap();
+
+        let path = Path::new("shared");
+        let another_path = Path::new("synthetic/other");
+        let saved = "a".repeat(40);
+        let previous = "f".repeat(40);
+        queued.files.insert(key("other", another_path), FileVersion {
+            sha: previous.clone(), bytes: 7, base: Some(previous.clone()), authorized: false,
+        });
+
+        {
+            let mut partial = Check::new(&target, &storage, Some(queued.clone())).unwrap();
+            assert_eq!(partial.observe("slot", path, Some(&saved), 7, Some(&previous), Plan::Upload), Ok(()));
+            assert!(!partial.complete());
+            // Abandon the scan. There is no commit or transfer in this test.
+        }
+        let mut retry = Check::new(&target, &storage, Some(queued)).unwrap();
+        assert!(!retry.complete(), "a new check starts with no observations");
+        assert_eq!(retry.observe("other", another_path, Some(&previous), 7, Some(&previous), Plan::Same), Ok(()));
+        assert!(!retry.complete(), "an unchanged second slot cannot replace the earlier observation");
+        assert_eq!(retry.observe("slot", path, Some(&saved), 7, Some(&previous), Plan::Upload), Ok(()));
+        assert!(retry.complete(), "both confirmed observations belong to this attempt");
+    }
+
+    #[test]
     fn account_and_shared_file_version_are_both_required() {
         let mut queued = sample("a");
         queued.authorize(&sample("f"), None).unwrap();

@@ -606,6 +606,114 @@ mod tests {
     }
 
     #[test]
+    fn m48u_transport_retry_needs_a_fresh_peer_observation_and_keeps_other_receipts() {
+        use FriendRequestDecision::{Accept, Cancel, Ignore};
+        use FriendRequestStatus::{Confirmed, Rejected, Submitted, TransportFailed};
+
+        let now = Instant::now();
+        let scope = scope(12, 0);
+        let primary = 8;
+        let other = 9;
+        for (relation, decision, resolved) in [
+            (Relationship::RequestRecipient, Accept, Some(Relationship::Friend)),
+            (Relationship::RequestRecipient, Ignore, None),
+            (Relationship::RequestInitiator, Cancel, Some(Relationship::None)),
+        ] {
+            let mut book = FriendRequestBook::default();
+            let mut friends = HashMap::from([
+                (primary, relation),
+                (other, Relationship::RequestRecipient),
+            ]);
+            let roster = book.observe(scope, true, &HashSet::new(), &friends, now).unwrap();
+            let original_witness = roster.witness(primary).unwrap();
+            let (first, first_receipt) = FriendRequestAction::new(original_witness, decision, now);
+            assert!(book.admit(&first, scope, &friends, now));
+            first.submitted(false); // Local transport did not queue the action.
+            assert_eq!(first_receipt.status(), TransportFailed);
+
+            let (other_action, other_receipt) =
+                FriendRequestAction::new(roster.witness(other).unwrap(), Accept, now);
+            assert!(book.admit(&other_action, scope, &friends, now));
+            other_action.submitted(true);
+
+            let roster = book.observe(scope, false, &HashSet::from([other]), &friends, now).unwrap();
+            assert_eq!(roster.witness(primary), Some(original_witness));
+            let (repeat, rejected) = FriendRequestAction::new(original_witness, decision, now);
+            assert!(!book.admit(&repeat, scope, &friends, now));
+            assert_eq!(rejected.status(), Rejected);
+            assert_eq!(other_receipt.status(), Submitted);
+
+            let refreshed = book.observe(scope, false, &HashSet::from([primary]), &friends, now).unwrap();
+            let fresh_witness = refreshed.witness(primary).unwrap();
+            assert_ne!(fresh_witness, original_witness);
+            let (retry, retried) = FriendRequestAction::new(fresh_witness, decision, now);
+            assert!(book.admit(&retry, scope, &friends, now));
+            assert!(!book.admit(&retry.clone(), scope, &friends, now));
+            retry.submitted(true);
+            assert_eq!(retried.status(), Submitted);
+
+            friends.insert(other, Relationship::Friend);
+            book.observe(scope, false, &HashSet::from([other]), &friends, now);
+            assert_eq!(other_receipt.status(), Confirmed);
+            assert_eq!(retried.status(), Submitted);
+            assert!(book.waiting());
+
+            if let Some(relation) = resolved { friends.insert(primary, relation); }
+            else { friends.remove(&primary); }
+            let result = book.observe(scope, false, &HashSet::from([primary]), &friends, now).unwrap();
+            assert!(result.witness(primary).is_none());
+            assert_eq!(retried.status(), Confirmed);
+            assert_eq!(first_receipt.status(), TransportFailed);
+            assert_eq!(other_receipt.status(), Confirmed);
+            assert!(!book.waiting());
+        }
+    }
+
+    #[test]
+    fn m48u_cancel_confirmation_and_new_outgoing_request_keep_distinct_receipts() {
+        use FriendRequestDecision::Cancel;
+        use FriendRequestStatus::{Confirmed, Rejected, Submitted, TransportFailed};
+
+        let now = Instant::now();
+        let scope = scope(12, 0);
+        let touched = HashSet::from([8]);
+        let outgoing = map(Relationship::RequestInitiator);
+        for full_removal in [false, true] {
+            let mut book = FriendRequestBook::default();
+            let old = full(&mut book, Relationship::RequestInitiator, now);
+            let (cancel, cancelled) = FriendRequestAction::new(old, Cancel, now);
+            assert!(book.admit(&cancel, scope, &outgoing, now));
+            cancel.submitted(true);
+
+            let cleared = book.observe(scope, full_removal, &touched, &HashMap::new(), now).unwrap();
+            assert!(cleared.witness(8).is_none());
+            let next = book.observe(scope, false, &touched, &outgoing, now).unwrap().witness(8).unwrap();
+            assert_ne!(old, next);
+            let (stale, denied) = FriendRequestAction::new(old, Cancel, now);
+            assert!(!book.admit(&stale, scope, &outgoing, now));
+            assert_eq!(denied.status(), Rejected);
+
+            let (second, failed) = FriendRequestAction::new(next, Cancel, now);
+            assert!(book.admit(&second, scope, &outgoing, now));
+            second.submitted(false);
+            assert_eq!(failed.status(), TransportFailed);
+            assert_eq!(cancelled.status(), Confirmed);
+
+            let current = full(&mut book, Relationship::RequestInitiator, now);
+            let (retry, finished) = FriendRequestAction::new(current, Cancel, now);
+            assert!(book.admit(&retry, scope, &outgoing, now));
+            retry.submitted(true);
+            book.observe(scope, false, &HashSet::from([9]), &outgoing, now);
+            assert_eq!(finished.status(), Submitted);
+            book.observe(scope, !full_removal, &touched, &map(Relationship::None), now);
+            assert_eq!(finished.status(), Confirmed);
+            assert_eq!(cancelled.status(), Confirmed);
+            assert_eq!(failed.status(), TransportFailed);
+            assert!(!book.waiting());
+        }
+    }
+
+    #[test]
     fn friend_request_decision_state_rejects_raw_cache_late_roster_and_same_owner_relogin() {
         use crate::{Event, Link, State};
         let now = Instant::now();

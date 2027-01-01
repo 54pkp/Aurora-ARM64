@@ -64,6 +64,7 @@ struct Endpoint {
     layout: ChannelLayout,
     endpoint_rate: RawRate,
     endpoint_channels: RawChannels,
+    endpoint_encoding: RawEncoding,
 }
 
 // The endpoint's negotiated raw rate, not EnumFormat, an advertised
@@ -94,6 +95,44 @@ impl RawRate {
             seen = Some(rate);
         }
         seen.unwrap_or_default()
+    }
+}
+
+// Identity of the current raw sample representation, not a list of supported
+// formats. A stable node may renegotiate (e.g. S16LE -> F32LE) without changing
+// its sample rate, channel count, map or wires. Keep that PCM boundary as well.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum RawEncoding {
+    #[default]
+    Unreported,
+    Name(String),
+    Id(u32),
+    Unusable,
+}
+
+impl RawEncoding {
+    fn read(info: &Value) -> Self {
+        let mut seen = None;
+        for row in info["params"]["Format"].as_array().into_iter().flatten() {
+            if row["mediaType"].as_str() != Some("audio") || row["mediaSubtype"].as_str() != Some("raw") {
+                continue;
+            }
+            let current = match row.get("format") {
+                None => Self::Unreported,
+                Some(v) if nonempty(v).is_some() => Self::Name(v.as_str().unwrap().trim().to_owned()),
+                Some(v) => match v.as_u64().and_then(|id| u32::try_from(id).ok()).filter(|id| *id != 0) {
+                    Some(id) => Self::Id(id),
+                    None => return Self::Unusable,
+                },
+            };
+            if seen.as_ref().is_some_and(|prior| prior != &current) { return Self::Unusable; }
+            seen = Some(current);
+        }
+        seen.unwrap_or_default()
+    }
+
+    fn continues(&self, prior: &Self) -> bool {
+        *self != Self::Unusable && (*prior == Self::Unreported || self == prior)
     }
 }
 
@@ -202,6 +241,7 @@ impl ChannelLayout {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct StreamFormat {
+    encoding: RawEncoding,
     rate: RawRate,
     channels: RawChannels,
     layout: ChannelLayout,
@@ -210,6 +250,7 @@ struct StreamFormat {
 impl StreamFormat {
     fn read(info: &Value) -> Self {
         Self {
+            encoding: RawEncoding::read(info),
             rate: RawRate::read(info),
             channels: RawChannels::read(info),
             layout: ChannelLayout::read(info),
@@ -217,7 +258,8 @@ impl StreamFormat {
     }
 
     fn ambiguous(&self) -> bool {
-        self.rate == RawRate::Unusable
+        self.encoding == RawEncoding::Unusable
+            || self.rate == RawRate::Unusable
             || self.layout.ambiguous()
             || !self.channels.matches_layout(Some(&self.layout))
     }
@@ -405,6 +447,7 @@ impl Graph {
                         direction,
                         layout: ChannelLayout::read(&entry["info"]),
                         endpoint_rate: RawRate::read(&entry["info"]),
+                        endpoint_encoding: RawEncoding::read(&entry["info"]),
                         endpoint_channels: RawChannels::read(&entry["info"]),
                     });
                 }
@@ -692,6 +735,7 @@ struct RouteWiring {
     layout: Option<ChannelLayout>,
     endpoint_rate: RawRate,
     endpoint_channels: RawChannels,
+    endpoint_encoding: RawEncoding,
     stream_format: StreamFormat,
 }
 
@@ -800,6 +844,7 @@ impl Signal {
         let endpoint = graph.endpoints.iter().find(|p| p.direction == direction && p.node == endpoint);
         let layout = endpoint.map(|p| &p.layout);
         let rate = endpoint.map(|p| p.endpoint_rate).unwrap_or_default();
+        let encoding = endpoint.map(|p| &p.endpoint_encoding).unwrap_or(&RawEncoding::Unreported);
         let channels = endpoint.map(|p| p.endpoint_channels).unwrap_or_default();
         // The input client can also renegotiate independently of the source.
         // Pin both ends, not the --channels=1 command or the last device name.
@@ -828,9 +873,13 @@ impl Signal {
                 && layout == prior.layout.as_ref()
                 && !stream_format.layout.ambiguous()
                 && stream_format.layout == prior.stream_format.layout;
-            if !rate_ok || !channels_ok || !layout_ok || !prior.wires.iter().copied().eq(wires) {
+            let encoding_ok = encoding.continues(&prior.endpoint_encoding)
+                && stream_format.encoding.continues(&prior.stream_format.encoding);
+            if !encoding_ok || !rate_ok || !channels_ok || !layout_ok || !prior.wires.iter().copied().eq(wires) {
                 drop(expected);
-                let reason = if !rate_ok {
+                let reason = if !encoding_ok {
+                    format!("PipeWire {} negotiated sample format changed or became ambiguous; reopen explicitly", direction.label())
+                } else if !rate_ok {
                     match direction {
                         Direction::Input => "PipeWire capture negotiated rate changed or became ambiguous; reopen explicitly",
                         Direction::Output => "PipeWire playback negotiated sink rate changed or became ambiguous; reopen explicitly",
@@ -841,6 +890,8 @@ impl Signal {
                 self.fail(reason.clone());
                 return Err(reason);
             }
+            prior.endpoint_encoding.clone_from(encoding);
+            prior.stream_format.encoding = stream_format.encoding;
             prior.endpoint_rate = rate;
             prior.endpoint_channels = channels;
             prior.stream_format.rate = stream_format.rate;
@@ -850,7 +901,8 @@ impl Signal {
             // An absent channel map is not a fallback or a reason to invent
             // FL/FR. Require separately identifiable wires. During discovery
             // incomplete data remains pending, never proof of recovery.
-            if rate == RawRate::Unusable
+            if *encoding == RawEncoding::Unusable
+                || rate == RawRate::Unusable
                 || !channels.matches_layout(layout)
                 || layout.is_some_and(ChannelLayout::ambiguous)
                 || stream_format.ambiguous()
@@ -863,6 +915,7 @@ impl Signal {
             *expected = Some(RouteWiring {
                 wires,
                 layout: layout.cloned(),
+                endpoint_encoding: encoding.clone(),
                 endpoint_rate: rate,
                 endpoint_channels: channels,
                 stream_format,
@@ -2049,6 +2102,7 @@ mod tests {
             device: Device { id: "sink.other".into(), name: a.device.name.clone() },
             serial: 29, node: 19, direction: Direction::Output, layout: ChannelLayout::default(),
             endpoint_rate: RawRate::Unreported, endpoint_channels: RawChannels::Unreported,
+            endpoint_encoding: RawEncoding::Unreported,
         };
         graph.endpoints.push(b.clone());
         graph.clients.push((31, 9001));
@@ -4031,4 +4085,79 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m48u_raw_encoding_change_discards_an_inflight_odd_playback_suffix() {
+        use serde_json::json;
+        let mut rows = rebind_fixture(Direction::Output, 13, "sink.usb");
+        let sink = rows.iter().position(|row| row["id"] == 13).unwrap();
+        let raw = json!({"mediaType":"audio","mediaSubtype":"raw","channels":2,"rate":48000,
+            "position":["FL","FR"],"format":"S16LE"});
+        rows[sink]["info"]["params"]["Format"] = json!([raw]);
+        let old = rebind_pipe(&rebind_graph(&rows), Direction::Output, None);
+        // Capabilities can change without changing the negotiated representation.
+        rows[sink]["info"]["params"]["EnumFormat"] = json!([{"format":"F32LE"}]);
+        old.check_live_graph(&rebind_graph(&rows), old.link.unwrap()).unwrap();
+
+        rows[sink]["info"]["params"]["Format"][0]["format"] = json!("F32LE");
+        let changed = rebind_graph(&rows);
+        struct Switch<'a> { old: &'a Running, changed: &'a Graph, data: Vec<u8> }
+        impl Write for Switch<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.data.is_empty() {
+                    self.data.push(bytes[0]);
+                    let _ = self.old.check_live_graph(self.changed, self.old.link.unwrap());
+                    Ok(1) // already admitted: cannot retract this odd prefix
+                } else {
+                    self.data.extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> { panic!("no pipe flush") }
+        }
+        let mut mix: Pull = Box::new(|frame| frame.fill(-0.15));
+        let mut out = Switch { old: &old, changed: &changed, data: vec![] };
+        let mut bytes = [0; PLAYBACK_BYTES];
+        let mut frame = [0.0; FRAME];
+        let keep = playback_one_frame(&mut out, &mut mix, &old.signal, &mut bytes, &mut frame, || false).unwrap();
+        assert_eq!((keep, out.data.len()), (false, 1));
+        assert!(old.failure().is_some() && !old.signal.verify());
+
+        let fresh = rebind_pipe(&changed, Direction::Output, None);
+        let mut silent = Vec::new();
+        let mut empty: Pull = Box::new(|_| {});
+        assert!(playback_one_frame(&mut silent, &mut empty, &fresh.signal, &mut bytes, &mut frame, || false).unwrap());
+        assert_eq!(silent, vec![0; PLAYBACK_BYTES]);
+    }
+
+    #[test]
+    fn m48u_raw_encoding_learns_once_for_source_sink_and_stream() {
+        use serde_json::json;
+        for (direction, endpoint, name) in [(Direction::Input, 12, "mic.usb"), (Direction::Output, 13, "sink.usb")] {
+            for node in [endpoint, 32] {
+                let mut rows = rebind_fixture(direction, endpoint, name);
+                let at = rows.iter().position(|row| row["id"] == node).unwrap();
+                let raw = json!({"mediaType":"audio","mediaSubtype":"raw","rate":48000,"channels":2});
+                rows[at]["info"]["params"]["Format"] = json!([raw]);
+                for replacement in [None, Some(json!("S24LE")), Some(Value::Null), Some(json!(["S16LE","F32LE"]))] {
+                    let mut observed = rows.clone();
+                    let old = rebind_pipe(&rebind_graph(&rows), direction, Some(name));
+                    observed[at]["info"]["params"]["Format"][0]["format"] = json!("S16LE");
+                    let fixed = rebind_graph(&observed);
+                    old.check_live_graph(&fixed, old.link.unwrap()).unwrap();
+                    old.check_live_graph(&fixed, old.link.unwrap()).unwrap();
+                    match replacement {
+                        Some(value) => observed[at]["info"]["params"]["Format"][0]["format"] = value,
+                        None => { observed[at]["info"]["params"]["Format"] = json!([raw]); }
+                    }
+                    assert!(old.check_live_graph(&rebind_graph(&observed), old.link.unwrap()).is_err());
+                    assert!(!old.signal.verify());
+                }
+                let mut first = raw.clone(); first["format"] = json!(259);
+                let mut second = raw.clone(); second["format"] = json!(260);
+                rows[at]["info"]["params"]["Format"] = json!([first, second]);
+                assert!(!Signal::default().check_wiring(&rebind_graph(&rows), direction, 32, endpoint).unwrap());
+            }
+        }
+    }
 }

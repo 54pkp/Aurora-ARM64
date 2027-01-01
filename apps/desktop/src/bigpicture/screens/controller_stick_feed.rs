@@ -574,4 +574,72 @@ mod m42m_feed_tests {
         assert!(feed.read_with_calibration(right_at, |_| Some(8), proof, |_| panic!("replacement")).is_none());
         assert!(feed.retired);
     }
+
+    #[test]
+    fn w53_m48v_same_slot_collision_retires_an_expired_selected_visit() {
+        let now = Instant::now();
+        let old = report("same-slot", [0.875, -0.5, 0.75, 0.25]);
+        let mut replacement = report("same-slot", [0.0, 0.0, 0.75, -1.0]);
+        replacement.controllers[0].product_id = 3;
+        replacement.controllers[0].live.pad_test.axes[2] = Some(false);
+
+        let old_generation = |id: &str| (id == "same-slot").then_some(7);
+        let new_generation = |id: &str| (id == "same-slot").then_some(8);
+        let endpoint = |pad: &client::DetectedController| match pad.product_id {
+            2 => Some(21),
+            3 => Some(22),
+            _ => None,
+        };
+        let mut feed =
+            ReadOnlyStickFeed::new(now, Some(ReadOnlyStickTarget::synthetic("same-slot", 7, 21)));
+        feed.ingest(&old, now, old_generation, endpoint);
+        let first = feed.read(now, old_generation, endpoint).unwrap();
+        assert_eq!(
+            (first.instance, first.observation, first.left, first.right),
+            (7, 1, Some((0.875, 0.5)), Some((0.75, -0.25)))
+        );
+
+        let boundary = now + CAL_SAMPLE_MAX_AGE;
+        feed.permitted_at = boundary;
+        assert_eq!(feed.read(boundary, old_generation, endpoint), Some(first));
+        let expired = boundary + Duration::from_millis(1);
+        feed.permitted_at = expired;
+        assert!(
+            feed.read(expired, old_generation, endpoint).is_none(),
+            "renewing the view must not renew the old axis pair"
+        );
+
+        // Hotplug overlap can publish two rows with the same captured ID.
+        // A mismatched endpoint on the second row does not make the first
+        // unambiguous, even though the prior proof is still readable.
+        let mut overlap = old.clone();
+        overlap.controllers.extend(replacement.controllers.clone());
+        feed.ingest(&overlap, expired, old_generation, endpoint);
+        assert!(feed.retired, "same-ID overlap must retire the selected visit");
+        feed.ingest(&old, expired, old_generation, endpoint);
+        assert!(feed.read(expired, old_generation, endpoint).is_none());
+
+        let mut reopened = ReadOnlyStickFeed::new(
+            expired,
+            Some(ReadOnlyStickTarget::synthetic("same-slot", 8, 22)),
+        );
+        assert!(reopened.read(expired, new_generation, endpoint).is_none());
+        reopened.ingest(&replacement, expired, new_generation, endpoint);
+        let release = reopened.read(expired, new_generation, endpoint).unwrap();
+        assert_eq!(
+            (release.instance, release.observation, release.left, release.right),
+            (8, 1, Some((0.0, 0.0)), None),
+            "a real center on the new left stick is data, not missing; the absent right is not"
+        );
+
+        let next = expired + Duration::from_millis(1);
+        replacement.controllers[0].live.raw_lx = f32::NAN;
+        replacement.controllers[0].live.pad_test.axes[2] = Some(true);
+        reopened.ingest(&replacement, next, new_generation, endpoint);
+        let right_only = reopened.read(next, new_generation, endpoint).unwrap();
+        assert_eq!(
+            (right_only.observation, right_only.left, right_only.right),
+            (2, None, Some((0.75, 1.0)))
+        );
+    }
 }

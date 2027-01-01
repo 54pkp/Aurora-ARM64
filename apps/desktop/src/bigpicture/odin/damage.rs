@@ -41,6 +41,19 @@ fn viewport_empty_mesh_scissor(item: &ClippedPrimitive, ppp: f32, bounds: [i32; 
             .is_some_and(|[x0, y0, x1, y1]| x1 == x0 || y1 == y0)
 }
 
+// In addition to a zero physical scissor, a managed mesh with no
+// indices cannot issue a single GL_TRIANGLES primitive. The tessellator
+// retains a mesh with orphan vertices (Mesh::is_empty requires both
+// vectors empty), so scratch vertex churn can otherwise submit an
+// identical visible scene at every idle wake. Keep unprovable clips,
+// external textures and callbacks on the old conservative path.
+fn viewport_nonpainting_mesh(item: &ClippedPrimitive, ppp: f32, bounds: [i32; 2]) -> bool {
+    viewport_empty_mesh_scissor(item, ppp, bounds)
+        || matches!(&item.primitive, Primitive::Mesh(mesh)
+            if mesh.indices.is_empty() && matches!(mesh.texture_id, egui::TextureId::Managed(_))
+                && viewport_raster_clip(item, ppp, bounds).is_some())
+}
+
 #[cfg(test)]
 fn raster_clip(item: &ClippedPrimitive, ppp: f32) -> Option<[i32; 4]> {
     viewport_raster_clip(item, ppp, [1920, 1080])
@@ -161,7 +174,7 @@ fn retain_scene(
     let visible = || {
         scene
             .iter()
-            .filter(|item| !viewport_empty_mesh_scissor(item, ppp, bounds))
+            .filter(|item| !viewport_nonpainting_mesh(item, ppp, bounds))
     };
     // A small visible mesh can still own scratch capacity from a much
     // larger draw. Do not pin that allocation, or treat it as more pixels
@@ -192,7 +205,7 @@ fn equal(
     ppp: f32,
     bounds: [i32; 2],
 ) -> bool {
-    let in_view = |item: &&ClippedPrimitive| !viewport_empty_mesh_scissor(item, ppp, bounds);
+    let in_view = |item: &&ClippedPrimitive| !viewport_nonpainting_mesh(item, ppp, bounds);
     let mut a = a.iter().filter(in_view);
     let mut b = b.iter().filter(in_view);
     loop {
@@ -1542,6 +1555,106 @@ mod tests {
                 assert!(damage.last.is_none());
             }
         }
+    }
+
+    #[test]
+    fn m48v_tessellated_orphan_vertices_cannot_spend_idle_layer_slot() {
+        for ppp in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let mut renderer = crate::test_textures::FrameTextures::default();
+            let mut damage = Damage::default();
+            let size = [96, 64];
+            let logical = egui::vec2(size[0] as f32 / ppp, size[1] as f32 / ppp);
+            let screen = Rect::from_min_size(Pos2::ZERO, logical);
+            let overlay_clip = Rect::from_min_max(
+                Pos2::new(logical.x - 1.0 / ppp, logical.y - 1.0 / ppp), screen.max);
+            let mut frame = |indexed: bool, tint: u8, idle: bool, add_overlay: bool| {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                };
+                raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(ppp);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    ui.painter().with_clip_rect(screen).rect_filled(
+                        Rect::from_min_size(Pos2::ZERO, egui::vec2(16.0, 8.0)), 0.0, Color32::WHITE);
+                    if add_overlay {
+                        let mut mesh = Mesh::default();
+                        mesh.add_colored_rect(overlay_clip, Color32::from_rgb(tint, 60, 120));
+                        if !indexed { mesh.indices.clear(); }
+                        ui.painter().with_clip_rect(overlay_clip).add(egui::Shape::mesh(mesh));
+                    }
+                });
+                // Exercise actual epaint tessellation, not a hand-crafted
+                // promise of what the renderer might receive.
+                let scene = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+                let mut result = None;
+                renderer.with_frame(&mut out, |_, frame_out| {
+                    assert_eq!(frame_out.pixels_per_point, ppp);
+                    if add_overlay {
+                        assert!(scene.iter().any(|item| matches!(&item.primitive,
+                            Primitive::Mesh(mesh) if !mesh.vertices.is_empty()
+                                && mesh.indices.is_empty() != indexed
+                                && viewport_raster_clip(item, ppp, [96, 64]) == Some([95, 63, 96, 64]))),
+                            "ppp={ppp} tint={tint} indexed={indexed}, requested clip={overlay_clip:?}, actual {:?}",
+                            scene.iter().map(|item| (item.clip_rect, match &item.primitive {
+                                Primitive::Mesh(mesh) => (mesh.vertices.len(), mesh.indices.len()),
+                                _ => (0,0),
+                            })).collect::<Vec<_>>());
+                    }
+                    result = Some(damage.prepare_sized(scene, ppp, size, &frame_out.textures_delta,
+                        Some("guide"), idle));
+                });
+                result.unwrap()
+            };
+
+            assert!(frame(false, 1, true, true).is_some()); // first attachment/atlas
+            assert!(frame(false, 2, true, true).is_none()); // no indices, positive clip
+            assert!(frame(true, 3, true, true).is_some()); // first indexed pixel
+            assert!(frame(true, 3, true, true).is_none());
+            let terminal = frame(false, 4, true, true).unwrap(); // last pixel removed once
+            assert!(terminal.iter().any(|item| matches!(&item.primitive,
+                Primitive::Mesh(mesh) if mesh.indices.is_empty() && !mesh.vertices.is_empty())),
+                "submission must still return the original complete scene");
+            assert!(frame(false, 5, true, true).is_none());
+            assert!(frame(false, 0, true, false).is_none());
+            assert!(frame(false, 6, false, true).is_some()); // active frame not elided
+        }
+    }
+
+    #[test]
+    fn m48v_zero_index_safety_fallback_and_texture_delta() {
+        let mut d = Damage::default();
+        let mut scene = square();
+        let Primitive::Mesh(mesh) = &mut scene[0].primitive else { unreachable!() };
+        mesh.indices.clear();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut output = egui::FullOutput::default();
+        upload_pixel(&mut output, TextureId::default(), Color32::WHITE);
+        textures.with_frame(&mut output, |_, frame| {
+            assert!(d.prepare(scene.clone(), 1.0, &frame.textures_delta, None, true).is_some());
+        });
+        let clean = TexturesDelta::default();
+        assert!(d.prepare(Vec::new(), 1.0, &clean, None, true).is_none());
+        output.textures_delta.free(TextureId::default());
+        textures.with_frame(&mut output, |_, frame| {
+            assert!(d.prepare(scene.clone(), 1.0, &frame.textures_delta, None, true).is_some());
+        });
+        assert!(d.prepare(Vec::new(), 1.0, &clean, None, true).is_none());
+
+        // Unknown clip is not an authorized no-draw witness, even for
+        // orphan vertices. External texture and callback behavior is unchanged.
+        scene[0].clip_rect.max.x = f32::NAN;
+        assert!(d.prepare(scene.clone(), 1.0, &clean, None, true).is_some());
+        assert!(d.prepare(scene.clone(), 1.0, &clean, None, true).is_some());
+        scene[0].clip_rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(32.,16.));
+        let Primitive::Mesh(mesh) = &mut scene[0].primitive else { unreachable!() };
+        mesh.texture_id = TextureId::User(7);
+        assert!(d.prepare(scene.clone(), 1.0, &clean, None, true).is_some());
+        assert!(d.prepare(Vec::new(), 1.0, &clean, None, true).is_some());
+        scene[0].primitive = Primitive::Callback(egui::PaintCallback {
+            rect: scene[0].clip_rect, callback: Arc::new(()),
+        });
+        assert!(d.prepare(scene.clone(), 1.0, &clean, None, true).is_some());
+        assert!(d.prepare(scene, 1.0, &clean, None, true).is_some());
     }
 
     #[test]

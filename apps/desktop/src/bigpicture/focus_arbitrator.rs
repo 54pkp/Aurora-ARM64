@@ -1131,4 +1131,93 @@ mod tests {
         assert_eq!(state.active_game_for_focus_restore(), Some(22));
     }
 
+
+    #[test]
+    fn w53_m48v_wake_modal_return_retires_mixed_edges_then_admits_the_first_fresh_press() {
+        use super::super::{GestureEdges, TopLevelInputFence, isolate_root_return_batch};
+        use crate::bigpicture::input::Press;
+        use ForegroundLayer::{InGameActive, LeftSteamMenu, ModalDialog, OnScreenKeyboard, RightQam};
+        use InputRoutingTarget::{AuroraUi, OskCapture, RunningGame};
+        use InterceptDesired::{InterceptUi2, Passthrough0};
+
+        let app_id = 730;
+        let game = InGameActive { app_id };
+        let mut focus = FocusArbitratorState::new();
+        focus.apply_event(FocusEvent::GameStarted { app_id: 17 });
+        focus.apply_event(FocusEvent::OpenLeftMenu);
+        focus.apply_event(FocusEvent::GameStarted { app_id });
+        focus.apply_event(FocusEvent::OpenRightQam);
+        focus.apply_event(FocusEvent::OpenOsk);
+        focus.reconcile_modal_owner(true, false);
+        assert_eq!(focus.active_layer(), ModalDialog);
+        assert_eq!(focus.intercept_desired(), InterceptUi2);
+
+        let wake = focus.apply_event(FocusEvent::SystemWakeFromSleep);
+        assert_eq!(focus.layer_stack(), &[ForegroundLayer::LauncherBase, game]);
+        assert_eq!((wake.routing_target, wake.intercept_desired), (RunningGame, Passthrough0));
+        assert_eq!(focus.active_game_for_focus_restore(), Some(app_id));
+        assert!(!wake.refocus_launcher_window);
+
+        // Synthesize the host scheduling here, not physical input. The pure
+        // owners below are the production stack and root input-fence helpers.
+        let mut fence = TopLevelInputFence::default();
+        let idle = GestureEdges::default();
+        let down = GestureEdges { down: true, pressed: true, released: false };
+        let held = GestureEdges { down: true, ..idle };
+        let up = GestureEdges { released: true, ..idle };
+        let wake_block = fence.observe(100, wake.layer_changed, down, idle);
+        assert!(wake_block.blocks_press(Press::A, false, true));
+
+        focus.apply_event(FocusEvent::OpenRightQam);
+        focus.apply_event(FocusEvent::OpenOsk);
+        focus.reconcile_modal_owner(true, false);
+        let late_drawer = focus.apply_event(FocusEvent::CloseNativeDrawer(LeftSteamMenu));
+        let late_exit = focus.apply_event(FocusEvent::GameExited { app_id: 17 });
+        assert_eq!(late_drawer.active_layer, ModalDialog);
+        assert!(!late_drawer.layer_changed && !late_exit.refocus_launcher_window);
+        assert_eq!(late_exit.active_layer, ModalDialog);
+
+        let same_frame = fence.observe(100, false, held, idle);
+        assert!(same_frame.blocks_press(Press::A, false, true));
+
+        focus.reconcile_modal_owner(false, false);
+        assert_eq!(focus.active_layer(), OnScreenKeyboard);
+        assert_eq!((focus.routing_target(), focus.intercept_desired()), (OskCapture, InterceptUi2));
+        assert_eq!(focus.active_game_for_focus_restore(), None);
+
+        // A second activation starts while the old touch is releasing.
+        // Retire that activation's later release even after touch settles.
+        let release = fence.observe(101, false, up, down);
+        assert!(release.blocks_activation());
+        assert!(release.blocks_press(Press::A, false, true));
+        assert!(release.blocks_press(Press::A, true, true));
+        let repeat = fence.observe(101, false, idle, held);
+        assert!(repeat.blocks_press(Press::A, false, true));
+        assert!(repeat.blocks_press(Press::A, true, true));
+        let late_key = fence.observe(102, false, idle, up);
+        assert!(late_key.blocks_press(Press::A, true, true), "key release outlived the retired touch");
+        assert!(!late_key.blocks_press(Press::A, false, true));
+
+        let osk_close = focus.apply_event(FocusEvent::CloseNativeDrawer(OnScreenKeyboard));
+        assert_eq!(osk_close.active_layer, RightQam);
+        assert_eq!((osk_close.routing_target, osk_close.intercept_desired), (AuroraUi, InterceptUi2));
+        assert_eq!(focus.active_game_for_focus_restore(), None);
+
+        let fresh = fence.observe(103, false, down, idle);
+        assert!(!fresh.blocks_activation());
+        let mut presses = vec![(Press::B, false), (Press::A, false)];
+        assert!(isolate_root_return_batch(&mut presses, true, false, true, false, false));
+        assert_eq!(presses, vec![(Press::B, false)], "closing drawer cannot give its A to the game");
+        assert!(!isolate_root_return_batch(&mut presses, true, true, false, false, false));
+        assert!(presses.is_empty());
+
+        let restore = focus.apply_event(FocusEvent::CloseNativeDrawer(RightQam));
+        assert_eq!(restore.active_layer, game);
+        assert_eq!((restore.routing_target, restore.intercept_desired), (RunningGame, Passthrough0));
+        assert!(restore.layer_changed && restore.routing_changed && restore.intercept_changed);
+        assert_eq!(focus.active_game_for_focus_restore(), Some(app_id));
+        let replay = focus.apply_event(FocusEvent::CloseNativeDrawer(RightQam));
+        assert_eq!(replay.active_layer, game);
+        assert!(!replay.layer_changed && !replay.routing_changed && !replay.intercept_changed);
+    }
 }

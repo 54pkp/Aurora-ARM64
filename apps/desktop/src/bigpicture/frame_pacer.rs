@@ -1517,6 +1517,154 @@ mod tests {
         assert_eq!(FRAME_CAP_WAIT.get(), None);
     }
 
+
+    #[test]
+    fn m48v_input_burst_60_120_switches_exact_budget_without_stale_idle_wake() {
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let mut pacer=FramePacerState::new();
+        let mut wake=RootReturnWake::default();
+        let start=Instant::now();
+        let root=egui::ViewportId::ROOT;
+        let callbacks=std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink=callbacks.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            sink.lock().unwrap().push((info.viewport_id,info.delay));
+        });
+        let mut elapsed=Duration::ZERO;
+        let mut previous=None;
+        let mut frame=|period:Duration, gap:Duration, quiet:bool, focus:bool,
+                       capped:bool, inputs:u8, cost:Duration, clock:bool| {
+            elapsed+=gap;
+            let at=start+elapsed;
+            let prior=previous.map(|last:Instant|at.duration_since(last));
+            previous=Some(at);
+            callbacks.lock().unwrap().clear();
+            let mut raw=egui::RawInput{time:Some(elapsed.as_secs_f64()),
+                predicted_dt:period.as_secs_f32(),focused:false,..Default::default()};
+            let viewport=raw.viewports.entry(root).or_default();
+            viewport.focused=Some(focus);
+            viewport.occluded=Some(quiet);
+            let mut out=ctx.run_ui(raw,|ui| {
+                let current=ui.ctx();
+                let covered=current.input(|i|root_obscured(i.raw.focused,
+                    i.viewport().focused,i.viewport().occluded,true));
+                let parked=background_root_plan(true,true,covered,false).is_some();
+                assert_eq!(parked,quiet);
+                wake.publish(current,parked,true);
+                if parked{return;}
+                pacer.begin_frame();
+                for _ in 0..inputs {pacer.mark_reason(RepaintReason::UserInput);}
+                if clock {pacer.set_clock_boundary_ms(45_000);}
+                let _guard=enter_frame_cap_wait_at(Some(current),cap_fps_wait(capped,prior),at);
+                let plan=pacer.plan_repaint(elapsed.as_millis() as u64);
+                let expected=if inputs>0 {RepaintPlan::ImmediateNextFrame}
+                    else if clock {RepaintPlan::AfterDurationMs(45_000)}
+                    else {RepaintPlan::WaitForEvent};
+                assert_eq!(plan,expected);
+                plan.apply_root_backdrop_at(current,at+cost,false);
+            });
+            textures.finish(&mut out);
+            (out.viewport_output[&root].repaint_delay,
+             std::mem::take(&mut *callbacks.lock().unwrap()))
+        };
+        let p120=NATIVE_120HZ_INTERVAL;
+        let p60=CAP_60FPS_INTERVAL;
+        // Initial egui layout consumption must not be mistaken for a timer.
+        for _ in 0..3 {frame(p120,p120,false,true,false,0,Duration::ZERO,false);}
+        assert_eq!(frame(p60,p60,false,true,true,0,Duration::ZERO,true).0,
+            Duration::from_secs(45));
+        let (parked,sent)=frame(p60,p60,true,false,false,0,Duration::ZERO,false);
+        assert_eq!(parked,Duration::MAX);
+        assert!(sent.is_empty());
+        let (parked,sent)=frame(p60,Duration::from_secs(91),true,false,true,0,Duration::ZERO,false);
+        assert_eq!(parked,Duration::MAX);
+        assert!(sent.is_empty());
+        // Viewport focus leads raw focus after low-power pause. The wake is one
+        // honest visible return, not a recurring timer; rapid gamepad events
+        // share that frame rather than copying the previous long interval.
+        let (resumed,sent)=frame(p120,p120,false,true,true,16,Duration::from_millis(2),false);
+        assert_eq!(resumed,Duration::from_nanos(1));
+        assert_eq!(sent,[(root,Duration::from_nanos(1))]);
+        // Many events in each actual frame coalesce into a single scheduled
+        // callback. Cap tracks THIS frame at 60 Hz even with a 120 Hz source;
+        // no old 91-second idle interval or prior display-rate estimate.
+        for tick in 0..48 {
+            let period=if tick%2==0 {p120} else {p60};
+            let cost=match tick%4 {
+                0=>Duration::from_nanos(1),
+                1=>p120,
+                2=>p60-Duration::from_nanos(1),
+                _=>Duration::from_millis(3),
+            };
+            let (delay,sent)=frame(period,period,false,true,true,64,cost,tick%3==0);
+            let expected=p60-cost;
+            assert_eq!(delay,expected,"tick={tick}");
+            assert_eq!(sent,[(root,expected)],"tick={tick}");
+        }
+        let (settled,sent)=frame(p60,p60,false,true,true,0,Duration::ZERO,false);
+        assert_eq!(settled,Duration::MAX);
+        assert!(sent.is_empty());
+        // Uncapped immediate follows the actual callback, never a stale cap.
+        // egui intentionally arms its existing extra zero-delay settle pass;
+        // the pacer does not add a timer or a third frame.
+        for period in [p120,p60,p120] {
+            let (active,_)=frame(period,period,false,true,false,8,Duration::from_millis(2),false);
+            assert_eq!(active,Duration::ZERO);
+        }
+        let (one_settle,_)=frame(p120,p120,false,true,false,0,Duration::ZERO,false);
+        assert_eq!(one_settle,Duration::ZERO);
+        let (idle,sent)=frame(p120,p120,false,true,false,0,Duration::ZERO,false);
+        assert_eq!(idle,Duration::MAX);
+        assert!(sent.is_empty());
+        // Exactly at, and just beyond, the 60 Hz budget edge: a late
+        // foreground frame never sleeps a full extra interval and never arms
+        // a second pacing timer. The same egui settle behavior is retained.
+        for (period,cost) in [(p120,p60),(p60,p60+Duration::from_nanos(1))] {
+            let (late,_)=frame(period,period,false,true,true,32,cost,false);
+            assert_eq!(late,Duration::ZERO);
+            let (one_settle,_)=frame(period,period,false,true,true,0,Duration::ZERO,false);
+            assert_eq!(one_settle,Duration::ZERO);
+            let (idle,sent)=frame(period,period,false,true,true,0,Duration::ZERO,false);
+            assert_eq!(idle,Duration::MAX);
+            assert!(sent.is_empty());
+        }
+        // Return from an uncapped idle directly to a capped controller frame.
+        let (capped,sent)=frame(p60,p60,false,true,true,12,p120,false);
+        assert_eq!(capped,p60-p120);
+        assert_eq!(sent,[(root,p60-p120)]);
+        let (idle,sent)=frame(p60,p60,false,true,true,0,Duration::ZERO,true);
+        assert_eq!(idle,Duration::from_secs(45));
+        assert_eq!(sent,[(root,Duration::from_secs(45))]);
+    }
+
+    #[test]
+    fn m48v_budget_boundary_and_rate_switch_do_not_append_a_second_interval() {
+        let start=Instant::now();
+        let mut pacer=FramePacerState::new();
+        for previous in [None,Some(NATIVE_120HZ_INTERVAL),Some(CAP_60FPS_INTERVAL),
+                         Some(Duration::from_secs(91))] {
+            for cost in [Duration::ZERO,NATIVE_120HZ_INTERVAL,
+                CAP_60FPS_INTERVAL-Duration::from_nanos(1),CAP_60FPS_INTERVAL,
+                CAP_60FPS_INTERVAL+Duration::from_nanos(1),Duration::from_secs(1)] {
+                let due=CAP_60FPS_INTERVAL.checked_sub(cost).filter(|d|!d.is_zero());
+                let cap=cap_fps_wait(true,previous);
+                let _guard=enter_frame_cap_wait_at(None,cap,start);
+                let remaining=FRAME_CAP_WAIT.get().unwrap().remaining_at(start+cost);
+                assert_eq!(remaining,due);
+                pacer.begin_frame();
+                for _ in 0..100 {pacer.mark_reason(RepaintReason::UserInput);}
+                let plan=pacer.plan_repaint(0);
+                assert_eq!(plan.effective_delay(remaining),Some(due.unwrap_or(Duration::ZERO)));
+                pacer.begin_frame();
+                assert_eq!(pacer.plan_repaint(1).effective_delay(remaining),None);
+                let _unlimited=enter_frame_cap_wait_at(None,cap_fps_wait(false,previous),start);
+                assert!(FRAME_CAP_WAIT.get().is_none());
+                assert_eq!(plan.effective_delay(None),Some(Duration::ZERO));
+            }
+        }
+    }
+
     #[test]
     fn w52_cap_deadline_uses_current_frame_not_prior_output_interval_or_paint_cost() {
         let anchor=Instant::now()+Duration::from_secs(1);

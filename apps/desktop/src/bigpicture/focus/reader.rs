@@ -18,13 +18,18 @@ pub(crate) struct Scope {
 #[derive(Clone,Copy,Debug,Hash,PartialEq,Eq)]
 pub(crate) enum DetailSelection { Activity, YourStuff, Community, GameInfo }
 impl DetailSelection {
-    pub(crate) fn label(self)->String {
-        match self {
-            Self::Activity=>i18n::steam_loc_or("#AppDetails_Tab_Activity",i18n::t!("Activity")),
-            Self::YourStuff=>i18n::steam_loc_or("#AppDetails_Tab_YourStuff",i18n::t!("Your stuff")),
-            Self::Community=>i18n::steam_loc_or("#AppDetails_Tab_Community",i18n::t!("Community")),
-            Self::GameInfo=>i18n::steam_loc_or("#AppDetails_Tab_GameInfo",i18n::t!("Game Info")),
-        }
+    pub(crate) fn label(self) -> String {
+        self.label_for(i18n::language())
+    }
+
+    fn label_for(self, locale: i18n::Lang) -> String {
+        let (token, fallback) = match self {
+            Self::Activity => ("#AppDetails_Tab_Activity", "Activity"),
+            Self::YourStuff => ("#AppDetails_Tab_YourStuff", "Your stuff"),
+            Self::Community => ("#AppDetails_Tab_Community", "Community"),
+            Self::GameInfo => ("#AppDetails_Tab_GameInfo", "Game Info"),
+        };
+        i18n::steam_loc_for_lang(locale, token, i18n::tr_for_language(locale, fallback))
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -33,7 +38,12 @@ pub(crate) enum DetailPresentation {
     Switching{from:DetailSelection,to:DetailSelection},
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
-struct DetailPresented {scope:Scope, visit:Id, presentation:DetailPresentation}
+struct DetailPresented {
+    scope: Scope,
+    visit: Id,
+    locale: i18n::Lang,
+    presentation: DetailPresentation,
+}
 #[derive(Clone,Copy)]
 struct DetailSeen {presented:DetailPresented,frame:u64,can_announce:bool}
 
@@ -111,7 +121,7 @@ struct Pass {
     final_label: Option<Utterance>,
     empty_selection: bool,
     final_revoked: bool,
-    detail_scope:Option<Scope>,
+    detail_scope: Option<(Scope, i18n::Lang)>,
     detail_final:Option<DetailPresented>,
     candidate: Option<(Scope, CandidatePosition)>,
 }
@@ -168,7 +178,8 @@ impl Arbiter {
     }
     fn detail_layer(&mut self,stamp:Stamp,scope:Option<Scope>){
         if let Some(pass)=self.pass.as_mut().filter(|p|p.stamp==stamp && p.enabled && p.scope.is_none()){
-            pass.detail_scope=scope.filter(|s|s.layer==Layer::Page);
+            pass.detail_scope = scope.filter(|s| s.layer == Layer::Page)
+                .map(|scope| (scope, i18n::language()));
         }
     }
     fn select_detail(&mut self,stamp:Stamp,scope:Option<Scope>,visit:Id,presentation:DetailPresentation)->Effect{
@@ -180,18 +191,25 @@ impl Arbiter {
         }
         let Some(scope)=scope else{return self.revoke_frame(stamp);};
         let Some(pass)=self.pass.as_mut().filter(|p|p.stamp==stamp && p.enabled
-            && p.scope.is_none() && p.detail_scope==Some(scope)
-            && p.offers.rows.is_empty() && !p.offers.ambiguous)
+            && p.scope.is_none() && p.offers.rows.is_empty() && !p.offers.ambiguous)
             else{return self.revoke_frame(stamp);};
-        pass.detail_final=Some(DetailPresented{scope,visit,presentation});
+        let Some((_, locale)) = pass.detail_scope.filter(|(registered, _)| *registered == scope)
+            else { return self.revoke_frame(stamp); };
+        pass.detail_final = Some(DetailPresented { scope, visit, locale, presentation });
         pass.final_revoked=false;
         Effect::None
     }
     fn finish_detail(&mut self,stamp:Stamp,next:DetailPresented)->Effect{
         use DetailPresentation::*;
+        // The retained tab and any pending transition belong to the language
+        // in which they were presented, not just the same page and tab ID.
+        if next.locale != i18n::language() {
+            self.detail_seen = None;
+            return if self.last.take().is_some() { Effect::Cancel } else { Effect::None };
+        }
         let previous=self.detail_seen.take().filter(|old|
             old.frame.checked_add(1)==Some(stamp.frame) && old.presented.scope==next.scope
-                && old.presented.visit==next.visit);
+                && old.presented.visit==next.visit && old.presented.locale==next.locale);
         let (announce,can_announce)=match next.presentation {
             Switching{from,to}=>{
                 // Only a real preceding visible tab can authorize one
@@ -210,7 +228,7 @@ impl Arbiter {
         };
         self.detail_seen=Some(DetailSeen{presented:next,frame:stamp.frame,can_announce});
         if let Some(tab)=announce{
-            let label=tab.label();
+            let label = tab.label_for(next.locale);
             if label.is_empty() || label.len()>512 || label.chars().any(char::is_control){
                 return if self.last.take().is_some(){Effect::Cancel}else{Effect::None};
             }
@@ -877,6 +895,114 @@ mod tests {
         assert_eq!(a.select_detail(t,Some(page),visit,P::Switching{from:T::Activity,to:T::YourStuff}),Effect::None);
         assert_eq!(a.end(t,true,false),Effect::None);
         assert_eq!(detail_frame(&mut a,11,visit,P::Painted(T::YourStuff),true),Effect::None);
+    }
+
+
+    // Isolate the process-global UI locale from the other parallel tests.
+    fn m48v_detail_locale_fixture(mode: &str) -> bool {
+        const CHILD: &str = "AURORA_M48V_DETAIL_LOCALE_TEST";
+        if std::env::var(CHILD).as_deref() == Ok(mode) {
+            return true;
+        }
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::w53_m48v_detail_{mode}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, mode)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{name}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        false
+    }
+
+    fn m48v_detail_egui_frame(
+        ctx: &Context,
+        textures: &mut FrameTextures,
+        presentation: DetailPresentation,
+        cover: bool,
+        locale_after_selection: Option<i18n::Lang>,
+    ) -> Effect {
+        let page = scope(Layer::Page);
+        let mut effect = Effect::None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            begin(ctx, true);
+            begin_layer(ctx, None);
+            begin_detail_selection(ctx, Some(page));
+            assert_eq!(
+                select_detail_selection(ctx, Some(page), Id::unique("m48v-detail"), presentation),
+                Effect::None
+            );
+            if cover {
+                // A later foreground layer closes without a visible row.
+                begin_layer(ctx, Some(scope(Layer::Menu)));
+                select_with_scope(ctx, None, None);
+            }
+            if let Some(locale) = locale_after_selection {
+                i18n::set_language(locale);
+            }
+            effect = end(ctx, true);
+        });
+        textures.finish(&mut out);
+        effect
+    }
+
+    #[test]
+    fn w53_m48v_detail_stable_tab_locale_retires_ticket() {
+        if !m48v_detail_locale_fixture("stable_tab_locale_retires_ticket") {
+            return;
+        }
+        use DetailPresentation::Painted;
+        use DetailSelection as T;
+        use i18n::Lang::{English, SimplifiedChinese};
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let mut frame = |tab, cover| m48v_detail_egui_frame(&ctx, &mut textures, Painted(tab), cover, None);
+
+        i18n::set_language(English);
+        assert_eq!(frame(T::Activity, false), Effect::None);
+        assert_eq!(frame(T::GameInfo, false), Effect::Speak(T::GameInfo.label()));
+        assert_eq!(frame(T::GameInfo, false), Effect::None);
+        i18n::set_language(SimplifiedChinese);
+        assert_eq!(frame(T::GameInfo, false), Effect::Cancel, "retire the old-locale ticket");
+        assert_eq!(frame(T::GameInfo, false), Effect::None, "do not read stable focus again");
+        assert_eq!(frame(T::Community, false), Effect::Speak(T::Community.label()));
+        assert_eq!(frame(T::Activity, true), Effect::Cancel);
+        assert_eq!(frame(T::Activity, false), Effect::None, "empty foreground never replays Detail");
+        assert_eq!(frame(T::YourStuff, false), Effect::Speak(T::YourStuff.label()));
+        assert_eq!(frame(T::YourStuff, false), Effect::None);
+    }
+
+    #[test]
+    fn w53_m48v_detail_switching_locale_cannot_replay() {
+        if !m48v_detail_locale_fixture("switching_locale_cannot_replay") {
+            return;
+        }
+        use DetailPresentation::{Painted, Switching};
+        use DetailSelection as T;
+        use i18n::Lang::{English, SimplifiedChinese};
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let mut frame = |presented, switch| m48v_detail_egui_frame(&ctx, &mut textures, presented, false, switch);
+
+        i18n::set_language(English);
+        assert_eq!(frame(Painted(T::Activity), None), Effect::None);
+        assert_eq!(frame(Switching { from: T::Activity, to: T::YourStuff }, None), Effect::None);
+        i18n::set_language(SimplifiedChinese);
+        assert_eq!(frame(Painted(T::YourStuff), None), Effect::None, "old-locale intent is not paint proof");
+        assert_eq!(frame(Painted(T::Community), None), Effect::Speak(T::Community.label()));
+        assert_eq!(
+            frame(Painted(T::GameInfo), Some(English)), Effect::Cancel,
+            "a locale change inside the pass also retires the last utterance"
+        );
+        assert_eq!(frame(Painted(T::GameInfo), None), Effect::None, "first verified new-locale paint seeds silently");
+        assert_eq!(frame(Painted(T::Activity), None), Effect::Speak(T::Activity.label()));
     }
 
     fn ui_frame(

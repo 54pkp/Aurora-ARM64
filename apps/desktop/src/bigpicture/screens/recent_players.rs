@@ -292,6 +292,35 @@ fn open_profile(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReturnViewport {
+    body: Rect,
+    clip: Rect,
+    row_height: f32,
+}
+
+impl ReturnViewport {
+    fn fit(self, row_top: f32, scroll: f32) -> f32 {
+        let visible = self.body.intersect(self.clip);
+        if !visible.is_positive() || self.row_height <= 0.0 {
+            return scroll;
+        }
+        // These are row-top positions relative to the unscrolled body origin.
+        // If the clip is shorter than one row, show as much as it can contain.
+        let min = visible.top() - self.body.top();
+        let max = (visible.bottom() - self.body.top() - self.row_height).max(min);
+        let y = row_top - scroll;
+        if y < min {
+            row_top - min
+        } else if y > max {
+            row_top - max
+        } else {
+            scroll
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn restore_return(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -299,6 +328,7 @@ fn restore_return(
     launch_epoch: u64,
     live_ids: &[model::SteamId],
     layout: RowsLayout,
+    viewport: Option<ReturnViewport>,
 ) -> bool {
     if !ui.is_enabled()
         || !super::super::handoff::focused(ui.ctx())
@@ -323,7 +353,13 @@ fn restore_return(
     let same_session = origin.owner == owner && origin.launch_epoch == launch_epoch;
     let index = same_session.then(|| origin.destination(live_ids)).flatten();
     if let Some(index) = index {
-        let (pos, target) = origin.scroll_at(layout.top(index));
+        let row_top = layout.top(index);
+        let (pos, target) = origin.scroll_at(row_top);
+        // Each end of the saved scroll animation must keep the chosen row in
+        // the live clip, even if the viewport changed while Profile was open.
+        let (pos, target) = viewport.map_or((pos, target), |view| {
+            (view.fit(row_top, pos), view.fit(row_top, target))
+        });
         let sc = bp.scroller("page");
         sc.pos = pos;
         sc.target = target;
@@ -492,7 +528,10 @@ pub(super) fn draw(
     let pitch = row_h + 4.0 * vs;
     let layout = RowsLayout { first: sy - top, pitch };
     let painted_pos = f.view.top() - top;
-    let returned = restore_return(bp, ui, owner, launch_epoch, &live_ids, layout);
+    let returned = restore_return(
+        bp, ui, owner, launch_epoch, &live_ids, layout,
+        Some(ReturnViewport { body: f.view, clip, row_height: row_h }),
+    );
     if returned && bp.scroller("page").pos != painted_pos {
         // The parent headers are already drawn at painted_pos. Let the native
         // page scroller repaint the whole projection together; do not use an
@@ -759,6 +798,101 @@ pub(super) fn draw(
 mod tests {
     use super::*;
 
+    #[test]
+    fn w53_recent_players_back_reveals_anchor_in_current_clip() {
+        let owner = Some(76561198000000001);
+        let a = 76561198000000121;
+        let b = 76561198000000122;
+        let c = 76561198000000123;
+        let d = 76561198000000124;
+        let old = [a, d, c, b];
+        let old_layout = RowsLayout { first: 106.0, pitch: 90.0 };
+        let new_layout = RowsLayout { first: 130.0, pitch: 90.0 };
+        let row_height = 84.0;
+        let clip_top = 124.0;
+        let fixture = [
+            // Old row Y=220; after relocation, move both scroll endpoints
+            // just enough to fit the row in a short, nonzero-origin body.
+            (214.0, 0.0, vec![a, d, b, c], owner, 3, Some(b), Some((180.0, 180.0))),
+            // A stable viewport preserves independent in-flight endpoints.
+            (600.0, 0.0, vec![a, d, b, c], owner, 3, Some(b), Some((90.0, 95.0))),
+            // The lower clip boundary fits target already but not pos.
+            (300.0, 0.0, vec![a, d, b, c], owner, 3, Some(b), Some((94.0, 95.0))),
+            // A clipped header with a previously visible surviving neighbor.
+            (214.0, 10.0, vec![a, c, d], owner, 3, Some(c), Some((90.0, 90.0))),
+            // If even a full row will not fit, anchor its visible top.
+            (60.0, 0.0, vec![a, d, b, c], owner, 3, Some(b), Some((286.0, 286.0))),
+            // If only target would hide the row above the clip, clamp only it.
+            (600.0, 0.0, vec![a, d, b, c], owner, 3, Some(b), Some((270.0, 286.0))),
+            // Owner/launch changes and settled empty state never reveal old rows.
+            (214.0, 0.0, vec![a, d, b, c], Some(9), 3, None, None),
+            (214.0, 0.0, vec![a, d, b, c], owner, 4, None, None),
+            (214.0, 0.0, vec![], owner, 3, None, None),
+        ];
+        for (n, (height, inset, live, live_owner, epoch, expected, scroll)) in fixture.into_iter().enumerate() {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.switch_tab(Tab::Friends, 0.1, true);
+            bp.focus.current = Some(row_id(b));
+            {
+                let s = bp.scroller("page");
+                (s.pos, s.target) = if n == 5 { (336.0, 396.0) } else { (156.0, 161.0) };
+            }
+            open_profile(&mut bp, &ctx, 1.0, owner, 3, b, old.to_vec(), old_layout);
+            assert_eq!(bp.page(), Page::Profile(b));
+            bp.back(2.0);
+            assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+            let before = {
+                let s = bp.scroller("page");
+                (s.pos, s.target)
+            };
+            let body = Rect::from_min_size(pos2(0.0, 100.0), vec2(360.0, height));
+            let clip = Rect::from_min_max(pos2(0.0, clip_top + inset), body.right_bottom());
+            let view = ReturnViewport { body, clip, row_height };
+            for first in [true, false] {
+                let mut result = None;
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        focused: true,
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 740.0))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_clip_rect(clip);
+                        bp.focus.begin(ui, None, first);
+                        let returned = restore_return(&mut bp, ui, live_owner, epoch, &live, new_layout, Some(view));
+                        let pos = bp.scroller("page").pos;
+                        let target = bp.scroller("page").target;
+                        if let Some(sid) = expected {
+                            let idx = live.iter().position(|&id| id == sid).unwrap();
+                            let y = body.top() + new_layout.top(idx) - pos;
+                            let rect = Rect::from_min_size(pos2(16.0, y), vec2(328.0, row_height));
+                            assert!(rect.top() >= clip.top(), "fixture {n}: row under header");
+                            if clip.height() >= row_height {
+                                assert!(rect.bottom() <= clip.bottom(), "fixture {n}: row under footer");
+                                let target_y = body.top() + new_layout.top(idx) - target;
+                                assert!(target_y >= clip.top() && target_y + row_height <= clip.bottom(),
+                                    "fixture {n}: animation would hide the row");
+                            } else {
+                                assert_eq!(rect.top(), clip.top());
+                            }
+                            ui.painter().rect_filled(rect, CornerRadius::ZERO, egui::Color32::WHITE);
+                        }
+                        result = Some((returned, pos, target, bp.focus.take_press()));
+                    },
+                );
+                textures.finish(&mut output);
+                let (returned, pos, target, old_press) = result.unwrap();
+                assert_eq!(returned, first, "fixture {n}: return receipt must be single-use");
+                assert!(!old_press);
+                assert_eq!(bp.focus.current, Some(expected.map(row_id).unwrap_or_else(tab_id)));
+                assert_eq!((pos, target), scroll.unwrap_or(before), "fixture {n}");
+            }
+        }
+    }
+
     const TEST_LAYOUT: RowsLayout = RowsLayout { first: 64.0, pitch: 60.0 };
 
     #[test]
@@ -811,7 +945,7 @@ mod tests {
                             .is_some(),
                     );
                     if tab == Tab::Friends && !retained {
-                        assert!(!restore_return(&mut bp, ui, owner, 3, &[steam_id], TEST_LAYOUT));
+                        assert!(!restore_return(&mut bp, ui, owner, 3, &[steam_id], TEST_LAYOUT, None));
                     }
                 },
             );
@@ -1131,7 +1265,7 @@ mod tests {
             let mut restored = None;
             let mut out = ctx.run_ui(raw(), |ui| {
                 bp.focus.begin(ui, None, true);
-                let returned = restore_return(&mut bp, ui, Some(owner), epoch, &live_ids, new_layout);
+                let returned = restore_return(&mut bp, ui, Some(owner), epoch, &live_ids, new_layout, None);
                 let sc = bp.scroller("page");
                 restored = Some((returned, sc.pos, sc.target, bp.focus.take_press()));
             });
@@ -1170,7 +1304,7 @@ mod tests {
             let mut out = ctx.run_ui(raw(), |ui| {
                 bp.focus.begin(ui, None, false);
                 second_return = Some(restore_return(&mut bp, ui, Some(owner), resumed_epoch,
-                    &recovered_ids, old_layout));
+                    &recovered_ids, old_layout, None));
             });
             textures.finish(&mut out);
             assert_eq!(second_return, Some(false));
@@ -1285,7 +1419,7 @@ mod tests {
             }, |ui| {
                 if ui.ctx().current_pass_index() != 0 { return; }
                 bp.focus.begin(ui, dir, press);
-                let returned = restore_return(bp, ui, owner, 3, &live_ids, TEST_LAYOUT);
+                let returned = restore_return(bp, ui, owner, 3, &live_ids, TEST_LAYOUT, None);
                 let scope = Id::new(("native-recent-players-visit", owner, 3u64, bp.page_focus_epoch, bp.in_game()));
                 let mut gate = friend_categories::InputGate::begin(ui, scope, true, !returned);
                 let clip = ui.clip_rect();
@@ -1341,7 +1475,7 @@ mod tests {
                     return;
                 }
                 bp.focus.begin(ui, None, true);
-                assert!(restore_return(&mut bp, ui, owner, 3, &shrunk_ids, TEST_LAYOUT));
+                assert!(restore_return(&mut bp, ui, owner, 3, &shrunk_ids, TEST_LAYOUT, None));
                 assert!(!bp.focus.take_press(), "a retired row cannot activate its replacement");
                 assert_eq!(bp.focus.current, Some(row_id(sid_c)));
                 assert!(bp.focus.moved);
@@ -1363,7 +1497,7 @@ mod tests {
                     return;
                 }
                 bp.focus.begin(ui, None, true);
-                assert!(restore_return(&mut bp, ui, owner, 3, &[], TEST_LAYOUT));
+                assert!(restore_return(&mut bp, ui, owner, 3, &[], TEST_LAYOUT, None));
                 assert!(!bp.focus.take_press(), "the tab fallback must not inherit A");
                 assert_eq!(bp.focus.current, Some(tab_id()));
                 assert!(bp.focus.moved);

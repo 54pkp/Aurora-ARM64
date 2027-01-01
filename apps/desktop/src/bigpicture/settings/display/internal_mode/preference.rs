@@ -152,6 +152,13 @@ impl PendingRead {
         Ok(Self(result))
     }
 
+    #[cfg(test)]
+    pub(super) fn completed_fixture(record: Option<Receipt>) -> Self {
+        let result = Arc::new(OnceLock::new());
+        let _ = result.set(record);
+        Self(result)
+    }
+
     pub(super) fn result(&self) -> Option<&Option<Receipt>> { self.0.get() }
 }
 

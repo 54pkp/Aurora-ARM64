@@ -243,6 +243,56 @@ mod tests {
     use super::*;
     use OskInputLanguage::*;
 
+
+    #[test]
+    fn w53_m48v_runtime_layout_projection_recovers_across_field_and_catalog_changes() {
+        use crate::bigpicture::osk_prefs::OskPreferences;
+
+        // A future entry and duplicate must not break the ordinary one-layout
+        // rotation; its letter-only fallback is temporary, never a saved pick.
+        let pinyin_only = OskPreferences::from_json(
+            r#"{"enabled_languages":["FutureLayout","ZhCnPinyin","ZhCnPinyin"],"current_layout":"ZhCnPinyin","opacity_pct":83}"#,
+        );
+        assert_eq!(pinyin_only.languages_for_field(true), [ZhCnPinyin]);
+        assert_eq!(pinyin_only.selected_layout_for_field(true), Some(ZhCnPinyin));
+        assert_eq!(pinyin_only.languages_for_field(false), [EnUsQwerty]);
+        assert_eq!(pinyin_only.selected_layout_for_field(false), Some(EnUsQwerty));
+        assert_eq!(pinyin_only.selected_layout_for_field(true), Some(ZhCnPinyin));
+        assert_eq!(pinyin_only.current_layout, Some(ZhCnPinyin));
+        assert_eq!(pinyin_only.opacity_pct, 83);
+        let reopened = OskPreferences::try_from_json(&pinyin_only.to_json().unwrap()).unwrap();
+        assert_eq!(reopened, pinyin_only);
+
+        // Refill with an explicit choice that isn't the first literal layout.
+        // Both allowed field types must keep it, not the old fallback or the
+        // first sibling. Its direct map and symbols are usable immediately.
+        let restored = OskPreferences::from_json(
+            r#"{"enabled_languages":["ZhCnPinyin","UkUa","FutureLayout","ElGr","ElGr"],"current_layout":"ElGr","opacity_pct":83}"#,
+        );
+        assert_eq!(restored.languages_for_field(true), [ZhCnPinyin, UkUa, ElGr]);
+        assert_eq!(restored.languages_for_field(false), [UkUa, ElGr]);
+        for allow_pinyin in [false, true] {
+            let active = restored.selected_layout_for_field(allow_pinyin).unwrap();
+            assert_eq!(active, ElGr);
+            assert_eq!(matrix(active).unwrap().compact_rows(false, false)[2], "ασδφγηξκλ΄'");
+            assert!(compact_symbols(active).concat().contains('ώ'));
+        }
+
+        // If the saved direct choice goes away in the next valid record,
+        // use the first remaining known layout, not a guessed locale or EN.
+        let retired = OskPreferences::from_json(
+            r#"{"enabled_languages":["FutureLayout","UkUa","UkUa"],"current_layout":"ElGr","opacity_pct":83}"#,
+        );
+        assert_eq!(retired.current_layout, Some(UkUa));
+        for allow_pinyin in [false, true] {
+            assert_eq!(retired.languages_for_field(allow_pinyin), [UkUa]);
+            let active = retired.selected_layout_for_field(allow_pinyin).unwrap();
+            assert_eq!(active, UkUa);
+            assert_eq!(matrix(active).unwrap().compact_rows(false, false)[2], "фівапролджє");
+            assert!(compact_symbols(active).concat().contains('ʼ'));
+        }
+    }
+
     #[test]
     fn w52_native_direct_matrix_dimensions_cases_and_symbols() {
         for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty, ItItQwerty, DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty] {

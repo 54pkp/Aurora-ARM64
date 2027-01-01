@@ -491,6 +491,84 @@ fn w53_saver_shot_loss_restarts_and_nondraw_passes_do_not_skip() {
     assert!(textures.image(red.unwrap()).is_none());
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w53_m48v_saver_shot_rebuild_keeps_only_a_current_valid_texture() {
+    use super::super::screens::media::saver_shots::{SaverShot, ShotId};
+    use ShotDraw::{Drawn, Ready, Unavailable};
+    let ctx = Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut slides = ShotSlides::default();
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
+    let now = Instant::now();
+    let shot = |key, color| SaverShot {
+        id: ShotId::synthetic(key),
+        app: 42,
+        pixels: egui::ColorImage::filled([2, 2], color),
+    };
+    let mut frame = |slides: &mut ShotSlides, at, shots: &[SaverShot], paint,
+                     expected: ShotDraw, pixel: Option<Color32>, gone: Option<egui::TextureId>| {
+        let mut outcome = Unavailable;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            outcome = slides.update_and_paint(ui, rect, at, shots, paint);
+        });
+        let id = slides.current.as_ref().map(|(_, tex)| tex.id());
+        textures.with_frame(&mut out, |frame, output| {
+            assert_eq!(outcome, expected, "only a complete valid list may draw");
+            let nonempty = ctx.tessellate(output.shapes.clone(), output.pixels_per_point)
+                .into_iter().filter_map(|p| match p.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) if !mesh.indices.is_empty() => Some(mesh.texture_id),
+                    _ => None,
+                }).collect::<Vec<_>>();
+            if let Some(pixel) = pixel {
+                let id = id.expect("drawn image has a visit texture");
+                assert_eq!(frame.image(id).expect("resident synthetic pixels").pixels,
+                    vec![pixel; 4], "the visible shot must follow current list identity");
+                assert_eq!(nonempty, [id]);
+            } else {
+                assert!(id.is_none() && nonempty.is_empty(), "no visit texture or mesh for a denied frame");
+                assert!(output.textures_delta.set.is_empty(), "denied frame must not upload an image");
+            }
+        });
+        if let Some(gone) = gone {
+            assert!(textures.image(gone).is_none(), "retired visit texture must be freed");
+        }
+        id
+    };
+
+    let original = [shot(1, Color32::RED), shot(2, Color32::BLUE)];
+    let red = frame(&mut slides, now, &original, true, Drawn, Some(Color32::RED), None).unwrap();
+    let reordered = [shot(2, Color32::BLUE), shot(1, Color32::RED), shot(3, Color32::GREEN)];
+    let t = now + HOLD - Duration::from_millis(1);
+    assert_eq!(frame(&mut slides, t, &reordered, true, Drawn, Some(Color32::RED), None), Some(red));
+    assert_eq!(slides.cursor.due, Some(now + HOLD), "reorder must not restart the hold");
+    let t = now + HOLD;
+    let green = frame(&mut slides, t, &reordered, true, Drawn, Some(Color32::GREEN), Some(red)).unwrap();
+
+    // Same app, but the shown item is absent from the rebuilt list.
+    let rebuilt = [shot(4, Color32::YELLOW), shot(2, Color32::BLUE)];
+    let yellow = frame(&mut slides, t, &rebuilt, true, Drawn, Some(Color32::YELLOW), Some(green)).unwrap();
+    let mut truncated = shot(5, Color32::MAGENTA);
+    truncated.pixels.pixels.pop();
+    let malformed = [shot(4, Color32::YELLOW), truncated];
+    assert!(frame(&mut slides, t, &malformed, true, Unavailable, None, Some(yellow)).is_none());
+    assert!(slides.cursor.selected.is_none() && slides.cursor.due.is_none());
+
+    let twenty = (10..30).map(|key| shot(key, Color32::BLUE)).collect::<Vec<_>>();
+    assert!(frame(&mut slides, t, &twenty, false, Ready, None, None).is_none());
+    assert!(slides.cursor.selected.is_none());
+    let blue = frame(&mut slides, t, &twenty, true, Drawn, Some(Color32::BLUE), None).unwrap();
+    let over_limit = (10..31).map(|key| shot(key, Color32::BLUE)).collect::<Vec<_>>();
+    assert!(frame(&mut slides, t, &over_limit, true, Unavailable, None, Some(blue)).is_none());
+    assert!(frame(&mut slides, t, &[], true, Unavailable, None, None).is_none());
+    assert!(slides.cursor.selected.is_none() && slides.cursor.due.is_none());
+
+    let current = [shot(6, Color32::WHITE)];
+    let white = frame(&mut slides, t, &current, true, Drawn, Some(Color32::WHITE), None).unwrap();
+    assert_eq!(slides.cursor.due, Some(t + HOLD));
+    assert!(frame(&mut slides, t, &[], true, Unavailable, None, Some(white)).is_none());
+}
+
 #[test]
 fn w52_saver_shot_cursor_rotates_distinct_same_app_identities_and_preserves_deadline(){
     let now=Instant::now();

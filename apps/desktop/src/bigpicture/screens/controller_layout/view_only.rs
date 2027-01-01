@@ -4995,4 +4995,114 @@ Details"}else{"Ready"};
             }
         }
     }
+
+    #[test]
+    fn w53_m48v_retired_layout_rows_do_not_transfer_to_empty_or_same_caption_device() {
+        const DATA: &str = r#""controller_mappings" {
+            "title" "Offline fixture"
+            "controller_type" "DEVICE_FAMILY"
+            "actions" {
+                "primary" { "title" "SAME SET NAME" }
+                "empty" { "title" "SAME SET NAME" }
+            }
+            "group" { "id" "1" "mode" "four_buttons" "gameactions" { "primary" "LONG_COMMAND" } }
+            "preset" { "id" "0" "name" "primary" "group_source_bindings" { "1" "button_diamond active" } }
+            "preset" { "id" "1" "name" "empty" "group_source_bindings" { } }
+        }"#;
+        let old_scope = visit();
+        let fresh_scope = ReadOnlyVisit { generation: old_scope.generation + 1, ..old_scope };
+        let picked = ViewSelection::default();
+        let empty = ViewSelection { group: 1, ..picked };
+        let long_label = format!("{} END_MARKER", "Offline keyboard layout command ".repeat(9));
+        let layout = |family: &str| {
+            let source = DATA.replace("DEVICE_FAMILY", family).replace("LONG_COMMAND", &long_label);
+            LayoutDocument::parse(&source).unwrap()
+        };
+        let origin = layout("controller_neptune");
+        let replacement = layout("controller_xboxone");
+        let origin_before = origin.write();
+        let replacement_before = replacement.write();
+        let choice = BindingChoice::Auto;
+        let original = ViewLayoutSnapshot::from_resolved_snapshot(
+            old_scope, "Fixture", &choice, Some(&origin), None, None, None, "en",
+        ).unwrap();
+        let new_device = ViewLayoutSnapshot::from_resolved_snapshot(
+            fresh_scope, "Fixture", &choice, Some(&replacement), None, None, None, "en",
+        ).unwrap();
+        let view_rows = |snapshot: &ViewLayoutSnapshot, scope, selection| {
+            let doc = snapshot.displayed_document(selection);
+            let group = doc.and_then(|doc| doc.group(selection));
+            lower_rows(snapshot, scope, selection, doc, group)
+        };
+        let occupied = view_rows(&original, old_scope, picked);
+        let vacant = view_rows(&original, old_scope, empty);
+        let other = view_rows(&new_device, fresh_scope, picked);
+        let previous_binding = occupied.1[1].1.unwrap();
+        let empty_status = vacant.1[1].1.unwrap();
+        let current_binding = other.1[1].1.unwrap();
+        assert_eq!(occupied.1.len(), 2);
+        assert_eq!(vacant.1.len(), 2);
+        assert_eq!(other.1.len(), 2);
+        assert_eq!(vacant.1[1].0.text, t!("Unassigned"));
+        assert!(occupied.1[1].0.text.ends_with("END_MARKER"), "{:?}", occupied.1[1].0.text);
+        assert_eq!(occupied.1[1].0.text, other.1[1].0.text, "identical visible mappings are intentional");
+        assert_ne!(occupied.0, vacant.0);
+        assert_ne!(occupied.0, other.0);
+        assert_ne!(previous_binding, empty_status);
+        assert_ne!(previous_binding, current_binding);
+
+        for (width, scale) in [(850.0, 1.00), (690.0, 1.42), (425.0, 1.50)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 1050.0));
+            let mut focus = Focus::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut frame = |rows: &(Id, Vec<(Row, Option<Id>)>), scope: ReadOnlyVisit,
+                             selection: ViewSelection, seed: Option<Id>, press: bool, enabled: bool| {
+                if let Some(id) = seed { focus.current = Some(id); }
+                let mut seen = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, press);
+                    ui.scope(|ui| {
+                        if !enabled { ui.disable(); }
+                        let changed = reconcile_lower_focus(ui, &mut focus, scope, selection, rows.0,
+                            rows.1.iter().filter_map(|(_, id)| *id).collect());
+                        seen = Some((changed, focus.current, focus.take_press()));
+                        let galley = cfg_paint::summary_text(ui.painter(), &rows.1[1].0.text,
+                            width - 48.0, 18.0 * scale, Color32::WHITE);
+                        assert!(!galley.elided);
+                        assert!(galley.size().x <= width - 47.0);
+                        if rows.1[1].0.text.ends_with("END_MARKER") { assert!(galley.rows.len() > 1); }
+                        ui.painter().galley(pos2(24.0, 24.0), galley, Color32::WHITE);
+                    });
+                });
+                textures.finish(&mut out);
+                assert!(out.shapes.iter().any(|shape| matches!(
+                    &shape.shape, egui::Shape::Text(t) if t.galley.text() == rows.1[1].0.text
+                )));
+                seen.unwrap()
+            };
+            assert_eq!(frame(&occupied, old_scope, picked, Some(previous_binding), false, true),
+                (false, Some(previous_binding), false));
+            // A disabled measurement pass must not consume the active visit's retained roster.
+            assert_eq!(frame(&vacant, old_scope, empty, None, false, false),
+                (false, Some(previous_binding), false));
+            // The incoming A cannot claim the unassigned caption or the fallback tab.
+            assert_eq!(frame(&vacant, old_scope, empty, None, true, true),
+                (true, Some(old_scope.surface_id(empty.surface)), false));
+            // A deliberate return to the occupied group does not steal a current tab target.
+            assert_eq!(frame(&occupied, old_scope, picked, None, false, true),
+                (true, Some(old_scope.surface_id(picked.surface)), false));
+            // The host has switched visits and explicitly selected the new tab.
+            assert_eq!(frame(&other, fresh_scope, picked, Some(fresh_scope.surface_id(picked.surface)),
+                false, true), (false, Some(fresh_scope.surface_id(picked.surface)), false));
+            assert_eq!(frame(&other, fresh_scope, picked, Some(current_binding), false, true),
+                (false, Some(current_binding), false));
+        }
+        assert_eq!(origin.write(), origin_before);
+        assert_eq!(replacement.write(), replacement_before);
+    }
+
 }

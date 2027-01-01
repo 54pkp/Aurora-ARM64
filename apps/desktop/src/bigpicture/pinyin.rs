@@ -1389,4 +1389,64 @@ mod tests {
             assert!(ime.is_empty());
         }
     }
+
+    #[test]
+    fn m48v_rejected_paged_prefix_and_same_code_resegmentation_keep_live_tail() {
+        // The same normalized dictionary key can still mean different words
+        // and byte offsets. A rejected write restores an exact candidate page.
+        let mut ime = compose("shi’fan'gan");
+        assert!(ime.next_page() && ime.next_page());
+        let old_revision = ime.revision();
+        let old_page = ime.candidates().to_vec();
+        let original = ime.spelling().expect("paged preedit");
+        assert_eq!((ime.page(), old_page[1]), (3, "时"));
+        assert_eq!(ime.commit(1), Some("时"));
+        assert_eq!((ime.preedit(), ime.page()), ("fan'gan", 1));
+        assert_eq!(ime.candidates().first().copied(), Some("反感"));
+
+        ime.restore(original);
+        assert_ne!(ime.revision(), old_revision);
+        assert_eq!((ime.preedit(), ime.page()), ("shi'fan'gan", 3));
+        assert_eq!(ime.candidates(), old_page.as_slice());
+
+        // Re-open a differently segmented spelling with the same normalized
+        // key while the prefix lookup cache is still warm.
+        let mut other = compose("shi'fang’an");
+        assert!(other.next_page());
+        let changed = ime.revision();
+        let prior = ime.spelling().expect("spelling for rollback");
+        ime.restore(other.spelling().expect("alternate spelling"));
+        assert_ne!(ime.revision(), changed);
+        assert_eq!((ime.preedit(), ime.page()), ("shi'fang'an", 2));
+        assert_eq!(ime.candidates(), other.candidates());
+        assert_eq!(ime.commit(0), Some("石方"));
+        assert_eq!((ime.preedit(), ime.page()), ("an", 1));
+
+        // Restore and finish the original split once more, then reject empty
+        // actions and check that a no-match spelling exposes no saved slots.
+        ime.restore(prior);
+        assert_eq!(ime.commit(1), Some("时"));
+        assert_eq!(ime.preedit(), "fan'gan");
+        assert_eq!(ime.commit(0), Some("反感"));
+        assert_eq!(ime.page_count(), 0);
+        assert!(!ime.backspace() && !ime.prev_page() && !ime.next_page());
+        assert!(ime.spelling().is_none() && ime.commit(0).is_none());
+
+        for ch in "qqqq".chars() {
+            assert!(ime.push(ch));
+        }
+        assert_eq!((ime.page(), ime.page_count()), (0, 0));
+        assert!(ime.candidates().is_empty() && ime.commit(0).is_none());
+        assert!(ime.backspace());
+        ime.clear();
+        let empty_revision = ime.revision();
+        assert!(!ime.backspace() && !ime.prev_page() && !ime.next_page());
+        assert_eq!(ime.revision(), empty_revision);
+
+        for ch in "fang’an".chars() {
+            assert!(ime.push(ch));
+        }
+        assert_eq!(ime.commit(0), Some("方案"));
+        assert!(ime.is_empty());
+    }
 }

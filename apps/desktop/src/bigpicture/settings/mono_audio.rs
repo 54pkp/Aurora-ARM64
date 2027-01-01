@@ -267,6 +267,76 @@ mod tests {
         assert_eq!(fence.accept(on_release, on, true), Some(false));
     }
 
+
+    #[test]
+    fn w53_m48v_mono_same_output_refresh_after_receipt_gap_retires_held_input() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        use std::time::{Duration, Instant};
+        use crate::bigpicture::system::audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+        use egui::{Event, Modifiers, PointerButton};
+
+        let start = Instant::now();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let epoch = crate::bigpicture::system::Controls::settings_output_epoch();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let epoch = 0;
+        let first = PhysicalOutput {
+            target: SettingsAudioTarget {
+                server: SettingsAudioServer { cookie: 7, socket_device: 9, socket_inode: 11 },
+                kind: SettingsAudioKind::Output, index: 5, serial: 50, name: "same-output".into(),
+            },
+            port: Some("speaker".into()), epoch,
+            lease: Arc::new(AtomicBool::new(true)), sampled_at: start,
+        };
+        let retry = Observed {
+            failure: Some(MonoFailure::Readback), input_epoch: 9, ..Observed::default()
+        };
+        // Only the observation age changes; no visible unavailable frame occurs.
+        // In particular an equal target and even the same lease are insufficient.
+        for (age_ms, admitted) in [(5999, true), (6000, false)] {
+            let ctx = egui::Context::default();
+            let pos = egui::pos2(100.0, 90.0);
+            let pointer = |pressed| Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            let mut fence = EdgeFence::default();
+            let draw = |fence: &mut EdgeFence, output: &PhysicalOutput, now, events| {
+                assert!(fence.observe_output(retry, Some(output), now));
+                let mut shown = None;
+                let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    let visit = Visit::for_frame(ui.ctx(), 1, 2);
+                    shown = fence.present_frame(Some(visit), retry, ui.ctx()).0;
+                });
+                crate::test_textures::finish_frame(&ctx, &mut frame);
+                shown.unwrap()
+            };
+
+            draw(&mut fence, &first, start, vec![]);
+            let held = draw(&mut fence, &first, start, vec![Event::PointerMoved(pos), pointer(true)]);
+            assert!(!held.blocked);
+
+            let now = start + Duration::from_millis(age_ms);
+            let refreshed = PhysicalOutput { sampled_at: now, ..first.clone() };
+            // Check the release closure before a repaint can replace the presentation.
+            assert_eq!(fence.output_current(retry, Some(&refreshed), now), admitted);
+            let up = draw(&mut fence, &refreshed, now, vec![pointer(false)]);
+            assert!(!up.actual.enabled && !up.actual.pending);
+            assert_eq!(up.blocked, !admitted);
+            assert_eq!(fence.accept(up, retry, true), admitted.then_some(true));
+            assert_eq!(fence.accept(up, retry, true), None);
+
+            if !admitted {
+                draw(&mut fence, &refreshed, now, vec![]);
+                let down = draw(&mut fence, &refreshed, now, vec![pointer(true)]);
+                assert!(!down.blocked);
+                let fresh = draw(&mut fence, &refreshed, now, vec![pointer(false)]);
+                assert!(fence.output_current(retry, Some(&refreshed), now));
+                assert_eq!(fence.accept(fresh, retry, true), Some(true));
+                assert_eq!(fence.accept(fresh, retry, true), None);
+            }
+        }
+    }
+
     #[test]
     fn m46a_mono_unknown_readback_back_and_replug_require_fresh_activation() {
         use std::sync::{Arc, atomic::{AtomicBool, Ordering}};

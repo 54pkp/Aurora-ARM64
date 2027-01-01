@@ -626,6 +626,78 @@ mod tests {
         assert!(cache.queue(now + RETRY));
     }
 
+
+    #[test]
+    fn m48v_couch_chat_three_overlapping_reloads_do_not_revive_cancelled_slot() {
+        let owner = 17;
+        let en = i18n::Lang::English;
+        let zh = i18n::Lang::SimplifiedChinese;
+        let now = Instant::now();
+        let mut cache = Cache::default();
+        cache.select(owner);
+        let epoch = cache.epoch;
+        let base = store::Record::blank(owner);
+        let defaults_en = base.snapshot(epoch, en);
+        let long = "再玩一局 / Encore / Готово / e\u{301} / 🎮 ".repeat(7);
+        let mut first = defaults_en.clone();
+        first.slots[0] = "old numbered slot".into();
+        first.slots[7] = long.clone();
+        let first_record = base.edited(&defaults_en, &first).unwrap().unwrap();
+        let current = first_record.snapshot(epoch, en);
+        let mut reset = current.clone();
+        reset.slots[0] = "\u{3000}\u{200b} ".into();
+        let cleared = first_record.edited(&current, &reset).unwrap().unwrap();
+        let shown = cleared.snapshot(epoch, zh);
+        let mut latest = shown.clone();
+        latest.slots[5] = "third reload / أحدث / 新しい".into();
+        let newest = cleared.edited(&shown, &latest).unwrap().unwrap();
+
+        cache.phase = Phase::Ready(first_record.clone());
+        let before = cache.ready(en).unwrap();
+        let mut cancelled = before.clone();
+        cancelled.slots[7] = "cancelled text".into();
+        drop(cancelled);
+        assert_eq!(cache.ready(en).unwrap(), before);
+
+        let one = VisitRead::default();
+        let two = VisitRead::default();
+        let three = VisitRead::default();
+        let begin = |cache: &mut Cache, ticket| {
+            assert!(cache.begin_visit_read(ticket));
+            assert!(cache.queue(now));
+            let Some(WorkerRequest::Load { owner: requested, epoch: requested_epoch, generation }) =
+                cache.pending.take()
+            else { panic!("visit must only queue a read"); };
+            assert_eq!((requested, requested_epoch), (owner, epoch));
+            generation
+        };
+        let first_gen = begin(&mut cache, &one);
+        let second_gen = begin(&mut cache, &two);
+        let third_gen = begin(&mut cache, &three);
+        assert!(!cache.begin_visit_read(&one));
+        assert!(!cache.begin_visit_read(&two));
+        cache.finish_load(owner, epoch, second_gen, Ok(cleared), now);
+        assert!(cache.ready(zh).is_none(), "replaced middle load must not publish while the newest is pending");
+        cache.finish_load(owner, epoch, third_gen, Ok(newest), now);
+        cache.finish_load(owner, epoch, first_gen, Ok(first_record), now);
+        assert!(cache.begin_visit_read(&three));
+        assert!(!cache.queue(now));
+        for lang in [en, zh] {
+            let visible = cache.ready(lang).unwrap();
+            assert_eq!(visible.slots[0], default_for(0, lang));
+            assert_eq!(visible.slots[5], latest.slots[5]);
+            assert_eq!(visible.slots[7], long);
+            for index in [1, 2, 3, 4, 6] {
+                assert_eq!(visible.slots[index], default_for(index, lang));
+            }
+        }
+        assert!(matches!(cache.prepare_save(owner, &before, &before, en),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        let fresh = cache.ready(zh).unwrap();
+        let (_, desired, _) = cache.prepare_save(owner, &fresh, &fresh, zh).unwrap();
+        assert!(desired.is_none(), "an unchanged fresh snapshot cannot produce a write candidate");
+    }
+
     #[test]
     fn w50_quick_chat_single_line_unicode_and_whole_value_bounds() {
         assert!(valid("公开测试 👨‍👩‍👧 e\u{301}"));

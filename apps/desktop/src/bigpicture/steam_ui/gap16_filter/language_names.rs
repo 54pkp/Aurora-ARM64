@@ -70,17 +70,31 @@ pub(super) fn choices(m: &LibraryModel, selection: &FilterValues, ui_language: L
     let mut languages = m.gap16_languages.clone();
     let selected = selection.language.as_deref();
     super::super::retain_selected_facet(&mut languages, selected);
-    choices_from_inventory(&languages, selected, ui_language)
+    choices_from_inventory(languages, selected, ui_language)
 }
 
-fn choices_from_inventory(languages: &[String], selected: Option<&str>, ui_language: Lang) -> Vec<Choice> {
+fn choices_from_inventory(
+    mut languages: Vec<String>,
+    selected: Option<&str>,
+    ui_language: Lang,
+) -> Vec<Choice> {
+    // Case-only duplicates already share a facet key. Choose their original
+    // spelling deterministically before deduplication so a reordered catalogue
+    // cannot change either the displayed label or the selected row's payload.
+    // Prefer the ordinary lower-case spelling when the feed supplies it; do
+    // not rewrite a raw value or collapse genuinely distinct regional keys.
+    let capitals = |s: &str| s.bytes().filter(u8::is_ascii_uppercase).count();
+    languages.sort_unstable_by(|a, b| {
+        let (a, b) = (a.trim(), b.trim());
+        (capitals(a), a).cmp(&(capitals(b), b))
+    });
     let mut rows = vec![Choice {
         id: Id::unique("gap16-all-languages"),
         label: i18n::tr_for_language(ui_language, "All languages").into(),
         checked: selected.is_none_or(|v| v.trim().is_empty()),
         action: Some(LibraryAction::SetFacetLanguage(None)),
     }];
-    let mut options: Vec<_> = unique_language_choices(languages).map(|raw| {
+    let mut options: Vec<_> = unique_language_choices(&languages).map(|raw| {
         let key = i18n::library_language_key(raw).into_owned();
         let chosen = selected.is_some_and(|active| i18n::library_languages_match(active, &key));
         let label = i18n::library_language_name(ui_language, raw).into_owned();
@@ -128,7 +142,7 @@ mod tests {
         let id = |raw: &str| Id::unique(("gap16-language", i18n::library_language_key(raw).as_ref()));
         let ids = [id(&space), id(&underscore)];
         let locale = Lang::English;
-        let rows = choices_from_inventory(&inventory, Some("zh-Hant"), locale);
+        let rows = choices_from_inventory(inventory.clone(), Some("zh-Hant"), locale);
         let lookup = |needle| rows.iter().find(|r| r.id == needle).unwrap();
 
         // Check the actual painted leading line, not just that full strings
@@ -183,13 +197,13 @@ mod tests {
         assert_ne!(lookup(id("pt-br")).label, lookup(id("pt-pt")).label);
 
         inventory.reverse();
-        let refreshed = choices_from_inventory(&inventory, Some("zh-Hant"), locale);
+        let refreshed = choices_from_inventory(inventory.clone(), Some("zh-Hant"), locale);
         for (old, new) in rows.iter().zip(&refreshed) {
             assert_eq!((old.id, &old.label, old.checked, &old.action),
                 (new.id, &new.label, new.checked, &new.action));
         }
         assert_eq!(rows.len(), refreshed.len());
-        let chinese = choices_from_inventory(&inventory, Some("zh-Hant"), Lang::SimplifiedChinese);
+        let chinese = choices_from_inventory(inventory.clone(), Some("zh-Hant"), Lang::SimplifiedChinese);
         assert_eq!(chinese.len(), rows.len());
         assert_eq!(unique(&chinese), chinese.len());
         for (key, label) in [("schinese", "简体中文"), ("tchinese", "繁体中文"),
@@ -214,7 +228,7 @@ mod tests {
         ]
         .map(str::to_owned);
         let selected = "zh-Hant";
-        let rows = choices_from_inventory(&inventory, Some(selected), Lang::English);
+        let rows = choices_from_inventory(inventory.to_vec(), Some(selected), Lang::English);
         let find = |key| {
             rows.iter()
                 .find(|row| row.id == Id::unique(("gap16-language", key)))
@@ -289,7 +303,7 @@ mod tests {
         }
         assert!(retained.label.starts_with("[2] "));
         let reversed = inventory.into_iter().rev().collect::<Vec<_>>();
-        let refreshed = choices_from_inventory(&reversed, Some(selected), Lang::English);
+        let refreshed = choices_from_inventory(reversed, Some(selected), Lang::English);
         assert!(
             rows.iter()
                 .map(|r| (r.id, &r.label, r.checked, &r.action))
@@ -297,5 +311,47 @@ mod tests {
                     .iter()
                     .map(|r| (r.id, &r.label, r.checked, &r.action)))
         );
+    }
+
+    #[test]
+    fn w53_case_duplicate_language_rows_keep_the_same_caption_and_action_after_refresh() {
+        let mut inventory = [
+            "  ZH-cn ", "schinese", "zh-TW", "tchinese", "zh-HK", "de-AT",
+            "DE-at", "de-at", "Fr-CA", "fr-ca", "FR-ca", "pt-PT", "pt-BR",
+            "  ", "", "___",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let reversed = inventory.iter().rev().cloned().collect::<Vec<_>>();
+        let id = |key| Id::unique(("gap16-language", key));
+        for locale in Lang::ALL {
+            let rows = choices_from_inventory(inventory.clone(), None, locale);
+            let reordered = choices_from_inventory(reversed.clone(), None, locale);
+            assert_eq!(rows.len(), 8 + 1); // 8 identities, plus Clear.
+            let before = rows
+                .iter()
+                .map(|r| (r.id, &r.label, r.checked, &r.action))
+                .collect::<Vec<_>>();
+            let after = reordered
+                .iter()
+                .map(|r| (r.id, &r.label, r.checked, &r.action))
+                .collect::<Vec<_>>();
+            assert_eq!(before, after, "feed order changed a row in {locale:?}");
+            assert!(rows[0].checked);
+            assert!(!rows.iter().any(|row| row.label.trim().is_empty()));
+            let at = rows.iter().find(|row| row.id == id("de-at")).unwrap();
+            assert_eq!(at.label, "De-at");
+            assert_eq!(at.action, Some(LibraryAction::SetFacetLanguage(Some("de-at".into()))));
+        }
+        inventory.reverse();
+        let zh = choices_from_inventory(inventory, Some("  DE-AT "), Lang::SimplifiedChinese);
+        assert!(!zh[0].checked);
+        let active = zh.iter().find(|row| row.id == id("de-at")).unwrap();
+        assert!(active.checked);
+        assert_eq!(active.action, Some(LibraryAction::SetFacetLanguage(None)));
+        assert_eq!(zh.iter().find(|row| row.id == id("schinese")).unwrap().label, "简体中文");
+        assert_eq!(zh.iter().find(|row| row.id == id("tchinese")).unwrap().label, "繁体中文");
+        assert_eq!(zh.iter().find(|row| row.id == id("___")).unwrap().label, "未知语言");
+        assert!(!zh.iter().find(|row| row.id == id("zh-hk")).unwrap().checked);
     }
 }

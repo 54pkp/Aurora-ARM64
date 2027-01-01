@@ -1376,4 +1376,64 @@ mod tests {
         });
         assert!(!is_open(&bp) && bp.settings.controller_templates.return_to.is_none());
     }
+
+    #[test]
+    fn m48v_builtin_unavailable_round_trip_retires_previous_preview_and_input() {
+        let ctx = Context::default();
+        let current = origin(54321);
+        let mut bp = virtual_controller(&ctx, current.game);
+        let built_in = ControllerTemplateId::NintendoFaceLayout;
+        let unavailable = ControllerTemplateId::OfficialGameDefault;
+        let compact = Rect::from_min_size(pos2(20., 0.), vec2(540., 470.));
+        let draw_panel = |bp: &mut BigPicture, ui: &Ui| {
+            bp.focus.begin(ui, None, false);
+            draw(bp, ui, Some(&current), compact, 28., 0., 500., 1.5,
+                egui::Color32::WHITE).expect("current pane")
+        };
+        let title = |id: ControllerTemplateId| format!("{} · #{}", i18n::tr(id.name_en()), current.game);
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
+        let old_panel = bp.settings.controller_templates.active.as_ref().unwrap().panel_id;
+
+        for option in [built_in, unavailable, built_in] {
+            let previous = if option == built_in { unavailable } else { built_in };
+            let ready = frame(&ctx, |ui| {
+                assert!(update(&mut bp, Intent::Preview(option)));
+                let mut duplicate = vec![(Press::B, false), (Press::A, false)];
+                assert!(capture(&mut bp, ui.ctx(), &mut duplicate, true) && duplicate.is_empty());
+                assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen,
+                    Screen::Preview(option));
+                draw_panel(&mut bp, ui);
+            });
+            assert!(has_text(&ready, &title(option)));
+            assert!(!has_text(&ready, &title(previous)) && !has_text(&ready, t!("Apply")));
+            assert!(has_text(&ready, t!("Back")));
+            assert_eq!(has_text(&ready, t!("Nintendo ABXY")), option == built_in);
+            assert_eq!(has_text(&ready, t!("Unavailable")), option == unavailable);
+
+            frame(&ctx, |ui| {
+                let mut back = vec![(Press::B, false), (Press::A, false)];
+                assert!(capture(&mut bp, ui.ctx(), &mut back, true) && back.is_empty());
+                assert!(handle_direct_back(&mut bp));
+                draw_panel(&mut bp, ui);
+                assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
+                assert_eq!(bp.focus.current, Some(template_id(old_panel, option)));
+            });
+        }
+
+        frame(&ctx, |ui| {
+            let mut back = vec![(Press::B, false)];
+            assert!(capture(&mut bp, ui.ctx(), &mut back, true));
+            assert!(!is_open(&bp));
+            assert!(!open_from_hit(&mut bp, ui, current.clone(), view(), true));
+        });
+        frame(&ctx, |ui| {
+            assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true));
+            let active = bp.settings.controller_templates.active.as_ref().unwrap();
+            assert_eq!(active.screen, Screen::List);
+            assert_ne!(active.panel_id, old_panel);
+            assert_ne!(back_id(active.panel_id, Screen::Preview(built_in)),
+                back_id(old_panel, Screen::Preview(built_in)));
+        });
+    }
+
 }

@@ -1401,6 +1401,137 @@ mod tests {
     }
 
     #[test]
+    fn m48v_history_same_geometry_replacement_unknown_hz_and_catalog_rebuild() {
+        let mut s = fixture();
+        let original = s.current.unwrap();
+        let target = Mode { width:720, height:1280, ..original };
+        let choice = ModeChoice::Override(target.into());
+        let r = ReviewUi { scope:scope(), generation:s.generation, ticket:71, choice,
+            identity:s.identity.unwrap(), original, target, rotation:"90", last_frame:10,
+            preview_frame:Some(9), keep_at:Instant::now(), decision:Some(true) };
+        s.resolutions.push(target.into());
+        let terminal = Readback { generation:s.generation+1, current:Some(target),
+            choice:Some(choice), ticket:Some(r.ticket), phase:Phase::Confirmed,
+            remaining_ms:0, ..s.clone() };
+        let record = preference::confirmed(&r,&terminal).expect("exact explicit Keep");
+        let old_history = record.saved_panel(r.identity,"90").unwrap();
+        assert_eq!(old_history.label(),"1280 × 720 @ 120.000 Hz");
+
+        let ctx=egui::Context::default();
+        let reads=std::cell::Cell::new(0);
+        let draw=|view:&GuardView| {
+            let mut capture=None;
+            let mut out=ctx.run_ui(egui::RawInput::default(),|ui| {
+                let source=&view.readback;
+                let key=SavedScope::verified(scope(),view,None);
+                let history=saved_panel_with(ui.ctx(),key,|_,_| {
+                    reads.set(reads.get()+1);
+                    Ok(preference::PendingRead::completed_fixture(Some(record.clone())))
+                });
+                let step=step_with(source,scope(),true,MODE,|_,_,_,_,_,_,_| {
+                    panic!("projection must not invoke an output action")
+                });
+                let live=current_label(source);
+                ui.label(&live);
+                if let Some(history)=history { ui.label(history.label()); }
+                capture=Some((history,live,step.menu));
+            });
+            crate::test_textures::finish_frame(&ctx,&mut out);
+            capture.unwrap()
+        };
+
+        // A: the verified historical receipt appears only after the reader
+        // completes; its old 720p is not the currently selected choice.
+        s.generation=terminal.generation+1;
+        let first=GuardView { access:GuardAccess::Observed, readback:s.clone() };
+        assert!(draw(&first).0.is_none());
+        let (shown,live,menu)=draw(&first);
+        assert_eq!(shown,Some(old_history));
+        assert_eq!(live,"1920 × 1080 @ 120.000 Hz");
+        let menu=menu.unwrap();
+        assert_eq!(menu.selected,None);
+        assert_eq!(reads.get(),1);
+
+        // B: same connector name, mode, resolution roster, and orientation;
+        // different authenticated physical identity. No old history or token.
+        let mut replacement=s.clone();
+        replacement.identity=Some([4;32]);
+        replacement.generation+=1;
+        let replacement=GuardView {access:GuardAccess::Observed,readback:replacement};
+        let (history,live,fresh)=draw(&replacement);
+        assert!(history.is_none());
+        assert_eq!(live,"1920 × 1080 @ 120.000 Hz");
+        let fresh=fresh.unwrap();
+        assert_eq!(fresh.selected,None);
+        assert_eq!(fresh.entries.iter().map(|(_,v)|v).collect::<Vec<_>>(),
+            menu.entries.iter().map(|(_,v)|v).collect::<Vec<_>>());
+        assert!(fresh.entries.iter().all(|(key,_)|menu.entries.iter().all(|(old,_)|old!=key)));
+        assert!(draw(&replacement).0.is_none(), "a completed read of A must not be shown for B");
+        assert_eq!(reads.get(),2);
+
+        // C: same replacement device transiently reports unknown refresh,
+        // then an external connector is observed; neither can read history
+        // or expose an internal-mode action, even if dimensions are intact.
+        let mut unknown=replacement.readback.clone();
+        unknown.current.as_mut().unwrap().mhz=0;
+        let unknown=GuardView { access:GuardAccess::ReadbackUnavailable,readback:unknown };
+        let (history,live,options)=draw(&unknown);
+        assert!(history.is_none() && options.is_none());
+        assert_eq!(live,t!("Unknown"));
+        let mut external=replacement.readback.clone();
+        external.connector="HDMI-A-1".into();
+        let external=GuardView {access:GuardAccess::ReadbackUnavailable,readback:external};
+        let (history,live,options)=draw(&external);
+        assert!(history.is_none() && options.is_none());
+        assert_eq!(live,t!("Unknown"));
+        assert_eq!(reads.get(),2);
+
+        // A returns at 60Hz with only the native raster. History is passive
+        // and the new selector reflects exact current refresh, not the old
+        // 120Hz preference or a now absent 720p option.
+        let mut returned=s.clone();
+        returned.generation=replacement.readback.generation+1;
+        returned.current.as_mut().unwrap().mhz=60_000;
+        returned.resolutions=vec![original.into()];
+        let returned=GuardView {access:GuardAccess::Observed,readback:returned};
+        let (history,live,options)=draw(&returned);
+        assert!(history.is_none());
+        assert_eq!(live,"1920 × 1080 @ 60.000 Hz");
+        let options=options.unwrap();
+        assert_eq!(options.selected,None);
+        assert_eq!(options.entries.len(),2);
+        assert!(options.entries.iter().all(|(_,v)|v.ends_with("1920 × 1080 @ 60.000 Hz")));
+        assert_eq!(draw(&returned).0,Some(old_history));
+        assert_eq!(reads.get(),3);
+
+        // Regenerated roster: the explicit mode choice follows its exact
+        // value across reorder, and a new visible option is never old Hz.
+        let mut rebuilt=returned.readback.clone();
+        rebuilt.generation+=1;
+        rebuilt.resolutions=vec![target.into(),original.into()];
+        rebuilt.choice=Some(ModeChoice::Override(original.into()));
+        let rebuilt=GuardView {access:GuardAccess::Observed,readback:rebuilt};
+        let (history,_,options)=draw(&rebuilt);
+        assert!(history.is_none());
+        let options=options.unwrap();
+        assert_eq!(options.selected,Some(2));
+        assert!(options.entries[1].1.ends_with("1280 × 720 @ 60.000 Hz"));
+        assert_eq!(draw(&rebuilt).0,Some(old_history));
+        let mut reordered=rebuilt.readback.clone();
+        reordered.generation+=1;
+        reordered.resolutions.reverse();
+        let reordered=GuardView {access:GuardAccess::Observed,readback:reordered};
+        let (history,_,now)=draw(&reordered);
+        assert!(history.is_none());
+        let now=now.unwrap();
+        assert_eq!(now.selected,Some(1));
+        assert!(now.entries[2].1.ends_with("1280 × 720 @ 60.000 Hz"));
+        assert!(now.entries.iter().all(|(key,_)|options.entries.iter().all(|(old,_)|old!=key)));
+        assert_eq!(draw(&reordered).0,Some(old_history));
+        assert_eq!(reads.get(),5);
+    }
+
+    #[test]
     fn m46l_reconnect_keeps_live_timing_distinct_from_saved_and_cancelled_timing() {
         let (kept, record) = keep_720_fixture();
         let dir = tempfile::tempdir().unwrap();
