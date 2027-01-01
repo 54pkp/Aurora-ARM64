@@ -331,6 +331,35 @@ pub(crate) struct ControllerSavedLayout {
     pub runtime: Option<RuntimeLayoutFacts>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SelectedStickCalibration {
+    SavedDeviceKey([f32; 2]),
+    InheritedGlobal([f32; 2]),
+    SharedModel,
+    Unknown,
+}
+
+impl SelectedStickCalibration {
+    fn fractions(self) -> Option<[f32; 2]> {
+        match self {
+            Self::SavedDeviceKey(values) | Self::InheritedGlobal(values) => Some(values),
+            Self::SharedModel | Self::Unknown => None,
+        }
+    }
+
+    fn label(self, chinese: bool) -> &'static str {
+        match (self, chinese) {
+            (Self::SavedDeviceKey(_), false) => "Saved for device key",
+            (Self::SavedDeviceKey(_), true) => "已保存的设备键设置",
+            (Self::InheritedGlobal(_), false) => "Inherited global settings",
+            (Self::InheritedGlobal(_), true) => "继承全局设置",
+            (Self::SharedModel, false) => "Shared model; individual setting unknown",
+            (Self::SharedModel, true) => "型号共享，无法确认单台设置",
+            (Self::Unknown, _) => t!("Unavailable"),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ControllerAxesReadback {
     pub owner: model::SteamId,
@@ -341,6 +370,8 @@ pub(crate) struct ControllerAxesReadback {
     /// Screen coordinates, not calibrated virtual output and not game response.
     pub left: Option<(f32, f32)>,
     pub right: Option<(f32, f32)>,
+    /// None is reserved for unscoped/global readback, never unknown device settings.
+    pub calibration: Option<SelectedStickCalibration>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2980,12 +3011,13 @@ pub(in crate::bigpicture) fn draw_calibration_with_axes_mode(
             layout.paint_rows(&p, &[(label, unavailable), ("X", unavailable), ("Y", unavailable)])
         }
     };
-    // Retain the calibration/deadzones status when the device scope is absent
-    // or no longer current. Global preferences are not proof of a live device.
-    // Reserve the row before both axis sections; the scoped/gauge path is unchanged.
-    let axis_start = if axes.is_none() {
+    // Keep verified raw X/Y even when the selected settings are ambiguous.
+    // The legacy unscoped route keeps its original rows.
+    let calibration_status = axes.map_or(Some(t!("Unavailable")),
+        |sample| sample.calibration.map(|source| source.label(lc)));
+    let axis_start = if let Some(status) = calibration_status {
         layout.after_rows(rows.len()).paint_rows(&p, &[
-            (t!("Calibration & Deadzones"), t!("Unavailable")),
+            (t!("Calibration & Deadzones"), status),
         ]);
         rows.len() + 1
     } else {
@@ -2995,7 +3027,11 @@ pub(in crate::bigpicture) fn draw_calibration_with_axes_mode(
         left_label, axes.and_then(|a| a.left));
     let mut total_h = draw_axis(&layout.after_rows(axis_start + 3), ROUTE_CAL_RIGHT_INPUTS,
         right_label, axes.and_then(|a| a.right));
-    if let (Some(cal), Some(sample)) = (values, axes)
+    if let Some(sample) = axes
+        && let Some([left_fraction, right_fraction]) = match sample.calibration {
+            Some(selected) => selected.fractions(),
+            None => values.map(|global| [global.left_deadzone, global.right_deadzone]),
+        }
         && (sample.left.is_some() || sample.right.is_some())
         && view.width() >= 900.0 * s
         && view.height() >= 600.0 * s
@@ -3009,8 +3045,8 @@ pub(in crate::bigpicture) fn draw_calibration_with_axes_mode(
             / controller_calibration_paint::CALIBRATION_STAGE_W_CSS))
             .min(controller_calibration_paint::CALIBRATION_STAGE_H_CSS * s);
         for (idx, (side, dz_frac, reading)) in [
-            (controller_calibration_paint::StickCalibrationSide::Left, cal.left_deadzone, sample.left),
-            (controller_calibration_paint::StickCalibrationSide::Right, cal.right_deadzone, sample.right),
+            (controller_calibration_paint::StickCalibrationSide::Left, left_fraction, sample.left),
+            (controller_calibration_paint::StickCalibrationSide::Right, right_fraction, sample.right),
         ]
         .into_iter()
         .enumerate()
@@ -4986,6 +5022,7 @@ mod tests {
         for axes in [None, Some(ControllerAxesReadback {
             owner: 76561197960265729, app: 7, visit: 4, instance: 7, observation: 12,
             left: Some((0.875, 0.625)), right: Some((-0.875, -0.625)),
+            calibration: None,
         })] {
             let ctx = egui::Context::default();
             let mut textures = crate::test_textures::FrameTextures::default();
@@ -5320,6 +5357,7 @@ mod tests {
             let sample = ControllerAxesReadback {
                 owner: 76561197960265729, app: 42, visit: 4, instance: 7, observation: 12,
                 left: Some((0.25, -0.40)), right: Some((-0.33, 0.10)),
+                calibration: None,
             };
             let (_, back) = draw_calibration_with_axes(ui, &mut focus, view, top, 1.42, 42, Some(cal), Some(sample));
             assert!(!back);

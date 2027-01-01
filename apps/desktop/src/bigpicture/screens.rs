@@ -18651,6 +18651,220 @@ fn controller_calibration_values(
         .then(read)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn controller_axes_readback<E>(
+    route: &ControllerCalibrationRoute<E>,
+    sample: controller_stick_feed::ReadOnlyStickSample,
+) -> super::steam_ui::controller::ControllerAxesReadback {
+    use super::steam_ui::controller::{ControllerAxesReadback, SelectedStickCalibration};
+    ControllerAxesReadback {
+        owner: route.visit.owner, app: route.visit.app, visit: route.visit.opened,
+        instance: sample.instance, observation: sample.observation, left: sample.left, right: sample.right,
+        calibration: if route.target.is_some() {
+            Some(sample.calibration.unwrap_or(SelectedStickCalibration::Unknown))
+        } else {
+            None // Original unscoped global route.
+        },
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_selected_calibration_gauge_pairs_saved_side_with_current_sample() {
+    use super::steam_ui::controller::{self, ControllerAxesReadback, SelectedStickCalibration as Source};
+    use super::steam_ui::controller::controller_calibration_paint::{
+        CALIBRATION_DOT_HALO, CALIBRATION_INNER_FILL, CALIBRATION_OUTER_FILL,
+    };
+    use super::system::display_ergonomics::ViewScalePreference;
+    use controller_stick_feed::{ReadOnlyStickFeed, ReadOnlyStickTarget, selected_stick_calibration};
+    use std::time::{Duration, Instant};
+
+    fn pad(id: &str, vendor: u16, x: f32) -> client::DetectedController {
+        client::DetectedController {
+            id: id.into(), name: "Same printed model name".into(), family: client::ControllerFamily::Generic,
+            vendor_id: vendor, product_id: 42, connection: client::ConnectionKind::Wired,
+            slot: Some(vendor as usize), battery_percent: None, backend: "SDL3",
+            has_rumble: false, has_gyro: false,
+            live: client::LiveInput {
+                raw_lx: x, raw_rx: x,
+                pad_test: client::pads::PadTestObservation { axes: [Some(true); 6], ..Default::default() },
+                ..Default::default()
+            },
+        }
+    }
+    fn report(controllers: Vec<client::DetectedController>) -> client::DetectionSnapshot {
+        client::DetectionSnapshot { backend: "SDL3", controllers, note: None }
+    }
+    fn render(
+        axes: Option<ControllerAxesReadback>, global: client::PadCalibration,
+        scale: f32, wide: bool, context: &egui::Context,
+    ) -> (Vec<String>, Vec<(egui::Pos2, f32)>, Vec<egui::Pos2>) {
+        let mut focus = Focus::default();
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(
+            if wide { 1160.0 * scale } else { 760.0 * scale }, 920.0 * scale,
+        ));
+        let mut out = context.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let (_, back) = controller::draw_calibration_with_axes_mode(
+                ui, &mut focus, view, 0.0, scale, 42, Some(global), axes,
+                Some(ViewScalePreference::Manual(scale)),
+            );
+            assert!(!back);
+            assert!(focus.exists(controller::calibration_back_id(42)));
+        });
+        crate::test_textures::finish_frame(context, &mut out);
+        let mut rows = Vec::new();
+        let mut rings = Vec::new();
+        let mut dots = Vec::new();
+        let mut outer = 0;
+        for shape in &out.shapes {
+            match &shape.shape {
+                egui::Shape::Text(text) => rows.push(text.galley.text().to_owned()),
+                egui::Shape::Circle(c) if c.fill == CALIBRATION_INNER_FILL => rings.push((c.center, c.radius)),
+                egui::Shape::Circle(c) if c.fill == CALIBRATION_DOT_HALO => dots.push(c.center),
+                egui::Shape::Circle(c) if c.fill == CALIBRATION_OUTER_FILL => outer += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(outer, rings.len(), "these positive thresholds produce both rings per axis");
+        (rows, rings, dots)
+    }
+
+    let owner = 76561197960265729;
+    let route = |opened, generation| ControllerCalibrationRoute {
+        visit: ControllerCalibrationVisit { owner, app: 42, opened, login: 1,
+            actor_login: 2, playing_revision: Some(3), wake: None },
+        page_epoch: opened, viewport: egui::ViewportId::ROOT,
+        target: Some(ReadOnlyStickTarget::synthetic("id-A", generation, 81)),
+    };
+    let first_visit = route(101, 7);
+    let now = Instant::now();
+    let mut feed = ReadOnlyStickFeed::new(now, first_visit.target.clone());
+    let live = |id: &str| { assert_eq!(id, "id-A"); Some(7) };
+    let proof = |p: &client::DetectedController| { assert_eq!(p.id, "id-A"); Some(81) };
+    let a = pad("id-A", 1, 0.20);
+    let b = pad("id-B", 2, 0.85);
+    let (a_key, b_key) = (client::pads::device_calibration_key(1, 42, &a.name),
+        client::pads::device_calibration_key(2, 42, &b.name));
+    assert_ne!(a_key, b_key);
+    let global = client::PadCalibration { left_deadzone: 0.10, right_deadzone: 0.10, trigger_threshold: 0.15, ..Default::default() };
+    let mut saved = client::ControllerSettings { calibration: global, ..Default::default() };
+    saved.set_device_calibration(a_key.clone(), client::PadCalibration {
+        left_deadzone: 0.30, right_deadzone: 0.05, ..global
+    });
+    saved.set_device_calibration(b_key, client::PadCalibration {
+        left_deadzone: 0.06, right_deadzone: 0.40, ..global
+    });
+    let lookup = |key: Option<&str>| Some(selected_stick_calibration(key, || saved.clone()));
+
+    feed.ingest(&report(vec![b.clone(), a.clone()]), now, live, proof);
+    let first = feed.read_with_calibration(now, live, proof, lookup).unwrap();
+    assert_eq!((first.instance, first.observation), (7, 1));
+    assert_eq!((first.left, first.right), (Some((0.20, 0.0)), Some((0.20, 0.0))));
+    assert_eq!(first.calibration, Some(Source::SavedDeviceKey([0.30, 0.05])));
+    let verified = controller_axes_readback(&first_visit, first);
+    assert_eq!((verified.owner, verified.app, verified.visit), (owner, 42, 101));
+
+    let ambiguous_at = now + Duration::from_millis(1);
+    feed.ingest(&report(vec![pad("id-B", 1, 0.85), a.clone()]), ambiguous_at, live, proof);
+    let shared = feed.read_with_calibration(ambiguous_at, live, proof, |key| {
+        Some(selected_stick_calibration(key, || panic!("shared key must not read settings")))
+    }).unwrap();
+    assert_eq!((shared.observation, shared.left, shared.right), (2, first.left, first.right));
+    assert_eq!(shared.calibration, Some(Source::SharedModel));
+
+    assert!(feed.read_with_calibration(ambiguous_at, live, |_| None, |_| panic!("proof lost")).is_none());
+    assert!(feed.read_with_calibration(ambiguous_at, live, proof, |_| panic!("no new observation")).is_none());
+    let no_edit = saved.clone();
+    {
+        let mut unsaved = saved.clone();
+        unsaved.set_device_calibration(a_key.clone(), client::PadCalibration {
+            left_deadzone: 0.01, right_deadzone: 0.49, ..global
+        });
+        assert_ne!(unsaved.calibration_for(&a_key), no_edit.calibration_for(&a_key));
+        // Discard the local draft, as the independent calibration editor does on Back.
+    }
+    assert_eq!(saved, no_edit);
+
+    let reopen_at = now + Duration::from_millis(2);
+    let second_visit = route(102, 7);
+    let mut reopened = ReadOnlyStickFeed::new(reopen_at, second_visit.target.clone());
+    assert!(reopened.read_with_calibration(reopen_at, live, proof, |_| panic!("no previous sample")).is_none());
+    reopened.ingest(&report(vec![b.clone(), pad("id-A", 1, 0.0)]), reopen_at, live, proof);
+    let centered = reopened.read_with_calibration(reopen_at, live, proof, lookup).unwrap();
+    assert_eq!((centered.instance, centered.observation, centered.left, centered.right),
+        (7, 1, Some((0.0, 0.0)), Some((0.0, 0.0))));
+    assert_eq!(centered.calibration, first.calibration);
+    let centered_axes = controller_axes_readback(&second_visit, centered);
+    assert_eq!(centered_axes.visit, 102);
+    let unknown = controller_axes_readback(&second_visit,
+        reopened.read_with_calibration(reopen_at, live, proof, |_| None).unwrap());
+
+    let mut inherited_settings = saved.clone();
+    inherited_settings.device_calibrations.remove(&a_key);
+    let inherited = reopened.read_with_calibration(reopen_at, live, proof,
+        |k| Some(selected_stick_calibration(k, || inherited_settings))).unwrap();
+    assert_eq!(inherited.calibration, Some(Source::InheritedGlobal([0.10, 0.10])));
+    assert!(reopened.read_with_calibration(reopen_at, |_| Some(8), proof, |_| panic!("replacement")).is_none());
+    assert!(reopened.retired);
+    let mut disconnected = ReadOnlyStickFeed::new(now, first_visit.target.clone());
+    disconnected.ingest(&report(vec![a]), now, live, proof);
+    disconnected.ingest(&report(vec![b]), ambiguous_at, live, proof);
+    assert!(disconnected.retired);
+    assert!(disconnected.read_with_calibration(ambiguous_at, live, proof, |_| panic!("disconnected")).is_none());
+
+    struct RestoreLanguage(i18n::Lang);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) { i18n::set_language(self.0); }
+    }
+    let _language = RestoreLanguage(i18n::language());
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        i18n::set_language(lang);
+        for scale in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let (rows, rings, dots) = render(Some(verified), global, scale, true, &ctx);
+            assert_eq!(rings.len(), 2);
+            assert_eq!(dots.len(), 2);
+            assert!(rings[0].0.distance(dots[0]) < rings[0].1, "A left .20 is inside .30");
+            assert!(rings[1].0.distance(dots[1]) > rings[1].1, "A right .20 is outside .05");
+            assert!(rows.contains(&format!("{} ({})", t!("Global settings"), t!("Read-only"))));
+            assert_eq!(rows.iter().filter(|row| row.as_str() == "10.0%").count(), 2, "{rows:?}");
+            assert_eq!(rows.iter().filter(|row| row.as_str() == "+0.200").count(), 2, "{rows:?}");
+            assert!(rows.contains(&(if lang == i18n::Lang::English {
+                "Saved for device key"
+            } else { "已保存的设备键设置" }).to_owned()), "{rows:?}");
+
+            let (rows, rings, dots) = render(Some(controller_axes_readback(&first_visit, shared)),
+                global, scale, true, &ctx);
+            assert!(rings.is_empty() && dots.is_empty());
+            assert_eq!(rows.iter().filter(|row| row.as_str() == "+0.200").count(), 2, "{rows:?}");
+            assert!(rows.contains(&(if lang == i18n::Lang::English {
+                "Shared model; individual setting unknown"
+            } else { "型号共享，无法确认单台设置" }).to_owned()), "{rows:?}");
+            let (rows, rings, dots) = render(Some(unknown), global, scale, true, &ctx);
+            assert!(rings.is_empty() && dots.is_empty());
+            assert!(rows.contains(&t!("Unavailable").to_owned()));
+            let (_, rings, dots) = render(None, global, scale, true, &ctx);
+            assert!(rings.is_empty() && dots.is_empty(), "new visit before fresh axes");
+            let (_, rings, dots) = render(Some(centered_axes), global, scale, true, &ctx);
+            assert_eq!(dots, rings.iter().map(|(center, _)| *center).collect::<Vec<_>>());
+            assert_eq!(dots.len(), 2);
+            let (rows, rings, dots) = render(Some(controller_axes_readback(&second_visit, inherited)),
+                global, scale, true, &ctx);
+            assert_eq!((rings.len(), dots.len()), (2, 2));
+            assert!(rows.contains(&(if lang == i18n::Lang::English {
+                "Inherited global settings"
+            } else { "继承全局设置" }).to_owned()), "{rows:?}");
+
+            let (rows, rings, dots) = render(Some(verified), global, scale, false, &ctx);
+            assert!(rings.is_empty() && dots.is_empty(), "narrow viewport must keep text-only readback");
+            assert!(rows.contains(&format!("{} ({})", t!("Global settings"), t!("Read-only"))));
+            assert_eq!(rows.iter().filter(|row| row.as_str() == "+0.200").count(), 2, "{rows:?}");
+        }
+    }
+}
+
 fn controller_calibration_readback(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, owner: model::SteamId, id: AppId,
 ) -> f32 {
@@ -18681,10 +18895,8 @@ fn controller_calibration_readback(
         || client::controller_settings().calibration);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let axes = if let Some(route) = current.as_ref().filter(|_| visible) {
-        controller_layout::read_only_sticks(ui.ctx(), route.target.as_ref()).map(|sample| controller::ControllerAxesReadback {
-            owner, app: id, visit: route.visit.opened, instance: sample.instance, observation: sample.observation,
-            left: sample.left, right: sample.right,
-        })
+        controller_layout::read_only_sticks(ui.ctx(), route.target.as_ref())
+            .map(|sample| controller_axes_readback(route, sample))
     } else {
         controller_layout::clear_read_only_sticks(ui.ctx());
         None
