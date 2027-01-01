@@ -278,15 +278,32 @@ impl InlinePreview {
         Rect::from_min_size(row.min, vec2(row.width(), self.primary_height))
     }
 
+    fn face(self, origin: Pos2, height: f32) -> Rect {
+        // Absolute scroll coordinates can straddle an f32 spacing boundary.
+        // A 44-point span can then measure 43.999985 after Rect subtracts
+        // its edges. Place the measured face on a representable endpoint
+        // inside its gutter; don't pad it or create a different input rect.
+        let place = |start: f32, span: f32| {
+            let far = start + span;
+            let min = crate::bigpicture::paint::MIN_HIT_TARGET_PX;
+            if span >= min && far - start < min {
+                far.next_up() - span
+            } else {
+                start
+            }
+        };
+        let at = pos2(place(origin.x, self.button_width), place(origin.y, height));
+        Rect::from_min_size(at, vec2(self.button_width, height))
+    }
+
     pub(super) fn button(self, row: Rect) -> Rect {
-        Rect::from_min_size(pos2(row.left()+self.left, row.top()+self.primary_height+self.gap),
-            vec2(self.button_width, self.button_height))
+        self.face(pos2(row.left() + self.left, row.top() + self.primary_height + self.gap),
+            self.button_height)
     }
 
     pub(super) fn cache_button(self, row: Rect) -> Option<Rect> {
         let preview = self.button(row);
-        Some(Rect::from_min_size(pos2(preview.left(), preview.bottom() + self.gap),
-            vec2(self.button_width, self.cache_height?)))
+        Some(self.face(pos2(preview.left(), preview.bottom() + self.gap), self.cache_height?))
     }
 }
 
@@ -630,6 +647,53 @@ mod tests {
                             assert!(button.top() > preview.bottom() && button.center().x == preview.center().x);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m40e_fractional_scroll_keeps_preview_and_cache_targets_inside_the_card() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = FrameTextures::default();
+        let min = crate::bigpicture::paint::MIN_HIT_TARGET_PX;
+        for (scale, dpr) in [(1.0, 1.0), (1.42, 1.0), (1.42, 1.42), (1.5, 1.5)] {
+            // The two adjacent narrow widths straddle admission of a 44-point
+            // text lane; rounding an origin must never admit a too-small face.
+            for (width, fits) in [(32.0, false), (104.75, false), (104.762, true),
+                                  (300.0, true), (600.0, true)] {
+                let mut observed = Vec::new();
+                let mut raw = egui::RawInput::default();
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpr);
+                let mut actual_dpr = None;
+                let mut output = ctx.run_ui(raw, |ui| {
+                    actual_dpr = Some(ui.ctx().pixels_per_point());
+                    let font = FontId::proportional(16.0 * scale);
+                    let layout = Layout::new(ui.painter(), width, scale, "Synthetic movie — 影片",
+                        "A long localized status ".repeat(12), font.clone(), FontId::proportional(12.0 * scale));
+                    if let Some(g) = layout.inline_actions(ui.painter(), width, font, Some("Download")) {
+                        for origin in [pos2(20.0, 20.0), pos2(20.0, -32.0),
+                                       pos2(100.00001, -31.99999), pos2(212.00002, 128.00002)] {
+                            let row = Rect::from_min_size(origin, vec2(width, g.height));
+                            observed.push((row, layout.geo.art(row), g.primary(row),
+                                g.button(row), g.cache_button(row)));
+                        }
+                    }
+                });
+                textures.finish(&mut output);
+                assert_eq!(actual_dpr, Some(dpr));
+                assert_eq!(observed.len(), if fits { 4 } else { 0 }, "width={width}, scale={scale}");
+                for (row, art, primary, preview, cache) in observed {
+                    let cache = cache.expect("admitted cache face");
+                    assert!(row.contains_rect(primary));
+                    for face in [preview, cache] {
+                        assert!(row.contains_rect(face) && face.width() >= min && face.height() >= min,
+                            "width={width}, scale={scale}, origin={:?}, span={:?}", row.min, face.size());
+                        assert!(!art.intersects(face) && !primary.intersects(face));
+                    }
+                    assert!(preview.bottom() < cache.top());
+                    assert_eq!(preview.center().x, cache.center().x);
                 }
             }
         }
