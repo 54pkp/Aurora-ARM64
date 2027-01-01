@@ -314,16 +314,22 @@ impl Inventory {
     // as read-only. The disk scan can only retire old rows, never admit a
     // new row, replace its identity, reorder it, or certify its runtime status.
     pub(super) fn prune_stale_picker_rows(&mut self, observed: &Self) -> bool {
-        if observed.unavailable || observed.truncated {
+        if observed.unavailable {
             return false;
         }
         let mut retired = Vec::new();
         self.plugins.retain(|old| {
-            let mut matches = observed.plugins.iter().filter(|p| p.name == old.name);
-            let current = matches.next();
-            let stale = observed.ambiguous_names.contains(&old.name)
-                || matches.next().is_some()
-                || match current {
+            let stale = if observed.ambiguous_names.contains(&old.name) {
+                // Discovery found this conflict before the display cap was
+                // applied. Truncation cannot make either manifest unique.
+                true
+            } else if observed.truncated {
+                // The display prefix is not evidence that a row vanished.
+                false
+            } else {
+                let mut matches = observed.plugins.iter().filter(|p| p.name == old.name);
+                let current = matches.next();
+                matches.next().is_some() || match current {
                     Some(current) => {
                         // A bad/missing package.json produces no version.
                         // That is not affirmative evidence of replacement.
@@ -332,7 +338,8 @@ impl Inventory {
                             || (current.version.is_some() && current.version != old.version)
                     }
                     None => observed.unreadable == 0,
-                };
+                }
+            };
             if stale {
                 retired.push(old.name.clone());
             }
@@ -518,13 +525,64 @@ mod tests {
         assert!(!retained.authors.contains_key("Removed"));
         assert!(!retained.prune_stale_picker_rows(&fully_read));
 
-        for unavailable in [true, false] {
-            let mut retained = old();
-            assert!(!retained.prune_stale_picker_rows(&Inventory {
-                unavailable, truncated: !unavailable, ..fresh()
-            }));
-            assert_eq!(retained.plugins.len(), 5);
+        let mut retained = old();
+        assert!(!retained.prune_stale_picker_rows(&Inventory {
+            unavailable: true,
+            ..fresh()
+        }));
+        assert_eq!(retained.plugins.len(), 5);
+    }
+
+    #[test]
+    fn failed_refresh_retires_proven_duplicate_even_past_the_display_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("homebrew/plugins");
+        let install = |dir: &str, name: &str, author: &str| {
+            let dir = root.join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("plugin.json"),
+                format!(r#"{{"name":"{name}","api_version":1,"author":"{author}"}}"#),
+            )
+            .unwrap();
+            fs::write(dir.join("package.json"), br#"{"version":"1.0"}"#).unwrap();
+        };
+        install("zip-a", "Echo", "First");
+        install("zip-b", "echo", "Second");
+        install("zip-z", "Zulu", "Last");
+        let mut retained = Inventory::scan_at(tmp.path());
+        retained.apply_order(&["Zulu".into(), "echo".into(), "Echo".into()]);
+        retained.match_loaded(&[
+            Loaded { name: "Echo".into(), version: Some("1.0".into()), disabled: false },
+            Loaded { name: "echo".into(), version: Some("1.0".into()), disabled: true },
+        ]);
+        assert_eq!(retained.authors.get("Echo").map(String::as_str), Some("First"));
+        assert_eq!(retained.authors.get("echo").map(String::as_str), Some("Second"));
+
+        install("zip-duplicate", "Echo", "Replacement");
+        for n in 0..MAX_PLUGINS {
+            let item = format!("Fixture {n:03}");
+            install(&format!("extra-{n:03}"), &item, "Synthetic");
         }
+        fs::create_dir(root.join("broken")).unwrap();
+        fs::write(root.join("broken/plugin.json"), b"{").unwrap();
+        let observed = Inventory::scan_at(tmp.path());
+        assert!(!observed.unavailable && observed.truncated);
+        assert_eq!(observed.unreadable, 3);
+        assert_eq!(observed.plugins.len(), MAX_PLUGINS);
+        assert!(observed.ambiguous_names.contains("Echo"));
+        assert!(!observed.plugins.iter().any(|p| p.name == "Zulu"));
+
+        assert!(retained.prune_stale_picker_rows(&observed));
+        assert_eq!(
+            retained.plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["Zulu", "echo"],
+        );
+        assert_eq!(retained.plugins[1].status, Status::Disabled);
+        assert!(!retained.authors.contains_key("Echo"));
+        assert_eq!(retained.authors.get("echo").map(String::as_str), Some("Second"));
+        assert_eq!(retained.authors.get("Zulu").map(String::as_str), Some("Last"));
+        assert!(!retained.prune_stale_picker_rows(&observed));
     }
 
     #[test]
