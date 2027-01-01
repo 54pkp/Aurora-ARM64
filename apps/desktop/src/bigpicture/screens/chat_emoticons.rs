@@ -1008,9 +1008,16 @@ impl TrayTab {
         }
     }
 
+    fn index(self) -> usize {
+        match self {
+            Self::Favorites => 0,
+            Self::Recent => 1,
+            Self::All => 2,
+        }
+    }
+
     fn step(self, backwards: bool) -> Self {
-        let i = Self::ALL.iter().position(|&tab| tab == self).unwrap_or(2);
-        Self::ALL[(i + if backwards { 2 } else { 1 }) % 3]
+        Self::ALL[(self.index() + if backwards { 2 } else { 1 }) % Self::ALL.len()]
     }
 }
 
@@ -1110,6 +1117,30 @@ struct TrayRegistrationReceipt {
     controls: Vec<(Id, Rect, bool, Option<bool>)>,
 }
 
+// A selection is just a navigation hint for this visit, never an input
+// witness. An empty/filtered projection must not turn its first replacement
+// into a remembered choice unless the user navigates to it.
+#[derive(Clone, Default)]
+struct TraySelection([Option<PickerItem>; TrayTab::ALL.len()]);
+
+impl TraySelection {
+    fn choose(
+        &self, tab: TrayTab, items: &[PickerItem], fallback: Option<&PickerItem>,
+    ) -> Option<PickerItem> {
+        self.0[tab.index()].as_ref().filter(|item| items.contains(item))
+            .or_else(|| fallback.filter(|item| items.contains(item)))
+            .or_else(|| items.first())
+            .cloned()
+    }
+
+    fn remember(&mut self, tab: TrayTab, items: &[PickerItem], selected: &PickerItem, explicit: bool) {
+        let previous = &mut self.0[tab.index()];
+        if previous.as_ref().is_none_or(|item| items.contains(item)) || explicit {
+            *previous = Some(selected.clone());
+        }
+    }
+}
+
 #[derive(Clone)]
 struct TrayCursor {
     scope: Id,
@@ -1117,6 +1148,7 @@ struct TrayCursor {
     layout: (TrayLayout, f32),
     tab: TrayTab,
     item: Option<PickerItem>,
+    selection: TraySelection,
     focus: Option<Id>,
     // Only exact fully visible controls painted on the preceding frame may act.
     painted: Vec<(Id, Rect)>,
@@ -1565,6 +1597,7 @@ pub(super) fn draw_tray(
     let draft = tray_input_stamp(composition.with((cell_scope, history_available.as_deref())),
         &query, editing, &available, layout.search);
     let mut tab = prior.as_ref().map_or(TrayTab::All, |c| c.tab);
+    let mut selection = prior.as_ref().map_or_else(TraySelection::default, |c| c.selection.clone());
     let project = |history: &TrayHistory, tab| match variants {
         Some(layer) => emoji_family(layer.base).iter().copied().map(picker_emoji).collect(),
         None => history.items(tab, for_tab(tab)),
@@ -1597,8 +1630,12 @@ pub(super) fn draw_tray(
     let mut items = project(&history, tab);
     let returned_item = returning.map(|layer| picker_emoji(layer.base))
         .filter(|item| items.contains(item));
-    let mut selected = returned_item.clone().or_else(|| prior.as_ref().and_then(|c| c.item.as_ref())
-        .filter(|item| items.contains(item)).cloned()).or_else(|| items.first().cloned());
+    let previous_item = prior.as_ref().filter(|c| c.tab == tab).and_then(|c| c.item.as_ref());
+    let mut selected = returned_item.clone().or_else(|| if variants.is_some() {
+        previous_item.filter(|item| items.contains(item)).or_else(|| items.first()).cloned()
+    } else {
+        selection.choose(tab, &items, previous_item)
+    });
     // Restore the token in the original tab, or the tab if it disappeared.
     // An invalidated composition never restores the prior token/click.
     let variant_restore = (transitioning && active && !reopened).then(|| returned_item.as_ref()
@@ -1689,16 +1726,16 @@ pub(super) fn draw_tray(
                 Dir::Left | Dir::Right => {
                     tab = focused_tab.step(dir == Dir::Left);
                     items = project(&history, tab);
-                    selected = items.first().cloned();
-                    index = 0;
+                    selected = selection.choose(tab, &items, None);
+                    index = selected.as_ref().and_then(|item| items.iter().position(|i| i == item)).unwrap_or(0);
                     destination = Some(tab_id(scope, tab));
                 }
                 Dir::Down => {
                     if focused_tab != tab {
                         tab = focused_tab;
                         items = project(&history, tab);
-                        selected = items.first().cloned();
-                        index = 0;
+                        selected = selection.choose(tab, &items, None);
+                        index = selected.as_ref().and_then(|item| items.iter().position(|i| i == item)).unwrap_or(0);
                     }
                     if search {
                         destination = Some(search_id);
@@ -2054,12 +2091,21 @@ pub(super) fn draw_tray(
     }
     if changed_tab || favorite_changed {
         let projected = history.items(tab, for_tab(tab));
-        selected = selected.filter(|item| projected.contains(item)).or_else(|| projected.first().cloned());
+        let fallback = (!changed_tab).then_some(selected.as_ref()).flatten();
+        selected = selection.choose(tab, &projected, fallback);
         controls.clear(); // newly selected model has not painted its rows yet
         bp.focus.current = Some(tab_id(scope, tab));
         ui.ctx().request_repaint();
     }
     let current_focus = bp.focus.current;
+    if first_pass && can_input && variants.is_none() && !changed_tab && !favorite_changed
+        && let Some(item) = &selected
+        && current_focus == Some(cell_id(scope, tab, item))
+        && controls.iter().any(|(id, _)| Some(*id) == current_focus)
+    {
+        selection.remember(tab, &items, item, fresh && (directed.is_some() || inspected.is_some()
+            || (bp.focus.by_pointer && ui.input(|i| i.pointer.delta().length_sq() > 1.0))));
+    }
     if first_pass && search && browse && !changed_tab && !favorite_changed
         && let Some(id) = current_focus.filter(|id| selected.as_ref()
             .is_some_and(|item| *id == cell_id(cell_scope, tab, item)))
@@ -2102,7 +2148,7 @@ pub(super) fn draw_tray(
             d.insert_temp(history_key, history);
             if active && bp.chat_emoticon_picker {
                 d.insert_temp(cache_key, TrayCursor { scope, frame, layout: (layout, s), tab, item: selected,
-                    focus: current_focus, painted: controls, draft, inventory_requested_at: requested_at, tap });
+                    selection, focus: current_focus, painted: controls, draft, inventory_requested_at: requested_at, tap });
             } else {
                 d.remove::<TrayCursor>(cache_key);
             }
@@ -2887,7 +2933,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(60.0, 60.0));
         let draft = Id::unique("same-draft");
         let old = TrayCursor { scope, frame: 10, layout: fixture_tray_layout(), tab: TrayTab::All, item: Some(item),
-            focus: Some(id), painted: vec![(id, rect)], draft,
+            selection: TraySelection::default(), focus: Some(id), painted: vec![(id, rect)], draft,
             tap: VisibleTap { armed: Some((id, rect, TapSource::Pointer)), ..Default::default() }, inventory_requested_at: Some(1.0) };
         assert!(exact_cell(opened_tray_cursor(Some(old.clone()), scope, 11, true, false).as_ref(),
             11, draft, id, rect));
@@ -2983,7 +3029,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(50.0, 52.0));
         let draft = Id::new(("synthetic draft", 2));
         let cursor = TrayCursor {
-            scope, frame: 10, layout: fixture_tray_layout(), tab: TrayTab::All, item: Some(a.clone()), focus: Some(id),
+            scope, frame: 10, layout: fixture_tray_layout(), tab: TrayTab::All, item: Some(a.clone()), selection: TraySelection::default(), focus: Some(id),
             painted: vec![(id, rect)], draft, inventory_requested_at: None, tap: VisibleTap::default(),
         };
         assert!(exact_cell(Some(&cursor), 11, draft, id, rect));
@@ -3070,7 +3116,7 @@ mod tests {
         let empty = tab_id(scope, TrayTab::Favorites);
         let next = tab_id(scope, TrayTab::Recent);
         let old = TrayCursor { scope, frame: 10, layout: (layout, scale),
-            tab: TrayTab::Favorites, item: None, focus: Some(empty), painted: vec![],
+            tab: TrayTab::Favorites, item: None, selection: TraySelection::default(), focus: Some(empty), painted: vec![],
             draft: Id::new("synthetic-empty"), tap: VisibleTap::default(), inventory_requested_at: None };
         let unrelated = Id::new("outside-tray");
         assert_eq!(tray_direction_origin(Some(&old), 11, Some((empty, Place::Page))), Some(empty));
@@ -3100,6 +3146,36 @@ mod tests {
     }
 
     #[test]
+    fn m42m_emoji_tab_memory_survives_empty_projection_without_inheriting_a_slot() {
+        let all = PickerItem::Emoticon { name: "fixture-all".into() };
+        let base = "👍";
+        let tone = emoji_family(base)[3];
+        let recent = PickerItem::Emoji { glyph: tone, file: Some("fixture-toned.png".into()) };
+        let favorite = PickerItem::Emoticon { name: "fixture-favorite".into() };
+        let projection = [favorite.clone(), all.clone(), recent.clone()];
+        let mut memory = TraySelection::default();
+        memory.remember(TrayTab::All, &projection, &all, true);
+        memory.remember(TrayTab::Recent, &projection, &recent, true);
+        memory.remember(TrayTab::Favorites, &projection, &favorite, true);
+
+        assert_eq!(memory.choose(TrayTab::Recent, &[], Some(&all)), None);
+        let replacement = [favorite.clone()];
+        let automatic = memory.choose(TrayTab::Recent, &replacement, None).unwrap();
+        memory.remember(TrayTab::Recent, &replacement, &automatic, false);
+        assert_eq!(memory.choose(TrayTab::Recent, &projection, Some(&automatic)), Some(recent.clone()));
+        assert_eq!(memory.choose(TrayTab::Recent, &projection, None).unwrap().token(), "👍🏽");
+        assert_eq!(memory.choose(TrayTab::All, &projection, Some(&recent)), Some(all));
+        assert_eq!(memory.choose(TrayTab::Favorites, &projection, None), Some(favorite.clone()));
+
+        // An explicit choice in the new projection may replace a missing one;
+        // this changes position only, not the stamp needed to confirm a cell.
+        memory.remember(TrayTab::Recent, &replacement, &favorite, true);
+        assert_eq!(memory.choose(TrayTab::Recent, &projection, None), Some(favorite));
+        assert_eq!(TrayTab::All.step(false), TrayTab::Favorites);
+        assert_eq!(TrayTab::Favorites.step(true), TrayTab::All);
+    }
+
+    #[test]
     fn w52_emoji_replacement_at_the_same_slot_never_inherits_the_touch() {
         let scope = Id::new("synthetic-touch-grid");
         let old_item = PickerItem::Emoticon { name: "fixture-old".into() };
@@ -3118,7 +3194,7 @@ mod tests {
         let old_draft = tray_input_stamp(draft, "", false, std::slice::from_ref(&old_item), true);
         let new_draft = tray_input_stamp(draft, "", false, std::slice::from_ref(&new_item), true);
         let previous = TrayCursor { scope, frame: 10, layout: fixture_tray_layout(), tab,
-            item: Some(old_item), focus: Some(old), painted: vec![(old, rect)], draft: old_draft,
+            item: Some(old_item), selection: TraySelection::default(), focus: Some(old), painted: vec![(old, rect)], draft: old_draft,
             tap, inventory_requested_at: None };
         assert!(!exact_cell(Some(&previous), 11, new_draft, new, rect));
         assert_eq!(tap.events(&[(new, rect)], &[contact(egui::TouchPhase::End)],
@@ -3147,7 +3223,7 @@ mod tests {
         let draft = Id::new("synthetic multiline draft");
         let old = TrayCursor {
             scope, frame: 17, layout: fixture_tray_layout(), tab: TrayTab::All, item: Some(pick),
-            focus: Some(clear), painted: vec![(search, old_rect), (clear, new_rect)],
+            selection: TraySelection::default(), focus: Some(clear), painted: vec![(search, old_rect), (clear, new_rect)],
             draft, tap: VisibleTap::default(), inventory_requested_at: None,
         };
         let provider = Some(Id::new("composer"));
@@ -3351,7 +3427,14 @@ mod tests {
             let screen = Rect::from_min_max(Pos2::ZERO, pos2(560.0, 360.0));
             let cache = Id::unique(("bp-chat-picker-cursor", bp.in_game(), egui::ViewportId::ROOT));
             let history = Id::unique(("bp-chat-picker-history", egui::ViewportId::ROOT));
+            let shoulders = std::cell::Cell::new((false, false));
+            let stock = std::cell::RefCell::new(None::<model::Inventory>);
             let mut paint = |bp: &mut BigPicture, events: Vec<Event>| {
+                let (lb, rb) = shoulders.replace((false, false));
+                let inventory_key = (41, STEAM_COMMUNITY_APP_ID, STEAM_COMMUNITY_CONTEXT_ID);
+                if let Some(inventory) = stock.borrow_mut().take() {
+                    app.state.inventories.insert(inventory_key, inventory);
+                }
                 let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
                 let mut actions = Vec::new();
                 let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(now),
@@ -3359,7 +3442,7 @@ mod tests {
                     bp.focus.begin(ui, None, false);
                     let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
                         s: scale, view, pad: 0.0, now, x: false, y: false,
-                        lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                        lt: false, rt: false, lb, rb, start: false, stick_scroll: 0.0 };
                     draw_tray(bp, ui, &f, view.left(), view.right(), view.bottom(), view.top(), true);
                 });
                 textures.finish(&mut out);
@@ -3420,6 +3503,77 @@ mod tests {
             disabled_steam_grid_contact_cases(&mut bp, &ctx, 41, target, &collection,
                 |bp, events| paint(bp, events).0);
             assert!(commands.try_recv().is_err(), "paging must not dispatch a client command");
+
+            // A fresh visit can remember a non-first token in All while visiting
+            // empty Favorites, then survive an empty query and a live inventory
+            // replacement during physical contact. No fixture edits the draft.
+            let inventory = |second: &str| model::Inventory {
+                steam_id: 41, app_id: STEAM_COMMUNITY_APP_ID, context_id: STEAM_COMMUNITY_CONTEXT_ID,
+                items: ["fixture_first", second].into_iter().map(|name| model::InventoryItem {
+                    name: format!(":{name}:"), kind: "Emoticon".into(), ..Default::default()
+                }).collect(),
+                total: 2, error: None,
+            };
+            stock.replace(Some(inventory("fixture_second")));
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.open(Page::Chat(target), 1.0);
+            bp.chat_for = Some(target);
+            bp.drafts.bind(41);
+            bp.drafts.select(Some(target));
+            bp.drafts.text = original.clone();
+            bp.osk.caret = original.chars().count();
+            bp.chat_emoticon_picker = true;
+            bp.focus.current = Some(first_item_id());
+            let first = paint(&mut bp, vec![]).0.unwrap();
+            let second = PickerItem::Emoticon { name: "fixture_second".into() };
+            let second_id = cell_id(first.scope, TrayTab::All, &second);
+            bp.focus.current = Some(second_id);
+            let current = paint(&mut bp, vec![]).0.unwrap();
+            assert_eq!(current.item.as_ref(), Some(&second));
+            shoulders.set((false, true));
+            let empty = paint(&mut bp, vec![]).0.unwrap();
+            assert_eq!(empty.tab, TrayTab::Favorites);
+            assert!(empty.item.is_none());
+            shoulders.set((true, false));
+            let current = paint(&mut bp, vec![]).0.unwrap();
+            assert_eq!(current.tab, TrayTab::All);
+            assert_eq!(current.item.as_ref(), Some(&second));
+            if current.layout.0.search {
+                bp.drafts.emoticon_search.query = "fixture_no_match".into();
+                let empty = paint(&mut bp, vec![]).0.unwrap();
+                assert!(empty.item.is_none());
+                assert!(empty.painted.iter().all(|(id, _)| *id != second_id));
+                bp.drafts.emoticon_search.query.clear();
+            }
+            let current = paint(&mut bp, vec![]).0.unwrap();
+            assert_eq!(current.item.as_ref(), Some(&second));
+            let at = current.painted.iter().find(|(id, _)| *id == second_id).unwrap().1.center();
+            let (pressed, recent_before) = paint(&mut bp, vec![touch(Start, at)]);
+            assert!(pressed.unwrap().tap.armed.is_some());
+            stock.replace(Some(inventory("fixture_replacement")));
+            let (after, recent_after) = paint(&mut bp, vec![touch(End, at)]);
+            let after = after.unwrap();
+            let replacement = PickerItem::Emoticon { name: "fixture_replacement".into() };
+            let replacement_id = cell_id(first.scope, TrayTab::All, &replacement);
+            assert_eq!(after.painted.iter().find(|(id, _)| *id == replacement_id).unwrap().1.center(), at);
+            assert!(after.tap.armed.is_none());
+            assert_eq!(bp.drafts.text, original);
+            assert_eq!(recent_before, recent_after);
+            let _ = paint(&mut bp, vec![]);
+            paint(&mut bp, vec![touch(Start, at)]);
+            let (after, recent) = paint(&mut bp, vec![touch(End, at)]);
+            assert!(after.is_none() && !bp.chat_emoticon_picker);
+            assert_eq!(bp.drafts.text, format!("{original}{}", replacement.token()));
+            assert_eq!(recent.first(), Some(&replacement));
+            assert_eq!(recent.iter().filter(|item| *item == &replacement).count(), 1);
+            assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
+            assert!(bp.drafts.take_send(41, target, true, false).is_none());
+            assert!(commands.try_recv().is_err(), "refreshed tray must not dispatch a client command");
+
+            // Leave the synthetic stock local to this case/language.
+            drop(paint);
+            app.state.inventories.remove(&(41, STEAM_COMMUNITY_APP_ID, STEAM_COMMUNITY_CONTEXT_ID));
         }
         app.client = demo_client;
         // Switch only the UI fixture flag, not the offline demo client. Drive
