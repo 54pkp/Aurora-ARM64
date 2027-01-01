@@ -962,10 +962,22 @@ pub(super) struct DetailEndpoint {
     connection: ConnectionKind,
     rumble: bool,
     gyro: bool,
+    // The inventory descriptor may be recycled between two paints. Keep its
+    // reader stamp for connection-local settings; action callers still check
+    // their own native source, capability and visit witnesses.
+    reader_generation: Option<u32>,
 }
 
 impl DetailEndpoint {
     pub(super) fn select(pads: &[DetectedController], pad: &DetectedController) -> Option<Self> {
+        Self::select_with(pads, pad, controller_reader_generation)
+    }
+
+    fn select_with(
+        pads: &[DetectedController],
+        pad: &DetectedController,
+        generation: impl FnOnce(&str) -> Option<u32>,
+    ) -> Option<Self> {
         (addressable(pads, pad) && !indexed_detail_backend(pad)).then(|| Self {
             id: pad.id.clone(),
             backend: pad.backend,
@@ -976,6 +988,7 @@ impl DetailEndpoint {
             connection: pad.connection,
             rumble: pad.has_rumble,
             gyro: pad.has_gyro,
+            reader_generation: generation(&pad.id).filter(|&generation| generation != 0),
         })
     }
 
@@ -1133,12 +1146,27 @@ struct DevicePreferenceMemory {
 }
 impl DevicePreferenceMemory {
     fn reconcile(&mut self, scope: Option<DevicePreferenceScope>, pads: &[DetectedController], load: impl FnOnce(model::SteamId) -> std::io::Result<DurablePreferences>) {
+        self.reconcile_with(scope, pads, controller_reader_generation, load);
+    }
+
+    fn reconcile_with(
+        &mut self,
+        scope: Option<DevicePreferenceScope>,
+        pads: &[DetectedController],
+        mut generation: impl FnMut(&str) -> Option<u32>,
+        load: impl FnOnce(model::SteamId) -> std::io::Result<DurablePreferences>,
+    ) {
         if self.scope != scope {
             self.scope = scope;
             self.connections.clear();
             self.durable = scope.and_then(|s| load(s.owner).ok());
         }
-        self.connections.retain(|(endpoint, _)| endpoint.resolve(pads).is_some());
+        self.connections.retain(|(endpoint, _)| {
+            endpoint.resolve(pads).is_some_and(|pad| {
+                generation(&pad.id).filter(|&generation| generation != 0)
+                    == endpoint.reader_generation
+            })
+        });
         let mut seen = std::collections::BTreeSet::new();
         for key in pads.iter().filter_map(hardware_token) {
             if !seen.insert(key.clone()) { self.conflicted.insert(key); }
@@ -2119,6 +2147,73 @@ mod tests {
         memory.reconcile(Some(next_owner), &list, |owner| { assert_eq!(owner, 8); Ok(Default::default()) });
         assert_eq!(memory.preference(&a_key), DevicePreference::default());
         assert!(memory.apply(owner, &a_key, custom, |_, _| panic!("stale owner")).is_err());
+    }
+
+    #[test]
+    fn m42h_connection_preferences_follow_reader_generation_not_reused_row() {
+        let mut a = pad("m42h-reused");
+        a.has_rumble = true;
+        let mut b = a.clone();
+        b.id = "m42h-twin".into();
+        let shown = [a.clone(), b.clone()];
+        let owner = DevicePreferenceScope { owner: 7, epoch: 1 };
+        let reader = |id: &str| Some(if id == "m42h-reused" { 10 } else { 20 });
+        let mut memory = DevicePreferenceMemory::default();
+        memory.reconcile_with(Some(owner), &shown, reader, |_| Ok(Default::default()));
+        let a_endpoint = DetailEndpoint::select_with(&shown, &a, reader).unwrap();
+        let a_before = DevicePreferenceTarget::Connection(a_endpoint.clone());
+        let b_key = DevicePreferenceTarget::Connection(DetailEndpoint::select_with(&shown, &b, reader).unwrap());
+        let old_a = DevicePreference { alias: "First connection".into(), allow_identify: false };
+        let old_b = DevicePreference { alias: "Twin stays".into(), allow_identify: false };
+        let ephemeral = |_: &DurablePreferences, _: &DurablePreferences| panic!("transient preference must not persist");
+        memory.apply(owner, &a_before, old_a.clone(), ephemeral).unwrap();
+        memory.apply(owner, &b_key, old_b.clone(), ephemeral).unwrap();
+        let reordered = [b.clone(), a.clone()];
+        memory.reconcile_with(Some(owner), &reordered, reader, |_| unreachable!());
+        assert_eq!(memory.preference(&a_before), old_a);
+        assert_eq!(memory.preference(&b_key), old_b);
+
+        // No empty snapshot between reports; only the captured reader changes.
+        let replacement = |id: &str| Some(if id == "m42h-reused" { 11 } else { 20 });
+        let next_endpoint = DetailEndpoint::select_with(&reordered, &a, replacement).unwrap();
+        assert_eq!(a_endpoint.card_key(), next_endpoint.card_key(), "keep the focus key stable");
+        let a_now = DevicePreferenceTarget::Connection(next_endpoint);
+        memory.reconcile_with(Some(owner), &reordered, replacement, |_| unreachable!());
+        assert_eq!(memory.preference(&a_now), DevicePreference::default());
+        assert_eq!(memory.preference(&a_before), DevicePreference::default());
+        assert_eq!(memory.preference(&b_key), old_b);
+        let new_a = DevicePreference { alias: "Replacement edit".into(), allow_identify: false };
+        memory.apply(owner, &a_now, new_a.clone(), ephemeral).unwrap();
+        assert_eq!(memory.preference(&a_now), new_a);
+
+        // A gap retires transient state, including an observed loss of the
+        // reader while its inventory descriptor is still present.
+        memory.reconcile_with(Some(owner), &reordered, |id| (id == b.id).then_some(20), |_| unreachable!());
+        memory.reconcile_with(Some(owner), &reordered, replacement, |_| unreachable!());
+        assert_eq!(memory.preference(&a_now), DevicePreference::default());
+        assert_eq!(memory.preference(&b_key), old_b);
+        memory.reconcile_with(Some(owner), &[], |_| unreachable!(), |_| unreachable!());
+        memory.reconcile_with(Some(owner), &reordered, replacement, |_| unreachable!());
+        assert_eq!(memory.preference(&b_key), DevicePreference::default());
+    }
+
+    #[test]
+    fn m42h_current_controller_after_empty_roster_does_not_revive_old_calibration_owner() {
+        let old_pad = pad("m42h-old");
+        let old_roster = [old_pad.clone()];
+        let mut old = ControllerInstance::current_with(&old_roster, &old_pad, |_| Some(30)).unwrap();
+        assert_eq!(old.observe_with(&old_roster, |_| Some(30)), Some(0));
+        assert_eq!(old.observe_with(&[], |_| unreachable!()), None);
+
+        let mut new_pad = old_pad.clone();
+        new_pad.id = "m42h-new".into();
+        let new_roster = [new_pad.clone(), old_pad.clone()];
+        assert_eq!(old.index_with(&new_roster, |_| Some(30)), None);
+        let current = ControllerInstance::current_with(&new_roster, &new_pad, |_| Some(31)).unwrap();
+        assert_ne!(old.input_key(), current.input_key());
+        assert_eq!(current.index_with(&new_roster, |_| Some(31)), Some(0));
+        let reordered = [old_pad, new_pad];
+        assert_eq!(current.index_with(&reordered, |_| Some(31)), Some(1));
     }
 
     #[test]
