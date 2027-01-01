@@ -3474,7 +3474,6 @@ mod tests {
     #[test]
     fn w53_native_emote_drag_pages_the_live_tray_without_inserting() {
         use egui::{Event, Modifiers, PointerButton, RawInput, TouchPhase::*};
-        use super::super::super::Page;
 
         // Use the real painter and draft route in an isolated offline-preview
         // process. Its image loader and demo client cannot use real services.
@@ -3500,19 +3499,32 @@ mod tests {
 
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
-        let mut app = w53_emote_drag_preview_app();
-        let collection = collect_items(&app.state);
-        let (capture, mut commands) = tokio::sync::mpsc::unbounded_channel();
-        let demo_client = std::mem::replace(&mut app.client, client::Client::from_sender(capture));
-        for (lang, scale, target) in [
-            (i18n::Lang::English, 1.0, ChatTarget::Friend(42)),
-            (i18n::Lang::SimplifiedChinese, 1.42, ChatTarget::Group(43, 44)),
-            (i18n::Lang::SimplifiedChinese, 1.5, ChatTarget::Friend(42)),
-        ] {
-            tray_case(&mut app, &collection, &mut commands, lang, scale, target);
-        }
-        app.client = demo_client;
-        w53_emote_drag_quick_chat_case(&mut app);
+        // Pack the future before polling: its heap-owned app outlives every
+        // draw, but no SteamApp-sized construction slot lives on the draw stack.
+        let mut frame = w53_emote_drag_fixture_frame(|| {
+            let ctx = egui::Context::default();
+            crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx), None)
+        }, |app| {
+            assert!(app.demo);
+            app.state = client::State::default();
+            app.state.steam_id = 41;
+            app.state.launch_epoch = 17;
+            let collection = collect_items(&app.state);
+            let (capture, mut commands) = tokio::sync::mpsc::unbounded_channel();
+            let demo_client = std::mem::replace(&mut app.client, client::Client::from_sender(capture));
+            for (lang, scale, target) in [
+                (i18n::Lang::English, 1.0, ChatTarget::Friend(42)),
+                (i18n::Lang::SimplifiedChinese, 1.42, ChatTarget::Group(43, 44)),
+                (i18n::Lang::SimplifiedChinese, 1.5, ChatTarget::Friend(42)),
+            ] {
+                tray_case(app, &collection, &mut commands, lang, scale, target);
+            }
+            app.client = demo_client;
+            w53_emote_drag_quick_chat_case(app);
+        });
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(frame.as_mut(), &mut cx).is_ready());
+        drop(frame);
         println!("{DONE}");
 
         // Keep the tray-frame locals separate from app creation and the sibling
@@ -3529,14 +3541,7 @@ mod tests {
             // These text-only fixture Contexts do not install a network image loader.
             ui::install_fonts_with(&ctx, false);
             let mut textures = FrameTextures::default();
-            let mut bp = BigPicture::default();
-            bp.active = true;
-            bp.open(Page::Chat(target), 1.0);
-            bp.chat_for = Some(target);
-            bp.drafts.bind(41);
-            bp.drafts.select(Some(target));
-            bp.drafts.text = "fixture ".into();
-            bp.osk.caret = bp.drafts.text.chars().count();
+            let mut bp = w53_emote_drag_panel(target, "fixture ");
             bp.chat_emoticon_picker = true;
             bp.focus.current = Some(first_item_id());
             let original = bp.drafts.text.clone();
@@ -3626,6 +3631,8 @@ mod tests {
                 |bp, events| paint(bp, events).0);
             assert!(commands.try_recv().is_err(), "paging must not dispatch a client command");
 
+            drop(bp);
+
             // A fresh visit can remember a non-first token in All while visiting
             // empty Favorites, then survive an empty query and a live inventory
             // replacement during physical contact. No fixture edits the draft.
@@ -3638,14 +3645,7 @@ mod tests {
             };
             density.set(1.42);
             stock.replace(Some(inventory("fixture_second")));
-            let mut bp = BigPicture::default();
-            bp.active = true;
-            bp.open(Page::Chat(target), 1.0);
-            bp.chat_for = Some(target);
-            bp.drafts.bind(41);
-            bp.drafts.select(Some(target));
-            bp.drafts.text = original.clone();
-            bp.osk.caret = original.chars().count();
+            let mut bp = w53_emote_drag_panel(target, &original);
             bp.chat_emoticon_picker = true;
             bp.focus.current = Some(first_item_id());
             let first = paint(&mut bp, vec![]).0.unwrap();
@@ -3773,23 +3773,38 @@ mod tests {
         }
     }
 
+    // Construct and visit on this same thread. The one immediately ready await
+    // makes the real app a field of the pinned frame, not a by-value caller
+    // slot under SteamApp::new. The separate packer returns before polling.
     #[inline(never)]
-    fn w53_emote_drag_preview_app() -> Box<crate::app::SteamApp> {
-        let app_ctx = egui::Context::default();
-        let mut app = Box::new(crate::app::SteamApp::new(
-            &eframe::CreationContext::_new_kittest(app_ctx), None,
-        ));
-        assert!(app.demo);
-        app.state = client::State::default();
-        app.state.steam_id = 41;
-        app.state.launch_epoch = 17;
-        app
+    fn w53_emote_drag_fixture_frame<T>(
+        make: impl FnOnce() -> T, visit: impl FnOnce(&mut T),
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()>>> {
+        Box::pin(async move {
+            let mut value = make();
+            std::future::ready(()).await;
+            visit(&mut value);
+        })
+    }
+
+    // Only the handle stays in a tray/Quick Chat frame while painting or
+    // backing out. Even an unoptimized default constructor has returned.
+    #[inline(never)]
+    fn w53_emote_drag_panel(target: ChatTarget, text: &str) -> Box<BigPicture> {
+        let mut bp = Box::<BigPicture>::default();
+        bp.active = true;
+        bp.open(super::super::super::Page::Chat(target), 1.0);
+        bp.chat_for = Some(target);
+        bp.drafts.bind(41);
+        bp.drafts.select(Some(target));
+        bp.drafts.text = text.into();
+        bp.osk.caret = text.chars().count();
+        bp
     }
 
     #[inline(never)]
     fn w53_emote_drag_quick_chat_case(app: &mut crate::app::SteamApp) {
         use egui::{Event, RawInput, TouchPhase::*};
-        use super::super::super::Page;
 
         // Switch only the UI fixture flag, not the offline demo client. Drive
         // the sibling's real Quick Chat painter with the synthetic reader.
@@ -3805,14 +3820,7 @@ mod tests {
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         ui::install_fonts_with(&ctx, false);
         let mut textures = FrameTextures::default();
-        let mut bp = BigPicture::default();
-        bp.active = true;
-        bp.open(Page::Chat(target), 1.0);
-        bp.chat_for = Some(target);
-        bp.drafts.bind(41);
-        bp.drafts.select(Some(target));
-        bp.drafts.text = "fixture ".into();
-        bp.osk.caret = bp.drafts.text.chars().count();
+        let mut bp = w53_emote_drag_panel(target, "fixture ");
         let base = bp.drafts.text.clone();
         let slot = super::super::quick_chat::slot_id(target, 0);
         let mut quick_frame = |bp: &mut BigPicture, events: Vec<Event>, open: bool| {

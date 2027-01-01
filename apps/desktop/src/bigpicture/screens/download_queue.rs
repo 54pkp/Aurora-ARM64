@@ -2218,8 +2218,8 @@ mod tests {
     #[test]
     fn w53_dl_order_real_page_retains_original_across_publication_contact() {
         use super::super::{
-            Command, Re5DownloadActionContact, Tab, boxed_screen_replay_app, boxed_screen_replay_page,
-            steam_downloads,
+            Command, Re5DownloadActionContact, Tab, reset_screen_replay_state, steam_downloads,
+            with_screen_fixture, with_screen_replay_app,
         };
         use crate::bigpicture::{
             steam_skin_switch::{ActiveSkin, publish_active_skin},
@@ -2253,100 +2253,102 @@ mod tests {
 
         let profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
-        let mut app = boxed_screen_replay_app(Context::default());
-        assert!(app.demo);
-        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
-        app.client = client::Client::from_sender(tx);
-        let owner = 76561197960349943_u64;
-        app.state = client::State::default();
-        app.state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
-        app.state.apply(&client::Event::LaunchEpoch { owner, epoch: 4 });
-        app.state.apply(&client::Event::Link(client::Link::Online));
-        app.local.steam_root = profile.path().to_path_buf();
-        app.registry = extensions::Registry::default();
-        app.prefs = crate::app::Prefs::default();
-        app.demo = false;
+        with_screen_replay_app(Context::default(), |app| {
+            assert!(app.demo);
+            let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+            app.client = client::Client::from_sender(tx);
+            let owner = 76561197960349943_u64;
+            reset_screen_replay_state(app);
+            app.state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
+            app.state.apply(&client::Event::LaunchEpoch { owner, epoch: 4 });
+            app.state.apply(&client::Event::Link(client::Link::Online));
+            app.local.steam_root = profile.path().to_path_buf();
+            app.registry = extensions::Registry::default();
+            app.prefs = crate::app::Prefs::default();
+            app.demo = false;
 
-        let app_id = 17_u32;
-        let active = |app_id, paused| DownloadStatus {
-            app_id, paused, phase: DownloadPhase::Downloading,
-            downloaded: 32, download_total: 256, ..Default::default()
-        };
-        let original = active(app_id, false);
-        let paused = active(app_id, true);
-        let done = DownloadStatus { phase: DownloadPhase::Done, ..original.clone() };
-        let others = [active(98, false), active(99, false)];
-        let queue: Vec<AppId> = (40..52).collect();
-        let reversed: Vec<AppId> = queue.iter().rev().copied().collect();
-        let ctx = Context::default();
-        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
-        publish_active_skin(&ctx, ActiveSkin::SteamGameMode);
-        ui::install_fonts_with(&ctx, false);
-        let mut textures = crate::test_textures::FrameTextures::default();
-        let mut bp = boxed_screen_replay_page();
-        bp.skin.set_skin(ActiveSkin::SteamGameMode);
-        bp.tab = Tab::Downloads;
-        bp.stack.clear();
-        bp.settings.set_accessibility_for_test(AccessibilityConfig {
-            ui_text_scale_pct: 150, ..Default::default()
-        });
-        let hero = Id::unique(("bp-re5-dl-hero", owner, app_id));
-        let history = Id::unique(("bp-re5-dl-result", owner, app_id, None::<(Id, usize, bool)>));
-        bp.focus.current = Some(hero);
-        let fallback = pending_row_key(owner, queue[0]);
-        let view = Rect::from_min_size(Pos2::ZERO, vec2(1220.0, 648.0));
-        let mut render = |bp: &mut BigPicture, running: &[DownloadStatus], queued: &[AppId],
-                          done: &[DownloadStatus], events: Vec<Event>, press: bool| {
-            app.state.downloads = running.iter().chain(done).map(|v| (v.app_id, v.clone())).collect();
-            app.state.download_queue = queued.to_vec();
-            let mut actions = Vec::new();
-            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 30.0;
-            let mut out = ctx.run_ui(RawInput { screen_rect: Some(view), time: Some(now),
-                events, focused: true, ..Default::default() }, |ui| {
-                ui.set_clip_rect(view);
-                bp.preferred = None;
-                bp.focus.begin(ui, None, press);
-                bp.recording_fresh_a = press;
-                let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
-                    s: 1.5, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
-                    lt: false, rt: false, start: false, stick_scroll: 0.0 };
-                steam_downloads(bp, ui, &mut f, 0.0, running, queued, &[], done, (None, vec![]));
-                bp.focus.end(&bp.preferred.into_iter().collect::<Vec<_>>(), fallback);
+            let app_id = 17_u32;
+            let active = |app_id, paused| DownloadStatus {
+                app_id, paused, phase: DownloadPhase::Downloading,
+                downloaded: 32, download_total: 256, ..Default::default()
+            };
+            let original = active(app_id, false);
+            let paused = active(app_id, true);
+            let done = DownloadStatus { phase: DownloadPhase::Done, ..original.clone() };
+            let others = [active(98, false), active(99, false)];
+            let queue: Vec<AppId> = (40..52).collect();
+            let reversed: Vec<AppId> = queue.iter().rev().copied().collect();
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            publish_active_skin(&ctx, ActiveSkin::SteamGameMode);
+            ui::install_fonts_with(&ctx, false);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            with_screen_fixture(BigPicture::default, |bp| {
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.tab = Tab::Downloads;
+                bp.stack.clear();
+                bp.settings.set_accessibility_for_test(AccessibilityConfig {
+                    ui_text_scale_pct: 150, ..Default::default()
+                });
+                let hero = Id::unique(("bp-re5-dl-hero", owner, app_id));
+                let history = Id::unique(("bp-re5-dl-result", owner, app_id, None::<(Id, usize, bool)>));
+                bp.focus.current = Some(hero);
+                let fallback = pending_row_key(owner, queue[0]);
+                let view = Rect::from_min_size(Pos2::ZERO, vec2(1220.0, 648.0));
+                let mut render = |bp: &mut BigPicture, running: &[DownloadStatus], queued: &[AppId],
+                                  done: &[DownloadStatus], events: Vec<Event>, press: bool| {
+                    app.state.downloads = running.iter().chain(done).map(|v| (v.app_id, v.clone())).collect();
+                    app.state.download_queue = queued.to_vec();
+                    let mut actions = Vec::new();
+                    let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 30.0;
+                    let mut out = ctx.run_ui(RawInput { screen_rect: Some(view), time: Some(now),
+                        events, focused: true, ..Default::default() }, |ui| {
+                        ui.set_clip_rect(view);
+                        bp.preferred = None;
+                        bp.focus.begin(ui, None, press);
+                        bp.recording_fresh_a = press;
+                        let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                            s: 1.5, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
+                            lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                        steam_downloads(bp, ui, &mut f, 0.0, running, queued, &[], done, (None, vec![]));
+                        bp.focus.end(&bp.preferred.into_iter().collect::<Vec<_>>(), fallback);
+                    });
+                    textures.finish(&mut out);
+                    assert!(actions.is_empty());
+                };
+                render(bp, &[original.clone()], &queue, &[], vec![], false);
+                render(bp, &[original], &queue, &[], vec![], true);
+                assert!(matches!(commands.try_recv(), Ok(Command::PauseDownload { app_id: 17 })));
+                render(bp, &[paused.clone()], &queue, &[], vec![], false);
+                render(bp, &[paused.clone()], &queue, &[], vec![], true);
+                assert!(matches!(commands.try_recv(), Ok(Command::ResumeDownload { app_id: 17 })));
+
+                // Seed an actual rendered action plate, not an arbitrary row body.
+                render(bp, &[paused.clone()], &queue, &[], vec![], false);
+                let contact = Id::unique(("bp-download-contact", ctx.viewport_id(), hero));
+                let p = ctx.data(|d| d.get_temp::<Re5DownloadActionContact>(contact)).unwrap().stamp.rect.center();
+                let pointer = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary,
+                    pressed, modifiers: Modifiers::NONE };
+                render(bp, &[paused], &queue, &[], vec![Event::PointerMoved(p), pointer(true)], false);
+                assert!(ctx.data(|d| d.get_temp::<Re5DownloadActionContact>(contact))
+                    .is_some_and(|proof| proof.down.is_some()));
+                render(bp, &others, &reversed, &[], vec![], false);
+                let slot = Id::unique(("bp-download-browse-selection", ctx.viewport_id()));
+                let waiting = ctx.data(|d| d.get_temp::<TransferSelection>(slot)).unwrap();
+                assert_eq!(waiting.row.app, app_id);
+                assert!(waiting.waiting_since.is_some());
+                assert_eq!(bp.scroller("page").target, 0.0);
+
+                render(bp, &others[..1], &reversed, &[done.clone()], vec![pointer(false)], false);
+                assert_eq!(bp.focus.current, Some(history));
+                assert_eq!(bp.scroller("page").target, 0.0, "old up may not scroll");
+                render(bp, &others[..1], &reversed, &[done], vec![], false);
+                assert!(bp.scroller("page").target > 0.0, "next quiet paint reveals the original row");
+                assert!(commands.try_recv().is_err());
+                assert_eq!(app.state.download_queue, reversed);
+                assert_eq!(app.state.downloads.len(), 2, "old up cannot clear completion");
             });
-            textures.finish(&mut out);
-            assert!(actions.is_empty());
-        };
-        render(&mut bp, &[original.clone()], &queue, &[], vec![], false);
-        render(&mut bp, &[original], &queue, &[], vec![], true);
-        assert!(matches!(commands.try_recv(), Ok(Command::PauseDownload { app_id: 17 })));
-        render(&mut bp, &[paused.clone()], &queue, &[], vec![], false);
-        render(&mut bp, &[paused.clone()], &queue, &[], vec![], true);
-        assert!(matches!(commands.try_recv(), Ok(Command::ResumeDownload { app_id: 17 })));
-
-        // Seed an actual rendered action plate, not an arbitrary row body.
-        render(&mut bp, &[paused.clone()], &queue, &[], vec![], false);
-        let contact = Id::unique(("bp-download-contact", ctx.viewport_id(), hero));
-        let p = ctx.data(|d| d.get_temp::<Re5DownloadActionContact>(contact)).unwrap().stamp.rect.center();
-        let pointer = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary,
-            pressed, modifiers: Modifiers::NONE };
-        render(&mut bp, &[paused], &queue, &[], vec![Event::PointerMoved(p), pointer(true)], false);
-        assert!(ctx.data(|d| d.get_temp::<Re5DownloadActionContact>(contact))
-            .is_some_and(|proof| proof.down.is_some()));
-        render(&mut bp, &others, &reversed, &[], vec![], false);
-        let slot = Id::unique(("bp-download-browse-selection", ctx.viewport_id()));
-        let waiting = ctx.data(|d| d.get_temp::<TransferSelection>(slot)).unwrap();
-        assert_eq!(waiting.row.app, app_id);
-        assert!(waiting.waiting_since.is_some());
-        assert_eq!(bp.scroller("page").target, 0.0);
-
-        render(&mut bp, &others[..1], &reversed, &[done.clone()], vec![pointer(false)], false);
-        assert_eq!(bp.focus.current, Some(history));
-        assert_eq!(bp.scroller("page").target, 0.0, "old up may not scroll");
-        render(&mut bp, &others[..1], &reversed, &[done], vec![], false);
-        assert!(bp.scroller("page").target > 0.0, "next quiet paint reveals the original row");
-        assert!(commands.try_recv().is_err());
-        assert_eq!(app.state.download_queue, reversed);
-        assert_eq!(app.state.downloads.len(), 2, "old up cannot clear completion");
+        });
         println!("{OK}");
     }
 

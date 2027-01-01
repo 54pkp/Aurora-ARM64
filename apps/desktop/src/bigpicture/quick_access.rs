@@ -4410,12 +4410,17 @@ fn qam_painter_test_child(name: &str) -> bool {
 #[cfg(test)]
 fn qam_painter_test_app(ctx: &egui::Context) -> crate::app::SteamApp {
     let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+    configure_qam_painter_test_app(&mut app);
+    app
+}
+
+#[cfg(test)]
+fn configure_qam_painter_test_app(app: &mut crate::app::SteamApp) {
     assert!(app.demo && app.local.games.is_empty(), "the fixture must not load a real client");
     app.demo = false;
     app.prefs.bigpicture_instant_menus = true;
     app.state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
     app.state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 1 });
-    app
 }
 
 #[test]
@@ -26186,16 +26191,31 @@ fn m43g_presented_guide_chord_reaches_public_lens_once_in_both_drains() {
         assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("M43G_GUIDE_OK"), "{result:?}");
         return;
     }
-    let ctx = egui::Context::default();
-    // Construct the two large real hosts separately. The libtest thread
-    // should not reserve both values across construction or the frame loop.
+    // Box the constructor result directly: an intermediate by-value fixture
+    // would reserve another complete SteamApp while SteamApp::new runs.
     #[inline(never)]
     fn make_app(ctx: &egui::Context) -> Box<crate::app::SteamApp> {
-        Box::new(qam_painter_test_app(ctx))
+        let mut app = Box::new(crate::app::SteamApp::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()), None,
+        ));
+        configure_qam_painter_test_app(&mut app);
+        app
     }
-    let app = make_app(&ctx);
-    let mut textures = crate::test_textures::FrameTextures::default();
-    for split in [false, true] {
+
+    #[inline(never)]
+    fn present_guide(ui: &egui::Ui, bp: &mut BigPicture) {
+        let model = HelpRoute { launcher: true, public_lens_offer: bp.guide_zoom.available(),
+            ..Default::default() }.model(paint::GlyphFamily::Xbox,false,false);
+        let layout = super::steam_skin_overlay::paint_launcher_guide(ui.painter(),ui.max_rect(),1.,
+            &model,super::steam_skin_overlay::GuideScreenshotHint::Unavailable);
+        bp.guide_zoom.presented(!ui.ctx().will_discard() && layout.modal_rect.intersect(ui.clip_rect()).is_positive());
+    }
+
+    // Neither the process wrapper nor the app constructor needs the drain's
+    // frame locals. Only the actual presentation pass needs the painter locals.
+    #[inline(never)]
+    fn run_drain(ctx: &egui::Context, app: &crate::app::SteamApp,
+        textures: &mut crate::test_textures::FrameTextures, split: bool) {
         let mut bp = Box::<BigPicture>::default();
         bp.active = true;
         bp.skin.set_skin(super::steam_skin_switch::ActiveSkin::SteamGameMode);
@@ -26210,16 +26230,12 @@ fn m43g_presented_guide_chord_reaches_public_lens_once_in_both_drains() {
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
             let mut out = ctx.run_ui(raw, |ui| {
                 let ctx = ui.ctx();
-                let scope = |bp: &BigPicture| super::magnifier::launcher_session(&app)
-                    .zip(super::magnifier::public_page(bp,&app,ctx));
+                let scope = |bp: &BigPicture| super::magnifier::launcher_session(app)
+                    .zip(super::magnifier::public_page(bp,app,ctx));
                 if let Some(event) = show.take() {
                     let original = scope(&bp);
                     bp.drain_guide_sheet(ctx,event,true,original);
-                    let model = HelpRoute { launcher: true, public_lens_offer: bp.guide_zoom.available(),
-                        ..Default::default() }.model(paint::GlyphFamily::Xbox,false,false);
-                    let layout = super::steam_skin_overlay::paint_launcher_guide(ui.painter(),ui.max_rect(),1.,
-                        &model,super::steam_skin_overlay::GuideScreenshotHint::Unavailable);
-                    bp.guide_zoom.presented(!ctx.will_discard() && layout.modal_rect.intersect(ui.clip_rect()).is_positive());
+                    present_guide(ui, &mut bp);
                 } else if step == 1 {
                     if let Some(event) = chord.take() { bp.drain_guide_sheet(ctx,event,true,None); }
                     if !split { bp.drain_guide_sheet(ctx,input::PadEvent::GuideChordSheet(false,None),true,None); }
@@ -26237,6 +26253,13 @@ fn m43g_presented_guide_chord_reaches_public_lens_once_in_both_drains() {
         assert!(seen.iter().filter(|x| x.0 >= 1).all(|x| x.2), "no repeat/second toggle: {seen:?}");
         assert!(seen.iter().any(|x| *x == (2,false,true,split)));
         assert!(seen.iter().any(|x| *x == (3,false,true,false)));
+    }
+
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    for split in [false, true] {
+        run_drain(&ctx, &app, &mut textures, split);
     }
     println!("M43G_GUIDE_OK");
 }

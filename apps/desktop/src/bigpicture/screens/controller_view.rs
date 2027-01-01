@@ -1528,8 +1528,10 @@ mod tests {
         }
     }
 
-    fn virtual_host(ctx: &Context, skin: ActiveSkin) -> (BigPicture, ViewOrigin) {
-        let mut bp = BigPicture::default();
+    // Keep the full debug fixture out of each caller, including repeated visits in one test.
+    #[inline(never)]
+    fn virtual_host(ctx: &Context, skin: ActiveSkin) -> (Box<BigPicture>, ViewOrigin) {
+        let mut bp = Box::<BigPicture>::default();
         let origin = prepare_virtual_host(&mut bp, ctx, skin);
         (bp, origin)
     }
@@ -1690,6 +1692,13 @@ mod tests {
         press
     }
 
+    // Consume this pass's real texture delta and drop its output before the next pass.
+    #[inline(never)]
+    fn run_fixture_frame(ctx: &Context, input: RawInput, paint: impl FnMut(&mut Ui)) {
+        let mut output = ctx.run_ui(input, paint);
+        finish_frame(ctx, &mut output);
+    }
+
     fn virtual_open(ctx: &Context, bp: &mut BigPicture, origin: &ViewOrigin, choice: &BindingChoice) {
         let row = Rect::from_min_size(pos2(120.0, 140.0), vec2(350.0, 48.0));
         let opener = opener_id(origin.visit.game);
@@ -1697,7 +1706,7 @@ mod tests {
         bp.focus.by_pointer = false;
         // Close any prior fixture's held key in a reused context before a
         // fresh down edge. The page-restoration frame must reject that A.
-        let mut warm = ctx.run_ui(fixture_input(vec![enter_edge(false), enter_edge(true)]), |ui| {
+        run_fixture_frame(ctx, fixture_input(vec![enter_edge(false), enter_edge(true)]), |ui| {
             bp.focus.begin(ui, None, fixture_confirm(ui, true));
             let clip = screen().intersect(ui.clip_rect());
             assert!(row.intersect(clip).is_positive());
@@ -1707,21 +1716,18 @@ mod tests {
                 panic!("a restoration-frame press must not read the selected layout")
             }));
         });
-        finish_frame(ctx, &mut warm);
         assert!(!is_open(bp));
-        let mut released = ctx.run_ui(fixture_input(vec![enter_edge(false)]), |ui| {
+        run_fixture_frame(ctx, fixture_input(vec![enter_edge(false)]), |ui| {
             bp.focus.begin(ui, None, fixture_confirm(ui, false));
             assert!(!bp.focus.item(ui, opener, row, screen().intersect(ui.clip_rect()), Place::Page).activated);
         });
-        finish_frame(ctx, &mut released);
         // A separate down edge must act on the preceding frame's real row.
-        let mut out = ctx.run_ui(fixture_input(vec![enter_edge(true)]), |ui| {
+        run_fixture_frame(ctx, fixture_input(vec![enter_edge(true)]), |ui| {
             bp.focus.begin(ui, None, fixture_confirm(ui, true));
             let hit = bp.focus.item(ui, opener, row, screen().intersect(ui.clip_rect()), Place::Page);
             assert!(hit.activated, "the visible opener must accept a new controller press");
             assert!(open_from_hit(bp, ui, origin.clone(), row, hit.activated, || Some((choice.clone(), "Virtual game".into(), None))));
         });
-        finish_frame(ctx, &mut out);
         assert!(is_open(bp));
     }
 
@@ -1896,8 +1902,8 @@ mod tests {
         for reverse in [false, true] {
             let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
             virtual_open(&ctx, &mut bp, &origin, &BindingChoice::Auto);
-            let mut results = ctx.run_ui(
-                RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+            run_fixture_frame(
+                &ctx, RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
                     let mut batch = if reverse {
                         vec![(Press::B, false), (Press::A, false), (Press::B, false)]
                     } else { vec![(Press::A, false), (Press::B, false), (Press::Rb, false)] };
@@ -1910,7 +1916,6 @@ mod tests {
                     assert_eq!(draw_active(&mut bp, ui, Some(&origin), &BindingChoice::Auto, 20.0, 14.0, 860.0, 1.0), Some(0.0));
                 },
             );
-            finish_frame(&ctx, &mut results);
             assert_eq!(bp.focus.current, Some(opener_id(42)));
             bp.focus.current = None;
             bp.preferred = None;
@@ -1926,11 +1931,10 @@ mod tests {
 
         let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
         virtual_open(&ctx, &mut bp, &origin, &BindingChoice::Auto);
-        let mut back = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |_| {
+        run_fixture_frame(&ctx, RawInput { screen_rect: Some(screen()), ..Default::default() }, |_| {
             bp.back(3.0); // Existing launcher Back route, independent new frame.
             bp.back(3.0); // Duplicate direct edge cannot escape the returned page.
         });
-        finish_frame(&ctx, &mut back);
         assert!(!is_open(&bp));
         assert_eq!(bp.page(), Page::Controller(42));
     }

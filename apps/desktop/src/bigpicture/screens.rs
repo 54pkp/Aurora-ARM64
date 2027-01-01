@@ -28156,6 +28156,7 @@ mod m33j_install_entry_tests {
     use crate::bigpicture::settings::apply_live_skin_with_path;
     use crate::bigpicture::steam_skin_switch::ActiveSkin;
     use crate::bigpicture::steam_ui::chrome::top_search_id;
+    use crate::test_textures::last_pass_widget;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -28234,17 +28235,18 @@ mod m33j_install_entry_tests {
         }
 
         fn require_success(self, out: &std::process::Output) {
-            use std::io::Write as _;
-            // A phase is diagnostic only: neither a marker nor exit 0 replaces the DONE witness.
-            let done = String::from_utf8_lossy(&out.stdout).contains(DONE);
-            if !out.status.success() || !done {
-                // ExitStatus displays the exit code or terminating signal. Never replay child bytes.
+            // Both witnesses are required; only a complete, standalone child record counts.
+            let done = out.stdout.split_inclusive(|b| *b == b'\n').any(|line| {
+                let Some(line) = line.strip_suffix(b"\n") else { return false; };
+                line.strip_suffix(b"\r").unwrap_or(line) == DONE.as_bytes()
+            });
+            // Keep the allowlisted cause with the original parent's failure, not in
+            // another process's interleaved stderr. Never replay arbitrary child bytes.
+            assert!(out.status.success() && done, "private install fixture failed: {}", {
                 let (kind, site) = Self::failure_site(&out.stderr);
-                let _ = writeln!(std::io::stderr().lock(),
-                    "{} status={} DONE={} last_phase={:?} cause={} site={:?}",
-                    self.prefix(), out.status, done, self.last_phase(&out.stderr), kind, site);
-            }
-            assert!(out.status.success() && done, "private install fixture failed");
+                format!("{} status={} DONE={} last_phase={:?} cause={} site={:?}",
+                    self.prefix(), out.status, done, self.last_phase(&out.stderr), kind, site)
+            });
         }
     }
 
@@ -28378,6 +28380,16 @@ mod m33j_install_entry_tests {
         });
     }
 
+    // InstallBlue paints the localized caption in uppercase. Keep the exact visible
+    // text and button geometry: a title, Recheck, clipped caption or Cancel is not Install.
+    fn painted_install_footer(shapes: &[egui::epaint::ClippedShape], target: Rect, label: &str) -> bool {
+        let caption = label.to_uppercase();
+        shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+            if !t.galley.elided && t.galley.text() == caption
+                && target.contains_rect(t.visual_bounding_rect())
+                && shape.clip_rect.contains_rect(t.visual_bounding_rect())))
+    }
+
     impl Harness<'_> {
         fn seed(&mut self) {
             self.bp.install = Some((GAME,PathBuf::new(),true,"windows"));
@@ -28454,8 +28466,8 @@ mod m33j_install_entry_tests {
             };
             let full_rect=|h:&Self,key:Id| {
                 let logical=logical_rect(h,key)?;
-                let response=h.ctx.read_response(key)?;
-                (h.view.contains_rect(logical) && response.enabled()
+                let response=last_pass_widget(&h.ctx,key)?;
+                (h.view.contains_rect(logical) && response.enabled
                     && response.rect==logical && response.interact_rect==logical)
                     .then_some(logical)
             };
@@ -28578,8 +28590,9 @@ mod m33j_install_entry_tests {
             for _ in 0..2 { self.neutral(); }
             let key=self.bp.preferred.expect("real Install footer");
             self.frame(false,Some(key),vec![]);
-            let fully_visible=|h:&Self| h.bp.focus.focused().is_some_and(|(full,_)|
-                h.ctx.read_response(key).is_some_and(|response|response.rect.contains_rect(full)));
+            let fully_visible=|h:&Self| h.bp.focus.current==Some(key)
+                && h.bp.focus.focused().is_some_and(|(full,place)| place==Place::Page && h.view.contains_rect(full)
+                    && last_pass_widget(&h.ctx,key).is_some_and(|r| r.enabled && r.rect==full && r.interact_rect==full));
             if !fully_visible(self) {
                 self.frame(false,Some(key),vec![egui::Event::PointerMoved(self.view.center()),
                     egui::Event::MouseWheel {
@@ -28594,9 +28607,8 @@ mod m33j_install_entry_tests {
             }
             let shapes=self.frame(false,Some(key),vec![]);
             assert!(fully_visible(self),"the actual Install button is not clipped");
-            let target=self.ctx.read_response(key).expect("the actual footer must be painted before A").rect;
-            assert!(shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
-                if t.galley.text()==t!("Install") && target.contains(t.visual_bounding_rect().center()))),
+            let target=last_pass_widget(&self.ctx,key).expect("the actual footer must be painted before A").rect;
+            assert!(painted_install_footer(&shapes,target,t!("Install")),
                 "the preferred control must be the actual Install footer, not a Recheck or another row");
             key
         }
@@ -28737,8 +28749,9 @@ mod m33j_install_entry_tests {
                 assert_ne!(first, second);
                 let observed = |h: &Harness, path: &Path, expected: Id| {
                     assert_eq!(key(h, path), expected);
-                    let r = h.ctx.read_response(expected).expect("real painted location");
-                    assert!(r.enabled() && r.rect.is_positive() && h.view.contains_rect(r.rect));
+                    // read_response after run_ui can return the older rectangle for this reused ID.
+                    let r = last_pass_widget(&h.ctx,expected).expect("real painted location");
+                    assert!(r.enabled && r.rect.is_positive() && h.view.contains_rect(r.rect));
                     assert_eq!(r.interact_rect, r.rect);
                     let (live, rect, clip, retained) = h.presented_target(path)
                         .expect("retained input-eligible current row");
@@ -28803,8 +28816,8 @@ mod m33j_install_entry_tests {
                 let go = h.footer();
                 assert!(h.ready());
                 let action = if cancel { Id::unique(("bp-install-cancel", GAME)) } else { go };
-                let r = h.ctx.read_response(action).expect("real footer action");
-                assert!(r.enabled() && r.rect.is_positive() && r.interact_rect == r.rect);
+                let r = last_pass_widget(&h.ctx,action).expect("real footer action");
+                assert!(r.enabled && r.rect.is_positive() && r.interact_rect == r.rect);
                 CASE.mark(InstallPhase::FreshSubmit);
                 h.frame(true, Some(action), vec![]);
                 assert_eq!(h.bp.stack, vec![Page::Game(GAME)]);
@@ -28888,7 +28901,7 @@ mod m33j_install_entry_tests {
                 if scale==1.42 {
                     // The true painted button remains a valid fresh pointer
                     // target, independent of the scrim's retired contact.
-                    let at=h.ctx.read_response(go).unwrap().rect.center();
+                    let at=last_pass_widget(&h.ctx,go).unwrap().rect.center();
                     h.frame(false,Some(go),Harness::touch(at,true));
                     h.frame(false,Some(go),Harness::touch(at,false));
                     assert_eq!(h.dispatched(),1);
