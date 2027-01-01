@@ -1230,7 +1230,10 @@ pub(super) fn settle_transfer_selection(
     // A reviewed cancel has a stricter, receipt-based successor policy.
     // Let that ticket settle first; browsing must never consume its opener.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let cancel_pending = ui.data(|d| d.get_temp::<CancelFocus>(cancel_focus_key(ui)).is_some());
+    let cancel_pending = {
+        let key = cancel_focus_key(ui);
+        ui.data(|d| d.get_temp::<CancelFocus>(key)).is_some()
+    };
     // The ordinary desktop has no native CancelFocus receipt or modal.
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let cancel_pending = false;
@@ -1368,6 +1371,9 @@ native_download_items! {
 struct CancelFocus {
     owner:SteamId,login:u64,original:AppId,expected:Target,neighbors:std::sync::Arc<[AppId]>,
     page_epoch:u64,armed_at:f64,online:bool,
+    // A painted review can return after B or after it loses its target,
+    // without ever submitting a cancellation. Its witness is short lived.
+    modal_paint: Option<u64>,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum CancelFocusResult { Wait, Retire, Focus(AppId) }
@@ -1375,6 +1381,37 @@ enum CancelFocusResult { Wait, Retire, Focus(AppId) }
 fn cancel_focus_key(ui:&Ui)->Id{
     Id::unique(("bp-download-cancel-focus",ui.ctx().viewport_id()))
 }
+fn remember_painted_queued_review(
+    ui: &Ui, return_visit: u64, now: f64, review: Review,
+    neighbors: Option<std::sync::Arc<[AppId]>>,
+) {
+    let ctx = ui.ctx();
+    if ctx.current_pass_index() != 0 || ctx.will_discard() {
+        return;
+    }
+    let paint = ctx.cumulative_frame_nr();
+    let key = cancel_focus_key(ui);
+    ctx.data_mut(|d| {
+        let prior = d.get_temp::<CancelFocus>(key).filter(|old| {
+            old.modal_paint.is_some() && old.page_epoch == return_visit
+                && (old.owner, old.login, old.original, old.expected, old.online)
+                    == (review.owner, review.login_epoch, review.id, review.target, review.online)
+        });
+        if let Some(mut old) = prior {
+            // Subsequent paints keep the original neighbor order.
+            old.modal_paint = Some(paint);
+            old.armed_at = now;
+            d.insert_temp(key, old);
+        } else if let Some(neighbors) = neighbors.filter(|ids| !ids.is_empty()) {
+            d.insert_temp(key, CancelFocus {
+                owner: review.owner, login: review.login_epoch, original: review.id,
+                expected: review.target, neighbors, page_epoch: return_visit,
+                armed_at: now, online: review.online, modal_paint: Some(paint),
+            });
+        }
+    });
+}
+
 fn cancel_focus_result(
     ticket: &CancelFocus,
     current: Option<Target>,
@@ -1415,22 +1452,41 @@ pub(super) fn settle_cancel_focus(bp:&mut BigPicture,ui:&Ui,f:&Frame,top:f32,sca
     let Some(ticket)=ui.ctx().data(|d|d.get_temp::<CancelFocus>(key))else{return false;};
     // Analog scrolling is carried on Frame, not egui's pointer/scroll events.
     // A late cancel acknowledgement must not pull the user's view back.
-    let manual=f.stick_scroll != 0.0 || ui.input(|i|super::re5_download_scroll_active(i)||i.pointer.primary_down()
-        ||i.pointer.primary_pressed()||i.pointer.primary_released()
-        ||i.events.iter().any(|event|matches!(event,egui::Event::Touch{..})));
+    let (manual, contact) = ui.input(|i| {
+        let touches = i.events.iter().filter_map(|event| match event {
+            egui::Event::Touch { phase, .. } => Some(*phase),
+            _ => None,
+        });
+        let manual = super::re5_download_scroll_active(i) || i.pointer.primary_pressed()
+            || touches.clone().any(|phase| phase == egui::TouchPhase::Start);
+        let contact = i.pointer.primary_down() || i.pointer.primary_released()
+            || touches.count() != 0;
+        (manual, contact)
+    });
     let state=&f.app.state;
-    let result=if !active||manual||bp.focus.last_dir.is_some()||!available(bp,ui,f)
+    let passive = ticket.modal_paint.is_some();
+    let original = Some(pending_row_key(ticket.owner,ticket.original));
+    let pass_frame = ui.ctx().cumulative_frame_nr();
+    let result=if !active||manual||f.stick_scroll != 0.0||bp.focus.last_dir.is_some()||!available(bp,ui,f)
         ||bp.page()!=Page::Tab(Tab::Downloads)||bp.page_focus_epoch!=ticket.page_epoch
         ||(state.steam_id,state.launch_epoch,state.online())!=(ticket.owner,ticket.login,ticket.online)
         ||f.now<ticket.armed_at||f.now-ticket.armed_at>5.0
-        ||bp.focus.current!=Some(pending_row_key(ticket.owner,ticket.original)){
+        ||ticket.modal_paint.is_some_and(|paint| pass_frame.checked_sub(paint).is_none_or(|gap| gap > 3))
+        ||(bp.focus.current!=original && !(passive && bp.focus.current.is_none()))
+        ||(!passive && contact)
+    {
         CancelFocusResult::Retire
-    }else{
+    } else if contact {
+        // Don't scroll under the retiring modal's pointer release. A new
+        // press, move of focus, or scroll above always wins over this return.
+        ui.ctx().request_repaint();
+        CancelFocusResult::Wait
+    } else {
         cancel_focus_result(&ticket,state.held.queued_target(),&state.download_queue,
             state.download_held(ticket.original),frame,
             |id| bp.focus.exists(pending_row_key(ticket.owner,id)))
     };
-    if result==CancelFocusResult::Wait{return false;}
+    if result==CancelFocusResult::Wait && (!passive || contact){return false;}
     ui.ctx().data_mut(|d|d.remove::<CancelFocus>(key));
     let CancelFocusResult::Focus(id)=result else{return false;};
     let target=pending_row_key(ticket.owner,id);
@@ -1480,7 +1536,7 @@ fn stop_and_return(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, review: Review, 
         if dispatched && !neighbors.is_empty() {
             ui.ctx().data_mut(|d|d.insert_temp(key,CancelFocus{owner:review.owner,login:review.login_epoch,
                 original:review.id,expected:review.target,neighbors,page_epoch:bp.page_focus_epoch,
-                armed_at:f.now,online:review.online}));
+                armed_at:f.now,online:review.online,modal_paint:None}));
         }
     }
     ui.ctx().request_repaint();
@@ -1504,9 +1560,19 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
         Target::Queued { .. } => (t!("Remove from queue"), t!("Removing this task may stop automatic updates for this version.")),
         Target::Active { .. } => (t!("Cancel download"), t!("Canceling may delete partial files and stop automatic updates for this version.")),
     };
-    let (admitted, observed, (network_rate, disk_rate)) = super::with_downloads(f.app, f.actions, |dl, cx| {
+    let remember_queue = steam_skin && bp.tab == Tab::Downloads && bp.stack.len() == 1
+        && matches!(review.target, Target::Queued { .. });
+    let (admitted, observed, (network_rate, disk_rate), neighbors) =
+        super::with_downloads(f.app, f.actions, |dl, cx| {
         let live = dl.native_queue_frame(cx.state);
         let (admitted, sampled) = review_evidence(review, live.as_ref());
+        let neighbors = if admitted && remember_queue {
+            live.as_ref().and_then(|frame| {
+                published_cancel_neighbors(frame, &cx.state.download_queue, review.id)
+            })
+        } else {
+            None
+        };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (sampled, rates) = {
             let fresh_rates = live.as_ref().and_then(|frame| frame.current.as_ref())
@@ -1521,7 +1587,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
         };
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let rates: (Option<String>, Option<String>) = (None, None);
-        (admitted, sampled, rates)
+        (admitted, sampled, rates, neighbors)
     }).unwrap_or_default();
     if !admitted {
         // Lost proof retires the review itself (including any held press).
@@ -1685,7 +1751,13 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
             publish_cancel_modal_buttons_visible(ui.ctx(), true);
             super::super::qa_state::record_focus_label(back, back_rect, t!("Cancel"));
             let keep = sp_button(ui, &mut bp.focus, back, back_rect, clip, None, t!("Cancel"), SpButtonKind::Neutral, None, s);
-            let controller = full_warning && bp.focus.controller_press_on(accept);
+            if full_warning && remember_queue {
+                remember_painted_queued_review(
+                    ui, bp.page_focus_epoch.wrapping_add(1), f.now, review, neighbors,
+                );
+            }
+            let controller = full_warning && fresh_transfer_press(bp, ui)
+                && bp.focus.controller_press_on(accept);
             let cancel = full_warning.then(|| {
                 super::super::qa_state::record_focus_label(accept, accept_rect, label);
                 sp_button(ui, &mut bp.focus, accept, accept_rect, clip, Some(icons::TRASH), label, SpButtonKind::Danger, None, s)
@@ -1794,7 +1866,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
     publish_cancel_modal_buttons_visible(ui.ctx(), true);
     super::super::qa_state::record_focus_label(back, back_rect, back_label);
     y += layout.button_step;
-    let controller = bp.focus.controller_press_on(accept);
+    let controller = fresh_transfer_press(bp, ui) && bp.focus.controller_press_on(accept);
     let (accept_rect, cancel) = button(bp, ui, f, accept, pos2(left, y), btn_w, Some(icons::TRASH), label, Kind::Danger, None);
     super::super::qa_state::record_focus_label(accept, accept_rect, label);
     let (stop, clicked) = review_stop_input(
@@ -2260,7 +2332,7 @@ mod tests {
         use CancelFocusResult::*;
         let expected=Target::Queued{revision:91};
         let ticket=CancelFocus{owner:7,login:3,original:17,expected,neighbors:vec![25].into(),
-            page_epoch:2,armed_at:1.,online:true};
+            page_epoch:2,armed_at:1.,online:true,modal_paint:None};
         let result = |current, raw: &[AppId], held, frame: Option<&NativeQueueFrame>| {
             cancel_focus_result(&ticket, current, raw, held, frame, |_| true)
         };
@@ -2292,7 +2364,7 @@ mod tests {
         let expected = Target::Queued { revision: 91 };
         let ticket = CancelFocus { owner: 7, login: 3, original: 17, expected,
             neighbors: published_cancel_neighbors(&opened, &opened.upcoming, 17).unwrap(),
-            page_epoch: 2, armed_at: 1., online: true };
+            page_epoch: 2, armed_at: 1., online: true, modal_paint: None };
         assert_eq!(&*ticket.neighbors, &[25, 32, 99, 11]);
         let latest = NativeQueueFrame { worker: Some((25, 14)), upcoming: vec![82, 99, 32, 11], ..opened };
         let next = Some(Target::Queued { revision: 92 });
@@ -2303,6 +2375,75 @@ mod tests {
         assert_eq!(cancel_focus_result(&ticket, next, &[82, 99, 32, 11, 32], false, Some(&latest), |_| true), Focus(99));
         assert_eq!(cancel_focus_result(&ticket, next, &[82, 99, 32, 11], false, Some(&latest), |id| id == 11), Focus(11));
         assert_eq!(cancel_focus_result(&ticket, next, &[82, 99, 32, 11], false, Some(&latest), |id| id == 82), Retire);
+    }
+
+    #[test]
+    fn w53_m42d_cancel_returns_to_a_painted_original_neighbor_at_100_and_150() {
+        use crate::bigpicture::focus::{Focus as PageFocus, Place};
+        use crate::builtin::downloads::NativeQueueFrame;
+        use CancelFocusResult::*;
+        let mut review = Review {
+            id: 17, target: Target::Queued { revision: 91 }, ..active_review_fixture()
+        };
+        let before = NativeQueueFrame {
+            worker: Some((42, 12)), current: None, upcoming: vec![11, 17, 25, 32],
+            queue_published: true, catalog_ready: true, last_result: None,
+        };
+        let after = NativeQueueFrame {
+            // 82 occupies the old slot, and the first original successor has
+            // become the worker. The later original pending row is still valid.
+            worker: Some((25, 13)), upcoming: vec![82, 32, 11], ..before.clone()
+        };
+        review.observe(&client::Event::DownloadQueue(after.upcoming.clone()));
+        assert!(review.expired);
+        review.send(None, |_| panic!("retired modal cannot send a cancel"));
+        let opened = Review { expired: false, ..review };
+        for scale in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let view = egui::Rect::from_min_size(pos2(0., 0.), egui::vec2(1200., 850.));
+            let raw = || egui::RawInput { screen_rect: Some(view), ..Default::default() };
+            let mut painted = false;
+            let mut out = ctx.run_ui(raw(), |ui| {
+                let card = d01_cancel_modal_rect(view, scale, false);
+                if let Some((placement, _, _)) = fitted_cancel_warning(
+                    ui.painter(), card, scale, QueueVisualState::Queued, "Remove this item?",
+                ) {
+                    painted = cancel_buttons_visible(placement.keep, placement.stop, card);
+                    if painted {
+                        remember_painted_queued_review(ui, 8, 1., opened,
+                            published_cancel_neighbors(&before, &before.upcoming, opened.id));
+                    }
+                }
+            });
+            textures.finish(&mut out);
+            assert!(painted);
+            let mut focus = PageFocus::default();
+            let mut result = None;
+            let mut out = ctx.run_ui(raw(), |ui| {
+                focus.begin(ui, None, false);
+                let row = egui::Rect::from_min_size(pos2(24., 100.), egui::vec2(300., 56. * scale));
+                for (i, &id) in after.upcoming.iter().enumerate() {
+                    focus.item(ui, pending_row_key(opened.owner, id),
+                        row.translate(egui::vec2(0., 100. * i as f32)), view, Place::Page);
+                }
+                let key = cancel_focus_key(ui);
+                result = ctx.data(|d| d.get_temp::<CancelFocus>(key)).map(|ticket| {
+                    let current = Some(Target::Queued { revision: 92 });
+                    let empty = NativeQueueFrame { upcoming: Vec::new(), ..after.clone() };
+                    (
+                        ticket.page_epoch,
+                        cancel_focus_result(&ticket, current, &after.upcoming, false, Some(&after),
+                            |id| focus.exists(pending_row_key(opened.owner, id))),
+                        cancel_focus_result(&ticket, current, &[], false, Some(&empty), |_| true),
+                        cancel_focus_result(&ticket, Some(opened.target), &after.upcoming,
+                            false, Some(&after), |_| true),
+                    )
+                });
+            });
+            textures.finish(&mut out);
+            assert_eq!(result, Some((8, Focus(32), Retire, Wait)));
+        }
     }
 
     #[test]
