@@ -14449,7 +14449,7 @@ impl BigPicture {
         // Own this entire input batch before any Home action, global shortcut
         // or footer can treat a replay control as a game launch or navigation.
         let replay_frame = ctx.cumulative_frame_nr();
-        let replay_owner = (app.state.steam_id, app.qam_identity_epochs().0, app.state.launch_epoch);
+        let replay_owner = quick_access::home_replay_identity(&app.state, app.demo, app.qam_identity_epochs().0);
         let replay_clear = self.can_restore_qam() && self.page() == Page::Tab(Tab::Home)
             && self.is_steam_skin() && !app.exiting && !app.overlay.is_visible() && app.state.playing.is_none()
             && !app.login.cancelling && app.login.signing_in.is_none() && !self.launch_modal_owns_input()

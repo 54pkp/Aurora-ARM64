@@ -3398,7 +3398,14 @@ mod chrome_footer_material_tests {
             assert!(!cell.intersect(avatar).is_positive());
             assert!(!cell.intersect(layout.bell_rect).is_positive());
             assert!(!cell.intersect(layout.battery_rect.unwrap()).is_positive());
-            assert_eq!(visible_header_target(cell, layout.bar_rect, screen), Some(cell));
+            // The painter is shared with the headless tool. Use the same
+            // clipping primitive as the native hit target and require the whole cell.
+            assert_eq!(header_clipped_cell(cell, layout.bar_rect.intersect(screen)), Some(cell));
+            let clipped_cell = Rect::from_min_max(pos2(cell.center().x, cell.top()), cell.max);
+            let partial_view = Rect::from_min_max(pos2(clipped_cell.left(), screen.top()), screen.max);
+            assert_eq!(header_clipped_cell(cell, layout.bar_rect.intersect(partial_view)), Some(clipped_cell));
+            let hidden_view = Rect::from_min_max(pos2(cell.right() + 1.0, screen.top()), screen.max);
+            assert_eq!(header_clipped_cell(cell, layout.bar_rect.intersect(hidden_view)), None);
             for (phase, progress, mark) in [
                 (CapsulePhase::Network, Some((1.0, "100%")), true),
                 (CapsulePhase::Offline, Some((1.0, "100%")), false),

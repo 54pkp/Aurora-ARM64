@@ -3775,7 +3775,7 @@
 
     let reader_clear = private_foreground && visibility_ok && !editor_open && !exiting;
     let empty_reader = reader_clear
-        .then(|| (ui, Id::unique(("bp-beta-public-status", viewport_id, id, visit))));
+        .then(|| (&*ui, Id::unique(("bp-beta-public-status", viewport_id, id, visit))));
     if visible_branches.is_empty() && !query.is_empty() {
         let painter = ui.painter().with_clip_rect(clip);
         let empty = beta_readonly_details_with_status(&painter, pos2(left, y), width, s, hit_floor,

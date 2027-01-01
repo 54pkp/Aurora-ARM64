@@ -9886,7 +9886,8 @@ fn show_with_geometry(
         drawer.pending = PendingInput::default();
         drawer.stop.0 = None;
     }
-    let help_owner = if f.app.demo { None } else { super::identity::viewer(&f.app.state) };
+    let help_identity = home_replay_identity(&f.app.state, f.app.demo, f.app.qam_identity_epochs().0);
+    let help_owner = help_identity.0;
     let help_support = HelpSupport::for_viewer(help_owner, &f.app.state, !bp.in_game());
     if drawer.help_owner != help_owner || !focused || !bp.active
         || bp.pin_modal_open() || bp.is_lock_screen_active() || current_wake_epoch() != drawer.last_wake_epoch
@@ -9897,7 +9898,6 @@ fn show_with_geometry(
             drawer.queue_forced_help_back();
         }
     }
-    let help_identity = (help_owner, f.app.qam_identity_epochs().0, f.app.state.launch_epoch);
     let help_foreground = drawer.help_owner == help_owner && focused && bp.active
         && !bp.pin_modal_open() && !bp.is_lock_screen_active() && current_wake_epoch() == drawer.last_wake_epoch
         && !f.app.exiting && !f.app.login.cancelling && f.app.login.signing_in.is_none();
@@ -10934,9 +10934,7 @@ fn show_with_geometry(
             && (input.press || ctx.input(|i| i.pointer.primary_released()));
         if let Some(opened) = route_home_replay(&mut help_nav, launcher, ready && row.is_some() && edge, || {
             drawer.home_tour_gate.spend(input_frame);
-            bp.begin_home_replay(f.now, input_frame,
-                (f.app.state.steam_id, f.app.qam_identity_epochs().0, f.app.state.launch_epoch),
-                ctx.viewport_id())
+            bp.begin_home_replay(f.now, input_frame, help_identity, ctx.viewport_id())
         }) {
             home_tour_opened = opened;
             if opened { play_sound(ctx, bp, f, Cue::Confirm); }
@@ -24166,6 +24164,41 @@ fn help_button(rows: &mut DrawerRows<'_>, style: Option<Gap12>, id: Id, label: &
         qa_button(rows, id, icons::INFO, label, "", false)
     };
     rows.active && activated
+}
+
+// The local tour also works without an account. Never promote a cached ID or a
+// demo to an authenticated owner; a new login or launch still retires the visit.
+pub(super) fn home_replay_identity(state: &client::State, demo: bool, login: u64) -> (Option<SteamId>, u64, u64) {
+    let owner = if demo { None } else { super::identity::viewer(state) };
+    (owner, login, state.launch_epoch)
+}
+
+#[test]
+fn m47b_home_replay_owner_tracks_verified_user_and_both_epochs() {
+    use client::state::Phase;
+    let mut state = client::State::default();
+    state.steam_id = 101;
+    state.account = "fixture".into();
+    state.launch_epoch = 19;
+    assert_eq!(home_replay_identity(&state, false, 7), (None, 7, 19)); // signed out, cached ID
+    state.phase = Phase::LoggedIn;
+    let owner = home_replay_identity(&state, false, 7);
+    assert_eq!(owner, (Some(101), 7, 19));
+    let viewport = egui::ViewportId::ROOT;
+    let replay = super::steam_ui::home::HomeReplay::new(3, 1, owner, viewport);
+    assert!(replay.matches(3, home_replay_identity(&state, false, 7), viewport));
+    assert!(!replay.matches(3, home_replay_identity(&state, false, 8), viewport));
+    state.launch_epoch += 1;
+    assert!(!replay.matches(3, home_replay_identity(&state, false, 7), viewport));
+    state.launch_epoch = 19;
+    state.steam_id = 202; // Same label, different identity.
+    assert!(!replay.matches(3, home_replay_identity(&state, false, 7), viewport));
+    assert_eq!(home_replay_identity(&state, true, 7), (None, 7, 19));
+    state.account = "demo".into();
+    assert_eq!(home_replay_identity(&state, false, 7), (None, 7, 19));
+    state.account = "fixture".into();
+    state.steam_id = 0;
+    assert_eq!(home_replay_identity(&state, false, 7), (None, 7, 19));
 }
 
 // Local navigation only. The Support page still owns all external confirmation.

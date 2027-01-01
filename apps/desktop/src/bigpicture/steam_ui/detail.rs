@@ -5718,7 +5718,10 @@ fn paint_hero_banner_with_art(
     // Resolve only the same game's bounded publisher Hero, using Home's
     // asynchronous cache/worker. Retain Detail's original remote URL (and
     // exact default blur proof), never a header while the local probe waits.
-    let probe = steam_art.map(|art| super::gap15::hero_stock_urls(ui, Some(art), model.app_id));
+    // Detail admits custom art separately; request the stock-only Home lookup.
+    let probe = steam_art.map(|(root, runtime)| {
+        super::library::gap15::hero_lookup(ui, Some((root, runtime, 0)), model.app_id, None).0
+    });
     let stock_pending = model.app_id != 0 && probe.as_ref().is_some_and(Vec::is_empty);
     let local_stock = probe.as_ref().and_then(|urls| urls.iter().find(|uri| uri.starts_with("file://")))
         .map(String::as_str);

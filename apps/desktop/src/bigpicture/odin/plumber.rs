@@ -649,7 +649,7 @@ struct TargetChange {
     original: Option<Vec<String>>,
 }
 
-fn plan_target_change(op: TargetOp, owned: &mut Option<ObservedSwitch>, live: &super::controller_target::diagnostics::TargetSnapshot,
+fn plan_target_change(op: TargetOp, owned: &mut Option<ObservedSwitch>, live: &super::controller_target::TargetSnapshot,
     desired: &[String]) -> Option<TargetChange> {
     use crate::odin_resume::recovery::{TargetWrite, target_write_plan};
     let equal = |a: &[String], b: &[String]| {
@@ -692,7 +692,7 @@ fn plan_target_change(op: TargetOp, owned: &mut Option<ObservedSwitch>, live: &s
     }
 }
 
-fn confirm_target_change(before_owner: &str, after: &super::controller_target::diagnostics::TargetSnapshot,
+fn confirm_target_change(before_owner: &str, after: &super::controller_target::TargetSnapshot,
     change: &TargetChange) -> Option<ObservedSwitch> {
     use crate::odin_resume::recovery::{TargetWrite, target_write_plan};
     let original = change.original.as_ref()?;
@@ -706,7 +706,7 @@ fn confirm_target_change(before_owner: &str, after: &super::controller_target::d
 // Only the inventory, command transport and bounded poll wait are injected.
 fn run_target_job(op: TargetOp, receipt: &TargetReceipt, desired: &[String],
     current: impl Fn() -> bool,
-    mut snapshot: impl FnMut() -> Option<super::controller_target::diagnostics::TargetSnapshot>,
+    mut snapshot: impl FnMut() -> Option<super::controller_target::TargetSnapshot>,
     mut write: impl FnMut(&str, &[String]) -> bool, mut wait: impl FnMut(Duration)) -> bool {
     if !current() { return false; }
     let Some(live) = snapshot() else { return false; };
@@ -1896,7 +1896,7 @@ fn w9a_shadow_retry_handles_late_nodes_and_stops_at_budget() {
 #[cfg(test)]
 mod wake_tests {
     use super::*;
-    use super::super::controller_target::diagnostics::TargetSnapshot;
+    use super::super::controller_target::TargetSnapshot;
     use std::cell::{Cell, RefCell};
 
     struct Wire { owner: String, node: usize, types: Vec<String>, writes: usize }

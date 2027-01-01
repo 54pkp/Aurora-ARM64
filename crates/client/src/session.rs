@@ -24096,8 +24096,8 @@ mod m27d_cloud_continue_build_tests {
     #[test]
     fn session_run_future_is_send() {
         fn assert_send<F: std::future::Future<Output = ()> + Send + 'static>(_: F) {}
-        let _check = |rx, sink, cloud, voice_rooms| {
-            assert_send(run(rx, sink, cloud, voice_rooms));
+        let _check = |rx, sink, cloud, voice_rooms, initial_persona: PersonaState| {
+            assert_send(run(rx, sink, cloud, voice_rooms, initial_persona));
         };
     }
 

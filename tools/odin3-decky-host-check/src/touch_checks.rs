@@ -19,6 +19,17 @@ mod decky {
         use crate::test_textures::FrameTextures;
         use egui::{Context, Event, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
+        fn collect_frame(
+            ui: &egui::Ui,
+            contact: &mut Option<touch::Contact>,
+            wheel: &mut Option<touch::WheelWitness>,
+            surface: touch::Surface,
+        ) -> touch::Batch {
+            let frame = ui.ctx().cumulative_frame_nr();
+            let options = ui.ctx().options(|o| o.input_options);
+            ui.input(|input| touch::collect(contact, wheel, frame, input, options, surface))
+        }
+
         fn scaled_tap(ui_rect: Rect, pos: Pos2) -> (touch::Batch, bool) {
             let button = |pressed| Event::PointerButton {
                 pos,
@@ -44,7 +55,7 @@ mod decky {
             let mut wheel = None;
             let mut batch = touch::Batch::default();
             let mut out = ctx.run_ui(input, |ui| {
-                batch = ui.input(|input| touch::collect(&mut contact, &mut wheel, 1, input, surface));
+                batch = collect_frame(ui, &mut contact, &mut wheel, surface);
             });
             textures.finish(&mut out);
             (batch, contact.is_none())
@@ -94,6 +105,47 @@ mod decky {
                 assert_eq!(batch.tap, Some(false));
                 assert!(batch.wheel.is_none() && released);
             }
+        }
+
+        #[test]
+        fn a_line_wheel_uses_the_live_ui_input_options() {
+            let ctx = Context::default();
+            let mut textures = FrameTextures::default();
+            let rect = Rect::from_min_size(pos2(20., 20.), vec2(400., 320.));
+            let surface = touch::Surface { rect, clip: rect, cover: None, size: [400, 320], scale: 1. };
+            let pos = pos2(100.2, 150.2);
+            let phase = |phase, lines| Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0., lines),
+                phase,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Trackpad,
+            };
+            let mut contact = None;
+            let mut wheel = None;
+            let mut frame = |time, events| {
+                let raw = RawInput { time: Some(time), events, screen_rect: Some(rect), ..Default::default() };
+                let mut batch = touch::Batch::default();
+                let mut out = ctx.run_ui(raw, |ui| {
+                    batch = collect_frame(ui, &mut contact, &mut wheel, surface);
+                });
+                textures.finish(&mut out);
+                batch
+            };
+            use egui::TouchPhase::{End, Move, Start};
+            ctx.options_mut(|o| o.input_options.line_scroll_speed = 23.);
+            assert!(frame(1., vec![Event::PointerMoved(pos), phase(Start, 0.)]).wheel.is_none());
+            let scrolled = frame(1.016, vec![phase(Move, 2.)]);
+            assert_eq!(scrolled.wheel, Some(([80, 130], -46.)));
+            assert_eq!(scrolled.tap, Some(false));
+            assert!(scrolled.events.is_empty());
+            assert!(frame(1.032, vec![phase(End, 0.)]).wheel.is_none());
+
+            // A second scroll on the same context must use its updated setting,
+            // not a default or a value captured when the contact fixture was created.
+            ctx.options_mut(|o| o.input_options.line_scroll_speed = 37.);
+            assert!(frame(1.048, vec![phase(Start, 0.)]).wheel.is_none());
+            assert_eq!(frame(1.064, vec![phase(Move, 2.)]).wheel, Some(([80, 130], -74.)));
         }
     }
 }
