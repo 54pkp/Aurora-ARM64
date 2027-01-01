@@ -3480,6 +3480,138 @@ mod tests {
             });
     }
 
+
+    #[test]
+    fn m42b_same_ssid_timeout_then_ipv6_only_keeps_readout_and_back_coherent() {
+        use crate::bigpicture::system::net_diag::{
+            self, ScopedWifiReadback, WifiLinkRates, WifiReachability,
+            default_network_details::{self, Wifi},
+        };
+        use std::time::Duration;
+
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            settings_paint::publish_native_text_scale(&ctx, 150);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut focus = Focus::default();
+            let mut nav = Navigation::default();
+            assert!(nav.enter(true, Some(3), 24.0, 38.0));
+            let opened = nav.opened_at().unwrap();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 2400.0));
+            let pane = Rect::from_min_size(pos2(160.0, 12.0), vec2(320.0, 2340.0));
+
+            let mut prior = net_diag::bracketed_wifi_dns_fixture("", "", 4).unwrap();
+            prior.network.detail.dns = vec!["192.0.2.53".into(), "2001:db8::53".into()];
+            prior.network.detail.directional_link_rates = Some(WifiLinkRates {
+                tx_kbps: Some(866_700), rx_kbps: Some(600_000),
+            });
+            let mut next = prior.clone();
+            next.ap.as_mut().unwrap().signal = Some(33);
+            next.network.detail.ip4_address.clear();
+            next.network.detail.gateway.clear();
+            next.network.detail.dns = vec![
+                "2001:db8:ffff:abcf:1234:5678:9abc:def0".into(),
+                "fe80:abcd:ef01:2345:6789:abcd:ef01:2345".into(),
+            ];
+            let device = next.network.detail.device.clone();
+            next.ipv6.address = Some(("2001:db8:abcd:ffff:eeee:dddd:cccc:10".parse().unwrap(), 64));
+            next.ipv6.gateway = Some("fe80::2".parse().unwrap());
+            next.network.detail.directional_link_rates = Some(WifiLinkRates {
+                tx_kbps: None, rx_kbps: Some(120_500),
+            });
+            next.link_rate_kbps = None;
+            next.reachability = WifiReachability::Full;
+            let prior = (prior, opened + Duration::from_millis(1));
+            let next = (next, opened + Duration::from_millis(3));
+            let long_dns = format!(
+                "2001:db8:ffff:abcf:1234:5678:9abc:def0, fe80:abcd:ef01:2345:6789:abcd:ef01:2345%{device}"
+            );
+
+            let mut frame = |receipt: Option<&(ScopedWifiReadback, std::time::Instant)>, press| {
+                let observed = ScopedWifiReadback::for_visit(receipt, opened);
+                let (root, group) = default_network_details::project_bound(Wifi::Connected, false, observed);
+                let dns: Vec<String> = root.dns.iter().map(|value| (*value).to_owned()).collect();
+                let cache = CachedNetwork {
+                    link: Link::Connected, status_label: None,
+                    observed_ssid: root.ssid, cache_active_ssid: root.ssid,
+                    cache_unsettled: false, address_receipt_current: group.is_some(),
+                    addresses: group.map(|_| CachedAddresses {
+                        ipv4: root.ipv4.unwrap_or_default(), gateway: root.gateway.unwrap_or_default(), dns: &dns,
+                    }),
+                    clock_status: None,
+                };
+                let ip = group.map(|group| CachedIpv6 {
+                    address: group.ipv6.address, gateway: group.ipv6.gateway,
+                    device: Some(group.network.detail.device.as_str()),
+                }).unwrap_or_default();
+                let mut action = None;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.current = Some(back_id());
+                    focus.begin(ui, None, press);
+                    action = draw_with_default_routes_and_scroll(
+                        ui, &mut focus, pane, pane.x_range(), pane.top(), 1.5, true, Place::Page,
+                        &cache, Some(ip), None, group.and_then(|g| g.link_rate_kbps),
+                        group.and_then(|g| g.network.detail.directional_link_rates),
+                        None, root.no_dns_reported, false,
+                    ).action;
+                });
+                textures.finish(&mut output);
+                (root.detail_value(), output.shapes, action)
+            };
+
+            let old = ["192.0.2.27/24", "192.0.2.1", "192.0.2.53, 2001:db8::53",
+                "Transmit: 866.7 Mbit/s · Receive: 600 Mbit/s"];
+            let (root, shown, action) = frame(Some(&prior), false);
+            assert_eq!(action, None);
+            assert!(root.contains(old[0]) && root.contains(old[1]) && root.contains(old[2]));
+            for value in old {
+                assert!(shown.iter().any(|s| s.clip_rect.is_positive() && has_value(&s.shape, value)), "missing {value}");
+            }
+
+            // A failed current probe publishes no group; an equal-floor
+            // observation cannot bring its contents back either.
+            let stale = (prior.0.clone(), opened);
+            for receipt in [None, Some(&stale)] {
+                let (missing, hidden, action) = frame(receipt, false);
+                assert_eq!(action, None);
+                assert!(!missing.contains("synthetic-same-ssid") && !missing.contains("192.0.2."));
+                for value in old.into_iter().chain(["synthetic-same-ssid"]) {
+                    assert!(!hidden.iter().any(|s| has_value(&s.shape, value)), "stale {value}");
+                }
+            }
+
+            let (root, shown, action) = frame(Some(&next), false);
+            assert_eq!(action, None);
+            assert!(!root.contains("192.0.2.") && root.contains("IPv6 GW fe80::2%"));
+            assert!(root.contains(&long_dns));
+            let expected = ["synthetic-same-ssid", "2001:db8:abcd:ffff:eeee:dddd:cccc:10/64",
+                &long_dns, "Receive: 120.5 Mbit/s"];
+            for value in expected {
+                assert!(shown.iter().any(|s| s.clip_rect.is_positive() && has_value(&s.shape, value)), "missing {value}");
+            }
+            let (dns_shape, dns_clip) = shown.iter().find_map(|item| match &item.shape {
+                Shape::Text(run) if run.galley.job.text == long_dns => Some((run, item.clip_rect)),
+                _ => None,
+            }).expect("fresh DNS was painted");
+            assert!(dns_shape.galley.rows.len() > 1);
+            assert!(dns_clip.contains_rect(dns_shape.galley.rect.translate(dns_shape.pos.to_vec2())));
+            for value in old {
+                assert!(!shown.iter().any(|s| has_value(&s.shape, value)), "mixed old {value}");
+            }
+
+            // A fresh isolated controller confirmation, not the publication,
+            // closes the leaf and returns the original parent row and pose.
+            assert_eq!(frame(Some(&next), true).2, Some(DetailsAction::Back));
+            assert_eq!(nav.back(), Some(ReturnFocus {
+                row: entry_id(), row_index: Some(3), scroll: 24.0, scroll_target: 38.0,
+            }));
+            assert_eq!(nav.back(), None);
+        });
+    }
+
     fn has_value(shape: &Shape, text: &str) -> bool {
         match shape {
             Shape::Text(g) => g.galley.job.text == text && !g.galley.elided,
