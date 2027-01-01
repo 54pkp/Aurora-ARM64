@@ -189,20 +189,11 @@ impl PanelScope {
 
     pub(super) fn clear_for_account(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
-        for w in &mut self.wins {
-            w.pinned = false;
-            w.opacity = DEFAULT_OPACITY;
-        }
-        for win in [
-            Win::Notes,
-            Win::Screenshots,
-            Win::Chat,
-            Win::Community,
-            Win::Achievements,
-            Win::Timer,
-            Win::Pages,
-        ] {
-            self.close_panel(win);
+        for (state, default) in self.wins.iter_mut().zip(Self::default_wins()) {
+            // Preserve visibility only for the base panels. Every other panel
+            // is transient, including any newly added to the default table.
+            let open = state.open && default.open;
+            *state = WinState { open, ..default };
         }
         self.last_active_panel = Win::Overview;
     }
@@ -325,6 +316,101 @@ impl PanelScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m44r_panel_boundary_retires_all_temporary_panels_without_ending_the_game() {
+        let mut scope = PanelScope::new();
+        assert!(scope.begin_game(7));
+        let before = scope.session_id();
+        for win in Win::ALL {
+            scope.show_panel(win);
+            scope.set_pinned(true, win, true);
+            scope.set_opacity(win, 0.35);
+        }
+        scope.close_panel(Win::Overview);
+        scope.set_active_panel(Win::Controller);
+        assert_eq!(scope.active_pin_opacity(true), (true, 0.35));
+        assert!(scope.is_panel_visible(true, false, false, Win::Controller));
+        assert!(scope.is_panel_visible(true, true, true, Win::Pages));
+
+        // The existing account and renderer retirement entries share this
+        // panel reset. Keep the game binding; do not keep its transient UI.
+        scope.clear_for_account();
+        assert_eq!(scope.session_id(), (Some(7), before.1.wrapping_add(1)));
+        assert_eq!(scope.active_panel(), Win::Overview);
+        assert!(!scope.any_pinned(true, true));
+        for win in Win::ALL {
+            let state = scope.get(win);
+            assert!(!state.pinned, "{win:?} carried a pin across the boundary");
+            assert_eq!(state.opacity, DEFAULT_OPACITY, "{win:?} carried custom opacity");
+            assert!(!scope.is_panel_visible(true, false, true, win));
+            // Friends was open and Overview was closed. The established
+            // account/renderer boundary keeps these two base toggles.
+            assert_eq!(
+                scope.is_panel_visible(true, true, true, win),
+                win == Win::Friends,
+                "{win:?} unexpectedly visible on the next overlay open",
+            );
+        }
+
+        assert!(!scope.begin_game(7), "refreshing the game binding must not restore the old panel");
+        assert!(!scope.get(Win::Controller).open);
+        scope.show_panel(Win::Controller);
+        assert_eq!(scope.active_pin_opacity(true), (false, DEFAULT_OPACITY));
+        assert!(scope.toggle_active_pin(true), "the current user can explicitly pin it again");
+        assert!(scope.is_panel_visible(true, false, false, Win::Controller));
+    }
+
+    #[test]
+    fn m44r_same_app_launch_starts_clean_but_ordinary_back_keeps_explicit_pin() {
+        let mut scope = PanelScope::new();
+        assert!(scope.begin_game(7));
+
+        // Both the immediate same-AppId replacement and an explicit exit
+        // followed by a new start use this end-then-begin panel transition.
+        for explicit_exit in [false, true] {
+            let before = scope.session_id();
+            scope.show_panel(Win::Notes);
+            assert!(scope.toggle_active_pin(true));
+            assert_eq!(scope.step_active_opacity(-OPACITY_STEP), 0.75);
+            scope.show_panel(Win::Controller);
+            scope.set_opacity(Win::Controller, 0.30);
+            assert!(!scope.get(Win::Controller).pinned);
+
+            // Back hides only unpinned panels in the current launch; reopening
+            // within that launch keeps the layout, but paints at full opacity.
+            assert!(scope.is_panel_visible(true, false, false, Win::Notes));
+            assert_eq!(scope.effective_opacity(false, Win::Notes), 0.75);
+            assert!(!scope.is_panel_visible(true, false, false, Win::Controller));
+            assert!(!scope.begin_game(7), "a same-launch binding refresh is not a relaunch");
+            assert_eq!(scope.session_id(), before);
+            assert!(scope.is_panel_visible(true, true, false, Win::Controller));
+            assert_eq!(scope.effective_opacity(true, Win::Notes), MAX_OPACITY);
+            assert_eq!(scope.effective_opacity(false, Win::Notes), 0.75);
+
+            scope.end_game();
+            if explicit_exit {
+                assert_eq!(scope.session_id().0, None);
+                assert!(!scope.any_pinned(true, true));
+                assert!(!scope.is_panel_visible(true, false, true, Win::Notes));
+                assert!(!scope.can_pin(true, Win::Notes), "a launcher preview cannot pin");
+            }
+            assert!(scope.begin_game(7));
+            assert_eq!(scope.session_id().0, Some(7));
+            assert_ne!(scope.session_id(), before);
+            assert_eq!(scope.active_panel(), Win::Overview);
+            for win in Win::ALL {
+                assert_eq!(
+                    scope.is_panel_visible(true, true, true, win),
+                    matches!(win, Win::Overview | Win::Friends),
+                    "{win:?} inherited a previous launch's visibility",
+                );
+                assert!(!scope.is_panel_visible(true, false, true, win));
+                assert!(!scope.get(win).pinned);
+                assert_eq!(scope.get(win).opacity, DEFAULT_OPACITY);
+            }
+        }
+    }
 
     // The normal receipt boundary requires a completed nonempty file. Keep
     // the synthetic image alive in a private temp directory for each test.
