@@ -1265,7 +1265,7 @@ fn paint_uninstall_button(
     ui: &Ui, focus: &mut Focus, clip: Rect, rect: Rect, id: Id,
     label: &str, destructive: bool, s: f32, text_s: f32, pointer_blocked: bool,
 ) -> Hit {
-    let hit_rect = confirm_touch_rect(rect);
+    let hit_rect = modal_touch_rect(rect);
     let hit_visible = !pointer_blocked
         && rect.is_positive()
         && clip.contains_rect(rect)
@@ -1338,11 +1338,22 @@ fn standard_action_scale(
     None
 }
 
-// Both painters register centered minimum-size hit targets. Use those same
-// edges to bound the disclosure, including fractional scales and compact OSKs.
-fn confirm_touch_rect(rect: Rect) -> Rect {
+// Keep painted edges bit-exact on axes which already fit. Rebuilding a
+// fractional row from center + size can put its hit just outside the clip
+// or make it differ from the row used to validate a retained press.
+fn modal_touch_rect(mut rect: Rect) -> Rect {
     let min = super::super::paint::MIN_HIT_TARGET_PX;
-    Rect::from_center_size(rect.center(), vec2(rect.width().max(min), rect.height().max(min)))
+    if rect.width() < min {
+        let center = rect.center().x;
+        rect.min.x = center - min * 0.5;
+        rect.max.x = center + min * 0.5;
+    }
+    if rect.height() < min {
+        let center = rect.center().y;
+        rect.min.y = center - min * 0.5;
+        rect.max.y = center + min * 0.5;
+    }
+    rect
 }
 
 fn confirm_button_rects(area: Rect, s: f32, presentation: ConfirmPresentation) -> [Rect; 2] {
@@ -1383,7 +1394,7 @@ fn paint_cancel_confirm_pair(
     let fully_visible = |rect: Rect| {
         rect.is_positive()
             && live_clip.contains_rect(rect)
-            && live_clip.contains_rect(confirm_touch_rect(rect))
+            && live_clip.contains_rect(modal_touch_rect(rect))
     };
     let interaction_clip = |rect| {
         if !pointer_blocked && fully_visible(rect) { live_clip } else { Rect::NOTHING }
@@ -2056,10 +2067,10 @@ fn draw_confirm_modal_frame(
     let (button_y, visible_button_h) = confirm_footer(card.top(), card.bottom(), pad_y, btn_h);
     let buttons = Rect::from_min_size(pos2(card.left() + pad_x, button_y), vec2(inner_w, visible_button_h));
     let touch_top = if stop_information.is_some() {
-        confirm_touch_rect(buttons).top()
+        modal_touch_rect(buttons).top()
     } else {
         let [back, accept] = confirm_button_rects(buttons, s, presentation);
-        confirm_touch_rect(back).top().min(confirm_touch_rect(accept).top())
+        modal_touch_rect(back).top().min(modal_touch_rect(accept).top())
     };
     let body_bottom = (button_y - button_gap_y).min(touch_top).max(clip.top());
     let body_clip = clip.intersect(Rect::from_min_max(clip.min, pos2(clip.right(), body_bottom)));
@@ -2168,7 +2179,7 @@ fn draw_confirm_modal_frame(
     let (outcome, back_visible, both_actions_visible) = if let Some(back_ready) = stop_information {
         // The footer stays reachable while reading long copy. Presentation
         // proves only the one fixed Back row, never authority to stop a game.
-        let hit_rect = confirm_touch_rect(buttons);
+        let hit_rect = modal_touch_rect(buttons);
         let scale = standard_action_scale(ui.painter(), buttons, &spec.cancel_label, None, text_s);
         let back_visible = active && entrance.confirmation_allowed() && !input_blocked
             && !reading && !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
@@ -5353,13 +5364,7 @@ pub(crate) mod zoo {
         scale: f32,
     ) -> Hit {
         let s = primitives::sanitize_scale(scale);
-        let hit_rect = Rect::from_center_size(
-            rect.center(),
-            vec2(
-                rect.width().max(super::super::super::paint::MIN_HIT_TARGET_PX),
-                rect.height().max(super::super::super::paint::MIN_HIT_TARGET_PX),
-            ),
-        );
+        let hit_rect = super::modal_touch_rect(rect);
         let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
         if let Some(resp) = hit.response.take() {
             hit.response = Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
@@ -5419,13 +5424,7 @@ pub(crate) mod zoo {
         scale: f32,
     ) -> Hit {
         let s = primitives::sanitize_scale(scale);
-        let hit_rect = Rect::from_center_size(
-            rect.center(),
-            vec2(
-                rect.width().max(super::super::super::paint::MIN_HIT_TARGET_PX),
-                rect.height().max(super::super::super::paint::MIN_HIT_TARGET_PX),
-            ),
-        );
+        let hit_rect = super::modal_touch_rect(rect);
         let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
         if let Some(resp) = hit.response.take() {
             hit.response = Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
@@ -5526,13 +5525,7 @@ pub(crate) mod zoo {
         scale: f32,
     ) -> Hit {
         let s = primitives::sanitize_scale(scale);
-        let hit_rect = Rect::from_center_size(
-            rect.center(),
-            vec2(
-                rect.width().max(super::super::super::paint::MIN_HIT_TARGET_PX),
-                rect.height().max(super::super::super::paint::MIN_HIT_TARGET_PX),
-            ),
-        );
+        let hit_rect = super::modal_touch_rect(rect);
         let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
         if let Some(resp) = hit.response.take() {
             hit.response = Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
@@ -5604,13 +5597,7 @@ pub(crate) mod zoo {
         scale: f32,
     ) -> Hit {
         let s = primitives::sanitize_scale(scale);
-        let hit_rect = Rect::from_center_size(
-            rect.center(),
-            vec2(
-                rect.width().max(super::super::super::paint::MIN_HIT_TARGET_PX),
-                rect.height().max(super::super::super::paint::MIN_HIT_TARGET_PX),
-            ),
-        );
+        let hit_rect = super::modal_touch_rect(rect);
         let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
         if let Some(resp) = hit.response.take() {
             hit.response = Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
@@ -5663,6 +5650,22 @@ pub(crate) mod zoo {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn modal_target_keeps_fractional_edges_on_each_full_axis() {
+        let row = Rect::from_min_max(pos2(377.50153, 455.04), pos2(1123.4984, 520.36));
+        assert_ne!(Rect::from_center_size(row.center(), row.size()), row);
+        assert_eq!(super::modal_touch_rect(row), row);
+
+        let thin = Rect::from_min_max(pos2(row.left(), 112.0), pos2(row.right(), 126.0));
+        let narrow = Rect::from_min_max(pos2(12.0, row.top()), pos2(20.0, row.bottom()));
+        assert_eq!(super::modal_touch_rect(thin),
+            Rect::from_min_max(pos2(row.left(), 97.0), pos2(row.right(), 141.0)));
+        assert_eq!(super::modal_touch_rect(narrow),
+            Rect::from_min_max(pos2(-6.0, row.top()), pos2(38.0, row.bottom())));
+        assert!(!thin.contains_rect(super::modal_touch_rect(thin)));
+        assert!(!narrow.contains_rect(super::modal_touch_rect(narrow)));
+    }
+
     fn draw_pin_modal(ui: &Ui, screen: Rect, s: f32, armed: bool, spec: &PinModalViewSpec<'_>)
         -> PinModalDrawEvents
     {
@@ -11091,7 +11094,7 @@ mod tests {
                 assert!(clean.outcome.confirm_activated, "fresh settled press must still confirm ({tag} @{size:?})");
 
                 // 3. Partially clipped / sub-MIN_HIT_TARGET_PX Uninstall buttons must not activate
-                //    when confirm_touch_rect extends outside live_clip.
+                //    when modal_touch_rect extends outside live_clip.
                 let clipped_screen = Rect::from_min_size(Pos2::ZERO, vec2(size.x, 36.0));
                 let clip_ctx = egui::Context::default();
                 let mut clip_textures = crate::test_textures::FrameTextures::default();

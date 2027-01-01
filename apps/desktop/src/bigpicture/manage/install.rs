@@ -922,11 +922,12 @@ fn install_location_list(
     ui: &mut Ui,
     list_rect: Rect,
     salt: impl egui::AsIdSalt,
-    mut draw_rows: impl FnMut(&mut Ui, &mut f32),
+    mut draw_rows: impl FnMut(&mut Ui, &mut f32, f32),
 ) {
     let list_clip = ui.clip_rect().intersect(list_rect);
     ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
         ui.set_clip_rect(list_clip);
+        let outer_width = ui.available_rect_before_wrap().width();
         egui::ScrollArea::vertical()
             .id_salt(salt)
             .max_height(list_rect.height())
@@ -942,7 +943,13 @@ fn install_location_list(
                     origin
                 };
                 let mut bottom = top;
-                draw_rows(ui, &mut bottom);
+                // The child origin is pixel-rounded, but rows start at the
+                // original list edge. Subtract just the scrollbar allocation
+                // from that span. An ancestor clip must not resize a target.
+                let reserved = (outer_width - viewport.width()).max(0.0);
+                let right = list_rect.right() - reserved;
+                let width = (right - list_rect.left()).min(ui.available_width()).max(1.0);
+                draw_rows(ui, &mut bottom, width);
                 ui.set_min_height((bottom - top).max(0.0));
             });
     });
@@ -1678,8 +1685,7 @@ pub(crate) fn locations(
         } else {
             0.0
         };
-        let mut draw_rows = |ui: &mut Ui, y: &mut f32| {
-            let row_width = if steam_skin { width.min(ui.available_width()).max(1.0) } else { width };
+        let mut draw_rows = |ui: &mut Ui, y: &mut f32, row_width: f32| {
             let clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
             for ((path, probe, missing), &number) in entry_rows().zip(&numbers) {
                 // A release can arrive several frames after a card swap.
@@ -1904,7 +1910,8 @@ pub(crate) fn locations(
             install_location_list(ui, list_rect, ("bp-install-locations", owner, id, review.0, review.1), &mut draw_rows);
             *y = list_rect.bottom() + steam_row_gap;
         } else if !steam_skin || outer_scroll {
-            draw_rows(ui, y);
+            let row_width = if steam_skin { width.min(ui.available_width()).max(1.0) } else { width };
+            draw_rows(ui, y, row_width);
         }
         drop(draw_rows);
         if restore_read_line.is_some() && painted_focus.is_none() {
@@ -4523,7 +4530,7 @@ mod tests {
                         clip.min.y = list.top() + 8.0;
                         ui.set_clip_rect(clip);
                     }
-                    install_location_list(ui, list, "fractional-locations", |ui, y| {
+                    install_location_list(ui, list, "fractional-locations", |ui, y, _| {
                         let row = Rect::from_min_size(pos2(list.left(), *y), vec2(320.0, 46.0 * scale));
                         let clip = ui.clip_rect().intersect(list);
                         let hit = ui.interact(row.intersect(clip), key, egui::Sense::click());
@@ -4561,6 +4568,56 @@ mod tests {
                     }
                     _ => {}
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn install_location_reserves_scrollbar_without_adopting_parent_clip() {
+        let list = Rect::from_min_max(pos2(378.00452, 455.04), pos2(1124.9954, 701.5));
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let key = Id::unique("install-reserved-scrollbar");
+        let mut previous = None;
+        // Establish the scrolling content, then obscure the right side and uncover it.
+        for step in 0..6 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1503., 1080.))),
+                time: Some(1.0 + step as f64 * 0.3),
+                focused: true,
+                ..Default::default()
+            };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.5);
+            let mut sample = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.spacing_mut().scroll.floating = true;
+                ui.spacing_mut().scroll.floating_allocated_width = 6.0;
+                if step == 4 {
+                    let mut clip = ui.clip_rect();
+                    clip.max.x = list.right() - 20.0;
+                    ui.set_clip_rect(clip);
+                }
+                install_location_list(ui, list, "reserved-locations", |ui, y, width| {
+                    let row = Rect::from_min_size(pos2(list.left(), *y), vec2(width, 69.0));
+                    let clip = ui.clip_rect();
+                    let response = ui.interact(row.intersect(clip), key, egui::Sense::click());
+                    sample = Some((row, clip, response.rect, response.interact_rect, response.enabled()));
+                    *y += 600.0;
+                });
+            });
+            textures.finish(&mut out);
+            if step < 2 { continue; }
+            let (row, clip, rect, interact, enabled) = sample.unwrap();
+            assert_eq!(row.left(), list.left());
+            assert!(row.right() <= list.right() - 6.0 && row.right() > list.right() - 7.0);
+            if let Some(prior) = previous { assert_eq!(row, prior); }
+            previous = Some(row);
+            if step == 4 {
+                assert!(!install_row_fully_visible(row, clip));
+                assert!(interact.right() < row.right());
+            } else {
+                assert!(enabled && install_row_fully_visible(row, clip));
+                assert_eq!((rect, interact), (row, row));
             }
         }
     }
