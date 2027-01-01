@@ -4409,7 +4409,7 @@ enum LaunchUpdate {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Scoped(odin_observer::RunUpdate),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    OfficialExited(Option<(u32, u64)>),
+    OfficialExited(Option<(u32, u64)>, Option<odin_observer::HandoffObservation>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     CleanExit,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4433,7 +4433,7 @@ enum WorkerLaunchUpdate {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     Started,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    OfficialExited(Option<(u32, u64)>),
+    OfficialExited(Option<(u32, u64)>, Option<odin_observer::HandoffObservation>),
     Exited(Option<std::path::PathBuf>),
 }
 
@@ -4450,7 +4450,7 @@ impl WorkerLaunchReceipt {
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             WorkerLaunchUpdate::Started => LaunchUpdate::TransferGameStarted,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            WorkerLaunchUpdate::OfficialExited(owner) => LaunchUpdate::OfficialExited(owner),
+            WorkerLaunchUpdate::OfficialExited(owner, result) => LaunchUpdate::OfficialExited(owner, result),
             WorkerLaunchUpdate::Exited(dir) => LaunchUpdate::Exited(dir),
         })
     }
@@ -4474,7 +4474,7 @@ fn w52_m26s_legacy_worker_receipt_cannot_retire_same_app_relaunch() {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let normal = WorkerLaunchReceipt {app, run: Arc::downgrade(&old),
-            update: WorkerLaunchUpdate::OfficialExited(Some((77, 123)))};
+            update: WorkerLaunchUpdate::OfficialExited(Some((77, 123)), None)};
         assert!(normal.take_for(app, Some(&new)).is_none());
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -13793,7 +13793,7 @@ async fn online(
                     }
                     sink(Event::StoreError("Steam exit not confirmed. Check Steam and exit manually.".into()));
                 }
-                Some(Command::ResolveSteamHandoff { app_id, request_id, allow }) => {
+                Some(Command::ResolveSteamHandoff { app_id, request_id, allow, feedback }) => {
                     let (status, request) = st.handoffs.answer_with_status(app_id, request_id, allow);
                     if status == HandoffAnswerStatus::DuplicateOrExpired {
                         tracing::info!(
@@ -13815,7 +13815,9 @@ async fn online(
                         continue;
                     }
                     st.cloud_turn += 1;
-                    let _ = st.launch(app_id, &request.dir, &request.args, sink, &exit_tx, Some((&request.reason, request.by_preference))).await;
+                    // Only an exact accepted positive answer can supply the feedback address.
+                    let feedback = feedback.filter(|reply| reply.matches_answer(st.me, st.launch_epoch, app_id, request.id));
+                    let _ = st.launch(app_id, &request.dir, &request.args, sink, &exit_tx, Some((&request.reason, request.by_preference, feedback))).await;
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if store::qa_play_active() && !st.running.contains_key(&app_id) { preparations.finish(app_id); }
                 }
@@ -16684,6 +16686,8 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut review = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let mut handoff_result = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut clean_exit = false;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut observed_preparation_exit = None;
@@ -16849,8 +16853,9 @@ async fn online(
                     LaunchUpdate::Failed(_) if !st.pending_play.contains(&app_id) => continue,
                     LaunchUpdate::Failed(reason) => (None, Some(reason)),
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    LaunchUpdate::OfficialExited(owner) => {
+                    LaunchUpdate::OfficialExited(owner, result) => {
                         if !st.official.contains_key(&app_id) { continue; }
+                        handoff_result = result;
                         review = owner;
                         (None, None)
                     }
@@ -16919,6 +16924,10 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if st.playing == Some(app_id) {
                     st.native_hdr = None;
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Some(result) = handoff_result {
+                    result.finish(st.me, st.launch_epoch, app_id, requested_exit);
                 }
                 let upload_allowed = st.auto_cloud.finished(app_id);
                 let cloud_run = st.cloud_runs.remove(&app_id);
@@ -20318,7 +20327,7 @@ impl Online {
         args: &crate::LaunchArgs,
         sink: &Sink,
         exit_tx: &LaunchTx,
-        accepted_route: Option<(&str, bool)>,
+        accepted_route: Option<(&str, bool, Option<crate::SteamHandoffReply>)>,
     ) -> Result<(), Error> {
         let scope = self.launch_scope(app_id, crate::LaunchPhase::Spawn);
         let downstream = sink.clone();
@@ -20386,7 +20395,7 @@ impl Online {
         if let crate::LaunchMode::OfficialSteam { anti_cheat } = &mode {
             let preference = launch::prefer_official();
             if cfg!(all(target_os = "linux", target_arch = "aarch64"))
-                && accepted_route != Some((anti_cheat.as_str(), preference))
+                && accepted_route.as_ref().map(|(reason, by_pref, _)| (*reason, *by_pref)) != Some((anti_cheat.as_str(), preference))
             {
                 if let Some(event) = self.handoffs.request(app_id, dir, args, anti_cheat, preference) {
                     sink(event);
@@ -20495,6 +20504,8 @@ impl Online {
                 let run = std::sync::Arc::downgrade(&stop_flag);
                 self.stop_flags.insert(app_id, stop_flag);
                 self.official.insert(app_id, dir.to_path_buf());
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let feedback = accepted_route.and_then(|(_, _, feedback)| feedback);
                 let (tx, sink, args, me, offline) = (exit_tx.clone(), sink.clone(), args.clone(), self.me, self.link != Link::Online);
                 tokio::task::spawn_blocking(move || {
                     let started = || {
@@ -20503,12 +20514,23 @@ impl Online {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         sink(Event::GameStarted { app_id });
                     };
-                    let update = match run_queued_external_launch(launch_evidence.as_ref(), scope, &sink,
-                        || launch::run_through_steam(app_id, &args, me, offline, started))
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let mut observation = None;
+                    let update = match run_queued_external_launch(launch_evidence.as_ref(), scope, &sink, || {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        {
+                            let (result, finished) = odin_observer::HandoffObservation::run(feedback, started,
+                                |notify| launch::run_through_steam(app_id, &args, me, offline, notify));
+                            observation = finished;
+                            result
+                        }
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        { launch::run_through_steam(app_id, &args, me, offline, started) }
+                    })
                     {
                         Err(OtherDeviceLaunchDenied) => LaunchUpdate::ExternalDeviceBusy { scope, run },
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        Ok(result) => WorkerLaunchReceipt::new(app_id, run, WorkerLaunchUpdate::OfficialExited(result.flatten())),
+                        Ok(result) => WorkerLaunchReceipt::new(app_id, run, WorkerLaunchUpdate::OfficialExited(result.flatten(), observation)),
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         Ok(_) => WorkerLaunchReceipt::new(app_id, run, WorkerLaunchUpdate::Exited(None)),
                     };

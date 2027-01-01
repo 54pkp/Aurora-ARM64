@@ -49,6 +49,46 @@ impl Receipt {
     }
 }
 
+// Only the admitted official route creates this record. Generic reconnect,
+// family/permission refusals, and other external workers never address it.
+pub(super) struct HandoffObservation {
+    reply: crate::SteamHandoffReply,
+    elapsed: Option<Duration>,
+    error: Option<String>,
+}
+
+impl HandoffObservation {
+    pub(super) fn run<T>(reply: Option<crate::SteamHandoffReply>, started: impl FnOnce(),
+        route: impl FnOnce(&mut dyn FnMut()) -> Result<Option<T>, String>,
+    ) -> (Result<Option<T>, String>, Option<Self>) {
+        let mut began = None;
+        let mut started = Some(started);
+        let result = route(&mut || {
+            if let Some(started) = started.take() {
+                began = Some(Instant::now());
+                started();
+            }
+        });
+        let Some(reply) = reply else { return (result, None) };
+        let elapsed = began.map(|at| at.elapsed());
+        match result {
+            Ok(owner) => (Ok(owner), Some(Self { reply, elapsed, error: None })),
+            // Preserve the no-review terminal, without posting this private
+            // failure to the global Error sink as well.
+            Err(error) => (Ok(None), Some(Self { reply, elapsed, error: Some(error) })),
+        }
+    }
+
+    // Called only after WorkerLaunchReceipt validated the original stop flag
+    // and the actor sampled all requested-stop evidence for that worker.
+    pub(super) fn finish(self, owner: model::SteamId, epoch: u64, app_id: AppId, requested_exit: bool) {
+        if requested_exit || !self.reply.current(owner, epoch, app_id) { return; }
+        let elapsed = self.elapsed.map(|d| d.as_secs_f64());
+        let kind = crate::classify_handoff_failure(elapsed.map(|_| 0.0), elapsed.unwrap_or(0.0), self.error.as_deref());
+        self.reply.finish(kind.map(|kind| (kind, self.error)));
+    }
+}
+
 // Unlike external observer notifications, a scoped game may still have a
 // live stop handle when cancel overtakes a queued start. Keep the waiter and
 // handle until the session accepts; a rejected proposal must sample again.
@@ -1103,6 +1143,69 @@ mod waiter_receipts {
         assert!(matches!(stop().take_for(41, Some(&old), false, Some(41)), Some(LaunchUpdate::NativeExited(t)) if t == terminal));
         old.store(true, Ordering::Release);
         assert!(matches!(stop().take_for(41, Some(&old), false, Some(41)), Some(LaunchUpdate::Exited(None))));
+    }
+
+    #[test]
+    fn w53_explicit_handoff_keeps_original_worker_and_error_identity() {
+        use super::HandoffObservation;
+        use crate::{HandoffFailureKind, SteamHandoffReply};
+        use super::super::{WorkerLaunchReceipt, WorkerLaunchUpdate};
+        let make = |request| SteamHandoffReply::channel(41, 9, 477160, request, || {});
+        let err = "Steam is running but not signed in. Sign in to the Steam window, then press Play again.";
+        let (reply, rx) = make(23);
+        assert!(reply.matches_answer(41, 9, 477160, 23));
+        assert!(!reply.matches_answer(41, 9, 477160, 22));
+        let (out, observed) = HandoffObservation::run::<()>(Some(reply), || panic!("not started"), |_| Err(err.into()));
+        assert_eq!(out, Ok(None)); // not a generic Error, and no Steam exit review
+        let flag = Arc::new(AtomicBool::new(false));
+        let terminal = |run: &Arc<AtomicBool>, observed| WorkerLaunchReceipt {
+            app: 477160, run: Arc::downgrade(run), update: WorkerLaunchUpdate::OfficialExited(None, observed),
+        };
+        let Some(LaunchUpdate::OfficialExited(None, Some(result))) =
+            terminal(&flag, observed).take_for(477160, Some(&flag)) else { panic!("current worker") };
+        result.finish(41, 9, 477160, false);
+        assert_eq!(rx.try_recv().unwrap(), Some((HandoffFailureKind::NotSignedIn, Some(err.into()))));
+        assert!(rx.try_recv().is_err());
+
+        for (owner, epoch, cancel) in [(42, 9, false), (41, 10, false), (41, 9, true)] {
+            let (reply, rx) = make(25);
+            let (_, result) = HandoffObservation::run::<()>(Some(reply), || {}, |_| Err(err.into()));
+            result.unwrap().finish(owner, epoch, 477160, cancel);
+            assert!(rx.try_recv().is_err());
+        }
+        let (reply, rx) = make(26);
+        let (_, stale) = HandoffObservation::run::<()>(Some(reply), || {}, |_| Err(err.into()));
+        let replacement = Arc::new(AtomicBool::new(false));
+        assert!(terminal(&flag, stale).take_for(477160, Some(&replacement)).is_none());
+        assert!(rx.try_recv().is_err());
+        // A non-admitted/non-explicit route retains its original error path.
+        let (out, observation) = HandoffObservation::run::<()>(None, || {}, |_| Err(err.into()));
+        assert_eq!(out, Err(err.into()));
+        assert!(observation.is_none());
+    }
+
+    #[test]
+    fn w53_handoff_requested_exit_suppresses_short_play_and_preserves_review() {
+        use super::HandoffObservation;
+        for (elapsed, requested, expected) in [
+            (1, true, None), (1, false, Some(crate::HandoffFailureKind::ImmediateCrash)), (60, false, None),
+        ] {
+            let (reply, rx) = crate::SteamHandoffReply::channel(41, 9, 477160, 1, || {});
+            let mut starts = 0;
+            let (out, result) = HandoffObservation::run(Some(reply), || starts += 1, |started| {
+                started(); Ok(Some((77u32, 123u64)))
+            });
+            assert_eq!(starts, 1);
+            assert_eq!(out, Ok(Some((77, 123))));
+            let mut result = result.unwrap();
+            result.elapsed = Some(std::time::Duration::from_secs(elapsed));
+            result.finish(41, 9, 477160, requested);
+            if requested {
+                assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+            } else {
+                assert_eq!(rx.try_recv().expect("owned terminal").map(|(kind, _)| kind), expected);
+            }
+        }
     }
 
     #[test]

@@ -5960,6 +5960,7 @@ mod popup_policy_tests {
 struct SteamHandoffNotice {
     exit: bool,
     owner: model::SteamId,
+    epoch: u64,
     consent: handoff::Consent,
     app_id: model::AppId,
     request_id: u64,
@@ -5976,11 +5977,11 @@ struct DrawnSteamHandoff {
     focus_accent: egui::Color32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
 struct ActiveSteamHandoff {
     owner: model::SteamId,
+    epoch: u64,
     app_id: model::AppId,
-    started_at: Option<f64>,
+    reply: std::sync::mpsc::Receiver<client::SteamHandoffResult>,
 }
 
 #[derive(Default)]
@@ -5989,50 +5990,34 @@ struct SteamHandoffTracker {
 }
 
 impl SteamHandoffTracker {
-    fn grant(&mut self, owner: model::SteamId, app_id: model::AppId) {
-        self.active = Some(ActiveSteamHandoff { owner, app_id, started_at: None });
+    fn grant(&mut self, owner: model::SteamId, epoch: u64, app_id: model::AppId, request_id: u64,
+        wake: impl Fn() + Send + Sync + 'static) -> client::SteamHandoffReply {
+        let (feedback, reply) = client::SteamHandoffReply::channel(owner, epoch, app_id, request_id, wake);
+        self.active = Some(ActiveSteamHandoff { owner, epoch, app_id, reply });
+        feedback
     }
 
-    fn clear(&mut self) {
-        self.active = None;
-    }
+    fn clear(&mut self) { self.active = None; }
 
     fn clear_app(&mut self, app_id: model::AppId) {
-        if self.active.as_ref().is_some_and(|h| h.app_id == app_id) {
-            self.active = None;
-        }
+        if self.active.as_ref().is_some_and(|h| h.app_id == app_id) { self.clear(); }
     }
 
-    fn on_started(&mut self, owner: model::SteamId, app_id: model::AppId, now: f64) {
-        if let Some(h) = self.active.as_mut().filter(|h| h.owner == owner && h.app_id == app_id) {
-            h.started_at = Some(now);
-        }
-    }
-
-    fn on_error(&mut self, owner: model::SteamId, now: f64, msg: &str) -> Option<(model::AppId, client::HandoffFailureKind)> {
-        let h = self.active.take()?;
-        if h.owner != owner {
-            return None;
-        }
-        let kind = client::classify_handoff_failure(h.started_at, now, Some(msg))?;
-        Some((h.app_id, kind))
-    }
-
-    fn on_requested_exit(&mut self, owner: model::SteamId, app_id: model::AppId) {
-        if self.active.as_ref().is_some_and(|h| h.owner == owner && h.app_id == app_id) {
-            self.active = None;
-        }
-    }
-
-    fn on_stopped(&mut self, owner: model::SteamId, app_id: model::AppId, now: f64) -> Option<client::HandoffFailureKind> {
-        if !self.active.as_ref().is_some_and(|h| h.app_id == app_id) {
-            return None;
-        }
-        let h = self.active.take().unwrap();
-        if h.owner != owner {
-            return None;
-        }
-        client::classify_handoff_failure(h.started_at, now, None)
+    // An unscoped Error/GameStopped has no route into this receiver. Replacing
+    // even a same-title request drops its old receiving endpoint.
+    fn take_failure(&mut self, owner: model::SteamId, epoch: u64)
+        -> Option<(model::AppId, client::HandoffFailureKind, Option<String>)>
+    {
+        let h = self.active.as_ref()?;
+        if (h.owner, h.epoch) != (owner, epoch) { self.clear(); return None; }
+        let app = h.app_id;
+        let result = match h.reply.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.clear();
+        result.map(|(kind, detail)| (app, kind, detail))
     }
 }
 
@@ -9912,7 +9897,7 @@ impl SteamApp {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Event::SteamExitRequested { app_id, request_id } => {
                     self.steam_handoffs.push_back(SteamHandoffNotice {
-                        exit: true, owner: self.state.steam_id, consent: Default::default(),
+                        exit: true, owner: self.state.steam_id, epoch: self.state.launch_epoch, consent: Default::default(),
                         app_id: *app_id, request_id: *request_id, reason: String::new(), by_preference: false,
                     });
                 }
@@ -9920,7 +9905,7 @@ impl SteamApp {
                     self.steam_handoff_tracker.clear_app(*app_id);
                     self.steam_handoffs.push_back(SteamHandoffNotice {
                         exit: false,
-                        owner: self.state.steam_id, consent: Default::default(),
+                        owner: self.state.steam_id, epoch: self.state.launch_epoch, consent: Default::default(),
                         app_id: *app_id, request_id: *request_id, reason: reason.clone(), by_preference: *by_preference,
                     });
                 }
@@ -10060,7 +10045,6 @@ impl SteamApp {
                     {
                         crate::odin_sway::nested::start(self.state.steam_id, *app_id, self.state.playing_revision);
                     }
-                    self.steam_handoff_tracker.on_started(self.state.steam_id, *app_id, now);
                     if let Some((previous, _)) = self.overlay.game.filter(|(id, _)| id != app_id) {
                         crate::overlay::retire_game(self, ctx, previous);
                     }
@@ -10077,36 +10061,11 @@ impl SteamApp {
                         }
                     }
                 }
-                Event::RequestedGameExit { owner, app_id } => {
-                    if self.state.steam_id == *owner {
-                        self.steam_handoff_tracker.on_requested_exit(*owner, *app_id);
-                    }
-                }
                 Event::GameStopped { app_id } => {
                     crate::bigpicture::qa_state_sync_running_game(&self.state, ctx);
                     let _exit = self.bigpicture.apply_focus_event(
                         crate::bigpicture::focus_arbitrator::FocusEvent::GameExited { app_id: *app_id },
                     );
-                    if let Some(kind) = self.steam_handoff_tracker.on_stopped(self.state.steam_id, *app_id, now) {
-                        if self.launch_popup.as_ref().is_some_and(|p| p.app_id == *app_id) {
-                            self.launch_popup = None;
-                        }
-                        let game = self.state.app_name(*app_id)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| format!("App {app_id}"));
-                        let (title, mut body) = client::handoff_failure_notice(&game, kind, None);
-                        let focus_note = i18n::t!("Official Steam handoff did not start. Returning focus to Aurora.");
-                        if !body.contains(focus_note) {
-                            if !body.is_empty() {
-                                body.push(' ');
-                            }
-                            body.push_str(focus_note);
-                        }
-                        self.toast(now, title, body);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        ctx.request_repaint();
-                    }
                     // A hidden Wayland root may not paint again until after
                     // the next Run link has already checked launch_popup.
                     if client::STANDALONE_ARM && self.bigpicture.active
@@ -10240,31 +10199,7 @@ impl SteamApp {
                     self.reload_local_async(ctx);
                 }
                 Event::Error(msg) => {
-                    if let Some((app_id, kind)) = self.steam_handoff_tracker.on_error(self.state.steam_id, now, msg) {
-                        // A legacy handoff error may describe an older request
-                        // of this AppID. It cannot own an exact native launch
-                        // card (including a replacement awaiting Begun).
-                        if !private_odin_launch_ui
-                            && !self.launch_progress.owns_scoped_popup(self.launch_popup.as_ref())
-                            && self.launch_popup.as_ref().is_some_and(|p| p.app_id == app_id) {
-                            self.launch_popup = None;
-                        }
-                        let game = self.state.app_name(app_id)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| format!("App {app_id}"));
-                        let (title, mut body) = client::handoff_failure_notice(&game, kind, Some(msg));
-                        let focus_note = i18n::t!("Official Steam handoff did not start. Returning focus to Aurora.");
-                        if !body.contains(focus_note) {
-                            if !body.is_empty() {
-                                body.push(' ');
-                            }
-                            body.push_str(focus_note);
-                        }
-                        self.toast(now, title, body);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        ctx.request_repaint();
-                    } else if let Some(notice) = crate::launch_popup::dismiss_if_stale_or_cancelled(self, msg) {
+                    if let Some(notice) = crate::launch_popup::dismiss_if_stale_or_cancelled(self, msg) {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         let duplicate_scoped_cancel = private_odin_launch_ui
                             && matches!(self.state.launch_outcome.as_ref(), Some(client::LaunchOutcome::Cancelled))
@@ -10372,6 +10307,25 @@ impl SteamApp {
                 self.registry.broadcast(&e, env);
             }
             self.bigpicture.on_event(&e, &self.client, self.state.steam_id, actions);
+        }
+        // Drain the current request after the session FIFO so a logout, epoch
+        // change or replacement in the same frame wins over a late reply.
+        if let Some((app_id, kind, detail)) = self.steam_handoff_tracker.take_failure(self.state.steam_id, self.state.launch_epoch) {
+            if !private_odin_launch_ui && !self.launch_progress.owns_scoped_popup(self.launch_popup.as_ref())
+                && self.launch_popup.as_ref().is_some_and(|p| p.app_id == app_id) {
+                self.launch_popup = None;
+            }
+            let game = self.state.app_name(app_id).filter(|s| !s.is_empty()).map(|s| s.to_string())
+                .unwrap_or_else(|| format!("App {app_id}"));
+            let (title, mut body) = client::handoff_failure_notice(&game, kind, detail.as_deref());
+            let focus_note = i18n::t!("Official Steam handoff did not start. Returning focus to Aurora.");
+            if !body.contains(focus_note) {
+                if !body.is_empty() { body.push(' '); }
+                body.push_str(focus_note);
+            }
+            self.toast(now, title, body);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
         }
         if self.initial_saved_pending {
             let can_submit = initial_saved_splash_can_submit(
@@ -11471,15 +11425,18 @@ impl SteamApp {
             self.client.send(Command::ResolveSteamExit { app_id, request_id, allow });
             return;
         }
-        if allow {
-            self.steam_handoff_tracker.grant(owner, app_id);
+        let feedback = if allow {
+            let ctx = self.client_lifecycle_ctx.clone();
+            Some(self.steam_handoff_tracker.grant(owner, notice.epoch, app_id, request_id,
+                move || ctx.request_repaint_of(egui::ViewportId::ROOT)))
         } else {
             self.steam_handoff_tracker.clear_app(app_id);
             if self.launch_popup.as_ref().is_some_and(|popup| popup.app_id == app_id) {
                 self.launch_popup = None;
             }
-        }
-        self.client.send(Command::ResolveSteamHandoff { app_id, request_id, allow });
+            None
+        };
+        self.client.send(Command::ResolveSteamHandoff { app_id, request_id, allow, feedback });
     }
 
     fn anti_cheat_notice(&mut self, ctx: &egui::Context) {
@@ -16339,21 +16296,23 @@ fn steam_notice_modal(
 mod steam_handoff_fallback_tests {
     use super::{Prefs, SteamHandoffTracker};
 
+    fn offline_handoff(tracker: &mut SteamHandoffTracker, owner: model::SteamId, epoch: u64,
+        app_id: model::AppId) -> std::sync::mpsc::Sender<client::SteamHandoffResult> {
+        let (tx, reply) = std::sync::mpsc::channel();
+        tracker.active = Some(super::ActiveSteamHandoff { owner, epoch, app_id, reply });
+        tx
+    }
+
     #[test]
     fn handoff_launch_failure_clears_one_shot_grant_and_emits_chinese_notice() {
         let mut tracker = SteamHandoffTracker::default();
-        tracker.grant(41, 477160);
+        let tx = offline_handoff(&mut tracker, 41, 9, 477160);
         assert!(tracker.active.is_some());
-
-        // Launch failure consumes the one-shot grant and produces a failure kind.
         let err = "Steam didn't start the game. Check the Steam window for a message.";
-        let res = tracker.on_error(41, 10.0, err);
-        assert_eq!(res, Some((477160, client::HandoffFailureKind::LaunchFailed)));
+        tx.send(Some((client::HandoffFailureKind::LaunchFailed, Some(err.to_owned())))).unwrap();
+        assert_eq!(tracker.take_failure(41, 9), Some((477160, client::HandoffFailureKind::LaunchFailed, Some(err.into()))));
         assert!(tracker.active.is_none());
-
-        // Subsequent GameStopped after error does not double-fire or resurrect the grant.
-        assert_eq!(tracker.on_stopped(41, 477160, 10.5), None);
-        assert!(tracker.active.is_none());
+        assert_eq!(tracker.take_failure(41, 9), None);
 
         // Chinese failure notice is actionable and confirms boundary restoration & re-prompt.
         let (title, body) = client::handoff_failure_notice_zh("Human Fall Flat", client::HandoffFailureKind::LaunchFailed, Some(err));
@@ -16365,38 +16324,58 @@ mod steam_handoff_fallback_tests {
     #[test]
     fn w52_m26s_handoff_requested_fast_exit_does_not_report_crash() {
         let mut tracker = SteamHandoffTracker::default();
-        tracker.grant(41, 477160);
-        tracker.on_started(41, 477160, 100.0);
-        tracker.on_requested_exit(42, 477160);
-        tracker.on_requested_exit(41, 477161);
+        let stopped = offline_handoff(&mut tracker, 41, 9, 477160);
+        // A requested exit retires the exact actor sender with no failure.
+        drop(stopped);
+        assert_eq!(tracker.take_failure(41, 9), None);
+        assert!(tracker.active.is_none());
+        let _fresh = offline_handoff(&mut tracker, 41, 9, 477160);
+        tracker.clear_app(477161);
         assert!(tracker.active.is_some());
-        tracker.on_requested_exit(41, 477160);
-        assert_eq!(tracker.on_stopped(41, 477160, 102.0), None);
-        tracker.grant(41, 477160);
-        tracker.on_started(41, 477160, 103.0);
-        assert_eq!(tracker.on_stopped(41, 477160, 104.0), Some(client::HandoffFailureKind::ImmediateCrash));
     }
 
     #[test]
     fn handoff_immediate_crash_clears_grant_while_normal_exit_stays_silent() {
         let mut tracker = SteamHandoffTracker::default();
-        tracker.grant(41, 477160);
-        tracker.on_started(41, 477160, 100.0);
-        // Immediate crash (< 5s) clears the grant and reports ImmediateCrash.
-        assert_eq!(tracker.on_stopped(41, 477160, 102.0), Some(client::HandoffFailureKind::ImmediateCrash));
-        assert!(tracker.active.is_none());
-
-        // Retry requires a fresh grant; normal session exit (>= 5s) clears silently.
-        tracker.grant(41, 477160);
-        tracker.on_started(41, 477160, 200.0);
-        assert_eq!(tracker.on_stopped(41, 477160, 260.0), None);
-        assert!(tracker.active.is_none());
-
-        // Logout / cancel clears any pending grant cleanly without error.
-        tracker.grant(41, 477160);
+        for (wire, expected) in [
+            (Some((client::HandoffFailureKind::ImmediateCrash, None)), Some((477160, client::HandoffFailureKind::ImmediateCrash, None))),
+            (None, None),
+        ] {
+            let tx = offline_handoff(&mut tracker, 41, 9, 477160);
+            tx.send(wire).unwrap();
+            assert_eq!(tracker.take_failure(41, 9), expected);
+            assert!(tracker.active.is_none());
+        }
+        let tx = offline_handoff(&mut tracker, 41, 9, 477160);
         tracker.clear();
-        assert!(tracker.active.is_none());
-        assert_eq!(tracker.on_error(41, 300.0, "late error"), None);
+        assert!(tx.send(None).is_err());
+    }
+
+    #[test]
+    fn w53_handoff_unrelated_online_error_then_once_only_not_signed_in() {
+        let mut tracker = SteamHandoffTracker::default();
+        let old = offline_handoff(&mut tracker, 41, 9, 477160);
+        let current = offline_handoff(&mut tracker, 41, 9, 477160);
+        assert!(old.send(Some((client::HandoffFailureKind::LaunchFailed, None))).is_err());
+        let mut state = client::State::default();
+        let online = "No saved sign-in is available. Sign out and sign in again to go online.";
+        state.apply(&client::Event::Error(online.into()));
+        assert_eq!(state.last_error.as_deref(), Some(online));
+        assert_eq!(tracker.take_failure(41, 9), None);
+        assert!(tracker.active.is_some());
+        let detail = "Steam is running but not signed in. Sign in to the Steam window, then press Play again.";
+        current.send(Some((client::HandoffFailureKind::NotSignedIn, Some(detail.into())))).unwrap();
+        let (app, kind, message) = tracker.take_failure(41, 9).unwrap();
+        assert_eq!((app, kind), (477160, client::HandoffFailureKind::NotSignedIn));
+        assert!(client::handoff_failure_notice_zh("Game", kind, message.as_deref()).1.contains("请先在 Steam 窗口完成登录再重试"));
+        assert_eq!(tracker.take_failure(41, 9), None);
+        assert!(current.send(None).is_err());
+        for (owner, epoch) in [(42, 9), (41, 10)] {
+            let stale = offline_handoff(&mut tracker, 41, 9, 477160);
+            stale.send(Some((client::HandoffFailureKind::NotSignedIn, None))).unwrap();
+            assert_eq!(tracker.take_failure(owner, epoch), None);
+            assert!(tracker.active.is_none());
+        }
     }
 
     #[test]

@@ -773,6 +773,40 @@ pub(crate) struct LegacyLinkOrigin {
     pub(crate) kind: LegacyLinkKind,
 }
 
+/// Private, one-use feedback address for one positive official-Steam answer.
+pub type SteamHandoffResult = Option<(HandoffFailureKind, Option<String>)>;
+#[derive(Clone)]
+pub struct SteamHandoffReply {
+    owner: SteamId,
+    epoch: u64,
+    app_id: AppId,
+    request_id: u64,
+    tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<SteamHandoffResult>>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl SteamHandoffReply {
+    pub fn channel(owner: SteamId, epoch: u64, app_id: AppId, request_id: u64,
+        wake: impl Fn() + Send + Sync + 'static) -> (Self, std::sync::mpsc::Receiver<SteamHandoffResult>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Self { owner, epoch, app_id, request_id, tx: Arc::new(std::sync::Mutex::new(Some(tx))),
+            wake: Arc::new(wake) }, rx)
+    }
+
+    pub(crate) fn matches_answer(&self, owner: SteamId, epoch: u64, app_id: AppId, request_id: u64) -> bool {
+        self.request_id == request_id && request_id != 0 && self.current(owner, epoch, app_id)
+    }
+
+    pub(crate) fn current(&self, owner: SteamId, epoch: u64, app_id: AppId) -> bool {
+        owner != 0 && epoch != 0 && app_id != 0 && (self.owner, self.epoch, self.app_id) == (owner, epoch, app_id)
+    }
+
+    pub(crate) fn finish(self, result: SteamHandoffResult) {
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if tx.is_some_and(|tx| tx.send(result).is_ok()) { (self.wake)(); }
+    }
+}
+
 /// A manual offline-to-online operation is tied to the UI's originating
 /// account and globally unique launch/transport epoch. A transport epoch
 /// also identifies its login; the UI independently retains its login lifetime.
@@ -1987,7 +2021,7 @@ pub enum Command {
     /// Start a game without the Steam Cloud check (after a conflict, "play anyway").
     LaunchWithoutCloud { app_id: AppId, install_dir: PathBuf, args: LaunchArgs },
     /// Answer exactly one pending handoff. No remembered consent.
-    ResolveSteamHandoff { app_id: AppId, request_id: u64, allow: bool },
+    ResolveSteamHandoff { app_id: AppId, request_id: u64, allow: bool, feedback: Option<SteamHandoffReply> },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     ResolveSteamExit { app_id: AppId, request_id: u64, allow: bool },
     /// Stop compiling a game's shaders and start it now.
@@ -2644,7 +2678,7 @@ impl std::fmt::Debug for Command {
             Command::LaunchWithoutCloud { app_id, install_dir, args } => f.debug_struct("LaunchWithoutCloud").field("app_id", app_id).field("install_dir", install_dir).field("args", args).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::ResolveSteamExit { app_id, request_id, allow } => f.debug_tuple("ResolveSteamExit").field(app_id).field(request_id).field(allow).finish(),
-            Command::ResolveSteamHandoff { app_id, request_id, allow } => f.debug_tuple("ResolveSteamHandoff").field(app_id).field(request_id).field(allow).finish(),
+            Command::ResolveSteamHandoff { app_id, request_id, allow, .. } => f.debug_tuple("ResolveSteamHandoff").field(app_id).field(request_id).field(allow).finish(),
             Command::SkipShaderCompile { app_id } => f.debug_struct("SkipShaderCompile").field("app_id", app_id).finish(),
             Command::SkipShaderCompileScoped { ticket } => f.debug_struct("SkipShaderCompileScoped").field("ticket", ticket).finish(),
             Command::CloudPreferences { enabled, disabled, .. } => f.debug_struct("CloudPreferences").field("enabled", enabled).field("excluded", &disabled.len()).finish(),
