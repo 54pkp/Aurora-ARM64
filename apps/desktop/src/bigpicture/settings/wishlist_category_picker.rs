@@ -552,6 +552,26 @@ fn draw_category_detail(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, fo
     surface.visible_rows.clear();
 }
 
+// Egui may keep a click owned by the down widget after a small movement
+// across a row seam. The final position must come from the unique physical
+// up edge, not later PointerMoved or PointerGone events in the same frame.
+fn wishlist_terminal_up(events: &[egui::Event]) -> Option<egui::Pos2> {
+    let mut ups = events.iter().filter_map(|event| match event {
+        egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: false, ..
+        } => Some(*pos),
+        _ => None,
+    });
+    let up = ups.next()?;
+    (ups.next().is_none() && up.x.is_finite() && up.y.is_finite()).then_some(up)
+}
+
+fn wishlist_row_owns_up(row: Rect, visible: Rect, up: egui::Pos2) -> bool {
+    // A shared bottom edge belongs only to the following row, even when
+    // egui's inclusive rectangle test keeps the previous widget's click.
+    visible.contains(up) && up.y >= row.top() && up.y < row.bottom()
+}
+
 fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u64, version:u64,
     items:Vec<RowModel>, name:impl Fn(u64)->Option<&'a str>, input:&SettingsDropdownFrame,
     title_text:&str, recovery:bool) -> Option<Choice> {
@@ -599,13 +619,14 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     let header=Rect::from_min_max(card.min,pos2(card.right(),body.top()));
     let title_width=title.size().x;
     p.with_clip_rect(header).galley(pos2(card.left()+pad,card.top()+(title_h-title.size().y)*0.5),title,Color32::WHITE);
-    let (wheel,pos,pressed,down,released,contact,cancelled)=ui.input(|i| {
+    let (wheel,pos,pressed,down,released,contact,cancelled,terminal_up)=ui.input(|i| {
         let pointer=&i.pointer;
         let wheel=if pointer.hover_pos().is_some_and(|pt|body.contains(pt)){i.smooth_scroll_delta.y}else{0.0};
         let pressed=pointer.primary_pressed();let down=pointer.primary_down();let released=pointer.primary_released();
         (wheel,pointer.interact_pos(),pressed,down,released,
             pressed||down||released||i.events.iter().any(|e|matches!(e,egui::Event::Touch{..})),
-            i.events.iter().any(|e|matches!(e,egui::Event::Touch{phase:egui::TouchPhase::Cancel,..})))
+            i.events.iter().any(|e|matches!(e,egui::Event::Touch{phase:egui::TouchPhase::Cancel,..})),
+            wishlist_terminal_up(&i.raw.events))
     });
     let (geom_changed,retired)=surface.geometry.observe_surface(ctx,body,s,Some(row_h),contact);
     let changed=surface.readback.changed(version,&items);
@@ -631,7 +652,7 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         if pressed {surface.drag=pos.filter(|pt|body.contains(*pt)).map(|pt|(pt,pt,false));}
         if let Some((start,last,dragging))=surface.drag.as_mut() {
             contact_start=Some(*start);
-            if let Some(pos)=pos {
+            if let Some(pos)=if released { terminal_up } else { pos } {
                 // A coalesced touch can first cross the drag threshold in
                 // its release frame. That contact is still a scroll, not A.
                 if (down||released) && (pos-*start).length()>8.0*s {*dragging=true;}
@@ -814,7 +835,11 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         let (visible,full)=row_visibility(rect);
         #[cfg(test)]
         if full {surface.visible_rows.push((row.choice,rect));}
-        let hit=surface.focus.item(ui,row.choice.id(root),rect,if full{body}else{Rect::NOTHING},Place::Page);
+        let row_id=row.choice.id(root);
+        let released_rect=terminal_up.filter(|up| wishlist_row_owns_up(rect,visible,*up))
+            .and_then(|_| full.then_some(visible));
+        surface.focus.witness_next_pointer_click(row_id,released_rect);
+        let hit=surface.focus.item(ui,row_id,rect,if full{body}else{Rect::NOTHING},Place::Page);
         if let Some(response)=&hit.response {
             // Deliberately static class label and checked bit only.
             response.widget_info(||category_widget_info(*row,ui.is_enabled()));
@@ -828,7 +853,7 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         // Keep the details target at the trailing edge of the label only.
         let info=category_info_rect(cols.label,s);
         let started_on_info=contact_start.is_some_and(|pt|info.contains(pt));
-        let ended_on_info=pos.is_some_and(|pt|info.contains(pt));
+        let ended_on_info=terminal_up.is_some_and(|pt|info.contains(pt));
         let info_contact=has_details && released && (started_on_info||ended_on_info);
         let inspect_by_touch=hit.activated && released && started_on_info && ended_on_info;
         let inspect_by_pad=!contact && surface.inspect_frame==Some(frame)
@@ -1151,6 +1176,57 @@ pub(super) fn draw(bp:&mut BigPicture, ui:&Ui, f:&mut Frame, screen:Rect,input:&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m43m_wishlist_terminal_edge_cannot_flip_neighbor_or_replay_mixed_input() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 480.0));
+        let opened = ctx.cumulative_frame_nr();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut surface = Surface::default();
+        let mut time = 0.0;
+        let mut paint = |presses: &[(Press, bool)], events, version| {
+            let (back, input) = input_batch(presses, false);
+            time += 1.0 / 120.0;
+            let mut picked = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), time: Some(time), events,
+                ..Default::default()
+            }, |ui| {
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
+                if !back {
+                    picked = draw_ready(&mut surface, ui, screen, 1.0, opened, version,
+                        project_values([(7, 2, false), (9, 2, false)]).unwrap(),
+                        |_| Some("Synthetic matching group"), &input);
+                }
+            });
+            textures.finish(&mut out);
+            (picked.and_then(Choice::edit), surface.visible_rows.clone())
+        };
+        let a = [(Press::A, false)];
+        let _ = paint(&[], vec![], 1);
+        let rows = paint(&[], vec![], 1).1;
+        let row = |id| rows.iter().find(|(choice, _)| *choice == Choice::Category(id)).unwrap().1;
+        let first = row(7);
+        let second = row(9);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let below = pos2(first.center().x, first.bottom() + 0.5);
+        let above = pos2(first.center().x, first.bottom() - 0.5);
+        assert!(second.contains(below));
+        assert_eq!(paint(&[], vec![egui::Event::PointerMoved(above), press(above, true)], 1).0, None);
+        assert_eq!(paint(&[], vec![press(below, false), egui::Event::PointerMoved(above)], 1).0, None);
+
+        let fresh = second.center();
+        assert_eq!(paint(&[], vec![egui::Event::PointerMoved(fresh), press(fresh, true)], 1).0, None);
+        assert_eq!(paint(&a, vec![press(fresh, false)], 1).0, None);
+        let _ = paint(&[], vec![], 1);
+        assert_eq!(paint(&[], vec![egui::Event::PointerMoved(fresh), press(fresh, true)], 1).0, None);
+        assert_eq!(paint(&[], vec![press(fresh, false)], 1).0, Some(WishlistCategoryEdit::Flip(9)));
+        assert_eq!(paint(&[], vec![], 1).0, None);
+        assert_eq!(paint(&[(Press::B,false), a[0]], vec![], 1).0, None);
+    }
 
     #[test]
     fn m28v_wishlist_duplicate_visual_hint_keeps_exact_id_across_reorder() {
