@@ -535,7 +535,7 @@ impl GameFrames {
             // delivery, or before returning a timeout, without extra hot-path
             // observation copies or repeated lock acquisition for valid frames.
             match received {
-                Ok(frame) if Arc::ptr_eq(&frame.live, &self.binding.live)
+                Ok(mut frame) if Arc::ptr_eq(&frame.live, &self.binding.live)
                     && frame.epoch == self.binding.eligible.epoch
                     && frame.width == self.binding.eligible.width && frame.height == self.binding.eligible.height
                     && frame_follows(self.delivered,frame.identity())
@@ -543,6 +543,9 @@ impl GameFrames {
                     && frame_size(frame.width,frame.height,frame.stride,frame.format).is_some()
                     && self.is_live() => {
                     self.delivered = Some(frame.identity());
+                    // Queuing is not consumption. Arm the one release only after
+                    // the consumer verifies its own still-current surface.
+                    frame.release_on_drop = true;
                     return Ok(Some(frame));
                 }
                 Ok(frame) => {
@@ -608,10 +611,16 @@ pub(crate) struct GameFrame {
     pub(crate) stride: u32,
     pub(crate) format: u32,
     file: Option<File>,
+    release_on_drop: bool,
     commands: mpsc::Sender<Command>,
     live: Arc<Liveness>,
 }
 impl GameFrame {
+    fn pending(m: Meta, file: File, commands: mpsc::Sender<Command>, live: Arc<Liveness>) -> Self {
+        Self { epoch: m.epoch, seq: m.seq, commit: m.commit, pts_ns: m.pts_ns,
+            width: m.width, height: m.height, stride: m.stride, format: m.format,
+            file: Some(file), release_on_drop: false, commands, live }
+    }
     fn identity(&self)->FrameIdentity{ (self.epoch,self.seq,self.commit,self.pts_ns) }
     pub(crate) fn file(&self) -> &File { self.file.as_ref().expect("one owned immutable game descriptor") }
     // An invalid/foreign or never published descriptor earns no acknowledgement,
@@ -625,7 +634,7 @@ impl Drop for GameFrame {
         let file=self.file.take();
         let owned=file.is_some();
         drop(file);
-        if owned && self.live.active() { let _ = self.commands.send(Command::Release(self.seq)); }
+        if owned && self.release_on_drop && self.live.active() { let _ = self.commands.send(Command::Release(self.seq)); }
     }
 }
 
@@ -908,10 +917,7 @@ impl Work {
                 // per frame; the private producer still validates each commit.
                 require_current(&mut s)?;
                 let Some(sender)=frames.as_ref() else {s.revoke();return Err(invalid());};
-                let frame = GameFrame { epoch: m.epoch, seq: m.seq, commit: m.commit,
-                    pts_ns: m.pts_ns, width: m.width, height: m.height, stride: m.stride,
-                    format: m.format, file:Some(file),
-                    commands: self.commands.clone(), live: self.live.clone() };
+                let frame = GameFrame::pending(m, file, self.commands.clone(), self.live.clone());
                 s.publish(sender,frame)?;
                 start_deadline = None;
             }
@@ -1244,9 +1250,7 @@ mod tests {
     fn fixture_frame(binding: &CaptureBinding) -> GameFrame {
         let m = meta();
         let (commands, _) = mpsc::channel();
-        GameFrame { epoch: m.epoch, seq: m.seq, commit: m.commit, pts_ns: m.pts_ns,
-            width: m.width, height: m.height, stride: m.stride, format: m.format,
-            file: Some(synthetic_file(64, true)), commands, live: binding.live.clone() }
+        GameFrame::pending(m, synthetic_file(64, true), commands, binding.live.clone())
     }
 
     #[test]
@@ -1383,7 +1387,8 @@ mod tests {
         let (sender,receiver)=mpsc::sync_channel(1);
         state.publish(&sender,frame).unwrap();
         assert!(incoming.try_recv().is_err());
-        let held=receiver.try_recv().unwrap();
+        let mut consumer=GameFrames { binding, frames:fixture_inbox(receiver), delivered:None, audio_consumed:false };
+        let held=consumer.next_frame(TICK).unwrap().unwrap();
         assert!(incoming.try_recv().is_err());
         let seq=held.seq;
         drop(held);
@@ -1448,6 +1453,96 @@ mod tests {
             assert!(stream.next_frame(TICK).is_err());
             assert!(!worker.live());
             assert!(stream.frames.receiver.lock().unwrap().is_none());
+        }
+    }
+
+    // An actual sealed, read-only synthetic descriptor. No compositor or real capture.
+    fn synthetic_pixels(pixels: &[u8]) -> File {
+        use std::os::unix::fs::FileExt;
+        let writer = synthetic_file(pixels.len() as u64, false);
+        writer.write_all_at(pixels, 0).unwrap();
+        let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        // SAFETY: live synthetic memfd; no mappings or outstanding writes.
+        assert_eq!(unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_ADD_SEALS, seals) }, 0);
+        snapshot_file(readonly(&writer), pixels.len() as u64).unwrap()
+    }
+
+    #[test]
+    fn w53_m43j_retiring_old_inbox_cannot_release_an_unread_live_foreign_frame() {
+        let old = Liveness::default();
+        let other = Arc::new(Liveness::default());
+        let inbox = FrameInbox::default();
+        let (frames, receiver) = mpsc::sync_channel(1);
+        inbox.install(&old, receiver).unwrap();
+        let (commands, acks) = mpsc::channel();
+        let m = Meta { width: 1, height: 1, stride: 4, ..meta() };
+        frames.send(GameFrame::pending(m, synthetic_pixels(&[42, 23, 51, 255]),
+            commands.clone(), other.clone())).unwrap();
+        // The old owner retires before next_frame can reject this late descriptor.
+        retire_stream(&old, &inbox, StreamStatus::Lost);
+        assert!(inbox.receiver.lock().unwrap().is_none());
+        assert!(other.active());
+        assert!(matches!(acks.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "discarding unread late pixels acknowledged a different live producer");
+    }
+
+    #[test]
+    fn w53_m43j_snapshot_rebuild_and_resize_keep_old_pixels_out_of_new_lease() {
+        use std::io::Read;
+        let clock = ScopedLeaseClock::start(Instant::now());
+        let origin = lease_now();
+        for (new_width, next_game) in [(1, true), (2, false)] {
+            clock.set(origin);
+            let open = |width: u32, next_game: bool| {
+                let (mut worker, mut scope) = fixture_worker();
+                if next_game { scope.app_id += 1; scope.session += 1; }
+                {
+                    let mut slot = worker.observed.lock().unwrap();
+                    let o = slot.as_mut().unwrap();
+                    o.scope = scope.clone();
+                    o.eligible = Eligible::new(meta().epoch, width, 1).unwrap();
+                    if next_game { Arc::make_mut(&mut o.candidate).scene.view.id += 1; }
+                }
+                let (cmd, acks) = mpsc::channel();
+                worker.commands = cmd;
+                let shot = worker.open_snapshot(&scope).unwrap();
+                let Command::Start { frames, .. } = acks.try_recv().unwrap() else { panic!("one start") };
+                (worker, shot, frames, acks)
+            };
+            let pending = |width: u32, pixels: &[u8], worker: &Worker| {
+                let m = Meta { width, height: 1, stride: width * 4, ..meta() };
+                assert_eq!(frame_size(m.width, m.height, m.stride, m.format), Some(pixels.len() as u64));
+                GameFrame::pending(m, synthetic_pixels(pixels), worker.commands.clone(), worker.live.clone())
+            };
+            let (old, mut prior, late, old_acks) = open(1, false);
+            let before = [42, 23, 51, 255];
+            late.send(pending(1, &before, &old)).unwrap();
+            assert!(prior.wait_frame(Duration::ZERO).unwrap());
+            let mut seen = [0; 4];
+            prior.frame().unwrap().file().read_exact(&mut seen).unwrap();
+            assert_eq!(seen, before);
+            assert!(!old.cancel_for_resolution_change(20, 56)); // unrelated process birth
+            assert!(prior.frame().is_some());
+            assert!(old.cancel_for_resolution_change(20, 55));
+            assert!(prior.frame().is_none());
+
+            clock.set(origin + TICK);
+            let (new, mut current, producer, new_acks) = open(new_width, next_game);
+            assert!(!current.wait_frame(Duration::ZERO).unwrap());
+            assert!(current.frame().is_none()); // no fabricated black success while waiting
+            assert!(late.try_send(pending(1, &before, &old)).is_err());
+            drop(prior);
+            assert!(current.is_live());
+            let black = vec![0; (new_width * 4) as usize]; // a real black commit is legitimate
+            producer.send(pending(new_width, &black, &new)).unwrap();
+            assert!(current.wait_frame(Duration::ZERO).unwrap());
+            let frame = current.frame().unwrap();
+            assert_eq!(frame.width, new_width);
+            let mut pixels = Vec::new();
+            frame.file().read_to_end(&mut pixels).unwrap();
+            assert_eq!(pixels, black);
+            drop(current);
+            assert!(old_acks.try_recv().is_err() && new_acks.try_recv().is_err());
         }
     }
 
