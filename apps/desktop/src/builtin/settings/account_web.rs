@@ -174,6 +174,14 @@ impl Handoff {
 
     pub(crate) fn family_trigger(&mut self, ui: &Ui, ctx: &Ctx, trigger: &egui::Response) {
         self.restore_origin(trigger);
+        #[cfg(test)]
+        if self.capture.is_some() {
+            // A post-pass read_response can still resolve the preceding layout.
+            // Bind the actual painted rectangle to this button and this pass.
+            let key = egui::Id::unique(("family-web-test-hit", trigger.id));
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.ctx().data_mut(|d| d.insert_temp(key, (pass, trigger.interact_rect)));
+        }
         if trigger.clicked() && self.pending.is_none() {
             self.request(ui, ctx, Site::Family);
             if self.pending.is_some() { self.origin = Some(trigger.id); }
@@ -314,9 +322,13 @@ mod tests {
 
                 // Returning focus can scroll the family form. Two different buttons
                 // carry this caption: use the painted opener, not its pre-dialog pixels.
-                let opener = frames.gui.read_response(origin).expect("returned family button");
+                let hit_key = egui::Id::unique(("family-web-test-hit", origin));
+                let (pass, opener) = frames.gui.data(|d| d.get_temp::<(u64, egui::Rect)>(hit_key))
+                    .expect("returned family button");
+                assert_eq!(pass.checked_add(1), Some(frames.gui.cumulative_pass_nr()),
+                    "the original opener must be present in the final return pass");
                 let fresh_pos = returned.iter().find_map(|(label, pos)| {
-                    (label.ends_with(t!("Open on Steam")) && opener.interact_rect.contains(*pos))
+                    (label.ends_with(t!("Open on Steam")) && opener.contains(*pos))
                         .then_some(*pos)
                 }).expect("the original button must still have a visible Steam label");
                 click(&mut frames, &mut page, 17, fresh_pos);
