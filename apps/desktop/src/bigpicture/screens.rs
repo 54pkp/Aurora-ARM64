@@ -1820,6 +1820,21 @@ fn detail_transfer_progress(d: &model::DownloadStatus) -> Option<(f32, u8)> {
         .filter(|&(_, percent)| percent < 100)
 }
 
+/// Common read-only phase caption for Detail and the recent Home card.
+fn transfer_phase_caption(
+    status: Option<&model::DownloadStatus>, verifying: bool, paused: bool, online: bool,
+) -> &'static str {
+    if paused { return t!("Paused"); }
+    if verifying { return t!("Verifying"); }
+    match status.map(|d| &d.phase) {
+        Some(model::DownloadPhase::Preparing) => t!("Preparing"),
+        Some(model::DownloadPhase::Checking) => t!("Checking"),
+        Some(model::DownloadPhase::Finishing) => t!("Finishing"),
+        Some(model::DownloadPhase::Downloading) if !online => t!("Offline"),
+        _ => t!("Downloading"),
+    }
+}
+
 /// The default Steam detail CTA opens Downloads; it does not issue Pause or
 /// Resume. Preserve the actual operation label without promising a false action.
 fn detail_transfer_button(
@@ -1828,15 +1843,7 @@ fn detail_transfer_button(
 ) -> (String, &'static str, Kind, Option<f32>) {
     if target == GameButton::Normal {
         if let MainAction::Busy { verifying, paused, .. } = a {
-            let phase = if paused { t!("Paused") }
-                else if verifying { t!("Verifying") }
-                else { match status.map(|d| &d.phase) {
-                    Some(model::DownloadPhase::Preparing) => t!("Preparing"),
-                    Some(model::DownloadPhase::Checking) => t!("Checking"),
-                    Some(model::DownloadPhase::Finishing) => t!("Finishing"),
-                    Some(model::DownloadPhase::Downloading) if !online => t!("Offline"),
-                    _ => t!("Downloading"),
-                }};
+            let phase = transfer_phase_caption(status, verifying, paused, online);
             // The legacy fraction falls back to disk bytes for unknown wire
             // totals and rounds float values. Use only the phase's own
             // real byte denominator; equality is not a ready receipt.
@@ -5238,18 +5245,18 @@ fn home_carousel_transfer_status<'a>(
 }
 
 fn home_carousel_status(action: Option<MainAction>, last_played: u64,
-    status: Option<&model::DownloadStatus>) -> String {
+    status: Option<&model::DownloadStatus>, online: bool) -> String {
     match action {
         Some(MainAction::Running) => t!("NOW PLAYING").to_string(),
         Some(MainAction::Play) => if last_played > 0 { ui::ago(last_played) } else { t!("Installed").to_string() },
         Some(MainAction::Busy { verifying, paused, .. }) => {
-            let percent = status.filter(|d| d.verifying() == verifying && d.paused == paused)
-                .and_then(detail_transfer_progress).map(|(_, pct)| pct);
+            let status = status.filter(|d| d.verifying() == verifying && d.paused == paused);
+            let percent = status.and_then(detail_transfer_progress).map(|(_, pct)| pct);
             if verifying && !paused {
                 return percent.map_or_else(|| t!("Verifying").to_owned(),
                     |pct| t!("Verifying… {pct}%", pct = pct));
             }
-            let label = if paused { t!("Paused") } else { t!("Downloading") };
+            let label = transfer_phase_caption(status, verifying, paused, online);
             percent.map_or_else(|| label.to_owned(), |pct| format!("{label} {pct}%"))
         }
         Some(MainAction::StorePage) => if last_played > 0 { ui::ago(last_played) } else { String::new() },
@@ -5264,14 +5271,50 @@ fn home_status_live_transfer_never_inherits_last_played() {
     for action in [MainAction::Update, MainAction::Queued, MainAction::Preparing,
         MainAction::DownloadIssue { paused: true, failed: true },
         MainAction::Busy { fraction: 0.5, verifying: false, paused: true }] {
-        let value = home_carousel_status(Some(action), 1, None);
+        let value = home_carousel_status(Some(action), 1, None, true);
         assert!(!value.is_empty() && value != ui::ago(1));
     }
     let verifying = model::DownloadStatus { app_id: 42, phase: model::DownloadPhase::Verifying,
         disk_done: 50, disk_total: 100, ..Default::default() };
     let action = Some(MainAction::Busy { fraction: 0.5, verifying: true, paused: false });
-    assert!(home_carousel_status(action, 1, Some(&verifying)).contains("50%"));
-    assert!(!home_carousel_status(action, 1, None).contains('%'));
+    assert!(home_carousel_status(action, 1, Some(&verifying), true).contains("50%"));
+    assert!(!home_carousel_status(action, 1, None, true).contains('%'));
+}
+
+#[test]
+fn m46c_home_and_detail_keep_proven_download_phase() {
+    use model::DownloadPhase::{Preparing, Checking, Downloading, Finishing, Verifying};
+    for (phase, online, paused, label, pct) in [
+        (Preparing, true, false, t!("Preparing"), None),
+        (Checking, true, false, t!("Checking"), None),
+        (Downloading, false, false, t!("Offline"), Some(41)),
+        (Downloading, true, false, t!("Downloading"), Some(41)),
+        (Downloading, false, true, t!("Paused"), Some(41)),
+        (Finishing, false, false, t!("Finishing"), None),
+        (Verifying, false, false, t!("Verifying"), Some(63)),
+    ] {
+        let d = model::DownloadStatus { app_id: 42, phase, paused,
+            downloaded: 41, download_total: 100, disk_done: 63, disk_total: 100,
+            ..Default::default() };
+        let verifying = d.verifying();
+        let a = MainAction::Busy { fraction: d.fraction(), verifying, paused };
+        let expected = if verifying {
+            t!("Verifying… {pct}%", pct = 63)
+        } else {
+            pct.map_or_else(|| label.to_owned(), |pct| format!("{label} {pct}%"))
+        };
+        let detail = pct.map_or_else(|| label.to_owned(), |pct| format!("{label} {pct}%"));
+        assert_eq!(home_carousel_status(Some(a), 0, Some(&d), online), expected);
+        assert_eq!(detail_transfer_button(a, GameButton::Normal, Some(&d), false, online).0,
+            format!("{} · {detail}", t!("View Downloads")));
+        if phase == Downloading && !paused {
+            let stale_flags = model::DownloadStatus { paused: true, ..d };
+            assert_eq!(home_carousel_status(Some(a), 0, Some(&stale_flags), online), t!("Downloading"));
+            assert_eq!(home_carousel_status(Some(a), 0, None, online), t!("Downloading"));
+        }
+    }
+    assert_eq!(home_carousel_status(Some(MainAction::Queued), 0, None, false), t!("Queued"));
+    assert_eq!(home_carousel_status(Some(MainAction::Play), 0, None, false), t!("Installed"));
 }
 
 #[cfg(test)]
@@ -5309,7 +5352,7 @@ fn w53_home_recent_transfer_axis_rejects_foreign_copy_unknown_and_false_full() {
         state.apply(&client::Event::Download(d.clone()));
         let action=MainAction::Busy{fraction:d.fraction(),verifying:d.verifying(),paused:d.paused};
         let status=home_carousel_transfer_status(&state,42,Some(&copy),Some(copy.state));
-        let label=home_carousel_status(Some(action),1,status);
+        let label=home_carousel_status(Some(action),1,status,state.online());
         let (detail,_,_,bar)=detail_transfer_button(action,GameButton::Normal,status,false,true);
         if let Some(pct)=expected {
             assert!(label.ends_with(&format!("{pct}%")) && detail.ends_with(&format!("{pct}%")));
@@ -5319,7 +5362,7 @@ fn w53_home_recent_transfer_axis_rejects_foreign_copy_unknown_and_false_full() {
         }
         assert!(!label.contains("100%"));
         assert!(!home_carousel_status(Some(action),1,
-            home_carousel_transfer_status(&state,42,Some(&other),Some(other.state))).contains('%'));
+            home_carousel_transfer_status(&state,42,Some(&other),Some(other.state)),state.online()).contains('%'));
         assert!(home_carousel_transfer_status(&state,43,Some(&copy),Some(copy.state)).is_none());
         assert!(home_carousel_transfer_status(&state,42,None,Some(copy.state)).is_none());
     }
@@ -5812,7 +5855,7 @@ fn build_home_model(
                 copy.as_ref(), manifest_state, home_builds.and_then(|m| m.get(&app_id)));
             let status = (!f.app.demo).then(|| home_carousel_transfer_status(
                 &f.app.state, app_id, copy.as_ref(), manifest_state)).flatten();
-            let status_label = home_carousel_status(action, last_played, status);
+            let status_label = home_carousel_status(action, last_played, status, f.app.state.online());
             HomeCarouselCard {
                 app_id,
                 focus_id,
