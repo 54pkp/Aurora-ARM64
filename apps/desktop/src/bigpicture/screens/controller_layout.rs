@@ -9945,7 +9945,7 @@ fn draw_steam_choose_config(
                     Status::Loading => t!("Loading…"),
                     Status::Failed => t!("Failed"),
                     Status::Partial => t!("Partial results: 2048 loaded. Refine search or refresh."),
-                    Status::Ready => if remote_page.as_ref().is_some_and(|p| p.rows.is_empty() && !p.more) {
+                    Status::Ready => if community_browse::community_catalog_empty(remote_page.as_ref(), query) {
                         t!("No community controller layouts found for this game yet.")
                     } else { t!("Community Layouts") },
                 }};
@@ -16597,7 +16597,31 @@ mod tests {
                     assert!(sees(&all, HIDDEN) && !sees(&all, STALE) && !sees(&all, empty));
                     assert!(sees(&all, i18n::tr("Read-only")));
 
+                    // An empty read is evidence about its own query only.
+                    // Paint each case with the same real chooser and broker.
+                    let catalog_empty = i18n::tr("No community controller layouts found for this game yet.");
+                    const NO_MATCH_TERMS: &str = "m42d fixture no match";
+                    r.bp.settings.layout.catalog_search.set_query(NO_MATCH_TERMS.into());
+                    r.frame(Edges::default());
+                    let (searched, searched_visit) = r.query_for(NO_MATCH_TERMS, client::CommunitySort::Recent);
+                    r.page_result(searched, Ok(client::CommunityPage { items: Vec::new(), next: None }));
+                    let searched_empty = r.frame(Edges::default());
+                    assert!(sees(&searched_empty, empty) && !sees(&searched_empty, catalog_empty));
+                    assert!(r.commands.try_recv().is_err(), "empty receipt does not start a fresh read");
+
                     r.bp.settings.layout.catalog_search.set_query(String::new());
+                    r.frame(Edges::default());
+                    let (plain, _) = r.query_for("", client::CommunitySort::Recent);
+                    assert_ne!(plain, searched);
+                    assert!(searched_visit.upgrade().is_none());
+                    r.page(searched, remote_row(61005, STALE, "controller_xboxone"));
+                    let plain_wait = r.frame(Edges::default());
+                    assert!(!sees(&plain_wait, STALE) && !sees(&plain_wait, empty) && !sees(&plain_wait, catalog_empty));
+                    r.page_result(plain, Ok(client::CommunityPage { items: Vec::new(), next: None }));
+                    let plain_empty = r.frame(Edges::default());
+                    assert!(sees(&plain_empty, catalog_empty) && !sees(&plain_empty, empty));
+                    assert!(r.commands.try_recv().is_err(), "unfiltered terminal empty receipt is inert");
+
                     r.frame(Edges { next_tab: true, ..Default::default() });
                     r.official_reply("controller_xboxone", GAME);
                     let current = r.frame(Edges::default());
