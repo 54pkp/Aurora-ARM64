@@ -62,6 +62,12 @@ pub(crate) mod test_ui;
 mod bigpicture {
     pub(crate) mod steam_ui {
         pub(crate) use crate::scene::install_controller_test_fonts;
+        // Shared OSK painter tests use the same pure caret implementation as
+        // native chrome, already included by scene's chrome_paint.rs. Do not
+        // import desktop launcher state or duplicate the caret module.
+        pub(crate) mod chrome {
+            pub(crate) use crate::scene::launcher_caret;
+        }
     }
     pub(crate) use crate::test_ui;
     pub(crate) use crate::desktop_frame_pacer as frame_pacer;
