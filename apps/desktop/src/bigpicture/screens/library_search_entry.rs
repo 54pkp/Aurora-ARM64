@@ -7718,8 +7718,8 @@ mod re5_search_geometry_tests {
                 re5_paint_art_title(&p, card.art_rect, &title, 1.0);
                 expected = Some((card.art_rect.shrink(8.0).intersect(clip), hit.interact_rect));
             });
-            let (title_clip, hit_box) = expected.unwrap();
             textures.with_frame(&mut out, |_, output| {
+                let (title_clip, hit_box) = expected.unwrap();
                 let (shape, clip) = output.shapes.iter().find_map(|entry| match &entry.shape {
                     egui::Shape::Text(shape) if shape.galley.job.text == title.trim() =>
                         Some((shape, entry.clip_rect)),

@@ -13038,8 +13038,8 @@ fn m48j_offline_header_keeps_download_bell_recording_and_charge_in_their_own_cel
                         w::font_medium(14.0 * text_unit), SpPalette::HIGH_EMPHASIS, false));
                     seen = Some((pill, download, bell, recording, icon, number));
                 });
-                let (pill, download, bell, recording, icon, number) = seen.unwrap();
                 textures.with_frame(&mut out, |frame, output| {
+                    let (pill, download, bell, recording, icon, number) = seen.unwrap();
                     assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
                         if s.clip_rect == download && r.rect == download && r.fill == SpPalette::FOCUS_BG)));
                     assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c)

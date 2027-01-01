@@ -971,8 +971,8 @@ fn m48r_keyboard_manual_text_reflow_retires_old_rail_press_and_preserves_copy() 
                 publish(ui.ctx(), id, 7, 1, g.control, clip, arrows);
                 result = Some((row, g, pick, step, body.reveal.get(), read(ui.ctx(), id, 7, 1).unwrap()));
             });
-            let (row, g, pick, step, reveal, arrows) = result.unwrap();
             textures.with_frame(&mut out, |_, out| {
+                let (row, g, pick, step, reveal, arrows) = result.unwrap();
                 if clip.contains_rect(row) {
                     for expected in [label, note] {
                         let (shape, aperture) = out.shapes.iter().find_map(|s| match &s.shape {
@@ -986,8 +986,8 @@ fn m48r_keyboard_manual_text_reflow_retires_old_rail_press_and_preserves_copy() 
                         assert!(aperture.expand(1.0 / 1.42).contains_rect(within));
                     }
                 }
-            });
-            (row, g, pick, step, reveal, arrows)
+                (row, g, pick, step, reveal, arrows)
+            })
         };
         let (old_row, old, ..) = frame(100, vec![], screen, false, None);
         let (large_row, large, ..) = frame(150, vec![], screen, false, None);
