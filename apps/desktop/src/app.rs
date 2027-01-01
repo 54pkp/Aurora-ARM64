@@ -3205,6 +3205,18 @@ impl PopupPolicy {
             deliver(NotificationEffect::Sound);
         }
     }
+    // Cover is a presentation boundary, not a friend/feed session reset.
+    // The FIFO observer still accounts for every edge while covered.
+    fn dispatch_friend_presence_notification(
+        self, notice: FriendPresenceNotice, covered: bool,
+        playback: crate::bigpicture::nav_sound::PlaybackPolicy,
+        deliver: impl FnMut(NotificationEffect),
+    ) {
+        if !covered {
+            self.dispatch_notification(ToastKind::FriendPresence(notice), playback, deliver);
+        }
+    }
+
     fn dispatch_controller_notification(
         self, notice: ControllerNotice, sampled_channels: Option<(bool, bool)>,
         playback: crate::bigpicture::nav_sound::PlaybackPolicy,
@@ -3265,11 +3277,11 @@ fn notification_owner(state: &client::State) -> Option<model::SteamId> {
 
 fn friend_presence_card_current(
     owner: Option<model::SteamId>, state: &client::State, feed: &FriendPresenceFeed,
-    notice: FriendPresenceNotice,
+    notice: FriendPresenceNotice, covered: bool,
 ) -> bool {
-    // Signing in/cancelling can retire the live owner before State applies
-    // its next event. Do not read or show the previous roster's queued card.
-    owner == Some(state.steam_id) && feed.keeps_visible(state, notice)
+    // Remove covered cards instead of hiding them until the lock/PIN lifts.
+    // A signing-in/cancelling owner can also retire before the next event.
+    !covered && owner == Some(state.steam_id) && feed.keeps_visible(state, notice)
 }
 
 fn notification_toast_app(kind: ToastKind) -> Option<model::AppId> {
@@ -3993,6 +4005,89 @@ mod popup_policy_tests {
     }
 
     #[test]
+    fn w53_friend_lock_retires_pending_cards_and_preserves_new_edges_and_channels() {
+        use client::{Event, Link};
+        use model::{Persona, PersonaState::{Offline, Online}, Relationship};
+        use super::{FriendPresenceFeed, FriendPresenceKind::{self, InGame}, NotificationEffect::{Popup, Sound}};
+        use crate::bigpicture::system::notif_rules::{CategoryNotifRule, NotificationPolicy};
+
+        let mut state = client::State::default();
+        let mut feed = FriendPresenceFeed::default();
+        let receive = |state: &mut client::State, feed: &mut FriendPresenceFeed, event: Event| {
+            state.apply(&event);
+            feed.observe(state, &event, true)
+        };
+        let persona = |state, game_app_id, logoff| Event::Personas(vec![Persona {
+            steam_id: 9, name: "Fixture".into(), state, game_app_id, last_logoff: Some(logoff),
+            ..Default::default()
+        }]);
+        for event in [
+            Event::LoggedIn { steam_id: 7, account: "synthetic".into() },
+            Event::LaunchEpoch { owner: 7, epoch: 1 },
+            Event::Link(Link::Online),
+            Event::Friends(vec![(9, Relationship::Friend)]),
+            persona(Offline, None, 50),
+        ] {
+            assert!(receive(&mut state, &mut feed, event).is_empty());
+        }
+        let online = FriendPresenceKind::Online.category();
+        let in_game = InGame(10).category();
+        let mut policy = NotificationPolicy::default();
+        let both = CategoryNotifRule { show_toast: true, play_sound: true, show_in_game: true };
+        policy.rules.insert(online, both);
+        policy.rules.insert(in_game, both);
+        let dispatch = |rules: &NotificationPolicy, covered, notice| {
+            let policy = PopupPolicy::from_flags_and_rules(false, false, true, true, true, rules);
+            let mut effects = Vec::new();
+            policy.dispatch_friend_presence_notification(notice, covered, audible_notification(),
+                |effect| effects.push(effect));
+            effects
+        };
+
+        let mut pending = receive(&mut state, &mut feed, persona(Online, Some(10), 50));
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|&notice| dispatch(&policy, false, notice) == [Popup, Sound]));
+        assert!(pending.iter().all(|&notice|
+            super::friend_presence_card_current(Some(7), &state, &feed, notice, false)));
+
+        // The lock/PIN cover alone retires cards, without a roster or persona
+        // transition. A later unlock does not make the queue grow back.
+        pending.retain(|&notice|
+            super::friend_presence_card_current(Some(7), &state, &feed, notice, true));
+        assert!(pending.is_empty());
+
+        assert!(receive(&mut state, &mut feed, persona(Offline, None, 51)).is_empty());
+        let suppressed = receive(&mut state, &mut feed, persona(Online, Some(11), 51));
+        assert_eq!(suppressed.len(), 2, "identity and event tracking continue under cover");
+        assert!(suppressed.iter().all(|&notice| dispatch(&policy, true, notice).is_empty()));
+        assert!(receive(&mut state, &mut feed, persona(Online, Some(11), 51)).is_empty(),
+            "unlock and a duplicate persona cannot replay the covered delivery");
+        assert!(pending.is_empty());
+
+        // No login or roster refresh after unlock: a fresh transition can
+        // still notify, and the category popup/sound preferences stay separate.
+        policy.rules.insert(online, CategoryNotifRule { play_sound: false, ..both });
+        policy.rules.insert(in_game, CategoryNotifRule { show_toast: false, ..both });
+        assert!(receive(&mut state, &mut feed, persona(Offline, None, 52)).is_empty());
+        let fresh = receive(&mut state, &mut feed, persona(Online, Some(12), 52));
+        assert_eq!(fresh.len(), 2);
+        assert!(fresh.iter().all(|&notice|
+            super::friend_presence_card_current(Some(7), &state, &feed, notice, false)));
+        assert!(suppressed.iter().all(|&notice|
+            !super::friend_presence_card_current(Some(7), &state, &feed, notice, false)));
+        for notice in fresh {
+            match notice.kind {
+                FriendPresenceKind::Online => assert_eq!(dispatch(&policy, false, notice), [Popup]),
+                InGame(app) => {
+                    assert_eq!(app, 12);
+                    assert_eq!(dispatch(&policy, false, notice), [Sound]);
+                }
+            }
+        }
+    }
+
+
+    #[test]
     fn w41_friend_delivery_is_live_independent_and_preserves_critical_feedback() {
         use client::{Event, Link};
         use model::{Persona, PersonaState, Relationship};
@@ -4026,10 +4121,10 @@ mod popup_policy_tests {
         // without another persona event. Both queued categories retire.
         assert!(notices.iter().all(|&notice| feed.keeps_visible(&state, notice)));
         assert!(notices.iter().all(|&notice|
-            !super::friend_presence_card_current(Some(8), &state, &feed, notice)));
+            !super::friend_presence_card_current(Some(8), &state, &feed, notice, false)));
         let mut queued = notices.clone();
         for (owner, remaining) in [(Some(7), 2), (None, 0), (Some(7), 0)] {
-            queued.retain(|&notice| super::friend_presence_card_current(owner, &state, &feed, notice));
+            queued.retain(|&notice| super::friend_presence_card_current(owner, &state, &feed, notice, false));
             assert_eq!(queued.len(), remaining);
         }
 
@@ -8942,7 +9037,8 @@ impl SteamApp {
         let direct_scope = DirectNoticeScope::current(state, room_covered);
         let account_popup_owner = notification_owner(state).filter(|_| state.online() && !room_covered);
         self.toasts.retain(|toast| match toast.kind {
-            ToastKind::FriendPresence(notice) => friend_presence_card_current(owner, state, presence, notice),
+            ToastKind::FriendPresence(notice) =>
+                friend_presence_card_current(owner, state, presence, notice, room_covered),
             ToastKind::DirectChat(scope) => direct_scope == Some(scope),
             ToastKind::GroupChat(notice) => !room_covered && notice.current(state),
             ToastKind::Steam(..) => account_popup_owner.is_some_and(|owner|
@@ -9561,10 +9657,11 @@ impl SteamApp {
             let post_popups = self.refresh_popups();
             if !friend_notices.is_empty() {
                 let playback = self.notification_playback_policy();
+                let covered = self.group_notification_covered();
                 for notice in friend_notices {
                     let kind = ToastKind::FriendPresence(notice);
                     let policy = self.live_event_popup_policy(notification_toast_app(kind), post_popups);
-                    policy.dispatch_notification(kind, playback, |effect| match effect {
+                    policy.dispatch_friend_presence_notification(notice, covered, playback, |effect| match effect {
                         NotificationEffect::Popup => {
                             let (title, body) = friend_presence_toast_text(&self.state, notice);
                             self.push_toast(kind, now, title, body);
