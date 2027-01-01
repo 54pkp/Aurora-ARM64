@@ -1401,6 +1401,127 @@ mod tests {
     }
 
     #[test]
+    fn m46l_reconnect_keeps_live_timing_distinct_from_saved_and_cancelled_timing() {
+        let (kept, record) = keep_720_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-internal-resolution.json");
+        preference::persist_at(&record, &path, || true).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let history = format!("{}: 1280 × 720 @ 120.000 Hz", t!("Last saved"));
+        let ctx = egui::Context::default();
+        let initial = scope();
+        let returned = Scope { visit: initial.visit + 1, ..initial };
+        let draw = |scope, view: &GuardView, passive| {
+            let mut card = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut rows = guarded_rows(view, scope, passive);
+                let key = SavedScope::verified(scope, view, passive);
+                add_saved_note(&mut rows, saved_panel_with(ui.ctx(), key, |deadline, ctx| {
+                    preference::PendingRead::at_path(deadline, ctx, path.clone())
+                }));
+                let Row::Choice { value, note, step, .. } = rows.pop().unwrap() else {
+                    panic!("missing internal Resolution row");
+                };
+                ui.label(&value);
+                ui.label(&note);
+                card = Some((value, note, step.menu));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            card.unwrap()
+        };
+
+        let initial_view = GuardView { access: GuardAccess::Observed, readback: kept.clone() };
+        let deadline = Instant::now() + Duration::from_millis(1_500);
+        let old_menu = loop {
+            let (live, note, menu) = draw(initial, &initial_view, None);
+            assert_eq!(live, "1280 × 720 @ 120.000 Hz");
+            if note.contains(&history) { break menu.unwrap(); }
+            assert!(Instant::now() < deadline, "Keep receipt never shown");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        let mut only_60 = fixture();
+        only_60.generation = kept.generation + 1;
+        only_60.current.as_mut().unwrap().mhz = 60_000;
+        let disconnected = GuardView {
+            access: GuardAccess::Disconnected, readback: Readback::unavailable("synthetic disconnect"),
+        };
+        let passive = PanelMode::guardian(&only_60);
+        let (live, note, menu) = draw(initial, &disconnected, passive);
+        assert_eq!(live, "1920 × 1080 @ 60.000 Hz");
+        assert!(note.contains(t!("Unavailable")) && !note.contains(t!("Last saved")));
+        assert!(menu.is_none());
+
+        let back = GuardView { access: GuardAccess::Observed, readback: only_60.clone() };
+        let (live, note, menu) = draw(returned, &back, passive);
+        assert_eq!(live, "1920 × 1080 @ 60.000 Hz");
+        assert!(!note.contains(t!("Last saved")), "old visit cannot supply history");
+        let menu = menu.unwrap();
+        assert_eq!(menu.selected, None);
+        assert_eq!(menu.entries.len(), 2);
+        assert!(menu.entries.iter().all(|(_, v)| v.ends_with("1920 × 1080 @ 60.000 Hz")));
+        assert!(menu.entries.iter().all(|(k, _)| old_menu.entries.iter().all(|(old, _)| k != old)));
+
+        let deadline = Instant::now() + Duration::from_millis(1_500);
+        loop {
+            let (live, note, menu) = draw(returned, &back, passive);
+            assert_eq!(live, "1920 × 1080 @ 60.000 Hz");
+            assert_eq!(menu.unwrap().selected, None);
+            if note.contains(&history) { break; }
+            assert!(Instant::now() < deadline, "history never returned after reconnect");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // A later list exposes 720p again, but at 60 Hz. Simulated review
+        // outcomes may not replace the previous 120 Hz Keep receipt.
+        let original = only_60.current.unwrap();
+        let target = Mode { width: 720, height: 1280, ..original };
+        let choice = ModeChoice::Override(target.into());
+        let review = ReviewUi {
+            scope: returned, generation: only_60.generation + 1, ticket: 31,
+            choice, identity: only_60.identity.unwrap(), original, target, rotation: "90",
+            last_frame: 10, preview_frame: Some(10), keep_at: Instant::now(), decision: None,
+        };
+        let mut trial = Readback {
+            generation: review.generation, ticket: Some(review.ticket), current: Some(target),
+            phase: Phase::Preview, remaining_ms: 2_000, ..only_60
+        };
+        trial.resolutions.push(target.into());
+        assert!(review.deliberate(Some(returned), &trial, 11));
+        assert!(matches!(&preview_rows(&trial, review)[0], Row::Choice { note, value, .. }
+            if note.contains(t!("Preview: not saved yet")) && value == "1280 × 720 @ 60.000 Hz"));
+        assert!(terminal_review(&trial, &review, Some(returned)).is_none());
+
+        let cancelled = ReviewUi { decision: Some(false), ..review };
+        let restored = Readback { phase: Phase::Reverted, remaining_ms: 0, current: Some(original),
+            detail: "Internal mode cancelled".into(), ..trial.clone() };
+        assert_eq!(terminal_review(&restored, &cancelled, Some(returned)),
+            Some(TerminalReview::Reverted(RevertReason::Cancelled)));
+        let failed = Readback { phase: Phase::Failed, ..restored };
+        assert_eq!(terminal_review(&failed, &review, Some(returned)), Some(TerminalReview::Failed));
+        let exact = Readback { phase: Phase::Confirmed, remaining_ms: 0, generation: review.generation + 1,
+            choice: Some(choice), ..trial };
+        let keep = ReviewUi { decision: Some(true), ..review };
+        assert!(matches!(terminal_review(&exact, &keep, Some(returned)), Some(TerminalReview::Save(_))));
+        assert_eq!(terminal_review(&exact, &cancelled, Some(returned)), Some(TerminalReview::Unverified));
+        let wrong_hz = Readback { current: kept.current, ..exact };
+        assert_eq!(terminal_review(&wrong_hz, &keep, Some(returned)), Some(TerminalReview::Unverified));
+
+        let next_visit = Scope { visit: returned.visit + 1, ..returned };
+        let (live, note, _) = draw(next_visit, &back, passive);
+        assert_eq!(live, "1920 × 1080 @ 60.000 Hz");
+        assert!(!note.contains(t!("Last saved")));
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        // Drain the final bounded reader so its process-wide single-read gate
+        // is not held at the next offline history test.
+        let deadline = Instant::now() + Duration::from_millis(1_500);
+        while !draw(next_visit, &back, passive).1.contains(&history) {
+            assert!(Instant::now() < deadline, "history never returned on the next visit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn internal_mode_review_feedback_tracks_guardian_phase() {
         let (mut s, mut r) = resolution_review_fixture();
         s.phase = Phase::Applying;

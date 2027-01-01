@@ -312,7 +312,28 @@ impl ReplyReadingAnchor {
         self, rows: &[FriendThreadComment], geometry: &status_thread::CommentGeometry<'_>,
         scroll: &mut Scroller, scale: f32,
     ) -> Option<(f32, Id)> {
-        if !self.matches(rows) || !scroll.pos.is_finite() { return None; }
+        if !scroll.pos.is_finite() { return None; }
+        if !self.matches(rows) {
+            // Only a genuinely missing comment can use a passive neighbor.
+            // An ambiguous or reused identity still fails closed.
+            if rows.iter().any(|row| row.id == self.comment) { return None; }
+            let clip = geometry.bounds;
+            if !clip.is_finite() || !clip.is_positive() || !scale.is_finite() || scale <= 0.0 {
+                return None;
+            }
+            let gap = self.gap * scale;
+            if !gap.is_finite() { return None; }
+            let y = clip.top() + gap.clamp(0.0, clip.height());
+            let focus = geometry.rows()?
+                .filter_map(|(id, rect)| {
+                    let visible = rect.intersect(clip);
+                    if id == 0 || !rect.is_finite() || !visible.is_positive() { return None; }
+                    let stop = geometry.visible_reading_stop(id, 0.0, None)?;
+                    Some(((y - y.clamp(visible.top(), visible.bottom())).abs(), stop))
+                })
+                .min_by(|(a, _), (b, _)| a.total_cmp(b))?.1;
+            return Some((0.0, focus));
+        }
         let (_, row) = geometry.rows()?.find(|(comment, _)| *comment == self.comment)?;
         let clip = geometry.bounds;
         let delta = self.delta(row.top(), row.height(), clip.top(), clip.height(), scale)?;
@@ -1745,6 +1766,93 @@ mod tests {
                 assert_eq!(bp.scroller("page").pos, unchanged);
                 assert_eq!(bp.focus.current, Some(actions.focus(scope)));
             }
+        }
+    }
+
+
+    #[test]
+    fn w53_home_reply_return_uses_nearest_painted_comment_when_original_is_removed() {
+        use egui::{RawInput, Rect, pos2, vec2};
+
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(290.0, 340.0));
+            let scope = Id::new(("m46l-home-reply-fallback", scale.to_bits()));
+            let mut bp = BigPicture::default();
+            let rows = [comment(30), comment(40), comment(50)];
+            let mut observed = None;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, false);
+                status_thread::draw_home_reply_return_rows_for_test(
+                    &mut bp, ui, scope, 1, &rows, view, scale, 60.0 * scale,
+                    |_, _, geometry| {
+                        let (_, target) = geometry.rows().unwrap().find(|(id, _)| *id == 40).unwrap();
+                        let anchor = ReplyReadingAnchor {
+                            comment: 20, author: 7,
+                            gap: (target.center().y - view.top()) / scale,
+                            preferred: scope.with((20u64, 0i32)),
+                        };
+                        let mut scroll = Scroller::default();
+                        scroll.pos = 88.0;
+                        scroll.target = 112.0;
+                        let restored = anchor.restore(&rows, geometry, &mut scroll, scale);
+                        let expected = geometry.visible_reading_stop(40, 0.0, None).unwrap();
+                        observed = Some((restored, expected, scroll.pos, scroll.target));
+                        0.0
+                    },
+                );
+            });
+            textures.finish(&mut out);
+            let (restored, expected, pos, target) = observed.unwrap();
+            assert_eq!(restored, Some((0.0, expected)));
+            assert_eq!((pos, target), (88.0, 112.0));
+        }
+    }
+
+
+    #[test]
+    fn w53_home_reply_return_keeps_exact_identity_and_rejects_unproved_fallback() {
+        use egui::{RawInput, Rect, pos2, vec2};
+
+        for (case, rows, top, expected) in [
+            ("exact", vec![FriendThreadComment { author: 7, ..comment(20) }, comment(40)], 60.0, Some(20)),
+            ("reused", vec![FriendThreadComment { author: 8, ..comment(20) }, comment(40)], 60.0, None),
+            ("duplicate-original", vec![FriendThreadComment { author: 7, ..comment(20) }, comment(20), comment(40)], 60.0, None),
+            ("unproved-neighbor", vec![comment(0), comment(40), comment(40)], 60.0, None),
+            ("empty", Vec::new(), 60.0, None),
+            ("offscreen", vec![comment(40)], 500.0, None),
+        ] {
+            let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(290.0, 340.0));
+            let scope = Id::new(("m46l-home-fail-closed", case));
+            let mut bp = BigPicture::default();
+            let mut observed = None;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, false);
+                status_thread::draw_home_reply_return_rows_for_test(
+                    &mut bp, ui, scope, 1, &rows, view, 1.0, top,
+                    |_, _, geometry| {
+                        let anchor = ReplyReadingAnchor {
+                            comment: 20, author: 7, gap: 60.0, preferred: scope.with((20u64, 0i32)),
+                        };
+                        let mut scroll = Scroller::default();
+                        let actual = anchor.restore(&rows, geometry, &mut scroll, 1.0);
+                        let expected = expected.map(|id| geometry.visible_reading_stop(id, 0.0, None).unwrap());
+                        observed = Some((actual, expected, scroll.pos, scroll.target));
+                        0.0
+                    },
+                );
+            });
+            textures.finish(&mut out);
+            let (actual, expected, pos, target) = observed.unwrap();
+            assert_eq!(actual, expected.map(|id| (0.0, id)), "{case}");
+            assert_eq!((pos, target), (0.0, 0.0), "{case}");
         }
     }
 

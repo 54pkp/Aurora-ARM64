@@ -709,6 +709,88 @@ pub(crate) fn begin_focus(ui: &Ui, focus: &mut Focus, input: RailInput<'_>) -> R
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn m46l_compact_launchers_physical_help_decky_seam_resolves_to_painted_band() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, pos2, vec2};
+        use super::super::panel_paint::{DEFAULT_RAIL_TABS_7, QamPalette, paint_qam_rail_tab};
+
+        let ppp = 1.42_f32;
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(960.0 / ppp, 372.0 / ppp));
+        let body = egui::Rect::from_min_max(pos2(0.0, 60.0 / ppp), pos2(screen.right(), 312.0 / ppp));
+        let (layout, scale) = LauncherQamFrame {
+            full: screen, body, picture_scale: 1.5 / ppp, auto_view: false,
+        }.layout(ppp, 100, false, 1.0);
+        let tabs = DEFAULT_RAIL_TABS_7.map(|icon| egui::Id::unique(("m46l", icon as u8)));
+        let help = tabs[5];
+        let decky = tabs[6];
+        let slots = compute_calibrated_rail_slots(layout.rail_rect, &tabs, scale);
+        let point = pos2(layout.rail_rect.center().x, 276.0 / ppp);
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        focus.current = Some(decky);
+        let mut rail = RailPresentation::default();
+        let scope = egui::Id::unique("m46l:launcher");
+        let mut time = 0.0;
+        let mut frame = |input: Vec<Event>, shown, confirm| {
+            time += 0.1;
+            let mut active = Vec::new();
+            let mut hit = None;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), focused: true, events: input,
+                ..Default::default()
+            };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let clip = layout.visible_panel().intersect(ui.clip_rect());
+                let (ready, _) = rail.observe(scope, 1, ui.ctx().cumulative_frame_nr(), clip, slots.clone(), true);
+                focus.begin_drawer(ui, None, confirm, |_| false, false);
+                if !ready {
+                    focus.retire_drawer_pointer_for_repaint();
+                    focus.take_press();
+                }
+                let painter = ui.painter().with_clip_rect(clip);
+                for (slot, icon) in slots.iter().zip(DEFAULT_RAIL_TABS_7) {
+                    let (item, complete) = register_rail_slot(ui, &mut focus, slot.tab, slot.rect, clip, painter.clip_rect(), true);
+                    assert!(complete);
+                    if item.activated { active.push(slot.tab); }
+                    if slot.tab == shown { hit = item.response.as_ref().map(|response| response.interact_rect); }
+                    paint_qam_rail_tab(&painter, slot.rect, icon, slot.tab == shown, false, false, 0, scale);
+                }
+                focus.end(&[shown], shown);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let painted = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == QamPalette::RAIL_TAB_UNFOCUSED_BG => Some((r.rect, shape.clip_rect)),
+                _ => None,
+            });
+            (active, hit, painted)
+        };
+        let edge = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let move_down = |pos| vec![Event::PointerMoved(pos), edge(pos, true)];
+        let _ = frame(vec![], help, false);
+        let (_, hit, ink) = frame(move_down(point), help, false);
+        assert_eq!(hit, Some(slots[5].rect));
+        assert_eq!(ink, Some((slots[5].rect, slots[5].rect)));
+        assert_eq!(frame(vec![edge(point, false)], help, false).0, vec![help],
+            "a legal integral screen-pixel tap on the upper side of the painted seam is not dead");
+        assert_eq!(slots[5].rect.bottom(), slots[6].rect.top());
+        // A genuine cross-seam contact can neither reopen Help nor retarget Decky.
+        let help_near_seam = pos2(point.x, slots[5].rect.bottom() - 0.25);
+        let decky_near_seam = pos2(point.x, slots[6].rect.top() + 0.25);
+        let _ = frame(move_down(help_near_seam), help, false);
+        assert!(frame(vec![Event::PointerMoved(decky_near_seam), edge(decky_near_seam, false)], help, false).0.is_empty());
+        // Fresh controller focus and a fresh tap can still reach the actual tail.
+        let decky_center = slots[6].rect.center();
+        let _ = frame(move_down(decky_center), decky, false);
+        let (actions, hit, ink) = frame(vec![edge(decky_center, false)], decky, false);
+        assert_eq!(actions, vec![decky]);
+        assert_eq!(hit, Some(slots[6].rect));
+        assert_eq!(ink, Some((slots[6].rect, slots[6].rect)));
+        assert_eq!(frame(vec![], decky, true).0, vec![decky]);
+    }
     use egui::{Pos2, vec2};
 
     use super::*;

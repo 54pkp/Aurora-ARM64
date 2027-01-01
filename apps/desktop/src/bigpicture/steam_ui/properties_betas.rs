@@ -674,6 +674,101 @@
         }
     }
 
+
+    #[cfg(test)]
+    fn w53_m46l_beta_refresh_exit_and_same_name_game_return() {
+        let synthetic = |app_id, build_id, manifest_id| model::OwnedApp {
+            app_id,
+            branches: vec![model::Branch {
+                name: "preview".into(), description: "Synthetic catalog entry".into(),
+                build_id, updated: 101, ..Default::default()
+            }],
+            depots: vec![model::DepotInfo {
+                id: 1, manifests: vec![("preview".into(), manifest_id, 1000)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let a = synthetic(701, 123, 8001);
+        let b = synthetic(702, 123, 8001);
+        let b_refreshed = synthetic(702, 124, 8002);
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let now = Instant::now();
+        let rail = GamePropertiesTab::Betas.id();
+        let rect = Rect::from_min_size(pos2(35.0, 35.0), vec2(210.0, 54.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(340.0, 220.0));
+        let cursor = rect.center();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: cursor, button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE,
+        };
+
+        // Same label, build and coordinates across games do not share a row
+        // or its catalog proof. All row input below uses the real guard.
+        let a_id = beta_branch_id(a.app_id, "preview");
+        let b_id = beta_branch_id(b.app_id, "preview");
+        assert_ne!(a_id, b_id);
+        let test_scope = Id::new("m46l-same-name-synthetic");
+        assert!(public_beta_pick_signature(&a, b.app_id, "preview", test_scope, "public").is_none());
+        assert_ne!(
+            public_beta_pick_signature(&b, b.app_id, "preview", test_scope, "public"),
+            public_beta_pick_signature(&b_refreshed, b.app_id, "preview", test_scope, "public"),
+        );
+
+        // A stale press from A is released over B. A fresh press over B is
+        // then invalidated by a refresh keeping that row's name and position.
+        // Only the subsequent complete B gesture can yield an actionable edge.
+        // Its synthetic failure note stays put until the reviewed branch exits,
+        // and a later A visit cannot retrieve or adopt the old result.
+        let mut advances = 0;
+        let mut focus = Focus::default();
+        let viewport = ctx.viewport_id();
+        for (tick, (app, visit, row_present, events, advances_now, show_note)) in [
+            (&a, 1_u64, true, vec![egui::Event::PointerMoved(cursor)], false, false),
+            (&a, 1, true, vec![pointer(true)], false, false),
+            (&b, 2, true, vec![pointer(false)], false, false),
+            (&b, 2, true, vec![], false, false),
+            (&b, 2, true, vec![pointer(true)], false, false),
+            (&b_refreshed, 2, true, vec![pointer(false)], false, false),
+            (&b_refreshed, 2, true, vec![], false, false),
+            (&b_refreshed, 2, true, vec![pointer(true)], false, false),
+            (&b_refreshed, 2, true, vec![pointer(false)], true, true),
+            (&b_refreshed, 2, true, vec![], false, true),
+            (&b_refreshed, 2, false, vec![], false, false),
+            (&b_refreshed, 2, true, vec![], false, false),
+            (&a, 3, true, vec![], false, false),
+        ].into_iter().enumerate() {
+            let id = beta_branch_id(app.app_id, "preview");
+            let scope = test_scope.with((app.app_id, visit));
+            let key = Id::new(("w18-public-beta-review", viewport, app.app_id))
+                .with("preference-unavailable");
+            let signature = row_present.then(|| {
+                public_beta_pick_signature(app, app.app_id, "preview", scope, "public").unwrap()
+            });
+            let mut observed = (false, false);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, false);
+                focus.current = Some(rail);
+                let accepted = beta_guarded_public_row(ui, &mut focus, id, rect, screen, signature,
+                    |ui, focus| focus.item(ui, id, rect, screen, Place::Page).activated);
+                if let Some(selection) = signature.filter(|_| accepted) {
+                    beta_choice_failure_outcome(ui.ctx(), key, false, "preview".into(), selection, now);
+                }
+                let feedback = beta_current_choice_failure(ui.ctx(), key, now, |name| {
+                    (name == "preview").then_some(signature).flatten()
+                });
+                observed = (accepted, feedback.is_some());
+            });
+            textures.finish(&mut out);
+            assert_eq!(observed, (advances_now, show_note), "Betas scope/frame {tick}");
+            advances += usize::from(observed.0);
+        }
+        assert_eq!(advances, 1);
+    }
+
     #[derive(Clone)]
     struct BetaChoiceRows {
         visit:BetaChoiceVisit,
@@ -2998,6 +3093,7 @@
             w52_beta_manual_scale_footer_reflow();
             w53_public_beta_choice_failure_is_pinned_and_does_not_clear_review();
             w53_public_beta_choice_failure_retires_without_revival();
+            w53_m46l_beta_refresh_exit_and_same_name_game_return();
             w52_m26a_beta_review_requires_a_continuously_presented_current_surface();
             w52_m24c_beta_current_subscription_reflow_keeps_same_branch_visible();
             w52_m24f_beta_readback_retires_unbound_same_app();

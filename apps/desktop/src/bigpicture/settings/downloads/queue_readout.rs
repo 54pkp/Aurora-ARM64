@@ -972,7 +972,11 @@ fn project_with_cancelled_history(
     let unresolved = snapshot_conflict || state.downloads.iter().any(|(&id, d)| {
         id == 0 || id != d.app_id || !visible.contains(&id)
             || (d.error.is_some() && d.phase != Phase::Failed)
-    }) || state.download_queue.contains(&0) || held.contains_key(&0);
+    }) || held.contains_key(&0) || state.download_queue.iter().any(|id| {
+        // An unpublished raw AppID is not a row, but its absence prevents
+        // a complete preview count. Keep the identity hidden until admitted.
+        *id == 0 || !visible.contains(id)
+    });
     let status = if mode == SnapshotMode::CatalogPending {
             if unresolved { format!("{} · {}", t!("Loading…"), t!("Unknown")) }
             else { t!("Loading…").to_owned() }
@@ -2526,6 +2530,43 @@ mod tests {
             assert_eq!(state.download_queue, queue);
             assert_eq!(held.get(&42), Some(&HoldTag::Paused));
         }
+    }
+
+
+    #[test]
+    fn m46l_unpublished_orphan_queue_blocks_false_complete_preview() {
+        use crate::builtin::downloads::NativeQueueFrame;
+        let mut state = session();
+        state.launch_epoch = 11;
+        state.link = client::Link::Offline;
+        let held = fold_holds((1..=9).map(|id| (id, HoldTag::Waiting)));
+        let mut frame = NativeQueueFrame { worker: None, current: None, upcoming: vec![],
+            queue_published: false, catalog_ready: false, last_result: None };
+        // A same-owner reconnect can leave an AppID in raw State before
+        // owner-scoped queue publication; it has no status or held row.
+        state.apply(&client::Event::DownloadQueue(vec![42]));
+        let render = |state: &client::State, frame: &NativeQueueFrame| read_snapshot(
+            state, true, Some(frame), None, || held.clone(),
+            |_| panic!("no worker"), |_| panic!("no live rate"), |_| panic!("no sample"),
+        );
+        let rows = render(&state, &frame);
+        let values = read(&rows);
+        assert_eq!(values[0].1, format!("{} · {}", t!("Offline"), t!("Unknown")));
+        assert_eq!(values.len(), 9);
+        assert!(values[1..].iter().all(|(label, _)| *label != "#42"));
+
+        // The next scoped publication can establish both the row and its
+        // denominator. Recovery need not hide or relabel already known holds.
+        state.link = client::Link::Online;
+        frame.catalog_ready = true;
+        frame.queue_published = true;
+        frame.upcoming = vec![42];
+        let rows = render(&state, &frame);
+        let values = read(&rows);
+        assert_eq!(values[0].1, format!("{} · 9/10", t!("Read-only")));
+        assert_eq!(values[1], ("#42", t!("Queued")));
+        assert_eq!(values[2].1, HoldTag::Waiting.label());
+        assert_eq!(state.download_queue, vec![42]);
     }
 
     #[test]

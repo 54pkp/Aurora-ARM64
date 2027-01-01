@@ -451,11 +451,16 @@ pub fn compute_rail_slots(rail_rect: Rect, tab_count: usize, scale: f32) -> Vec<
     let slot_h = (RAIL_TAB_HEIGHT_CSS * s).min(usable_h / tab_count as f32);
     let total_h = slot_h * tab_count as f32;
     let start_y = (rail_rect.center().y - total_h * 0.5).max(rail_rect.top());
+    // Both bands must use the same computation at their shared edge. In a
+    // compact fractional-DPR viewport, adding the pitch to the previous edge
+    // can leave a representable pointer coordinate between the painted bands.
+    let edge = |i| (start_y + i as f32 * slot_h).min(rail_rect.bottom());
     (0..tab_count)
         .map(|i| {
-            let y0 = start_y + i as f32 * slot_h;
-            let y1 = (y0 + slot_h).min(rail_rect.bottom());
-            Rect::from_min_max(pos2(rail_rect.left(), y0), pos2(rail_rect.right(), y1))
+            Rect::from_min_max(
+                pos2(rail_rect.left(), edge(i)),
+                pos2(rail_rect.right(), edge(i + 1)),
+            )
         })
         .collect()
 }
@@ -4029,6 +4034,41 @@ fn paint_performance_body(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn m46l_rail_bands_tile_exactly_for_both_shells_and_all_tab_counts() {
+        for dpr in [1.0_f32, 1.42, 1.50] {
+            for (width, height) in [(1920.0, 1080.0), (960.0, 372.0), (540.0, 300.0)] {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(width / dpr, height / dpr));
+                for text_zoom in [100, 142, 150] {
+                    let scale = qam_calibrated_scale(screen, 1.5 / dpr, dpr, text_zoom, false);
+                    for game in [false, true] {
+                        let shell = compute_steam_qam_layout_for_output(
+                            screen, 60.0 / dpr, 60.0 / dpr, scale, 1.0, game, dpr,
+                        );
+                        let (panel, rail) = if game && width == 1920.0 {
+                            (660.0 / dpr, 90.0 / dpr)
+                        } else {
+                            qam_horizontal_widths(screen.width(), scale, QamWidthProfile::Standard)
+                        };
+                        assert!((shell.panel_rect.width() - panel).abs() < 0.001);
+                        assert!((shell.rail_rect.width() - rail).abs() < 0.001);
+                        assert!(shell.viewport.bottom() < shell.bounds.bottom());
+                        for count in [6, 7, 8] {
+                            let slots = compute_rail_slots(shell.rail_rect, count, scale);
+                            assert_eq!(slots.len(), count);
+                            let visible = shell.panel_rect.intersect(shell.bounds);
+                            assert!(slots.iter().all(|r| r.is_positive() && visible.contains_rect(*r)));
+                            for pair in slots.windows(2) {
+                                assert_eq!(pair[0].bottom(), pair[1].top(),
+                                    "a physical boundary must not split: game={game} dpr={dpr} width={width} height={height} text={text_zoom} tabs={count}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     use super::*;
 
     fn golden_quick_settings<'a>(extra: &'a [QamExtraRow<'a>]) -> QamOverlayState<'a> {

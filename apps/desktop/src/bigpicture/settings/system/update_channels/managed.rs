@@ -583,6 +583,100 @@ mod tests {
     }
 
     #[test]
+    fn m46l_os_update_rows_distinguish_refused_offline_and_retired_success_from_no_report() {
+        use super::super::{
+            os_lookup_note, os_update_rows, no_verified_candidate, Row, Shared,
+            OS_CHECK_ROW, OS_REVIEW_ROW,
+        };
+
+        let target = Target::Os;
+        let mut reads = Readbacks::default();
+        let mut port = FakePort::default();
+        port.contacts[1] = Contact::Unavailable(Lookup::ManualArchive);
+        let shared = Shared::default();
+        let start = Instant::now();
+        let rows_at = |reads: &Readbacks, now| {
+            os_update_rows(&shared, now, reads.status(target), 1, reads.lookup(target),
+                reads.lanes[target.index()].can_recheck(false))
+        };
+        let assert_result = |rows: &[Row], verdict: &str, retry_label: Option<&str>| {
+            assert_eq!(rows.len(), 2);
+            match retry_label {
+                Some(expected) => assert!(matches!(&rows[0],
+                    Row::Button { key, label, .. } if key == OS_CHECK_ROW && label == expected)),
+                None => assert!(matches!(&rows[0], Row::Info { .. })),
+            }
+            assert!(matches!(&rows[1], Row::Info { value, .. } if value == verdict));
+        };
+
+        // Begin with a real projected candidate; this catches stale actions
+        // as well as stale verdict text. Never invoke the projected action.
+        reads.drive(&mut port, start);
+        let first = port.reads.last().unwrap().clone();
+        reply(&mut port, &first, status(&first, 10, start));
+        reads.drive(&mut port, start);
+        let initial_rows = rows_at(&reads, start);
+        assert!(matches!(&initial_rows[0], Row::Button { key, .. } if key == OS_REVIEW_ROW));
+        assert!(matches!(&initial_rows[1], Row::Info { value, .. } if value == "1.2.3"));
+
+        let refresh = start + REFRESH;
+        reads.drive(&mut port, refresh);
+        let denied = port.reads.last().unwrap().clone();
+        assert_result(&rows_at(&reads, refresh), os_lookup_note(Lookup::Checking), None);
+        port.replies[0].push_back(Readback::Denied { ticket: denied.clone() });
+        reads.drive(&mut port, refresh);
+        assert!(reads.status(target).is_none());
+        assert_result(&rows_at(&reads, refresh), os_lookup_note(Lookup::Refused), Some(super::super::t!("Retry")));
+
+        let offline = refresh + Duration::from_millis(1);
+        port.contacts[0] = Contact::Unavailable(Lookup::ProviderGone);
+        // A successful reply delivered late on the retired ticket must not
+        // resurrect the candidate or turn a read error into "no update".
+        let mut delayed = status(&denied, 11, offline);
+        delayed.candidate.value = None;
+        reply(&mut port, &denied, delayed);
+        reads.drive(&mut port, offline);
+        assert!(reads.status(target).is_none());
+        assert_result(&rows_at(&reads, offline), os_lookup_note(Lookup::ProviderGone), Some(super::super::t!("Retry")));
+
+        let online = offline + Duration::from_millis(1);
+        port.contacts[0] = Contact::Bound(first.peer.clone());
+        reads.drive(&mut port, online);
+        let current = port.reads.last().unwrap().clone();
+        assert_ne!(current, denied);
+        assert_result(&rows_at(&reads, online), os_lookup_note(Lookup::Checking), None);
+
+        // Even a reply tagged with the current request cannot make old
+        // observations fresh; a failure isn't a successful empty result.
+        let mut stale = status(&current, 12, online);
+        stale.candidate.value = None;
+        stale.candidate.seen = offline;
+        reply(&mut port, &current, stale);
+        reads.drive(&mut port, online);
+        assert!(reads.status(target).is_none());
+        assert_result(&rows_at(&reads, online), os_lookup_note(Lookup::Invalid), Some(super::super::t!("Retry")));
+
+        let recovered = online + RETRY;
+        reads.drive(&mut port, recovered);
+        let retry = port.reads.last().unwrap().clone();
+        let mut no_candidate = status(&retry, 13, recovered);
+        no_candidate.candidate.value = None;
+        reply(&mut port, &retry, no_candidate);
+        reads.drive(&mut port, recovered);
+        assert_eq!(reads.lookup(target), Lookup::Ready);
+        assert_result(&rows_at(&reads, recovered), no_verified_candidate(), Some(super::super::t!("Check for updates")));
+
+        // Leaving the page retires even a successful read; a late copy
+        // cannot become the new visit's verdict or expose a preview action.
+        reads.clear_visit();
+        let revisit = recovered + Duration::from_millis(1);
+        reply(&mut port, &retry, status(&retry, 14, revisit));
+        reads.drive(&mut port, revisit);
+        assert!(reads.status(target).is_none());
+        assert_result(&rows_at(&reads, revisit), os_lookup_note(Lookup::Checking), None);
+    }
+
+    #[test]
     fn m25d_retagged_past_observations_do_not_satisfy_a_new_ticket() {
         let start = Instant::now();
         let mut port = FakePort::default();

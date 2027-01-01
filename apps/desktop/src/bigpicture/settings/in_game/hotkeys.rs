@@ -689,7 +689,12 @@ fn paint_capture_review(ctx: &egui::Context, scale: f32, stick_scroll: f32,
                     ui.label(format!("{}: {}", t!("Current binding"), saved_binding_label(&view, draft.which)));
                 }
                 let text = value(draft.value.as_ref());
-                let candidate = ui.add_sized(vec2(ui.available_width(), (44.0*scale).max(36.0)),
+                // The widget rect snaps to physical pixels, but the scroll body can
+                // end between pixels. Size it inward so the review fence can check
+                // exact containment without treating genuinely clipped text as visible.
+                let pixel = 1.0 / ui.ctx().pixels_per_point();
+                let candidate_width = (ui.available_width().min(width) - pixel).max(0.0);
+                let candidate = ui.add_sized(vec2(candidate_width, (44.0*scale).max(36.0)),
                     egui::Label::new(egui::RichText::new(text).size(20.0*scale).strong()).wrap());
                 // The root modal owns pad A (not lower-page navigation). If
                 // the candidate is clipped, A/bare Enter may only reveal
@@ -1645,6 +1650,75 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m46l_fractional_scale_confirms_a_fully_reviewed_shortcut() {
+        use egui::{Context, Event, Key, Modifiers, RawInput};
+
+        let key = |key, pressed, modifiers| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            let ctx = Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let initial = menu_chords::MenuChords::default();
+            let mut draft = Draft::new(synthetic_draft().scope, Which::Guide, initial.clone(), 0);
+            let view = MenuChordView { pair: initial.clone(), pending: false, failed: false };
+            let mut fence = ConfirmationFence::default();
+            let mut observed = None;
+            let mut accepted = None;
+            for events in [
+                vec![],
+                vec![Event::ModifiersChanged(Modifiers::SHIFT), key(Key::K, true, Modifiers::SHIFT)],
+                vec![Event::ModifiersChanged(Modifiers::NONE), key(Key::K, false, Modifiers::NONE)],
+                vec![],
+                vec![key(Key::Enter, true, Modifiers::NONE)],
+            ] {
+                let mut out = ctx.run_ui(RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    let ctx = ui.ctx();
+                    if ctx.current_pass_index() != 0 || ctx.will_discard() {
+                        return;
+                    }
+                    let (keys, edge, waiting, _) = capture_edge(ctx, &mut draft);
+                    let shown = ConfirmationView::from_draft(&draft);
+                    let stable = fence.observe_capture(
+                        ctx.cumulative_frame_nr(), shown.clone(), false, keys, false,
+                    );
+                    let panel = paint_capture_review(
+                        ctx, 1.42, 0.0, &draft, &view, &shown, true, waiting, stable,
+                        keys, edge, false, fence.review.shown.is_none(),
+                    );
+                    let visible = review_admission(
+                        &mut fence.review, ctx, &panel, false, edge, keys, waiting,
+                    );
+                    if edge == DraftEdge::Confirm {
+                        observed = Some(panel.inner.geometry);
+                    }
+                    if let Some(pair) = shown.confirmed(
+                        &draft, stable && visible, false,
+                        confirm_intent(edge, panel.inner.confirm, keys, false),
+                    ) {
+                        assert!(accepted.replace(pair).is_none());
+                    }
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+            }
+            let geometry = observed.expect("fresh Enter reaches the modal");
+            assert_eq!(geometry.pixels_per_point, ppp);
+            assert!(geometry.full(), "fractional layout clipped the candidate at {ppp}: {geometry:?}");
+            let saved = accepted.expect("reviewed shortcut can be confirmed");
+            assert_eq!(saved.get(Which::Guide).unwrap().label(), "Shift+K");
+            assert_eq!(saved.get(Which::Quick), initial.get(Which::Quick));
+        }
+    }
+
 
     #[test]
     fn w53_hotkey_capture_requires_visible_candidate_and_confirm_after_reflow() {

@@ -1369,6 +1369,64 @@ fn query_ime_owns_enter(
     owns_enter
 }
 
+// A native compositor can commit one candidate and start the next in the
+// same paint. Only a definite Commit followed by uninterrupted Preedit can
+// supply a new cancellation baseline. Leave mixed editing batches alone.
+fn query_ime_rebase_event(events: &[egui::Event]) -> Option<&egui::ImeEvent> {
+    use egui::{Event, ImeEvent, Key};
+    let mut committed = false;
+    let mut tail = None;
+    for event in events {
+        match event {
+            Event::Ime(ImeEvent::Commit(text)) => {
+                committed = !text.is_empty() && !text.contains(['\n', '\r']);
+                tail = None;
+            }
+            Event::Ime(ime @ ImeEvent::Preedit { text, .. })
+                if committed && !text.is_empty() && !text.contains(['\n', '\r']) =>
+            {
+                tail = Some(ime);
+            }
+            // The existing IME admission has already fenced Enter.
+            Event::Key { key: Key::Enter, .. } | Event::Key { pressed: false, .. } => {}
+            _ => {
+                committed = false;
+                tail = None;
+            }
+        }
+    }
+    tail
+}
+
+fn rebase_query_ime_cancel(
+    state: &mut super::super::chat_drafts::EmoticonSearch,
+    preedit: &egui::ImeEvent,
+    cursor: egui::text::CCursorRange,
+) {
+    let egui::ImeEvent::Preedit { text, .. } = preedit else { return; };
+    let range = cursor.as_sorted_char_range();
+    let byte_at = |index: usize| state.query.char_indices().map(|(byte, _)| byte)
+        .chain(std::iter::once(state.query.len())).nth(index);
+    let Some((start, end)) = byte_at(range.start.0).zip(byte_at(range.end.0)) else { return; };
+    let painted = &state.query[start..end];
+    // TextEdit's painted selection is the newly inserted composition for
+    // this event order. Exact text (or its char-limit-clipped prefix) also
+    // guards against mistaking an ordinary keyboard selection for preedit.
+    if !state.native_preedit_active()
+        || (painted != text && !(state.query.chars().count() == MAX_QUERY_CHARS
+            && text.starts_with(painted)))
+    {
+        return;
+    }
+    let mut committed = state.query.clone();
+    committed.replace_range(start..end, "");
+    let displayed = std::mem::take(&mut state.query);
+    state.cancel_native_preedit();
+    state.query = committed;
+    state.observe_native_ime(preedit);
+    state.query = displayed;
+}
+
 /// A real local text editor for the query plus the existing Steam OSK for
 /// touch/controller. No action here has a ChatTarget or a sending client.
 fn edit_tray_query(
@@ -1405,8 +1463,10 @@ fn edit_tray_query(
     let back_fenced = BigPicture::chat_back_frame(ui.ctx()) || !input_current;
     let ime_cancelled = state.native_cancel_fenced(frame);
     let mut ime_owns_enter = ime_cancelled || state.native_preedit_active() || state.keyboard.composing();
+    let mut next_preedit = None;
     if !back_fenced && !ime_cancelled && ui.ctx().memory(|m| m.has_focus(editor)) {
         ime_owns_enter |= ui.ctx().input_mut(|i| {
+            next_preedit = query_ime_rebase_event(&i.events).cloned();
             let owned = query_ime_owns_enter(state, &i.events);
             if owned {
                 // Preserve the actual IME events for TextEdit, but its
@@ -1447,6 +1507,12 @@ fn edit_tray_query(
 
             if !back_fenced && !ime_cancelled && (opening || (!physical_edit.has_focus() && !close)) {
                 physical_edit.request_focus();
+            }
+            if physical_edit.has_focus() && let Some(preedit) = next_preedit.as_ref()
+                && let Some(cursor) = egui::TextEdit::load_state(ui.ctx(), editor)
+                    .and_then(|state| state.cursor.char_range())
+            {
+                rebase_query_ime_cancel(state, preedit, cursor);
             }
             if physical_edit.changed() {
                 state.keyboard.caret = state.query.chars().count();
@@ -2511,6 +2577,86 @@ mod tests {
         assert!(!search.native_preedit_active());
         assert!(query_ime_owns_enter(&mut search, &[commit, enter.clone()]));
         assert!(!query_ime_owns_enter(&mut search, &[enter]));
+    }
+
+    #[test]
+    fn m46l_query_back_keeps_native_commit_before_same_frame_preedit() {
+        use super::super::super::{ChatTarget, chat_drafts::EmoticonSearch};
+        use egui::{Event, ImeEvent, Key, Modifiers, RawInput};
+        use egui::text::{CCursor, CCursorRange};
+
+        let cap_before = "界".repeat(MAX_QUERY_CHARS - 2);
+        let cap_visible = format!("{cap_before}你h");
+        let cap_kept = format!("{cap_before}你");
+        let full_before = "界".repeat(MAX_QUERY_CHARS - 1);
+        let full_kept = format!("{full_before}你");
+        for (initial, caret, before, commit, after, visible, kept, active) in [
+            ("", 0, "ni", "你", "hao", "你hao", "你", None),
+            ("甲尾", 1, "ni", "你", "👋n", "甲你👋n尾", "甲你尾", Some(1..2)),
+            ("甲不改", 1, "ni", "你", "不改", "甲你不改不改", "甲你不改", None),
+            (cap_before.as_str(), MAX_QUERY_CHARS - 2, "n", "你", "hao",
+                cap_visible.as_str(), cap_kept.as_str(), None),
+            (full_before.as_str(), MAX_QUERY_CHARS - 1, "n", "你", "hao",
+                full_kept.as_str(), full_kept.as_str(), None),
+        ] {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let scope = EmoticonSearch::scope(1, 2, 3, ChatTarget::Group(4, 5), 6, true);
+            let id = scope.with("emoticon-search").with("query");
+            let mut search = EmoticonSearch::default();
+            search.observe(scope, ctx.cumulative_frame_nr(), false);
+            search.query = initial.into();
+            search.begin_edit();
+            let preedit = |text: &str, range| Event::Ime(ImeEvent::Preedit {
+                text: text.into(), active_range_chars: range,
+            });
+            let enter = Event::Key { key: Key::Enter, physical_key: None, pressed: true,
+                repeat: false, modifiers: Modifiers::NONE };
+            for (step, events) in [
+                vec![],
+                vec![preedit(before, None)],
+                vec![enter, Event::Ime(ImeEvent::Commit(commit.into())), preedit(after, active)],
+            ].into_iter().enumerate() {
+                let mut out = ctx.run_ui(RawInput { events, focused: true, ..Default::default() }, |ui| {
+                    search.observe(scope, ui.ctx().cumulative_frame_nr(), false);
+                    if step == 0 {
+                        ui.memory_mut(|m| m.request_focus(id));
+                        let mut edit = egui::text_edit::TextEditState::default();
+                        edit.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(caret))));
+                        edit.store(ui.ctx(), id);
+                    }
+                    let tail = ui.ctx().input_mut(|i| {
+                        let tail = query_ime_rebase_event(&i.events).cloned();
+                        if query_ime_owns_enter(&mut search, &i.events) {
+                            i.events.retain(|event| !matches!(event, Event::Key { key: Key::Enter, .. }));
+                        }
+                        tail
+                    });
+                    let edit = ui.put(Rect::from_min_size(pos2(16.0, 16.0), vec2(250.0, 30.0)),
+                        egui::TextEdit::singleline(&mut search.query).id(id).char_limit(MAX_QUERY_CHARS));
+                    if edit.has_focus() && let Some(tail) = tail.as_ref()
+                        && let Some(cursor) = egui::TextEdit::load_state(ui.ctx(), id)
+                            .and_then(|state| state.cursor.char_range())
+                    {
+                        rebase_query_ime_cancel(&mut search, tail, cursor);
+                    }
+                });
+                textures.finish(&mut out);
+            }
+            assert!(search.editing && search.native_preedit_active());
+            assert_eq!(search.query, visible);
+            // Back uses cancel_native_preedit before it may close the editor.
+            assert!(search.cancel_native_preedit());
+            assert_eq!(search.query, kept);
+            assert!(!search.cancel_native_preedit(), "one composition consumes one Back");
+        }
+
+        // No ordinary selection, bare preedit, or mid-batch editing edge
+        // may be treated as a newly committed cancellation baseline.
+        let commit = Event::Ime(ImeEvent::Commit("你".into()));
+        let preedit = Event::Ime(ImeEvent::Preedit { text: "hao".into(), active_range_chars: None });
+        assert!(query_ime_rebase_event(std::slice::from_ref(&preedit)).is_none());
+        assert!(query_ime_rebase_event(&[commit, Event::Text("x".into()), preedit]).is_none());
     }
 
     #[test]

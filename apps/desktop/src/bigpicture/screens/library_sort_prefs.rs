@@ -619,4 +619,56 @@ mod tests {
         assert_eq!(collection_mode(invalid.collections),CollectionSort::NameAscending);
         for mode in LibrarySortMode::ALL { assert_eq!(steam_mode(Some(steam_code(mode))),mode); }
     }
+
+    #[test]
+    fn m46l_legacy_sort_restore_ignores_invalid_view_and_roundtrips_collection_direction() {
+        use CollectionSort::{NameAscending, NameDescending};
+        use LibrarySortMode::{AddedDate, Playtime, Recent, Size, Title};
+
+        let (owner, other) = (model::account_to_steam_id(1), model::account_to_steam_id(2));
+        let all = steam_view_key(LibraryTab::AllGames, None, owner).unwrap();
+        let favorites = steam_view_key(LibraryTab::Favorites, None, owner).unwrap();
+        let group = CollectionKey::AccountStatic { owner, id: "fixture".into() };
+        let collection = steam_view_key(LibraryTab::Collections, Some(&group), owner).unwrap();
+        let old_disk = serde_json::json!({
+            "bp_library_sort_readback_by_owner": {
+                (owner.to_string()): {"steam": 2}
+            }
+        });
+        let legacy: Prefs = serde_json::from_value(old_disk.clone()).unwrap();
+        for key in [&all, &favorites, &collection] {
+            assert_eq!(legacy.bp_library_view_sort(owner, key), None);
+            assert_eq!(scoped_steam_mode(&legacy, owner, Some(key)), Playtime);
+        }
+        assert_eq!(collection_mode(legacy.bp_library_sort_readback(owner).unwrap().collections), NameAscending);
+        assert_eq!(scoped_steam_mode(&legacy, other, Some(&all)), Title);
+
+        let mut disk = old_disk;
+        disk["bp_library_view_sorts"] = serde_json::json!({
+            (owner.to_string()): {(all.clone()): 3, (favorites.clone()): 255, (collection.clone()): 8},
+            (other.to_string()): {(favorites.clone()): 1}
+        });
+        let mut prefs: Prefs = serde_json::from_value(disk).unwrap();
+        let assert_views = |prefs: &Prefs| {
+            assert_eq!(scoped_steam_mode(prefs, owner, Some(&all)), Size);
+            assert_eq!(prefs.bp_library_view_sort(owner, &favorites), None);
+            assert_eq!(scoped_steam_mode(prefs, owner, Some(&favorites)), Playtime);
+            assert_eq!(scoped_steam_mode(prefs, owner, Some(&collection)), AddedDate);
+            assert_eq!(scoped_steam_mode(prefs, other, Some(&favorites)), Recent);
+            assert_eq!(scoped_steam_mode(prefs, other, Some(&all)), Title);
+            assert!(steam_view_key(LibraryTab::Collections, Some(&group), other).is_none());
+        };
+        assert_views(&prefs);
+        let disk_views = serde_json::to_value(&prefs).unwrap()["bp_library_view_sorts"].clone();
+
+        for direction in [NameDescending, NameAscending] {
+            assert_eq!(persisted_choice(&mut prefs, owner, None, Choice::Collections(direction)), Some(true));
+            prefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+            let saved = prefs.bp_library_sort_readback(owner).unwrap();
+            assert_eq!(collection_mode(saved.collections), direction);
+            assert_eq!(saved.steam, Some(steam_code(Playtime)));
+            assert_eq!(serde_json::to_value(&prefs).unwrap()["bp_library_view_sorts"], disk_views);
+            assert_views(&prefs);
+        }
+    }
 }

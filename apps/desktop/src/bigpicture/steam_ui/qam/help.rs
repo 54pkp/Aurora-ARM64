@@ -477,7 +477,9 @@ fn chord_caption_stop_geometry(
         if bottom <= first.bottom() {
             return None;
         }
-        let top = (origin_y + top).max(rect.top()).max(bottom - budget);
+        // The page budget groups complete lines. A single taller line may
+        // still fit the actual viewport: keep its start in the reveal anchor.
+        let top = (origin_y + top).max(rect.top()).max(bottom - height);
         (bottom > top).then(|| {
             (start, Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), bottom)))
         })
@@ -833,6 +835,39 @@ fn draw_help_sheet(
 mod tests {
     use super::*;
     use egui::Shape;
+
+    #[test]
+    fn m46l_short_help_view_reveals_the_whole_last_controller_caption_line() {
+        use super::super::super::super::focus::Scroller;
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let s = 2.84; // 142% picture, 200% text in the ordinary Help drawer.
+            let caption = covered_stop_review_caption(i18n::Lang::French);
+            let label = help_label(ui.painter(), caption, 118.0, s);
+            assert!(label.rows.len() > 2, "fixture must wrap the last chord caption");
+            let line = label.rows.last().unwrap().rect();
+            let height = line.height() + 3.0;
+            assert!(line.height() > height * 0.7 && line.height() < height);
+            let label_y = 300.0;
+            let row = Rect::from_min_max(pos2(0.0, 220.0),
+                pos2(140.0, label_y + label.size().y + 6.0 * s));
+            let (_, pages) = chord_caption_stop_geometry(row, height, &label, label_y);
+            let (index, tail) = *pages.last().expect("last chord has a read stop");
+            assert_eq!(index, label.rows.len() - 1);
+            assert!(tail.height() <= height);
+            let mut scroll = Scroller::default();
+            scroll.reveal(tail.top(), tail.bottom(), height, 28.0 * s);
+            scroll.clamp(row.bottom(), height);
+            let displayed = line.translate(vec2(0.0, label_y - scroll.target));
+            assert!(
+                displayed.top() >= -0.001 && displayed.bottom() <= height + 0.001,
+                "last caption line {displayed:?} is clipped in 0..{height}, tail {tail:?}"
+            );
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+    }
 
     #[test]
     fn wrapped_keyboard_hint_is_one_stop_until_it_exceeds_the_viewport() {
