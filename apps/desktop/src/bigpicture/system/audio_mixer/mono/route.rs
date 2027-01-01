@@ -92,12 +92,21 @@ struct Graph {
     rows: Vec<Value>,
     authority: Authority,
     default: String,
+    pulse_default: String,
     configured: Option<String>,
 }
 
 impl Graph {
+    #[cfg(test)]
     fn parse(raw: &[u8], pulse: u32, pulse_default: &str) -> Option<Self> {
-        if raw.len() > 4 * 1024 * 1024 || pulse == 0 { return None; }
+        let sample = Self::sample(raw, pulse, pulse_default)?;
+        sample.coherent().then_some(sample)
+    }
+
+    fn sample(raw: &[u8], pulse: u32, pulse_default: &str) -> Option<Self> {
+        if raw.len() > 4 * 1024 * 1024 || pulse == 0 || !valid_name(pulse_default) {
+            return None;
+        }
         let rows: Vec<Value> = serde_json::from_slice(raw).ok()?;
         let core = unique(rows.iter().filter(|r| interface(r,"Core") && id(r) == Some(0)))?;
         let meta = unique(rows.iter().filter(|r| interface(r, "Metadata")
@@ -119,10 +128,13 @@ impl Graph {
             Some(Some(name_of(&v["value"])?))
         };
         let default = get(ROUTE_KEY)??;
-        if default != pulse_default { return None; } // torn graph / Pulse observation
         let configured = get(CONFIGURED_KEY)?;
-        Some(Self { rows, authority, default, configured })
+        // A split read never confirms a route. Keep both observations so a
+        // named foreign endpoint cannot disappear into "no sample".
+        Some(Self { rows, authority, default, pulse_default: pulse_default.to_owned(), configured })
     }
+
+    fn coherent(&self) -> bool { self.default == self.pulse_default }
     // A reused or torn object number/serial is not an identity. Every
     // authority in the resolved path must have this property, not only nodes.
     fn unique_object(&self, object: u32, birth: u64) -> bool {
@@ -410,6 +422,23 @@ pub(crate) enum Readback {
     Revoked,
 }
 
+/// Classify the two independently valid default names before discarding a
+/// split read. A default witness alone never confirms playback links.
+fn admit_default_pair(
+    wire: &str, pulse: &str, inlet: &str, previous: &str, previous_allowed: bool,
+) -> Result<(), Readback> {
+    let expected = |name: &str| name == inlet || (previous_allowed && name == previous);
+    if !expected(wire) || !expected(pulse) {
+        return Err(Readback::Revoked);
+    }
+    if wire != pulse {
+        // Before publishing On, the previous sink and our inlet can
+        // legitimately be observed on opposite sides of the write.
+        return Err(Readback::Unavailable);
+    }
+    Ok(())
+}
+
 /// A later graph can look identical even after this lease has lost the
 /// effective default. Only this lease's successful write may be rolled back,
 /// and an observed revocation (or an expired proof) is irreversible.
@@ -482,7 +511,7 @@ struct Plan {
 }
 impl Plan {
     fn new(graph: &Graph, unique_token: &str) -> Option<Self> {
-        if graph.any_mono() || !valid_name(unique_token) { return None; }
+        if !graph.coherent() || graph.any_mono() || !valid_name(unique_token) { return None; }
         let target = graph.physical(&graph.default)?;
         let group = format!("{PREFIX}{unique_token}");
         Some(Self {
@@ -504,6 +533,18 @@ impl Plan {
     fn same_policy(&self, graph: &Graph) -> bool {
         graph.authority == self.authority && graph.configured == self.configured
     }
+    fn readable_probe<'a>(
+        &self, sample: Option<&'a Graph>, previous_allowed: bool,
+    ) -> Result<&'a Graph, Readback> {
+        let graph = sample.ok_or(Readback::Unavailable)?;
+        if !self.same_policy(graph) || !self.same_target(graph) {
+            return Err(Readback::Revoked);
+        }
+        admit_default_pair(&graph.default, &graph.pulse_default, &self.inlet,
+            &self.target.node.name, previous_allowed)?;
+        Ok(graph)
+    }
+
     fn same_target(&self, graph: &Graph) -> bool {
         graph.physical(&self.target.node.name).as_ref() == Some(&self.target)
             && self.physical_port.as_ref().is_none_or(|port| graph.host_port_matches(&self.target, port.as_deref()))
@@ -550,8 +591,11 @@ impl Plan {
         inlet: Option<&Node>,
         outlet: Option<&Node>,
     ) -> Readback {
-        let Some(graph) = graph else { return Readback::Unavailable };
-        if self.same_policy(graph) && self.same_target(graph) && graph.default == self.inlet {
+        let graph = match self.readable_probe(graph, false) {
+            Ok(graph) => graph,
+            Err(reason) => return reason,
+        };
+        if self.same_target(graph) {
             if let Some((i, o)) = graph.pair(self, pid, &self.target) {
                 if inlet == Some(&i) && outlet == Some(&o) {
                     return graph.playback_readback(&self.target, &i, &o);
@@ -569,9 +613,12 @@ impl Plan {
         outlet: Option<&Node>,
         saw_inlet_default: &mut bool,
     ) -> Readback {
-        let Some(graph) = graph else { return Readback::Unavailable };
+        let graph = match self.readable_probe(graph, !*saw_inlet_default) {
+            Ok(graph) => graph,
+            Err(reason) => return reason,
+        };
         let (Some(inlet), Some(outlet)) = (inlet, outlet) else { return Readback::Revoked };
-        if !self.same_policy(graph) || !self.same_target(graph)
+        if !self.same_target(graph)
             || graph.owned(&self.inlet, "Audio/Sink", &self.group, pid).as_ref() != Some(inlet)
             || graph.owned(&self.outlet, "Stream/Output/Audio", &self.group, pid).as_ref()
                 != Some(outlet)
@@ -601,14 +648,14 @@ impl Plan {
     // A coherent readback can name a new default legitimately. Only the
     // old lease's exact node names matter; never claim the replacement.
     fn release_settled(&self, graph: Option<&Graph>) -> bool {
-        graph.is_some_and(|g| g.default != self.inlet && !g.rows.iter().any(|r| {
+        graph.is_some_and(|g| g.coherent() && g.default != self.inlet && !g.rows.iter().any(|r| {
             interface(r, "Node") && (props(r)["node.name"] == self.inlet
                 || props(r)["node.name"] == self.outlet)
         }))
     }
 
     fn can_restore(&self, graph: &Graph, pid: u32, published: Option<&Node>) -> bool {
-        self.same_policy(graph) && self.same_target(graph) && graph.default == self.inlet
+        graph.coherent() && self.same_policy(graph) && self.same_target(graph) && graph.default == self.inlet
             && graph.owned(&self.inlet,"Audio/Sink",&self.group,pid)
                 .is_some_and(|node| published.is_some_and(|p| *p == node))
     }
@@ -724,7 +771,7 @@ mod runtime {
         let raw = output("/usr/bin/pactl",&["--server".into(),peer.to_owned(),"info".into()],65536,current)?;
         let text = std::str::from_utf8(&raw).ok()?;
         let (pulse, sink, _) = super::super::super::settings_audio_server_info(text)?;
-        Graph::parse(&dump,pulse,sink?)
+        Graph::sample(&dump,pulse,sink?)
     }
     fn set_default(name: &str, current: &impl Fn()->bool) -> bool {
         Plan::route_args(name).is_some_and(|args|
@@ -771,11 +818,14 @@ mod runtime {
             let until = Instant::now() + Duration::from_secs(3);
             let pid = self.child.id();
             while current() && Instant::now() < until && self.alive() {
-                if let Some(graph) = observe(&self.peer, current) {
-                    if !self.plan.same_policy(&graph) || !self.plan.same_target(&graph)
-                        || (graph.default != self.plan.target.node.name && graph.default != self.plan.inlet) {
-                        return false;
-                    }
+                let sample = observe(&self.peer, current);
+                let sample = match self.plan.readable_probe(sample.as_ref(), true) {
+                    Ok(graph) => Some(graph),
+                    Err(Readback::Revoked) => return false,
+                    Err(_) => None,
+                };
+                if let Some(graph) = sample {
+                    if !self.plan.same_target(graph) { return false; }
                     if let Some((inlet,outlet)) = graph.pair(&self.plan,pid,&self.plan.target) {
                         self.inlet = Some(inlet);
                         self.outlet = Some(outlet);
@@ -1415,6 +1465,95 @@ mod tests {
             );
             assert!(!plan.can_restore(observed, 44, Some(&inlet)));
         }
+    }
+
+    #[test]
+    fn w53_m42l_default_pair_requires_current_two_sided_evidence() {
+        let old = "alsa_output.speakers";
+        let inlet = "aurora.accessibility.mono.44-1.in";
+        let bt = "bluez_output.headset";
+        let headset = "alsa_output.headset";
+        for foreign in [bt, headset] {
+            for (wire, pulse) in [(foreign, inlet), (inlet, foreign), (old, foreign), (foreign, old)] {
+                for initial in [true, false] {
+                    assert_eq!(admit_default_pair(wire, pulse, inlet, old, initial), Err(Readback::Revoked));
+                }
+            }
+        }
+        for (wire, pulse) in [(old, inlet), (inlet, old)] {
+            assert_eq!(admit_default_pair(wire, pulse, inlet, old, true), Err(Readback::Unavailable));
+            assert_eq!(admit_default_pair(wire, pulse, inlet, old, false), Err(Readback::Revoked));
+        }
+        assert_eq!(admit_default_pair(old, old, inlet, old, true), Ok(()));
+        assert_eq!(admit_default_pair(old, old, inlet, old, false), Err(Readback::Revoked));
+        assert_eq!(admit_default_pair(inlet, inlet, inlet, old, false), Ok(()));
+    }
+
+    #[test]
+    fn w53_m42l_split_default_revokes_the_old_mono_lease_before_an_equal_return() {
+        let mut rows = graph_rows();
+        let previous = "alsa_output.card.stereo";
+        let plan = Plan::new(&graph(&rows, previous).unwrap(), "split-default").unwrap();
+        create(&mut rows, &plan);
+        let active = graph(&rows, &plan.inlet).unwrap();
+        let (inlet, outlet) = active.pair(&plan, 44, &plan.target).unwrap();
+        let sample = |rows: &[Value], pulse_default: &str| {
+            Graph::sample(&serde_json::to_vec(rows).unwrap(), 7, pulse_default).unwrap()
+        };
+        let foreign = "bluez_output.headset.stereo";
+        let pulse_led = sample(&rows, foreign);
+        let mut wire_rows = rows.clone();
+        wire_rows[2]["metadata"][0]["value"]["name"] = json!(foreign);
+        let wire_led = sample(&wire_rows, &plan.inlet);
+        let propagating = sample(&rows, previous);
+        let activation = |probe: &Graph, saw: &mut bool| {
+            plan.activation_readback(Some(probe), 44, Some(&inlet), Some(&outlet), saw)
+        };
+
+        // Normal propagation uses these two exact endpoints only. A split
+        // initial observation cannot create a new plan or publish On.
+        let mut saw = false;
+        assert_eq!(activation(&propagating, &mut saw), Readback::Unavailable);
+        assert!(!saw && Plan::new(&propagating, "unproven").is_none());
+        assert_eq!(activation(&active, &mut saw), Readback::Confirmed);
+        assert!(saw);
+        assert_eq!(activation(&propagating, &mut saw), Readback::Revoked);
+
+        for split in [&pulse_led, &wire_led] {
+            assert_eq!(activation(split, &mut false), Readback::Revoked);
+            let mut authority = RestoreAuthority::default();
+            authority.published();
+            assert_eq!(
+                authority.observe(plan.readback(Some(split), 44, Some(&inlet), Some(&outlet))),
+                Readback::Revoked,
+            );
+            // The later graph can equal the original receipt bit for bit.
+            // It cannot turn the revoked lease into a rollback write.
+            assert_eq!(plan.readback(Some(&active), 44, Some(&inlet), Some(&outlet)), Readback::Confirmed);
+            authority.published();
+            assert_eq!(authority.release_target(&plan, &active, 44, Some(&inlet), Some(&outlet)), None);
+        }
+
+        let mut healthy = RestoreAuthority::default();
+        healthy.published();
+        assert_eq!(healthy.observe(plan.readback(None, 44, Some(&inlet), Some(&outlet))), Readback::Unavailable);
+        assert_eq!(healthy.release_target(&plan, &active, 44, Some(&inlet), Some(&outlet)), Some(previous));
+
+        // A fresh action on a real local single-channel layout retains a
+        // separate exact physical link, not the departed stereo lease.
+        let mut mono_rows = graph_rows();
+        let mono = "alsa_output.handheld.mono";
+        mono_rows[2]["metadata"][0]["value"]["name"] = json!(mono);
+        mono_rows[2]["metadata"][1]["value"]["name"] = json!(mono);
+        mono_rows[4]["info"]["props"]["node.name"] = json!(mono);
+        mono_rows[4]["info"]["props"]["object.serial"] = json!(550);
+        mono_rows.retain(|r| id(r) != Some(6) && id(r) != Some(7));
+        mono_rows.push(port(6, 5, "MONO", "in"));
+        let fresh = Plan::new(&graph(&mono_rows, mono).unwrap(), "fresh-mono").unwrap();
+        assert_eq!(fresh.target.channels(), vec!["MONO"]);
+        assert_ne!(fresh.inlet, plan.inlet);
+        assert!(!plan.release_settled(Some(&sample(&mono_rows, foreign))));
+        assert!(plan.release_settled(graph(&mono_rows, mono).as_ref()));
     }
 
     #[test]
