@@ -717,7 +717,8 @@ pub(in crate::bigpicture) fn reconcile(bp: &mut BigPicture, app: &crate::app::St
 // No other sender (including Properties or a retry) can create this witness.
 #[cfg(test)]
 pub(in crate::bigpicture) mod detail_discovery_probe {
-    use super::{AppId, Scope};
+    use super::{AppId, Scope, View};
+    use client::compatibility_feedback::TestOpenProof;
     use std::sync::{Arc, Mutex, Weak};
     use tokio::sync::mpsc::{self, UnboundedReceiver, error::TryRecvError};
 
@@ -729,9 +730,15 @@ pub(in crate::bigpicture) mod detail_discovery_probe {
 
     type LiveRead = Read<egui::ViewportId>;
     type Receiver = UnboundedReceiver<client::Command>;
+    struct Witness {
+        read: LiveRead,
+        before: usize,
+        after: usize,
+        proof: Option<TestOpenProof>,
+    }
     struct Tape {
         rx: Receiver,
-        sends: Vec<(LiveRead, usize, usize)>,
+        sends: Vec<Witness>,
         verified: usize,
     }
     fn key() -> egui::Id { egui::Id::new("m39l-detail-first-open") }
@@ -761,11 +768,17 @@ pub(in crate::bigpicture) mod detail_discovery_probe {
         pub fn check(&self, detail: Option<AppId>, expected: Option<LiveRead>) -> Result<(), &'static str> {
             let mut tape = self.tape.lock().unwrap();
             let Tape { rx, sends, verified } = &mut *tape;
-            verify_frame(detail, expected, sends, rx.len(), || match rx.try_recv() {
+            let positions: Vec<_> = sends.iter().map(|w| (w.read, w.before, w.after)).collect();
+            let proof = match sends.as_slice() {
+                [w] => w.proof.as_ref(),
+                _ => None,
+            };
+            verify_frame(detail, expected, &positions, rx.len(), || match rx.try_recv() {
                 Ok(client::Command::LoadAchievements { app_id, .. }) => Entry::Achievements(app_id),
                 Ok(client::Command::LoadFriendsGameplayInfo { app_id }) => Entry::Friends(app_id),
                 Ok(client::Command::LoadAppUserNews { app_id, .. }) => Entry::News(app_id),
-                Ok(client::Command::CompatibilityFeedback(_)) => Entry::Feedback,
+                Ok(command @ client::Command::CompatibilityFeedback(_))
+                    if proof.is_some_and(|p| p.matches(&command)) => Entry::Feedback,
                 Ok(_) => Entry::Other,
                 Err(TryRecvError::Empty) => Entry::Empty,
                 Err(TryRecvError::Disconnected) => Entry::Disconnected,
@@ -781,21 +794,21 @@ pub(in crate::bigpicture) mod detail_discovery_probe {
         }
     }
 
-    pub(super) struct Pending(Arc<Mutex<Tape>>, LiveRead, usize);
-    pub(super) fn before(ctx: &egui::Context, scope: Scope) -> Option<Pending> {
+    pub(super) struct Pending(Arc<Mutex<Tape>>, LiveRead, usize, Option<TestOpenProof>);
+    pub(super) fn before(ctx: &egui::Context, scope: Scope, view: &View) -> Option<Pending> {
         let key = key();
         let tape = ctx.data(|d| d.get_temp::<Weak<Mutex<Tape>>>(key))?.upgrade()?;
         let read = Read { app: scope.app, owner: scope.owner, login: scope.login,
             launch: scope.launch, visit: scope.visit, viewport: scope.viewport,
             frame: ctx.cumulative_frame_nr() };
         let before = tape.lock().unwrap().rx.len();
-        Some(Pending(tape, read, before))
+        Some(Pending(tape, read, before, view.test_open_proof(scope.owner, scope.launch, scope.app)))
     }
     pub(super) fn after(pending: Option<Pending>) {
-        if let Some(Pending(tape, read, before)) = pending {
+        if let Some(Pending(tape, read, before, proof)) = pending {
             let mut tape = tape.lock().unwrap();
             let after = tape.rx.len();
-            tape.sends.push((read, before, after));
+            tape.sends.push(Witness { read, before, after, proof });
         }
     }
 
@@ -822,6 +835,103 @@ pub(in crate::bigpicture) mod detail_discovery_probe {
         }
         if receive() != Entry::Empty { return Err("actor must be connected and empty after the frame"); }
         Ok(())
+    }
+
+    #[test]
+    fn w53_detail_probe_certifies_live_open_not_same_slot_enum() {
+        #[derive(Clone, Copy, Debug)]
+        enum Case { Current, ReorderedReads, OtherLive, OtherRetired, CurrentRetired,
+            MissingProof, NoWitness, OldFrame, OldVisit, OtherViewport, NotFirstPaint }
+
+        #[inline(never)]
+        fn fixture_state() -> Box<client::State> {
+            let mut state = Box::new(client::State::default());
+            state.steam_id = 71;
+            state.launch_epoch = 9;
+            state.phase = client::state::Phase::LoggedIn;
+            state.link = client::Link::Online;
+            state
+        }
+
+        let id = 79011;
+        let state = fixture_state();
+        for case in [Case::Current, Case::ReorderedReads, Case::OtherLive,
+            Case::OtherRetired, Case::CurrentRetired, Case::MissingProof,
+            Case::NoWitness, Case::OldFrame, Case::OldVisit, Case::OtherViewport, Case::NotFirstPaint] {
+            // Same Custom receiver borrowed by the real root matrix. No
+            // actor/Connection, no real credentials or service. This is a
+            // same-slot mutation of exactly one synthetic enqueued command.
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let client = client::Client::from_sender(tx);
+            let probe = Probe::borrow(&mut rx);
+            let ctx = egui::Context::default();
+            probe.attach(&ctx);
+            probe.assert_frame_start();
+
+            let scope = Scope { app: id, owner: 71, login: 3, launch: 9, visit: 17,
+                viewport: ctx.viewport_id() };
+            let read = Read { app: id, owner: 71, login: 3, launch: 9, visit: 17,
+                viewport: ctx.viewport_id(), frame: ctx.cumulative_frame_nr() };
+            let achievements = || client::Command::LoadAchievements { app_id: id, language: "english".into() };
+            let friends = || client::Command::LoadFriendsGameplayInfo { app_id: id };
+            let (mut current, opening) = state.open_compatibility_feedback(id).unwrap();
+            let (mut other, foreign) = state.open_compatibility_feedback(id).unwrap();
+            let opening_copy = opening.clone();
+            assert!(current.test_open_proof(71, 9, id).unwrap().matches(&opening_copy));
+            assert!(other.test_open_proof(71, 9, id).unwrap().matches(&foreign));
+
+            let reordered = matches!(case, Case::ReorderedReads);
+            client.send(if reordered { friends() } else { achievements() });
+            if matches!(case, Case::MissingProof) { current.withdraw(); }
+            let pending = if matches!(case, Case::NoWitness) { None }
+                else { before(&ctx, scope, &current) };
+            if matches!(case, Case::OtherRetired) { other.withdraw(); }
+            let enqueued = if matches!(case, Case::OtherLive | Case::OtherRetired) {
+                // Wrong payload replaces the current command: same outer
+                // enum, same app/login, same certified before/after boundary.
+                foreign
+            } else { opening };
+            client.send(enqueued);
+            after(pending);
+            if matches!(case, Case::CurrentRetired) { current.withdraw(); }
+            client.send(if reordered { achievements() } else { friends() });
+            {
+                let tape = probe.tape.lock().unwrap();
+                assert_eq!(tape.rx.len(), 3);
+                if !matches!(case, Case::NoWitness) {
+                    assert_eq!(tape.sends.len(), 1);
+                    let w = &tape.sends[0];
+                    assert_eq!((w.read, w.before, w.after), (read, 1, 2));
+                }
+            }
+            let expected = match case {
+                Case::OldFrame => Some(Read { frame: read.frame + 1, ..read }),
+                Case::OldVisit => Some(Read { visit: read.visit + 1, ..read }),
+                Case::OtherViewport => Some(Read { viewport: egui::ViewportId::from_hash_of("other-synthetic-view"), ..read }),
+                Case::NotFirstPaint => None,
+                _ => Some(read),
+            };
+            let result = probe.check(Some(id), expected);
+            if matches!(case, Case::Current | Case::ReorderedReads) {
+                assert!(result.is_ok(), "{case:?}: {result:?}");
+                assert_eq!(probe.verified(), 1);
+                probe.assert_frame_start();
+                assert!(current.test_open_proof(71, 9, id).unwrap().matches(&opening_copy),
+                    "proof must not claim the original command (even through a clone)");
+            } else {
+                assert!(result.is_err(), "same-slot negative accepted: {case:?}");
+                assert_eq!(probe.verified(), 0);
+                // A failed frame cannot donate its still-queued read or
+                // witness to a later unrelated frame, even with no expected
+                // Open. No reset/repair after failure.
+                {
+                    let tape = probe.tape.lock().unwrap();
+                    assert!(!tape.sends.is_empty() || !tape.rx.is_empty());
+                }
+                assert!(probe.check(None, None).is_err(), "failed frame residual accepted: {case:?}");
+                assert_eq!(probe.verified(), 0);
+            }
+        }
     }
 
     #[test]
@@ -877,9 +987,9 @@ pub(super) fn prepare(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, app: AppI
         && let Some(scope) = Scope::current(bp, f.app, ui.ctx(), app)
         && let Some((view, command)) = f.app.state.open_compatibility_feedback(app)
     {
-        bp.detail_compat_feedback = Some(DetailVisit::new(scope, view));
         #[cfg(test)]
-        let opening = detail_discovery_probe::before(ui.ctx(), scope);
+        let opening = detail_discovery_probe::before(ui.ctx(), scope, &view);
+        bp.detail_compat_feedback = Some(DetailVisit::new(scope, view));
         f.app.client.send(command);
         #[cfg(test)]
         detail_discovery_probe::after(opening);
