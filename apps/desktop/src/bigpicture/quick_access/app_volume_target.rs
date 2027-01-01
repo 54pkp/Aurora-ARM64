@@ -1978,6 +1978,7 @@ pub(super) struct Gate {
     pointer_owner: bool,
     gain_contact: Option<TrackContact>,
     gain_pointer_pos: Option<egui::Pos2>,
+    mixer_gain_endpoint: MixerGainEndpoint,
     mute_pointer_owner: bool,
     mute_contact: Option<TrackContact>,
     gain_visible: Option<Arc<AtomicBool>>,
@@ -2016,6 +2017,7 @@ impl Gate {
         self.pointer_owner = false;
         self.gain_contact = None;
         self.gain_pointer_pos = None;
+        self.mixer_gain_endpoint = MixerGainEndpoint::default();
     }
 
     fn clear_mute_pointer(&mut self) {
@@ -2646,7 +2648,6 @@ impl Gate {
             || readonly_key.to_owned(),
             Binding::row_key,
         );
-        let binding = presentation.as_ref().filter(|_| usable && rows.active).cloned();
         let current = backend.is_pulse().then(|| stream.observed_pulse_volume()).flatten();
         // A dedicated gain control has no mute authority. Present only the
         // mute bit of the very stream admitted for this frame's gain row;
@@ -2655,7 +2656,8 @@ impl Gate {
         let (window_focused, pressed, down, released, pointer, press_origin) = ctx.input(|i| {
             (
                 i.raw.focused && i.viewport().focused != Some(false)
-                    && i.viewport().minimized != Some(true),
+                    && i.viewport().minimized != Some(true)
+                    && !i.raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))),
                 i.pointer.button_pressed(egui::PointerButton::Primary),
                 i.pointer.primary_down(),
                 i.pointer.button_released(egui::PointerButton::Primary),
@@ -2663,9 +2665,20 @@ impl Gate {
                 i.pointer.press_origin(),
             )
         });
+        // Keep the observed value and logical focus on blur, not the
+        // executable binding. A left/right repeat after focus returns must
+        // not inherit the old window's gesture.
+        let mixer_blurred = show_mute && !window_focused;
+        if mixer_blurred && self.displayed.is_some() {
+            self.fresh_direction_after_gap = true;
+        }
+        let binding = presentation.as_ref()
+            .filter(|_| usable && rows.active && !mixer_blurred)
+            .cloned();
+        let pointer_frame = pressed || down || released;
         // Pointer ownership and controller direction must not be combined.
         // Keep capture possible while this same stream has pending readback.
-        let level_step = if !usable || pressed || down || released
+        let level_step = if !usable || mixer_blurred || pointer_frame
             || (step.delta > 0 && current.is_some_and(|pct| pct > 100))
         {
             Step {
@@ -2694,6 +2707,7 @@ impl Gate {
             let _ = rows.focus.item(rows.ui, qa_id(&key), rect, egui::Rect::NOTHING, rows.place);
         }
         let gain_enabled = gain_present && binding.is_some();
+        let focus_before_gain = (rows.focus.current, rows.focus.by_pointer);
         let proposed = level(
             rows,
             level_step,
@@ -2835,14 +2849,23 @@ impl Gate {
                 (gain_contact, gain_moved, mute_contact, mute_released_ok)
             })
         };
-        let pointer_frame = pressed || down || released;
+        let captured = pointer_frame && gain_continuous && gain_same && in_gain && gain_contact.is_some()
+            && if pressed {
+                gain_response.as_ref().is_some_and(|r| r.is_pointer_button_down_on() || r.clicked())
+            } else {
+                prior_gain_contact == gain_contact && gain_response.is_some()
+            };
+        // A generic full-row slider can assign pointer focus before it
+        // reports that a clamped value was unchanged, even when another
+        // row owned the primary down. Restore the prior focus in that case.
+        if show_mute && (mixer_blurred || (pointer_frame && !captured))
+            && rows.focus.by_pointer
+            && rows.focus.current == Some(qa_id(&key))
+            && rows.focus.current != focus_before_gain.0
+        {
+            (rows.focus.current, rows.focus.by_pointer) = focus_before_gain;
+        }
         let gesture = if pointer_frame {
-            let captured = gain_continuous && gain_same && in_gain && gain_contact.is_some()
-                && if pressed {
-                    gain_response.as_ref().is_some_and(|r| r.is_pointer_button_down_on() || r.clicked())
-                } else {
-                    prior_gain_contact == gain_contact && gain_response.is_some()
-                };
             Gesture::Pointer {
                 pressed,
                 down,
@@ -2860,9 +2883,20 @@ impl Gate {
         // a moved row, new scale or viewport must paint before it accepts a fresh step.
         // A held slider still paints an absolute proposal every frame; require
         // a real motion event for the bound contact so readback cannot replay.
-        let mut volume = self.reduce(frame, leased, gesture, pending,
-            proposed.filter(|_| gain_continuous && gain_same
-                && (if pointer_frame { in_gain && gain_moved } else { direction_allowed })));
+        let proposed = if pointer_frame {
+            if captured && gain_moved {
+                if show_mute {
+                    self.mixer_gain_endpoint.filter(proposed, current)
+                } else {
+                    proposed
+                }
+            } else {
+                None
+            }
+        } else {
+            proposed.filter(|_| gain_continuous && gain_same && direction_allowed)
+        };
+        let mut volume = self.reduce(frame, leased, gesture, pending, proposed);
         if volume.is_some() && !pointer_frame && fresh_direction {
             self.fresh_direction_after_gap = false;
         }
@@ -2870,6 +2904,9 @@ impl Gate {
             self.gain_contact = Some(contact);
             if pressed || gain_moved {
                 self.gain_pointer_pos = pointer;
+                if show_mute && let Some(TrackChange::Volume(pct)) = volume.as_ref().map(|i| i.change) {
+                    self.mixer_gain_endpoint.record(pct);
+                }
             }
         } else {
             self.clear_gain_pointer();
@@ -2925,6 +2962,28 @@ impl Gate {
             });
         }
         volume
+    }
+}
+
+/// Multiple distinct pointer positions can clamp to the same endpoint.
+/// Submit it once per continuous visit to that endpoint, even while the
+/// observed value is still catching up. A different proposal, lost capture,
+/// or a new contact must not inherit that suppression.
+#[derive(Default)]
+struct MixerGainEndpoint(Option<u8>);
+
+impl MixerGainEndpoint {
+    fn filter(&mut self, proposed: Option<u8>, observed: Option<u8>) -> Option<u8> {
+        // A None from level at a valid point means the proposal matched
+        // the current readback; it is not itself a new executable write.
+        if proposed.or(observed) != self.0 {
+            self.0 = None;
+        }
+        proposed.filter(|pct| Some(*pct) != self.0)
+    }
+
+    fn record(&mut self, pct: u8) {
+        self.0 = matches!(pct, 0 | 100).then_some(pct);
     }
 }
 
@@ -9167,6 +9226,175 @@ use crate::test_textures::FrameTextures;
                             .expect("fresh step after late probe handoff").authorize(pub_late_ready),
                         Some(("150", TrackChange::Volume(69)))
                     );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_m44b_mixer_endpoint_deduplicates_unchanged_touch_proposals() {
+        for (endpoint, middle) in [(0, 5), (100, 95)] {
+            let mut contact = MixerGainEndpoint::default();
+            // Observed baseline remains stale through multiple distinct
+            // positions that all map to exactly the same endpoint.
+            assert_eq!(contact.filter(Some(endpoint), Some(middle)), Some(endpoint));
+            contact.record(endpoint);
+            assert_eq!(contact.filter(Some(endpoint), Some(middle)), None);
+            // A current readback of the same endpoint is also a no-op.
+            assert_eq!(contact.filter(None, Some(endpoint)), None);
+            assert_eq!(contact.filter(Some(endpoint), Some(middle)), None);
+            // Leaving the endpoint works even if the middle point matches
+            // the confirmed value, so there was nothing to write there.
+            assert_eq!(contact.filter(None, Some(middle)), None);
+            assert_eq!(contact.filter(Some(endpoint), Some(middle)), Some(endpoint));
+            contact.record(endpoint);
+            contact = MixerGainEndpoint::default();
+            assert_eq!(contact.filter(Some(endpoint), Some(middle)), Some(endpoint));
+        }
+    }
+
+    #[test]
+    fn w53_m44b_mixer_live_bounds_touch_and_blur_keep_exact_focus() {
+        use egui::{Key, TouchDeviceId, TouchId, TouchPhase};
+        let sampled = |a, b| w33_observed(&format!(
+            "{}{}", w33_track(41, Some(74), 19, Some(19), a),
+            w33_track(42, Some(75), 20, Some(20), b),
+        ));
+        let original = sampled(5, 95);
+        let confirmed = sampled(0, 100);
+        let before = w33_publication(&original);
+        let at_bounds = w33_publication(&confirmed);
+        let a = select_stream(None, before, &original[0]).unwrap().row_id();
+        let b = select_stream(None, before, &original[1]).unwrap().row_id();
+        assert_ne!(a, b);
+        let touch = |phase, pos| Event::Touch {
+            device_id: TouchDeviceId(1), id: TouchId(1), phase, pos, force: None,
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0_f32, 1.42, 1.5] {
+                    let ctx = w53_steam_ctx();
+                    let mut textures = FrameTextures::default();
+                    let theme = Theme::default();
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 900.0));
+                    let pane = Rect::from_min_size(egui::pos2(400.0, 32.0), vec2(480.0, 740.0));
+                    let mut mixer = Mixer::default();
+                    let mut focus = Focus::default();
+                    focus.current = Some(a);
+                    let mut time = 0.0;
+                    let mut draw = |mixer: &mut Mixer, focus: &mut Focus, latest: Publication<'_>,
+                                    focused, delta, moved_to, events: Vec<Event>| {
+                        time += 0.05;
+                        let mut raw = egui::RawInput {
+                            screen_rect: Some(screen), time: Some(time), focused, events,
+                            ..Default::default()
+                        };
+                        let root = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+                        root.native_pixels_per_point = Some(scale);
+                        root.focused = Some(focused);
+                        let mut intent = None;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+                            child.set_clip_rect(pane);
+                            let prior = focus.current;
+                            focus.begin_drawer(&child, None, false, |_| false, false);
+                            if let Some(id) = moved_to {
+                                focus.redirect_direction(id);
+                            }
+                            let mut rows = DrawerRows {
+                                ui: &child, theme: &theme, focus, clip: pane,
+                                span: Rangef::new(pane.left() + 24.0, pane.right() - 24.0),
+                                y: pane.top() + 36.0, s: scale, active: true,
+                                place: Place::Page, open_style: true,
+                            };
+                            intent = mixer.draw(&mut rows, Step { item: prior, delta }, Some(latest), true, false);
+                            rows.focus.end(&[a, b], a);
+                        });
+                        let texts = textures.with_frame(&mut out, |frame, output| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                            w53_frame_texts(output, pane)
+                        });
+                        (intent, texts)
+                    };
+
+                    assert!(draw(&mut mixer, &mut focus, before, true, 0, None, vec![]).0.is_none());
+                    let a_rect = mixer.rows[&41].gain_rect.unwrap();
+                    let b_rect = mixer.rows[&42].gain_rect.unwrap();
+                    let left = |offset| Pos2::new(a_rect.left() + offset, a_rect.center().y);
+                    let right = Pos2::new(b_rect.right() - 2.0, b_rect.center().y);
+
+                    // Touch wins the frame over the opposite direction.
+                    let set_zero = draw(&mut mixer, &mut focus, before, true, 1, None, vec![
+                        touch(TouchPhase::Start, left(3.0)), Event::PointerMoved(left(3.0)),
+                        button(left(3.0), true),
+                    ]).0.expect("the owned touch can set the lower endpoint");
+                    assert_eq!(set_zero.authorize(before), Some(("41", TrackChange::Volume(0))));
+                    assert_eq!(focus.current, Some(a));
+
+                    // A separately delivered motion with a stale publication
+                    // is still the same clamped target, not a second write.
+                    assert!(draw(&mut mixer, &mut focus, before, true, 1, None, vec![
+                        touch(TouchPhase::Move, left(7.0)), Event::PointerMoved(left(7.0)),
+                    ]).0.is_none());
+                    assert!(draw(&mut mixer, &mut focus, before, true, 0, None, vec![
+                        touch(TouchPhase::Move, right), Event::PointerMoved(right),
+                    ]).0.is_none(), "an old finger cannot become the other track's command");
+                    assert_eq!(focus.current, Some(a), "an unowned endpoint cannot steal focus");
+                    assert!(draw(&mut mixer, &mut focus, before, true, 0, None, vec![
+                        touch(TouchPhase::End, right), button(right, false), Event::PointerGone,
+                    ]).0.is_none());
+
+                    let (lower, texts) = draw(&mut mixer, &mut focus, at_bounds, true, -1, None, vec![]);
+                    assert!(lower.is_none(), "outward repeat must not write 0 again");
+                    assert!(texts.iter().any(|s| s == "0%") && texts.iter().any(|s| s == "100%"));
+
+                    // Change current track. A step issued with A as the
+                    // previous focus cannot spill into B on the switch frame.
+                    assert!(draw(&mut mixer, &mut focus, before, true, -1, Some(b), vec![]).0.is_none());
+                    assert_eq!(focus.current, Some(b));
+                    assert!(draw(&mut mixer, &mut focus, at_bounds, true, 1, None, vec![]).0.is_none(),
+                        "outward repeat must not write 100 again");
+                    let inward = draw(&mut mixer, &mut focus, at_bounds, true, -1, None, vec![])
+                        .0.expect("upper endpoint still accepts an inward direction");
+                    assert_eq!(inward.authorize(at_bounds), Some(("42", TrackChange::Volume(95))));
+                    assert!(inward.authorize(before).is_none(), "queued relative gain is bound to the painted sample");
+
+                    let (blurred, texts) = draw(&mut mixer, &mut focus, at_bounds, false, -1,
+                        None, vec![Event::WindowFocused(false)]);
+                    assert!(blurred.is_none() && !inward.active() && !mixer.owns_receipt(&inward));
+                    assert!(texts.iter().any(|s| s == "100%"), "blur retains the known readback");
+                    assert_eq!(focus.current, Some(b));
+                    assert!(draw(&mut mixer, &mut focus, at_bounds, true, -1,
+                        None, vec![Event::WindowFocused(true)]).0.is_none());
+                    assert!(draw(&mut mixer, &mut focus, at_bounds, true, -1,
+                        None, fixture_direction_key_edge(Key::ArrowLeft, true)).0.is_none());
+                    let restored = draw(&mut mixer, &mut focus, at_bounds, true, -1,
+                        None, fixture_direction_key_edge(Key::ArrowLeft, false))
+                        .0.expect("a real new direction edge can edit the still-visible track");
+                    assert_eq!(restored.authorize(at_bounds), Some(("42", TrackChange::Volume(95))));
+                    assert_eq!(focus.current, Some(b));
+
+                    // A new contact on B can reach its upper endpoint once
+                    // even if the held direction is trying to go inward.
+                    let set_max = draw(&mut mixer, &mut focus, before, true, -1, None, vec![
+                        touch(TouchPhase::Start, right), Event::PointerMoved(right), button(right, true),
+                    ]).0.expect("a new contact can set the other track's endpoint");
+                    assert_eq!(set_max.authorize(before), Some(("42", TrackChange::Volume(100))));
+                    assert_eq!(focus.current, Some(b));
+                    let still_max = Pos2::new(right.x - 4.0, right.y);
+                    assert!(draw(&mut mixer, &mut focus, before, true, -1, None, vec![
+                        touch(TouchPhase::Move, still_max), Event::PointerMoved(still_max),
+                    ]).0.is_none());
+                    assert!(draw(&mut mixer, &mut focus, before, true, -1, None, vec![
+                        touch(TouchPhase::End, still_max), button(still_max, false), Event::PointerGone,
+                    ]).0.is_none());
+                    mixer.reset();
+                    assert!(!restored.active() && !mixer.owns_receipt(&restored));
+                    assert!(!set_max.active() && !mixer.owns_receipt(&set_max));
                 }
             });
         }
