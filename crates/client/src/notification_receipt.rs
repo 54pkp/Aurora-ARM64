@@ -220,4 +220,71 @@ mod tests {
         assert_eq!(fallback.data.unread, 1);
         assert_eq!(fallback.frozen_ids(), None);
     }
+
+    /// Non-authoritative pages must not turn either a duplicate or a newly
+    /// arrived item into a read witness, even when source and timestamp look
+    /// identical. The badge fallback counts raw rows until presentation dedup.
+    #[test]
+    fn m44d_duplicate_missing_total_and_reordered_sources_keep_frozen_read_ids() {
+        let scope = (7, 12);
+        let mut reads = ConfirmedNotificationReads::default();
+        let row = |id, read, kind, time, from| model::Notification {
+            id, read, kind, time, from: Some(from), text: Some("same caption".into()),
+            ..Default::default()
+        };
+        let page = |declared_unread: Option<u32>, items: Vec<model::Notification>| {
+            let unread = declared_unread.unwrap_or_else(|| items.iter().filter(|n| !n.read).count() as u32);
+            NotificationFetch { declared_unread, data: model::Notifications { items, unread, ..Default::default() } }
+        };
+        let initial = page(Some(2), vec![row(42,false,5,20,8), row(41,false,5,10,8)]);
+        let frozen = initial.frozen_ids().unwrap();
+        assert_eq!(frozen, vec![41,42]);
+
+        // Duplicate 41 has conflicting flags, 42 is uniquely witnessed, and
+        // the later 43 shares 42's visible caption/source but not its ID.
+        let mut receipt = page(None, vec![
+            row(41,true,5,40,8), row(43,false,5,20,8),
+            row(42,true,5,20,8), row(41,false,5,10,8),
+        ]);
+        let raw = NotificationReadEvidence::from_data(&receipt.data);
+        assert_eq!(raw.read(41), None);
+        assert_eq!(raw.read(42), Some(true));
+        assert!(!raw.confirms(&frozen));
+        reads.merge(scope, &mut receipt, frozen.iter().copied());
+        assert!(receipt.frozen_ids().is_none());
+        assert_eq!(receipt.data.unread, 2);
+
+        // A later missing-total result includes duplicate old 42 and new
+        // unread 43; count each raw stale row once before UI dedup, but keep
+        // all novel IDs intact. No duplicate can produce a new read witness.
+        let mut stale = page(None, vec![
+            row(43,false,5,90,8), row(42,false,5,20,8),
+            row(44,false,3,90,9), row(41,false,5,10,8),
+            row(42,false,5,5,8), row(43,false,5,1,8),
+        ]);
+        reads.merge(scope, &mut stale, std::iter::empty());
+        assert_eq!(stale.data.unread, 4);
+        assert_eq!(stale.data.items.iter().map(|n| n.read).collect::<Vec<_>>(),
+            [false,true,false,false,true,false]);
+        assert!(stale.frozen_ids().is_none());
+        assert_eq!(NotificationReadEvidence::from_data(&stale.data).read(43), None);
+
+        // Only a new complete explicit snapshot can restore authority over
+        // the surviving unique unread IDs; 42 remains read. 41 never had
+        // unequivocal post-click read evidence and must remain unread.
+        let mut exact = page(Some(4), vec![
+            row(44,false,3,90,9), row(43,false,5,20,8),
+            row(42,false,5,20,8), row(41,false,5,10,8),
+        ]);
+        reads.merge(scope, &mut exact, std::iter::empty());
+        assert_eq!(exact.data.unread, 3);
+        assert_eq!(exact.frozen_ids(), Some(vec![41,43,44]));
+        assert_eq!(NotificationReadEvidence::from_data(&exact.data).read(42), Some(true));
+
+        // New login scope, even with the same owner/source/ID, retires old proof.
+        let mut rejoin = page(Some(1), vec![row(42,false,5,20,8)]);
+        reads.merge((7,13), &mut rejoin, std::iter::empty());
+        assert_eq!(rejoin.frozen_ids(), Some(vec![42]));
+    }
+
 }
