@@ -479,6 +479,49 @@ mod tests {
     }
 
     #[test]
+    fn m42d_overview_reopen_projects_only_current_events_of_same_name_peers() {
+        let now = Instant::now();
+        let before = concat!(
+            "Device 02:00:00:00:00:01 Twin\n",
+            "Device 02:00:00:00:00:02 Twin\n",
+            "[CHG] Device 02:00:00:00:00:01 Paired: yes\n",
+            "[CHG] Device 02:00:00:00:00:01 Connected: yes\n",
+            "[CHG] Device 02:00:00:00:00:02 RSSI: -42\n",
+        );
+        let mut sample = (now, BluetoothProbeSnapshot {
+            available: true, sampled_at: Some(now), devices: parse_bluetoothctl_devices(before),
+            ..Default::default()
+        });
+        sample.1.adapter.powered = true;
+        let old = project(Some(&sample), now);
+        assert_eq!((old.paired, old.connected, old.nearby), (Some(1), Some(1), Some(1)));
+
+        // No old counts during the refresh. Reopening is read-only: a late
+        // change for the removed address is not a change to its namesake.
+        assert_eq!(project(None, now), DeviceOverview::default());
+        let after = concat!(
+            "[DEL] Device 02:00:00:00:00:01 Twin\n",
+            "[CHG] Device 02:00:00:00:00:01 Connected: yes\n",
+            "[CHG] Device 02:00:00:00:00:02 Paired: yes\n",
+        );
+        let at = now + Duration::from_millis(100);
+        sample.0 = at;
+        sample.1.sampled_at = Some(at);
+        sample.1.devices = parse_bluetoothctl_devices(&format!("{before}{after}"));
+        let fresh = project(Some(&sample), at);
+        assert_eq!((fresh.paired, fresh.connected, fresh.nearby, fresh.unknown),
+            (Some(1), None, None, None));
+        sample.1.devices = parse_bluetoothctl_devices(&format!(
+            "{before}{after}[CHG] Device 02:00:00:00:00:02 Connected: yes\n"));
+        let linked_at = at + Duration::from_millis(20);
+        sample.0 = linked_at;
+        sample.1.sampled_at = Some(linked_at);
+        let linked = project(Some(&sample), linked_at);
+        assert_eq!((linked.paired, linked.connected, linked.nearby, linked.unknown),
+            (Some(1), Some(1), None, None));
+    }
+
+    #[test]
     fn w44_bluetooth_back_reveals_before_acting_at_large_text_scale() {
         let cached = DeviceOverview::default();
         super::super::network_details::check_cached_back_reveal(back_id(), |ui, focus, clip, y, s, active| {

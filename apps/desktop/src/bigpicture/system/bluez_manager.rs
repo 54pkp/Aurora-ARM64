@@ -378,6 +378,90 @@ mod w52_bound_device_state_tests {
     }
 
     #[tokio::test]
+    async fn m42d_cancel_post_pair_read_releases_writer_for_current_same_name_peer() {
+        use BtNativeFailure::{Cancelled, TargetChanged};
+        let mut first = witness(false);
+        first.paired = false;
+        let mut second = first.clone();
+        second.mac = "02:00:00:00:00:03".into();
+        second.path = "/org/bluez/hci0/dev_02_00_00_00_00_03".into();
+
+        for blocked_read in [true, false] {
+            let original = BtPairSession::new(first.mac.clone(), "Twin".into());
+            let a = PairBinding { owner: first.owner.clone(), device: first.path.clone() };
+            let mut answer = a.request(Some(&first.owner), &first.path, &original,
+                BtPairPromptKind::AuthorizeJustWorks).unwrap();
+            let old_id = original.visible_prompt().unwrap().id;
+            assert!(original.answer(old_id, BtPairDecision::Confirm));
+            assert_eq!(answer.try_recv(), Ok(BtPairDecision::Confirm));
+            assert!(original.finish_pair());
+
+            let writer = tokio::sync::Mutex::new(());
+            let reads = Cell::new(0);
+            let wait = async {
+                let _writer = writer.try_lock().unwrap();
+                original.confirm_paired(&first, || {
+                    reads.set(reads.get() + 1);
+                    let unpaired = first.clone();
+                    async move {
+                        if blocked_read { std::future::pending().await } else { Ok(unpaired) }
+                    }
+                }).await
+            };
+            tokio::pin!(wait);
+            tokio::select! {
+                biased;
+                result = &mut wait => panic!("unexpected early readback: {result:?}"),
+                _ = ready(()) => {}
+            }
+            assert_eq!(reads.get(), 1);
+            assert!(writer.try_lock().is_err());
+            original.cancel();
+            // Poll once, without advancing time or unblocking the inventory.
+            // Both a parked read and the settling timer must be dropped now.
+            let cancelled = tokio::select! {
+                biased;
+                result = &mut wait => result,
+                _ = ready(()) => panic!("cancel left the old read holding the writer"),
+            };
+            assert_eq!(cancelled, Err(Cancelled));
+            assert_eq!(reads.get(), 1);
+            assert!(!original.target_retired());
+            assert_eq!(original.accept_live_sample(Some(true), Instant::now()), Err(Cancelled));
+
+            let _next_writer = writer.try_lock().expect("fresh explicit operation can enter");
+            let current = BtPairSession::new(second.mac.clone(), "Twin".into());
+            assert!(a.request(Some(&first.owner), &first.path, &current,
+                BtPairPromptKind::AuthorizeJustWorks).is_none());
+            let b = PairBinding { owner: second.owner.clone(), device: second.path.clone() };
+            let mut response = b.request(Some(&second.owner), &second.path, &current,
+                BtPairPromptKind::AuthorizeJustWorks).unwrap();
+            let new_prompt = current.visible_prompt().unwrap();
+            assert_ne!(new_prompt.id, old_id);
+            assert_eq!(new_prompt.mac, second.mac);
+            assert!(!current.answer(old_id, BtPairDecision::Confirm));
+            assert!(current.answer(new_prompt.id, BtPairDecision::Confirm));
+            assert_eq!(response.try_recv(), Ok(BtPairDecision::Confirm));
+            assert!(current.finish_pair());
+            let mut late_first = first.clone();
+            late_first.paired = true;
+            late_first.connected = false;
+            let mut live_second = second.clone();
+            live_second.paired = true;
+            live_second.connected = true;
+            let reads = Cell::new(0);
+            let verified = current.confirm_paired(&second, || {
+                reads.set(reads.get() + 1);
+                ready(second.select_current(vec![late_first.clone(), live_second.clone()], false)
+                    .ok_or(TargetChanged))
+            }).await;
+            assert_eq!(verified, Ok(live_second));
+            assert_eq!(reads.get(), 1);
+            assert!(current.visible_prompt().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn w53_bt_pair_cancel_preflight_classifies_without_reviving_or_retargeting() {
         use BtNativeFailure::*;
         let mut expected = witness(false);
@@ -1981,6 +2065,20 @@ impl BtPairSession {
         self.locked().record_connection(connected);
     }
 
+    // Once Pair has replied there is no outstanding Pair to cancel. The
+    // final Paired read (including its settling delay) still holds BT_JOB;
+    // Back must drop that wait without issuing another device operation.
+    #[cfg(any(test, target_os = "linux"))]
+    async fn confirm_paired<O, F>(&self, expected: &BtDeviceWitness, observe: O)
+        -> Result<BtDeviceWitness, BtNativeFailure>
+    where
+        O: FnMut() -> F,
+        F: std::future::Future<Output = Result<BtDeviceWitness, BtNativeFailure>>,
+    {
+        while_live_pair(Some(self),
+            confirm_bound_device_state(expected, BtDeviceReadback::Pair, observe)).await
+    }
+
     // A remote reply is not permission to revive a timed-out or cancelled
     // session. Also carry the observed Connected falling edge across stages.
     #[cfg(any(test, target_os = "linux"))]
@@ -2983,30 +3081,40 @@ pub(crate) mod native {
         let unregistering = Arc::new(AtomicBool::new(false));
         const MGR: &str = "org.bluez.AgentManager1";
         let device = device_path(&hci_path(name)?, &session.mac)?;
-        // Dedicated sender: dropping the future cannot leave a process-wide agent registered.
-        let bus = Connection::system().await.map_err(|e| native_failure(&e))
-            .map_err(|reason| session.record_native_error(reason))?;
-        let owner = bluez_owner_typed(&bus).await
-            .map_err(|reason| session.record_native_error(reason))?;
-        if owner.as_str() != expected.owner || device != expected.path || expected.paired || expected.connected {
-            session.retire_target();
-            return Err(BtNativeFailure::TargetChanged);
-        }
-        // Do not keep the dedicated Agent1 sender's object server alive through
-        // the session it serves. Its scope watcher has a separate read-only sender.
-        let watch_bus = Connection::system().await.map_err(|e| native_failure(&e))
-            .map_err(|reason| session.record_native_error(reason))?;
-        let mut scope = DeviceScopeMonitor::arm(&watch_bus, name, expected).await
-            .map_err(|reason| session.record_native_error(reason))?;
+        // Before dispatch there is no Pair RPC to cancel. Drop a stalled
+        // private setup on Back instead of holding the writer until job timeout.
+        let (bus, owner, mut scope) = while_live_pair(Some(session.as_ref()), async {
+            // Dedicated sender: dropping the future cannot leave a process-wide agent registered.
+            let bus = Connection::system().await.map_err(|e| native_failure(&e))
+                .map_err(|reason| session.record_native_error(reason))?;
+            let owner = bluez_owner_typed(&bus).await
+                .map_err(|reason| session.record_native_error(reason))?;
+            if owner.as_str() != expected.owner || device != expected.path || expected.paired || expected.connected {
+                session.retire_target();
+                return Err(BtNativeFailure::TargetChanged);
+            }
+            // Do not keep the dedicated Agent1 sender's object server alive through
+            // the session it serves. Its scope watcher has a separate read-only sender.
+            let watch_bus = Connection::system().await.map_err(|e| native_failure(&e))
+                .map_err(|reason| session.record_native_error(reason))?;
+            let scope = DeviceScopeMonitor::arm(&watch_bus, name, expected).await
+                .map_err(|reason| session.record_native_error(reason))?;
+            Ok((bus, owner, scope))
+        }).await?;
         let notifier = ctx.clone();
         let result = while_bt_device_scope(scope.lost(expected), async {
-            require_action_target(&bus, name, expected, true, Some(session.as_ref())).await?;
-            let path = OwnedObjectPath::try_from(agent.as_str()).map_err(|_| BtNativeFailure::Failed)?;
-            bus.object_server().at(agent.as_str(), PairAgent { unregistering: unregistering.clone(), binding: PairBinding { owner: owner.as_str().into(), device: device.clone() },
-                session: session.clone(), ctx }).await.map_err(|e| session.record_native_error(native_failure(&e)))?;
-            if !session.active() { return Err(session.failure().unwrap_or(BtNativeFailure::Cancelled)); }
-            bus.call_method(Some(owner.as_str()), "/org/bluez", Some(MGR), "RegisterAgent",
-                &(&path, "KeyboardDisplay")).await.map_err(|e| session.record_native_error(native_failure(&e)))?;
+            // If registration was in flight, dropping this dedicated sender
+            // releases only our Agent1; never send CancelPairing before Pair.
+            let path = while_live_pair(Some(session.as_ref()), async {
+                require_action_target(&bus, name, expected, true, Some(session.as_ref())).await?;
+                let path = OwnedObjectPath::try_from(agent.as_str()).map_err(|_| BtNativeFailure::Failed)?;
+                bus.object_server().at(agent.as_str(), PairAgent { unregistering: unregistering.clone(), binding: PairBinding { owner: owner.as_str().into(), device: device.clone() },
+                    session: session.clone(), ctx }).await.map_err(|e| session.record_native_error(native_failure(&e)))?;
+                if !session.active() { return Err(session.failure().unwrap_or(BtNativeFailure::Cancelled)); }
+                bus.call_method(Some(owner.as_str()), "/org/bluez", Some(MGR), "RegisterAgent",
+                    &(&path, "KeyboardDisplay")).await.map_err(|e| session.record_native_error(native_failure(&e)))?;
+                Ok(path)
+            }).await?;
             let mut dispatch = PairDispatch::default();
             let pair = async {
                 require_action_target(&bus, name, expected, true, Some(session.as_ref())).await?;
@@ -3050,7 +3158,7 @@ pub(crate) mod native {
             result?;
             unregister.map_err(|_| session.record_native_error(BtNativeFailure::TimedOut))?
                 .map_err(|e| session.record_native_error(native_failure(&e)))?;
-            confirm_bound_device_state(expected, BtDeviceReadback::Pair, ||
+            session.confirm_paired(expected, ||
                 require_live_action_target(&bus, name, expected, false, Some(session.as_ref()))
             ).await
         }).await;
