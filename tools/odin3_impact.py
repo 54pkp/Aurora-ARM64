@@ -4,6 +4,7 @@ This file lives on a CI control tree, not necessarily the source being tested.
 Only local Git and the caller's actual --list inventory are used.
 """
 from __future__ import annotations
+import hashlib
 import pathlib
 import re
 import subprocess
@@ -273,6 +274,45 @@ _ISOLATED = dict((
 ))
 
 
+# Newly observed Linux 164570162795 & Windows 164570163064 groups reached
+# these opt-in checks. Keep their exact markers and bodies bound to both
+# historical anchors as well as the tested source. A changed opt-in is unknown.
+_DEVICE_OR_LIVE = dict((
+    _dedicated("local", "compat::tests::lists_installed_tools",
+               "crates/local/src/compat.rs",
+               "An explicitly provisioned Steam installation with compatibility tools"),
+    _dedicated("local", "shortcuts::tests::real_shortcuts",
+               "crates/local/src/shortcuts.rs",
+               "An isolated Steam profile with an authorized non-Steam shortcuts fixture"),
+    _dedicated("client", "reviews::tests::live_review_feed",
+               "crates/client/src/reviews.rs",
+               "Explicit network access to a live, paginated public Steam review feed"),
+))
+_EXTERNAL_DIGEST = {
+    ("local", "compat::tests::lists_installed_tools"):
+        "29bca8f8070033e0c695468aa136fcda7df3a1cc508c215ee73221039d1d429a",
+    ("local", "shortcuts::tests::real_shortcuts"):
+        "00fd05690b0a98d65d67bf9a4193ce2af5fbd7c41d2e34ad6737d0cc2d8f2aaa",
+    ("client", "reviews::tests::live_review_feed"):
+        "f7bcd8a774aac77bb9bb6b312fd6db44d49991f80e70ac977249886823c901d6",
+}
+
+
+def _matches_external(root, rev, path, leaf, expected):
+    """Exact historical test through its closing brace. Ambiguity fails closed."""
+    lines = _git(root, "cat-file", "blob", rev + ":" + path).decode("utf-8").splitlines()
+    hits = [i for i, line in enumerate(lines) if line == "    fn " + leaf + "() {"]
+    if len(hits) != 1 or hits[0] < 2:
+        return False
+    start = hits[0]
+    try:
+        end = lines.index("    }", start + 1)
+    except ValueError:
+        return False
+    raw = "\n".join(lines[start - 2:end + 1]).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest() == expected
+
+
 class IgnoredReview(NamedTuple):
     known_unexecuted: dict[str, IsolatedTest]
     unexpected_ignored: list[str]
@@ -330,7 +370,8 @@ def classify_ignored(root, head: str, suite: str, selected: list[str],
         elif status == "FAILED":
             failed.append(n)
         elif status == "ignored":
-            row = _ISOLATED.get((suite, n))
+            key = suite, n
+            row = _ISOLATED.get(key) or _DEVICE_OR_LIVE.get(key)
             if row is not None:
                 if checked is None:
                     checked, _, head = _pair(root, _ISOLATION_ANCHORS[0], head)
@@ -339,6 +380,11 @@ def classify_ignored(root, head: str, suite: str, selected: list[str],
                           for rev in dict.fromkeys((*_ISOLATION_ANCHORS, head))}
                 first = proofs[_ISOLATION_ANCHORS[0]]
                 if first is not None and all(p == first for p in proofs.values()):
+                    if key in _DEVICE_OR_LIVE and not all(
+                            _matches_external(checked, rev, row.source, leaf, _EXTERNAL_DIGEST[key])
+                            for rev in proofs):
+                        unexpected.append(n)
+                        continue
                     known[n] = row
                     continue
             unexpected.append(n)

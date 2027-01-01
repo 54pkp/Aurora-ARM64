@@ -315,6 +315,56 @@ class ImpactTests(unittest.TestCase):
             self.review("0" * 40, [self.VIDEO], {self.VIDEO: "ignored"})
 
 
+class ObservedExternalTests(unittest.TestCase):
+    def test_only_the_three_original_live_or_machine_cases(self):
+        expected = {
+            ("client", "reviews::tests::live_review_feed"),
+            ("local", "shortcuts::tests::real_shortcuts"),
+            ("local", "compat::tests::lists_installed_tools"),
+        }
+        self.assertEqual(set(impact._DEVICE_OR_LIVE), expected)
+        self.assertEqual(set(impact._EXTERNAL_DIGEST), expected)
+        self.assertTrue(set(impact._ISOLATED).isdisjoint(expected))
+        for suite, name in expected:
+            note = impact._DEVICE_OR_LIVE[suite, name]
+            self.assertTrue(note.prerequisite and name in note.dedicated_run)
+            for observed in (None, "FAILED", "ok"):
+                got = impact.classify_ignored(".", "candidate", suite, [name],
+                                              {name: observed} if observed else {})
+                self.assertEqual(got.known_unexecuted, {})
+                self.assertEqual(got.missing, [name] if observed is None else [])
+                self.assertEqual(got.failed, [name] if observed == "FAILED" else [])
+            other = impact.classify_ignored(".", "candidate", "aurora", [name], {name: "ignored"})
+            self.assertEqual(other.unexpected_ignored, [name])
+
+    def test_same_marker_but_changed_body_is_not_accepted(self):
+        name = "reviews::tests::live_review_feed"
+        with mock.patch.object(impact, "_pair", return_value=(".", "base", "candidate")), \
+                mock.patch.object(impact, "_ignore_origin", return_value=[("old", 41)]), \
+                mock.patch.object(impact, "_git", return_value=(
+                    b"    #[test]\n    #[ignore]\n    fn live_review_feed() {\n    }\n")):
+            review = impact.classify_ignored(".", "candidate", "client", [name], {name: "ignored"})
+            self.assertEqual(review.unexpected_ignored, [name])
+            self.assertFalse(review.known_unexecuted)
+
+    def test_only_the_observed_ignored_case_moves_to_the_prerequisite_list(self):
+        for key, row in impact._DEVICE_OR_LIVE.items():
+            suite, name = key
+            names = [name, "absent", "regression", "new_ignore", "ran"]
+            outcomes = {name: "ignored", "new_ignore": "ignored", "regression": "FAILED", "ran": "ok"}
+            with mock.patch.object(impact, "_pair", return_value=(".", "base", "tested")), \
+                    mock.patch.object(impact, "_ignore_origin", return_value=[("original", 7)]), \
+                    mock.patch.object(impact, "_matches_external", return_value=True) as match:
+                got = impact.classify_ignored(".", "tested", suite, names, outcomes)
+            self.assertEqual(match.call_count, len(impact._ISOLATION_ANCHORS) + 1)
+            self.assertEqual(got.known_unexecuted, {name: row})
+            self.assertEqual(got.unexpected_ignored, ["new_ignore"])
+            self.assertEqual(got.failed, ["regression"])
+            self.assertEqual(got.missing, ["absent"])
+            self.assertEqual(len(names), 5)
+            self.assertEqual(outcomes[name], "ignored")
+
+
 @unittest.skipUnless(os.environ.get("ODIN_IMPACT_SOURCE_ROOT") and os.environ.get("ODIN_IMPACT_ISOLATION_LOG"),
                      "requires local Git anchors and original ARM job 52847565375 group results")
 class ActualIgnoredReview(unittest.TestCase):
