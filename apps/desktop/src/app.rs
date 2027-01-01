@@ -7185,6 +7185,8 @@ pub struct SteamApp {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     drm_root_quiet: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    drm_root_return: crate::bigpicture::frame_pacer::RootReturnWake,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) resume: Option<crate::odin_resume::Monitor>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     resume_recovery: crate::odin_resume::recovery::Recovery,
@@ -8401,6 +8403,8 @@ impl SteamApp {
             ),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             drm_root_quiet,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            drm_root_return: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             resume,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -13733,10 +13737,13 @@ impl eframe::App for SteamApp {
             self.sync_overlay_launch_preference();
             crate::odin_sway::feedback::schedule_close_sample(&self._rt);
             let quiet = self.quiet_game_root(ctx);
-            let was_quiet = self.drm_root_quiet.swap(quiet, std::sync::atomic::Ordering::AcqRel);
-            if ctx.input(|i| crate::bigpicture::frame_pacer::root_return_requires_repaint(
-                was_quiet, quiet, self.bigpicture.is_game_running(),
-                i.raw.focused, i.viewport().focused, i.viewport().occluded))
+            // Publish this pass's real callback policy even if the visible
+            // ROOT return must wait for a later Wayland focus/occlusion event.
+            self.drm_root_quiet.store(quiet, std::sync::atomic::Ordering::Release);
+            let is_root = ctx.viewport_id() == egui::ViewportId::ROOT;
+            let game_running = self.bigpicture.is_game_running();
+            if ctx.input(|i| self.drm_root_return.observe(
+                is_root, quiet, game_running, i.raw.focused, i.viewport().focused, i.viewport().occluded))
             {
                 // A real return to the launcher needs one visible frame.
                 ctx.request_repaint_of(egui::ViewportId::ROOT);

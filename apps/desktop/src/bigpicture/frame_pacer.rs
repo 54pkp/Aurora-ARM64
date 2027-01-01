@@ -483,6 +483,36 @@ pub(crate) fn root_return_requires_repaint(was_quiet:bool,quiet:bool,game_runnin
     was_quiet && !quiet && (!game_running || root_focus_visible(raw_focused,viewport_focused,occluded))
 }
 
+/// A parked ROOT return belongs to one launcher instance. Opening an independent
+/// drawer can unmute client callbacks before Wayland makes ROOT visible; that
+/// must not consume the one pending visible frame.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+pub(crate) struct RootReturnWake {
+    pending: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl RootReturnWake {
+    pub(crate) fn observe(
+        &mut self, is_root: bool, quiet: bool, game_running: bool,
+        raw_focused: bool, viewport_focused: Option<bool>, occluded: Option<bool>,
+    ) -> bool {
+        if !is_root {
+            return false;
+        }
+        if quiet {
+            self.pending = true;
+            return false;
+        }
+        if root_return_requires_repaint(self.pending, quiet, game_running, raw_focused, viewport_focused, occluded) {
+            self.pending = false;
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn background_root_plan(drm: bool, game: bool, obscured: bool, overlay: bool) -> Option<RepaintPlan> {
     (drm && game && obscured && !overlay).then_some(RepaintPlan::WaitForEvent)
@@ -850,9 +880,73 @@ mod tests {
     }
 
     #[test]
+    fn m42n_notice_to_drawer_then_visible_root_latches_first_return() {
+        for period in [NATIVE_120HZ_INTERVAL, CAP_60FPS_INTERVAL] {
+            let parked_at = Instant::now();
+            let resume = parked_at + Duration::from_secs(90);
+            let mut wake = RootReturnWake::default();
+            let mut pacer = FramePacerState::new();
+            let mut requests = Vec::new();
+            assert!(!wake.observe(true, true, true, false, None, Some(true)));
+            let notice_start = resume - Duration::from_secs(5);
+
+            // Notice ends as the independent drawer opens. ROOT is still
+            // covered on that pass and receives positive focus one tick later.
+            for (frame, when, overlay, focused, covered) in [
+                (0, resume - Duration::from_millis(1), false, false, true),
+                (1, resume, true, false, true),
+                (2, resume + period, true, true, false),
+                (3, resume + period * 2, true, true, false),
+                (4, resume + period * 500, true, true, false),
+            ] {
+                let obscured = root_obscured(false, Some(focused), Some(covered), true);
+                let quiet = background_root_plan(true, true, obscured, overlay).is_some();
+                if wake.observe(true, quiet, true, false, Some(focused), Some(covered)) {
+                    requests.push((frame, when.duration_since(resume)));
+                }
+                let age = when.duration_since(notice_start).as_millis() as u32;
+                assert_eq!(native_notice_slot_wait(age, 5_000, true, false, true),
+                    (frame == 0).then_some(Duration::from_millis(1)));
+                assert_eq!(pacer.plan_repaint_for(&[], frame), RepaintPlan::WaitForEvent);
+            }
+            assert_eq!(requests, [(2, period)], "only the first visible ROOT frame, at {period:?}");
+            let budget = FrameCapBudget { started: resume + period, interval: period };
+            assert_eq!(budget.remaining_at(resume + period + Duration::from_millis(2)),
+                Some(period - Duration::from_millis(2)));
+            assert_eq!(budget.remaining_at(resume + period * 500), None);
+        }
+    }
+
+    #[test]
+    fn m42n_root_return_is_instance_local_and_rearms_only_on_root_park() {
+        let mut first = RootReturnWake::default();
+        let mut other = RootReturnWake::default();
+        let parked = |w: &mut RootReturnWake| w.observe(true, true, true, false, None, Some(true));
+        let visible = |w: &mut RootReturnWake| w.observe(true, false, true, false, Some(true), Some(false));
+        let ended = |w: &mut RootReturnWake| w.observe(true, false, false, false, None, Some(true));
+        assert!(!visible(&mut first));
+        assert!(!parked(&mut first));
+        assert!(!first.observe(false, false, true, true, Some(true), Some(false)));
+        assert!(!first.observe(false, false, false, false, None, None));
+        assert!(!first.observe(true, false, true, true, Some(true), Some(true)));
+        assert!(!visible(&mut other));
+        assert!(visible(&mut first));
+        assert!(!visible(&mut first));
+        assert!(!ended(&mut first));
+        assert!(!parked(&mut first));
+        // Covered drawer closes/reopens before game end. Neither consumes the
+        // token or causes a periodic wake; game end keeps its unconditional one-shot.
+        assert!(!first.observe(true, false, true, false, None, None));
+        assert!(!parked(&mut first));
+        assert!(ended(&mut first));
+        assert!(!ended(&mut first));
+        assert!(!visible(&mut first));
+    }
+
+    #[test]
     fn w52_native_root_return_uses_viewport_focus_once_after_long_idle(){
         let mut pacer=FramePacerState::new();
-        let mut previous=false;
+        let mut wake=RootReturnWake::default();
         let mut returns=0;
         // Real viewport focus can precede raw focus on the return event.
         // Game overlay and close do not grant root focus by themselves.
@@ -871,8 +965,7 @@ mod tests {
         for (ms,game,raw,focus,occluded,overlay,expected) in timeline {
             let obscured=root_obscured(raw,focus,occluded,game);
             let quiet=background_root_plan(true,game,obscured,overlay).is_some();
-            let request=root_return_requires_repaint(previous,quiet,game,raw,focus,occluded);
-            previous=quiet;
+            let request=wake.observe(true,quiet,game,raw,focus,occluded);
             assert_eq!(request,expected,"timeline {ms}ms");
             returns+=usize::from(request);
             assert_eq!(pacer.plan_repaint_for(&[],ms),RepaintPlan::WaitForEvent);
