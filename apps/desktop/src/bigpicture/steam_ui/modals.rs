@@ -1037,6 +1037,18 @@ fn confirm_review_insets(
     (padding * fit, footer_gap * fit)
 }
 
+// When a warning is the last disclosure block, its paint is inset inside
+// its own chrome. Reserve the complete final line at the scroll limit,
+// including actual ink above the row and the trailing chrome below it.
+fn confirm_warning_tail(galley: &egui::Galley, block_h: f32, scale: f32, uninstall: bool) -> f32 {
+    galley.rows.last().map_or(0.0, |row| {
+        let ink = row.visuals.mesh_bounds.translate(row.pos.to_vec2());
+        let top = if ink.is_positive() { row.rect().top().min(ink.top()) } else { row.rect().top() };
+        let inset = if uninstall { 5.0 * scale } else { (block_h - galley.size().y) * 0.5 };
+        (block_h - inset - top).max(0.0).ceil()
+    })
+}
+
 fn standard_disclosure_replaced(ui: &Ui, disclosure: Id) -> bool {
     let key = Id::new(("steam-standard-confirm-disclosure", ui.ctx().viewport_id(), ui.layer_id()));
     ui.ctx().data_mut(|data| {
@@ -2065,7 +2077,9 @@ fn draw_confirm_modal_frame(
     // If a final label wraps but fits beside the fixed footer, preserve the
     // whole label plus its real trailing space. For longer copy reserve its
     // final measured row instead; scrolling still exposes all preceding rows.
-    let tail_height = if warning.is_none() {
+    let tail_height = if let Some(warning) = &warning {
+        confirm_warning_tail(warning, warning_h, s, uninstall)
+    } else {
         body.iter().rev().find_map(|(g, below)| g.as_ref().map(|g| {
             let whole = (g.size().y + below).ceil();
             if whole <= aperture.height() - btn_h {
@@ -2078,7 +2092,7 @@ fn draw_confirm_modal_frame(
                 })
             }
         })).unwrap_or(0.0)
-    } else { 0.0 };
+    };
     let line_height = line_height.max(tail_height);
     let max_card_h = confirm_card_height_limit(aperture.height(), s, btn_h + line_height);
     let (pad_y, button_gap_y) = confirm_review_insets(max_card_h, pad_y, button_gap_y, btn_h, line_height);
@@ -7329,6 +7343,75 @@ mod tests {
                     if frame == 1 { limit = scroll.pos; } else { assert_eq!(scroll.pos, limit); }
                 } else {
                     assert_eq!(scroll.pos, 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m43q_compact_force_stop_exposes_complete_warning_tail_and_keeps_cancel_live() {
+        let warning = "Unsaved game progress may be lost.";
+        for s in [1.0_f32, 1.25, 1.5] {
+            for text_pct in [100_u8, 150] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(510.0 * s, 114.0 * s));
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut focus = Focus::default();
+                let mut scroll = Scroller::default();
+                let mut spec = restart_confirm_spec();
+                spec.title = "Stop".into();
+                spec.confirm_label = "Stop".into();
+                spec.warning_callout = Some(warning.into());
+                spec.body_lines = vec![
+                    "Offline game fixture\nError details unavailable.\n".repeat(8),
+                ];
+                let mut first_actions = None;
+                let mut first_scroll = None;
+                for (frame, delta, pressed) in [
+                    (0, 0.0, false), (1, 40_000.0, false), (2, 40_000.0, false),
+                    (3, 0.0, true), (4, 0.0, false),
+                ] {
+                    let mut actual = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, ..Default::default()
+                    }, |ui| {
+                        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(ui.ctx(), text_pct);
+                        focus.begin(ui, None, pressed);
+                        let (hit, ready) = draw_stop_confirm_modal(
+                            ui, &mut focus, &mut scroll, screen, s, 1.0, delta, true, &spec, None,
+                        );
+                        actual = Some((hit, ready, ui.ctx().read_response(spec.cancel_id),
+                            ui.ctx().read_response(spec.confirm_id), focus.current));
+                    });
+                    textures.finish(&mut out);
+                    let (hit, ready, cancel, confirm, current) = actual.expect("drawn Stop modal");
+                    assert!(!ready && !hit.confirm_activated, "clipped Stop cannot authorize at {s}/{text_pct}");
+                    assert_eq!(hit.cancel_activated, pressed, "only a fresh Cancel at {s}/{text_pct}");
+                    assert_eq!(current, Some(spec.cancel_id));
+                    let cancel = cancel.expect("live Cancel").interact_rect;
+                    let confirm = confirm.expect("fixed Stop").interact_rect;
+                    assert!(cancel.is_positive() && confirm.is_positive());
+                    assert!(cancel.right() < confirm.left());
+                    assert_eq!(*first_actions.get_or_insert((cancel, confirm)), (cancel, confirm));
+                    if frame > 0 {
+                        let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(t) if t.galley.job.text == warning => Some((t, shape.clip_rect)),
+                            _ => None,
+                        }).expect("painted full Stop warning");
+                        let row = text.galley.rows.last().expect("final warning row");
+                        let logical = row.rect().translate(text.pos.to_vec2());
+                        let ink = row.visuals.mesh_bounds.translate((text.pos + row.pos.to_vec2()).to_vec2());
+                        assert!(!text.galley.elided);
+                        assert!(clip.expand(0.01).contains_rect(logical),
+                            "full final warning row at {s}/{text_pct}: row={logical:?} clip={clip:?}");
+                        assert!(!ink.is_positive() || clip.expand(0.01).contains_rect(ink),
+                            "full final warning ink at {s}/{text_pct}: ink={ink:?} clip={clip:?}");
+                        assert!(clip.bottom() <= cancel.top().min(confirm.top()));
+                        assert!(scroll.pos > 0.0);
+                        assert_eq!(*first_scroll.get_or_insert(scroll.pos), scroll.pos);
+                    }
                 }
             }
         }
