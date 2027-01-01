@@ -214,6 +214,28 @@ impl TriggerField {
         rows.iter().enumerate().filter_map(|(i,(_,t))|Some((i,self.pct(*t)?.abs_diff(pct))))
             .min_by_key(|(_,d)|*d).map(|(i,_)|i)
     }
+    /// An outward step on a clamped boundary must not convert an inherited
+    /// value to an explicit override or discard an existing proposal.
+    pub(super) fn nudge_reviewed(
+        self,
+        rows: &[(String, ScopedAxisTuning)],
+        lo: u8,
+        hi: u8,
+        current: u8,
+        step: i32,
+    ) -> Option<usize> {
+        if !(lo..=hi).contains(&current) || !matches!(step, -1 | 1) {
+            return None;
+        }
+        let target = (i32::from(current) + step).clamp(i32::from(lo), i32::from(hi)) as u8;
+        if target == current {
+            return None;
+        }
+        let index = self.nearest(rows, target)?;
+        let value = self.pct(rows[index].1)?;
+        ((i32::from(value) - i32::from(current)).signum() == step).then_some(index)
+    }
+
     pub(super) fn at_x(self,rows:&[(String,ScopedAxisTuning)],lo:u8,hi:u8,left:f32,right:f32,x:f32)->Option<usize>{
         if hi<lo || !x.is_finite() || !left.is_finite() || !right.is_finite() || right<=left {return None;}
         let frac=((x-left)/(right-left)).clamp(0.0,1.0);
@@ -698,6 +720,95 @@ mod tests {
         assert!(stick_deadzone_edit(&unavailable,43,&unavailable.get(43),DeadzoneReadback::Explicit(10),10).is_none());
     }
 
+
+    #[test]
+    fn m42h_stick_inheritance_reopens_and_keeps_the_other_physical_side() {
+        use client::pads::NativeAxisGroup;
+        use NativeStickSide::{Left, Right};
+
+        let app = 42;
+        let scope = serde_json::json!({
+            "scope_version": 2, "owner": 76561197960265729u64, "login_epoch": 7,
+            "account": 1, "game": 42, "choice": BindingChoice::Auto,
+            "layout_sha256": "a".repeat(64), "copy_sha256": "b".repeat(64),
+            "device": {"id": "sdl-fixture", "backend": "SDL3", "vendor": 1,
+                "product": 2, "generation": 7, "epoch": "fixture"},
+            "set": "on_foot", "index": 0,
+        });
+        let mut other_set = scope.clone();
+        other_set["set"] = "drive".into();
+        other_set["index"] = 1.into();
+        let inherited = ScopedAxisTuning::default();
+        let mut other_saved = inherited;
+        other_saved.left_stick.deadzone_pct = Some(17);
+        other_saved.right_stick.curve = Some(StickResponseCurve::Aggressive);
+
+        for (side, sibling, edge, edge_caption, curve) in [
+            (Left, Right, 0, "0%", StickResponseCurve::Wide),
+            (Right, Left, 50, "50%", StickResponseCurve::Relaxed),
+        ] {
+            let zone = StickField::Deadzone(side);
+            let response = StickField::Curve(side);
+            let mut groups = Vec::new();
+            assert!(NativeAxisGroup::set(app, &mut groups, &other_set, inherited, other_saved));
+            let untouched = groups.clone();
+
+            let choose = |field: StickField, tuning, label: &str| {
+                let (labels, _) = field.options(tuning);
+                let index = labels.iter().position(|v| v == label).expect("actual picker row");
+                field.next(tuning, index).expect("valid picker proposal")
+            };
+            let reopen = |groups: &[NativeAxisGroup]| {
+                let bytes = serde_json::to_vec(groups).unwrap();
+                let parsed: Vec<NativeAxisGroup> = serde_json::from_slice(&bytes).unwrap();
+                NativeAxisGroup::desired(app, &parsed, &scope).unwrap()
+            };
+            assert_eq!(zone.current(reopen(&groups)), t!("Inherit"));
+            assert_eq!(response.current(reopen(&groups)), t!("Inherit"));
+
+            let zone_edit = choose(zone, inherited, edge_caption);
+            let custom = choose(response, zone_edit, StickField::curve_label(curve));
+            assert_eq!(custom.stick(side).deadzone_pct, Some(edge));
+            assert_eq!(custom.stick(side).curve, Some(curve));
+            assert_eq!(custom.stick(sibling), inherited.stick(sibling));
+            // Cancelling the proposal does not enter the CAS writer.
+            assert_eq!(groups, untouched);
+            assert_eq!(reopen(&groups), inherited);
+
+            assert!(NativeAxisGroup::set(app, &mut groups, &scope, inherited, custom));
+            assert!(!NativeAxisGroup::set(app, &mut groups, &scope, inherited, custom));
+            let current = reopen(&groups);
+            assert_eq!(current, custom);
+            for (field, label) in [(zone, edge_caption), (response, StickField::curve_label(curve))] {
+                let (labels, selected) = field.options(current);
+                assert_eq!(field.current(current), label);
+                assert_eq!(labels[selected], label);
+                assert_eq!(field.next(current, selected), Some(current));
+            }
+            let saved = groups.clone();
+            assert!(NativeAxisGroup::set(app, &mut groups, &scope, current, current));
+            assert_eq!(groups, saved, "confirming the selected edge must not change stored tuning");
+
+            let curve_only = choose(zone, current, t!("Inherit"));
+            assert_eq!(curve_only.stick(side).deadzone_pct, None);
+            assert_eq!(curve_only.stick(side).curve, Some(curve));
+            assert!(NativeAxisGroup::set(app, &mut groups, &scope, current, curve_only));
+            assert_eq!(reopen(&groups), curve_only);
+            let restored = choose(response, curve_only, t!("Inherit"));
+            assert_eq!(restored, inherited);
+            assert!(NativeAxisGroup::set(app, &mut groups, &scope, curve_only, restored));
+            assert_eq!(groups, untouched, "last default removes only the exact override");
+            let current = reopen(&groups);
+            for field in [zone, response] {
+                let (labels, selected) = field.options(current);
+                assert_eq!(field.current(current), t!("Inherit"));
+                assert_eq!(labels[selected], t!("Inherit"));
+                assert_eq!(field.next(current, selected), Some(inherited));
+            }
+            assert_eq!(NativeAxisGroup::desired(app, &groups, &other_set), Some(other_saved));
+        }
+    }
+
     #[test]
     fn w52_side_and_action_set_readback_cancels_and_restores_exact_saved_axis() {
         use client::pads::NativeAxisGroup;
@@ -1117,4 +1228,52 @@ fn m29ye_trigger_range_touch_and_pad_share_current_calibrated_domain(){
     assert!(!right.checked_choices(prior,changed).iter().any(|(_,v)|right.pct(*v)==Some(36)));
     assert!(right.checked_choices(prior,NativeTriggerProof{caps:[true,false],..proof}).is_empty());
     assert_eq!(prior.right_trigger.end_pct,None);
+}
+
+#[cfg(test)]
+#[test]
+fn m42h_range_edge_nudge_leaves_inheritance_unchanged() {
+    use client::pads::{NativeTriggerProof, NativeTriggerRange};
+    for right in [false, true] {
+        let field = TriggerField::Start(right);
+        let proof = NativeTriggerProof {
+            caps: [true; 2],
+            ranges: [NativeTriggerRange::from_readback(0.25, 0.90); 2],
+        };
+        let mut saved = ScopedAxisTuning::default();
+        saved.trigger_mut(!right).end_pct = Some(80);
+        let rows = field.checked_choices(saved, proof);
+        let (lo, hi) = (25, 89);
+        let inherited = rows.iter().position(|(_, t)| field.pct(*t).is_none()).unwrap();
+        assert_eq!(rows[inherited].1, saved);
+        let mut draft = None;
+        for _ in 0..3 {
+            if let Some(next) = field.nudge_reviewed(&rows, lo, hi, lo, -1) {
+                draft = Some(next);
+            }
+            assert_eq!(draft, None, "outward repeat must not stage explicit inherited 25%");
+        }
+        assert_eq!(field.nudge_reviewed(&rows, lo, hi, hi, 1), None);
+        let inward = field.nudge_reviewed(&rows, lo, hi, lo, 1).unwrap();
+        assert_eq!(field.pct(rows[inward].1), Some(26));
+        assert_eq!(rows[inward].1.triggers()[usize::from(!right)], saved.triggers()[usize::from(!right)]);
+
+        // Direct touch deliberately choosing the boundary is still allowed.
+        let edge = field.at_x(&rows, lo, hi, 10.0, 50.0, 10.0).unwrap();
+        assert_eq!(field.pct(rows[edge].1), Some(25));
+        draft = Some(edge);
+        if let Some(next) = field.nudge_reviewed(&rows, lo, hi, lo, -1) {
+            draft = Some(next);
+        }
+        assert_eq!(draft, Some(edge), "an outward repeat must retain a prior explicit draft");
+
+        // A 26% end leaves a single legal explicit start. Both directions
+        // are no-ops; 26% start would meet the end and is not selectable.
+        let mut narrow = saved;
+        narrow.trigger_mut(right).end_pct = Some(26);
+        let rows = field.checked_choices(narrow, proof);
+        assert_eq!(rows.iter().filter_map(|(_, t)| field.pct(*t)).collect::<Vec<_>>(), [25]);
+        assert_eq!(field.nudge_reviewed(&rows, 25, 25, 25, -1), None);
+        assert_eq!(field.nudge_reviewed(&rows, 25, 25, 25, 1), None);
+    }
 }
