@@ -41,7 +41,7 @@ pub(crate) fn osk_cluster_spans(text: &str) -> Vec<(usize, usize)> {
     // have their own rules, and are not standalone pictograph prefixes.
     fn pictographic(c: char) -> bool {
         !extend(c) && !regional(c)
-            && matches!(c as u32, 0x2194..=0x2195 | 0x2300..=0x27ff | 0x1f000..=0x1faff)
+            && matches!(c as u32, 0x2194..=0x2195 | 0x2300..=0x27ff | 0x2b1b..=0x2b1c | 0x1f000..=0x1faff)
     }
     let mut spans = Vec::new();
     let mut start = 0;
