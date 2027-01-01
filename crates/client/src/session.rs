@@ -17680,7 +17680,7 @@ impl Online {
                     // An ambiguous same-turn list cannot be repaired by a late duplicate.
                     if !display_witness_valid && self.catalog_retry.display_witness_valid {
                         self.catalog_retry.display_witness_valid = false;
-                        sink(Event::StoreOsCatalogWitness(crate::state::StoreOsCatalogWitness::withdrawn(
+                        sink(Event::StoreOsCatalogWitness(crate::state::StoreOsCatalogWitness::display_invalidated(
                             self.me, self.launch_epoch, self.generation, self.catalog_retry.personal_turn)));
                     }
                     return Ok(None);

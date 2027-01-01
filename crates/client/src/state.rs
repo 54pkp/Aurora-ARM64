@@ -252,6 +252,12 @@ impl StoreOsCatalogWitness {
             rows: store_os_catalog_rows(apps).map(std::sync::Arc::new), preview_withdrawn: None }
     }
 
+    // A conflicting same-turn license list invalidates only the display proof.
+    // No AppID withdrawal is known until a scoped resolver receipt supplies it.
+    pub(crate) fn display_invalidated(owner: SteamId, epoch: u64, generation: u64, turn: u64) -> Self {
+        Self { owner, epoch, generation, turn, initial: false, rows: None, preview_withdrawn: None }
+    }
+
     pub(crate) fn withdrawn(
         owner: SteamId, epoch: u64, generation: u64, turn: u64, ids: HashSet<AppId>,
     ) -> Self {
@@ -4911,6 +4917,42 @@ mod m46v_session_causal_regression {
         state.apply(&Event::LaunchEpoch { owner: 7, epoch: 8 });
         state.apply(&Event::Link(crate::Link::Online));
         state
+    }
+
+    #[test]
+    fn ambiguous_same_turn_retires_display_without_removing_preview_or_personal_license() {
+        let mut state = live();
+        let apps = [42, 43].map(|app_id| OwnedApp {
+            app_id, kind: "game".into(), steamos_compat: 2, ..Default::default()
+        });
+        state.apply(&Event::CurrentCatalogLicense(crate::CurrentCatalogLicense {
+            owner: 7, epoch: 8, turn: 10, apps: None,
+        }));
+        state.apply(&Event::CurrentCatalogLicense(crate::CurrentCatalogLicense {
+            owner: 7, epoch: 8, turn: 10, apps: Some(std::sync::Arc::new([42].into_iter().collect())),
+        }));
+        state.apply(&Event::Apps(apps.to_vec()));
+        let initial = Event::StoreOsCatalogWitness(StoreOsCatalogWitness::from_rows(7, 8, 0, 10, true, &apps));
+        state.apply(&initial);
+        state.apply(&Event::StoreOsCoverage(crate::StoreOsCoveragePublication {
+            owner: 7, epoch: 8, generation: 0, turn: 10, status: crate::StoreOsCoverage::Complete, resume: None,
+        }));
+        let invalidate = |owner, epoch, generation, turn| Event::StoreOsCatalogWitness(
+            StoreOsCatalogWitness::display_invalidated(owner, epoch, generation, turn)
+        );
+        assert!(state.store_os_display_catalog_current());
+        for stale in [invalidate(6, 8, 0, 10), invalidate(7, 7, 0, 10),
+            invalidate(7, 8, 1, 10), invalidate(7, 8, 0, 9)] {
+            state.apply(&stale);
+            assert!(state.store_os_display_catalog_current());
+        }
+        state.apply(&invalidate(7, 8, 0, 10));
+        assert!(!state.store_os_display_catalog_current());
+        assert_eq!(state.apps.as_ref().unwrap().keys().copied().collect::<Vec<_>>(), [42, 43]);
+        assert!(state.has_current_catalog_license(42));
+        assert!(!state.has_current_catalog_license(43));
+        state.apply(&initial);
+        assert!(!state.store_os_display_catalog_current(), "late duplicate must not re-grant display proof");
     }
 
     #[test]
