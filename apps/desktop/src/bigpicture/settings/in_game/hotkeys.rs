@@ -178,6 +178,16 @@ impl ConfirmationFence {
         !self.blocked
     }
 
+    // The reducer can consume a real pad Reset/step and return None,
+    // including when it keeps the same candidate. It still competes with
+    // this physical pointer contact, from down through its eventual release.
+    fn observe_capture(&mut self, frame: u64, shown: ConfirmationView, pointer: bool,
+        keys: CaptureKeys, competing_pad: bool) -> bool
+    {
+        self.observe_input(frame, shown, pointer,
+            keys == CaptureKeys::Competing || (competing_pad && pointer))
+    }
+
     fn edited(&mut self, pointer: bool) {
         self.shown = None;
         self.retire_pointer |= pointer;
@@ -799,8 +809,8 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         i.pointer.primary_pressed() || i.pointer.primary_released()));
     let pointer = down || pointer_edge;
     let mut fence = ctx.data(|d| d.get_temp::<ConfirmationFence>(witness)).unwrap_or_default();
-    let semantic_stable = fence.observe_input(ctx.cumulative_frame_nr(), shown.clone(), pointer,
-        key_batch == CaptureKeys::Competing);
+    let semantic_stable = fence.observe_capture(ctx.cumulative_frame_nr(), shown.clone(), pointer,
+        key_batch, competing_pad);
     let panel = paint_capture_review(ctx, f.s, f.stick_scroll, &draft, &view, &shown,
         admitted_pass, waiting_release, semantic_stable, key_batch, edge, competing_pad,
         fence.review.shown.is_none());
@@ -1487,6 +1497,102 @@ mod tests {
                 assert_eq!(edit, Some(action));
                 assert_ne!(ConfirmationView::from_draft(&draft), original);
                 assert_eq!(draft.initial, view.pair);
+            }
+        }
+    }
+
+    #[test]
+    fn w53_recording_hotkey_noop_pad_reset_retires_footer_pointer_contact() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let saved_chord: menu_chords::Chord = serde_json::from_value(serde_json::json!({
+            "key": "R", "shift": true, "ctrl": true, "alt": false
+        })).unwrap();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let contact = |pos, pressed| vec![Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed,
+                modifiers: Modifiers::NONE }];
+        for which in [Which::Manual, Which::Recent] {
+            for reset_on_down in [false, true] {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let mut saved = menu_chords::MenuChords::default();
+                saved.set(which, Some(saved_chord.clone()));
+                let mut draft = Draft::new(synthetic_draft().scope, which, saved.clone(), 0);
+                // The user has deliberately previewed Unbind, but not saved it.
+                // Y Reset now leaves this same candidate because recording defaults are unbound.
+                draft.update(None);
+                let shown = ConfirmationView::from_draft(&draft);
+                let replacement = shown.pair.clone().unwrap();
+                assert_ne!(replacement, saved);
+                assert!(replacement.get(which).is_none());
+                let view = MenuChordView { pair: saved.clone(), pending: false, failed: false };
+                let mut fence = ConfirmationFence::default();
+                let paint = |textures: &mut FrameTextures, fence: &mut ConfirmationFence,
+                    draft: &mut Draft, events, pad: Option<DraftEdge>| {
+                    let mut seen = None;
+                    let mut out = ctx.run_ui(RawInput {
+                        screen_rect: Some(screen), events, ..Default::default()
+                    }, |ui| {
+                        let ctx = ui.ctx();
+                        if ctx.current_pass_index() != 0 || ctx.will_discard() { return; }
+                        if let Some(pad) = pad {
+                            menu_chords::store_draft(ctx, Some(draft.clone()));
+                            menu_chords::queue_draft_pad(ctx, pad);
+                            if let Some(queued) = menu_chords::draft(ctx) { *draft = queued; }
+                        }
+                        let frame = ctx.cumulative_frame_nr();
+                        let competing = draft.current_pad_edge(frame, None).is_some();
+                        let (keys, edge, waiting, _) = capture_edge(ctx, draft);
+                        let pointer = ctx.input(|i| i.pointer.primary_down()
+                            || i.pointer.primary_pressed() || i.pointer.primary_released());
+                        let shown = ConfirmationView::from_draft(draft);
+                        let semantic = fence.observe_capture(frame, shown.clone(), pointer,
+                            keys, competing);
+                        let panel = paint_capture_review(ctx, 1.0, 0.0, draft, &view, &shown,
+                            true, waiting, semantic, keys, edge, competing, fence.review.shown.is_none());
+                        let review = review_admission(&mut fence.review, ctx, &panel, pointer,
+                            edge, keys, waiting);
+                        if ctx.will_discard() { return; }
+                        let proposal = shown.confirmed(draft, semantic && review, false,
+                            confirm_intent(edge, panel.inner.confirm, keys, pointer));
+                        seen = Some((panel.inner.geometry, edge, competing, proposal));
+                    });
+                    textures.finish(&mut out);
+                    seen.expect("committed capture frame")
+                };
+                let mut geometry = None;
+                for _ in 0..6 {
+                    let (painted, _, _, proposal) =
+                        paint(&mut textures, &mut fence, &mut draft, vec![], None);
+                    assert!(proposal.is_none());
+                    geometry = Some(painted);
+                }
+                let geometry = geometry.unwrap();
+                assert!(geometry.full());
+                let pos = geometry.confirm.center();
+                let (_, down, down_pad, down_proposal) = paint(&mut textures, &mut fence,
+                    &mut draft, contact(pos, true), reset_on_down.then_some(DraftEdge::Reset));
+                assert_eq!((down, down_pad), (DraftEdge::None, reset_on_down));
+                assert!(down_proposal.is_none());
+                let (painted, up, up_pad, up_proposal) = paint(&mut textures, &mut fence,
+                    &mut draft, contact(pos, false), (!reset_on_down).then_some(DraftEdge::Reset));
+                assert_eq!((up, up_pad), (DraftEdge::None, !reset_on_down));
+                assert_eq!(painted, geometry, "the regression is not a geometry change");
+                assert!(up_proposal.is_none(), "a pointer sharing Y cannot save Unbind");
+                assert_eq!(ConfirmationView::from_draft(&draft), shown);
+                assert_eq!(draft.initial, saved);
+
+                // The retired contact must not suppress the next independent input.
+                assert!(paint(&mut textures, &mut fence, &mut draft, vec![], None).3.is_none());
+                let next = if reset_on_down {
+                    assert!(paint(&mut textures, &mut fence, &mut draft, contact(pos, true),
+                        None).3.is_none());
+                    paint(&mut textures, &mut fence, &mut draft, contact(pos, false), None).3
+                } else {
+                    paint(&mut textures, &mut fence, &mut draft, vec![], Some(DraftEdge::Confirm)).3
+                };
+                assert_eq!(next, Some(replacement));
+                assert_eq!(view.pair, saved, "proposals never write real preferences here");
             }
         }
     }
