@@ -225,6 +225,52 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn late_verify_receipts_do_not_retire_an_independent_download_or_publish_after_cancel() {
+        use crate::DownloadFinishError;
+        use local::manage::VerifyReport;
+
+        let late = |cancelled| {
+            let mut report = VerifyReport::default();
+            report.cancelled = cancelled;
+            Event::VerifyFinished {
+                app_id: 7,
+                result: Ok(report),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                qa_request: None,
+            }
+        };
+        for cancelled in [false, true] {
+            let mut state = State::default();
+            // The new worker can start and reach publication while an old
+            // verification observation is still in the presentation queue.
+            state.apply(&Event::Download(last(sample(DownloadPhase::Downloading), 2)));
+            state.apply(&late(cancelled));
+            assert_eq!(state.downloads[&7].phase, DownloadPhase::Downloading);
+            state.apply(&Event::Download(last(sample(DownloadPhase::Done), 3)));
+            state.apply(&late(cancelled));
+            let current = &state.downloads[&7];
+            assert_eq!(current.phase, DownloadPhase::Finishing);
+            assert_eq!(current.reused, 3);
+            assert!(current.error.is_none());
+
+            // Exact typed cancel retires only the download. A late verify
+            // cannot recreate it, nor stand in for a later worker result.
+            state.apply(&Event::DownloadFinished { app_id: 7, result: Err(DownloadFinishError::Cancelled) });
+            state.apply(&late(cancelled));
+            assert!(!state.downloads.contains_key(&7));
+            state.apply(&Event::Download(last(sample(DownloadPhase::Done), 11)));
+            state.apply(&late(cancelled));
+            assert_eq!(state.downloads[&7].phase, DownloadPhase::Finishing);
+            state.apply(&Event::DownloadFinished { app_id: 7, result: Ok(String::new()) });
+            assert_eq!(state.downloads[&7].phase, DownloadPhase::Done);
+            assert_eq!(state.downloads[&7].reused, 11);
+            state.apply(&late(cancelled));
+            assert_eq!(state.downloads[&7].phase, DownloadPhase::Done);
+        }
+    }
+
     #[test]
     fn duplicate_terminal_after_typed_cancel_does_not_resurrect_entry() {
         let mut state = State::default();
