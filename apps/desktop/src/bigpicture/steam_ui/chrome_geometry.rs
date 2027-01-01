@@ -149,6 +149,18 @@ mod m44g_chrome_geometry_tests {
     #[test]
     fn w53_m44g_chrome_reserves_real_overhang_at_both_edges() {
         let ctx = egui::Context::default();
+        // Headless egui is built without default_fonts. Use the same real face
+        // for this ink-bearing fixture regardless of the host's feature set.
+        let mut fonts = egui::FontDefinitions::empty();
+        let inter = egui::FontData::from_static(include_bytes!(
+            "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"
+        ));
+        fonts.font_data.insert("fixture-inter".into(), inter.into());
+        fonts.families.insert(
+            egui::FontFamily::Proportional,
+            vec!["fixture-inter".into()],
+        );
+        ctx.set_fonts(fonts);
         let mut textures = crate::test_textures::FrameTextures::default();
         // These are renderer inputs, not a policy test for choosing Auto.
         // Fractional DPI and a nonzero frame origin change tessellation snapping.
