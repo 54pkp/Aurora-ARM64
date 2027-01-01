@@ -115,6 +115,27 @@ impl Library {
         if client != value { client::set_app_controller(app,value); }
     }
 
+    #[cfg(test)]
+    pub(super) fn bind_game_input_test_root(&mut self, state: &client::State, root: &std::path::Path) {
+        self.steam_input_properties.root = Some(root.to_owned());
+        self.bind_game_input(Some((state.steam_id, state.launch_epoch)));
+    }
+
+    #[cfg(test)]
+    pub(super) fn await_game_input_test_load(&mut self, state: &client::State, app: AppId)
+        -> Option<crate::app::SteamInputRecord>
+    {
+        let result = self.steam_input_properties.loading.take().expect("private input loader started")
+            .recv_timeout(std::time::Duration::from_secs(5)).expect("private input loader replied");
+        let observed = result.as_ref().ok().and_then(|records| records.get(&app)).copied();
+        // Return the worker's actual result to the normal owner/epoch-checked consumer.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(result).expect("install private input result");
+        self.steam_input_properties.loading = Some(rx);
+        self.poll_game_input_load(state);
+        observed
+    }
+
     pub(super) fn poll_game_input_load(&mut self, state: &client::State) {
         if let Some(slot) = self.steam_input_properties.pending.as_ref()
             && self.egui.as_ref().is_some_and(|ctx| ctx.cumulative_frame_nr() > slot.last_frame.saturating_add(2))
@@ -384,16 +405,9 @@ fn m34f_steam_input_library_cold_projection_and_account_retirement() {
     state.account = "synthetic".into();
     let mut lib = Library::default();
     lib.account = Some(owner);
-    lib.steam_input_properties.root = Some(root.path().to_path_buf());
-    lib.bind_game_input(Some((owner,7)));
-    let rx = lib.steam_input_properties.loading.take().unwrap();
+    lib.bind_game_input_test_root(&state, root.path());
     assert_eq!(lib.selected_game_input(&state, app), None, "no admission until this owner's result is consumed");
-    let disk = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
-    assert_eq!(disk.get(&app),Some(&verified));
-    let (tx,rx) = std::sync::mpsc::channel();
-    tx.send(Ok(disk)).unwrap();
-    lib.steam_input_properties.loading = Some(rx);
-    lib.poll_game_input_load(&state);
+    assert_eq!(lib.await_game_input_test_load(&state, app), Some(verified));
     assert_eq!(lib.selected_game_input(&state, app), Some(desired));
     let other = app + 1;
     lib.settings_mut(other).controller = 2;

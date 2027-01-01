@@ -21573,7 +21573,7 @@ fn w177_bp_play_sends_one_launch_and_opens_the_progress_card() {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     const RECEIPT: &str = "w177: verified selected copy, stop refusal and progress card";
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let (_scratch, state, local, game) = {
+    let (scratch, state, local, game) = {
         use std::os::unix::fs::PermissionsExt;
         const CHILD_HOME: &str = "AURORA_W177_TEST_HOME";
         const TEST: &str = "builtin::library::w177_bp_play_sends_one_launch_and_opens_the_progress_card";
@@ -21626,6 +21626,28 @@ fn w177_bp_play_sends_one_launch_and_opens_the_progress_card() {
     let mut popup = None;
     crate::launch_popup::on_library_launch_sent(&mut popup, false, id, &game.name, 0.0);
     assert!(popup.is_none());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(lib.selected_game_input(&state, id), None);
+        // This install is real synthetic discovery, but a cold input policy is not a receipt.
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.run_main_action(&mut ctx, id);
+        assert!(commands.try_recv().is_err());
+        assert!(matches!(actions.as_slice(), [extensions::Action::Toast(text)] if text == t!("Game is unavailable")));
+        actions.clear();
+
+        let input = tempfile::Builder::new().prefix("w177-input-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(scratch.path()).unwrap();
+        let expected = crate::app::SteamInputStage::prepare(input.path(), state.steam_id, id, None, 1)
+            .unwrap().finish().unwrap();
+        lib.account = Some(state.steam_id);
+        lib.bind_game_input_test_root(&state, input.path());
+        assert_eq!(lib.selected_game_input(&state, id), None, "not authorized before readback");
+        assert_eq!(lib.await_game_input_test_load(&state, id), Some(expected));
+        assert_eq!(lib.selected_game_input(&state, id), Some(1));
+    }
     let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
     // BP Play uses this entry point; our receiver never starts a game process.
     lib.run_main_action(&mut ctx, id);
@@ -21633,8 +21655,9 @@ fn w177_bp_play_sends_one_launch_and_opens_the_progress_card() {
     assert!(matches!(commands.try_recv(), Ok(Command::Launch { app_id, install_dir, .. })
         if app_id == id && install_dir == game.install_dir));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    assert!(matches!(commands.try_recv(), Ok(Command::LaunchSelected { ticket, .. })
-        if ticket.app_id() == id && ticket.matches_row(&game) && ticket.matches_context(7, 9)));
+    assert!(matches!(commands.try_recv(), Ok(Command::LaunchSelected { ticket, args })
+        if ticket.app_id() == id && ticket.matches_row(&game) && ticket.matches_context(7, 9)
+            && args.controller == 1));
     assert!(commands.try_recv().is_err());
     let [extensions::Action::LibraryLaunchSent(sent)] = actions.as_slice() else {
         panic!("expected exactly one library launch receipt");
@@ -21649,6 +21672,20 @@ fn w177_bp_play_sends_one_launch_and_opens_the_progress_card() {
         actions.clear();
         let listed_only = local::LocalState { games: vec![game.clone()], ..Default::default() };
         let mut ctx = Ctx::new(&state, &listed_only, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.run_main_action(&mut ctx, id);
+        assert!(commands.try_recv().is_err());
+        assert!(matches!(actions.as_slice(), [extensions::Action::Toast(text)] if text == t!("Game is unavailable")));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        // Keep the same installed copy and viewer. A newer epoch retires the old receipt.
+        let mut stale = state.clone();
+        stale.apply(&client::Event::LaunchEpoch { owner: state.steam_id, epoch: 10 });
+        assert_eq!((stale.steam_id, stale.launch_epoch), (7, 10));
+        assert_eq!(lib.selected_game_input(&stale, id), None);
+        actions.clear();
+        let mut ctx = Ctx::new(&stale, &local, &theme, 1.0, &client, &mut registry, &mut actions);
         lib.run_main_action(&mut ctx, id);
         assert!(commands.try_recv().is_err());
         assert!(matches!(actions.as_slice(), [extensions::Action::Toast(text)] if text == t!("Game is unavailable")));
