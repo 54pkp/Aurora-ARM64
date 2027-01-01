@@ -151,41 +151,69 @@ struct ScopeCaptions {
 
 impl ScopeCaptions {
     fn read(doc: &LayoutDocument) -> Option<Self> {
-        let bases = doc.editable_action_sets().ok()?.into_iter()
-            .map(|(key, name)| {
-                let visible = visible_scope_name(&key, &name);
-                (key, visible)
-            }).collect();
-        let layers = doc.editable_action_layers().ok()?.into_iter()
-            .map(|(key, name, parent)| {
-                let visible = visible_scope_name(&key, &name);
-                (key, visible, parent)
-            }).collect();
+        let bases = unique_scope_captions(&doc.editable_action_sets().ok()?);
+        let raw_layers = doc.editable_action_layers().ok()?;
+        let mut layers = Vec::with_capacity(raw_layers.len());
+        for (parent, _) in &bases {
+            let siblings: Vec<_> = raw_layers.iter().filter(|(_, _, p)| p == parent)
+                .map(|(key, title, _)| (key.clone(), title.clone())).collect();
+            layers.extend(unique_scope_captions(&siblings).into_iter()
+                .map(|(key, caption)| (key, caption, parent.clone())));
+        }
         Some(Self { bases, layers })
     }
 
     fn parent(&self, key: &str) -> String {
-        let Some((_, name)) = self.bases.iter().find(|(id, _)| id == key) else {
-            return inline_caption(key);
-        };
-        named_caption(key, name, self.bases.iter().filter(|(_, n)| n == name).count() > 1)
+        self.bases.iter().find(|(id, _)| id == key)
+            .map_or_else(|| inline_caption(key), |(_, caption)| caption.clone())
     }
 
     fn layer(&self, parent: &str, key: &str) -> String {
-        let Some((_, name, _)) = self.layers.iter().find(|(id, _, p)| id == key && p == parent) else {
-            return inline_caption(key);
-        };
-        named_caption(key, name,
-            self.layers.iter().filter(|(_, n, p)| p == parent && n == name).count() > 1)
+        self.layers.iter().find(|(id, _, p)| id == key && p == parent)
+            .map_or_else(|| inline_caption(key), |(_, caption, _)| caption.clone())
     }
 }
 
 pub(super) fn base_set_caption(rows:&[(String,String)], key:&str, title:&str)->String {
-    let title = visible_scope_name(key, title);
-    let duplicate = rows.iter().filter(|(id, name)| visible_scope_name(id, name) == title)
-        .take(2).count() > 1;
-    named_caption(key, &title, duplicate)
+    unique_scope_captions(rows).into_iter().find(|(id, _)| id == key)
+        .map_or_else(|| visible_scope_name(key, title), |(_, caption)| caption)
 }
+
+// The first disambiguation can itself collide with an authored title, or
+// two different keys can have the same sanitized display spelling. Resolve
+// those final collisions too, within each set of visible siblings. The extra
+// number is only a caption, never the edit, selection or return identity.
+fn unique_scope_captions(rows: &[(String, String)]) -> Vec<(String, String)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let names: Vec<_> = rows.iter().map(|(key, title)| visible_scope_name(key, title)).collect();
+    let mut counts = BTreeMap::new();
+    for name in &names { *counts.entry(name.as_str()).or_insert(0usize) += 1; }
+    let mut labels: Vec<_> = rows.iter().zip(&names).map(|((key, _), name)|
+        (key.clone(), named_caption(key, name, counts[name.as_str()] > 1))).collect();
+    let mut totals = BTreeMap::new();
+    let mut used = BTreeSet::new();
+    for (_, label) in &labels {
+        *totals.entry(label.clone()).or_insert(0usize) += 1;
+        if let Some(number) = label.strip_prefix('#').and_then(|s| s.split_once(" · "))
+            .and_then(|(n, _)| n.parse::<usize>().ok())
+        {
+            used.insert(number);
+        }
+    }
+    let mut collisions: Vec<_> = (0..labels.len())
+        .filter(|&i| labels[i].1.is_empty() || totals[&labels[i].1] > 1).collect();
+    // Sorting exact keys means a reordered document does not exchange the
+    // labels of two otherwise identical-looking targets.
+    collisions.sort_by(|&a, &b| labels[a].0.cmp(&labels[b].0));
+    let mut number = 1usize;
+    for i in collisions {
+        while used.contains(&number) { number += 1; }
+        labels[i].1 = format!("#{number} · {}", labels[i].1);
+        number += 1;
+    }
+    labels
+}
+
 
 fn visible_scope_name(key: &str, title: &str) -> String {
     let name = inline_caption(title);
@@ -828,6 +856,114 @@ mod tests{
                 });
             }
         }
+    }
+
+
+    // The disambiguating caption itself can collide with a legal name, and
+    // imported keys can become equal only after display sanitization.
+    #[test]
+    fn m44i_author_caption_collision_after_key_prefix_does_not_shadow_target() {
+        let text = r#""controller_mappings" {
+            "actions" {
+                "Walk" {"title" "Shared"}
+                "Drive" {"title" "Shared"}
+                "Other" {"title" "[Walk] Shared"}
+                "Left  Key" {"title" "Space"}
+                "Left Key" {"title" "Space"}
+            }
+            "preset" {"id" "0" "name" "Walk"}
+            "preset" {"id" "1" "name" "Drive"}
+            "preset" {"id" "2" "name" "Other"}
+            "preset" {"id" "3" "name" "Left  Key"}
+            "preset" {"id" "4" "name" "Left Key"}
+            "aurora_layer_serial" "3"
+            "action_layers" {
+                "AuroraLayer_1" {"title" "Shared layer" "aurora_parent_set_key" "Drive" "aurora_layer_author_version" "1"}
+                "AuroraLayer_2" {"title" "Shared layer" "aurora_parent_set_key" "Drive" "aurora_layer_author_version" "1"}
+                "AuroraLayer_3" {"title" "[AuroraLayer_1] Shared layer" "aurora_parent_set_key" "Drive" "aurora_layer_author_version" "1"}
+            }
+            "preset" {"id" "5" "name" "AuroraLayer_1"}
+            "preset" {"id" "6" "name" "AuroraLayer_2"}
+            "preset" {"id" "7" "name" "AuroraLayer_3"}
+        }"#;
+        let doc = LayoutDocument::parse(text).unwrap();
+        let rows = doc.editable_action_sets().unwrap();
+        let labels: Vec<_> = rows.iter().map(|(key, title)| base_set_caption(&rows, key, title)).collect();
+        let distinct = labels.iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(distinct.len(), rows.len(), "every visible management scope must be distinguishable");
+        let scope = ScopeCaptions::read(&doc).unwrap();
+        for ((key, title), label) in rows.iter().zip(&labels) {
+            let op = Operation::AddLayer { parent:key.clone() };
+            assert_eq!(scope.parent(key), *label);
+            assert!(label.contains(title));
+            assert_eq!(base_rename_target_caption(&doc, key, "Scope"),
+                Some(format!("Scope: {label}")));
+            let author_rows = document_rows(&doc);
+            assert_eq!(op.return_target(&author_rows), Some(op.clone()));
+            assert_eq!(author_rows.iter().find(|(row, _, _)| row == &op).unwrap().1.lines().next(),
+                Some(format!("{}: {label}", t!("Action Set")).as_str()));
+        }
+        let layer_rows = doc.editable_action_layers().unwrap();
+        let layer_labels: Vec<_> = layer_rows.iter().map(|(key, _, parent)| scope.layer(parent, key)).collect();
+        assert_eq!(layer_labels.iter().collect::<std::collections::BTreeSet<_>>().len(), layer_rows.len());
+        for ((key, _, parent), label) in layer_rows.iter().zip(&layer_labels) {
+            let op = Operation::RenameLayer { parent:parent.clone(), key:key.clone() };
+            assert!(op.target_label(&doc).ends_with(label));
+            assert_eq!(op.return_target(&document_rows(&doc)), Some(op.clone()));
+        }
+        let mut reversed = rows.clone();
+        reversed.reverse();
+        for ((key, title), label) in rows.iter().zip(&labels) {
+            assert_eq!(base_set_caption(&reversed, key, title), *label, "row order must not change the caption identity");
+        }
+    }
+
+    #[test]
+    fn m44i_copy_and_rename_preview_cancel_preserves_original_and_inherited_bindings() {
+        let mut doc = LayoutDocument::parse(r#""controller_mappings" {
+            "aurora_legacy_startup_set" "Walk"
+            "preset" {"id" "0" "name" "Walk" "aurora_ordinary_bindings" {"A" "pad X"}}
+            "preset" {"id" "1" "name" "Drive" "aurora_ordinary_bindings" {"A" "pad Y"}}
+        }"#).unwrap();
+        let layer = Operation::AddLayer { parent:"Drive".into() }.edit(&mut doc,"Aux").unwrap();
+        let rename = Operation::RenameLayer { parent:"Drive".into(), key:layer.clone() };
+        let copy = Operation::CopyBase { parent:"Walk".into() };
+        let original = doc.write();
+        let before = doc.legacy_map_for_set(Some("Drive"), &[layer.as_str()]);
+        assert!(before.is_some());
+        let original_rows = document_rows(&doc);
+        let overlong = "x".repeat(129);
+        for invalid in ["", " ", "walk", "#Token", overlong.as_str()] {
+            let mut preview = doc.clone();
+            assert!(copy.edit(&mut preview, invalid).is_err());
+            assert!(rename.edit(&mut preview, invalid).is_err());
+            assert_eq!(preview.write(), original, "failed preview is atomic");
+        }
+        let title = "新しい action set";
+        let mut preview = doc.clone();
+        let fresh = copy.edit(&mut preview, title).unwrap();
+        assert_ne!(fresh, "Walk");
+        assert_eq!(preview.legacy_map_for_set(Some(fresh.as_str()), &[]),
+            doc.legacy_map_for_set(Some("Walk"), &[]));
+        assert_eq!(preview.custom_legacy_startup_set(), Some("Walk"));
+        assert_eq!(preview.legacy_map_for_set(Some("Drive"), &[layer.as_str()]), before);
+        rename.edit(&mut preview, "Unsaved rename").unwrap();
+        assert_eq!(rename.draft(&preview).as_deref(), Some("Unsaved rename"));
+        drop(preview);
+        assert_eq!(doc.write(), original);
+        assert_eq!(rename.draft(&doc).as_deref(), Some("Aux"));
+        assert_eq!(copy.draft(&doc).as_deref(), Some(""));
+        let reopened = LayoutDocument::parse(&doc.write()).unwrap();
+        let new_rows = document_rows(&reopened);
+        assert_eq!(new_rows, original_rows);
+        assert_eq!(rename.return_target(&new_rows), Some(rename.clone()));
+        assert_eq!(reopened.legacy_map_for_set(Some("Drive"), &[layer.as_str()]), before);
+        assert_eq!(reopened.custom_legacy_startup_set(), Some("Walk"));
+        assert!(reopened.editable_action_sets().unwrap().iter().all(|(key, _)| key != &fresh));
+        // A new explicit copy after cancellation still needs a fresh draft.
+        let mut reopened = reopened;
+        assert!(copy.edit(&mut reopened, "").is_err());
+        assert_eq!(reopened.write(), original);
     }
 
 }
