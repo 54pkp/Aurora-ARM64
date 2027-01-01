@@ -1778,6 +1778,7 @@ pub(super) struct MenuFullscreen {
     workspace: u64,
     xid: Option<u64>,
     path: Vec<u64>,
+    native_bounds: Option<split::NativeMenuBounds>,
 }
 
 impl MenuFullscreen {
@@ -1901,7 +1902,12 @@ fn menu_scene_on(
             && stacked_path && focused.as_slice() == [Some(v)] => {}
         _ => return None,
     }
-    let result = MenuFullscreen { game: v, process, home, workspace, xid, path };
+    let native_bounds = if n["shell"] == "xdg_shell" {
+        Some(split::NativeMenuBounds::verify(ws, n)?)
+    } else {
+        None
+    };
+    let result = MenuFullscreen { game: v, process, home, workspace, xid, path, native_bounds };
     known.is_none_or(|old| old == &result).then_some(result)
 }
 /// A native toplevel is an addressable leaf, not merely a node whose label or
