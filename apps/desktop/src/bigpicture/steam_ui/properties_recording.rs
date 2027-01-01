@@ -546,9 +546,31 @@
                 else if master_off { t!("Enable recording in Settings first") }
                 else if save_label.is_some() && reason != status_text { reason }
                 else { local_hint };
-            let rec_act = if odin_body || master_off || save_label.is_some() {
-                let heading = t!("Game Recording");
-                let manage_label = t!("Manage Game Recording");
+            // The classic action row ellipsizes its right 45% lane and both
+            // left lines. Reuse the measured card when those captions do not fit.
+            let classic_caption_overflow = |p: &egui::Painter, heading: &str, detail: Option<&str>, value: &str, editable: bool| {
+                let inner = (width - 28.0 * s).max(1.0);
+                let value_w =
+                    paint::text_width(p, value, w::font(SpTypography::ACTIVITY_META * s));
+                let left_lane = (inner - value_w - 12.0 * s).max(1.0);
+                let title_font = if editable {
+                    w::font_medium(SpTypography::FIELD_LABEL * s)
+                } else {
+                    w::font(SpTypography::FIELD_LABEL * s)
+                };
+                let value_lane = (inner * if editable { 0.45 } else { 0.55 }).max(1.0);
+                heading.contains('\n') || value.contains('\n') || detail.is_some_and(|text| text.contains('\n'))
+                    || recording_property_stack(
+                        paint::text_width(p, heading, title_font),
+                        detail.map_or(0.0, |text| paint::text_width(p, text,
+                            w::font(SpTypography::FIELD_DESC * s))),
+                        value_w, left_lane, value_lane,
+                    )
+            };
+            let heading = t!("Game Recording");
+            let manage_label = t!("Manage Game Recording");
+            let manage_wraps = classic_caption_overflow(ui.painter(), heading, Some(&status_text), manage_label, true);
+            let rec_act = if odin_body || master_off || save_label.is_some() || manage_wraps {
                 let layout = BigPicture::measure_recording_manage_card(
                     ui.painter(), pos2(left, y), width, s, if master_off { 96.0 * s } else { card_detail_h },
                     heading, &status_text, hint, manage_label,
@@ -587,8 +609,8 @@
                 y += row_h;
                 guarded_complete_property_row(ui,&mut bp.focus,settings_id,r,clip,settings_scope,|ui,focus|
                     primitives::sp_row_action(ui, focus, settings_id, r, clip,
-                        t!("Game Recording"), Some(&status_text),
-                        Some(t!("Manage Game Recording")), false, s).activated)
+                        heading, Some(&status_text),
+                        Some(manage_label), false, s).activated)
             };
             if rec_act && recording_property_input_pass(ui.ctx()) {
                 let prior_depth=bp.stack.len();
@@ -637,7 +659,8 @@
                 policy_detail.as_ref().map(|(label, detail)| (*label, detail.as_str())),
             );
             let cue_font = w::font(SpTypography::FIELD_DESC * s);
-            let policy_act = if odin_body || master_off {
+            let policy_wraps = classic_caption_overflow(ui.painter(), title, None, policy_value, policy_ready);
+            let policy_act = if odin_body || master_off || policy_wraps {
                 let p = ui.painter();
                 let pad = (12.0 * s).min(width * 0.08);
                 let inner = (width - 2.0 * pad).max(1.0);
@@ -654,7 +677,7 @@
                 let well_w = if stacked { inner } else { well_w };
                 let text_w = if stacked { inner } else { inline_left };
                 let face_pad = (12.0 * s).min(well_w * 0.12);
-                let arrow_lane = (24.0 * s).min(well_w * 0.23);
+                let arrow_lane = if policy_ready { (24.0 * s).min(well_w * 0.23) } else { face_pad };
                 let label = recording_wrapped_galley(p, title, title_font.clone(), text_w);
                 let sub = recording_wrapped_galley(p, &cue, cue_font, text_w);
                 let value = recording_wrapped_galley(p, policy_value, title_font,
@@ -700,11 +723,13 @@
                             Align2::LEFT_TOP, &cue, sub, description);
                         paint::line_galley(&p, pos2(well.left()+face_pad,well.center().y),
                             Align2::LEFT_CENTER, policy_value, value, ink);
-                        let tip = pos2(well.right() - arrow_lane * 0.5, well.center().y);
-                        let size = (5.0 * s).min(well.width() * 0.08);
-                        p.add(egui::Shape::convex_polygon(vec![
-                            tip + vec2(-size, -size * 0.45), tip + vec2(size, -size * 0.45), tip + vec2(0.0, size * 0.55)
-                        ], ink, Stroke::NONE));
+                        if policy_ready {
+                            let tip = pos2(well.right() - arrow_lane * 0.5, well.center().y);
+                            let size = (5.0 * s).min(well.width() * 0.08);
+                            p.add(egui::Shape::convex_polygon(vec![
+                                tip + vec2(-size, -size * 0.45), tip + vec2(size, -size * 0.45), tip + vec2(0.0, size * 0.55)
+                            ], ink, Stroke::NONE));
+                        }
                     }
                     hit.is_some_and(|hit| hit.activated)
                 };
