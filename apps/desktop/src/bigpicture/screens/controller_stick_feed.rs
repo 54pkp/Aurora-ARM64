@@ -137,9 +137,13 @@ impl<E: PartialEq> ReadOnlyStickFeed<E> {
             .is_some_and(|age| age <= CAL_SAMPLE_MAX_AGE)
     }
 
-    pub(super) fn revoke(&mut self) {
+    fn clear_report(&mut self) {
         self.sample = None;
         self.selected_pad = None;
+    }
+
+    pub(super) fn revoke(&mut self) {
+        self.clear_report();
         self.retired = true;
     }
 
@@ -150,8 +154,7 @@ impl<E: PartialEq> ReadOnlyStickFeed<E> {
         generation: impl FnOnce(&str) -> Option<u32>,
         proof: impl FnOnce(&client::DetectedController) -> Option<E>,
     ) {
-        self.sample = None;
-        self.selected_pad = None;
+        self.clear_report();
         if self.retired || !Self::fresh(now, self.permitted_at) {
             return;
         }
@@ -233,7 +236,7 @@ impl<E: PartialEq> ReadOnlyStickFeed<E> {
     }
 
     pub(super) fn read(
-        &self,
+        &mut self,
         now: std::time::Instant,
         generation: impl FnOnce(&str) -> Option<u32>,
         proof: impl FnOnce(&client::DetectedController) -> Option<E>,
@@ -243,14 +246,194 @@ impl<E: PartialEq> ReadOnlyStickFeed<E> {
         }
         let (at, sample) = self.sample?;
         let (id, expected) = self.bound.as_ref()?;
-        if !Self::fresh(now, at) || generation(id) != Some(*expected) {
+        if !Self::fresh(now, at) {
             return None;
         }
-        if let Some(target) = &self.target
-            && proof(self.selected_pad.as_ref()?).as_ref() != Some(&target.proof)
+        // The native rosters can change on a redraw before the next input
+        // callback. Restoring permission is not a new source observation.
+        let same_source = match generation(id).filter(|&g| g != 0) {
+            None => None,
+            Some(current) if current != *expected => Some(false),
+            Some(_) => match &self.target {
+                None => Some(true),
+                Some(target) => self
+                    .selected_pad
+                    .as_ref()
+                    .and_then(proof)
+                    .map(|current| current == target.proof),
+            },
+        };
+        match same_source {
+            Some(true) => Some(sample),
+            Some(false) => {
+                self.revoke(); // A confirmed replacement cannot inherit the visit.
+                None
+            }
+            None => {
+                self.clear_report(); // Temporary loss: accept a new matching beat.
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod m42m_feed_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn report(id: &str, axes: [f32; 4]) -> client::DetectionSnapshot {
+        let [raw_lx, raw_ly, raw_rx, raw_ry] = axes;
+        client::DetectionSnapshot {
+            backend: "SDL3",
+            controllers: vec![client::DetectedController {
+                id: id.into(),
+                name: "Synthetic pad".into(),
+                family: client::ControllerFamily::Generic,
+                vendor_id: 1,
+                product_id: 2,
+                connection: client::ConnectionKind::Wired,
+                slot: Some(0),
+                battery_percent: None,
+                backend: "SDL3",
+                has_rumble: false,
+                has_gyro: false,
+                live: client::LiveInput {
+                    raw_lx,
+                    raw_ly,
+                    raw_rx,
+                    raw_ry,
+                    pad_test: client::pads::PadTestObservation {
+                        axes: [Some(true); 6],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            }],
+            note: None,
+        }
+    }
+
+    #[test]
+    fn m42m_read_gap_requires_a_new_axis_beat() {
+        let now = Instant::now();
+        let next = now + Duration::from_millis(1);
+        let old = report("same-slot", [0.75, -0.25, -1.0, 0.5]);
+        let live = |_: &str| Some(7);
+        let endpoint = |_: &client::DetectedController| Some(21u32);
+        // A transient loss of either gate is not a disconnect. Stay on this visit,
+        // but restoring the gate alone is not a new measurement.
+        for lose_proof in [false, true] {
+            let mut feed = ReadOnlyStickFeed::new(
+                now,
+                Some(ReadOnlyStickTarget::synthetic("same-slot", 7, 21)),
+            );
+            feed.ingest(&old, now, live, endpoint);
+            let first = feed.read(now, live, endpoint).unwrap();
+            assert_eq!(
+                (first.left, first.right),
+                (Some((0.75, 0.25)), Some((-1.0, -0.5)))
+            );
+            assert_eq!(feed.read(next, live, endpoint), Some(first)); // ordinary redraw
+            if lose_proof {
+                assert_eq!(feed.read(next, live, |_| None), None);
+            } else {
+                assert_eq!(feed.read(next, |_| None, endpoint), None);
+            }
+            assert_eq!(feed.read(next, live, endpoint), None, "no new source beat");
+            assert!(!feed.retired);
+
+            // Unusable input cannot fill the gap. An invalid axis pair does not
+            // poison the other stick, and an actual centered release is data.
+            feed.ingest(&report("same-slot", [f32::NAN; 4]), next, live, endpoint);
+            assert_eq!(feed.read(next, live, endpoint), None);
+            feed.ingest(
+                &report("same-slot", [0.0, 0.0, f32::INFINITY, 0.25]),
+                next,
+                live,
+                endpoint,
+            );
+            let release = feed.read(next, live, endpoint).unwrap();
+            assert_eq!(
+                (release.observation, release.left, release.right),
+                (2, Some((0.0, 0.0)), None)
+            );
+            feed.ingest(
+                &report("same-slot", [-0.25, 0.5, 0.125, -0.5]),
+                next,
+                live,
+                endpoint,
+            );
+            let moving = feed.read(next, live, endpoint).unwrap();
+            assert_eq!(
+                (moving.observation, moving.left, moving.right),
+                (3, Some((-0.25, -0.5)), Some((0.125, 0.5)))
+            );
+        }
+    }
+
+    #[test]
+    fn m42m_replacement_seen_on_redraw_retires_only_the_old_visit() {
+        let now = Instant::now();
+        let a = report("same-slot", [0.75, -0.5, 0.25, 0.0]);
+        let b = report("same-slot", [-0.25, 0.0, 0.0, 0.0]);
+        // Same slot, printed ID and model. The producer can publish the new
+        // identity before delivering its axes to the passive subscriber.
+        for (targeted, replacement_gen, replacement_proof) in
+            [(false, 8, 21), (true, 8, 21), (true, 7, 22)]
         {
-            return None;
+            let target = |g, p| targeted.then(|| ReadOnlyStickTarget::synthetic("same-slot", g, p));
+            let mut feed = ReadOnlyStickFeed::new(now, target(7, 21));
+            feed.ingest(&a, now, |_| Some(7), |_| Some(21));
+            assert!(feed.read(now, |_| Some(7), |_| Some(21)).is_some());
+            assert_eq!(
+                feed.read(now, |_| Some(replacement_gen), |_| Some(replacement_proof)),
+                None
+            );
+            assert_eq!(
+                feed.read(now, |_| Some(7), |_| Some(21)),
+                None,
+                "old cached axes must not return"
+            );
+            feed.ingest(&a, now, |_| Some(7), |_| Some(21)); // late beat from the old route
+            assert!(feed.retired && feed.read(now, |_| Some(7), |_| Some(21)).is_none());
+
+            let mut reopened =
+                ReadOnlyStickFeed::new(now, target(replacement_gen, replacement_proof));
+            assert_eq!(
+                reopened.read(now, |_| Some(replacement_gen), |_| Some(replacement_proof)),
+                None
+            );
+            reopened.ingest(
+                &b,
+                now,
+                |_| Some(replacement_gen),
+                |_| Some(replacement_proof),
+            );
+            let first = reopened
+                .read(now, |_| Some(replacement_gen), |_| Some(replacement_proof))
+                .unwrap();
+            assert_eq!(
+                (first.instance, first.observation, first.left, first.right),
+                (replacement_gen, 1, Some((-0.25, 0.0)), Some((0.0, 0.0)))
+            );
+            let empty = client::DetectionSnapshot {
+                backend: "SDL3",
+                controllers: vec![],
+                note: None,
+            };
+            reopened.ingest(
+                &empty,
+                now,
+                |_| Some(replacement_gen),
+                |_| Some(replacement_proof),
+            );
+            assert!(
+                reopened.retired
+                    && reopened
+                        .read(now, |_| Some(replacement_gen), |_| Some(replacement_proof))
+                        .is_none()
+            );
         }
-        Some(sample)
     }
 }
