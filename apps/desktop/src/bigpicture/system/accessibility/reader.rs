@@ -2297,6 +2297,92 @@ mod tests {
     }
 
     #[test]
+    fn w53_m43c_explicit_reader_voice_survives_missing_and_duplicate_backends() {
+        use super::super::{AccessibilityConfig, ReaderLanguage};
+
+        let raw = r#"{"screen_reader_settings":{"enabled":true,"language":"zh-CN","volume":63}}"#;
+        let persisted = AccessibilityConfig::from_json(raw).unwrap();
+        let manual = persisted.reader_settings();
+        assert_eq!(manual.language, ReaderLanguage::SimplifiedChinese);
+
+        let start = Instant::now();
+        let mut state = Mailbox::default();
+        assert!(state.configure_at(manual, i18n::Lang::English, start));
+        let old_probe = state.take_probe().unwrap();
+        assert!(state.offer_at("Public control", start));
+        state.finish_probe_at(old_probe, fixed_available(|_| CandidateEvidence::Ineligible), start);
+        assert!(state.failed && state.pending.is_none());
+        assert_eq!(state.settings, manual);
+
+        // A fresh locale publication changes public label ownership, not
+        // the selected voice. An old missing receipt cannot poison it.
+        let now = start + Duration::from_millis(10);
+        let locale = i18n::Lang::French;
+        assert!(state.configure_at(manual, locale, now));
+        let current_probe = state.take_probe().unwrap();
+        state.finish_probe_at(old_probe, false, now);
+        assert!(!state.failed);
+        state.finish_probe_at(current_probe, false, now);
+        assert!(!state.offer_at("Public control", now));
+        let retry = now + MISSING_BACKEND_REPROBE;
+        let Work::Probe(revision) = state.next_work(retry, locale) else {
+            panic!("independent backend recovery probe was not scheduled");
+        };
+        state.finish_probe_at(revision, fixed_available(|_| CandidateEvidence::Eligible), retry);
+        assert!(!state.failed);
+        assert!(matches!(state.next_work(retry, locale), Work::Idle));
+        assert_eq!(state.settings, manual);
+
+        // Reopen the exact actual stored configuration after the unavailable
+        // interval. Both providers may report available, but never both speak.
+        let saved = persisted.to_json_pretty().unwrap();
+        let mut reopened = AccessibilityConfig::from_json(&saved).unwrap();
+        assert_eq!(reopened.reader_settings(), manual);
+        for (primary, expected_path, expected_voice) in [
+            (true, "/usr/bin/espeak-ng", "cmn"),
+            (false, "/usr/bin/espeak", "zh"),
+        ] {
+            let mut reopened_state = Mailbox::default();
+            assert!(reopened_state.configure_at(reopened.reader_settings(), locale, retry));
+            let probe = reopened_state.take_probe().unwrap();
+            let evidence = |path| {
+                if primary || path == "/usr/bin/espeak" { CandidateEvidence::Eligible }
+                else { CandidateEvidence::Ineligible }
+            };
+            reopened_state.finish_probe_at(probe, fixed_available(evidence), retry);
+            assert!(reopened_state.offer_at("Fresh public control", retry));
+            let Work::Speech(job) = reopened_state.next_work(retry, locale) else {
+                panic!("fresh, current public focus did not get a speech ticket");
+            };
+            assert_eq!(job.language, i18n::Lang::SimplifiedChinese);
+            let mut attempted = vec![];
+            let chosen = launch_fixed(&job, evidence,
+                || reopened_state.can_handoff_at(&job, locale, retry),
+                |path, params| { attempted.push((path, params.voice)); Ok(()) }).unwrap();
+            assert_eq!(chosen, Some(()));
+            assert_eq!(attempted, [(expected_path, expected_voice)]);
+            reopened_state.finish_drained_at(job.generation, locale, OutputReceipt::Success, true, retry);
+            assert!(!reopened_state.failed);
+        }
+
+        // Auto follows the freshly admitted interface language only after a
+        // real choice; neither provider observation wrote that preference.
+        reopened.set_reader_settings(ReaderSettings { language: ReaderLanguage::Auto, ..manual });
+        let auto = AccessibilityConfig::from_json(&reopened.to_json_pretty().unwrap())
+            .unwrap().reader_settings();
+        let mut auto_state = Mailbox::default();
+        assert!(auto_state.configure_at(auto, locale, retry));
+        let probe = auto_state.take_probe().unwrap();
+        auto_state.finish_probe_at(probe, true, retry);
+        assert!(auto_state.offer_at("Fresh public control", retry));
+        let Work::Speech(job) = auto_state.next_work(retry, locale) else {
+            panic!("Auto failed to admit current public focus");
+        };
+        assert_eq!(job.language, locale);
+        assert_eq!(speech_params(job.settings, job.language, false).voice, "fr");
+    }
+
+    #[test]
     fn w50_reader_parameters_are_bounded_literal_voices_not_option_text() {
         assert_eq!(speech_params(on(), i18n::Lang::English, false), SpeechParams {
             amplitude: 100, speed: 170, pitch: 50, voice: "en"
