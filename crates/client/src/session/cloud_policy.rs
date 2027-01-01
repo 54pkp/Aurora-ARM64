@@ -419,11 +419,11 @@ impl Policy {
 
 #[cfg(test)]
 mod queued_regressions {
-    use super::super::Queued;
+    use super::super::{CloudInbox, Queued};
     use super::{Inbox, Policy};
     use crate::{Command, LaunchArgs, cloud::Mode};
 
-    fn prefs(inbox: &Inbox, account: u64, enabled: bool, disabled: Vec<u32>) -> Queued {
+    fn prefs(inbox: &CloudInbox, account: u64, enabled: bool, disabled: Vec<u32>) -> Queued {
         Queued::new(Command::CloudPreferences { account, enabled, disabled, steam_root: None }, inbox)
     }
 
@@ -434,7 +434,7 @@ mod queued_regressions {
 
     #[test]
     fn real_queue_revokes_at_send_and_rejects_stale_or_unscoped_settings() {
-        let inbox = Inbox::default();
+        let inbox = CloudInbox::default();
         let mut p = inbox.login(17);
         assert!(accept(&mut p, prefs(&inbox, 17, true, vec![])));
         let old = p.permit(7).unwrap();
@@ -507,7 +507,7 @@ mod queued_regressions {
 
     #[test]
     fn w52_m28o_cold_offline_login_can_stage_but_cannot_authorize_cloud_transfer() {
-        let inbox = Inbox::default();
+        let inbox = CloudInbox::default();
         let mut policy = inbox.login_for_link(17, true);
         assert!(accept(&mut policy, prefs(&inbox, 17, true, vec![])));
         assert!(policy.enabled(7), "keep the accepted per-game preference");
@@ -538,7 +538,7 @@ mod queued_regressions {
 
     #[test]
     fn queued_conflict_and_play_anyway_cannot_survive_reconnect() {
-        let inbox = Inbox::default();
+        let inbox = CloudInbox::default();
         let mut p = inbox.login(17);
         assert!(accept(&mut p, prefs(&inbox, 17, true, vec![])));
         let decision = Queued::new(Command::CloudSync {
@@ -560,6 +560,41 @@ mod queued_regressions {
         assert!(!waiting.valid() && !p.finished(7) && !p.can_retry(7));
         assert!(p.preflight(7).is_some());
     }
+    #[test]
+    fn m50f_engine_inbox_clone_shares_revocation_but_old_queue_cannot_rebind_after_relogin() {
+        let producer = CloudInbox::default();
+        let consumer = producer.clone();
+        let mut original = consumer.login(17);
+        assert!(accept(&mut original, prefs(&producer,17,true,vec![])));
+        let previous = original.permit(7).unwrap();
+        let off = prefs(&producer,17,true,vec![7]);
+        assert!(!previous.valid(), "producer revokes the consumer's actual shared grant at enqueue");
+        assert!(accept(&mut original,off));
+        assert!(!original.enabled(7));
+        let stale_choice = Queued::new(Command::CloudSync {
+            app_id: 7, install_dir: "synthetic".into(), mode: Mode::Sync,
+            keep_local: vec![], keep_cloud: vec![], then_launch: Some(LaunchArgs::default()),
+        }, &producer);
+        assert!(original.manual_at(stale_choice.cloud_revision).unwrap().valid());
+        let stale_prefs = prefs(&producer,17,true,vec![]);
+        let mut successor = consumer.login(17);
+        let new_prefs = prefs(&producer,17,true,vec![7]);
+        assert_eq!(consumer.revision(),new_prefs.cloud_revision);
+        assert!(!original.belongs(new_prefs.cloud_revision));
+        assert!(!original.current(new_prefs.cloud_revision,7));
+        assert!(!accept(&mut successor,stale_prefs));
+        assert!(accept(&mut successor,new_prefs));
+        assert!(!successor.enabled(7));
+        assert!(!successor.belongs(stale_choice.cloud_revision));
+        assert!(successor.manual_at(stale_choice.cloud_revision).is_none());
+        assert!(!previous.valid());
+        let fresh = Queued::new(Command::CloudSync {
+            app_id: 7, install_dir: "synthetic".into(), mode: Mode::Check,
+            keep_local: vec![], keep_cloud: vec![], then_launch: None,
+        }, &producer);
+        assert!(successor.manual_at(fresh.cloud_revision).unwrap().valid());
+    }
+
 }
 
 #[cfg(test)]
@@ -772,7 +807,7 @@ mod tests {
 
     #[test]
     fn offline_edits_keep_the_queue_not_the_old_transfer_or_consent() {
-        let q = Inbox::default();
+        let q = super::super::CloudInbox::default();
         let mut p = q.login(17);
         let first = q.issue(Some(17), true, &[]);
         assert!(p.apply(first, true, vec![]));

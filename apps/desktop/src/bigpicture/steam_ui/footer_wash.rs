@@ -76,7 +76,7 @@ mod tests {
     #[test]
     fn w53_m49c_home_wash_is_under_narrow_long_caption_ink() {
         let ctx = Context::default();
-        ::ui::install_fonts(&ctx);
+        crate::bigpicture::steam_ui::install_controller_test_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 160.0));
         // Synthetic labels exercise the wash in isolation. The caller, not the
         // wash, supplies the separately measured foreground slots and clips.
@@ -126,7 +126,8 @@ mod tests {
                             for (slot, text) in slots.into_iter().zip(labels) {
                                 let mut job = egui::text::LayoutJob::simple_singleline(
                                     text.to_owned(),
-                                    ::ui::widgets::font_bold(12.0 * factor),
+                                    // Same named weight installed by both real font fixtures.
+                                    egui::FontId::new(12.0 * factor, egui::FontFamily::Name("bold".into())),
                                     Color32::WHITE,
                                 );
                                 job.wrap.max_width = slot.width() - 4.0;

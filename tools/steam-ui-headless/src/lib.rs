@@ -60,6 +60,9 @@ pub(crate) mod desktop_perf_hud_level;
 pub(crate) mod test_ui;
 #[cfg(test)]
 mod bigpicture {
+    pub(crate) mod steam_ui {
+        pub(crate) use crate::scene::install_controller_test_fonts;
+    }
     pub(crate) use crate::test_ui;
     pub(crate) use crate::desktop_frame_pacer as frame_pacer;
     pub(crate) use crate::desktop_perf_hud_level as perf_hud_layout;

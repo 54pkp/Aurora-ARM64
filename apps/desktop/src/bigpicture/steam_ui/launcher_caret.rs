@@ -300,8 +300,6 @@ mod tests {
 
     #[test]
     fn m48s_scrolled_han_reading_mark_is_atomic_next_to_emoji() {
-        use crate::bigpicture::osk::{OskState, delete_after_caret, delete_before_caret};
-
         let prefix = "Long search draft, ".repeat(12);
         let start = prefix.chars().count();
         let end = start + 2;
@@ -313,22 +311,21 @@ mod tests {
             assert_eq!(osk_snap_caret(&query, start + 1), end);
             assert_eq!(launcher_selection_bounds(&query, end..start + 1), Some(start..end));
             assert_eq!(osk_cluster(&query, end + 1, false), Some((end, end + 3)));
-            for backwards in [true, false] {
-                let mut editor = OskState::default();
-                let mut edited = query.clone();
-                editor.caret = if backwards { end } else { start };
-                assert!(if backwards {
-                    delete_before_caret(&mut editor, &mut edited, false)
-                } else {
-                    delete_after_caret(&mut editor, &mut edited)
-                });
-                assert_eq!(edited, format!("{prefix}{suffix}"));
-                assert_eq!(editor.caret, start);
+            // These are the exact ranges the real host deletion routines use.
+            // The live OskState mutation is tested separately in steam_ui::mod.
+            for (caret, backwards) in [(end, true), (start, false)] {
+                let (a, b) = osk_cluster(&query, caret, backwards).unwrap();
+                let remaining: String = query.chars().enumerate()
+                    .filter_map(|(i, ch)| (!(a..b).contains(&i)).then_some(ch))
+                    .collect();
+                assert_eq!((a, b), (start, end));
+                assert_eq!(remaining, format!("{prefix}{suffix}"));
             }
             for (scale, dpr) in [(1.0, 1.0), (1.25, 1.25), (1.42, 1.42), (1.5, 1.5)] {
                 let ctx = egui::Context::default();
                 ctx.set_pixels_per_point(dpr);
                 let mut textures = crate::test_textures::FrameTextures::default();
+                let mut observation = None;
                 let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
                     let galley = ui.painter().layout_no_wrap(
                         query.clone(), egui::FontId::proportional(18.0 * scale),
@@ -344,18 +341,25 @@ mod tests {
                             clip, stroke, 6.0 * scale),
                         clip.center().y - galley.size().y * 0.5,
                     );
-                    assert!(origin.x < clip.left());
+                    let mut samples = Vec::new();
                     for pair in [(start, end), (end, end + 3)] {
                         for step in 1..16 {
                             let sample = x(pair.0) + (x(pair.1) - x(pair.0)) * step as f32 / 16.0;
                             let at = egui::pos2(origin.x + sample, clip.center().y);
-                            assert!(clip.contains(at));
                             let picked = launcher_caret_from_paint(&query, &galley, origin, at);
-                            assert!([pair.0, pair.1].contains(&picked));
+                            samples.push((clip.contains(at), [pair.0, pair.1].contains(&picked)));
                         }
                     }
+                    observation = Some((origin.x < clip.left(), samples));
                 });
                 textures.finish(&mut frame);
+                let (scrolled, samples) = observation.expect("real paint frame");
+                assert!(scrolled);
+                assert_eq!(samples.len(), 30);
+                for (inside, atomic) in samples {
+                    assert!(inside);
+                    assert!(atomic);
+                }
             }
         }
         // The mark does not bridge a control or join an adjacent independent emoji.

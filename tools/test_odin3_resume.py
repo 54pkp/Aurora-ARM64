@@ -177,6 +177,10 @@ tracing = "0.1"
 """
 
 STUB_CLIENT_LIB = """\
+// The power transition test calls the real public State::apply. Keep the
+// hardware/profile adapters isolated while binding those two production types.
+pub use real_client::{Event, State};
+
 pub mod store {
     pub fn config_dir() -> std::path::PathBuf {
         // This stub crate is created under the probe's unique TempDir.
@@ -198,6 +202,23 @@ __RESUME_WAKE_PAD_TYPES__
 
 __RESUME_PERF_PROFILE__
 """
+
+def _resume_client_manifest() -> str:
+    # The lifecycle regression uses State::apply and its complete event
+    # admission/reduction path. Re-export the real dependency: copying a
+    # two-event State or faking a revision counter would bypass that test.
+    client = (ROOT / "crates" / "client").resolve(strict=True)
+    manifest = client / "Cargo.toml"
+    if not client.is_relative_to(ROOT) or not manifest.is_file():
+        raise ValueError("resume probe client dependency is not a repository crate")
+    config = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    if config["package"]["name"] != "client":
+        raise ValueError("resume probe client package identity changed")
+    path = json.dumps(client.as_posix(), ensure_ascii=False)
+    # Use an alias so the probe's existing no-device fixture crate can retain
+    # its 'client' name and private config/passive profile adapters.
+    return STUB_CLIENT_TOML + '\nreal_client = { package = "client", path = ' + path + " }\n"
+
 
 def _resume_wake_pad_types(source: Path) -> str:
     """Copy only the published identity value types, never a reader or registry."""
@@ -297,6 +318,8 @@ mod builtin {
     }
 }
 mod bigpicture {
+    use egui::{vec2, Rect};
+__RESUME_ROOT_SCALE__
     pub(crate) mod color_pass {
         pub(crate) fn live_output_hdr_active() -> bool { false }
     }
@@ -312,6 +335,7 @@ mod bigpicture {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         pub use controls::Backlight;
 __RESUME_SYSTEM_STATUS__
+__RESUME_OUTPUT_DENSITY__
     }
 }
 mod odin_resume;
@@ -948,6 +972,40 @@ mod odin_sway {
 '''.replace("__RESUME_GUARDIAN_SIGNATURE__", signature, 1)
 
 
+def _resume_root_scale(desktop_src: Path) -> str:
+    # Compile the actual root renderer's entire pure scaling calculation,
+    # including zoom round-trip handling and current-output identity gating.
+    block = _policy_span(
+        desktop_src / "bigpicture" / "mod.rs",
+        "/// Size everything for the screen: 1.0 on a 1080p TV, bigger on 4K, readable on 1280×800 handhelds.",
+        "// A value from the actual launcher layout, not a second read of live settings.",
+    )
+    functions = [
+        line.split("(", 1)[0] for line in block.splitlines() if line.startswith("fn ")
+    ]
+    if functions != [
+        "fn scale", "fn native_points", "fn picture_scale",
+        "fn resolve_auto_root_scale_ppi", "fn resolve_root_scale_ppi",
+    ]:
+        raise ValueError("resume probe root scale function boundary changed")
+    return block
+
+
+def _resume_output_density(desktop_src: Path) -> str:
+    source = desktop_src / "bigpicture" / "system.rs"
+    # These value declarations and their validation methods are independent
+    # of the physically active output readers between the two spans.
+    return _policy_span(
+        source,
+        "/// Physical output rotation from a live read-only compositor output provider.",
+        "// This is the static part of two observations from the authenticated Sway",
+    ) + _policy_span(
+        source,
+        "/// Why no verified current-output physical density is available for Auto root scale.",
+        "#[derive(Default)]\nstruct HostHardwareInfo {",
+    )
+
+
 def _resume_probe_source(desktop_src: Path) -> str:
     # display_ergonomics exercises crate-root QA persistence, including
     # directory/file identity and fail-closed permission checks. Compile
@@ -969,6 +1027,8 @@ def _resume_probe_source(desktop_src: Path) -> str:
     status = "\n".join("        " + line for line in status.rstrip().splitlines())
     return (
         PROBE.replace("__RESUME_SYSTEM_STATUS__", status, 1)
+        .replace("__RESUME_ROOT_SCALE__", _resume_root_scale(desktop_src), 1)
+        .replace("__RESUME_OUTPUT_DENSITY__", _resume_output_density(desktop_src), 1)
         + "\n" + qa_persistence + "\n" + _resume_guardian_boundary(desktop_src)
     )
 
@@ -1159,7 +1219,7 @@ def _write_resume_project(project: Path) -> None:
     _write_resume_snapshot_fixture(system_src, system_dst)
     for stub_name, toml_text, lib_text in (
         ("i18n", STUB_I18N_TOML, _resume_i18n_stub()),
-        ("client", STUB_CLIENT_TOML, _resume_client_stub()),
+        ("client", _resume_client_manifest(), _resume_client_stub()),
     ):
         stub_src = project / "stubs" / stub_name / "src"
         stub_src.mkdir(parents=True)
@@ -1189,6 +1249,37 @@ class ResumeDockBoundaryTests(unittest.TestCase):
             self.assertIn("#[cfg(test)]\nmod test_textures;", (src / "lib.rs").read_text(encoding="utf-8"))
             for path in ("test_textures.rs", "odin_resume/input.rs"):
                 self.assertEqual((src / path).read_bytes(), (DESKTOP / path).read_bytes())
+
+    def test_real_project_keeps_scale_and_power_lifecycle_sources(self):
+        with tempfile.TemporaryDirectory(prefix="resume-scale-power-project-") as temp:
+            project = Path(temp)
+            _write_resume_project(project)
+            src = project / "src"
+            generated = (src / "lib.rs").read_text(encoding="utf-8")
+            self.assertIn(_resume_root_scale(DESKTOP), generated)
+            self.assertIn(_resume_output_density(DESKTOP), generated)
+            self.assertNotIn("struct HostHardwareInfo", generated)
+            self.assertNotIn("struct DensityOutputTarget", generated)
+            for marker in ("__RESUME_ROOT_SCALE__", "__RESUME_OUTPUT_DENSITY__"):
+                self.assertNotIn(marker, generated)
+            # Preserve both production regressions byte-for-byte; the
+            # isolated root gains bindings rather than changing their tests.
+            for name, test in (
+                ("display_ergonomics.rs", "m47r_view_text_scale_restore_after_same_size_output_replug"),
+                ("armada_power.rs", "m48j_no_empty_frame_relaunch_retires_only_readback"),
+            ):
+                path = Path("bigpicture/system") / name
+                self.assertEqual((src / path).read_bytes(), (DESKTOP / path).read_bytes())
+                self.assertIn("fn " + test + "(", (src / path).read_text(encoding="utf-8"))
+            manifest = tomllib.loads((project / "stubs/client/Cargo.toml").read_text(encoding="utf-8"))
+            actual = manifest["dependencies"]["real_client"]
+            self.assertEqual(actual["package"], "client")
+            self.assertEqual(Path(actual["path"]).resolve(), (ROOT / "crates/client").resolve())
+            client_src = (project / "stubs/client/src/lib.rs").read_text(encoding="utf-8")
+            self.assertIn("pub use real_client::{Event, State};", client_src)
+            self.assertNotIn("pub struct State", client_src)
+            self.assertNotIn("pub enum Event", client_src)
+            self.assertIn('env!("CARGO_MANIFEST_DIR")', client_src)
 
     def test_sway_reader_rejects_missing_duplicate_reversed_and_crossed_boundaries(self):
         reader = self.READER + " -> usize {\n    7\n}\n"

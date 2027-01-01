@@ -923,7 +923,7 @@ mod tests {
     #[test]
     fn w53_action_set_chinese_pills_reflow_and_paint_full_text_on_switch() {
         let ctx = egui::Context::default();
-        ui::install_fonts(&ctx);
+        crate::bigpicture::steam_ui::install_controller_test_fonts(&ctx);
         let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0));
         let a = ["默认", "瞄准"];
@@ -936,6 +936,9 @@ mod tests {
             (a.as_slice(), b[0], false),
         ] {
             let mut cells = Vec::new();
+            let mut measured_height = 0.0;
+            let mut measured_pill_h = 0.0;
+            let mut measured_bottom = None;
             let mut output = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), ..Default::default()
             }, |ui| {
@@ -943,20 +946,24 @@ mod tests {
                 let p = ui.painter();
                 let pill_h = (34.0_f32 * s).max(paint::MIN_HIT_TARGET_PX);
                 let sets = action_set_layout(p, labels, 40.0, 280.0, s, pill_h);
-                assert_eq!(sets.cells.len(), labels.len());
-                assert_eq!(sets.height, sets.cells.last().unwrap().bottom());
-                let cells_at_y = sets.cells.iter().map(|r| r.translate(vec2(0.0, 50.0)));
-                cells = cells_at_y.collect();
-                extents.push(sets.height);
-                for (i, (cell, label)) in cells.iter().zip(labels).enumerate() {
-                    assert!(cell.left() >= 40.0 && cell.right() <= 320.01);
-                    assert!(cell.width() >= paint::MIN_HIT_TARGET_PX && cell.height() >= pill_h);
-                    assert!(cells[i + 1..].iter().all(|other| !cell.intersects(*other)));
+                measured_height = sets.height;
+                measured_bottom = sets.cells.last().map(|r| r.bottom());
+                measured_pill_h = pill_h;
+                cells = sets.cells.iter().map(|r| r.translate(vec2(0.0, 50.0))).collect();
+                for (cell, label) in cells.iter().zip(labels) {
                     paint_controller_label(p, cell.shrink2(vec2(6.0 * s, 0.0)), label,
                         w::font_bold(12.0 * s), Color32::WHITE, Align2::CENTER_CENTER);
                 }
             });
             textures.finish(&mut output);
+            assert_eq!(cells.len(), labels.len());
+            assert_eq!(Some(measured_height), measured_bottom);
+            extents.push(measured_height);
+            for (i, cell) in cells.iter().enumerate() {
+                assert!(cell.left() >= 40.0 && cell.right() <= 320.01);
+                assert!(cell.width() >= paint::MIN_HIT_TARGET_PX && cell.height() >= measured_pill_h);
+                assert!(cells[i + 1..].iter().all(|other| !cell.intersects(*other)));
+            }
             assert!(!output.shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Text(t) if t.galley.text() == other)));
             for (i, (label, cell)) in labels.iter().zip(&cells).enumerate() {
@@ -977,97 +984,6 @@ mod tests {
         assert_eq!(extents[0], extents[2], "return to A must retire B's larger extent");
     }
 
-
-    #[test]
-    fn w53_overview_localized_rear_grid_owns_binding_and_gear_after_bank_change() {
-        use super::super::controller::{
-            ActionSetPill, ControllerInputPreference, ControllerOverviewAction as Action,
-            ControllerOverviewModel, ControllerQuickSummary, RearBindingOrigin,
-            draw_controller_overview_mode, overview_action_set_id, overview_paddle_id,
-        };
-        use crate::bigpicture::focus::Focus;
-        use crate::test_textures::last_pass_widget;
-        use egui::Id;
-
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 1280.0));
-        let bank_ids = [Id::new("synthetic-safe-bank-a"), Id::new("synthetic-safe-bank-b")];
-        let rear_proof = Id::new("synthetic-rear-layout-witness");
-        let short = ["上一页", "下一页", "主菜单", "取消"];
-        let long = [
-            "长按左背键切换至下一组操作并保留当前游戏的显示设置",
-            "长按右背键显示上一页操作说明并保持布局预览开启",
-            "长按左下背键显示控制器快捷指令及完整按键名称",
-            "长按右下背键返回上一组并恢复原来的操作提示",
-        ];
-        let ctx = egui::Context::default();
-        ui::install_fonts(&ctx);
-        let mut textures = FrameTextures::default();
-        let mut focus = Focus::default();
-        let mut rear_rows = Vec::new();
-
-        for (active, select, labels) in [(0, 1, short), (1, 0, long), (0, 1, short)] {
-            let model = ControllerOverviewModel {
-                app_id: 42, game_title: "Synthetic layout",
-                steam_input_preference: ControllerInputPreference::Enabled,
-                virtual_target_label: None, virtual_face_label: None,
-                virtual_target_hint: None, device_preset_label: None, observed: None,
-                layout_name: "Fixture", can_edit: true, can_view: true,
-                can_open_input: false, can_open_calibration: false, rumble_enabled: false,
-                quick: Some(ControllerQuickSummary {
-                    extended_buttons_enabled: true, rear_origin: RearBindingOrigin::EndpointProven,
-                    rear_scope_proof: Some(rear_proof), rear_input_missing: false,
-                    rear_bindings: labels.map(str::to_owned),
-                    r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
-                    gyro_mode: "Off".into(), gyro_note: None, gyro_proof: None,
-                    odin_test: None, odin_overview: None, saved_layout: None, axes: None,
-                    action_sets: ["默认", "长按时使用另外一套快捷指令和显示提示"]
-                        .into_iter().zip(bank_ids)
-                        .map(|(label, proof)| ActionSetPill { proof: Some(proof), label: label.into() })
-                        .collect(),
-                    active_action_set: Some(active),
-                }),
-            };
-            let mut output = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(screen), focused: true, ..Default::default()
-            }, |ui| {
-                focus.current = Some(overview_action_set_id(model.app_id, Some(bank_ids[select])));
-                focus.begin(ui, None, true);
-                let (_, intent, _) = draw_controller_overview_mode(ui, &mut focus, screen, 0.0, 1.5, &model, None);
-                assert_eq!(intent, Some(Action::SelectActionSet(Some(bank_ids[select]))));
-            });
-            textures.finish(&mut output);
-            let targets: Vec<_> = (0..4).flat_map(|slot| [false, true].map(|gear| {
-                let id = overview_paddle_id(model.app_id, slot, gear);
-                let widget = last_pass_widget(&ctx, id).expect("real binding and gear response");
-                assert!(screen.contains_rect(widget.rect));
-                assert!(widget.interact_rect.width() >= 43.99 && widget.interact_rect.height() >= 43.99);
-                widget.rect
-            })).collect();
-            for (i, rect) in targets.iter().enumerate() {
-                assert!(targets[i + 1..].iter().all(|other| !rect.intersects(*other)));
-            }
-            assert_eq!(targets[0].top(), targets[2].top());
-            assert_eq!(targets[4].top(), targets[6].top());
-            assert!(targets[0].bottom() < targets[4].top());
-            for (slot, label) in labels.into_iter().enumerate() {
-                let binding = targets[2 * slot];
-                let gear = targets[2 * slot + 1];
-                assert!(binding.right() < gear.left());
-                let count_text = output.shapes.iter().filter(|shape| matches!(&shape.shape,
-                    egui::Shape::Text(t) if t.galley.text() == label && !t.galley.elided
-                        && binding.expand(0.05).contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
-                        && shape.clip_rect.expand(0.05).contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
-                )).count();
-                assert_eq!(count_text, 1, "unclipped binding text for slot {slot}");
-                assert_eq!(output.shapes.iter().filter(|shape| matches!(&shape.shape,
-                    egui::Shape::Mesh(m) if m.vertices.len() == 64 && m.indices.len() == 192
-                        && m.vertices.iter().all(|v| gear.contains(v.pos)))).count(), 1);
-            }
-            rear_rows.push(targets);
-        }
-        assert!(rear_rows[1][0].height() > rear_rows[0][0].height());
-        assert_eq!(rear_rows[0], rear_rows[2]);
-    }
 
     #[test]
     fn w50_controller_full_card_mesh_matches_reference_and_narrow_clamp() {

@@ -839,6 +839,13 @@ pub(crate) fn fixture_fonts(cjk: bool, external: Option<&FixtureFonts>) -> FontD
     fonts
 }
 
+// Shared controller painter tests install the standalone crate's actual
+// bundled weights and CJK fallback; the desktop hook uses its real UI fonts.
+#[cfg(test)]
+pub(crate) fn install_controller_test_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(fixture_fonts(true, None));
+}
+
 #[cfg(test)]
 fn install_chrome_footer_test_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fixture_fonts(false, None));
@@ -1709,4 +1716,98 @@ fn gear_manage_diagnostic_shares_passive_breadcrumb_and_rejects_scoring() {
     assert_eq!(px(900, 563), &Color32::BLACK.to_array());
     assert_eq!(px(679, 536), px(670, 536));
     assert!((550..569).any(|y| (1160..1226).any(|x| px(x, y) != px(1250, y))));
+}
+
+
+#[cfg(test)]
+mod m50f_controller_painter_interaction_tests {
+    use super::*;
+    use controller_overview_paint as shared;
+    use egui::{Id, Sense};
+
+    #[test]
+    fn localized_binding_and_gear_paint_own_distinct_focus_targets_on_bank_switch() {
+        let ctx = egui::Context::default();
+        install_controller_test_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 1280.0));
+        let short = ["上一页", "下一页", "主菜单", "取消"];
+        let long = [
+            "长按左背键切换至下一组操作并保留当前游戏的显示设置",
+            "长按右背键显示上一页操作说明并保持布局预览开启",
+            "长按左下背键显示控制器快捷指令及完整按键名称",
+            "长按右下背键返回上一组并恢复原来的操作提示",
+        ];
+        let mut rows = Vec::new();
+        for (bank, labels, other) in [(0, short, long[0]), (1, long, short[0]), (0, short, long[0])] {
+            let mut observations = Vec::new();
+            let mut measured = 0.0;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                let painter = ui.painter();
+                let scale = 1.5;
+                // Force the narrow localized layout to exceed the minimum row height.
+                let binding_width = 140.0;
+                let font = w::font(16.0 * scale);
+                let h = labels.iter().map(|label| {
+                    shared::controller_label_galley(painter, label, font.clone(),
+                        Color32::WHITE, binding_width - 12.0 * scale, Align2::CENTER_CENTER).size().y
+                }).fold(60.0, f32::max) + 12.0 * scale;
+                measured = h;
+                observations.clear();
+                for (slot, label) in labels.iter().enumerate() {
+                    let left = 60.0 + (slot % 2) as f32 * 390.0;
+                    let top = 100.0 + (slot / 2) as f32 * (h + 20.0);
+                    let binding = Rect::from_min_size(pos2(left, top), vec2(binding_width, h));
+                    let gear = Rect::from_min_size(pos2(binding.right() + 20.0, top),
+                        vec2(60.0, 60.0));
+                    let binding_id = Id::new(("m50f-headless-binding", bank, slot));
+                    let gear_id = Id::new(("m50f-headless-gear", bank, slot));
+                    let binding_response = ui.interact(binding, binding_id, Sense::click());
+                    let gear_response = ui.interact(gear, gear_id, Sense::click());
+                    // Real egui focus must belong to only one control;
+                    // this is the standalone interaction harness, not a mock
+                    // of the live controller's publication/witness authority.
+                    if slot == 0 {
+                        gear_response.request_focus();
+                    }
+                    let owned = ui.memory(|m| (m.has_focus(binding_id), m.has_focus(gear_id)));
+                    shared::paint_controller_label(painter, binding.shrink2(vec2(6.0 * scale, 0.0)),
+                        label, font.clone(), Color32::WHITE, Align2::CENTER_CENTER);
+                    shared::paint_overview_icon(painter, gear, scale, shared::OverviewIcon::Gear,
+                        Color32::WHITE, Color32::BLACK);
+                    observations.push((binding_response.interact_rect, gear_response.interact_rect, owned));
+                }
+            });
+            textures.finish(&mut output);
+            assert_eq!(observations.len(), 4);
+            assert_eq!(observations[0].2, (false, true));
+            assert!(observations[1..].iter().all(|o| o.2 == (false, false)));
+            assert!(!output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == other)));
+            let targets: Vec<_> = observations.iter().flat_map(|o| [o.0, o.1]).collect();
+            for (i, target) in targets.iter().enumerate() {
+                assert!(screen.contains_rect(*target));
+                assert!(target.width() >= 44.0 && target.height() >= 44.0);
+                assert!(targets[i+1..].iter().all(|other| !target.intersects(*other)));
+            }
+            for (slot, label) in labels.iter().enumerate() {
+                let (binding, gear, _) = observations[slot];
+                assert!(binding.right() < gear.left());
+                assert_eq!(output.shapes.iter().filter(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.text() == *label && !t.galley.elided &&
+                    binding.expand(0.05).contains_rect(t.galley.rect.translate(t.pos.to_vec2())) &&
+                    s.clip_rect.expand(0.05).contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
+                )).count(), 1);
+                assert_eq!(output.shapes.iter().filter(|s| matches!(&s.shape,
+                    egui::Shape::Mesh(m) if m.vertices.len() == 64 && m.indices.len() == 192 &&
+                    m.vertices.iter().all(|v| gear.contains(v.pos))
+                )).count(), 1);
+            }
+            rows.push((measured, targets));
+        }
+        assert!(rows[1].0 > rows[0].0);
+        assert_eq!(rows[0], rows[2]);
+    }
 }
