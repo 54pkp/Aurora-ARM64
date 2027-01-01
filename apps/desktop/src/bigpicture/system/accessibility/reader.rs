@@ -367,7 +367,9 @@ impl Mailbox {
         // A short phrase may have finished before the next retained pass,
         // leaving both slots empty even though the user is still navigating.
         // Keep only the time of an actual handoff, never the previous label.
-        let replacing = self.pending.is_some() || self.active.is_some()
+        // A retired child still blocks the worker until it is reaped, but
+        // does not carry the old owner's settle window into a new visit.
+        let replacing = self.pending.is_some() || self.active == Some(self.generation)
             || self.recent_handoff.is_some_and(|at|
                 now.saturating_duration_since(at) < FOCUS_SETTLE);
         let ready_at = if replacing { now + FOCUS_SETTLE } else { now };
@@ -2051,6 +2053,74 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m42m_reader_fresh_owner_is_ready_as_soon_as_retired_child_drains() {
+        let lang = i18n::Lang::English;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for disabled in [false, true] {
+            let mut state = Mailbox::default();
+            let mut output = FakeOutput::default();
+            state.configure_at(on(), lang, start);
+            accept_probe(&mut state, start, lang);
+            assert_eq!(state.admit("Public initial focus", start, lang), SpeechAdmission::Claimed);
+            let old = ready(&mut state, start, lang);
+            // The child was prepared but never received its label. Fast
+            // scrolling queued a second label before the owner changed.
+            assert_eq!(state.admit("Public scrolled focus", at(1), lang), SpeechAdmission::Claimed);
+            assert!(state.revoke_if_live());
+            if disabled {
+                assert!(state.configure_at(ReaderSettings::default(), lang, at(2)));
+                assert_eq!(state.admit("Public disabled focus", at(3), lang), SpeechAdmission::Unchanged);
+                assert!(state.configure_at(on(), lang, at(4)));
+            }
+            assert!(state.pending.is_none());
+            assert!(!state.can_handoff_at(&old, lang, at(5)));
+            assert_eq!(state.admit("Public new owner", at(5), lang), SpeechAdmission::Claimed);
+            assert!(matches!(state.next_work(at(5), lang), Work::Idle),
+                "the retired child is still owned until a proven reap");
+            state.finish_drained_at(old.generation, lang, OutputReceipt::NonZeroOrTimedOut, true, at(6));
+            assert!(!state.failed && state.drained_retry_at.is_none(), "the old receipt is not current");
+            if disabled { accept_probe(&mut state, at(6), lang); }
+            let current = ready(&mut state, at(6), lang);
+            assert_ne!(current.generation, old.generation);
+            assert_eq!(current.expires_at, at(5) + MAX_HANDOFF_AGE);
+            assert!(output.handoff(&state, &current, lang));
+            state.finish_drained_at(current.generation, lang, OutputReceipt::Success, true, at(6));
+            assert!(matches!(state.next_work(at(6) + FOCUS_SETTLE, lang), Work::Idle));
+            assert_eq!(output.0, [("Public new owner".to_owned(), lang)]);
+        }
+    }
+
+    #[test]
+    fn m42m_retained_reader_menu_after_cover_never_replays_underlying_offer() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut state = Mailbox::default();
+        let mut output = FakeOutput::default();
+        let lang = i18n::Lang::English;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let page = focus::Scope { owner: 1, login: 2, visit: 3, layer: focus::Layer::Page };
+        let menu = focus::Scope { visit: 4, layer: focus::Layer::Menu, ..page };
+        state.configure_at(on(), lang, start);
+        accept_probe(&mut state, start, lang);
+        retained_focus(&ctx, &mut textures, &mut state, start, Some((page, "one", "Public initial focus")));
+        let first = ready(&mut state, start, lang);
+        retained_focus(&ctx, &mut textures, &mut state, at(1), Some((page, "two", "Public next row")));
+        retained_focus(&ctx, &mut textures, &mut state, at(2), None);
+        retained_focus(&ctx, &mut textures, &mut state, at(3), Some((menu, "one", "Public menu row")));
+        assert!(!state.can_handoff_at(&first, lang, at(3)));
+        assert!(matches!(state.next_work(at(3), lang), Work::Idle));
+        state.finish_drained_at(first.generation, lang, OutputReceipt::Interrupted, true, at(4));
+        let current = ready(&mut state, at(4), lang);
+        assert!(output.handoff(&state, &current, lang));
+        state.finish_drained_at(current.generation, lang, OutputReceipt::Success, true, at(4));
+        retained_focus(&ctx, &mut textures, &mut state, at(5), Some((menu, "one", "Public menu row")));
+        assert!(matches!(state.next_work(at(5), lang), Work::Idle));
+        assert_eq!(output.0, [("Public menu row".to_owned(), lang)]);
+    }
 
     #[test]
     fn w52_reader_cover_locale_and_disable_fence_handoff_and_backend_receipts() {
