@@ -1435,27 +1435,6 @@ mod tests {
             Some(scope.with("heading")));
     }
 
-    // Keep the real isolated-profile App constructor, but allocate each large
-    // fixture in its own non-inlined frame. In unoptimized test builds a tuple
-    // of by-value SteamApp (which contains its own BigPicture) and BigPicture
-    // leaves multiple full-sized return slots live on the default test stack.
-    // Inlining the Box::new at each caller can also keep the constructor's
-    // temporary in that caller's frame. Follow compat_feedback's boxed helpers.
-    #[inline(never)]
-    fn boxed_reader_app<const TRACE_RETIRE: bool>(ctx: &Context) -> Box<SteamApp> {
-        if TRACE_RETIRE { retire_phase(b"m39b host/enter\n"); }
-        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        if TRACE_RETIRE { retire_phase(b"m39b kittest/ready\n"); }
-        let app = Box::new(SteamApp::new(&cc, None));
-        if TRACE_RETIRE { retire_phase(b"m39b host/boxed\n"); }
-        app
-    }
-
-    #[inline(never)]
-    fn boxed_reader_bigpicture() -> Box<BigPicture> {
-        Box::new(BigPicture::default())
-    }
-
     // Retain the explicit fixture reset, without putting a second by-value State
     // temporary in the constructor/tuple/caller frame.
     #[inline(never)]
@@ -1533,37 +1512,29 @@ mod tests {
         }
     }
 
-    // Expand just this small boundary at the caller. The app's by-value
-    // return stays in boxed_reader_app; the sizable seed/page/origin frame is
-    // entered only after that non-inlined constructor has already returned.
-    #[inline(always)]
-    fn fresh_reader_host<const TRACE_RETIRE: bool>(ctx: &Context) -> (Box<SteamApp>, ReaderHostLocale) {
+    // Keep construction and replay on the test thread. As in the retirement
+    // replay below, let the pinned storage own the real app and the separate
+    // page. Returning Box::new(SteamApp::new(...)) still materializes a large
+    // temporary in debug builds while the caller's replay locals are live.
+    #[inline(never)]
+    fn with_reader_env(
+        ctx: &Context, app_id: u32,
+        replay: impl FnOnce(&mut SteamApp, &mut BigPicture, Origin, u64),
+    ) {
         let saved = ReaderHostLocale::capture();
-        if TRACE_RETIRE { retire_phase(b"m38g app/new\n"); }
-        let app = boxed_reader_app::<TRACE_RETIRE>(ctx);
-        if TRACE_RETIRE { retire_phase(b"m38g app/ready\n"); }
-        (app, saved)
-    }
-
-    #[inline(never)]
-    fn synthetic_detail_reader_env<const TRACE_RETIRE: bool>(
-        ctx: &Context,
-        app_id: u32,
-        _scale: f32,
-    ) -> (Box<SteamApp>, Box<BigPicture>, Origin, u64) {
-        let (app, saved) = fresh_reader_host::<TRACE_RETIRE>(ctx);
-        seed_reader_env::<TRACE_RETIRE>(app, saved, app_id)
-    }
-
-    #[inline(never)]
-    fn seed_reader_env<const TRACE_RETIRE: bool>(
-        mut app: Box<SteamApp>, saved: ReaderHostLocale, app_id: u32,
-    ) -> (Box<SteamApp>, Box<BigPicture>, Origin, u64) {
-        let seed = seed_reader_host::<TRACE_RETIRE>(&mut app, saved, app_id);
-        if TRACE_RETIRE { retire_phase(b"m38g second-page/new\n"); }
-        let mut bp = boxed_reader_bigpicture();
-        let (origin, family) = seed_reader_page::<TRACE_RETIRE>(&app, &mut bp, app_id, seed);
-        (app, bp, origin, family)
+        m39m_with_reader_fixture(
+            || {
+                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                SteamApp::new(&cc, None)
+            },
+            |app| {
+                let seed = seed_reader_host::<false>(app, saved, app_id);
+                m39m_with_reader_fixture(BigPicture::default, |bp| {
+                    let (origin, family) = seed_reader_page::<false>(app, bp, app_id, seed);
+                    replay(app, bp, origin, family);
+                });
+            },
+        );
     }
 
     #[inline(never)]
@@ -1724,67 +1695,68 @@ mod tests {
                         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
                         let mut textures = crate::test_textures::FrameTextures::default();
                         ui::install_fonts(&ctx);
-                        let (mut app, mut bp, origin, _) = synthetic_detail_reader_env::<false>(&ctx, 42, scale);
-                        let intent = DetailNavIntent { scope: origin.nav,
-                            target: DetailNavTarget::Comments(origin.target) };
-                        let focus = origin.focus();
-                        let original_pos = 140.0 * scale;
-                        let original_gap = 120.0 * scale;
-                        let reflow = 86.0 * scale;
-                        let mut input = RawInput { screen_rect: Some(view), focused: true, ..Default::default() };
-                        input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
-                        bp.scroller("page").pos = original_pos;
-                        bp.scroller("page").target = original_pos;
-                        for (frame, fresh) in [false, true].into_iter().enumerate() {
+                        with_reader_env(&ctx, 42, |app, bp, origin, _| {
+                            let intent = DetailNavIntent { scope: origin.nav,
+                                target: DetailNavTarget::Comments(origin.target) };
+                            let focus = origin.focus();
+                            let original_pos = 140.0 * scale;
+                            let original_gap = 120.0 * scale;
+                            let reflow = 86.0 * scale;
+                            let mut input = RawInput { screen_rect: Some(view), focused: true, ..Default::default() };
+                            input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+                            bp.scroller("page").pos = original_pos;
+                            bp.scroller("page").target = original_pos;
+                            for (frame, fresh) in [false, true].into_iter().enumerate() {
+                                let mut opened = false;
+                                let mut actions = Vec::new();
+                                let f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                                    s: scale, view, pad: 24.0, now: 0.1 * frame as f64, x: false, y: false,
+                                    lb: false, rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                                let mut out = ctx.run_ui(input.clone(), |ui| {
+                                    ui.set_clip_rect(clip);
+                                    bp.focus.current = Some(focus);
+                                    bp.focus.by_pointer = false;
+                                    bp.recording_fresh_a = fresh;
+                                    bp.focus.begin(ui, None, fresh);
+                                    let rect = Rect::from_min_size(pos2(24.0, clip.top() + original_gap), vec2(320.0, 1.0));
+                                    opened = opener(bp, ui, intent, origin.snapshot, rect, clip, scale, true).1;
+                                    if opened { open(bp, ui, &f, origin.nav, origin.target, origin.snapshot); }
+                                    bp.focus.end(&[focus], focus);
+                                });
+                                textures.finish(&mut out);
+                                assert_eq!(opened, fresh);
+                            }
+                            let stored = saved(&ctx).expect("the accepted Comments row opens its real reader");
+                            let gap = stored.lock().unwrap().parent_gap.expect("measured opener gap");
+                            assert!((gap - 120.0).abs() < 0.01);
+                            let result = consume_back(bp, &ctx, app, false, scale);
+                            assert!(matches!(result, Some(FriendOverflowBack::Collapsed(id)) if id == focus));
+                            bp.focus.current = Some(focus);
+
                             let mut opened = false;
                             let mut actions = Vec::new();
-                            let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
-                                s: scale, view, pad: 24.0, now: 0.1 * frame as f64, x: false, y: false,
-                                lb: false, rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                            let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                                s: scale, view, pad: 24.0, now: 1.0, x: false, y: false, lb: false, rb: false,
+                                lt: false, rt: false, start: false, stick_scroll: if manual { 12.0 } else { 0.0 } };
                             let mut out = ctx.run_ui(input.clone(), |ui| {
                                 ui.set_clip_rect(clip);
-                                bp.focus.current = Some(focus);
-                                bp.focus.by_pointer = false;
-                                bp.recording_fresh_a = fresh;
-                                bp.focus.begin(ui, None, fresh);
-                                let rect = Rect::from_min_size(pos2(24.0, clip.top() + original_gap), vec2(320.0, 1.0));
-                                opened = opener(&mut bp, ui, intent, origin.snapshot, rect, clip, scale, true).1;
-                                if opened { open(&mut bp, ui, &f, origin.nav, origin.target, origin.snapshot); }
+                                bp.focus.begin(ui, None, false);
+                                let _ = retire_elsewhere(bp, ui, &mut f);
+                                let rect = Rect::from_min_size(pos2(24.0, clip.top() + original_gap + reflow),
+                                    vec2(320.0, 1.0));
+                                let snapshot = if stale { origin.snapshot.wrapping_add(1) } else { origin.snapshot };
+                                opened = opener(bp, ui, intent, snapshot, rect, clip, scale, true).1;
                                 bp.focus.end(&[focus], focus);
                             });
                             textures.finish(&mut out);
-                            assert_eq!(opened, fresh);
-                        }
-                        let stored = saved(&ctx).expect("the accepted Comments row opens its real reader");
-                        let gap = stored.lock().unwrap().parent_gap.expect("measured opener gap");
-                        assert!((gap - 120.0).abs() < 0.01);
-                        let result = consume_back(&mut bp, &ctx, &app, false, scale);
-                        assert!(matches!(result, Some(FriendOverflowBack::Collapsed(id)) if id == focus));
-                        bp.focus.current = Some(focus);
-
-                        let mut opened = false;
-                        let mut actions = Vec::new();
-                        let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
-                            s: scale, view, pad: 24.0, now: 1.0, x: false, y: false, lb: false, rb: false,
-                            lt: false, rt: false, start: false, stick_scroll: if manual { 12.0 } else { 0.0 } };
-                        let mut out = ctx.run_ui(input.clone(), |ui| {
-                            ui.set_clip_rect(clip);
-                            bp.focus.begin(ui, None, false);
-                            let _ = retire_elsewhere(&mut bp, ui, &mut f);
-                            let rect = Rect::from_min_size(pos2(24.0, clip.top() + original_gap + reflow),
-                                vec2(320.0, 1.0));
-                            let snapshot = if stale { origin.snapshot.wrapping_add(1) } else { origin.snapshot };
-                            opened = opener(&mut bp, ui, intent, snapshot, rect, clip, scale, true).1;
-                            bp.focus.end(&[focus], focus);
+                            assert!(!opened);
+                            let scroll = *bp.scroller("page");
+                            let adjustment = if manual || stale { 0.0 } else { reflow };
+                            assert!((scroll.pos - original_pos - adjustment).abs() < 0.01);
+                            assert!((scroll.target - scroll.pos).abs() < 0.01);
+                            let slot = gap_key(&ctx, true);
+                            assert!(ctx.data(|d| d.get_temp::<ReturnGap>(slot)).is_none());
                         });
-                        textures.finish(&mut out);
-                        assert!(!opened);
-                        let scroll = *bp.scroller("page");
-                        let adjustment = if manual || stale { 0.0 } else { reflow };
-                        assert!((scroll.pos - original_pos - adjustment).abs() < 0.01);
-                        assert!((scroll.target - scroll.pos).abs() < 0.01);
-                        let slot = gap_key(&ctx, true);
-                        assert!(ctx.data(|d| d.get_temp::<ReturnGap>(slot)).is_none());
                     }
                 }
             });
@@ -1803,161 +1775,162 @@ mod tests {
                 ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
                 let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
-                let (mut app, mut bp, origin, _) = synthetic_detail_reader_env::<false>(&ctx, 42, open_scale);
-                let intent = DetailNavIntent { scope: origin.nav,
-                    target: DetailNavTarget::Comments(origin.target) };
-                let focus = origin.focus();
-                let tab = DetailTab::Activity.id();
-                bp.scroller("page").pos = 640.0 * open_scale;
-                bp.scroller("page").target = 680.0 * open_scale;
+                with_reader_env(&ctx, 42, |app, bp, origin, _| {
+                    let intent = DetailNavIntent { scope: origin.nav,
+                        target: DetailNavTarget::Comments(origin.target) };
+                    let focus = origin.focus();
+                    let tab = DetailTab::Activity.id();
+                    bp.scroller("page").pos = 640.0 * open_scale;
+                    bp.scroller("page").target = 680.0 * open_scale;
 
-                let input = |scale, time| {
-                    let mut input = RawInput { screen_rect: Some(view), focused: true, time: Some(time),
-                        ..Default::default() };
-                    let vp = input.viewports.entry(egui::ViewportId::ROOT).or_default();
-                    vp.focused = Some(true);
-                    vp.native_pixels_per_point = Some(scale);
-                    input
-                };
-                for (turn, fresh) in [false, true].into_iter().enumerate() {
-                    let mut opened = false;
-                    let mut actions = Vec::new();
-                    let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
-                        s: open_scale, view, pad: 24.0, now: turn as f64 * 0.1, x: false, y: false,
-                        lb: false, rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
-                    let mut out = ctx.run_ui(input(open_scale, f.now), |ui| {
-                        ui.set_clip_rect(clip);
-                        bp.focus.current = Some(focus);
-                        bp.focus.by_pointer = false;
-                        bp.recording_fresh_a = fresh;
-                        bp.focus.begin(ui, None, fresh);
-                        let rect = Rect::from_min_size(pos2(24.0, clip.top() + 120.0 * open_scale),
-                            vec2(320.0, 1.0));
-                        opened = opener(&mut bp, ui, intent, origin.snapshot, rect, clip, open_scale, true).1;
-                        if opened { open(&mut bp, ui, &f, origin.nav, origin.target, origin.snapshot); }
-                        bp.focus.end(&[focus], focus);
-                    });
-                    textures.finish(&mut out);
-                    assert_eq!(opened, fresh);
-                }
-                let stored = saved(&ctx).expect("real Comments opener installs reader");
-                {
-                    let mut reader = stored.lock().unwrap();
-                    // Supply only the same synthetic access witness used by
-                    // the other reader tests. The scoped visit, rendering,
-                    // owner gates and retirement are the production path.
-                    reader.test_access = Some(true);
-                    reader.stage = Stage::Ready;
-                    reader.rows.push(FriendThreadComment {
-                        id: 11, author: origin.target.actor, timestamp: 101, text: "synthetic reply".into(),
-                    });
-                }
-                let mut actions = Vec::new();
-                let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
-                    s: read_scale, view, pad: 24.0, now: 1.0, x: false, y: false,
-                    lb: false, rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
-                // A local presentation fixture: don't request achievements,
-                // store art or other account data from the normal model builder.
-                let model = GameDetailModel {
-                    app_id: origin.nav.app,
-                    name: "Synthetic game".into(),
-                    is_soundtrack: false,
-                    full_game: None,
-                    favorite: false,
-                    active_tab: DetailTab::Activity,
-                    primary_cta: super::super::PrimaryCtaKind::Play,
-                    exit_problem: None,
-                    cloud_status: String::new(),
-                    cloud_syncing: false,
-                    cloud_requires_attention: false,
-                    last_played: String::new(),
-                    last_played_unix: None,
-                    play_time: String::new(),
-                    compat_badge: super::super::DetailCompatBadge::Verified,
-                    compat_summary: String::new(),
-                    install_launch_preview: None,
-                    game_info_features: [false; 3],
-                    achievements_unlocked: 0,
-                    achievements_total: 0,
-                    achievements: Vec::new(),
-                    dlc_count: 0,
-                    collections: Vec::new(),
-                    category_badges: Vec::new(),
-                    friends_playing: Vec::new(),
-                    activities: Vec::new(),
-                    has_media_page: false,
-                    has_workshop_page: false,
-                    has_community_news_page: false,
-                    controller_summary: String::new(),
-                    developer_publisher: String::new(),
-                    game_info_summary: None,
-                };
-                let mut painted = false;
-                let mut out = ctx.run_ui(input(read_scale, f.now), |ui| {
-                    bp.focus.begin(ui, None, false);
-                    painted = page(&mut bp, ui, &f, view.top(), &model).is_some();
-                });
-                textures.finish(&mut out);
-                assert!(painted);
-                assert_eq!(stored.lock().unwrap().scale, read_scale, "verified reader frame changed scale");
-                assert!((stored.lock().unwrap().parent_gap.unwrap() - 120.0).abs() < 0.01);
-
-                if exit == 0 {
-                    let result = consume_back(&mut bp, &ctx, &app, false, read_scale);
-                    assert!(matches!(result, Some(FriendOverflowBack::Collapsed(id)) if id == focus));
-                    let restored = *bp.scroller("page");
-                    assert!((restored.pos - 640.0 * read_scale).abs() < 0.01);
-                    assert!((restored.target - 680.0 * read_scale).abs() < 0.01);
-                    bp.focus.current = Some(focus);
-                    let mut out = ctx.run_ui(input(read_scale, 2.0), |ui| {
-                        ui.set_clip_rect(clip);
-                        bp.focus.begin(ui, None, false);
-                        let rect = Rect::from_min_size(pos2(24.0, clip.top() + 120.0 * read_scale + 48.0),
-                            vec2(320.0, 1.0));
-                        let _ = opener(&mut bp, ui, intent, origin.snapshot, rect, clip, read_scale, true);
-                        bp.focus.end(&[focus], focus);
-                    });
-                    textures.finish(&mut out);
-                    let corrected = *bp.scroller("page");
-                    assert!((corrected.pos - (640.0 * read_scale + 48.0)).abs() < 0.01);
-                    assert_eq!(corrected.target, corrected.pos);
-                } else {
-                    if exit == 1 {
-                        let Some(client::Command::LoadAppUserNews { read, .. }) =
-                            app.state.refresh_app_user_news(origin.nav.app, origin.nav.language)
-                        else { panic!("replacement detail feed ticket"); };
-                        app.state.apply(&client::Event::DetailUserNews { read, result: Ok(vec![]) });
-                    } else {
-                        bp.open(Page::Game(43), 1.5);
-                        if exit == 3 { bp.open(Page::Game(origin.nav.app), 1.75); }
-                        bp.steam_detail_tab = DetailTab::Activity;
-                        bp.scroller("page").pos = 91.0;
-                        bp.scroller("page").target = 113.0;
+                    let input = |scale, time| {
+                        let mut input = RawInput { screen_rect: Some(view), focused: true, time: Some(time),
+                            ..Default::default() };
+                        let vp = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+                        vp.focused = Some(true);
+                        vp.native_pixels_per_point = Some(scale);
+                        input
+                    };
+                    for (turn, fresh) in [false, true].into_iter().enumerate() {
+                        let mut opened = false;
+                        let mut actions = Vec::new();
+                        let f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                            s: open_scale, view, pad: 24.0, now: turn as f64 * 0.1, x: false, y: false,
+                            lb: false, rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                        let mut out = ctx.run_ui(input(open_scale, f.now), |ui| {
+                            ui.set_clip_rect(clip);
+                            bp.focus.current = Some(focus);
+                            bp.focus.by_pointer = false;
+                            bp.recording_fresh_a = fresh;
+                            bp.focus.begin(ui, None, fresh);
+                            let rect = Rect::from_min_size(pos2(24.0, clip.top() + 120.0 * open_scale),
+                                vec2(320.0, 1.0));
+                            opened = opener(bp, ui, intent, origin.snapshot, rect, clip, open_scale, true).1;
+                            if opened { open(bp, ui, &f, origin.nav, origin.target, origin.snapshot); }
+                            bp.focus.end(&[focus], focus);
+                        });
+                        textures.finish(&mut out);
+                        assert_eq!(opened, fresh);
+                    }
+                    let stored = saved(&ctx).expect("real Comments opener installs reader");
+                    {
+                        let mut reader = stored.lock().unwrap();
+                        // Supply only the same synthetic access witness used by
+                        // the other reader tests. The scoped visit, rendering,
+                        // owner gates and retirement are the production path.
+                        reader.test_access = Some(true);
+                        reader.stage = Stage::Ready;
+                        reader.rows.push(FriendThreadComment {
+                            id: 11, author: origin.target.actor, timestamp: 101, text: "synthetic reply".into(),
+                        });
                     }
                     let mut actions = Vec::new();
-                    let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
-                        s: read_scale, view, pad: 24.0, now: 2.0, x: false, y: false,
+                    let f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                        s: read_scale, view, pad: 24.0, now: 1.0, x: false, y: false,
                         lb: false, rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
-                    let mut retired = None;
+                    // A local presentation fixture: don't request achievements,
+                    // store art or other account data from the normal model builder.
+                    let model = GameDetailModel {
+                        app_id: origin.nav.app,
+                        name: "Synthetic game".into(),
+                        is_soundtrack: false,
+                        full_game: None,
+                        favorite: false,
+                        active_tab: DetailTab::Activity,
+                        primary_cta: super::super::PrimaryCtaKind::Play,
+                        exit_problem: None,
+                        cloud_status: String::new(),
+                        cloud_syncing: false,
+                        cloud_requires_attention: false,
+                        last_played: String::new(),
+                        last_played_unix: None,
+                        play_time: String::new(),
+                        compat_badge: super::super::DetailCompatBadge::Verified,
+                        compat_summary: String::new(),
+                        install_launch_preview: None,
+                        game_info_features: [false; 3],
+                        achievements_unlocked: 0,
+                        achievements_total: 0,
+                        achievements: Vec::new(),
+                        dlc_count: 0,
+                        collections: Vec::new(),
+                        category_badges: Vec::new(),
+                        friends_playing: Vec::new(),
+                        activities: Vec::new(),
+                        has_media_page: false,
+                        has_workshop_page: false,
+                        has_community_news_page: false,
+                        controller_summary: String::new(),
+                        developer_publisher: String::new(),
+                        game_info_summary: None,
+                    };
+                    let mut painted = false;
                     let mut out = ctx.run_ui(input(read_scale, f.now), |ui| {
-                        retired = retire_elsewhere(&mut bp, ui, &mut f);
+                        bp.focus.begin(ui, None, false);
+                        painted = page(bp, ui, &f, view.top(), &model).is_some();
                     });
                     textures.finish(&mut out);
-                    let restored = bp.scroller("page");
-                    if exit == 1 {
-                        assert!(retired.is_some());
+                    assert!(painted);
+                    assert_eq!(stored.lock().unwrap().scale, read_scale, "verified reader frame changed scale");
+                    assert!((stored.lock().unwrap().parent_gap.unwrap() - 120.0).abs() < 0.01);
+
+                    if exit == 0 {
+                        let result = consume_back(bp, &ctx, app, false, read_scale);
+                        assert!(matches!(result, Some(FriendOverflowBack::Collapsed(id)) if id == focus));
+                        let restored = *bp.scroller("page");
                         assert!((restored.pos - 640.0 * read_scale).abs() < 0.01);
                         assert!((restored.target - 680.0 * read_scale).abs() < 0.01);
-                        restored.clamp(950.0 * read_scale, 300.0 * read_scale);
-                        assert!((restored.pos - 640.0 * read_scale).abs() < 0.01);
-                        assert!((restored.target - 650.0 * read_scale).abs() < 0.01);
-                        assert_eq!(bp.focus.current, Some(tab));
+                        bp.focus.current = Some(focus);
+                        let mut out = ctx.run_ui(input(read_scale, 2.0), |ui| {
+                            ui.set_clip_rect(clip);
+                            bp.focus.begin(ui, None, false);
+                            let rect = Rect::from_min_size(pos2(24.0, clip.top() + 120.0 * read_scale + 48.0),
+                                vec2(320.0, 1.0));
+                            let _ = opener(bp, ui, intent, origin.snapshot, rect, clip, read_scale, true);
+                            bp.focus.end(&[focus], focus);
+                        });
+                        textures.finish(&mut out);
+                        let corrected = *bp.scroller("page");
+                        assert!((corrected.pos - (640.0 * read_scale + 48.0)).abs() < 0.01);
+                        assert_eq!(corrected.target, corrected.pos);
                     } else {
-                        assert!(retired.is_none());
-                        assert_eq!((restored.pos, restored.target), (91.0, 113.0));
+                        if exit == 1 {
+                            let Some(client::Command::LoadAppUserNews { read, .. }) =
+                                app.state.refresh_app_user_news(origin.nav.app, origin.nav.language)
+                            else { panic!("replacement detail feed ticket"); };
+                            app.state.apply(&client::Event::DetailUserNews { read, result: Ok(vec![]) });
+                        } else {
+                            bp.open(Page::Game(43), 1.5);
+                            if exit == 3 { bp.open(Page::Game(origin.nav.app), 1.75); }
+                            bp.steam_detail_tab = DetailTab::Activity;
+                            bp.scroller("page").pos = 91.0;
+                            bp.scroller("page").target = 113.0;
+                        }
+                        let mut actions = Vec::new();
+                        let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                            s: read_scale, view, pad: 24.0, now: 2.0, x: false, y: false,
+                            lb: false, rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                        let mut retired = None;
+                        let mut out = ctx.run_ui(input(read_scale, f.now), |ui| {
+                            retired = retire_elsewhere(bp, ui, &mut f);
+                        });
+                        textures.finish(&mut out);
+                        let restored = bp.scroller("page");
+                        if exit == 1 {
+                            assert!(retired.is_some());
+                            assert!((restored.pos - 640.0 * read_scale).abs() < 0.01);
+                            assert!((restored.target - 680.0 * read_scale).abs() < 0.01);
+                            restored.clamp(950.0 * read_scale, 300.0 * read_scale);
+                            assert!((restored.pos - 640.0 * read_scale).abs() < 0.01);
+                            assert!((restored.target - 650.0 * read_scale).abs() < 0.01);
+                            assert_eq!(bp.focus.current, Some(tab));
+                        } else {
+                            assert!(retired.is_none());
+                            assert_eq!((restored.pos, restored.target), (91.0, 113.0));
+                        }
                     }
-                }
-                assert!(saved(&ctx).is_none());
+                    assert!(saved(&ctx).is_none());
+                });
             }
         }
     }
@@ -1968,36 +1941,37 @@ mod tests {
             crate::builtin::with_language(lang, || {
                 for scale in [1.0_f32, 1.42, 1.5] {
                     let ctx = Context::default();
-                    let (app, mut bp, origin, _) = synthetic_detail_reader_env::<false>(&ctx, 42, scale);
-                    let draft = "本地草稿 · local draft";
-                    let (stored, cursor) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
-                    let mut reader = stored.lock().unwrap();
-                    reader.stage = Stage::LoadingOlder;
-                    let scroll = bp.scroller("page");
-                    scroll.pos = 110.0 * scale;
-                    scroll.target = scroll.pos;
-                    // This is the branch taken after the real visible lease
-                    // refuses renewal but the source is still current. No
-                    // engine/network request is needed to exercise the branch.
-                    reader.lose_visibility(Stage::Unknown, *scroll);
-                    let saved = reader.suspended.as_ref().expect("same-source unsent draft");
-                    assert_eq!(saved.text, draft);
-                    assert_eq!(saved.cursor, cursor);
-                    assert_eq!(saved.scroll.0.pos, scroll.pos);
-                    assert_eq!(saved.scroll.1, scale);
-                    assert!(reader.actions.draft.is_empty() && reader.access.is_none() && reader.pending.is_none());
-                    assert_eq!(reader.stage, Stage::Unknown);
-                    assert!(!may_restore_suspended_reply(Some(true), false, false));
-                    assert!(!may_restore_suspended_reply(Some(true), true, true));
-                    assert!(may_restore_suspended_reply(Some(true), true, false));
-                    reader.lose_visibility(Stage::Unavailable, *scroll);
-                    assert!(reader.suspended.is_none());
+                    with_reader_env(&ctx, 42, |app, bp, origin, _| {
+                        let draft = "本地草稿 · local draft";
+                        let (stored, cursor) = install_synthetic_reader(&ctx, app, origin, scale, draft, false, true);
+                        let mut reader = stored.lock().unwrap();
+                        reader.stage = Stage::LoadingOlder;
+                        let scroll = bp.scroller("page");
+                        scroll.pos = 110.0 * scale;
+                        scroll.target = scroll.pos;
+                        // This is the branch taken after the real visible lease
+                        // refuses renewal but the source is still current. No
+                        // engine/network request is needed to exercise the branch.
+                        reader.lose_visibility(Stage::Unknown, *scroll);
+                        let saved = reader.suspended.as_ref().expect("same-source unsent draft");
+                        assert_eq!(saved.text, draft);
+                        assert_eq!(saved.cursor, cursor);
+                        assert_eq!(saved.scroll.0.pos, scroll.pos);
+                        assert_eq!(saved.scroll.1, scale);
+                        assert!(reader.actions.draft.is_empty() && reader.access.is_none() && reader.pending.is_none());
+                        assert_eq!(reader.stage, Stage::Unknown);
+                        assert!(!may_restore_suspended_reply(Some(true), false, false));
+                        assert!(!may_restore_suspended_reply(Some(true), true, true));
+                        assert!(may_restore_suspended_reply(Some(true), true, false));
+                        reader.lose_visibility(Stage::Unavailable, *scroll);
+                        assert!(reader.suspended.is_none());
 
-                    reader.stage = Stage::LoadingOlder;
-                    reader.actions.draft = draft.into();
-                    reader.actions.sending = true;
-                    reader.lose_visibility(Stage::Unknown, *scroll);
-                    assert!(reader.suspended.is_none() && reader.actions.draft.is_empty());
+                        reader.stage = Stage::LoadingOlder;
+                        reader.actions.draft = draft.into();
+                        reader.actions.sending = true;
+                        reader.lose_visibility(Stage::Unknown, *scroll);
+                        assert!(reader.suspended.is_none() && reader.actions.draft.is_empty());
+                    });
                 }
             });
         }
@@ -2209,143 +2183,144 @@ mod tests {
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
             let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
-            let (mut app, mut bp, origin, family) = synthetic_detail_reader_env::<false>(&ctx, 42, scale);
-            let screen = origin.screen();
+            with_reader_env(&ctx, 42, |app, bp, origin, family| {
+                let screen = origin.screen();
 
-            let mut step_frame = |now: f64| {
-                let mut input = RawInput { screen_rect: Some(view), time: Some(now), focused: true, ..Default::default() };
-                let vp = input.viewports.entry(egui::ViewportId::ROOT).or_default();
-                vp.native_pixels_per_point = Some(scale);
-                vp.focused = Some(true);
-                let mut out = ctx.run_ui(input, |_| {});
-                textures.finish(&mut out);
-            };
-
-            // (A) offer.is_some() && !sending: B and Cancel both preserve draft & cursor and revoke offer; duplicate B hits BackFence.
-            for (i, via_back) in [true, false].into_iter().enumerate() {
-                step_frame(1.0 + i as f64);
-                let (stored, expected_cursor) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
-                {
-                    let mut r = stored.lock().unwrap();
-                    r.actions.set_return(Choice::PrepareReply);
-                    r.intent = Some(ActionIntent::Reply);
-                    r.test_transient = (true, false);
-                }
-                let expected_focus = screen.with(("thread-action-card", "reply"));
-                if via_back {
-                    let first = consume_back(&mut bp, &ctx, &app, false, scale);
-                    assert!(matches!(first, Some(FriendOverflowBack::Collapsed(id)) if id == expected_focus));
-                    let dup = consume_back(&mut bp, &ctx, &app, false, scale);
-                    assert!(matches!(dup, Some(FriendOverflowBack::Duplicate)), "same-frame duplicate B must hit BackFence");
-                } else {
-                    let mut actions = Vec::new();
-                    let f = Frame {
-                        app: &mut app, actions: &mut actions, t: ui::Theme::default(), s: scale,
-                        view, pad: 24.0, now: 1.0 + i as f64, x: false, y: false, lb: false, rb: false,
-                        lt: false, rt: false, start: false, stick_scroll: 0.0,
-                    };
-                    stored.lock().unwrap().action_choice(Choice::Cancel, &mut bp, &f, &ctx);
-                    assert_eq!(bp.focus.current, Some(expected_focus));
-                }
-                let r = stored.lock().unwrap();
-                assert_eq!(r.actions.draft, draft);
-                assert_eq!(r.actions.cursor, expected_cursor);
-                assert!(!r.has_offer() && !r.has_pending() && !r.actions.sending);
-                assert_eq!(r.intent, None);
-                assert_eq!(r.stage, Stage::Ready);
-            }
-
-            // (B) pending.is_some() && !sending: B and Cancel both preserve draft & cursor and revoke pending; duplicate B hits BackFence.
-            for (i, via_back) in [true, false].into_iter().enumerate() {
-                step_frame(10.0 + i as f64);
-                let (stored, expected_cursor) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
-                {
-                    let mut r = stored.lock().unwrap();
-                    r.actions.set_return(Choice::PrepareReply);
-                    r.intent = Some(ActionIntent::Reply);
-                    r.test_transient = (false, true);
-                }
-                let expected_focus = screen.with(("thread-action-card", "reply"));
-                if via_back {
-                    let first = consume_back(&mut bp, &ctx, &app, false, scale);
-                    assert!(matches!(first, Some(FriendOverflowBack::Collapsed(id)) if id == expected_focus));
-                    let dup = consume_back(&mut bp, &ctx, &app, false, scale);
-                    assert!(matches!(dup, Some(FriendOverflowBack::Duplicate)));
-                } else {
-                    let mut actions = Vec::new();
-                    let f = Frame {
-                        app: &mut app, actions: &mut actions, t: ui::Theme::default(), s: scale,
-                        view, pad: 24.0, now: 10.0 + i as f64, x: false, y: false, lb: false, rb: false,
-                        lt: false, rt: false, start: false, stick_scroll: 0.0,
-                    };
-                    stored.lock().unwrap().action_choice(Choice::Cancel, &mut bp, &f, &ctx);
-                    assert_eq!(bp.focus.current, Some(expected_focus));
-                }
-                let r = stored.lock().unwrap();
-                assert_eq!(r.actions.draft, draft);
-                assert_eq!(r.actions.cursor, expected_cursor);
-                assert!(!r.has_offer() && !r.has_pending() && !r.actions.sending);
-                assert_eq!(r.intent, None);
-                assert_eq!(r.stage, Stage::Ready);
-            }
-
-            // (C) Settled draft card: explicit Choice::Cancel discards draft; B still parks ParkedReply.
-            step_frame(20.0);
-            let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
-            {
-                let mut actions = Vec::new();
-                let f = Frame {
-                    app: &mut app, actions: &mut actions, t: ui::Theme::default(), s: scale,
-                    view, pad: 24.0, now: 20.0, x: false, y: false, lb: false, rb: false,
-                    lt: false, rt: false, start: false, stick_scroll: 0.0,
+                let mut step_frame = |now: f64| {
+                    let mut input = RawInput { screen_rect: Some(view), time: Some(now), focused: true, ..Default::default() };
+                    let vp = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+                    vp.native_pixels_per_point = Some(scale);
+                    vp.focused = Some(true);
+                    let mut out = ctx.run_ui(input, |_| {});
+                    textures.finish(&mut out);
                 };
-                stored.lock().unwrap().action_choice(Choice::Cancel, &mut bp, &f, &ctx);
-            }
-            {
-                let r = stored.lock().unwrap();
-                assert!(r.actions.draft.is_empty());
-                assert!(r.actions.cursor.is_none());
-            }
 
-            step_frame(21.0);
-            let (_, expected_cursor) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
-            let parked_back = consume_back(&mut bp, &ctx, &app, false, scale);
-            assert!(matches!(parked_back, Some(FriendOverflowBack::Collapsed(_))));
-            let parked = take_parked(&ctx, origin, Some(family)).expect("settled draft B must park ParkedReply");
-            assert_eq!(parked.text, draft);
-            assert_eq!(parked.cursor, expected_cursor);
-
-            // (D) sending == true: both Cancel and B take Stage::Unknown and clear draft.
-            for (i, via_back) in [true, false].into_iter().enumerate() {
-                step_frame(30.0 + i as f64);
-                let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
-                {
-                    let mut r = stored.lock().unwrap();
-                    r.actions.sending = true;
-                    r.intent = Some(ActionIntent::Reply);
-                    r.test_transient = (false, true);
+                // (A) offer.is_some() && !sending: B and Cancel both preserve draft & cursor and revoke offer; duplicate B hits BackFence.
+                for (i, via_back) in [true, false].into_iter().enumerate() {
+                    step_frame(1.0 + i as f64);
+                    let (stored, expected_cursor) = install_synthetic_reader(&ctx, app, origin, scale, draft, false, true);
+                    {
+                        let mut r = stored.lock().unwrap();
+                        r.actions.set_return(Choice::PrepareReply);
+                        r.intent = Some(ActionIntent::Reply);
+                        r.test_transient = (true, false);
+                    }
+                    let expected_focus = screen.with(("thread-action-card", "reply"));
+                    if via_back {
+                        let first = consume_back(bp, &ctx, app, false, scale);
+                        assert!(matches!(first, Some(FriendOverflowBack::Collapsed(id)) if id == expected_focus));
+                        let dup = consume_back(bp, &ctx, app, false, scale);
+                        assert!(matches!(dup, Some(FriendOverflowBack::Duplicate)), "same-frame duplicate B must hit BackFence");
+                    } else {
+                        let mut actions = Vec::new();
+                        let f = Frame {
+                            app, actions: &mut actions, t: ui::Theme::default(), s: scale,
+                            view, pad: 24.0, now: 1.0 + i as f64, x: false, y: false, lb: false, rb: false,
+                            lt: false, rt: false, start: false, stick_scroll: 0.0,
+                        };
+                        stored.lock().unwrap().action_choice(Choice::Cancel, bp, &f, &ctx);
+                        assert_eq!(bp.focus.current, Some(expected_focus));
+                    }
+                    let r = stored.lock().unwrap();
+                    assert_eq!(r.actions.draft, draft);
+                    assert_eq!(r.actions.cursor, expected_cursor);
+                    assert!(!r.has_offer() && !r.has_pending() && !r.actions.sending);
+                    assert_eq!(r.intent, None);
+                    assert_eq!(r.stage, Stage::Ready);
                 }
-                let heading = screen.with("heading");
-                if via_back {
-                    let res = consume_back(&mut bp, &ctx, &app, false, scale);
-                    assert!(matches!(res, Some(FriendOverflowBack::Collapsed(id)) if id == heading));
-                } else {
+
+                // (B) pending.is_some() && !sending: B and Cancel both preserve draft & cursor and revoke pending; duplicate B hits BackFence.
+                for (i, via_back) in [true, false].into_iter().enumerate() {
+                    step_frame(10.0 + i as f64);
+                    let (stored, expected_cursor) = install_synthetic_reader(&ctx, app, origin, scale, draft, false, true);
+                    {
+                        let mut r = stored.lock().unwrap();
+                        r.actions.set_return(Choice::PrepareReply);
+                        r.intent = Some(ActionIntent::Reply);
+                        r.test_transient = (false, true);
+                    }
+                    let expected_focus = screen.with(("thread-action-card", "reply"));
+                    if via_back {
+                        let first = consume_back(bp, &ctx, app, false, scale);
+                        assert!(matches!(first, Some(FriendOverflowBack::Collapsed(id)) if id == expected_focus));
+                        let dup = consume_back(bp, &ctx, app, false, scale);
+                        assert!(matches!(dup, Some(FriendOverflowBack::Duplicate)));
+                    } else {
+                        let mut actions = Vec::new();
+                        let f = Frame {
+                            app, actions: &mut actions, t: ui::Theme::default(), s: scale,
+                            view, pad: 24.0, now: 10.0 + i as f64, x: false, y: false, lb: false, rb: false,
+                            lt: false, rt: false, start: false, stick_scroll: 0.0,
+                        };
+                        stored.lock().unwrap().action_choice(Choice::Cancel, bp, &f, &ctx);
+                        assert_eq!(bp.focus.current, Some(expected_focus));
+                    }
+                    let r = stored.lock().unwrap();
+                    assert_eq!(r.actions.draft, draft);
+                    assert_eq!(r.actions.cursor, expected_cursor);
+                    assert!(!r.has_offer() && !r.has_pending() && !r.actions.sending);
+                    assert_eq!(r.intent, None);
+                    assert_eq!(r.stage, Stage::Ready);
+                }
+
+                // (C) Settled draft card: explicit Choice::Cancel discards draft; B still parks ParkedReply.
+                step_frame(20.0);
+                let (stored, _) = install_synthetic_reader(&ctx, app, origin, scale, draft, false, true);
+                {
                     let mut actions = Vec::new();
                     let f = Frame {
-                        app: &mut app, actions: &mut actions, t: ui::Theme::default(), s: scale,
-                        view, pad: 24.0, now: 30.0 + i as f64, x: false, y: false, lb: false, rb: false,
+                        app, actions: &mut actions, t: ui::Theme::default(), s: scale,
+                        view, pad: 24.0, now: 20.0, x: false, y: false, lb: false, rb: false,
                         lt: false, rt: false, start: false, stick_scroll: 0.0,
                     };
-                    stored.lock().unwrap().action_choice(Choice::Cancel, &mut bp, &f, &ctx);
-                    assert_eq!(bp.focus.current, Some(heading));
+                    stored.lock().unwrap().action_choice(Choice::Cancel, bp, &f, &ctx);
                 }
-                let r = stored.lock().unwrap();
-                assert_eq!(r.stage, Stage::Unknown);
-                assert!(r.actions.draft.is_empty());
-                assert!(r.actions.cursor.is_none());
-                assert!(r.rows.is_empty());
-                assert_eq!(r.actions.feedback, Some("Action unconfirmed. Reload before trying again."));
-            }
+                {
+                    let r = stored.lock().unwrap();
+                    assert!(r.actions.draft.is_empty());
+                    assert!(r.actions.cursor.is_none());
+                }
+
+                step_frame(21.0);
+                let (_, expected_cursor) = install_synthetic_reader(&ctx, app, origin, scale, draft, false, true);
+                let parked_back = consume_back(bp, &ctx, app, false, scale);
+                assert!(matches!(parked_back, Some(FriendOverflowBack::Collapsed(_))));
+                let parked = take_parked(&ctx, origin, Some(family)).expect("settled draft B must park ParkedReply");
+                assert_eq!(parked.text, draft);
+                assert_eq!(parked.cursor, expected_cursor);
+
+                // (D) sending == true: both Cancel and B take Stage::Unknown and clear draft.
+                for (i, via_back) in [true, false].into_iter().enumerate() {
+                    step_frame(30.0 + i as f64);
+                    let (stored, _) = install_synthetic_reader(&ctx, app, origin, scale, draft, false, true);
+                    {
+                        let mut r = stored.lock().unwrap();
+                        r.actions.sending = true;
+                        r.intent = Some(ActionIntent::Reply);
+                        r.test_transient = (false, true);
+                    }
+                    let heading = screen.with("heading");
+                    if via_back {
+                        let res = consume_back(bp, &ctx, app, false, scale);
+                        assert!(matches!(res, Some(FriendOverflowBack::Collapsed(id)) if id == heading));
+                    } else {
+                        let mut actions = Vec::new();
+                        let f = Frame {
+                            app, actions: &mut actions, t: ui::Theme::default(), s: scale,
+                            view, pad: 24.0, now: 30.0 + i as f64, x: false, y: false, lb: false, rb: false,
+                            lt: false, rt: false, start: false, stick_scroll: 0.0,
+                        };
+                        stored.lock().unwrap().action_choice(Choice::Cancel, bp, &f, &ctx);
+                        assert_eq!(bp.focus.current, Some(heading));
+                    }
+                    let r = stored.lock().unwrap();
+                    assert_eq!(r.stage, Stage::Unknown);
+                    assert!(r.actions.draft.is_empty());
+                    assert!(r.actions.cursor.is_none());
+                    assert!(r.rows.is_empty());
+                    assert_eq!(r.actions.feedback, Some("Action unconfirmed. Reload before trying again."));
+                }
+            });
         }
     }
 }
