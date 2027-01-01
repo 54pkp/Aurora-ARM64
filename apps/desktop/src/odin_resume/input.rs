@@ -320,17 +320,17 @@ impl WakeRawTouches {
         });
         if retired_batch || blocked {
             // winit projects touch only as Primary, movement, and Gone.
-            // A Secondary edge in an already-open viewport is independent,
+            // A non-primary mouse edge in an already-open viewport is independent,
             // but still needs a fresh down in this viewport before release.
-            let preserve_secondary = retired_batch && !blocked && !changed && !was_blocked;
+            let preserve_non_primary = retired_batch && !blocked && !changed && !was_blocked;
             let mut had_pointer = false;
-            let mut admitted_secondary = false;
+            let mut admitted_non_primary = false;
             events.retain(|event| match event {
                 Event::PointerButton { button, pressed, .. } => {
                     let (button, pressed) = (*button, *pressed);
-                    if preserve_secondary && button == egui::PointerButton::Secondary {
+                    if preserve_non_primary && button != egui::PointerButton::Primary {
                         let admitted = self.track_ready_pointer_button(button, pressed);
-                        admitted_secondary |= admitted;
+                        admitted_non_primary |= admitted;
                         return admitted;
                     }
 
@@ -352,16 +352,16 @@ impl WakeRawTouches {
                 }
                 _ => true,
             });
-            if admitted_secondary {
+            if admitted_non_primary {
                 // Retire the ambiguous position before the fresh button sets
                 // its own position; do not erase the admitted mouse position.
                 events.insert(0, Event::PointerGone);
             } else if (retired_batch || had_pointer)
-                && !(preserve_secondary
-                    && self.active_pointer_buttons.contains(&egui::PointerButton::Secondary))
+                && !(preserve_non_primary
+                    && self.active_pointer_buttons.iter().any(|button| *button != egui::PointerButton::Primary))
             {
                 // An ambiguous touch-only move must not cancel a currently
-                // held independent right click in egui.
+                // held independent mouse button in egui.
                 events.push(Event::PointerGone);
             }
         } else {
@@ -803,6 +803,93 @@ mod tests {
         assert_eq!(clicks, (false, false));
     }
 
+
+    #[test]
+    fn w53_m43j_retired_touch_cannot_consume_new_mouse_navigation() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        for mouse in [PointerButton::Middle, PointerButton::Extra1, PointerButton::Extra2] {
+            let ctx = egui::Context::default();
+            let mut fence = WakeRawTouches::default();
+            let mut stamp = InputStamp::default();
+            let pos = egui::pos2(20.0, 32.0);
+            let touch = |phase| Event::Touch {
+                device_id: TouchDeviceId(7),
+                id: TouchId(23),
+                phase,
+                pos,
+                force: None,
+            };
+            let button = |button, pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let mut frame = |stamp, blocked, mut events: Vec<Event>| {
+                fence.filter(stamp, blocked, &mut events);
+                let delivered = events.clone();
+                let raw = egui::RawInput { events, ..Default::default() };
+                let mut observed = (false, false, false);
+                let mut output = ctx.run_ui(raw, |ui| {
+                    observed = ui.ctx().input(|input| (
+                        input.pointer.button_pressed(mouse),
+                        input.pointer.button_released(mouse),
+                        input.pointer.button_pressed(PointerButton::Primary),
+                    ));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+                (delivered, observed)
+            };
+
+            frame(stamp, false, vec![touch(TouchPhase::Start)]);
+            stamp.invalidate(Action::PrepareForSleep);
+            let (sleep, _) = frame(stamp, true, vec![button(mouse, true)]);
+            assert!(!sleep.contains(&button(mouse, true)));
+            stamp.invalidate(Action::Resume);
+            let (pre_ready, _) = frame(stamp, true, vec![button(mouse, false)]);
+            assert!(!pre_ready.contains(&button(mouse, false)));
+            frame(stamp, false, vec![]);
+            let (orphan, _) = frame(stamp, false, vec![touch(TouchPhase::Move), button(mouse, false)]);
+            assert!(!orphan.contains(&button(mouse, false)));
+
+            // A current mouse navigation input must survive an unrelated
+            // retired contact and its ambiguous primary projection in this batch.
+            let (fresh, observed) = frame(stamp, false, vec![
+                touch(TouchPhase::Move),
+                Event::PointerMoved(pos),
+                button(PointerButton::Primary, true),
+                button(mouse, true),
+            ]);
+            assert!(fresh.contains(&button(mouse, true)), "{mouse:?} down lost");
+            assert!(!fresh.iter().any(|ev| matches!(ev, Event::PointerMoved(_)
+                | Event::PointerButton { button: PointerButton::Primary, .. })));
+            assert_eq!(observed, (true, false, false));
+
+            let (held, _) = frame(stamp, false, vec![touch(TouchPhase::Move), Event::PointerMoved(pos)]);
+            assert!(held.is_empty(), "a stale touch must not clear the current mouse position");
+            let (up, observed) = frame(stamp, false, vec![
+                touch(TouchPhase::End),
+                button(PointerButton::Primary, false),
+                button(mouse, false),
+            ]);
+            assert!(up.contains(&button(mouse, false)), "{mouse:?} up lost");
+            assert!(!up.contains(&button(PointerButton::Primary, false)));
+            assert_eq!(observed, (false, true, false));
+            let (duplicate, _) = frame(stamp, false, vec![button(mouse, false)]);
+            assert!(!duplicate.contains(&button(mouse, false)));
+
+            frame(stamp, false, vec![button(mouse, true)]);
+            stamp.invalidate(Action::PrepareForSleep);
+            frame(stamp, true, vec![]);
+            stamp.invalidate(Action::Resume);
+            frame(stamp, false, vec![]);
+            let (late_up, _) = frame(stamp, false, vec![button(mouse, false)]);
+            assert!(!late_up.contains(&button(mouse, false)));
+            let (next_down, _) = frame(stamp, false, vec![button(mouse, true)]);
+            assert!(next_down.contains(&button(mouse, true)));
+        }
+    }
     #[test]
     fn w52_rapid_cycles_do_not_reseed_current_pad_from_ancient_generation() {
         let mut stamp = InputStamp::default();
