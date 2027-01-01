@@ -285,8 +285,10 @@ fn visible_menu_card<'a>(
     let mut candidates = news.iter()
         .filter(|card| !hidden.is_some_and(|h| h.entries.contains(&NewsKey(card.app_id, card.gid.clone()))))
         .enumerate()
-        .filter(|(_, card)| card.app_id == witness.key.0 && card.gid == witness.key.1
-            && card.post_index == witness.index);
+        // This is a return binding, not the old input witness. A same-app
+        // refresh may give the same GID a new post_index; card_key below
+        // still requires the *current* index/GID pair to be unique and live.
+        .filter(|(_, card)| card.app_id == witness.key.0 && card.gid == witness.key.1);
     let (order, card) = candidates.next()?;
     if candidates.next().is_some() || card_key(live, card).as_ref() != Some(&witness.key)
         || news_card_id(Some(live), card) != witness.id
@@ -861,27 +863,25 @@ fn begin_scoped(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, live: Option<&H
     if secondary_down(ctx).is_some() {
         state.secondary = None;
     }
-    let order = |witness: &Witness| {
+    let binding = |witness: &Witness| {
         visible_menu_card(&model.news, state.prefs.value.as_deref(), live?, witness)
-            .map(|(order, _)| order)
+            .map(|(order, card)| (order, card.post_index))
     };
-    if let Some((back_frame, mut menu)) = state.back_restore.take() {
+    if let Some((back_frame, menu)) = state.back_restore.take() {
         let current = (back_frame == frame || (back_frame <= back_observed && back_observed < frame))
-            && !switching_tab && order(&menu.card).is_some_and(|new_order| {
-                menu.card.order = new_order;
-                true
-            });
+            && !switching_tab && binding(&menu.card).is_some();
         close_menu(bp, &menu, current);
         state.retired = true;
         state.secondary = None;
     }
     if let Some(mut menu) = state.menu.take() {
-        let current_order = order(&menu.card);
-        if let Some(new_order) = current_order.filter(|_| !switching_tab) {
-            menu.card.order = new_order;
+        let current_binding = binding(&menu.card);
+        if let Some((order, index)) = current_binding.filter(|_| !switching_tab) {
+            menu.card.order = order;
+            menu.card.index = index;
             state.menu = Some(menu);
         } else {
-            close_menu(bp, &menu, current_order.is_some());
+            close_menu(bp, &menu, current_binding.is_some());
             state.retired = true;
         }
     }
@@ -1260,6 +1260,7 @@ fn draw_scoped_menu(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, current: Op
     let Some((order, card)) = live.as_ref().and_then(|live| visible_menu_card(&model.news, None, live, &menu.card))
         else { close_menu(bp, &menu, false); return None; };
     menu.card.order = order;
+    menu.card.index = card.post_index;
     let can_hide = state.prefs.value.as_ref().is_some_and(|v|
         v.entries.len() < MAX_HIDDEN && !v.entries.contains(&menu.card.key));
     let can_detail = can_open_game(menu.card.key.0);
@@ -1283,10 +1284,10 @@ fn draw_scoped_menu(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, current: Op
     };
     let rect = layout.panel;
     // Bind both controller and pointer activation to the exact previous
-    // drawing, including a reordered opener even when the sheet didn't move.
+    // drawing, including a reordered or reindexed opener even when the sheet didn't move.
     let edges = |r: Rect| [r.left().to_bits(), r.top().to_bits(), r.right().to_bits(), r.bottom().to_bits()];
     let presentation = crate::bigpicture::screens::private_ui_id(("home-news-context", menu.card.id, menu.opened,
-        menu.card.order, &card.title, labels, available, scale.to_bits(), edges(view), layout.rows.map(edges)));
+        menu.card.order, menu.card.index, &card.title, labels, available, scale.to_bits(), edges(view), layout.rows.map(edges)));
     let paint = MenuPaint { panel: rect, rows: layout.rows, view, presentation };
     let current = menu.opened != state.frame && menu.painted.saturating_add(1) == state.frame
         && menu.paint.as_ref() == Some(&paint);
@@ -1673,9 +1674,12 @@ mod tests {
         let older = card(7, 2, "older");
         let b = card(8, 1, "b");
         let c = card(9, 1, "c");
+        let new_same_app = card(7, 1, "new-same-app");
+        let reindexed = card(7, 3, "a");
         for scale in [1.0, 1.42, 1.5] {
-            // Keep, remove, duplicate, relocalize, change owner, or switch tab.
-            for scenario in 0..6 {
+            // Keep, remove, duplicate, relocalize, change owner, switch tab,
+            // reindex within one app, or lose the feed while offline.
+            for scenario in 0..8 {
                 let ctx = egui::Context::default();
                 ctx.options_mut(|opt| opt.max_passes = std::num::NonZeroUsize::new(2).unwrap());
                 let mut textures = crate::test_textures::FrameTextures::default();
@@ -1697,26 +1701,52 @@ mod tests {
                 let target = news_card_id(Some(&live), &a);
                 let menu_focus = target.with(("news-context-row", 0usize));
                 let menu_id = state_id(&ctx);
-                for step in 0..if scenario == 0 { 5 } else { 4 } {
+                let mut original_presentation = None;
+                for step in 0..match scenario { 0 => 5, 6 => 6, _ => 4 } {
                     let mut current = scope.clone();
                     model.news = match (step, scenario) {
                         (0 | 1, _) => vec![a.clone(), older.clone()],
                         (2, _) | (3, 1) => vec![b.clone(), older.clone()],
                         (3, 2) => vec![b.clone(), a.clone(), a.clone(), older.clone()],
+                        (3, 6) => vec![reindexed.clone(), new_same_app.clone(), older.clone()],
+                        (3, 7) => vec![],
                         (3, _) => vec![b.clone(), a.clone(), older.clone()],
+                        (4 | 5, 6) => vec![c.clone(), new_same_app.clone(), reindexed.clone(), older.clone()],
                         _ => vec![c.clone(), b.clone(), a.clone(), older.clone()],
                     };
                     if step >= 2 && live.articles.len() == 2 {
                         live.articles.extend([(8, 1, "b".into()), (9, 1, "c".into())]);
+                    }
+                    if step == 3 && scenario == 6 {
+                        live.articles[0] = (7, 1, "new-same-app".into());
+                        live.articles.push((7, 3, "a".into()));
+                    }
+                    if step == 3 && scenario == 7 {
+                        live.online = false;
+                        live.articles.clear();
                     }
                     if step == 3 && scenario == 3 { current.language = "french"; }
                     if step == 3 && scenario == 4 { current.owner += 1; current.login += 1; }
                     live.language = current.language;
                     live.owner = current.owner;
                     live.login_epoch = current.login;
+                    let mut events = Vec::new();
+                    if scenario == 6 {
+                        let point = rect.center();
+                        if matches!(step, 3 | 4) {
+                            if step == 3 { events.push(egui::Event::PointerMoved(point)); }
+                            events.push(egui::Event::PointerButton { pos: point,
+                                button: egui::PointerButton::Primary, pressed: step == 3,
+                                modifiers: egui::Modifiers::NONE });
+                        }
+                        if matches!(step, 4 | 5) {
+                            events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None,
+                                pressed: true, repeat: step == 5, modifiers: egui::Modifiers::NONE });
+                        }
+                    }
                     let mut samples = Vec::new();
                     let mut out = ctx.run_ui(egui::RawInput {
-                        screen_rect: Some(view), focused: true, time: Some(step as f64 * 0.06),
+                        events, screen_rect: Some(view), focused: true, time: Some(step as f64 * 0.06),
                         ..Default::default()
                     }, |ui| {
                         let pass = ui.ctx().current_pass_index();
@@ -1725,7 +1755,8 @@ mod tests {
                         }
                         ui.set_clip_rect(view);
                         if step != 2 { bp.focus.begin(ui, None, false); }
-                        let back = step == 4 && consume_scoped_back(&mut bp, ui.ctx(), Some(&current));
+                        let back = (step == 4 || (step == 5 && scenario == 6))
+                            && consume_scoped_back(&mut bp, ui.ctx(), Some(&current));
                         begin_scoped(&mut bp, ui, &model, Some(&live), Some(current.clone()),
                             step == 1, step == 3 && scenario == 5, PathBuf::new());
                         ui.ctx().data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
@@ -1733,15 +1764,31 @@ mod tests {
                             let hit = Hit { focused: true, activated: false, glow: 0.0, response: None };
                             offer(&mut bp, ui, Some(&live), &a, 0, target, rect, view, true, &hit);
                         }
+                        if scenario == 6 && matches!(step, 4 | 5) {
+                            assert!(blocking(ui.ctx()), "Back shields the underlying card from the same-frame input");
+                            assert!(option_focus(ui.ctx(), Some(target)).is_none(), "cancel cannot reopen the menu");
+                        }
                         let action = draw_scoped_menu(&mut bp, ui, &model, Some(&current), view, scale, |_| true);
-                        let (order, restoring) = ui.ctx().data(|d| d.get_temp::<State>(menu_id))
-                            .map_or((None, false), |s| (s.menu.map(|m| m.card.order), s.back_restore.is_some()));
-                        samples.push((pass, order, restoring, bp.focus.current, back, action.is_some()));
+                        let (order, restoring, index, presentation, pending) = ui.ctx()
+                            .data(|d| d.get_temp::<State>(menu_id))
+                            .map_or((None, false, None, None, false), |s| (
+                                s.menu.as_ref().map(|m| m.card.order),
+                                s.back_restore.is_some(),
+                                s.menu.as_ref().map(|m| m.card.index),
+                                s.menu.as_ref().and_then(|m| m.paint.as_ref()).map(|p| p.presentation),
+                                s.pending.is_some(),
+                            ));
+                        samples.push((pass, order, restoring, bp.focus.current, back, action.is_some(),
+                            index, presentation, pending));
                     });
                     textures.finish(&mut out);
-                    assert!(samples.iter().all(|sample| !sample.5), "navigation alone must not dispatch");
+                    assert!(samples.iter().all(|sample| !sample.5 && !sample.8),
+                        "navigation alone must not dispatch or queue a preference edit");
                     match (step, scenario) {
-                        (1, _) => assert_eq!(samples[0].1, Some(0), "actual two-pass witness opens"),
+                        (1, _) => {
+                            assert_eq!(samples[0].1, Some(0), "actual two-pass witness opens");
+                            original_presentation = samples[0].7;
+                        }
                         (2, _) => {
                             assert!(samples.len() > 1, "must actually run a secondary egui pass");
                             assert!(samples.iter().all(|sample| sample.1 == Some(0)
@@ -1752,13 +1799,24 @@ mod tests {
                             assert_eq!(samples[0].3, Some(menu_focus));
                             assert!(!out.shapes.is_empty(), "exact same menu is painted on the reordered card");
                         }
-                        (3, 1..=4) => {
+                        (3, 6) => {
+                            assert_eq!(samples[0].1, Some(0), "same visible order");
+                            assert_eq!(samples[0].3, Some(menu_focus));
+                            assert_eq!(samples[0].6, Some(3), "current index is rebound, never old slot");
+                            assert!(samples[0].7.is_some() && samples[0].7 != original_presentation,
+                                "the old press cannot authorize a newly indexed presentation");
+                        }
+                        (3, 1..=4 | 7) => {
                             assert_eq!(samples[0].1, None);
                             assert_eq!(samples[0].3, Some(HomeTab::WhatsNew.id()));
                         }
                         (3, 5) => assert_eq!(samples[0].1, None, "shoulder input still closes"),
-                        (4, 0) => assert_eq!(samples[0], (0, None, false, Some(target), true, false),
+                        (4, 0 | 6) => assert_eq!(samples[0],
+                            (0, None, false, Some(target), true, false, None, None, false),
                             "B must return to the authentic article after another insertion"),
+                        (5, 6) => assert_eq!(samples[0],
+                            (0, None, false, Some(target), true, false, None, None, false),
+                            "held keyboard Back cannot escape Home or displace the exact focus"),
                         _ => {}
                     }
                 }
