@@ -1446,6 +1446,83 @@ mod tests {
     }
 
     #[test]
+    fn m43h_friend_reconnect_ignores_old_answer_failure_and_same_chat_cancel() {
+        let mut m = scoped_machine();
+        let old_session = m.session_scope().unwrap();
+        notice(&mut m, Notice::CallRequested { voice_chat: 54, from: FRIEND });
+        let declined = m.invitation(FRIEND).unwrap();
+        assert_eq!(op(&mut m, VoiceOp::Decline(declined)), [
+            Action::AnswerCall { friend: FRIEND, voice_chat: 54, accept: false },
+            Action::Ring(false),
+        ]);
+        notice(&mut m, Notice::CallRequested { voice_chat: 55, from: FRIEND });
+        let cancelled = m.invitation(FRIEND).unwrap();
+        assert!(op(&mut m, VoiceOp::Decline(declined)).is_empty());
+        assert_eq!(m.invitation(FRIEND), Some(cancelled));
+        assert_eq!(op(&mut m, VoiceOp::Accept(cancelled)), [
+            Action::AnswerCall { friend: FRIEND, voice_chat: 55, accept: true },
+            Action::Ring(false),
+        ]);
+        let old_call = m.call_scope().unwrap();
+        assert_eq!(notice(&mut m, Notice::Ended { voice_chat: 55 }), [
+            Action::Transmit(false), Action::StopEngine,
+            Action::FriendEndedRemotely(old_call), Action::Ended(CallEnd::Finished),
+        ]);
+        assert!(m.revoke_session(old_session).is_empty());
+        let session = VoiceSessionScope { epoch: old_session.epoch + 1, ..old_session };
+        assert!(m.bind_session(session).is_empty());
+
+        // A new authenticated connection can present the same peer and wire
+        // chat ID. The old cancel and ticket must not acquire its identity.
+        let request = Input::Notice(Notice::CallRequested { voice_chat: 55, from: FRIEND });
+        assert!(m.handle_session(old_session, request.clone()).is_empty());
+        assert_eq!(m.handle_session(session, request), [Action::Ring(true)]);
+        let fresh = m.invitation(FRIEND).unwrap();
+        assert_ne!(fresh, cancelled);
+        assert!(op(&mut m, VoiceOp::Accept(cancelled)).is_empty());
+        assert!(op(&mut m, VoiceOp::Decline(cancelled)).is_empty());
+        assert!(m.handle_session(old_session, Input::Notice(Notice::Ended { voice_chat: 55 })).is_empty());
+        assert_eq!(m.invitation(FRIEND), Some(fresh));
+        assert!(m.call_scope().is_none());
+
+        assert_eq!(op(&mut m, VoiceOp::Accept(fresh)), [
+            Action::AnswerCall { friend: FRIEND, voice_chat: 55, accept: true },
+            Action::Ring(false),
+        ]);
+        let current = m.call_scope().unwrap();
+        let failure = Input::Reply(Reply::Answered(Err("synthetic answer failure".into())));
+        // Both were incoming Answer RPCs; only the exact live scope may fail.
+        assert!(m.handle_call(old_call, failure.clone()).is_empty());
+        assert!(m.handle_session(old_session, Input::Notice(Notice::Ended { voice_chat: 55 })).is_empty());
+        assert!(notice(&mut m, Notice::Ended { voice_chat: 54 }).is_empty());
+        assert_eq!(m.call_scope(), Some(current));
+        assert!(m.muted() && !m.microphone_authorized());
+        assert_eq!(m.handle_call(current, failure), [
+            Action::Transmit(false), Action::StopEngine, Action::EndCall(current),
+            Action::Ended(CallEnd::Failed("synthetic answer failure".into())),
+        ]);
+
+        assert_eq!(notice(&mut m, Notice::CallRequested { voice_chat: 56, from: FRIEND }), [
+            Action::Ring(true),
+        ]);
+        let retry = m.invitation(FRIEND).unwrap();
+        assert!(op(&mut m, VoiceOp::Accept(fresh)).is_empty());
+        assert_eq!(op(&mut m, VoiceOp::Accept(retry)), [
+            Action::AnswerCall { friend: FRIEND, voice_chat: 56, accept: true },
+            Action::Ring(false),
+        ]);
+        assert_eq!(reply(&mut m, Reply::Answered(Ok(()))), [Action::Connect]);
+        assert_eq!(link_up(&mut m), [Action::Report { voice_chat: 56, session: SESSION }]);
+        assert_eq!(reply(&mut m, Reply::Reported(Ok(()))), [
+            Action::Transmit(false),
+            Action::SendStatus { voice_chat: 56, muted: true, deaf: false, no_mic: true },
+        ]);
+        assert_eq!(phase(&m), Some(CallPhase::InCall));
+        assert!(!m.microphone_authorized());
+    }
+
+
+    #[test]
     fn a_caller_who_gives_up_stops_the_ringing() {
         let mut m = machine();
         notice(&mut m, Notice::CallRequested { voice_chat: 55, from: FRIEND });
