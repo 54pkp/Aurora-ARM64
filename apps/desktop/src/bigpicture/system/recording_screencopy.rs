@@ -4762,6 +4762,123 @@ cat >/dev/null
         Ok(())
     }
 
+    #[test]
+    fn w53_m42v_replay_receipts_keep_original_cut_and_rebuild_thirty_seconds() -> Result<()> {
+        struct ReceiptStream<F>(F);
+        impl<F: FnMut(&mut [u8]) -> Result<usize>> Read for ReceiptStream<F> {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                (self.0)(buf)
+            }
+        }
+
+        const PREFIX: &str = "ring_1700000042_";
+        const ORIGIN_NS: u64 = 1_000_000_000;
+        let dir = tempfile::tempdir()?;
+        let ledger = Arc::new(ReplayLedger::new(dir.path().to_owned(), PREFIX.into()));
+        // A visible file is not proof it has closed. Use only synthetic bytes.
+        for seq in 0..=31 {
+            std::fs::write(dir.path().join(format!("{PREFIX}{seq:06}.ts")), [0u8; 320])?;
+        }
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let mut next_ms = 0;
+        let mut feed = |end| -> Result<()> {
+            for ms in (next_ms..=end).step_by(100) {
+                ledger.note_source_frame(at(ms), ORIGIN_NS + ms * 1_000_000)
+                    .map_err(io::Error::other)?;
+            }
+            next_ms = end + 100;
+            Ok(())
+        };
+        let closed_ms = || super::super::current_recently_closed_replay_ms(&ledger.state.lock().unwrap());
+        let check_pending = |read: &super::super::ReplayReadLease| -> Result<()> {
+            let ticket = read.ticket.as_ref().unwrap();
+            let check = Instant::now();
+            // Inspect the proof directly, without sleeping or moving the cut.
+            ticket.deadline.set(check + Duration::from_secs(u64::from(LIVE_SEGMENT_SECS) + 4)).unwrap();
+            assert!(ticket.proved_segments(&ledger.state.lock().unwrap(), check)
+                .map_err(io::Error::other)?.is_none());
+            Ok(())
+        };
+        let check_cut = |read: &super::super::ReplayReadLease, first_start, expected| {
+            assert_eq!(super::super::replay_export_cut(
+                read.coverage.as_ref().unwrap(), read.begin, read.end, first_start, false), Some(expected));
+        };
+        let mut seq = 0;
+        let (mut pending_gap, mut pending_full) = (None, None);
+        let mut stream = |buf: &mut [u8]| -> Result<usize> {
+            match seq {
+                0 => {
+                    feed(1000)?;
+                    assert!(!replay_ring_ready(&ledger)?);
+                    assert_eq!(closed_ms(), 0);
+                }
+                1 => {
+                    assert!(replay_ring_ready(&ledger)?);
+                    assert_eq!(closed_ms(), 1000);
+                    let short = ledger.admit_at(30, at(1000)).map_err(io::Error::other)?;
+                    let parts = short.wait_closed().map_err(io::Error::other)?;
+                    assert_eq!((short.begin, short.end, parts.len(), parts[0].seq), (0, 1000, 1, 0));
+                }
+                16 => {
+                    assert_eq!(closed_ms(), 30_000);
+                    feed(31_100)?;
+                    let waiting = ledger.admit_at(30, at(31_100)).map_err(io::Error::other)?;
+                    assert_eq!((waiting.begin, waiting.end), (1100, 31_100));
+                    check_pending(&waiting)?;
+                    pending_gap = Some(waiting);
+                }
+                17 => {
+                    // A tolerated 10 ms CSV jump still cannot bridge the gap,
+                    // extend the ticket, or silently turn it into a short clip.
+                    let rejected = pending_gap.take().unwrap();
+                    assert_eq!(rejected.wait_closed().err(), Some("Requested replay interval contains a gap"));
+                    assert_eq!((rejected.begin, rejected.end), (1100, 31_100));
+                    assert_eq!(closed_ms(), 1990);
+                }
+                31 => {
+                    assert_eq!(closed_ms(), 29_990);
+                    let short = ledger.admit_at(30, at(61_000)).map_err(io::Error::other)?;
+                    let parts = short.wait_closed().map_err(io::Error::other)?;
+                    assert_eq!((short.begin, short.end, parts[0].seq), (31_010, 61_000, 16));
+                    check_cut(&short, parts[0].start_ms, (0, 29_990));
+                    feed(62_500)?;
+                    assert_eq!(closed_ms(), 29_990);
+                    let waiting = ledger.admit_at(30, at(62_500)).map_err(io::Error::other)?;
+                    check_pending(&waiting)?;
+                    pending_full = Some(waiting);
+                }
+                32 => {
+                    assert_eq!(closed_ms(), 30_000);
+                    let recovered = pending_full.take().unwrap();
+                    assert_eq!((recovered.begin, recovered.end), (32_500, 62_500));
+                    let parts = recovered.wait_closed().map_err(io::Error::other)?;
+                    assert_eq!(parts.iter().map(|p| p.seq).collect::<Vec<_>>(), (16..=31).collect::<Vec<_>>());
+                    check_cut(&recovered, parts[0].start_ms, (1490, 30_000));
+                    assert_eq!(recovered.wait_closed_while(&|| false).err(),
+                        Some("Recording publication authorization revoked"));
+                    return Ok(0);
+                }
+                _ => {}
+            }
+            let (start, end) = if seq == 0 {
+                (0, 1000)
+            } else {
+                let start = 1000 + 2000 * (seq - 1);
+                (if seq == 16 { start + 10 } else { start }, start + 2000)
+            };
+            feed(end)?;
+            let receipt = format!("{PREFIX}{seq:06}.ts,{}.{:03},{}.{:03}\n",
+                start / 1000, start % 1000, end / 1000, end % 1000);
+            seq += 1;
+            buf[..receipt.len()].copy_from_slice(receipt.as_bytes());
+            Ok(receipt.len())
+        };
+        read_segment_receipts(ReceiptStream(&mut stream), &ledger);
+        let state = ledger.state.lock().unwrap();
+        assert_eq!((seq, state.next_seq, state.ended, state.error), (32, 32, true, None));
+        Ok(())
+    }
     // Software-only synthetic source; exercise the actual managed Ring route
     // (including EOF-independent CSV) without access to Iris or real content.
     #[test]
