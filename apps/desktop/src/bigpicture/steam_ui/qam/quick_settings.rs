@@ -170,7 +170,7 @@ pub(crate) struct QuickSettingsSectionsModel {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QuickSettingsSectionIntent {
-    SetBrightness(u8),
+    SetBrightness(QuickLevelChange),
     SetVolume(u8),
     SetMicrophone(u8),
     OpenAudioSettings(AudioDirection),
@@ -182,6 +182,16 @@ pub(crate) enum QuickSettingsSectionIntent {
     ToggleNightMode,
     ToggleAdaptiveBrightness,
     ToggleAutoScaleUi,
+}
+
+// Preserve pointer versus pad intent through native backlight quantization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuickLevelChange { Absolute(u8), Step(u8) }
+
+impl QuickLevelChange {
+    pub(crate) fn percent(self) -> u8 {
+        match self { Self::Absolute(pct) | Self::Step(pct) => pct }
+    }
 }
 
 /// Navigation from the two existing gain controls, not a device or gain command.
@@ -919,6 +929,7 @@ struct QamLevelDrag {
     geometry: panel_paint::QuickSliderGeometry,
     contact: QamContact,
     position: egui::Pos2,
+    observed: u8,
     muted: Option<bool>,
     request: Option<u64>,
     frame: u64,
@@ -1176,6 +1187,47 @@ fn new_level_motion(events: &[egui::Event], contact: QamContact, previous: egui:
         }) => *device_id == device && *id == touch && *pos == now,
         _ => false,
     })
+}
+
+// Only an already admitted hold may consume the final real movement before a
+// normal release. A touch's synthetic pointer projection is never its motion.
+// The release coordinate is a boundary check, not an extra sample.
+fn ended_level_motion(
+    events: &[egui::Event], contact: QamContact, previous: egui::Pos2,
+    in_lane: impl Fn(egui::Pos2) -> bool,
+) -> Option<egui::Pos2> {
+    use egui::{Event, PointerButton, TouchPhase};
+    let mut movement = None;
+    let (mut up, mut end, mut gone) = (false, false, false);
+    for event in events {
+        match *event {
+            Event::WindowFocused(false) => return None,
+            Event::PointerGone => {
+                if !up || (contact != QamContact::Mouse && !end) || gone { return None; }
+                gone = true;
+            }
+            Event::PointerButton { button: PointerButton::Primary, pressed, pos, .. } => {
+                if pressed || up || gone || !in_lane(pos) { return None; }
+                up = true;
+            }
+            Event::PointerMoved(pos) => {
+                if up || end || gone || !in_lane(pos) { return None; }
+                if contact == QamContact::Mouse { movement = Some(pos); }
+            }
+            Event::Touch { device_id, id, phase, pos, .. } => {
+                if contact != QamContact::Touch(device_id, id) || end || gone || !in_lane(pos) {
+                    return None;
+                }
+                match phase {
+                    TouchPhase::Move if !up => movement = Some(pos),
+                    TouchPhase::End => end = true,
+                    _ => return None,
+                }
+            }
+            _ => {}
+        }
+    }
+    movement.filter(|pos| *pos != previous && up && (contact == QamContact::Mouse || end))
 }
 
 const QUICK_ROWS: [&str; 12] = [
@@ -1965,7 +2017,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let previous = data.get_temp::<QamLevelDrag>(drag_key);
         data.remove::<QamLevelDrag>(drag_key);
         previous.filter(|ticket| {
-            Some(ticket.scope) == drag_scope && pointer_down && !pointer_pressed && !manual_scroll
+            Some(ticket.scope) == drag_scope && (pointer_down || pointer_released) && !pointer_pressed && !manual_scroll
                 && ticket.frame.checked_add(1) == Some(frame)
         })
     });
@@ -1979,7 +2031,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                        min_pct: u8,
                        writable: bool,
                        endpoint: Option<u64>|
-     -> Option<u8> {
+     -> Option<QuickLevelChange> {
         let QuickRow { id, rect, enabled } = layout.rows[index]?;
         let key = QUICK_ROWS[index];
         // Partial paint is still permitted during scrolling; it is never an
@@ -2165,6 +2217,14 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 && ticket.muted == muted && writable && response.is_some()
                 && focus.current == Some(id)
         });
+        let percent_at = |pos: egui::Pos2| ((geometry.fraction_at(pos.x) * 100.0).round() as u8).clamp(min_pct, 100);
+        let tail = prior.filter(|_| index < 2 && pointer_released && !pointer_down)
+            .filter(|p| pct == p.observed || pct == percent_at(p.position))
+            .and_then(|p| ui.input(|i| ended_level_motion(&i.raw.events, p.contact, p.position,
+                |at| geometry.contains_drag(at))).filter(|at| percent_at(*at) != percent_at(p.position)));
+        // A terminal sample is one-shot. Never grant an ordinary drag lease
+        // on an up frame, including for the microphone (which has no tail).
+        let prior = prior.filter(|_| pointer_down);
         let contact = ui.input(|i| drag_contact(&i.events, prior.map(|p| p.contact), pointer_pressed, contains));
         let began = inside && writable && pointer_pressed && !manual_scroll
             && step_target.is_some() && prior_step == Some(step_target)
@@ -2193,7 +2253,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                     ui.input(|i| new_level_motion(&i.events, contact, p.position, pos)));
                 if pointer_down {
                     drag_owner = Some(QamLevelDrag {
-                        row: id, endpoint, scope, geometry, contact, position: pos, muted,
+                        row: id, endpoint, scope, geometry, contact, position: pos, observed: pct, muted,
                         request: admitted.and_then(|hold| hold.request), frame,
                     });
                 }
@@ -2201,9 +2261,9 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             } else { false }
         } else { false };
         if !writable { return None; }
-        if let Some(pos) = pointer_pos.filter(|_| dragging) {
-            if !pointer_changed { return None; }
-            let next = ((geometry.fraction_at(pos.x) * 100.0).round() as u8).clamp(min_pct, 100);
+        if let Some(pos) = tail.or_else(|| pointer_pos.filter(|_| dragging)) {
+            if tail.is_none() && !pointer_changed { return None; }
+            let next = percent_at(pos);
             focus.current = Some(id);
             focus.by_pointer = true;
             if key == "brightness" && next != pct && keep_backlight_focus
@@ -2211,7 +2271,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             {
                 backlight_focus_next = Some(BacklightPendingFocus { scope, endpoint, frame });
             }
-            return (next != pct).then_some(next);
+            return (next != pct).then_some(QuickLevelChange::Absolute(next));
         }
         // Rail dispatch computes a step from the previous focus. A same-pass
         // pointer handoff, tab switch or press/release can retire that focus
@@ -2234,7 +2294,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         {
             backlight_focus_next = Some(BacklightPendingFocus { scope, endpoint, frame });
         }
-        (next != pct).then_some(next)
+        (next != pct).then_some(QuickLevelChange::Step(next))
     };
 
     let draw_toggle = |index: usize,
@@ -2435,7 +2495,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         drag.volume,
     ) && intent.is_none()
     {
-        intent = Some(Intent::SetVolume(next));
+        intent = Some(Intent::SetVolume(next.percent()));
     }
     if let Some(next) = draw_slider(
             2,
@@ -2448,7 +2508,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         )
         && intent.is_none()
     {
-        intent = Some(Intent::SetMicrophone(next));
+        intent = Some(Intent::SetMicrophone(next.percent()));
     }
     if intent.is_none() && let Some(direction) = audio_navigation {
         intent = Some(Intent::OpenAudioSettings(direction));
@@ -3146,7 +3206,7 @@ mod tests {
             "entering from the rail does not step the first slider");
         assert_eq!(h.focus.current, Some(brightness));
         assert_eq!(h.frame(0.0, Some(Dir::Right), true, false).2,
-            Some(QuickSettingsSectionIntent::SetBrightness(53)),
+            Some(QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Step(53))),
             "a separate Right on the focused, writable slider still steps it");
 
         let night = row_id("night-mode");
@@ -4249,7 +4309,7 @@ mod tests {
         };
         let (rest, _) = sample(0.0, "system-wifi", true, 0);
         let (bright, step) = sample(0.01, "brightness", true, 1);
-        assert!(matches!(step, Some(QuickSettingsSectionIntent::SetBrightness(55))));
+        assert!(matches!(step, Some(QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Step(55)))));
         assert_eq!(rest[0].0, bright[0].0);
         assert!((bright[0].1 / rest[0].1 - 1.4).abs() < 0.001);
         assert_eq!(rest[1..], bright[1..]);
@@ -4454,7 +4514,7 @@ mod tests {
         assert_eq!(frame(0.4, 1, true), None, "faded input is paint only");
         assert_eq!(frame(1.0, 1, false), None, "do not replay a step across the transition");
         assert_eq!(frame(1.0, 1, false), None, "stable paint is not a new press");
-        assert_eq!(frame(1.0, 1, true), Some(QuickSettingsSectionIntent::SetBrightness(53)));
+        assert_eq!(frame(1.0, 1, true), Some(QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Step(53))));
         assert_eq!(model.brightness_pct, Some(48), "an intent does not replace backend readback");
     }
 
@@ -4553,11 +4613,11 @@ mod tests {
         assert_eq!(frame(vec![press(brightness, false)]), None);
         assert!(matches!(
             frame(vec![press(brightness, true)]),
-            Some(QuickSettingsSectionIntent::SetBrightness(_))
+            Some(QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Absolute(_)))
         ));
         assert!(matches!(
             frame(vec![Event::PointerMoved(brighter)]),
-            Some(QuickSettingsSectionIntent::SetBrightness(_))
+            Some(QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Absolute(_)))
         ));
         assert_eq!(frame(vec![Event::PointerMoved(volume)]), None);
         assert_eq!(frame(vec![press(volume, false)]), None);
@@ -4565,6 +4625,125 @@ mod tests {
             frame(vec![press(volume, true)]),
             Some(QuickSettingsSectionIntent::SetVolume(_))
         ));
+    }
+
+    #[test]
+    fn m43w_terminal_motion_uses_only_a_fresh_matching_move_before_normal_up() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let prior = egui::pos2(20.0, 10.0);
+        let last = egui::pos2(80.0, 10.0);
+        let end = egui::pos2(95.0, 10.0);
+        let off = egui::pos2(20.0, 40.0);
+        let lane = |p: egui::Pos2| (0.0..=100.0).contains(&p.x) && (0.0..=20.0).contains(&p.y);
+        let held = QamContact::Touch(TouchDeviceId(8), TouchId(42));
+        let t = |id, phase, pos| Event::Touch { device_id: TouchDeviceId(8), id: TouchId(id), phase, pos, force: None };
+        let b = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let m = |p| Event::PointerMoved(p);
+        let mouse = |events: Vec<_>| ended_level_motion(&events, QamContact::Mouse, prior, lane);
+        let touch = |events: Vec<_>| ended_level_motion(&events, held, prior, lane);
+        assert_eq!(mouse(vec![m(last), b(end, false)]), Some(last)); // not the release coordinate
+        let moves = vec![t(42, TouchPhase::Move, last), m(last)];
+        let up = vec![t(42, TouchPhase::End, end), b(end, false), Event::PointerGone];
+        assert_eq!(touch([moves.clone(), up.clone()].concat()), Some(last));
+        assert_eq!(touch([moves.clone(), vec![b(end, false), t(42, TouchPhase::End, end), Event::PointerGone]].concat()), Some(last));
+        for batch in [up.clone(), [vec![m(last)], up.clone()].concat(),
+            [vec![t(42, TouchPhase::Move, off)], moves.clone(), up.clone()].concat(),
+            [vec![t(43, TouchPhase::Move, last)], up.clone()].concat(),
+            [moves.clone(), vec![t(43, TouchPhase::End, end), b(end, false)]].concat(),
+            [moves.clone(), vec![t(42, TouchPhase::Cancel, end), b(end, false)]].concat(),
+            [moves.clone(), vec![t(42, TouchPhase::End, end)]].concat(),
+            [moves.clone(), vec![b(end, false)]].concat(),
+            [moves.clone(), vec![Event::WindowFocused(false)], up.clone()].concat(),
+            [up.clone(), moves].concat(),
+        ] { assert_eq!(touch(batch), None); }
+        for batch in [vec![b(end, false)], vec![m(prior), b(end, false)],
+            vec![m(last), Event::PointerGone, b(end, false)],
+            vec![m(last), b(off, false)], vec![m(off), m(last), b(end, false)],
+            vec![m(last), b(end, false), b(end, false)], vec![m(last), b(end, false), m(last)],
+            vec![m(last), t(42, TouchPhase::End, end), b(end, false)],
+        ] { assert_eq!(mouse(batch), None); }
+    }
+
+    #[test]
+    fn m43w_qam_held_rail_last_move_and_up_match_split_frames_once() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        // Both physical-input projections, both rails and ends, under the same
+        // actual page focus / geometry / D-pad / texture harness as the live path.
+        for (width, scale) in [(360.0, 1.0), (570.0, 1.42), (570.0, 1.42 * 1.5)] {
+            for (index, key, icon, min) in [(0, "brightness", QamRowIcon::BrightnessSun, 5),
+                (1, "volume", QamRowIcon::VolumeSpeaker, 0)] {
+                for touch in [false, true] { for combined in [false, true] { for high in [false, true] {
+                    let mut h = RevealHarness::new(false, 280.0, width);
+                    h.scale = scale;
+                    h.viewport.max.y = h.viewport.top() + 280.0 * scale;
+                    h.brightness_endpoint = Some(8);
+                    h.volume_endpoint = Some(9);
+                    h.focus.current = Some(row_id(key));
+                    assert_eq!(h.frame(0.0, None, false, false).2, None);
+                    let span = panel_paint::qam_content_span(h.viewport, scale);
+                    let layout = QuickRowsLayout::new(h.viewport, span, h.viewport.top(), scale, &h.model, h.availability);
+                    let g = panel_paint::qam_slider_geometry(layout.rows[index].unwrap().rect, span, icon, scale);
+                    let start = g.thumb_center(0.75);
+                    let at = g.thumb_center(if high { 1.0 } else { 0.0 });
+                    let b = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                    let t = |pos, phase| Event::Touch { device_id: TouchDeviceId(3), id: TouchId(7), phase, pos, force: None };
+                    let mut down = vec![Event::PointerMoved(start), b(start, true)];
+                    if touch { down.insert(0, t(start, TouchPhase::Start)); }
+                    let intent = |pct| if index == 0 {
+                        QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Absolute(pct))
+                    } else { QuickSettingsSectionIntent::SetVolume(pct) };
+                    assert_eq!(h.frame_with_events(0.0, None, false, false, down).2, Some(intent(75)));
+                    if index == 0 { h.model.brightness_pct = Some(75); } else { h.model.volume_pct = Some(75); }
+                    let mut movement = vec![Event::PointerMoved(at)];
+                    let mut release = vec![b(at, false)];
+                    if touch {
+                        movement.insert(0, t(at, TouchPhase::Move));
+                        release.insert(0, t(at, TouchPhase::End));
+                        release.push(Event::PointerGone);
+                    }
+                    let expected = Some(intent(if high { 100 } else { min }));
+                    if combined {
+                        movement.extend(release);
+                        assert_eq!(h.frame_with_events(0.0, None, false, false, movement).2, expected);
+                    } else {
+                        assert_eq!(h.frame_with_events(0.0, None, false, false, movement).2, expected);
+                        assert_eq!(h.frame_with_events(0.0, None, false, false, release).2, None);
+                    }
+                    assert_eq!(h.frame(0.0, None, false, false).2, None, "no terminal replay");
+                }}}
+            }
+        }
+    }
+
+    #[test]
+    fn m43w_qam_changed_owner_readback_or_refusal_blocks_terminal_motion() {
+        use egui::{Event, Modifiers, PointerButton};
+        for gate in ["scope", "endpoint", "missing", "readback", "mute", "refusal", "pending", "mic"] {
+            let mut h = RevealHarness::new(true, 340.0, 570.0);
+            let key = match gate { "pending" => "brightness", "mic" => "microphone", _ => "volume" };
+            h.brightness_endpoint = Some(8);
+            h.volume_endpoint = Some(9);
+            h.microphone_endpoint = Some(11);
+            h.focus.current = Some(row_id(key));
+            assert_eq!(h.frame(0.0, None, false, false).2, None);
+            let r = h.focus.focused().expect("actual focused rail").0;
+            let at = |f| egui::pos2(r.left()+r.width()*f, r.center().y);
+            let b = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            h.bind_level_request = Some((key, 18));
+            assert!(h.frame_with_events(0.0, None, false, false, vec![Event::PointerMoved(at(0.75)), b(at(0.75), true)]).2.is_some());
+            match gate {
+                "scope" => h.visit += 1,
+                "endpoint" => h.volume_endpoint = Some(10),
+                "missing" => h.model.volume_pct = None,
+                "readback" => h.model.volume_pct = Some(13),
+                "mute" => h.model.volume_muted = true,
+                "refusal" => h.rejected_level = Some((key, Some(18))),
+                "pending" => { h.model.can_set_brightness = false; h.model.brightness_pct = None;
+                    h.availability.brightness_pending = true; }
+                _ => {}
+            }
+            assert_eq!(h.frame_with_events(0.0, None, false, false, vec![Event::PointerMoved(at(0.16)), b(at(0.16), false)]).2, None, "{gate}");
+        }
     }
 
     #[test]
@@ -4843,6 +5022,8 @@ mod tests {
                 let Some(QuickSettingsSectionIntent::SetBrightness(admitted)) = changed else {
                     panic!("{scale} {input}: actual control must propose a brightness write, got {changed:?}");
                 };
+                assert_eq!(matches!(admitted, QuickLevelChange::Step(_)), input == "dpad");
+                let admitted = admitted.percent();
                 assert_ne!(admitted, 48);
                 h.model.brightness_pct = None;
                 h.model.can_set_brightness = false;
@@ -4932,7 +5113,7 @@ mod tests {
                         );
                         if writable {
                             let expected = if key == "brightness" {
-                                QuickSettingsSectionIntent::SetBrightness(45)
+                                QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Step(45))
                             } else {
                                 QuickSettingsSectionIntent::SetVolume(45)
                             };
@@ -5025,7 +5206,7 @@ mod tests {
             ("brightness", header + 6.0, false, false, false, None),
             ("system-wifi", wifi_top + 6.0, false, false, false, None),
             ("system-wifi", wifi_top + 6.0, true, true, false, None),
-            ("brightness", header + 6.0, false, true, false, Some(QuickSettingsSectionIntent::SetBrightness(45))),
+            ("brightness", header + 6.0, false, true, false, Some(QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Step(45)))),
             ("system-wifi", wifi_top + 6.0, false, true, false, Some(QuickSettingsSectionIntent::ToggleWifi(false))),
             // Paint may retain the visible fragment; it must not register,
             // consume input, change brightness or toggle a real setting.
