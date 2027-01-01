@@ -31623,11 +31623,91 @@ fn re5_download_pointer_action(
     continuous && released && pointer_click
 }
 
+
+// Below a useful two-column measure, keep the original artwork and action
+// plate, then give the copy the full inner row width underneath both. Measure
+// the very galleys we paint: translated dates and errors can add actual rows.
+struct Re5StackedDownloadCopy {
+    title: std::sync::Arc<egui::Galley>,
+    meta: Option<std::sync::Arc<egui::Galley>>,
+    status: Option<std::sync::Arc<egui::Galley>>,
+}
+
+impl Re5StackedDownloadCopy {
+    fn fit(ui: &Ui, layout: &mut Re5DownloadRowLayout, row: &Re5DownloadRow, s: f32) -> Option<Self> {
+        let has_status = match &row.right_status {
+            Re5DownloadRightStatus::None => false,
+            Re5DownloadRightStatus::Text { text, .. } => !text.is_empty(),
+            Re5DownloadRightStatus::PausedBar { .. } => true,
+        };
+        // Keep the reference columns and the ordinary two-line title when
+        // there is room for at least three title ems in the allocated lane.
+        if !has_status || layout.text.width() >= 3.0 * 18.0 * s { return None; }
+        let left = layout.art.left();
+        let width = layout.action.right() - left;
+        if width <= 0.0 { return None; }
+        let muted = Color32::from_rgb(139, 146, 154);
+        let wrap = |text: &str, font, ink, lines| {
+            let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, ink, width);
+            job.wrap.break_anywhere = true;
+            job.wrap.max_rows = lines;
+            job.wrap.overflow_character = Some('…');
+            ui.painter().layout_job(job)
+        };
+        let title = wrap(&row.title, w::font(18.0 * s), Color32::WHITE, 3);
+        let meta = (!row.meta.is_empty()).then(|| wrap(&row.meta, w::font_bold(11.0 * s), muted, 2));
+        let status = match &row.right_status {
+            Re5DownloadRightStatus::Text { text, error } => {
+                let ink = if *error { Color32::from_rgb(0xe9, 0x6b, 0x6b) } else { muted };
+                Some(wrap(text, w::font_bold(12.0 * s), ink, usize::MAX))
+            }
+            _ => None,
+        };
+        let hit = re5_download_action_target(layout.action, layout.row);
+        // A very small scale can make the old row shorter than the minimum
+        // target. Reserve that target even if it only fits after the row grows.
+        let top = layout.art.bottom().max(layout.action.bottom()).max(hit.bottom())
+            .max(layout.row.top() + paint::MIN_HIT_TARGET_PX) + 6.0 * s;
+        let copy_h = title.size().y + meta.as_ref().map_or(0.0, |g| 3.0 * s + g.size().y);
+        layout.text = Rect::from_min_size(pos2(left, top), vec2(width, copy_h));
+        // The paused widget's label and percentage sit above its mini-bar.
+        let status_h = status.as_ref().map_or(32.0 * s, |g| g.size().y);
+        layout.date = Rect::from_min_size(pos2(left, layout.text.bottom() + 5.0 * s), vec2(width, status_h));
+        layout.row.max.y = layout.row.bottom().max(layout.date.bottom() + 8.0 * s);
+        Some(Self { title, meta, status })
+    }
+
+    fn paint(self, ui: &Ui, layout: Re5DownloadRowLayout, row: &Re5DownloadRow, focused: bool, s: f32) {
+        let text = ui.painter().with_clip_rect(layout.text.intersect(ui.clip_rect()));
+        let meta_top = layout.text.top() + self.title.size().y + 3.0 * s;
+        text.galley(layout.text.min, self.title, Color32::WHITE);
+        if let Some(meta) = self.meta {
+            paint::line_galley(&text, pos2(layout.text.left(), meta_top), Align2::LEFT_TOP, &row.meta, meta, Color32::WHITE);
+        }
+        let status = ui.painter().with_clip_rect(layout.date.intersect(ui.clip_rect()));
+        if let (Some(galley), Re5DownloadRightStatus::Text { text, .. }) = (self.status, &row.right_status) {
+            paint::line_galley(&status, layout.date.min, Align2::LEFT_TOP, text, galley, Color32::WHITE);
+        } else if let Re5DownloadRightStatus::PausedBar { label, percent } = &row.right_status {
+            super::steam_skin_views::paint_downloads_paused_mini_bar(&status, layout.date, label, *percent, focused, s);
+        }
+    }
+}
+
+// Test callers that do not position another row still drive the same painter.
+#[cfg(test)]
 fn re5_download_row(
     bp: &mut BigPicture, ui: &Ui, layout: Re5DownloadRowLayout,
     row: &Re5DownloadRow, s: f32, browse: bool, request_options: bool,
 ) -> (bool, bool) {
+    re5_download_row_placed(bp, ui, layout, row, s, browse, request_options).0
+}
+
+fn re5_download_row_placed(
+    bp: &mut BigPicture, ui: &Ui, mut layout: Re5DownloadRowLayout,
+    row: &Re5DownloadRow, s: f32, browse: bool, request_options: bool,
+) -> ((bool, bool), Re5DownloadRowLayout) {
     use super::steam_skin_views as ssv;
+    let stacked = Re5StackedDownloadCopy::fit(ui, &mut layout, row, s);
     let controller_before = browse && bp.focus.controller_press_on(row.key);
     let hit = browse.then(|| downloads_focus_item(&mut bp.focus, ui, row.key, layout.row, ui.clip_rect(), &row.title));
     let focused = hit.as_ref().is_some_and(|h| h.focused);
@@ -31671,70 +31751,74 @@ fn re5_download_row(
         if row.steam_os_compatible {
             ssv::paint_downloads_compatible_badge(p, layout.art, s);
         }
-        let muted = Color32::from_rgb(139, 146, 154);
-        let mut text = layout.text;
-        if matches!(&row.right_status, Re5DownloadRightStatus::None) && text.width() < 240.0 * s {
-            // A narrow idle/pending row needs no unused date column.
-            text.max.x = (layout.action.left() - 16.0 * s).max(text.left());
-        }
-        let text_p = p.with_clip_rect(text.intersect(ui.clip_rect()));
-        let title = re5_download_title_galley(ui, &row.title, text.width(), s);
-        let wrapped = title.rows.len() > 1;
-        let mut meta_y = layout.row.top() + 52.0 * s;
-        let title_bottom;
-        if wrapped {
-            let pos = pos2(text.left(), layout.row.top() + 8.0 * s);
-            title_bottom = pos.y + title.size().y;
-            meta_y = meta_y.max(title_bottom + 9.0 * s)
-                .min(layout.row.bottom() - 9.0 * s);
-            text_p.galley(pos, title, Color32::WHITE);
+        if let Some(stacked) = stacked {
+            stacked.paint(ui, layout, row, focused, s);
         } else {
-            let y = layout.row.top() + 30.0 * s - title.size().y * 0.5;
-            title_bottom = y + title.size().y;
-            text_p.galley(pos2(text.left(), y), title, Color32::WHITE);
-        }
-        if !row.meta.is_empty() {
-            let font = w::font_bold(11.0 * s);
-            if text.width() > 0.0 && paint::text_width(&text_p, &row.meta, font.clone()) > text.width() {
-                let mut job = egui::text::LayoutJob::simple(row.meta.clone(), font.clone(), muted, text.width());
-                job.wrap.max_rows = 2;
-                job.wrap.break_anywhere = true;
-                job.wrap.overflow_character = Some('…');
-                let galley = text_p.layout_job(job);
-                let y = (meta_y - 6.0 * s).max(title_bottom + 2.0 * s);
-                if y + galley.size().y <= layout.row.bottom() - 2.0 * s {
-                    text_p.galley(pos2(text.left(), y), galley, muted);
+            let muted = Color32::from_rgb(139, 146, 154);
+            let mut text = layout.text;
+            if matches!(&row.right_status, Re5DownloadRightStatus::None) && text.width() < 240.0 * s {
+                // A narrow idle/pending row needs no unused date column.
+                text.max.x = (layout.action.left() - 16.0 * s).max(text.left());
+            }
+            let text_p = p.with_clip_rect(text.intersect(ui.clip_rect()));
+            let title = re5_download_title_galley(ui, &row.title, text.width(), s);
+            let wrapped = title.rows.len() > 1;
+            let mut meta_y = layout.row.top() + 52.0 * s;
+            let title_bottom;
+            if wrapped {
+                let pos = pos2(text.left(), layout.row.top() + 8.0 * s);
+                title_bottom = pos.y + title.size().y;
+                meta_y = meta_y.max(title_bottom + 9.0 * s)
+                    .min(layout.row.bottom() - 9.0 * s);
+                text_p.galley(pos, title, Color32::WHITE);
+            } else {
+                let y = layout.row.top() + 30.0 * s - title.size().y * 0.5;
+                title_bottom = y + title.size().y;
+                text_p.galley(pos2(text.left(), y), title, Color32::WHITE);
+            }
+            if !row.meta.is_empty() {
+                let font = w::font_bold(11.0 * s);
+                if text.width() > 0.0 && paint::text_width(&text_p, &row.meta, font.clone()) > text.width() {
+                    let mut job = egui::text::LayoutJob::simple(row.meta.clone(), font.clone(), muted, text.width());
+                    job.wrap.max_rows = 2;
+                    job.wrap.break_anywhere = true;
+                    job.wrap.overflow_character = Some('…');
+                    let galley = text_p.layout_job(job);
+                    let y = (meta_y - 6.0 * s).max(title_bottom + 2.0 * s);
+                    if y + galley.size().y <= layout.row.bottom() - 2.0 * s {
+                        text_p.galley(pos2(text.left(), y), galley, muted);
+                    } else {
+                        paint::line(&text_p, pos2(text.left(), meta_y), Align2::LEFT_CENTER,
+                            &row.meta, font, muted, text.width());
+                    }
                 } else {
                     paint::line(&text_p, pos2(text.left(), meta_y), Align2::LEFT_CENTER,
                         &row.meta, font, muted, text.width());
                 }
-            } else {
-                paint::line(&text_p, pos2(text.left(), meta_y), Align2::LEFT_CENTER,
-                    &row.meta, font, muted, text.width());
             }
-        }
-        match &row.right_status {
-            Re5DownloadRightStatus::None => {}
-            Re5DownloadRightStatus::Text { text, error } if !text.is_empty() => {
-                let ink = if *error { Color32::from_rgb(0xe9, 0x6b, 0x6b) } else { muted };
-                let font = w::font_bold(12.0 * s);
-                if layout.date.width() > 0.0 && paint::text_width(p, text, font.clone()) > layout.date.width() {
-                    let mut job = egui::text::LayoutJob::simple(text.clone(), font, ink, layout.date.width());
-                    job.wrap.max_rows = 2;
-                    job.wrap.break_anywhere = true;
-                    job.wrap.overflow_character = Some('…');
-                    let galley = p.layout_job(job);
-                    p.with_clip_rect(layout.date.intersect(ui.clip_rect())).galley(
-                        pos2(layout.date.right() - galley.size().x, layout.date.center().y - galley.size().y * 0.5),
-                        galley, ink);
-                } else {
-                    paint::line(p, pos2(layout.date.right(), layout.date.center().y), Align2::RIGHT_CENTER,
-                        text, font, ink, layout.date.width());
+            match &row.right_status {
+                Re5DownloadRightStatus::None => {}
+                Re5DownloadRightStatus::Text { text, error } if !text.is_empty() => {
+                    let ink = if *error { Color32::from_rgb(0xe9, 0x6b, 0x6b) } else { muted };
+                    let font = w::font_bold(12.0 * s);
+                    if layout.date.width() > 0.0 && paint::text_width(p, text, font.clone()) > layout.date.width() {
+                        let mut job = egui::text::LayoutJob::simple(text.clone(), font, ink, layout.date.width());
+                        job.wrap.max_rows = 2;
+                        job.wrap.break_anywhere = true;
+                        job.wrap.overflow_character = Some('…');
+                        let galley = p.layout_job(job);
+                        p.with_clip_rect(layout.date.intersect(ui.clip_rect())).galley(
+                            pos2(layout.date.right() - galley.size().x, layout.date.center().y - galley.size().y * 0.5),
+                            galley, ink);
+                    } else {
+                        paint::line(p, pos2(layout.date.right(), layout.date.center().y), Align2::RIGHT_CENTER,
+                            text, font, ink, layout.date.width());
+                    }
                 }
-            }
-            Re5DownloadRightStatus::Text { .. } => {}
-            Re5DownloadRightStatus::PausedBar { label, percent } => {
-                ssv::paint_downloads_paused_mini_bar(p, layout.date, label, *percent, focused, s);
+                Re5DownloadRightStatus::Text { .. } => {}
+                Re5DownloadRightStatus::PausedBar { label, percent } => {
+                    ssv::paint_downloads_paused_mini_bar(p, layout.date, label, *percent, focused, s);
+                }
             }
         }
         if layout.action.is_positive() {
@@ -31757,7 +31841,7 @@ fn re5_download_row(
             }
         }
     }
-    (activated, browse && !bp.focus.moved && (right_clicked || (focused && opts_pressed)))
+    ((activated, browse && !bp.focus.moved && (right_clicked || (focused && opts_pressed))), layout)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33697,13 +33781,13 @@ fn steam_downloads(
         }
         for row in rows {
             let layout = re5_download_row_layout(left, width, y, s);
+            let row_browse = (browse || physical_focus == Some(row.key)) && chosen.is_none() && menu.is_none();
+            let ((activate, options), layout) = re5_download_row_placed(bp, ui, layout, row, s, row_browse, request_options && browse);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if i==0 && let Some(id)=row.app {
                 let target=layout.row.intersect(ui.clip_rect());
                 if target.is_positive() {drag_rows.push((id,layout.art.intersect(target),target));}
             }
-            let row_browse = (browse || physical_focus == Some(row.key)) && chosen.is_none() && menu.is_none();
-            let (activate, options) = re5_download_row(bp, ui, layout, row, s, row_browse, request_options && browse);
             if row_browse && !preferred && bp.preferred.is_none() {
                 bp.preferred = Some(row.key);
                 preferred = true;
@@ -34396,6 +34480,103 @@ mod re5_download_tests {
         let normal = re5_download_row_layout(0.0, 1353.5, 376.0, 1.0);
         assert_eq!(normal.action.size(), vec2(36.0, 36.0));
         assert_eq!(re5_download_action_target(normal.action, normal.row).size(), vec2(44.0, 44.0));
+    }
+
+    #[test]
+    fn m46n_compact_downloads_paint_readable_title_and_status_in_the_registered_row() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for scale in [1.42, 1.5] {
+            for (title, status, error, paused) in [
+                ("Double Orbit: Harbor Edition", "Completed today", false, false),
+                ("Double Orbit: Horizon Edition", "Waiting for connection; retry after reconnect", true, false),
+                ("Double Orbit: Harbor Edition", "Paused", false, true),
+            ] {
+                const META: &str = "1.2 GB / 4 GB";
+                let mut row = Re5DownloadRow::new(Id::new("m46n-row"), None, title.into(), META.into());
+                row.right_status = if paused {
+                    Re5DownloadRightStatus::PausedBar { label: status.into(), percent: 37 }
+                } else {
+                    Re5DownloadRightStatus::Text { text: status.into(), error }
+                };
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 700.0));
+                let base = re5_download_row_layout(0.0, 280.0, 20.0, scale);
+                let mut placed = base;
+                let mut bp = BigPicture::default();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    ui.set_clip_rect(screen);
+                    let (actions, layout) = re5_download_row_placed(&mut bp, ui, base, &row, scale, false, false);
+                    assert_eq!(actions, (false, false));
+                    placed = layout;
+                });
+                textures.finish(&mut out);
+                let target = re5_download_action_target(placed.action, placed.row);
+                assert_eq!((placed.art, placed.action), (base.art, base.action));
+                assert_eq!(target, re5_download_action_target(base.action, base.row));
+                assert!(placed.row.height() > base.row.height());
+                assert!(placed.row.contains_rect(placed.text) && placed.row.contains_rect(placed.date));
+                assert!(placed.text.bottom() < placed.date.top());
+                assert!(!target.intersects(placed.text) && !target.intersects(placed.date));
+                let next = re5_download_row_layout(0.0, 280.0, placed.row.bottom(), scale);
+                assert!(next.row.top() >= placed.date.bottom());
+                for (label, lane) in [(title, placed.text), (META, placed.text), (status, placed.date)] {
+                    let (shape, text) = out.shapes.iter().find_map(|sh| match &sh.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == label => Some((sh, t)),
+                        _ => None,
+                    }).expect("registered row must actually paint this label");
+                    let drawn = Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(!text.galley.elided && shape.clip_rect.expand(1.0).contains_rect(drawn), "{label}");
+                    assert!(lane.expand(1.0).contains_rect(drawn) && !target.intersects(drawn));
+                }
+                if paused {
+                    let track = Rect::from_min_size(pos2(placed.date.left(), placed.date.center().y + 6.0 * scale),
+                        vec2(placed.date.width(), (4.0 * scale).max(2.0)));
+                    assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Rect(r)
+                        if r.rect == track && placed.date.contains_rect(r.rect))));
+                    assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Text(t)
+                        if t.galley.job.text.contains("37") && !t.galley.elided
+                        && placed.date.expand(1.0).contains_rect(Rect::from_min_size(t.pos, t.galley.size())))));
+                }
+                // Explicitly clipping part of the status cannot create a new button
+                // or leak glyphs beneath the scroll viewport.
+                let clip = Rect::from_min_max(screen.min, pos2(screen.right(), placed.date.center().y));
+                let mut clipped = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    ui.set_clip_rect(clip);
+                    let (_, layout) = re5_download_row_placed(&mut bp, ui, base, &row, scale, false, false);
+                    assert_eq!(placed.row, layout.row);
+                });
+                textures.finish(&mut clipped);
+                let status_shape = clipped.shapes.iter().find(|sh| matches!(&sh.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == status)).unwrap();
+                assert!(clip.contains_rect(status_shape.clip_rect));
+                for width in [520.0, 1353.5] {
+                    let normal = re5_download_row_layout(0.0, width, 20.0, scale);
+                    let mut layout = normal;
+                    let mut wide = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        assert!(Re5StackedDownloadCopy::fit(ui, &mut layout, &row, scale).is_none());
+                    });
+                    textures.finish(&mut wide);
+                    assert_eq!((layout.row, layout.text, layout.date), (normal.row, normal.text, normal.date));
+                }
+                row.right_status = Re5DownloadRightStatus::None;
+                let mut no_status = base;
+                let mut idle = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    assert!(Re5StackedDownloadCopy::fit(ui, &mut no_status, &row, scale).is_none());
+                });
+                textures.finish(&mut idle);
+            }
+        }
+        // At small scale the enlarged owner may be the first one tall
+        // enough for a minimum target. Its lower edge must still miss text.
+        let mut row = Re5DownloadRow::new(Id::new("small-row"), None, "Orbit".into(), String::new());
+        row.right_status = Re5DownloadRightStatus::Text { text: "Done".into(), error: false };
+        let mut small = re5_download_row_layout(0.0, 104.0, 0.0, 0.5);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(Re5StackedDownloadCopy::fit(ui, &mut small, &row, 0.5).is_some());
+        });
+        textures.finish(&mut out);
+        let target = re5_download_action_target(small.action, small.row);
+        assert!(target.is_positive() && !target.intersects(small.text));
     }
 
     #[test]

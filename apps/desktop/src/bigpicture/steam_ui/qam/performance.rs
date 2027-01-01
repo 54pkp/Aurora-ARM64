@@ -1637,6 +1637,75 @@ mod tests {
     }
 
     #[test]
+    fn m46n_reloaded_scope_restores_the_right_cap_without_painting_a_remembered_off_thumb() {
+        use client::perf_profile::{
+            FpsLimit::{Fps24, Fps60, Fps120, Off}, LoadStatus, PROFILES_FILENAME, ProfileStore,
+            load_from_path, save_to_path_verified,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(PROFILES_FILENAME);
+        let mut store = ProfileStore::default();
+        store.update_active(None, |p| p.fps_limit = Fps24);
+        for (app, cap) in [(41, Fps120), (42, Fps60)] {
+            assert!(store.set_per_game_enabled(app, true));
+            assert!(store.update_active(Some(app), |p| p.fps_limit = cap));
+        }
+        assert!(store.update_active(Some(41), |p| p.fps_limit = Off));
+        save_to_path_verified(&path, &store).unwrap();
+        drop(store);
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(855.0, 682.0));
+        let row = Rect::from_min_size(pos2(48.0, 128.0), vec2(299.0, 76.0));
+        let paint = |app, expected_cap: Option<u32>, expected_center: Option<f32>| {
+            let (store, status) = load_from_path(&path);
+            assert_eq!(status, LoadStatus::Loaded);
+            let selected = store.active_profile(app).fps_limit.as_u32();
+            assert_eq!(selected, expected_cap);
+            let fraction = selected.map(|value| (value - 24) as f32 / 96.0);
+            let caption = selected.map_or_else(|| t!("Off").to_owned(), |v| format!("{v} FPS"));
+            let mut rail = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                rail = paint_performance_slider(ui.painter(), row, "FPS limit", &caption, fraction,
+                    &["24", "120"], false, 1.0, None);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let mut thumbs = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG => Some(c.center),
+                _ => None,
+            });
+            let caption_visible = out.shapes.iter().any(|shape| matches!(&shape.shape,
+                Shape::Text(t) if t.galley.text() == caption && !t.galley.elided
+                    && shape.clip_rect.expand(0.01).contains_rect(t.galley.rect.translate(t.pos.to_vec2()))));
+            assert!(caption_visible, "the exact selected value must survive a scope change");
+            if let Some(x) = expected_center {
+                assert!(rail.is_positive());
+                let expected = pos2(rail.left() + x * rail.width(), rail.center().y);
+                assert!(thumbs.next().unwrap().distance(expected) < 0.01);
+            } else {
+                assert_eq!(rail, Rect::NOTHING);
+            }
+            assert!(thumbs.next().is_none(), "no stale thumb from a previous scope");
+        };
+        paint(None, Some(24), Some(0.0));
+        paint(Some(42), Some(60), Some(0.375));
+        paint(Some(41), None, None);
+        let (mut store, _) = load_from_path(&path);
+        assert_eq!(store.remembered_fps(Some(41)), Some(Fps120));
+        assert!(store.set_per_game_enabled(41, false));
+        save_to_path_verified(&path, &store).unwrap();
+        paint(Some(41), Some(24), Some(0.0));
+        assert!(store.set_per_game_enabled(41, true));
+        let own_cap = store.remembered_fps(Some(41)).unwrap();
+        assert!(store.update_active(Some(41), |p| p.fps_limit = own_cap));
+        save_to_path_verified(&path, &store).unwrap();
+        paint(Some(41), Some(120), Some(1.0));
+        paint(Some(42), Some(60), Some(0.375));
+    }
+
+    #[test]
     fn w49_paired_fps_shares_stock_rail_centres_and_off_has_no_target() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 520.0));
         for s in [1.0_f32, 1.25, 1.42, 1.5] {

@@ -13396,7 +13396,7 @@ fn qam_perf_fps_edit<T>(
     rows: &DrawerRows<'_>, step: Step, mut paint: QamPerfFpsPaint, focused: bool,
     resolve: impl FnOnce(QamPerfFpsInput) -> Option<(T, f32)>,
 ) -> Option<(T, bool)> {
-    use egui::{Event, Key, PointerButton};
+    use egui::{Event, Key};
     let ctx = rows.ui.ctx();
     let discard = ctx.will_discard();
     // Paired FPS has just painted the typed selected limit, before an input
@@ -13404,25 +13404,20 @@ fn qam_perf_fps_edit<T>(
     if focused && !discard && let Some(label) = reader_fps_label(paint.item, paint.selected) {
         offer_qam_reader(rows, paint.item, &label);
     }
-    let (pointer_down, pointer_up, raw_release, horizontal_held, fresh_key, repeated_key) = rows.ui.input(|i| {
+    let (pointer_down, pointer_up, horizontal_held, fresh_key, repeated_key) = rows.ui.input(|i| {
         let horizontal = |key| matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::A | Key::D);
         let held = [Key::ArrowLeft, Key::ArrowRight, Key::A, Key::D].into_iter().any(|key| i.key_down(key));
         let mut fresh = false;
         let mut repeated = false;
-        let mut release = None;
         for event in &i.raw.events {
-            match *event {
-                Event::Key { key, pressed: true, repeat, .. } if horizontal(key) => {
-                    fresh |= !repeat;
-                    repeated |= repeat;
-                }
-                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
-                    release = Some(pos);
-                }
-                _ => {}
+            if let Event::Key { key, pressed: true, repeat, .. } = *event
+                && horizontal(key)
+            {
+                fresh |= !repeat;
+                repeated |= repeat;
             }
         }
-        (i.pointer.primary_down(), i.pointer.primary_released(), release, held, fresh, repeated)
+        (i.pointer.primary_down(), i.pointer.primary_released(), held, fresh, repeated)
     });
     let viewport = ctx.viewport_id();
     let (number, eligible, stable, register_pad, touch, delta, physical) = ctx.data_mut(|data| {
@@ -13489,9 +13484,12 @@ fn qam_perf_fps_edit<T>(
     let layer = rows.ui.layer_id();
     let to_global = ctx.layer_transform_to_global(layer).unwrap_or_default();
     let grab_global = to_global * grab;
+    // A projected primary Up can accompany native cancellation, or belong to
+    // another finger. Reuse the physical-contact witness used by adjacent rails.
+    let (single, raw_release) = qam_notch_contact(rows.ui, paint.item, stable && touch, grab_global);
     let release = raw_release.and_then(|at| qam_rail_up(rows.ui, grab_global, at));
     let (released, _) = primitives::visible_selection_pointer(
-        rows.ui, paint.item.with("paired-fps-rail"), grab_global, to_global * paint.visible, stable && touch,
+        rows.ui, paint.item.with("paired-fps-rail"), grab_global, to_global * paint.visible, single,
         pointer_up && release.is_some(), over_rail && pointer_down,
     );
     let from_pointer = released;
@@ -13527,6 +13525,73 @@ fn qa_value_step(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &
             0
         }
     })
+}
+
+#[cfg(test)]
+#[test]
+fn m46n_fps_rail_cancel_is_not_an_endpoint_edit_and_next_finger_can_commit() {
+    use client::perf_profile::{FpsLimit, ProfileScope};
+    use egui::{Event, Modifiers, PointerButton, RawInput, TouchDeviceId, TouchId, TouchPhase};
+
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(855.0, 682.0));
+    let rect = Rect::from_min_size(pos2(48.0, 130.0), vec2(299.0, 76.0));
+    let item = qa_id("perf-profile-fps-limit");
+    let owner = Id::unique("m46n-fps-visit");
+    let theme = Theme::daylight();
+    let mut focus = Focus::default();
+    let mut frame = |events: Vec<Event>| {
+        let mut rail = Rect::NOTHING;
+        let mut accepted = None;
+        let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            begin_qam_perf_edits(&ctx, owner, screen, QamPerfEditInput {
+                eligible: true, touch: true, ..Default::default()
+            });
+            qam_perf_edit_profile(&ctx, ProfileScope::PerGame(41), false, false);
+            rail = qam::performance::paint_performance_slider(ui.painter(), rect, "FPS limit",
+                "60 FPS (60 Hz)", Some(0.375), &["24", "120"], false, 1.0, None);
+            let rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                span: Rangef::new(64.0, 334.0), y: rect.top(), s: 1.0, active: true,
+                place: Place::Page, open_style: true };
+            let edit = qam_perf_fps_edit(&rows, Step { item: None, delta: 0 },
+                QamPerfFpsPaint { item, bar: rail, visible: rect, selected: 60 }, false, |input| {
+                    let QamPerfFpsInput::Pointer(at) = input else { return None };
+                    let x = ((at.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
+                    let cap = perf_profile::nearest_fps_limit(&FpsLimit::ALL, 24.0 + x * 96.0)?;
+                    Some((cap, (cap.as_u32()? - 24) as f32 / 96.0))
+                });
+            accepted = edit.map(|(cap, _)| cap);
+            let _ = end_qam_perf_edits(&ctx);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut output);
+        (rail, accepted)
+    };
+    let (rail, _) = frame(vec![]);
+    let (lo, mid, hi) = (rail.left_center(), rail.center(), rail.right_center());
+    let finger = |id, phase, pos| Event::Touch {
+        device_id: TouchDeviceId(8), id: TouchId(id), phase, pos, force: None,
+    };
+    let edge = |pos, pressed| Event::PointerButton {
+        pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    let press = |id| vec![Event::PointerMoved(mid), finger(id, TouchPhase::Start, mid), edge(mid, true)];
+    let end = |id, pos| vec![finger(id, TouchPhase::End, pos), edge(pos, false), Event::PointerGone];
+    for (id, up_first) in [(1, false), (3, true)] {
+        assert_eq!(frame(press(id)).1, None);
+        let mut cancelled = vec![finger(id, TouchPhase::Cancel, lo), edge(lo, false)];
+        if up_first { cancelled.swap(0, 1); }
+        cancelled.push(Event::PointerGone);
+        assert_eq!(frame(cancelled).1, None, "projected Up is not a finger End");
+        // No idle/sizing/reopen frame is needed to recover.
+        assert_eq!(frame(press(id + 1)).1, None);
+        assert_eq!(frame(end(id + 1, hi)).1, Some(FpsLimit::Fps120));
+    }
+    assert_eq!(frame(press(5)).1, None);
+    assert_eq!(frame(vec![finger(5, TouchPhase::Cancel, lo)]).1, None);
+    assert_eq!(frame(vec![edge(lo, false), Event::PointerGone]).1, None);
+    assert_eq!(frame(press(6)).1, None);
+    assert_eq!(frame(end(6, lo)).1, Some(FpsLimit::Fps24));
 }
 
 #[cfg(test)]
