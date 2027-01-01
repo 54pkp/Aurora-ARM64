@@ -735,6 +735,9 @@ pub(crate) struct CandidateBarLayout {
     pub candidate_rects: Vec<Rect>,
     pub next_btn: Rect,
     pub page_rect: Rect,
+    // The live rail measures and paints from one committed text-scale sample.
+    // Keyboard geometry keeps its independent scale.
+    text_factor: f32,
 }
 
 /// Lay out the `24 CSS` Chinese Pinyin candidate bar with preedit pill, `LB ‹` / `› RB`
@@ -744,11 +747,11 @@ pub(crate) fn layout_candidate_bar(
     candidate_count: usize,
     scale: f32,
 ) -> CandidateBarLayout {
-    layout_candidate_bar_core(bar_rect,candidate_count,scale,0.0)
+    layout_candidate_bar_core(bar_rect, candidate_count, scale, 0.0, 1.0)
 }
 
 fn layout_candidate_bar_core(
-    bar_rect:Rect,candidate_count:usize,scale:f32,page_need:f32,
+    bar_rect:Rect,candidate_count:usize,scale:f32,page_need:f32,text_factor:f32,
 )->CandidateBarLayout {
     let s = if scale.is_finite() && scale > 0.0 {
         scale.clamp(0.5, 3.0)
@@ -763,6 +766,7 @@ fn layout_candidate_bar_core(
             candidate_rects: Vec::new(),
             next_btn: Rect::NOTHING,
             page_rect: Rect::NOTHING,
+            text_factor,
         };
     }
     let gap = (3.0 * s).min(bar_rect.width() * 0.02);
@@ -816,7 +820,20 @@ fn layout_candidate_bar_core(
         candidate_rects,
         next_btn,
         page_rect,
+        text_factor,
     }
+}
+
+fn ime_word_font(key_scale: f32, text_factor: f32) -> FontId {
+    FontId::proportional((14.0 * key_scale).clamp(10.0, 20.0) * text_factor)
+}
+
+fn ime_number_font(key_scale: f32, text_factor: f32) -> FontId {
+    FontId::proportional((11.0 * key_scale).clamp(8.5, 16.0) * text_factor)
+}
+
+fn ime_ordinal_width(key_scale: f32, text_factor: f32) -> f32 {
+    16.0 * key_scale * text_factor
 }
 
 /// Actual live rail: use the same measured slots for paint and hit. Preserve
@@ -824,26 +841,27 @@ fn layout_candidate_bar_core(
 /// candidate width to multi-character/long words rather than clipping a
 /// word while a neighboring one has unused space.
 pub(crate) fn layout_candidate_bar_measured(
-    p:&Painter,bar:Rect,candidates:&[&str],page:usize,page_count:usize,scale:f32,
+    p: &Painter, bar: Rect, candidates: &[&str], page: usize, page_count: usize,
+    scale: f32, text_factor: f32,
 )->CandidateBarLayout {
-    if candidates.is_empty()||!bar.is_finite()||!bar.is_positive(){
-        return layout_candidate_bar(bar,candidates.len(),scale);
-    }
     let s=if scale.is_finite()&&scale>0.0{scale.clamp(0.5,3.0)}else{1.0};
+    if candidates.is_empty() || !bar.is_finite() || !bar.is_positive() {
+        return layout_candidate_bar_core(bar, candidates.len(), s, 0.0, text_factor);
+    }
     let measured=|text:&str,font:FontId|{
         let g=p.layout_no_wrap(text.to_owned(),font,Color32::PLACEHOLDER);
         g.size().x.max(g.mesh_bounds.width())
     };
     let page_need=if page_count>0 {
-        measured(&format!("{page}/{page_count}"),FontId::proportional((11.0*s).clamp(8.5,16.0)))
+        measured(&format!("{page}/{page_count}"), ime_number_font(s, text_factor))
             + 6.0*s+2.0
     }else{0.0};
-    let mut lay=layout_candidate_bar_core(bar,candidates.len(),s,page_need);
+    let mut lay=layout_candidate_bar_core(bar, candidates.len(), s, page_need, text_factor);
     let count=lay.candidate_rects.len();
     if count<2{return lay;}
-    let font=FontId::proportional((14.0*s).clamp(10.0,20.0));
+    let font = ime_word_font(s, text_factor);
     let wants:Vec<_>=candidates.iter().take(count).map(|word|
-        measured(word,font.clone())+20.0*s).collect();
+        measured(word,font.clone()) + (20.0 + 16.0 * (text_factor - 1.0)) * s).collect();
     if lay.candidate_rects.iter().zip(&wants).all(|(rect,w)|rect.width()>=*w){
         return lay;
     }
@@ -968,7 +986,7 @@ fn paint_ime_line(
 
 /// Keep a complete candidate legible when a narrow rail has room for two rows.
 /// The ordinal, selection, navigation and host hit cell remain independent.
-fn paint_candidate_word(p: &Painter, bounds: Rect, label: &str, font: FontId, ink: Color32) {
+fn paint_candidate_word(p: &Painter, bounds: Rect, label: &str, font: FontId, ink: Color32, larger_text: bool) {
     let clip = bounds.intersect(p.clip_rect());
     if !bounds.is_finite() || !bounds.is_positive() || !clip.is_positive() || label.is_empty() {
         return;
@@ -1005,6 +1023,28 @@ fn paint_candidate_word(p: &Painter, bounds: Rect, label: &str, font: FontId, in
                 break;
             }
             wrapped_font.size = (wrapped_font.size * 0.86).max(min_size);
+        }
+        // At large T the relative fitting floor can itself be taller than
+        // this unchanged key rail. Before eliding, prefer complete ink down
+        // to the ordinary readable floor, including unbroken long tokens.
+        let readable_floor = 7.0_f32.min(wrapped_font.size);
+        while larger_text {
+            if paint_if_fits(p.layout_no_wrap(label.to_owned(), wrapped_font.clone(), ink)) {
+                return;
+            }
+            let mut job = egui::text::LayoutJob::simple(
+                label.to_owned(), wrapped_font.clone(), ink, bounds.width() - 1.0,
+            );
+            job.wrap.max_rows = 2;
+            job.wrap.break_anywhere = true;
+            let galley = p.layout_job(job);
+            if !galley.elided && paint_if_fits(galley) {
+                return;
+            }
+            if wrapped_font.size <= readable_floor {
+                break;
+            }
+            wrapped_font.size = (wrapped_font.size * 0.86).max(readable_floor);
         }
     }
     // Use measured single-line elision only when complete ink cannot fit.
@@ -1162,9 +1202,9 @@ pub(crate) fn paint_candidate_bar<'a>(
     let p = p.with_clip_rect(clip);
     p.rect_filled(layout.bar_rect, CornerRadius::ZERO, Color32::BLACK);
 
-    let preedit_font = FontId::proportional((14.0 * s).clamp(10.0, 20.0));
-    let cand_font = FontId::proportional((14.0 * s).clamp(10.0, 20.0));
-    let num_font = FontId::proportional((11.0 * s).clamp(8.5, 16.0));
+    let text_factor = layout.text_factor;
+    let cand_font = ime_word_font(s, text_factor);
+    let num_font = ime_number_font(s, text_factor);
     let muted = Color32::from_rgb(0x8b, 0x92, 0x9a);
 
     // Only an explicit idle status may use the entire strip. An unmatched
@@ -1208,7 +1248,7 @@ pub(crate) fn paint_candidate_bar<'a>(
         } else {
             preedit_cell
         };
-        paint_preedit_tail(&p, bounds, spelling, preedit_font, s);
+        paint_preedit_tail(&p, bounds, spelling, cand_font.clone(), s);
     }
     if unmatched {
         return limit_receipt;
@@ -1229,7 +1269,7 @@ pub(crate) fn paint_candidate_bar<'a>(
         } else {
             Color32::from_rgb(0x67, 0x70, 0x7b)
         };
-        paint_ime_line(&p, rect, rect.center(), Align2::CENTER_CENTER, label, cand_font.clone(), ink);
+        paint_ime_line(&p, rect, rect.center(), Align2::CENTER_CENTER, label, ime_word_font(s, 1.0), ink);
     }
 
     for (idx, (rect, word)) in layout.candidate_rects.iter().zip(candidates.iter()).enumerate() {
@@ -1249,7 +1289,7 @@ pub(crate) fn paint_candidate_bar<'a>(
         };
         sp.rect_filled(*rect, CornerRadius::ZERO, bg);
         let num = format!("{}", idx + 1);
-        let gutter = (16.0 * s).min(rect.width() * 0.25);
+        let gutter = ime_ordinal_width(s, text_factor).min(rect.width() * 0.25);
         let number_rect = Rect::from_min_max(rect.min, pos2(rect.left() + gutter, rect.bottom()));
         paint_ime_line(
             &sp,
@@ -1261,7 +1301,7 @@ pub(crate) fn paint_candidate_bar<'a>(
             num_fg,
         );
         let word_rect = Rect::from_min_max(pos2(number_rect.right(), rect.top()), rect.max);
-        paint_candidate_word(&sp, word_rect, word, cand_font.clone(), fg);
+        paint_candidate_word(&sp, word_rect, word, cand_font.clone(), fg, text_factor > 1.0);
     }
 
     if page_count > 0 && layout.page_rect.is_positive() {
@@ -2101,13 +2141,57 @@ mod tests {
         let ctx=text_only();
         let mut textures = crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,600.0));
+
+        // One Context and fixed keyboard geometry/DPR: only T changes.
+        let wide = Rect::from_min_size(pos2(12.35, 30.25), vec2(680.0, 24.0));
+        let mut prior: Option<[egui::Vec2; 5]> = None;
+        for text_factor in [1.0, 1.5] {
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.42);
+            let mut painted = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let p = ui.painter();
+                let words = ["Sun"];
+                let layout = layout_candidate_bar_measured(p, wide, &words, 18, 18, 1.0, text_factor);
+                paint_candidate_bar(p, &layout, CandidateBarStatus::Editing { spelling: "shi", limit: None },
+                    &words, 0, None, 18, 18, 1.0);
+                painted = Some(layout);
+            });
+            textures.finish(&mut out);
+            let layout = painted.unwrap();
+            assert_eq!(layout.bar_rect, wide);
+            let metrics = [
+                ("shi", layout.preedit_rect), ("1", layout.candidate_rects[0]),
+                ("Sun", layout.candidate_rects[0]), ("18/18", layout.page_rect),
+                ("<", layout.prev_btn),
+            ].map(|(label, cell)| {
+                out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label && !t.galley.elided => {
+                        let mesh = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                        (cell.contains_rect(mesh) && shape.clip_rect.contains_rect(mesh)).then_some(mesh.size())
+                    }
+                    _ => None,
+                }).unwrap_or_else(|| panic!("whole {label} at T={text_factor}"))
+            });
+            if let Some(before) = prior {
+                for (a, b) in metrics[..4].iter().zip(&before[..4]) {
+                    assert!(a.x > b.x && a.y > b.y, "IME glyph must grow at fixed keyboard geometry");
+                }
+                assert_eq!(metrics[4], before[4], "arrow ink keeps keyboard scale");
+            }
+            prior = Some(metrics);
+        }
+
         for s in [0.85,1.5] {
             let bar=Rect::from_min_size(pos2(12.35,30.25),vec2(680.0,24.0*s));
             let words=["A","B","C","D","SyntheticLongMultisyllable"];
             let last=["SyntheticLongMultisyllable"];
-            for labels in [&words[..],&last[..]] {
+            let narrow = Rect::from_min_size(bar.min, vec2(330.0, bar.height()));
+            for (labels, bar, text_factor) in [
+                (&words[..], bar, 1.0), (&last[..], bar, 1.0), (&last[..], narrow, 1.5),
+            ] {
                 let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
-                    let lay=layout_candidate_bar_measured(ui.painter(),bar,labels,18,18,s);
+                    let lay=layout_candidate_bar_measured(ui.painter(),bar,labels,18,18,s,text_factor);
                     assert_eq!(lay.candidate_rects.len(),labels.len());
                     assert_eq!(lay.page_rect.right(),bar.right());
                     let mut cells=vec![lay.preedit_rect,lay.prev_btn];
@@ -2156,7 +2240,7 @@ mod tests {
                     let gutter = 16.0 * s;
                     let layout = |w| {
                         let bar = Rect::from_min_size(pos2(11.23, y), vec2(w, 28.0 * s));
-                        layout_candidate_bar_measured(p, bar, &[word], 2, 5, s)
+                        layout_candidate_bar_measured(p, bar, &[word], 2, 5, s, 1.0)
                     };
                     // Exercise the same layout used for host hit registration,
                     // narrowing its viewport until only a two-line word fits.
@@ -2938,7 +3022,7 @@ mod tests {
                     let bar = Rect::from_min_size(origin, bar_size);
                     let mut painted_layout = None;
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                        let lay = layout_candidate_bar_measured(ui.painter(), bar, &words, 12, 18, s);
+                        let lay = layout_candidate_bar_measured(ui.painter(), bar, &words, 12, 18, s, 1.0);
                         assert_eq!(lay.candidate_rects.len(), 5);
                         assert_eq!(lay.page_rect.right(), bar.right());
                         let mut cells = vec![lay.preedit_rect, lay.prev_btn];

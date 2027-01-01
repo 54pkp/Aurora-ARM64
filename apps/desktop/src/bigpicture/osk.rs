@@ -7123,6 +7123,14 @@ fn draw_panel(
     let mut y = keys_top;
 
     let mut steam_candidate_paint = None;
+    // Use only committed display text scale, not Settings' same-pass preview.
+    // Feed the same sample to measured paint and both existing release gates.
+    let candidate_text_pct = if steam_metrics.is_some() {
+        super::steam_ui::settings_paint::native_text_scale_pct(panel_ui.ctx())
+    } else {
+        100
+    };
+    let candidate_view = candidate_semantic_view(state, candidate_text_pct);
     // AuroraDefault keeps its stable hint row. Steam opens the strip only for real preedit
     // and paints it via the calibrated `osk_extra_paint` candidate bar painter.
     if !emoji_mode && state.pinyin_enabled && steam_metrics.is_none_or(|g| g.candidate_hit > 0.0) {
@@ -7135,13 +7143,14 @@ fn draw_panel(
             let limit = state.pinyin.at_capacity().then(|| t!("Pinyin limit reached"));
             let cands: Vec<&str> = state.pinyin.candidates().iter().copied().take(5).collect();
             let bar_layout=layout_candidate_bar_measured(panel_ui.painter(),bar_face,&cands,
-                state.pinyin.page(),state.pinyin.page_count(),g.scale);
+                state.pinyin.page(), state.pinyin.page_count(), g.scale,
+                super::steam_ui::settings_paint::text_scale_factor(candidate_text_pct));
             let expand_hit = |r: Rect| Rect::from_min_max(pos2(r.left(), y), pos2(r.right(), y + hit_h));
 
             if state.pinyin.page() > 1 && bar_layout.prev_btn.is_positive() {
                 let id = Id::unique(("bp-osk-pinyin", 1usize));
                 let hit_rect = expand_hit(bar_layout.prev_btn);
-                let (activated, down) = cap_scope.candidate_gesture(state, &panel_ui, id, hit_rect);
+                let (activated, down) = cap_scope.candidate_gesture(state, &panel_ui, id, hit_rect, candidate_view);
                 if activated {
                     op_triggered = Some((id, KeyOp::Action(OverlayAction::PageUp)));
                 }
@@ -7157,7 +7166,7 @@ fn draw_panel(
                 if !slot_rect.is_positive() { continue; }
                 let id = Id::unique(("bp-osk-pinyin", slot + 2));
                 let hit_rect = expand_hit(slot_rect);
-                let (activated, down) = cap_scope.candidate_gesture(state, &panel_ui, id, hit_rect);
+                let (activated, down) = cap_scope.candidate_gesture(state, &panel_ui, id, hit_rect, candidate_view);
                 if activated {
                     op_triggered = Some((id, KeyOp::Candidate(slot)));
                 }
@@ -7172,7 +7181,7 @@ fn draw_panel(
             if state.pinyin.page() < state.pinyin.page_count() && bar_layout.next_btn.is_positive() {
                 let id = Id::unique(("bp-osk-pinyin", 7usize));
                 let hit_rect = expand_hit(bar_layout.next_btn);
-                let (activated, down) = cap_scope.candidate_gesture(state, &panel_ui, id, hit_rect);
+                let (activated, down) = cap_scope.candidate_gesture(state, &panel_ui, id, hit_rect, candidate_view);
                 if activated {
                     op_triggered = Some((id, KeyOp::Action(OverlayAction::PageDown)));
                 }
@@ -8223,7 +8232,6 @@ fn draw_panel(
         (candidate_rail_id(id) && ui.ctx().read_response(id).is_some_and(|r| r.clicked()))
             .then_some(id)
     });
-    let candidate_view = candidate_semantic_view(state);
     let candidate_frame = panel_ui.ctx().cumulative_frame_nr();
     let retired_candidate_touch = if steam_skin {
         panel_ui.input(|i| guard_native_candidate_touch(
@@ -9674,14 +9682,14 @@ impl CapScope {
         }
     }
 
-    fn candidate_gesture(self, state: &mut OskState, ui: &Ui, id: Id, rect: Rect) -> (bool, bool) {
+    fn candidate_gesture(self, state: &mut OskState, ui: &Ui, id: Id, rect: Rect, view: Id) -> (bool, bool) {
         let hit = self.focus(&mut state.focus, ui, id, rect);
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
         let fresh = ui.input(|i| i.pointer.primary_pressed() && !i.pointer.primary_released());
         // Keep the Focus ID stable for navigation, but independently retire
         // the existing geometry-only mouse/touch release witness when the
-        // actual composition/page/field changed, even an equal-view ABA.
-        let same_view=candidate_previous_view(ui,id,candidate_semantic_view(state),rect,self.clip,
+        // actual composition/page/field or committed text scale changed.
+        let same_view=candidate_previous_view(ui,id,view,rect,self.clip,
             self.live(rect)&&ui.is_visible()&&ui.is_enabled());
         let owner_armed = ((!state.ignore_pointer_release && !state.extended_release_fence) || fresh)
             && (same_view || fresh);
@@ -9709,8 +9717,8 @@ impl CapScope {
     }
 }
 
-fn candidate_semantic_view(state:&OskState)->Id {
-    Id::new((state.active_target,state.pinyin_enabled,state.pinyin.revision()))
+fn candidate_semantic_view(state: &OskState, text_pct: u8) -> Id {
+    Id::new((state.active_target, state.pinyin_enabled, state.pinyin.revision(), text_pct))
 }
 
 // Fixed one temporary slot per existing rail ID, not an ever-growing
@@ -18959,6 +18967,58 @@ mod tests {
         frame(&mut state, 1.9, vec![], OskInput::default());
         assert!(frame(&mut state, 2.0, begin(10), OskInput::default()).is_empty());
         assert_eq!(frame(&mut state, 2.1, end(10), OskInput::default()), expected);
+    }
+
+    #[test]
+    fn w53_steam_candidate_committed_text_scale_retires_held_touch() {
+        use crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale;
+        use egui::{Event, TouchPhase};
+
+        let ctx = m5_steam_context();
+        let mut state = w41_steam_fixture();
+        let cap = Id::unique(("bp-osk-pinyin", 2usize));
+        let frame = |state: &mut OskState, at, events| {
+            w41_steam_synthetic_frame(&ctx, state, 1.25, at, events, OskInput::default())
+        };
+        let contact = |finger, phase, pos| vec![
+            Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(finger),
+                phase, pos, force: None },
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                pressed: phase == TouchPhase::Start, modifiers: egui::Modifiers::NONE },
+        ];
+        let ink_height = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+            shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label && !t.galley.elided
+                    && shape.clip_rect.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())) =>
+                    Some(t.galley.mesh_bounds.height()),
+                _ => None,
+            }).fold(0.0_f32, f32::max)
+        };
+
+        publish_native_text_scale(&ctx, 100);
+        frame(&mut state, 1.0, vec![]);
+        frame(&mut state, 1.1, vec![]);
+        preedit(&mut state, "nihao");
+        let (_, original) = frame(&mut state, 1.2, vec![]);
+        let word = state.pinyin.candidates()[0];
+        let start = w41_cap_rect(&state, cap).center();
+        assert!(frame(&mut state, 1.3, contact(7, TouchPhase::Start, start)).0.is_empty());
+        assert!(state.native_candidate_press.is_some());
+
+        publish_native_text_scale(&ctx, 150);
+        let (actions, scaled) = frame(&mut state, 1.4, contact(7, TouchPhase::End, start));
+        assert!(actions.is_empty(), "old contact cannot commit into the new rail");
+        assert!(state.native_candidate_press.is_none());
+        assert_eq!(state.pinyin.preedit(), "nihao");
+        assert!(ink_height(&original, "nihao") > 0.0);
+        assert!(ink_height(&scaled, "nihao") > ink_height(&original, "nihao"));
+
+        let now = w41_cap_rect(&state, cap).center();
+        let expected: Vec<_> = word.chars().map(OverlayAction::Char).collect();
+        assert!(frame(&mut state, 1.5, contact(8, TouchPhase::Start, now)).0.is_empty());
+        assert_eq!(frame(&mut state, 1.6, contact(8, TouchPhase::End, now)).0, expected);
+        assert!(frame(&mut state, 1.7, contact(8, TouchPhase::End, now)).0.is_empty());
     }
 
     #[test]
