@@ -214,15 +214,18 @@ struct Motion {
     reply:mpsc::SyncSender<Option<Instant>>,
 }
 impl Motion {
-    fn layer_allowed(&self)->bool{
-        self.layer_current.as_ref().is_none_or(|current| current())
-    }
     fn allowed(&self,shared:&Shared,now:Instant)->bool{
-        now<self.deadline && self.gate.load(Acquire) && shared.same(&self.target,now)
-            && (self.dx!=0 || self.dy!=0) && self.dx.unsigned_abs()<=MAX_DELTA && self.dy.unsigned_abs()<=MAX_DELTA
-            && self.layer_allowed()
-            && self.gate.load(Acquire)
-            && Instant::now()<self.deadline
+        if now >= self.deadline || !self.gate.load(Acquire) || (self.dx == 0 && self.dy == 0)
+            || self.dx.unsigned_abs() > MAX_DELTA || self.dy.unsigned_abs() > MAX_DELTA {
+            return false;
+        }
+        // A live pad layer is not game focus. ROOT can retire this worker while
+        // the witness runs, before the active lease drops and closes its gate.
+        if let Some(current) = &self.layer_current
+            && (!shared.same(&self.target, now) || !current()) {
+            return false;
+        }
+        shared.same(&self.target, now) && self.gate.load(Acquire) && Instant::now() < self.deadline
     }
 }
 
@@ -1449,4 +1452,130 @@ mod tests{
         assert!(rx.try_recv().is_err());
         assert!(!gate.load(Acquire) && !shared.live(Instant::now()));
     }
+
+    fn m44r_observed_wire() -> Wire {
+        let mut wire = idle_wire(Arc::new(Shared::new().unwrap()));
+        let now = Instant::now();
+        assert!(wire.observations.begin(now));
+        assert!(wire.observations.accept(4, 7, 3, 1, "fixture".into(), now));
+        wire.settle().unwrap();
+        wire
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum M44rBoundary { Enqueue, Submit, Flush, Ack }
+
+    fn m44r_retire_during_layer_check(at: M44rBoundary) {
+        use std::sync::atomic::AtomicUsize;
+        let mut wire = m44r_observed_wire();
+        let old = Arc::clone(&wire.shared);
+        let arm = Arc::new(AtomicUsize::new(0));
+        let witness: GyroLayerWitness = {
+            let old = Arc::clone(&old);
+            let arm = Arc::clone(&arm);
+            Arc::new(move || {
+                if arm.load(Acquire) != 0 && arm.fetch_sub(1, AcqRel) == 1 {
+                    old.retire(); // ROOT cover retires Shared before the local lease drops
+                }
+                true // still the same pad layer, not evidence of game focus
+            })
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let gate = Arc::new(AtomicBool::new(true));
+        let sink = relative_sink(old.clone(), tx, target(), gate.clone());
+        if at == M44rBoundary::Enqueue { arm.store(1, Release); }
+        let ticket = sink(2, -1, Some(witness));
+        if at == M44rBoundary::Enqueue {
+            assert!(ticket.is_none(), "no ticket after focus closed during enqueue");
+            assert!(rx.try_recv().is_err());
+        } else {
+            let _ticket = ticket.expect("fresh relative request");
+            let mut motion = rx.try_recv().unwrap();
+            let (reply, proof) = mpsc::sync_channel(1);
+            motion.reply = reply;
+            if at == M44rBoundary::Submit { arm.store(2, Release); } // last check before send
+            let mut sends = 0;
+            let submit = wire.submit_with(motion, |_| { sends += 1; Ok(()) });
+            if at == M44rBoundary::Submit {
+                assert!(submit.is_err(), "do not buffer a move after focus closed");
+                assert_eq!(sends, 0);
+            } else {
+                submit.unwrap();
+                assert_eq!(sends, 1);
+                if at == M44rBoundary::Flush { arm.store(1, Release); }
+                let mut flushes = 0;
+                let flush = wire.flush_with(|| { flushes += 1; Ok(()) });
+                if at == M44rBoundary::Flush {
+                    assert!(flush.is_err(), "buffered motion must not cross the closed focus");
+                    assert_eq!(flushes, 0);
+                } else {
+                    flush.unwrap();
+                    assert_eq!(flushes, 1);
+                    assert!(wire.pending.as_mut().unwrap().accept_ack(4, 1, 1));
+                    arm.store(2, Release); // after the initial pending check, during ACK proof
+                    assert!(wire.settle().is_err(), "a late ACK must not confirm the old focus");
+                }
+            }
+            assert_eq!(proof.try_recv().unwrap(), None);
+            assert!(proof.try_recv().is_err());
+            assert!(wire.pending.is_none());
+        }
+        assert!(!gate.load(Acquire) && !old.live(Instant::now()));
+        assert!(sink(2, -1, None).is_none() && rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn m44r_focus_loss_at_relative_enqueue() { m44r_retire_during_layer_check(M44rBoundary::Enqueue); }
+    #[test]
+    fn m44r_focus_loss_at_relative_submit() { m44r_retire_during_layer_check(M44rBoundary::Submit); }
+    #[test]
+    fn m44r_focus_loss_at_relative_flush() { m44r_retire_during_layer_check(M44rBoundary::Flush); }
+    #[test]
+    fn m44r_focus_loss_at_relative_ack() { m44r_retire_during_layer_check(M44rBoundary::Ack); }
+
+    #[test]
+    fn m44r_focus_timeout_then_same_target_reentry_never_replays_old_motion() {
+        let mut old = m44r_observed_wire();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let gate = Arc::new(AtomicBool::new(true));
+        let old_sink = relative_sink(old.shared.clone(), tx, target(), gate.clone());
+        let _ticket = old_sink(-2, 1, None).unwrap();
+        let mut motion = rx.try_recv().unwrap();
+        let (reply, proof) = mpsc::sync_channel(1);
+        motion.reply = reply;
+        old.submit_with(motion, |_| Ok(())).unwrap();
+        old.flush_with(|| Ok(())).unwrap();
+        assert!(old.pending.as_mut().unwrap().accept_ack(4, 1, 1));
+        // A pending observation expired before this batch settled. Do not
+        // let its queued positive ACK win or deliver a second synthetic move.
+        assert!(old.observations.begin(Instant::now() - OBSERVE_DEADLINE));
+        assert!(old.settle().is_err());
+        assert_eq!(proof.try_recv().unwrap(), None);
+        assert!(old.pending.is_none() && !gate.load(Acquire));
+
+        // A different worker for the same game/seat/surface starts empty.
+        let mut fresh = m44r_observed_wire();
+        assert!(!Arc::ptr_eq(&old.shared, &fresh.shared));
+        assert!(old_sink(-2, 1, None).is_none() && rx.try_recv().is_err());
+        assert!(fresh.pending.is_none() && fresh.next_seq == 0);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let fresh_sink = relative_sink(fresh.shared.clone(), tx, target(), Arc::new(AtomicBool::new(true)));
+        let _ticket = fresh_sink(3, -1, None).unwrap();
+        let mut motion = rx.try_recv().unwrap();
+        let (reply, proof) = mpsc::sync_channel(1);
+        motion.reply = reply;
+        let mut sent = Vec::new();
+        fresh.submit_with(motion, |req| match req {
+            WireRequest::Move { epoch, seq, dx, dy } => { sent.push((epoch, seq, dx, dy)); Ok(()) }
+            _ => Err(invalid()),
+        }).unwrap();
+        fresh.flush_with(|| Ok(())).unwrap();
+        assert!(fresh.pending.as_mut().unwrap().accept_ack(4, 1, 1));
+        fresh.settle().unwrap();
+        assert_eq!(sent, [(4, 1, 3, -1)]);
+        assert!(proof.try_recv().unwrap().is_some());
+        fresh.settle().unwrap();
+        assert!(fresh.pending.is_none() && proof.try_recv().is_err());
+    }
+
 }
