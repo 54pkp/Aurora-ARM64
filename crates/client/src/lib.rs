@@ -1469,6 +1469,40 @@ impl WorkshopMutationTicket {
     }
 }
 
+/// Region observed in an authenticated Store queue snapshot. A legacy
+/// response with no country is a known domain, not a wildcard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscoveryQueueRegion(Option<[u8; 2]>);
+
+impl DiscoveryQueueRegion {
+    pub const LEGACY_DEFAULT: Self = Self(None);
+
+    pub fn explicit(code: &str) -> Option<Self> {
+        let [a, b] = *code.as_bytes() else { return None; };
+        (a.is_ascii_alphabetic() && b.is_ascii_alphabetic())
+            .then(|| Self(Some([a.to_ascii_uppercase(), b.to_ascii_uppercase()])))
+    }
+
+    fn wire_code(self) -> Option<String> {
+        self.0.map(|[a, b]| [char::from(a), char::from(b)].into_iter().collect())
+    }
+}
+
+/// A write carries the exact field the user saw; it cannot be constructed
+/// from a desired value alone or from an unknown/ambiguous displayed field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscoveryPreferenceEdit {
+    kind: u8,
+    region: DiscoveryQueueRegion,
+    index: u8,
+    before: bool,
+    wanted: bool,
+}
+
+impl DiscoveryPreferenceEdit {
+    pub fn intent(self) -> (u8, bool) { (self.index, self.wanted) }
+}
+
 /// Readback provenance for the current authenticated category. A valid
 /// post-write conflict is not a transport error and must not erase the
 /// independent GET's current values. AlreadyCurrent proves only a no-op.
@@ -1484,12 +1518,19 @@ pub enum DiscoveryPreferencesVerification {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiscoveryPreferencesReadback {
     pub kind: u8,
+    pub region: DiscoveryQueueRegion,
     pub change: Option<(u8, bool)>,
     pub values: [Option<bool>; 6],
     pub verification: DiscoveryPreferencesVerification,
 }
 
 impl DiscoveryPreferencesReadback {
+    pub fn bind_edit(self, kind: u8, index: u8, wanted: bool) -> Option<DiscoveryPreferenceEdit> {
+        if !matches!(kind, 0 | 3) || self.kind != kind { return None; }
+        let before = self.values.get(usize::from(index)).copied().flatten()?;
+        Some(DiscoveryPreferenceEdit { kind, region: self.region, index, before, wanted })
+    }
+
     /// The one-use reply channel still carries its own immutable lease.
     /// Independently check category, intended value and status consistency
     /// before a consumer uses this payload to refresh its panel.
@@ -1541,7 +1582,9 @@ fn w50_discovery_preferences_command_clone_has_one_reply_claim() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     let token = std::sync::Arc::new(());
     let cmd = Command::DiscoveryPreferences {
-        owner: 7, launch_epoch: 9, kind: 0, change: Some((0, true)),
+        owner: 7, launch_epoch: 9, kind: 0, change: Some(DiscoveryPreferenceEdit {
+            kind: 0, region: DiscoveryQueueRegion::LEGACY_DEFAULT, index: 0, before: false, wanted: true,
+        }),
         request: std::sync::Arc::downgrade(&token),
         reply: DiscoveryPreferencesReply::new(tx),
     };
@@ -2139,7 +2182,7 @@ pub enum Command {
     /// queue (kind 0 New or 3 EveryNewRelease). None is read-only. The caller
     /// holds the sole strong request token for the owning presentation.
     DiscoveryPreferences { owner: SteamId, launch_epoch: u64, kind: u8,
-        change: Option<(u8, bool)>, request: std::sync::Weak<()>, reply: DiscoveryPreferencesReply },
+        change: Option<DiscoveryPreferenceEdit>, request: std::sync::Weak<()>, reply: DiscoveryPreferencesReply },
     /// Scoped open or a user-confirmed, single-consumption feedback action.
     CompatibilityFeedback(compatibility_feedback::Dispatch),
     /// Read-only global Store account preferences through the current authenticated CM.

@@ -15478,7 +15478,7 @@ async fn online(
                 Some(Command::LoadDiscoveryQueueScoped { country, rebuild, owner, launch_epoch, request }) => {
                     st.load_discovery_queue_scoped(country, rebuild, owner, launch_epoch, request);
                 },
-                Some(Command::DiscoveryPreferences { owner, launch_epoch, kind, change, request, reply }) => {
+                Some(Command::DiscoveryPreferences { owner, launch_epoch, kind, change: displayed_edit, request, reply }) => {
                     // Claim first: even a cloned command cannot replay the
                     // operation. The same queue lane is retired by existing
                     // link/login transitions and serializes current reads and
@@ -15491,7 +15491,7 @@ async fn online(
                         continue;
                     }
                     discovery_preferences::submit(st.conn.clone(), st.discovery_reads.clone(), owner,
-                        kind, change, request, reply);
+                        kind, displayed_edit, request, reply);
                 }
                 Some(Command::CompatibilityFeedback(work)) => {
                     work.dispatch(st.conn.clone(), st.discovery_reads.clone(), st.me,

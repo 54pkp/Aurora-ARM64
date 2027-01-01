@@ -1,5 +1,5 @@
 //! Scoped Steam Store discovery settings. No WebAPI/anonymous fallback.
-use crate::{DiscoveryPreferencesReadback, DiscoveryPreferencesVerification as Verification};
+use crate::{DiscoveryPreferenceEdit, DiscoveryQueueRegion, DiscoveryPreferencesReadback, DiscoveryPreferencesVerification as Verification};
 use crate::discovery::QueueReadLane;
 use model::SteamId;
 use net::{Connection, Packet, emsg};
@@ -18,20 +18,21 @@ pub(super) const EXPIRED: &str = "Discovery preferences session changed. Open th
 #[derive(Clone, Copy)]
 struct Query {
     kind: i32,
-    change: Option<(u8, bool)>,
+    change: Option<DiscoveryPreferenceEdit>,
 }
 
 impl Query {
-    fn new(kind: u8, change: Option<(u8, bool)>) -> Result<Self, String> {
+    fn new(kind: u8, change: Option<DiscoveryPreferenceEdit>) -> Result<Self, String> {
         // The pinned Steam Store enum's New and EveryNewRelease.
-        if !matches!(kind, 0 | 3) || change.is_some_and(|(index, _)| usize::from(index) >= FIELDS.len()) {
+        if !matches!(kind, 0 | 3) || change.is_some_and(|edit| edit.kind != kind || usize::from(edit.index) >= FIELDS.len()) {
             return Err("Unknown discovery queue or preference.".into());
         }
         Ok(Self { kind: i32::from(kind), change })
     }
 
-    fn readback(self, values: Flags, verification: Verification) -> DiscoveryPreferencesReadback {
-        DiscoveryPreferencesReadback { kind: self.kind as u8, change: self.change, values, verification }
+    fn readback(self, snapshot: &Snapshot, verification: Verification) -> DiscoveryPreferencesReadback {
+        DiscoveryPreferencesReadback { kind: self.kind as u8, region: snapshot.region,
+            change: self.change.map(DiscoveryPreferenceEdit::intent), values: snapshot.flags, verification }
     }
 }
 
@@ -63,7 +64,7 @@ struct ChangeRequest {
 }
 
 struct Snapshot {
-    country: Option<String>,
+    region: DiscoveryQueueRegion,
     wire: Vec<u8>,
     flags: Flags,
 }
@@ -76,10 +77,10 @@ impl Snapshot {
         }
         let SettingsReply { country, mut settings } =
             SettingsReply::decode(body).map_err(|_| INVALID.to_owned())?;
-        let country = match country.as_slice() {
-            [] => None,
-            [code] if code.is_empty() => None,
-            [code] if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) => Some(code.clone()),
+        let region = match country.as_slice() {
+            [] => DiscoveryQueueRegion::LEGACY_DEFAULT,
+            [code] if code.is_empty() => DiscoveryQueueRegion::LEGACY_DEFAULT,
+            [code] => DiscoveryQueueRegion::explicit(code).ok_or(INVALID)?,
             _ => return Err(INVALID.into()),
         };
         // Don't silently overwrite fragments of a duplicate settings message.
@@ -112,7 +113,7 @@ impl Snapshot {
                 seen[index] = true;
             }
         }
-        Ok(Self { country, wire, flags })
+        Ok(Self { region, wire, flags })
     }
 
     fn change_request(&self, kind: i32, index: u8, value: bool) -> Result<ChangeRequest, String> {
@@ -143,7 +144,7 @@ impl Snapshot {
         }
         Ok(ChangeRequest {
             queue_type: Some(kind),
-            country_code: self.country.clone(),
+            country_code: self.region.wire_code(),
             settings_changed: Some(true),
             settings: Some(bytes),
             // Do not explicitly rebuild or skip any items from this settings surface.
@@ -248,13 +249,20 @@ async fn exchange(wire: &impl StoreWire, query: Query, current: &impl Fn() -> bo
     ensure_current(current)?;
     let before = wire.read(query.kind).await?;
     ensure_current(current)?;
-    let Some((index, value)) = query.change else {
-        return Ok(query.readback(before.flags, Verification::Read));
+    let Some(edit) = query.change else {
+        return Ok(query.readback(&before, Verification::Read));
     };
+    let (index, value) = edit.intent();
+    // Do not migrate a user's click to another region or convert a changed
+    // field into a successful no-op. An error clears the owning panel; only
+    // a fresh passive read followed by new user input may attempt a write.
+    if before.region != edit.region || before.flags[usize::from(index)] != Some(edit.before) {
+        return Err("The displayed discovery preference changed. Reload before editing.".into());
+    }
     if before.flags[usize::from(index)] == Some(value) {
         // No mutation/rebuild for an already observed exact value. A no-op
         // cannot be reported as an ACK or as a saved write.
-        return Ok(query.readback(before.flags, Verification::AlreadyCurrent));
+        return Ok(query.readback(&before, Verification::AlreadyCurrent));
     }
     let request = before.change_request(query.kind, index, value)?;
     ensure_current(current)?;
@@ -265,8 +273,7 @@ async fn exchange(wire: &impl StoreWire, query: Query, current: &impl Fn() -> bo
     // The independent read has no country argument. If the write specified
     // one, its value must be witnessed by a readback for that same region,
     // not by the same boolean in another (or uncertified) regional snapshot.
-    if request.country_code.as_deref().is_some_and(|expected|
-        !after.country.as_deref().is_some_and(|observed| observed.eq_ignore_ascii_case(expected))) {
+    if before.region != DiscoveryQueueRegion::LEGACY_DEFAULT && before.region != after.region {
         return Err("Steam did not confirm the discovery preference region. Reload and try again.".into());
     }
     let verification = match after.flags[usize::from(index)] {
@@ -281,7 +288,7 @@ async fn exchange(wire: &impl StoreWire, query: Query, current: &impl Fn() -> bo
     if request.country_code.is_none() && verification != Verification::Matched {
         return Err("Steam did not confirm the discovery preference region. Reload and try again.".into());
     }
-    Ok(query.readback(after.flags, verification))
+    Ok(query.readback(&after, verification))
 }
 
 pub(super) fn submit(
@@ -289,7 +296,7 @@ pub(super) fn submit(
     lane: QueueReadLane,
     owner: SteamId,
     kind: u8,
-    change: Option<(u8, bool)>,
+    change: Option<DiscoveryPreferenceEdit>,
     request: Weak<()>,
     reply: Reply,
 ) {
@@ -332,10 +339,18 @@ mod tests {
         Snapshot::from_wire(&settings_bytes(wire, &["JP"])).unwrap()
     }
 
+    fn displayed(kind: u8, region: DiscoveryQueueRegion, index: u8, before: bool, wanted: bool)
+        -> DiscoveryPreferenceEdit
+    {
+        DiscoveryPreferenceEdit { kind, region, index, before, wanted }
+    }
+
+    fn jp() -> DiscoveryQueueRegion { DiscoveryQueueRegion::explicit("JP").unwrap() }
+
     #[test]
     fn changes_one_documented_flag_and_keeps_other_wire_bytes() {
         assert!(Query::new(1, None).is_err());
-        assert!(Query::new(3, Some((6, true))).is_err());
+        assert!(Query::new(3, Some(displayed(3, jp(), 6, false, true))).is_err());
         for (index, tag) in FIELDS.into_iter().enumerate() {
             // Unrelated explicit OS true, repeated tags, and future field 20.
             let extra = [0x20, 1, 0x50, 42, 0x50, 7, 0xa2, 1, 2, 0xf0, 0x09];
@@ -424,7 +439,7 @@ mod tests {
     async fn read_only_and_verified_no_op_do_not_mutate() {
         for change in [None, Some((0, true))] {
             let wire = Fixture::new([Some(true)]);
-            let read = exchange(&wire, Query::new(0, change).unwrap(), &|| true).await.unwrap();
+            let read = exchange(&wire, Query::new(0, change.map(|(i, v)| displayed(0, jp(), i, true, v))).unwrap(), &|| true).await.unwrap();
             assert_eq!(read.values[0],Some(true));
             assert!(read.matches_request(0,change));
             assert_eq!(read.verification, if change.is_some() { Verification::AlreadyCurrent } else { Verification::Read });
@@ -434,7 +449,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_ack_is_not_success_without_current_exact_reread() {
-        let query = Query::new(0, Some((0, true))).unwrap();
+        let query = Query::new(0, Some(displayed(0, jp(), 0, false, true))).unwrap();
         for (observed, verification) in [(Some(true), Verification::Matched),
             (Some(false), Verification::Mismatch), (None, Verification::Unverified)]
         {
@@ -454,7 +469,6 @@ mod tests {
 
     #[tokio::test]
     async fn w53_m28z_write_readback_must_witness_the_selected_region() {
-        let query = Query::new(0, Some((0, true))).unwrap();
         for (before, after, confirmed) in [
             (Some("JP"), Some("jp"), true),
             (Some("JP"), Some("US"), false),
@@ -465,6 +479,8 @@ mod tests {
         ] {
             let mut wire = Fixture::new([Some(false), Some(true)]);
             wire.countries = Mutex::new(VecDeque::from([before, after]));
+            let region = before.map_or(DiscoveryQueueRegion::LEGACY_DEFAULT, |s| DiscoveryQueueRegion::explicit(s).unwrap());
+            let query = Query::new(0, Some(displayed(0, region, 0, false, true))).unwrap();
             assert_eq!(exchange(&wire, query, &|| true).await.is_ok(), confirmed, "{before:?} -> {after:?}");
             assert_eq!(wire.calls.into_inner().unwrap(), ["read", "change", "read"]);
         }
@@ -484,7 +500,7 @@ mod tests {
             assert!(Snapshot::from_wire(&settings_bytes(&[0x48, 1], countries)).is_err());
         }
         let legacy = Snapshot::from_wire(&settings_bytes(&[0x48, 1], &[])).unwrap();
-        assert_eq!(legacy.country, None);
+        assert_eq!(legacy.region, DiscoveryQueueRegion::LEGACY_DEFAULT);
         assert_eq!(legacy.flags[0], Some(true));
     }
 
@@ -554,11 +570,12 @@ mod tests {
 
     // This is the same StoreWire exchange and the real cloned-command/single
     // reply capability used by the actor, without starting any transport.
-    async fn receive_conflict(wire:&ConflictWire,kind:u8,change:Option<(u8,bool)>)
+    async fn receive_conflict(wire:&ConflictWire,kind:u8,change:Option<(u8,bool)>,region:DiscoveryQueueRegion)
         ->Result<DiscoveryPreferencesReadback,String>
     {
         let (sender,receiver)=oneshot::channel();
         let lease=std::sync::Arc::new(());
+        let change=change.map(|(i,v)|displayed(kind,region,i,!v,v));
         let command=crate::Command::DiscoveryPreferences{owner:7,launch_epoch:9,kind,change,
             request:std::sync::Arc::downgrade(&lease),reply:crate::DiscoveryPreferencesReply::new(sender)};
         let clone=command.clone();
@@ -590,7 +607,7 @@ mod tests {
                 (&[0x70,0,0x70,0][..],None,Verification::Unverified),
             ] {
                 let wire=ConflictWire::new(i32::from(kind),before(&["JP"]),after(target,&["jp"]));
-                let read=receive_conflict(&wire,kind,Some((4,true))).await.unwrap();
+                let read=receive_conflict(&wire,kind,Some((4,true)),jp()).await.unwrap();
                 assert_eq!((read.verification,read.values[4],read.values[3]),(verification,value,Some(true)));
                 assert!(read.matches_request(kind,Some((4,true))));
                 assert!(!read.matches_request(3-kind,Some((4,true))));
@@ -599,26 +616,28 @@ mod tests {
 
                 // Retry is a new read, never another change or rebuild.
                 let retry=ConflictWire::new(i32::from(kind),after(target,&["JP"]),before(&["JP"]));
-                let read=receive_conflict(&retry,kind,None).await.unwrap();
+                let read=receive_conflict(&retry,kind,None,jp()).await.unwrap();
                 assert_eq!((read.verification,read.values[4]),(Verification::Read,value));
                 assert_eq!(&*retry.calls.lock().unwrap(),&["read"]);
             }
             for (origin,next) in [(&["JP"][..],&["US"][..]),(&["JP"][..],&[][..]),
                 (&[][..],&["JP"][..]),(&[][..],&[][..])] {
-                let wire=ConflictWire::new(i32::from(kind),before(origin),after(&[0x70,0],next));
-                assert!(receive_conflict(&wire,kind,Some((4,true))).await.is_err());
+                let starting=before(origin);
+                let region=starting.region;
+                let wire=ConflictWire::new(i32::from(kind),starting,after(&[0x70,0],next));
+                assert!(receive_conflict(&wire,kind,Some((4,true)),region).await.is_err());
                 assert_eq!(&*wire.calls.lock().unwrap(),&["read","change","read"]);
             }
             for result in [None,Some(2)] {
                 let mut wire=ConflictWire::new(i32::from(kind),before(&["JP"]),after(&[0x70,0],&["JP"]));
                 wire.ack.header.eresult=result;
-                assert!(receive_conflict(&wire,kind,Some((4,true))).await.is_err());
+                assert!(receive_conflict(&wire,kind,Some((4,true)),jp()).await.is_err());
                 assert_eq!(&*wire.calls.lock().unwrap(),&["read","change"]);
             }
             for after_write in [true,false] {
                 let mut wire=ConflictWire::new(i32::from(kind),before(&["JP"]),after(&[0x70,0],&["JP"]));
                 wire.expire_after_write=after_write;wire.expire_after_get=!after_write;
-                assert!(receive_conflict(&wire,kind,Some((4,true))).await.is_err());
+                assert!(receive_conflict(&wire,kind,Some((4,true)),jp()).await.is_err());
                 let expected=if after_write{&["read","change"][..]}else{&["read","change","read"][..]};
                 assert_eq!(wire.calls.lock().unwrap().as_slice(),expected);
             }
@@ -626,8 +645,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn w53_discovery_write_rejects_region_drift_between_render_and_preflight() {
+        fn snapshot(country: Option<&str>, field: &[u8]) -> Snapshot {
+            let mut raw = field.to_vec();
+            raw.extend([0x68, 0, 0xa2, 1, 2, 0xf0, 0x09]);
+            Snapshot::from_wire(&settings_bytes(&raw, country.as_slice())).unwrap()
+        }
+        for kind in [0u8, 3] {
+            let read = Query::new(kind, None).unwrap();
+            for (origin, fresh, raw) in [
+                (Some("US"), Some("JP"), &[0x70, 0][..]), // would write the wrong region
+                (Some("US"), Some("JP"), &[0x70, 1][..]), // would falsely complete as a no-op
+                (Some("US"), None, &[0x70, 0][..]),
+                (None, Some("US"), &[0x70, 0][..]),
+                (Some("US"), Some("us"), &[0x70, 1][..]), // already equal is nevertheless drift
+                (Some("US"), Some("us"), &[][..]),
+                (Some("US"), Some("us"), &[0x70, 0, 0x70, 0][..]),
+                (None, None, &[0x70, 1][..]),
+            ] {
+                let wire=ConflictWire::new(i32::from(kind),snapshot(origin,&[0x70,0]),snapshot(fresh,raw));
+                let shown=exchange(&wire,read,&|| true).await.unwrap();
+                assert_eq!((shown.kind,shown.values[4],shown.verification),(kind,Some(false),Verification::Read));
+                assert!(shown.bind_edit(3-kind,4,true).is_none());
+                let edit=shown.bind_edit(kind,4,true).unwrap();
+                assert!(Query::new(3-kind,Some(edit)).is_err());
+                assert!(exchange(&wire,Query::new(kind,Some(edit)).unwrap(),&|| true).await.is_err(),
+                    "stale preflight returned a completion: {kind} {origin:?} -> {fresh:?} {raw:?}");
+                assert_eq!(&*wire.calls.lock().unwrap(),&["read","read"]); // no WRITE or implicit retry
+                assert!(wire.reads.lock().unwrap().is_empty());
+            }
+
+            for (origin, fresh) in [(Some("jp"),Some("JP")), (None,None), (Some(""),None)] {
+                let wire=ConflictWire::new(i32::from(kind),snapshot(origin,&[0x70,0]),snapshot(fresh,&[0x70,0]));
+                wire.reads.lock().unwrap().push_back(snapshot(fresh,&[0x70,1]));
+                let shown=exchange(&wire,read,&|| true).await.unwrap();
+                let edit=shown.bind_edit(kind,4,true).unwrap();
+                let verified=exchange(&wire,Query::new(kind,Some(edit)).unwrap(),&|| true).await.unwrap();
+                assert_eq!((verified.region,verified.values[4],verified.verification),
+                    (shown.region,Some(true),Verification::Matched));
+                assert_eq!(&*wire.calls.lock().unwrap(),&["read","read","change","read"]);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn expired_preflight_cannot_send_or_publish() {
-        let query = Query::new(0, Some((0, true))).unwrap();
+        let query = Query::new(0, Some(displayed(0, jp(), 0, false, true))).unwrap();
         let mut wire = Fixture::new([Some(false)]);
         wire.revoke_after_read = true;
         assert!(exchange(&wire, query, &|| wire.live.load(Ordering::Relaxed)).await.is_err());
