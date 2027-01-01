@@ -13460,6 +13460,7 @@ impl BigPicture {
         let root_frame = ctx.cumulative_frame_nr();
         let root_return_replay = self.root_return_frame == Some(root_frame);
         let root_drawer_before = self.root_drawer_owner();
+        let root_sort_before = self.library_filter_drawer.as_ref().is_some_and(|d|d.is_sort_menu());
         let drawer_open = self.menu.is_some()
             || self.quick_access.is_some()
             || self.game_gear_menu.is_some()
@@ -14776,6 +14777,18 @@ impl BigPicture {
         if root_return_fenced {
             self.root_return_frame = Some(root_frame);
             top_input = self.top_level_input.observe(root_frame, true, top_pointer, top_confirm_keys);
+            // A native Sort owner change must retire the real raw sequence,
+            // not just this pass's public/smoothed delta. No other drawer or
+            // animated return consumes this separate, ordinary Library edge.
+            if root_library_sort_wheel_boundary(
+                root_nav_eligible && ctx.viewport_id()==egui::ViewportId::ROOT
+                    && page==Page::Tab(Tab::Library) && self.page()==page
+                    && self.page_focus_epoch==input_page_epoch,
+                (root_drawer_before,root_sort_before),
+                (self.root_drawer_owner(),self.library_filter_drawer.as_ref().is_some_and(|d|d.is_sort_menu())),
+            ) {
+                retire_top_level_wheel(&ctx);
+            }
             retire_root_return_events(&ctx);
             self.pointer_hint = None;
             self.handoff_tap = None;
@@ -15697,6 +15710,8 @@ impl BigPicture {
             }
         }
         if !modal_covers_drawers && let Some(mut drawer) = self.library_filter_drawer.take() {
+            let sort_owner_before_paint = ((self.menu.is_some(),self.quick_access.is_some(),
+                self.game_gear_menu.is_some(),true),drawer.is_sort_menu());
             let gap16 = !f.app.demo && self.is_steam_skin() && !drawer.is_sort_menu()
                 && !self.settings.ensure_accessibility_loaded().high_contrast;
             let shared_model = cached_launcher_drawer_model(self, ui, &mut f, gap16);
@@ -15718,6 +15733,20 @@ impl BigPicture {
             );
             if close {
                 self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
+                // A pointer/paint-time Sort dismissal can happen after the
+                // early input boundary. Finish the overlay's own draw first;
+                // then retire its outgoing wheel and fence this frame's repass.
+                if root_library_sort_wheel_boundary(
+                    root_nav_eligible && ctx.viewport_id()==egui::ViewportId::ROOT
+                        && page==Page::Tab(Tab::Library) && self.page()==page
+                        && self.page_focus_epoch==input_page_epoch,
+                    sort_owner_before_paint,
+                    (self.root_drawer_owner(),false),
+                ) {
+                    self.root_return_frame=Some(root_frame);
+                    retire_top_level_wheel(&ctx);
+                    retire_root_return_events(&ctx);
+                }
                 ctx.request_repaint();
             } else {
                 self.library_filter_drawer = Some(drawer);
@@ -17597,6 +17626,15 @@ fn m34p_mt01_library_detail_back_keeps_scroll_of_the_displayed_owner() {
         assert_eq!(bp.page(), Page::Tab(Tab::Home), "a genuinely independent B retains its normal route");
     }
     println!("{DONE}");
+}
+
+// Discriminant includes the actual sort mode (not every filter drawer).
+// Only the sole ROOT Library body <-> Sort boundary owns this retirement.
+fn root_library_sort_wheel_boundary(eligible: bool,
+    before: ((bool,bool,bool,bool),bool), after: ((bool,bool,bool,bool),bool)) -> bool {
+    const BODY: ((bool,bool,bool,bool),bool) = ((false,false,false,false),false);
+    const SORT: ((bool,bool,bool,bool),bool) = ((false,false,false,true),true);
+    eligible && ((before==BODY&&after==SORT)||(before==SORT&&after==BODY))
 }
 
 fn retire_root_return_events(ctx: &egui::Context) {
