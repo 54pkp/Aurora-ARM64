@@ -1591,6 +1591,13 @@ struct MenuParentScope {
     viewport: egui::ViewportId,
 }
 
+/// Readout-only witness for returning from a submitted native Sleep status page.
+#[derive(Clone, Copy)]
+struct ParentSleepReadout {
+    scope: MenuParentScope,
+    returned: bool,
+}
+
 /// Visual-only bookmark, never a confirmation or retained input gesture.
 #[derive(Clone, PartialEq)]
 struct PowerReturnScope {
@@ -1652,6 +1659,7 @@ pub struct Menu {
     review_identity:Option<MenuReviewIdentity>,
     scoped_power:OpenScopedReview,
     submitted_power:Option<ScopedPowerReview>,
+    parent_sleep_readout: Option<ParentSleepReadout>,
     settings_power_origin:Option<SettingsPowerOrigin>,
     wait_pointer_up: bool,
     steam_power_origin: SteamPowerOrigin,
@@ -1753,6 +1761,7 @@ impl Menu {
             review_identity:None,
             scoped_power:OpenScopedReview::default(),
             submitted_power:None,
+            parent_sleep_readout: None,
             settings_power_origin:None,
             wait_pointer_up: false,
             desktop_switch: None,
@@ -1927,6 +1936,7 @@ impl Menu {
     }
 
     fn set_view(&mut self, view: View) {
+        self.parent_sleep_readout = None;
         self.native_footer_visit = Self::new_footer_visit();
         self.native_footer_ready = false;
         self.native_footer_select = None;
@@ -2245,6 +2255,40 @@ impl Menu {
         self.focus.current = Some(power_row_id(action));
     }
 
+    fn arm_parent_sleep_readout(&mut self, scope: MenuParentScope) {
+        if self.view == View::SystemPower
+            && self.steam_power_origin == SteamPowerOrigin::Status(PowerAction::Sleep)
+            && scope.surface == super::PictureSurface::Launcher
+            && scope.viewport == egui::ViewportId::ROOT
+        {
+            self.parent_sleep_readout = Some(ParentSleepReadout { scope, returned: false });
+        }
+    }
+
+    fn parent_sleep_failure(
+        &mut self, scope: MenuParentScope, native: bool, same_request: bool, status: &PowerStatus,
+    ) -> Option<Failure> {
+        let readout = self.parent_sleep_readout?;
+        if !native || !same_request || self.closing.is_some() || scope != readout.scope
+            || (!readout.returned && status.in_flight != Some(PowerAction::Sleep))
+        {
+            self.parent_sleep_readout = None;
+            return None;
+        }
+        if !readout.returned || self.view != View::Power {
+            return None;
+        }
+        match status.outcome {
+            Some(PowerOutcome::Failed(PowerAction::Sleep, failure))
+                if failure != Failure::OutcomeUnknown
+                    && status.confirm_availability(PowerAction::Sleep).is_some_and(Availability::is_available) =>
+            {
+                Some(failure)
+            }
+            _ => None,
+        }
+    }
+
     fn admit_settings_power(&mut self,source:SettingsPowerSource,visit:u64,owner:SteamId,login_epoch:u64,frame:u64,settings:bool)->bool{
         if self.view!=View::Main||self.closing.is_some()||self.navigated{return false;}
         let Some(origin)=SettingsPowerOrigin::admit(source,visit,owner,login_epoch,frame,self.opened,settings)else{return false;};
@@ -2343,7 +2387,15 @@ impl Menu {
             }
             _ => (default_parent, None),
         };
+        let parent_sleep_readout = match (self.view, self.steam_power_origin, parent) {
+            (View::SystemPower, SteamPowerOrigin::Status(PowerAction::Sleep), View::Power) =>
+                self.parent_sleep_readout.filter(|readout| !readout.returned),
+            _ => None,
+        };
         self.set_view(parent);
+        self.parent_sleep_readout = parent_sleep_readout.map(|readout| ParentSleepReadout {
+            returned: true, ..readout
+        });
         if let Some(id) = restore {
             self.power_focus_touched = parent == View::Power;
             self.focus.current = Some(id);
@@ -4739,12 +4791,12 @@ pub(super) fn show_with_picture_scale(
 
     // Capability queries only run when this page is reachable; a snapshot is
     // read-only and never starts a bus operation by itself.
-    let mut power = bp.power.snapshot();
+    let (mut power, mut same_power_request) = bp.power.snapshot_for_review(menu.submitted_power.as_ref());
     let show_host_power = menu.view == View::SystemPower
         || (steam_skin && !bp.in_game() && menu.view == View::Power);
     if show_host_power && power.supported && !power.loading && power.capabilities.is_none() {
         bp.power.probe();
-        power = bp.power.snapshot();
+        (power, same_power_request) = bp.power.snapshot_for_review(menu.submitted_power.as_ref());
     }
     let live_identity=MenuReviewIdentity::current(bp,f);
     if menu.power_return_scroll.as_ref().is_some_and(|b| {
@@ -4789,6 +4841,10 @@ pub(super) fn show_with_picture_scale(
         f.actions.push(Action::Toast(power_review_reason(reason).into()));
         if menu.view==View::SystemPower{menu.focus.current=Some(menu_id("back"));menu.cancelled=true;}
     }
+    let same_power_request = same_power_request && menu.submitted_power.is_some();
+    let returned_sleep_failure = menu.parent_sleep_failure(
+        parent_scope, steam_skin && !bp.in_game(), same_power_request, &power,
+    );
     let (review_state, download) = review_snapshot(menu.view, &f.app.state, &power);
     // Probe only while the switch could be visible/reviewed. Never execute from discovery.
     let desktop_target = (matches!(menu.view, View::Power | View::ConfirmDesktop)
@@ -4975,6 +5031,7 @@ pub(super) fn show_with_picture_scale(
                 ready,
                 review_snapshot_started,
                 &power,
+                returned_sleep_failure,
                 desktop_target.is_some(),
             )
         }
@@ -5391,6 +5448,7 @@ pub(super) fn show_with_picture_scale(
                     Ok(())=>{
                         menu.submitted_power=Some(ticket);
                         menu.submit_system_request(action,|_|true,||{});
+                        menu.arm_parent_sleep_readout(parent_scope);
                     }
                     Err(reason)=>{
                         if reason!=PowerReviewRejection::AlreadySubmitted{ticket.revoke();}
@@ -5979,6 +6037,10 @@ fn failure_reason(failure: Failure) -> &'static str {
             t!("The request was sent, but the system did not confirm whether it completed.")
         }
     }
+}
+
+fn power_failure_note(failure: Failure) -> String {
+    t!("The request was not completed: {reason}", reason = failure_reason(failure))
 }
 
 fn power_rows(rows: &mut DrawerRows<'_>, windowed: bool, in_game: bool, power: &PowerStatus, managed: bool) -> Option<MenuAction> {
@@ -7047,6 +7109,7 @@ fn steam_power_model(
     power: &PowerStatus,
     show_exit_big_picture: bool,
     desktop_switch_available: bool,
+    returned_sleep_failure: Option<Failure>,
 ) -> steam_ui::modals::PowerModalModel {
     // Reuse the confirmation capability gate: no in-flight, unavailable,
     // or indeterminate request can become a focusable host action.
@@ -7090,6 +7153,9 @@ fn steam_power_model(
                 }
             }
         }
+    }
+    if !in_game && let Some(failure) = returned_sleep_failure {
+        notes.push(power_failure_note(failure));
     }
     if !in_game && !desktop_switch_available {
         notes.push(t!("No trusted desktop handoff is available.").to_owned());
@@ -7164,6 +7230,7 @@ fn show_steam_modal(
     ready: bool,
     review_snapshot_started: bool,
     power: &PowerStatus,
+    returned_sleep_failure: Option<Failure>,
     managed: bool,
 ) -> Option<MenuAction> {
     use steam_ui::modals::{
@@ -7196,7 +7263,9 @@ fn show_steam_modal(
                 && !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.eq_ignore_ascii_case("gamescope"))
                 && std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1");
             let desktop_intent = desktop_switch_intent(managed_desktop_session(), managed);
-            let mut model = steam_power_model(bp.in_game(), power, show_exit_big_picture, desktop_intent.is_some());
+            let mut model = steam_power_model(
+                bp.in_game(), power, show_exit_big_picture, desktop_intent.is_some(), returned_sleep_failure,
+            );
             model.show_unavailable_client_lifecycle = bp.surface == super::PictureSurface::Launcher
                 && !model.in_game && native_managed_client_rows();
             menu.prepare_steam_power_focus(&model, dir, press);
@@ -7320,12 +7389,7 @@ fn show_steam_modal(
             } else {
                 match power.outcome {
                     Some(PowerOutcome::Accepted(_)) => notes.push(t!("Request sent.").to_owned()),
-                    Some(PowerOutcome::Failed(_, failure)) => {
-                        notes.push(t!(
-                            "The request was not completed: {reason}",
-                            reason = failure_reason(failure)
-                        ));
-                    }
+                    Some(PowerOutcome::Failed(_, failure)) => notes.push(power_failure_note(failure)),
                     Some(PowerOutcome::Unknown(_)) => notes.push(t!(
                         "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
                     ).to_owned()),
@@ -7627,7 +7691,7 @@ fn w02_power_desktop_capability_and_parent_restore_use_safe_navigation_only() {
     assert!(matches!(desktop_switch_intent(false, false),
         Some(MenuAction::View(View::ConfirmLeave { from_power: true }))));
     let power = PowerStatus::default();
-    let blocked = steam_power_model(false, &power, false, false);
+    let blocked = steam_power_model(false, &power, false, false, None);
     assert!(!blocked.desktop_switch_available);
     assert!(blocked.status_notes.iter().any(|n| n.as_str() == t!("No trusted desktop handoff is available.")));
     for (steam, confirm, opener) in [
@@ -8157,7 +8221,7 @@ mod tests {
                 confirm_id: child.confirm_id().unwrap(), confirm_icon: Some(icon),
                 confirm_label: label.into(), destructive: true,
             };
-            let model = steam_power_model(false, &PowerStatus::default(), true, false);
+            let model = steam_power_model(false, &PowerStatus::default(), true, false, None);
             let original = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 640.0));
             let larger = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 800.0));
             let mut counts = [0; 3]; // review opened, Cancel, affirmative; no dispatcher
@@ -9657,14 +9721,14 @@ mod power_tests {
             }),
             ..Default::default()
         };
-        let original = steam_power_model(false, &ready, false, true);
+        let original = steam_power_model(false, &ready, false, true, None);
         assert!(original.status_notes.is_empty());
         assert!(original.sleep_available && original.restart_available && original.shutdown_available);
 
         // Only Sleep is inhibited. Other host commands keep their real eligibility.
         ready.capabilities.as_mut().unwrap().actions[PowerAction::Sleep.index()] =
             Availability::Blocked(Blocked::Inhibited);
-        let blocked = steam_power_model(false, &ready, false, true);
+        let blocked = steam_power_model(false, &ready, false, true, None);
         assert!(!blocked.sleep_available && blocked.restart_available && blocked.shutdown_available);
         assert!(blocked.status_notes.iter().any(|note| note.contains(blocked_reason(Blocked::Inhibited))));
         assert!(!steam_ui::modals::build_power_modal_rows(&blocked).iter()
@@ -9673,27 +9737,121 @@ mod power_tests {
         // Missing login session is one shared public reason, not three stale rows.
         ready.capabilities.as_mut().unwrap().actions =
             [Availability::Blocked(Blocked::NoSession); POWER_ACTIONS.len()];
-        let missing = steam_power_model(false, &ready, false, true);
+        let missing = steam_power_model(false, &ready, false, true, None);
         assert!(!missing.sleep_available && !missing.restart_available && !missing.shutdown_available);
         assert_eq!(missing.status_notes, [blocked_reason(Blocked::NoSession).to_owned()]);
-        let loading = steam_power_model(false, &PowerStatus { loading: true, ..ready.clone() }, false, true);
+        let loading = steam_power_model(false, &PowerStatus { loading: true, ..ready.clone() }, false, true, None);
         assert!(!loading.sleep_available && !loading.restart_available && !loading.shutdown_available);
         assert!(!loading.status_notes.iter().any(|note| note.contains(blocked_reason(Blocked::NoSession))));
         let pending = steam_power_model(false, &PowerStatus {
             in_flight: Some(PowerAction::Sleep), ..ready.clone()
-        }, false, true);
+        }, false, true, None);
         assert!(!pending.sleep_available && !pending.status_notes.iter()
             .any(|note| note.contains(blocked_reason(Blocked::NoSession))));
-        let game = steam_power_model(true, &ready, false, true);
+        let game = steam_power_model(true, &ready, false, true, None);
         assert!(!game.status_notes.iter().any(|note| note.contains(blocked_reason(Blocked::NoSession))));
         assert_eq!(steam_ui::modals::build_power_modal_rows(&game).len(), 1);
+    }
+
+    #[test]
+    fn m43c_power_parent_reads_only_the_failed_sleep_return() {
+        use super::super::system::power::Capabilities;
+        let scope = MenuParentScope {
+            menu: steam_ui::main_menu::MainMenuScope { owner: 1, login: 2, page: 3, ..Default::default() },
+            surface: super::super::PictureSurface::Launcher,
+            viewport: egui::ViewportId::ROOT,
+        };
+        let sleep = PowerAction::Sleep;
+        let failure = Failure::AuthorizationCancelled;
+        let mut ready = PowerStatus {
+            supported: true,
+            capabilities: Some(Capabilities { actions: [Availability::Ready; POWER_ACTIONS.len()] }),
+            ..Default::default()
+        };
+        ready.capabilities.as_mut().unwrap().actions[sleep.index()] = Availability::Challenge;
+        let pending = PowerStatus { in_flight: Some(sleep), ..ready.clone() };
+        let failed = PowerStatus { outcome: Some(PowerOutcome::Failed(sleep, failure)), ..ready.clone() };
+        let mut other_visit = scope;
+        other_visit.menu.page += 1;
+        let other_action = PowerStatus {
+            outcome: Some(PowerOutcome::Failed(PowerAction::Restart, failure)), ..ready.clone()
+        };
+        let accepted = PowerStatus { outcome: Some(PowerOutcome::Accepted(sleep)), ..ready.clone() };
+        let unknown = PowerStatus {
+            outcome: Some(PowerOutcome::Unknown(sleep)), indeterminate: Some(sleep), ..ready.clone()
+        };
+        let wake = PowerStatus { capabilities: None, loading: true, ..ready.clone() };
+
+        for (status, live, matches, return_early, submitted, expect_note) in [
+            (&failed, scope, true, true, true, true),
+            (&failed, other_visit, true, true, true, false),
+            (&failed, scope, false, true, true, false), // superseding same-action request
+            (&other_action, scope, true, true, true, false),
+            (&accepted, scope, true, true, true, false),
+            (&unknown, scope, true, true, true, false),
+            (&wake, scope, false, true, true, false),
+            (&failed, scope, true, false, true, false), // failure already visible before returning
+            (&failed, scope, false, true, false, false), // cancelled review, never submitted
+        ] {
+            let mut menu = Menu::new(0.0);
+            menu.nav_sounds = false;
+            menu.set_view(View::Power);
+            menu.open_action_view(View::ConfirmSystem(sleep), true);
+            let submissions = std::cell::Cell::new(0);
+            if submitted {
+                menu.submit_system_request(sleep, |action| {
+                    assert_eq!(action, sleep);
+                    submissions.set(submissions.get() + 1);
+                    true
+                }, || panic!("synthetic ready submission must not refresh"));
+                menu.arm_parent_sleep_readout(scope);
+                assert_eq!(menu.parent_sleep_failure(scope, true, true, &pending), None);
+                if !return_early {
+                    assert_eq!(menu.parent_sleep_failure(scope, true, true, &failed), None);
+                }
+            }
+            assert!(menu.leave_to_parent());
+            assert_eq!(menu.view, View::Power);
+            let result = menu.parent_sleep_failure(live, true, matches, status);
+            assert_eq!(result, expect_note.then_some(failure));
+            let model = steam_power_model(false, status, false, true, result);
+            if expect_note {
+                assert!(model.sleep_available); // display only: eligibility is unchanged
+            }
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let ctx = egui::Context::default();
+            let mut emitted_intent = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                menu.focus.begin_drawer(ui, None, false, |_| false, false);
+                let (intent, dismissed) = steam_ui::modals::draw_power_modal(
+                    ui, &mut menu.focus, &mut menu.scroll, screen, 1.0, 1.0, 1.0, 0.0, true, &model,
+                );
+                emitted_intent |= intent.is_some() || dismissed;
+            });
+            let mut textures = FrameTextures::default();
+            textures.finish(&mut out);
+            fn draws_note(shape: &egui::Shape, note: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(text) => text.galley.job.text == note,
+                    egui::Shape::Vec(shapes) => shapes.iter().any(|shape| draws_note(shape, note)),
+                    _ => false,
+                }
+            }
+            let wanted = power_failure_note(failure);
+            assert_eq!(out.shapes.iter().any(|shape| draws_note(&shape.shape, &wanted)), expect_note);
+            assert!(!emitted_intent);
+            assert_eq!(submissions.get(), usize::from(submitted));
+            menu.set_view(View::Main);
+            menu.set_view(View::Power);
+            assert_eq!(menu.parent_sleep_failure(scope, true, true, &failed), None);
+        }
     }
 
     #[test]
     fn w07_steam_power_back_candidate_is_focusable_only_with_a_fresh_capability() {
         let action = PowerAction::Restart;
         for (status, in_game, can_restore) in w07_power_back_snapshots() {
-            let model = steam_power_model(in_game, &status, false, true);
+            let model = steam_power_model(in_game, &status, false, true, None);
             let rows = steam_ui::modals::build_power_modal_rows(&model);
             assert!(!rows.iter().any(|row| row.id == menu_id("system")));
             assert!(rows.iter().any(|row| row.id == menu_id("leave") && row.enabled));
@@ -9715,7 +9873,7 @@ mod power_tests {
 
             let ctx = egui::Context::default();
             let mut textures = FrameTextures::default();
-            let model = steam_power_model(in_game, &status, false, true);
+            let model = steam_power_model(in_game, &status, false, true, None);
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(viewport), ..Default::default() },
                 |ui| {
@@ -10227,7 +10385,7 @@ mod power_tests {
 
         for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
             crate::builtin::with_language(language, || {
-                let model = steam_power_model(false, &status, true, false);
+                let model = steam_power_model(false, &status, true, false, None);
                 assert!(model.sleep_available && !model.restart_available && !model.shutdown_available);
                 assert!(model.status_notes.len() >= 3 && !model.desktop_switch_available);
                 for (size, scale, text_pct) in [(vec2(1920.,1080.), 1.,100), (vec2(640.,240.),1.5,150)] {
