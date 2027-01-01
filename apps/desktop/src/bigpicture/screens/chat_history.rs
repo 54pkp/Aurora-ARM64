@@ -2765,9 +2765,47 @@ mod tests {
         println!("{DONE}");
     }
 
+    // This pass, not last pass's cached response to the same ID.
+    fn first_live_wheel_hit(ctx: &egui::Context, id: egui::Id) -> Option<egui::Rect> {
+        ctx.viewport(|v| v.this_pass.widgets.get(id)
+            .filter(|r| r.enabled && r.sense.senses_click()).map(|r| r.interact_rect))
+    }
+
+    fn first_live_wheel_body(output: &egui::FullOutput, hit: egui::Rect,
+        fill: egui::Color32) -> Option<(egui::Rect, egui::Rect)> {
+        output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == fill && r.rect.intersect(s.clip_rect) == hit => {
+                let ink = r.rect.shrink(2.0).intersect(hit);
+                ink.is_positive().then_some((r.rect, ink))
+            }
+            _ => None,
+        })
+    }
+
+    // The registered row can be partially clipped. Match its own submitted bubble
+    // shape, then recover the offset from the unclipped shape top and the laid row.
+    fn first_live_wheel_painted(output: &egui::FullOutput, body: egui::Rect, ink: egui::Rect,
+        row_hit: egui::Rect, fill: egui::Color32, row_top: f32) -> Option<f32> {
+        let mut found = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == fill && s.clip_rect == ink
+                && r.rect.intersect(body) == row_hit && r.rect.intersect(ink).is_positive() =>
+                Some(body.top() + row_top - r.rect.top()),
+            _ => None,
+        });
+        let one = found.next()?;
+        found.next().is_none().then_some(one)
+    }
+
+    // Q and the smooth delta are captured independently of the product scroller;
+    // painted is derived from the actual retained row shape, not the target.
+    fn first_live_wheel_once(q: f32, d: f32, max: f32, target: f32, painted: f32) -> bool {
+        let expected = (q - d).clamp(0.0, max);
+        (target - expected).abs() <= 0.5 && (painted - expected).abs() <= 0.5
+    }
+
     #[test]
     fn m37k_native_chat_host_back_restores_reader_after_paint_only() {
-        use super::super::{BigPicture, ChatTarget, Frame, Page};
+        use super::super::{BigPicture, ChatTarget, Frame, Page, chat_history_id};
         use super::super::super::{input::Press, steam_skin_switch::ActiveSkin, PictureSurface};
         use crate::app::chat_tab_restore::{ReaderPosition, Saved, Session};
         use egui::{Event, Key, Modifiers, Rect, pos2, vec2};
@@ -2817,6 +2855,9 @@ mod tests {
             (4, 1.0), (5, 1.5), (6, 1.0), (7, 1.5), (8, 1.0), (9, 1.5),
             (10, 1.0), (11, 1.5)] {
         if mode >= 4 { app.prefs.bigpicture_instant_menus = true; }
+        // Two local negative controls replay the very same raw wheel through
+        // the real host, changing only its already-derived smooth y sample.
+        for &wheel_copies in if matches!(mode, 6 | 7) { &[1_u8, 0, 2][..] } else { &[1_u8][..] } {
         for target in [ChatTarget::Friend(peer), ChatTarget::Group(3, 4)] {
             // The bookmark competitor uses the existing real typed group
             // membership witness. Normal clamp/scroll/precedence cases run
@@ -2938,14 +2979,30 @@ mod tests {
                 let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, height));
                 let key = history_key(&bp, &ctx);
                 let scroll_key = format!("chat-{target:?}");
+                let last_body = std::cell::Cell::new(None);
+                let wheel_sample = std::cell::Cell::new(None);
+                let row_paint = std::cell::Cell::new(None);
                 let mut step = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, seed: bool,
                     presses: Vec<Press>, events: Vec<Event>| {
                     let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
                     let mut actions = Vec::new();
                     let mut paint_only = false;
+                    let raw_wheel = matches!(mode, 6 | 7)
+                        && events.iter().any(|e| matches!(e, Event::MouseWheel { .. }));
+                    let mut hit = None;
+                    let mut sample = None;
                     bp.queued.extend(presses);
                     let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
                         time: Some(now), events, ..Default::default() }, |ui| {
+                        if raw_wheel {
+                            let (at, d) = ui.input(|i| (i.pointer.hover_pos(), i.smooth_scroll_delta.y));
+                            sample = at.map(|at| (at, d));
+                            // Keep raw.events (including the independent wheel which retires
+                            // the hosted receipt) intact even in the two negative controls.
+                            if wheel_copies != 1 {
+                                ui.input_mut(|i| i.smooth_scroll_delta.y = if wheel_copies == 0 { 0.0 } else { d + d });
+                            }
+                        }
                         if seed {
                             let f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
                                 s: scale, view, pad: 12.0, now, x: false, y: false, lb: false, rb: false,
@@ -2960,11 +3017,37 @@ mod tests {
                         // direct chat_page draw or a manually minted receipt.
                         bp.frame(app, ui, &mut actions);
                         paint_only = bp.chat_picker_back_paint_only(app, ui.ctx(), target);
+                        if matches!(mode, 6 | 7) && bp.focus.exists(chat_history_id())
+                            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+                            hit = first_live_wheel_hit(ui.ctx(), chat_history_id());
+                        }
                     });
                     textures.finish(&mut output);
+                    if matches!(mode, 6 | 7) {
+                        // Match the real Steam transcript background to this retained
+                        // pass's enabled history hit; never aim at screen centre or
+                        // substitute the clipped hit height for the layout's full height.
+                        last_body.set(hit.and_then(|hit| first_live_wheel_body(&output, hit,
+                            super::super::super::steam_skin_views::STEAM_BG_DEEP)));
+                        wheel_sample.set(sample);
+                    }
                     assert!(actions.is_empty());
                     assert!(rx.try_recv().is_err(), "synthetic chat frame must not issue any client request");
                     let history = ctx.data(|d| d.get_temp::<History>(key)).unwrap();
+                    if matches!(mode, 6 | 7) {
+                        row_paint.set((|| {
+                            let (body, ink) = last_body.get()?;
+                            let anchor = history.reading?.anchors[0]?;
+                            let rows = laid_reader_rows(bp, &app.state, target, true)?;
+                            let at = unique_anchor_row(rows.iter().copied(), anchor.row)?.top;
+                            let laid = &bp.chat_layout_cache.as_ref()?.laid;
+                            let (_, _, mine, _, time) = laid.iter().find(|(y, ..)| *y == at)?;
+                            let id = egui::Id::unique(("bp-message", target, *time, at.to_bits()));
+                            let row = crate::test_textures::last_pass_widget(&ctx, id).filter(|w| w.enabled)?;
+                            let fill = if *mine { STEAM_BUBBLE_OUTGOING } else { STEAM_BUBBLE_INCOMING };
+                            first_live_wheel_painted(&output, body, ink, row.rect, fill, at)
+                        })());
+                    }
                     (history, paint_only)
                 };
                 let _ = step(&mut bp, &mut app, true, vec![], vec![]);
@@ -2989,6 +3072,10 @@ mod tests {
                 let (painted, _) = step(&mut bp, &mut app, false, vec![], vec![]);
                 let Some(reading) = painted.reading.filter(|r| painted.picker_origin_frame == Some(r.frame)) else { continue; };
                 assert!(reading.anchors.iter().any(Option::is_some));
+                const WHEEL_POINTS: f32 = 6.0;
+                let live_body = if matches!(mode, 6 | 7) {
+                    Some(last_body.get().expect("ordinary live transcript paint and enabled history hit"))
+                } else { None };
                 let live_total = bp.chat_layout_cache.as_ref().unwrap().total;
                 let live_fingerprint = bp.chat_layout_cache.as_ref().unwrap().fingerprint;
                 if let Some(other) = alternate {
@@ -3028,6 +3115,7 @@ mod tests {
                         "actual host B/Esc paints only and parks the exact last reader");
                     assert_eq!(bp.focus.current, Some(opener));
                     let mut events = if mode % 2 == 1 { vec![esc(false)] } else { vec![] };
+                    let mut wheel_q = None;
                     if mode >= 4 {
                         // Real disabled pass laid the same rows without
                         // sticker previews: Q must be an actual clamp, not a
@@ -3039,10 +3127,15 @@ mod tests {
                         assert!((bp.scroller(&scroll_key).target - q).abs() <= 0.5);
                         assert!(q < reading.pos - 25.0, "Q={q} P={} {target:?}/{scale}", reading.pos);
                         if mode == 6 || mode == 7 {
-                            // New independent wheel on the first live pass
-                            // revokes the parked request, not restores P.
-                            events.extend([Event::PointerMoved(view.center()), Event::MouseWheel {
-                                unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, 1.0),
+                            // A small point wheel has no deferred line-smoothing tail:
+                            // the next independently drawn frame can accept earlier rows.
+                            let (live_area, ink) = live_body.unwrap();
+                            if q <= 2.0 * WHEEL_POINTS + 1.0 || q >= live_total - live_area.height() - 1.0 {
+                                continue; // choose only an interior Q from the existing geometry matrix
+                            }
+                            wheel_q = Some(q);
+                            events.extend([Event::PointerMoved(ink.center()), Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, WHEEL_POINTS),
                                 modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move,
                                 source: egui::MouseWheelSource::Wheel,
                             }]);
@@ -3089,8 +3182,50 @@ mod tests {
                     let (next, host_receipt) = step(&mut bp, &mut app, false, vec![], events);
                     assert!(!host_receipt);
                     if mode == 6 || mode == 7 {
-                        assert!(next.picker_reading.is_none() && !next.picker_read_hold);
-                        assert!(bp.scroller(&scroll_key).target < reading.pos - 25.0);
+                        assert!(next.picker_reading.is_none() && !next.picker_read_hold && !next.picker_host_back_pending());
+                        let target_pos = bp.scroller(&scroll_key).target;
+                        assert!(target_pos < reading.pos - 25.0);
+                        let q = wheel_q.unwrap();
+                        let (at, d) = wheel_sample.get().expect("the real first live frame received a wheel");
+                        let (body, ink) = last_body.get().expect("the live transcript was painted and interactive");
+                        assert!(ink.contains(at) && at == live_body.unwrap().1.center());
+                        let max = (bp.chat_layout_cache.as_ref().unwrap().total - body.height()).max(0.0);
+                        assert!(d.is_finite() && d > 1.0 && q > 2.0 * d + 1.0 && q < max - 1.0,
+                            "ambiguous wheel at boundary: Q={q} d={d} max={max} {target:?}/{scale}");
+                        let moved = next.reading.expect("first live wheel frame really painted");
+                        let painted = row_paint.get().expect("actual submitted visible row with its matching widget");
+                        assert!((moved.pos - painted).abs() <= 0.5, "reader receipt differs from actual bubble");
+                        let once = first_live_wheel_once(q, d, max, target_pos, painted);
+                        if wheel_copies != 1 {
+                            let negative = if wheel_copies == 0 { q } else { q - d - d };
+                            assert!((target_pos - negative).abs() <= 0.5 && (painted - negative).abs() <= 0.5);
+                            assert!(!once, "swallowed/repeated wheel satisfied the one-wheel oracle");
+                        } else {
+                            assert!(once, "Q={q} received d={d} target={target_pos} painted={painted} max={max}");
+                            let anchor = moved.anchors[0].expect("wheel landed on an identifiable visible row");
+                            let cursor = if matches!(target, ChatTarget::Friend(_)) { (100, 0) } else { (100, 2) };
+                            ctx.data_mut(|data| {
+                                let mut h = data.get_temp::<History>(key).unwrap();
+                                h.begin_prepend(cursor, Instant::now());
+                                h.remember_prepend(moved.anchors);
+                                data.insert_temp(key, h);
+                            });
+                            arrive_earlier(&mut app, cursor, "wheel earlier synthetic row ".repeat(26));
+                            let (arrived, host) = step(&mut bp, &mut app, false, vec![], vec![]);
+                            assert!(!host && arrived.prepend.is_none() && arrived.picker_reading.is_none()
+                                && !arrived.picker_read_hold && !arrived.picker_host_back_pending());
+                            let after = arrived.reading.expect("the following real frame painted the earlier page");
+                            assert!((after.pos - row_paint.get().expect("real row paint after prepend")).abs() <= 0.5);
+                            let visible = after.anchors.iter().flatten().find(|b| b.row == anchor.row)
+                                .expect("the post-wheel visible anchor survived the real earlier page");
+                            assert!(after.pos > moved.pos && (visible.inset - anchor.inset).abs() <= 1.0);
+                            let (body, ink) = last_body.get().expect("live body after the prepend");
+                            let clip = (ink.top() - body.top(), ink.bottom() - body.top());
+                            let rows = laid_reader_rows(&bp, &app.state, target, true).unwrap();
+                            let stale = relocated_scroll(rows.iter().copied(), reading.anchors, clip)
+                                .expect("old P still independently locatable");
+                            assert!((after.pos - stale).abs() > 25.0, "parked P replayed over the new reader");
+                        }
                         proved = true;
                         break;
                     }
@@ -3173,6 +3308,7 @@ mod tests {
                 break;
             }
             assert!(proved, "no actual short ordinary-picker-covered parent for {target:?} mode {mode} scale {scale}");
+        }
         }
         }
         println!("{DONE}");
