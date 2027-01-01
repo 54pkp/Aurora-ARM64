@@ -2686,12 +2686,46 @@ mod tests {
         assert!(submit(&mut s, 0x10000, 1).is_none());
     }
 
-    #[test]
-    fn real_submit_result_gates_signal_proof_in_synthetic_dispatch() {
-        let (mut mock, _, proof) = fixture();
-        let dev = 22_004;
-        let queue = 11 as VkQueue;
-        let cb = 10 as VkCommandBuffer;
+    // state() is process-wide, unlike fixture()'s private State. Device
+    // handles alone do not isolate permits, chain proofs or retired launches:
+    // the production registry intentionally keys these by global generations.
+    // Reserve disjoint complete identity namespaces for every global test
+    // fixture, including multiple lanes in a single deterministic regression.
+    #[derive(Clone, Copy)]
+    struct SyntheticDispatchIdentity(u64);
+
+    impl SyntheticDispatchIdentity {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(40_600_000);
+            let base = NEXT.fetch_add(64, Ordering::Relaxed);
+            assert!(base >= 40_600_000 && base <= usize::MAX as u64 - 64);
+            Self(base)
+        }
+
+        fn device(self) -> usize { self.0 as usize }
+
+        fn permit(self, revision: u64, output: u64) -> HalfRatePermit {
+            assert!(revision < 8 && output < 8);
+            HalfRatePermit {
+                connection_generation: self.0 + 1,
+                launch_generation: self.0 + 8 + revision,
+                output_generation: self.0 + 16 + output,
+                request_id: self.0 + 24 + revision,
+                chain_generation: self.0 + 32 + revision,
+            }
+        }
+    }
+
+    fn seed_submit_result_dispatch(identity: SyntheticDispatchIdentity) -> DrawProof {
+        let (mut mock, _, local_proof) = fixture();
+        let permit = identity.permit(0, 0);
+        let proof = DrawProof {
+            permit,
+            target: Target { chain: permit.chain_generation, ..local_proof.target },
+            ..local_proof
+        };
+        let dev = identity.device();
         let signal = 9;
         let mut command = mock.commands.remove(&(1, 10)).unwrap();
         command.stamp(proof);
@@ -2703,6 +2737,17 @@ mod tests {
             s.permits
                 .insert(proof.permit.chain_generation, proof.permit);
         }
+        proof
+    }
+
+    #[test]
+    fn real_submit_result_gates_signal_proof_in_synthetic_dispatch() {
+        let identity = SyntheticDispatchIdentity::new();
+        let dev = identity.device();
+        let queue = 11 as VkQueue;
+        let cb = 10 as VkCommandBuffer;
+        let signal = 9;
+        let proof = seed_submit_result_dispatch(identity);
         let info = VkSubmitInfo {
             sType: 4,
             pNext: ptr::null(),
@@ -2878,35 +2923,11 @@ mod tests {
 
         // Synthetic global dispatch check: late OUT_OF_DATE / DEVICE_LOST cannot retire/kill new chain/device.
         {
-            let mut gs = state();
-            gs.rates.insert(dev, Rates { horizontal: 1, vertical: 0 });
-            gs.install_chain(
-                dev,
-                sw_handle,
-                Chain {
-                    generation: 6,
-                    surface: (1, 8),
-                    format: 44,
-                    targets_known: true,
-                    present_epoch: 0,
-                    last_sample_enter_epoch: None,
-                },
-            );
-            let stale_mark = gs.frame_mark(dev);
-            gs.install_chain(
-                dev,
-                sw_handle,
-                Chain {
-                    generation: 70,
-                    surface: (1, 8),
-                    format: 44,
-                    targets_known: true,
-                    present_epoch: 0,
-                    last_sample_enter_epoch: None,
-                },
-            );
-            assert_eq!(gs.admit(new_permit), HalfRateAdmission::Armed);
-            drop(gs);
+            let identity = SyntheticDispatchIdentity::new();
+            let dev = identity.device();
+            let old_permit = identity.permit(0, 0);
+            let new_permit = identity.permit(1, 0);
+            let stale_mark = install_recycled_dispatch_chain(dev, sw_handle, old_permit, new_permit);
 
             let mut item_res = VK_ERROR_OUT_OF_DATE_KHR;
             let image = 1u32;
@@ -2921,7 +2942,7 @@ mod tests {
                 pResults: &mut item_res,
             };
             unsafe { presented(dev, queue, &pi, VK_ERROR_OUT_OF_DATE_KHR, true, stale_mark) };
-            assert!(state().chains.get(&(dev, sw_handle)).is_some_and(|c| c.generation == 70));
+            assert!(state().chains.get(&(dev, sw_handle)).is_some_and(|c| c.generation == new_permit.chain_generation));
             assert!(state().live(new_permit));
 
             // Device recreated at recycled dispatch key: late DEVICE_LOST from old epoch is ignored.
@@ -2934,6 +2955,100 @@ mod tests {
             state().disable_device(dev);
             state().retired_launches.remove(&old_permit.launch_generation);
             state().retired_launches.remove(&new_permit.launch_generation);
+        }
+    }
+
+    fn install_recycled_dispatch_chain(
+        dev: usize, sw_handle: VkSwapchainKHR,
+        old_permit: HalfRatePermit, new_permit: HalfRatePermit,
+    ) -> Option<FrameMark> {
+        let mut gs = state();
+        gs.rates.insert(dev, Rates { horizontal: 1, vertical: 0 });
+        gs.install_chain(
+            dev,
+            sw_handle,
+            Chain {
+                generation: old_permit.chain_generation,
+                surface: (1, 8),
+                format: 44,
+                targets_known: true,
+                present_epoch: 0,
+                last_sample_enter_epoch: None,
+            },
+        );
+        let stale_mark = gs.frame_mark(dev);
+        gs.install_chain(
+            dev,
+            sw_handle,
+            Chain {
+                generation: new_permit.chain_generation,
+                surface: (1, 8),
+                format: 44,
+                targets_known: true,
+                present_epoch: 0,
+                last_sample_enter_epoch: None,
+            },
+        );
+        assert_eq!(gs.admit(new_permit), HalfRateAdmission::Armed);
+        stale_mark
+    }
+
+    #[test]
+    fn m40f_global_dispatch_generations_isolate_pending_and_published_proof() {
+        for publish_before_recycle in [false, true] {
+            let submit_identity = SyntheticDispatchIdentity::new();
+            let recycle_identity = SyntheticDispatchIdentity::new();
+            let dev = submit_identity.device();
+            let recycle_dev = recycle_identity.device();
+            let proof = seed_submit_result_dispatch(submit_identity);
+            let queue = 11 as VkQueue;
+            let cb = 10 as VkCommandBuffer;
+            let signal = 9;
+            let info = VkSubmitInfo {
+                sType: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                pNext: ptr::null(),
+                waitSemaphoreCount: 0,
+                pWaitSemaphores: ptr::null(),
+                pWaitDstStageMask: ptr::null(),
+                commandBufferCount: 1,
+                pCommandBuffers: &cb,
+                signalSemaphoreCount: 1,
+                pSignalSemaphores: &signal,
+            };
+            unsafe { submitted(dev, queue, 1, &info, -3, frame_mark(dev)) };
+            assert!(!state().signals.contains_key(&(dev, signal)));
+            if publish_before_recycle {
+                unsafe { submitted(dev, queue, 1, &info, VK_SUCCESS, frame_mark(dev)) };
+                assert!(state().signals.contains_key(&(dev, signal)));
+            }
+
+            let retired = recycle_identity.permit(0, 0);
+            let successor = recycle_identity.permit(1, 0);
+            let sw = 7;
+            let _stale_mark = install_recycled_dispatch_chain(recycle_dev, sw, retired, successor);
+            if !publish_before_recycle {
+                unsafe { submitted(dev, queue, 1, &info, VK_SUCCESS, frame_mark(dev)) };
+            }
+            {
+                let gs = state();
+                // With the old fixed global chain=6 in both lanes, retirement
+                // withdraws the pending command or already published signal
+                // and removes this permit, even though the devices differ.
+                assert!(gs.signals.contains_key(&(dev, signal)),
+                    "the successful signal must survive an unrelated generation recycle");
+                assert_eq!(gs.signals[&(dev, signal)].coverage.proof, proof);
+                assert!(gs.live(proof.permit));
+                assert!(gs.live(successor));
+                assert!(gs.chains.get(&(recycle_dev, sw)).is_some_and(|c| c.generation == successor.chain_generation));
+            }
+            unsafe { submitted(dev, queue, 1, &info, VK_VRS_DEVICE_LOST, frame_mark(dev)) };
+            let mut gs = state();
+            assert!(!gs.signals.contains_key(&(dev, signal)));
+            assert!(gs.live(successor), "DEVICE_LOST is local to the submitting synthetic device");
+            gs.permits.remove(&proof.permit.chain_generation);
+            gs.disable_device(recycle_dev);
+            gs.retired_launches.remove(&retired.launch_generation);
+            gs.retired_launches.remove(&successor.launch_generation);
         }
     }
 
@@ -3138,34 +3253,17 @@ mod tests {
 
     #[test]
     fn w52_m28c_synthetic_dispatch_partial_present_and_late_submit_failure() {
-        let dev = 28_002usize;
+        let identity = SyntheticDispatchIdentity::new();
+        let dev = identity.device();
         let queue = 41 as VkQueue;
         let sw_a: VkSwapchainKHR = 81;
         let sw_b: VkSwapchainKHR = 82;
         let sw_c: VkSwapchainKHR = 83;
         let sem_c: VkSemaphore = 91;
         let cb_c = 111 as VkCommandBuffer;
-        let pa = HalfRatePermit {
-            connection_generation: 2,
-            launch_generation: 28_101,
-            output_generation: 1,
-            request_id: 1,
-            chain_generation: 28_201,
-        };
-        let pb = HalfRatePermit {
-            connection_generation: 2,
-            launch_generation: 28_102,
-            output_generation: 2,
-            request_id: 2,
-            chain_generation: 28_202,
-        };
-        let pc = HalfRatePermit {
-            connection_generation: 2,
-            launch_generation: 28_103,
-            output_generation: 3,
-            request_id: 3,
-            chain_generation: 28_203,
-        };
+        let pa = identity.permit(0, 0);
+        let pb = identity.permit(1, 1);
+        let pc = identity.permit(2, 2);
         {
             let mut s = state();
             s.rates.insert(dev, Rates { horizontal: 1, vertical: 0 });
