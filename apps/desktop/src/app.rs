@@ -9429,16 +9429,20 @@ impl SteamApp {
         let mut initial_saved_interrupted = false;
         let mut local_updated = false;
         while let Ok(l) = self.local_rx.try_recv() {
+            // Feed each inventory to the watcher: an older completion in this
+            // same drain must not hide a newer subscription before it is seen.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some(watch) = &mut self.boot_media {
+                watch.observe_snapshot(&l, ctx);
+            } else if !self.boot_media_started {
+                self.boot_media_started = true;
+                self.boot_media = odin_boot_media::Watch::start(&l, ctx, self.demo);
+            }
             self.local = l;
             local_updated = true;
         }
         if local_updated {
             self.local_rev = self.local_rev.wrapping_add(1);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !self.boot_media_started {
-                self.boot_media_started = true;
-                self.boot_media = odin_boot_media::Watch::start(&self.local, ctx, self.demo);
-            }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !self.exiting && self.state.launching.is_none() && self.state.playing.is_none()
