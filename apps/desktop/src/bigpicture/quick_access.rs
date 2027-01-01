@@ -10782,6 +10782,11 @@ fn show_with_geometry(
                         && let Some((face, Place::Page)) = rows.focus.focused()
                     {
                         super::steam_ui::qam::performance::take_view_mode_label(rows.ui, face, rows.active)
+                    } else if id == qa_id("perf-profile-overlay") {
+                        // Panel::show owns the typed label from this exact HUD
+                        // paint. Do not replace it with a static title, nor
+                        // offer a stale title/value when that proof is absent.
+                        None
                     } else {
                         reader_perf_static_label(id)
                     };
@@ -12440,6 +12445,7 @@ struct QamPerfEditFrame {
     input: QamPerfEditInput,
     rows: Vec<(Id, Rect)>,
     fps: Option<QamPerfFpsPaint>,
+    hud_reader_paint: Option<perf_profile::HudReaderPaint>,
     fps_keys_owned: bool,
     fps_pad_scope: Option<Id>,
     fps_pad_hold: Option<QamFpsPadHold>,
@@ -12476,7 +12482,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.reveal = None;
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
-            fps: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
+            fps: None, hud_reader_paint: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
             color_revision: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             color_output: None,
@@ -12505,6 +12511,7 @@ fn fence_qam_perf_boundary(rows: &mut DrawerRows<'_>, boundary: QamPerfBoundary)
         frame.input = QamPerfEditInput { track_pad, ..Default::default() };
         frame.rows.clear();
         frame.fps = None;
+        frame.hud_reader_paint = None;
         frame.fps_keys_owned = false;
         frame.fps_pad_scope = None;
         frame.fps_pad_hold = None;
@@ -12561,6 +12568,7 @@ fn qam_perf_edit_profile(
             if frame.profile != profile {
                 frame.rows.clear();
                 frame.fps = None;
+                frame.hud_reader_paint = None;
                 frame.fps_keys_owned = false;
                 frame.fps_pad_scope = None;
                 frame.fps_pad_hold = None;
@@ -12682,7 +12690,11 @@ fn end_qam_perf_edits(ctx: &egui::Context) -> Option<(Id, Rect)> {
     let (reveal, target, track_pad) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let track_pad = gate.current.as_ref().is_some_and(|frame| frame.input.track_pad);
-        gate.previous = gate.current.take().filter(|_| !discard);
+        gate.previous = gate.current.take().filter(|_| !discard).map(|mut frame| {
+            // Reader values are never retained with the previous input proof.
+            frame.hud_reader_paint = None;
+            frame
+        });
         let target = gate.previous.as_ref().filter(|frame| frame.boundary.is_none())
             .and_then(|frame| Some((frame.fps_pad_scope?, frame.number)));
         (gate.reveal.take().filter(|_| !discard), target, track_pad)
