@@ -529,6 +529,27 @@ fn focused_action_changed(old: &FocusMemo, ids: &[Id], actions: &[PresentedActio
     after.is_some() && before != after
 }
 
+// A catalogue refresh can reorder an existing edition out of the aperture.
+// Keep its logical ID, and let ordinary page follow reveal its new rectangle.
+// A user-driven scroll is independent of refresh and must not be undone.
+fn reordered_focus_left_clip(
+    old: &FocusMemo,
+    ids: &[Id],
+    rects: &[Rect],
+    clip: Rect,
+    focus: Option<Id>,
+) -> Option<Id> {
+    let focus = focus?;
+    if old.ids == ids {
+        return None;
+    }
+    let prior = old.ids.iter().position(|id| *id == focus)?;
+    let next = ids.iter().position(|id| *id == focus)?;
+    let was_visible = old.rects.get(prior)?.intersect(old.clip).is_positive();
+    let is_visible = rects.get(next)?.intersect(clip).is_positive();
+    (was_visible && !is_visible).then_some(focus)
+}
+
 fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
     ids: Vec<Id>, actions: Vec<PresentedAction>, rects: Vec<Rect>, clip: Rect, app: AppId,
     height: f32, fallback: Id)
@@ -542,6 +563,13 @@ fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
         let _ = bp.focus.take_press();
     }
     reconcile_focus(bp, ui, previous, &ids, app, fallback);
+    if !bp.focus.moved && !bp.focus.by_pointer && bp.focus.last_dir.is_none()
+        && ui.input(|i| i.smooth_scroll_delta == egui::Vec2::ZERO)
+        && let Some(old) = previous.filter(|old| old.app == app && old.visit == bp.page_focus_epoch)
+        && let Some(row) = reordered_focus_left_clip(old, &ids, &rects, clip, bp.focus.current)
+    {
+        reveal_browse_focus(bp, ui, row);
+    }
     // Even identical empty projections may belong to another AppID or visit.
     // Fence the old edge before the new page's action strip is registered.
     let route_changed = previous.is_some_and(|old|
@@ -2144,6 +2172,154 @@ mod tests {
         frame(false, vec![touch(2, TouchPhase::Start), Event::PointerMoved(point), edge(true)], false, false);
         frame(false, vec![touch(2, TouchPhase::End), edge(false)], false, true);
         frame(false, vec![], true, true);
+    }
+
+
+    #[test]
+    fn m42d_same_named_edition_reorder_reveals_the_same_package_without_stale_touch() {
+        use crate::bigpicture::{Page, focus::Scroller};
+        use crate::builtin::store::NativeShelf;
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        for (lang, title) in [
+            (
+                i18n::Lang::English,
+                "Complete Deluxe Collector Edition with additional campaigns, regional bonuses, \
+                 expanded soundtrack and a long provider title",
+            ),
+            (
+                i18n::Lang::SimplifiedChinese,
+                "\u{8d85}\u{957f}\u{5b8c}\u{6574}\u{6536}\u{85cf}\u{7248}\u{672c} \u{2013} \
+                 \u{5b8c}\u{6574}\u{8d85}\u{957f}\u{6536}\u{85cf}\u{7248}\u{672c}\u{5185}\u{5bb9} \
+                 \u{5b8c}\u{6574}\u{8d85}\u{957f}\u{6536}\u{85cf}\u{7248}\u{672c}\u{5185}\u{5bb9}",
+            ),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(290.0, 1200.0));
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                let shelf = Page::StoreShelf(NativeShelf::Specials, 7);
+                let opener = Id::unique(("m42d-store-shelf-opener", lang.steam_name()));
+                bp.open(shelf.clone(), 0.0);
+                bp.focus.current = Some(opener);
+                bp.open(Page::StoreApp(42), 0.1);
+
+                let state = state();
+                let details = details(42, "USD");
+                let scope = Scope::current(&state, &details, 42, false, 9,
+                    bp.page_focus_epoch, lang.steam_name()).unwrap();
+                let wanted = scope.row_id(7);
+                let neighbor = scope.row_id(8);
+                assert_ne!(wanted, neighbor);
+                bp.focus.current = Some(wanted);
+                let fallback = Id::unique("m42d untouched main action");
+                let before = [EditionGroup { key: None, title: None, packages: vec![
+                    package(7, Some(title), Some((1499, "USD"))),
+                    package(8, Some(title), Some((2499, "USD"))),
+                ] }];
+                let after = [EditionGroup { key: None, title: None, packages: vec![
+                    package(8, Some(title), None),
+                    package(7, Some(title), Some((1799, "USD"))),
+                ] }];
+                let mut tick = 0.0;
+                let mut frame = |bp: &mut BigPicture, refreshed: bool, clip: Rect, scroll: f32,
+                                 events: Vec<Event>, confirm: bool| {
+                    tick += 0.1;
+                    let groups = if refreshed { &after } else { &before };
+                    let comparison = Comparison::from_scoped_reader(scope.clone(), |_, _, _|
+                        Some(groups.as_slice())).unwrap();
+                    let mut inspect = None;
+                    let mut moved_target = None;
+                    let mut fallback_activated = false;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(tick + 1.0), events,
+                        focused: true, ..Default::default()
+                    }, |ui| {
+                        bp.focus.begin(ui, None, confirm);
+                        let start = 48.0 - scroll;
+                        let mut y = start;
+                        inspect = show_comparison(bp, ui, &mut y, &state, 42, fallback,
+                            Some(&comparison), Some(&scope), EditionCopy::PriceMissing,
+                            ComparisonPaint {
+                                start, left: 18.0, width: 254.0, s: 1.0, text_factor: 1.5,
+                                clip: clip.intersect(ui.clip_rect()),
+                            }, |_| None);
+                        let main_action = Rect::from_min_size(pos2(18.0, y + 8.0), egui::vec2(254.0, 52.0));
+                        fallback_activated = bp.focus.item(ui, fallback, main_action, clip, Place::Page).activated;
+                        if bp.focus.moved {
+                            moved_target = bp.focus.focused().map(|(rect, _)| rect);
+                        }
+                        bp.focus.end(&[wanted, neighbor], fallback);
+                    });
+                    let visible_copy = textures.with_frame(&mut out, |_, output| {
+                        output.shapes.iter().filter_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if shape.clip_rect.is_positive() && !text.galley.elided =>
+                                Some((shape.clip_rect, text.galley.job.text.clone())),
+                            _ => None,
+                        }).collect::<Vec<_>>()
+                    });
+                    assert!(!fallback_activated && bp.store_handoff.is_none());
+                    let memo = ctx.data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap();
+                    let anchor = ctx.data(|d| d.get_temp::<EditionReturn>(edition_return_key())).unwrap();
+                    assert_eq!((anchor.package, bp.focus.current), (7, Some(wanted)));
+                    (inspect, moved_target, memo, visible_copy)
+                };
+
+                let (_, _, initial, _) = frame(&mut bp, false, screen, 0.0, vec![], false);
+                assert_eq!(initial.ids, [wanted, neighbor]);
+                let clip = Rect::from_min_max(pos2(0.0, 0.0),
+                    pos2(screen.right(), initial.rects[0].bottom() + 2.0));
+                let (_, _, warm, _) = frame(&mut bp, false, clip, 0.0, vec![], false);
+                assert!(clip.contains_rect(warm.rects[0]));
+                let tap = warm.rects[0].center();
+                let primary = |pressed| Event::PointerButton {
+                    pos: tap, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                };
+                let touch = |phase| Event::Touch {
+                    device_id: TouchDeviceId(42), id: TouchId(1), phase, pos: tap, force: None,
+                };
+                assert_eq!(frame(&mut bp, false, clip, 0.0,
+                    vec![touch(TouchPhase::Start), Event::PointerMoved(tap), primary(true)], false).0, None);
+                let (inspect, moved, refreshed, _) = frame(&mut bp, true, clip, 0.0, vec![], false);
+                assert_eq!(refreshed.ids, [neighbor, wanted]);
+                assert_eq!(refreshed.actions, [PresentedAction::Unavailable, PresentedAction::Read]);
+                assert!(refreshed.rects[0].contains(tap), "same point now hits the other package");
+                let exact = refreshed.rects[1];
+                assert!(!exact.intersect(clip).is_positive());
+                assert_eq!(inspect, None);
+                assert_eq!(moved, Some(exact), "refresh must reveal the actual package before another confirm");
+                let (inspect, _, drained, copy) = frame(&mut bp, true, clip, 0.0,
+                    vec![touch(TouchPhase::End), primary(false)], false);
+                assert_eq!(inspect, None);
+                assert!(!drained.retired_contact);
+                assert!(!copy.iter().any(|(_, text)| text.contains(EditionCopy::InspectUnavailable.text(lang))),
+                    "the old release cannot act on the replacement's unavailable description");
+
+                let mut scroller = Scroller::default();
+                scroller.reveal(exact.top() - clip.top(), exact.bottom() - clip.top(),
+                    clip.height(), clip.height() * 0.2);
+                let current_scroll = scroller.target;
+                assert!(current_scroll > 0.0);
+                let (_, moved, settled, copy) = frame(&mut bp, true, clip, current_scroll, vec![], false);
+                assert!(moved.is_none(), "a stable repaint is not another reveal");
+                let focused_clip = settled.rects[1].intersect(settled.clip);
+                assert!(focused_clip.is_positive());
+                assert!(copy.iter().any(|(r, text)| *r == focused_clip && text.contains("17.99 USD")));
+                assert!(!copy.iter().any(|(_, text)| text.contains("14.99 USD") || text.contains("24.99 USD")));
+                assert_eq!(frame(&mut bp, true, clip, current_scroll, vec![], true).0, Some(7));
+                let (_, _, disclosed, copy) = frame(&mut bp, true, clip, current_scroll, vec![], false);
+                let focused_clip = disclosed.rects[1].intersect(disclosed.clip);
+                assert!(copy.iter().any(|(r, text)| *r == focused_clip && text == title),
+                    "only the focused offer supplies the full name of the identical-title pair");
+
+                bp.back(20.0);
+                assert_eq!(bp.page(), shelf);
+                assert_eq!(bp.focus.current, Some(opener));
+            });
+        }
     }
 
     #[test]
