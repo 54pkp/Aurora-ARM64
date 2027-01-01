@@ -44,7 +44,7 @@ pub(super) fn project_session_summary(
     reentry: Option<(RecentRecordingState, &str)>,
     off_status: impl FnOnce() -> String,
 ) -> SessionSummary {
-    use crate::bigpicture::settings::recording_property_input::recording_save_status;
+    use crate::bigpicture::settings::recording_property_input::{recording_save_status, recording_storage_issue};
     use recording::RecordingReadbackPhase as Phase;
     use RecentRecordingState as Recent;
 
@@ -77,8 +77,31 @@ pub(super) fn project_session_summary(
         return primary(save_label(Recent::Saving));
     }
 
+    // Follow the same ticket predicate as the Settings Save/Discard rows.
+    // A fresh, unspent manual tail is current work, not Idle or the outcome
+    // of a previously saved clip. A live or still-finalizing source wins.
+    if !current_capture && super::recording_manual_ticket(control).is_some() {
+        let status = t!("Manual recording stopped. Save or discard this recording.").into();
+        let save_result = control.recent.map(save_label);
+        return SessionSummary { status, save_result };
+    }
+
     if current_capture {
-        let status = session_status(source, control.state.as_ref());
+        let status = match source {
+            Some(recording::RecordingCapabilityReadback {
+                phase: Phase::Healthy { .. },
+                sealed_replay_ms: Some(ms),
+            }) if control.mode == RecordingMode::Background && !control.review_elsewhere
+                && !recording_storage_issue(recent, None) =>
+            {
+                if ms == 0 {
+                    t!("No replay segments have been recorded yet").into()
+                } else {
+                    t!("Replay buffer active").into()
+                }
+            }
+            _ => session_status(source, control.state.as_ref()),
+        };
         // Only the current visible lifecycle receipt may accompany an ongoing
         // session. Preserve a fresh terminal outcome as its own passive row;
         // a reentry-only terminal must not resurface after the session is live.
@@ -437,7 +460,7 @@ mod tests {
         for (phase, expected) in [
             (Phase::Starting, t!("Waiting for the approved game stream")),
             (Phase::RebuildingGameAudio, t!("Rebuilding game audio. Saving needs a new complete 30-second window.")),
-            (healthy, t!("Recording")),
+            (healthy, t!("No replay segments have been recorded yet")),
         ] {
             let projected = project(&lifecycle, phase);
             assert_eq!(projected.status, expected);
@@ -450,7 +473,7 @@ mod tests {
         assert!(lifecycle.record_recent_terminal(&scope, 9, Ok(21_000), now));
         let saved = recording_save_status(RecentRecordingState::Saved { duration_ms: 21_000 }, None);
         let active = project(&lifecycle, healthy);
-        assert_eq!(active.status, t!("Recording"));
+        assert_eq!(active.status, t!("No replay segments have been recorded yet"));
         assert_eq!(active.save_result.as_deref(), Some(saved.as_str()));
         assert_eq!(project(&lifecycle, stopped).status, saved);
 
@@ -465,6 +488,62 @@ mod tests {
         assert!(lifecycle.record_recent_terminal(&scope, 11, Ok(0), now));
         assert_eq!(project(&lifecycle, stopped).status,
             RecordingSaveFailure::PublicationUnconfirmed.message());
+    }
+
+    #[test]
+    fn w53_recording_summary_manual_ticket_outweighs_idle_and_old_save_result() {
+        use recording::{RecordingCapabilityReadback as Readback, RecordingReadbackPhase as Phase};
+        let mut control = idle_control();
+        control.mode = RecordingMode::Manual;
+        control.state = Some(RecordingState::Idle);
+        control.manual_ticket = Some(14);
+        let idle = Some(Readback { phase: Phase::Idle, sealed_replay_ms: None });
+        let previous = RecentRecordingState::Saved { duration_ms: 12_000 };
+        let project = |control: &RecordingControlSnapshot, source| project_session_summary(
+            control, source, Some((previous, "reentered prior save")), || t!("Off").into(),
+        );
+        let result = project(&control, idle);
+        assert_eq!(result.status, t!("Manual recording stopped. Save or discard this recording."));
+        assert_eq!(result.save_result, None, "a prior reentry receipt must not appear as new feedback");
+        let finalizing = Some(Readback { phase: Phase::Stopping, sealed_replay_ms: None });
+        assert_eq!(project(&control, finalizing).status, t!("Recording is busy"));
+        control.recent = Some(RecentRecordingState::Saving);
+        assert_eq!(project(&control, idle).status, t!("Saving recording clip…"));
+        let reason = RecordingSaveFailure::DestinationFull;
+        control.recent = Some(RecentRecordingState::Failed { reason });
+        let result = project(&control, idle);
+        assert_eq!(result.status, t!("Manual recording stopped. Save or discard this recording."));
+        assert_eq!(result.save_result.as_deref(), Some(reason.message()), "preserve the current failure");
+        control.manual_ticket = None;
+        assert_eq!(project(&control, idle).status, reason.message(), "spent ticket loses its action copy");
+    }
+
+    #[test]
+    fn w53_recording_summary_separates_buffer_readiness_from_save_and_storage() {
+        use recording::{RecordingCapabilityReadback as Readback, RecordingReadbackPhase as Phase};
+        let mut control = idle_control();
+        control.mode = RecordingMode::Background;
+        control.state = Some(RecordingState::Recording { started_unix_secs: 10, app_id: Some(42) });
+        control.app_id = Some(42);
+        let healthy = Phase::Healthy { started_unix_secs: 10 };
+        let project = |control: &RecordingControlSnapshot, phase, sealed_replay_ms| project_session_summary(
+            control, Some(Readback { phase, sealed_replay_ms }), None, || t!("Off").into(),
+        );
+        assert_eq!(project(&control, healthy, None).status, t!("Recording"), "unknown is not zero");
+        assert_eq!(project(&control, healthy, Some(0)).status, t!("No replay segments have been recorded yet"));
+        assert_eq!(project(&control, healthy, Some(1)).status, t!("Replay buffer active"));
+        assert_eq!(project(&control, Phase::RebuildingGameAudio, Some(30_000)).status,
+            t!("Rebuilding game audio. Saving needs a new complete 30-second window."));
+        control.recent = Some(RecentRecordingState::Saving);
+        assert_eq!(project(&control, healthy, Some(30_000)).status, t!("Saving recording clip…"));
+        let reason = RecordingSaveFailure::FilesystemQuota;
+        control.recent = Some(RecentRecordingState::Failed { reason });
+        let result = project(&control, healthy, Some(30_000));
+        assert_eq!(result.status, t!("Recording"), "do not advertise replay readiness during a storage failure");
+        assert_eq!(result.save_result.as_deref(), Some(reason.message()));
+        control.recent = None;
+        control.mode = RecordingMode::Manual;
+        assert_eq!(project(&control, healthy, Some(30_000)).status, t!("Recording"));
     }
 
     #[test]
