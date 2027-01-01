@@ -60,6 +60,61 @@ fn w43_discovery_queue_scoped_identity_and_lifetime() {
 
 #[cfg(test)]
 #[test]
+fn m49d_discovery_dropped_view_does_not_let_retry_overtake_live_lane() {
+    use std::future::Future as _;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    let mut lane = QueueReadLane::default();
+    let old = lane.clone();
+    let retry_lane = lane.clone();
+    let old_view = Arc::new(());
+    let old_request = Arc::downgrade(&old_view);
+    let retry_view = Arc::new(());
+    let retry_request = Arc::downgrade(&retry_view);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut in_flight = std::pin::pin!(old.serial());
+    let Poll::Ready(guard) = in_flight.as_mut().poll(&mut cx) else {
+        panic!("idle transport unexpectedly blocked");
+    };
+
+    // The page went Back, but an operation already submitted still owns
+    // the transport ordering. Retrying on the same connection has to wait.
+    drop(old_view);
+    assert!(!scoped_queue_current(7, 11, 7, 11, true, &old_request));
+    assert!(scoped_queue_current(7, 11, 7, 11, true, &retry_request));
+    let mut retry = std::pin::pin!(retry_lane.serial());
+    assert!(retry.as_mut().poll(&mut cx).is_pending());
+
+    // A connection change retires that lane, not the new connection.
+    // The old retry is deliberately kept alive like a delayed completion.
+    lane.retire();
+    assert!(!old.is_live());
+    assert!(!retry_lane.is_live());
+    assert!(lane.is_live());
+    let mut reopened = std::pin::pin!(lane.serial());
+    let Poll::Ready(new_guard) = reopened.as_mut().poll(&mut cx) else {
+        panic!("fresh transport inherited an old in-flight operation");
+    };
+    let new_view = Arc::new(());
+    let new_request = Arc::downgrade(&new_view);
+    assert!(scoped_queue_current(7, 12, 7, 12, true, &new_request));
+    assert!(!scoped_queue_current(7, 11, 7, 12, true, &retry_request));
+    assert!(retry.as_mut().poll(&mut cx).is_pending());
+
+    drop(guard);
+    let Poll::Ready(old_retry_guard) = retry.as_mut().poll(&mut cx) else {
+        panic!("released transport did not wake its queued retry");
+    };
+    assert!(!retry_lane.is_live(), "old waiter cannot regain authority");
+    assert!(lane.is_live(), "old completion cannot retire the new transport");
+    assert!(scoped_queue_current(7, 12, 7, 12, true, &new_request));
+    drop(old_retry_guard);
+    drop(new_guard);
+}
+
+#[cfg(test)]
+#[test]
 fn w43_discovery_followed_receipt_is_current_and_legacy_stays_compatible() {
     use crate::{Event,Link,State};
     let mut state=State::default();

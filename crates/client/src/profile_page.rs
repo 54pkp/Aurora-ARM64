@@ -149,7 +149,14 @@ fn prefix_within(s: &str, limit: usize) -> &str {
 /// entry: Steam's "You have <a>1 group</a> in common". Kept as HTML so the
 /// count stays a link; "" when the section has no such line.
 fn in_common(right: &str, section: &str, entries: &[&str]) -> String {
-    let Some(s) = after(right, section) else { return String::new() };
+    let Some(s) = right.match_indices("<div").find_map(|(start, _)| {
+        let div = &right[start..];
+        if !div.as_bytes().get(4)?.is_ascii_whitespace() { return None; }
+        let end = tag_end(div)?;
+        let open = &div[..end];
+        attr(open, "class")?.split_ascii_whitespace().any(|name| name == section)
+            .then(|| div_fragment_after_opening(div, end)).flatten()
+    }) else { return String::new() };
     let Some(s) = after(s, "class=\"profile_count_link ellipsis\"").and_then(|s| after(s, "</a>")) else { return String::new() };
     let window = entries.iter().filter_map(|e| s.find(e)).min().map_or_else(|| prefix_within(s, 2000), |end| &s[..end]);
     // Only the element holding the text, without the wrappers around it.
@@ -180,24 +187,29 @@ fn parse_friends(html: &str) -> Vec<PageFriend> {
 }
 
 
+fn tag_end(s: &str) -> Option<usize> {
+    let mut quote = None;
+    for (i, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if c == q { quote = None; }
+        } else if matches!(c, '"' | '\'') {
+            quote = Some(c);
+        } else if c == '>' {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
 /// Bound a class-marker fragment to the div that owns it, rather than the
 /// next sibling of the same class (which may be absent on an empty page).
 fn div_fragment(fragment: &str) -> Option<&str> {
-    fn tag_end(s: &str) -> Option<usize> {
-        let mut quote = None;
-        for (i, c) in s.char_indices() {
-            if let Some(q) = quote {
-                if c == q { quote = None; }
-            } else if matches!(c, '"' | '\'') {
-                quote = Some(c);
-            } else if c == '>' {
-                return Some(i + 1);
-            }
-        }
-        None
-    }
     // The fragment begins at a class marker *inside* the opening div tag.
     let start = fragment.find('>')? + 1;
+    div_fragment_after_opening(fragment, start)
+}
+
+fn div_fragment_after_opening(fragment: &str, start: usize) -> Option<&str> {
     let mut pos = start;
     let mut depth = 1usize;
     while let Some(i) = fragment[pos..].find('<') {
@@ -506,7 +518,7 @@ mod tests {
         let line = "You have <a href=\"/groups\">1 group</a> in common";
         let start = format!("<div>{line}</div>");
         let padding = "x".repeat(1999 - start.len());
-        let html = format!(r#"profile_group_links class="profile_count_link ellipsis"></a>{start}{padding}Я"#);
+        let html = format!(r#"<div class="profile_group_links"><div class="profile_count_link ellipsis"><a href="/groups">Groups</a>{start}{padding}Я</div></div>"#);
         assert_eq!(super::in_common(&html, "profile_group_links", &["class=\"profile_group\""]), line);
     }
 
@@ -677,6 +689,34 @@ Member since 23 November, 2014."><a href="https://steamcommunity.com/id/x/badges
         assert_eq!(w.workshop[0].items[0].image,"https://example.invalid/item.png");
         let again=super::parse("");
         assert!(again.groups.is_empty() && again.friends.is_empty() && again.workshop.is_empty());
+    }
+
+    #[test]
+    fn sparse_group_summary_does_not_borrow_mutual_friends() {
+        let group_count = r#"<div class="profile_count_link ellipsis"><a href="/groups"><span class="count_link_label">Groups</span></a></div>"#;
+        let friend_count = r#"<div class="profile_count_link ellipsis"><a href="/friends"><span class="count_link_label">Friends</span></a></div>"#;
+        let mutual_friends = r#"You have <a href="/friendscommon/">2 friends</a> in common"#;
+        for group_shell in ["", group_count] {
+            let html = format!(r#"<div class="profile_rightcol"><div class="profile_group_links">{group_shell}</div><div class="profile_count_link_preview_ctn profile_friend_links">{friend_count}<div>{mutual_friends}</div></div></div><div class="profile_leftcol"></div>"#);
+            let page = super::parse(&html);
+            assert!(page.groups_in_common.is_empty(), "borrowed a sibling summary: {}", page.groups_in_common);
+            assert_eq!(page.friends_in_common, mutual_friends);
+        }
+    }
+
+    #[test]
+    fn sparse_friend_summary_does_not_borrow_mutual_groups() {
+        let group_count = r#"<div class="profile_count_link ellipsis"><a href="/groups"><span class="count_link_label">Groups</span></a></div>"#;
+        let friend_count = r#"<div class="profile_count_link ellipsis"><a href="/friends"><span class="count_link_label">Friends</span></a></div>"#;
+        let mutual_groups = r#"You have <a href="/groupscommon/">1 group</a> in common"#;
+        for friend_shell in ["", friend_count] {
+            let html = format!(r#"<div class="profile_rightcol"><div class="profile_friend_links">{friend_shell}</div><div class="profile_count_link_preview_ctn profile_group_links" title="Groups > 0">{group_count}<div>{mutual_groups}</div></div></div><div class="profile_leftcol"></div>"#);
+            let page = super::parse(&html);
+            assert!(page.friends_in_common.is_empty(), "borrowed a sibling summary: {}", page.friends_in_common);
+            assert_eq!(page.groups_in_common, mutual_groups);
+        }
+        let empty = super::parse(r#"<div class="profile_rightcol"><div class="profile_group_links"></div><div class="profile_friend_links"></div></div>"#);
+        assert!(empty.groups_in_common.is_empty() && empty.friends_in_common.is_empty());
     }
 
 }

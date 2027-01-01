@@ -640,6 +640,61 @@ mod tests {
 
 
     #[test]
+    fn effective_per_game_denial_retires_only_its_upload_then_old_link_cannot_rearm_either() {
+        use crate::cloud::CloudIssue::{PermissionChanged, SessionChanged};
+
+        let inbox = Inbox::default();
+        let mut policy = inbox.login(17);
+        let on = inbox.issue(Some(17), true, &[]);
+        assert!(policy.apply(on, true, vec![]));
+        for app in [7, 8] {
+            policy.started(app, true);
+            assert!(policy.finished(app) && policy.can_retry(app));
+        }
+        let denied_upload = policy.permit(7).unwrap();
+        let peer_upload = policy.permit(8).unwrap();
+        let manual = policy.manual_at(on).unwrap();
+
+        // Actor may narrow the enqueued values. Both permits are still
+        // valid after issuing the broad revision and before applying it.
+        let stale = inbox.issue(Some(17), true, &[]);
+        let latest = inbox.issue(Some(17), true, &[]);
+        assert!(denied_upload.valid() && peer_upload.valid());
+        assert!(policy.apply(latest, true, vec![7]));
+        assert!(!policy.apply(stale, true, vec![]));
+        assert!(!policy.enabled(7) && policy.enabled(8));
+        assert!(!denied_upload.valid());
+        assert_eq!(denied_upload.interruption_issue(), PermissionChanged);
+        assert!(policy.permit(7).is_none() && !policy.can_retry(7));
+        assert!(peer_upload.valid() && policy.can_retry(8) && manual.valid());
+
+        policy.disconnect();
+        assert!(!peer_upload.valid() && !manual.valid());
+        assert_eq!(peer_upload.interruption_issue(), SessionChanged);
+        let offline = inbox.issue(Some(17), true, &[7]);
+        assert!(policy.apply(offline, true, vec![7]));
+        let peer_offline = policy.preflight(8).unwrap();
+        assert!(!peer_offline.valid() && policy.preflight(7).is_none());
+        assert!(policy.permit(8).is_none() && policy.manual_at(offline).is_none());
+
+        let queued_on = inbox.issue(Some(17), true, &[]);
+        policy.reconnect();
+        assert!(!policy.apply(queued_on, true, vec![]));
+        let reenabled = inbox.issue(Some(17), true, &[]);
+        assert!(policy.apply(reenabled, true, vec![]));
+        assert!(policy.enabled(7) && policy.enabled(8));
+        assert!(!policy.can_retry(7) && !policy.can_retry(8));
+        assert!(policy.permit(7).is_none() && policy.permit(8).is_none());
+
+        // Only a new confirmed run may send. It cannot revive either old
+        // upload or lend its grant to the other game.
+        policy.started(7, true);
+        assert!(policy.finished(7) && policy.permit(7).unwrap().valid());
+        assert!(!denied_upload.valid() && !peer_upload.valid() && !peer_offline.valid());
+        assert!(policy.can_retry(7) && !policy.can_retry(8));
+    }
+
+    #[test]
     fn unidentified_offline_launch_or_owner_cannot_acquire_a_cloud_permit() {
         let inbox = Inbox::default();
         let anonymous = inbox.login(0);

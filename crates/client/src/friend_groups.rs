@@ -329,4 +329,69 @@ mod tests {
         state.receive(&known(next, 99), 9, 12, true, &members);
         assert!(state.current(9, 12, true).is_none());
     }
+
+    #[test]
+    fn m49d_group_deletion_returns_only_friends_with_no_other_group() {
+        let owner = model::account_to_steam_id(1);
+        let returning = model::account_to_steam_id(2);
+        let shared = model::account_to_steam_id(3);
+        let retained = model::account_to_steam_id(4);
+        let scope = Scope::current(owner, 73, 2, true).unwrap();
+        let roster = HashMap::from([
+            (returning, Relationship::Friend),
+            (shared, Relationship::Friend),
+            (retained, Relationship::Friend),
+        ]);
+        let group = |id, members| FriendGroup {
+            id,
+            name: "同名".into(),
+            members,
+        };
+        let remaining = vec![group(7, vec![shared, retained]), group(11, vec![])];
+        let mut original = remaining.clone();
+        original.insert(0, group(3, vec![returning, shared]));
+        let known = |turn, groups: &[FriendGroup]| {
+            FriendGroupsReceipt::observed(scope, turn, Some(groups.to_vec()))
+        };
+        let mut read = ReadState::default();
+        let project = |state: &ReadState| {
+            let snapshot = state.current(owner, 73, true).unwrap();
+            (
+                snapshot.revision_key(),
+                snapshot.groups().to_vec(),
+                snapshot.classified_members().to_vec(),
+            )
+        };
+
+        read.receive(&FriendGroupsReceipt::bound(scope), owner, 73, true, &roster);
+        read.receive(&known(2, &original), owner, 73, true, &roster);
+        let (before, groups, union) = project(&read);
+        assert_eq!(groups, original);
+        assert_eq!(union, [returning, shared, retained]);
+
+        // A fresh complete table drops category 3, not any of its friends.
+        // The common member is still categorized via category 7, while the
+        // exclusive member remains in the relation roster outside the union.
+        read.receive(&known(4, &remaining), owner, 73, true, &roster);
+        let (deleted, groups, union) = project(&read);
+        assert_ne!(deleted, before);
+        assert_eq!(groups, remaining);
+        assert_eq!(union, [shared, retained]);
+        assert_eq!(roster.get(&returning), Some(&Relationship::Friend));
+
+        read.receive(&known(6, &remaining), owner, 73, true, &roster);
+        assert_eq!(project(&read), (deleted, remaining.clone(), vec![shared, retained]));
+        read.receive(&known(3, &original), owner, 73, true, &roster);
+        assert_eq!(project(&read), (deleted, remaining.clone(), vec![shared, retained]));
+        read.receive(&FriendGroupsReceipt::observed(scope, 5, None), owner, 73, true, &roster);
+        assert_eq!(project(&read), (deleted, remaining, vec![shared, retained]));
+
+        read.receive(&FriendGroupsReceipt::observed(scope, 7, None), owner, 73, true, &roster);
+        assert!(read.current(owner, 73, true).is_none());
+        read.receive(&known(8, &[]), owner, 73, true, &roster);
+        let (empty, groups, union) = project(&read);
+        assert_ne!(empty, deleted);
+        assert!(groups.is_empty());
+        assert!(union.is_empty());
+    }
 }

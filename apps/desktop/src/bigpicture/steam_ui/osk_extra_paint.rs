@@ -3213,4 +3213,108 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m49c_narrow_150_percent_cjk_rail_keeps_complete_focused_ink() {
+        let ctx = egui::Context::default();
+        let mut fonts = FontDefinitions::empty();
+        fonts.font_data.insert(
+            "inter".into(),
+            Arc::new(FontData::from_static(include_bytes!(
+                "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"
+            ))),
+        );
+        fonts.font_data.insert(
+            "cjk".into(),
+            Arc::new(FontData::from_static(include_bytes!(
+                "sort_font_w52/DroidSansFallback-W52.ttf"
+            ))),
+        );
+        fonts.families.insert(FontFamily::Proportional, vec!["inter".into(), "cjk".into()]);
+        ctx.set_fonts(fonts);
+        let words = ["好", "玩", "和好友們同在", "在", "地"];
+        let ordinals = ["1", "2", "3", "4", "5"];
+        let word_index = 2;
+        let scale = 1.5;
+        let text_factor = 1.5;
+        for (width, active, focus, page, wrapped) in [
+            (740.0, 0, CandidateBarFocus::Word(word_index), 11, false),
+            (335.0, 1, CandidateBarFocus::Word(word_index), 11, true),
+            (335.0, word_index, CandidateBarFocus::Previous, 12, true),
+            (740.0, 0, CandidateBarFocus::Word(word_index), 11, false),
+        ] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width + 24.0, 390.0));
+            let bar = Rect::from_min_size(
+                pos2(11.37, 271.25), vec2(width, CANDIDATE_BAR_HEIGHT_CSS * scale),
+            );
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point =
+                Some(1.42);
+            let mut layout = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let p = ui.painter();
+                for word in words {
+                    assert!(p.fonts_mut(|fonts| fonts.has_glyphs(&ime_word_font(scale, text_factor), word)),
+                        "CJK fixture must cover all original candidate glyphs: {word}");
+                }
+                let lay = layout_candidate_bar_measured(p, bar, &words, page, 12, scale, text_factor);
+                paint_candidate_bar(
+                    p, &lay, CandidateBarStatus::Editing { spelling: "hehaoyou", limit: None },
+                    &words, active, Some(focus), page, 12, scale,
+                );
+                layout = Some(lay);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let lay = layout.expect("painted layout");
+            let bounded_ink = |label: &str, cell: Rect| {
+                out.shapes.iter().find_map(|shape| {
+                    let egui::Shape::Text(t) = &shape.shape else { return None };
+                    let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    (shape.clip_rect == cell && t.galley.text() == label && !t.galley.elided
+                        && ink.is_positive() && cell.contains_rect(ink))
+                        .then_some(t.galley.rows.len())
+                }).unwrap_or_else(|| panic!("missing complete {label} ink at width {width}: {cell:?}"))
+            };
+            let filled = |cell: Rect, color: Color32| {
+                out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                    if r.rect == cell && r.fill == color && shape.clip_rect.contains_rect(cell)))
+            };
+            let mut cells = vec![lay.preedit_rect, lay.prev_btn];
+            cells.extend_from_slice(&lay.candidate_rects);
+            cells.extend([lay.next_btn, lay.page_rect]);
+            for (i, cell) in cells.iter().enumerate() {
+                assert!(cell.is_positive() && bar.contains_rect(*cell));
+                assert!(cells[i + 1..].iter().all(|other| !cell.intersect(*other).is_positive()));
+            }
+            assert_eq!(lay.candidate_rects.len(), words.len());
+            assert_eq!(lay.page_rect.right(), bar.right());
+            for (idx, slot) in lay.candidate_rects.iter().copied().enumerate() {
+                let gutter = ime_ordinal_width(scale, text_factor).min(slot.width() * 0.25);
+                let split_x = slot.left() + gutter;
+                let ordinal = Rect::from_min_max(slot.min, pos2(split_x, slot.bottom()));
+                let word_bounds = Rect::from_min_max(pos2(split_x, slot.top()), slot.max);
+                assert_eq!(bounded_ink(ordinals[idx], ordinal), 1);
+                let rows = bounded_ink(words[idx], word_bounds);
+                if idx == word_index {
+                    assert_eq!(rows, if wrapped { 2 } else { 1 });
+                }
+                let color = if focus == CandidateBarFocus::Word(idx) {
+                    Color32::WHITE
+                } else if idx == active {
+                    STEAM_OSK_ACCENT_BLUE
+                } else {
+                    STEAM_OSK_DARK_INK
+                };
+                assert!(filled(slot, color), "candidate highlight at {idx}/{width}");
+            }
+            assert_eq!(bounded_ink("<", lay.prev_btn), 1);
+            assert_eq!(bounded_ink(">", lay.next_btn), 1);
+            assert_eq!(bounded_ink(&format!("{page}/12"), lay.page_rect), 1);
+            if focus == CandidateBarFocus::Previous {
+                assert!(filled(lay.prev_btn, Color32::WHITE));
+                assert!(!filled(lay.next_btn, Color32::WHITE), "disabled next cannot own focus");
+            }
+        }
+    }
+
 }

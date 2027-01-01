@@ -587,6 +587,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_previous_game_dictionary_keeps_status_rendering_scoped() {
+        let cache = RichPresenceCache::default();
+        let language = "english";
+        let dictionary_for = |app, label: &str| {
+            select_dictionary(
+                LocalizationResponse {
+                    appid: app,
+                    token_lists: vec![LanguageTokens {
+                        language: "en-US".into(),
+                        tokens: vec![WireToken {
+                            name: "#status".into(),
+                            value: format!("{label}: %map%"),
+                        }],
+                    }],
+                },
+                app,
+                language,
+            )
+        };
+        let render = |tokens: &Tokens, map: &str| {
+            resolve_rich_presence(
+                "#status",
+                &HashMap::from([("map".into(), map.into())]),
+                tokens,
+            )
+        };
+        let (began_tx, began_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let previous = cache.fetch_with(
+            cache_key(42, language).unwrap(), FETCH_BUDGET, Instant::now, || async {
+                began_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                dictionary_for(42, "Previous")
+            },
+        );
+        let switched = async {
+            began_rx.await.unwrap();
+            let current = cache.fetch_with(
+                cache_key(43, language).unwrap(), FETCH_BUDGET, Instant::now,
+                || async { dictionary_for(43, "Current") },
+            ).await.unwrap();
+            assert_eq!(render(&current, "new room").as_deref(), Some("Current: new room"));
+            release_tx.send(()).unwrap();
+        };
+        let (old, ()) = tokio::join!(previous, switched);
+        let old = old.unwrap();
+        assert_eq!(render(&old, "old room").as_deref(), Some("Previous: old room"));
+
+        // The late dictionary does not replace the current app's same-named token.
+        // Revisiting the previous app may reuse its dictionary, not its old text.
+        for (app, map, expected) in [
+            (43, "after switch", "Current: after switch"),
+            (42, "revisited room", "Previous: revisited room"),
+        ] {
+            let tokens = cache.fetch_with(
+                cache_key(app, language).unwrap(), FETCH_BUDGET, Instant::now,
+                || unexpected_load("already cached app dictionary must not reload"),
+            ).await.unwrap();
+            assert_eq!(render(&tokens, map).as_deref(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
     async fn concurrent_failed_key_coalesces_and_cools_down_without_blocking_another_game() {
         let cache = RichPresenceCache::default();
         let key = cache_key(42, "english").unwrap();

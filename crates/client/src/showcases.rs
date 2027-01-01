@@ -128,8 +128,10 @@ const PUBLISHED_FILE_NOT_FOUND: u32 = 9;
 const PUBLISHED_FILE_ACCESS_DENIED: u32 = net::eresult::ACCESS_DENIED as u32;
 
 fn project_showcase_files(list: &mut [Showcase], details: &[PublishedFileDetails]) {
-    let found: HashMap<u64, &PublishedFileDetails> =
-        details.iter().filter(|f| f.result() == 1).map(|f| (f.publishedfileid(), f)).collect();
+    let mut found: HashMap<u64, Vec<&PublishedFileDetails>> = HashMap::new();
+    for details in details.iter().filter(|f| f.result() == 1) {
+        found.entry(details.publishedfileid()).or_default().push(details);
+    }
     let unavailable: BTreeSet<_> = details
         .iter()
         .filter(|f| matches!(f.result(), PUBLISHED_FILE_NOT_FOUND | PUBLISHED_FILE_ACCESS_DENIED))
@@ -147,11 +149,18 @@ fn project_showcase_files(list: &mut [Showcase], details: &[PublishedFileDetails
                 slot.file = None;
                 continue;
             }
-            if let Some(d) = found.get(&file.id) {
-                file.title = d.title().to_string();
-                file.app_id = d.consumer_appid();
-                let fitted = full.then(|| d.file_url()).filter(|u| u.starts_with("https://")).map(fit_width);
-                file.image = fitted.or_else(|| [d.preview_url(), d.file_url()].into_iter().find(|u| u.starts_with("https://")).map(String::from));
+            if let Some(rows) = found.get(&file.id) {
+                if let Some((first, rest)) = rows.split_first() {
+                    let display = showcase_file_display(first, full);
+                    // Conflicting successful replies are not proof of the
+                    // selected file's display data. Do not pick by reply order.
+                    if rest.iter().all(|d| showcase_file_display(d, full) == display) {
+                        let (title, app_id, image) = display;
+                        file.title = title.to_string();
+                        file.app_id = app_id;
+                        file.image = image.map(|(url, fitted)| if fitted { fit_width(url) } else { url.to_string() });
+                    }
+                }
             }
             // The gallery paints pictures only, unlike Workshop's titled
             // placeholder tiles. Pick the first paintable item as its hero.
@@ -160,6 +169,19 @@ fn project_showcase_files(list: &mut [Showcase], details: &[PublishedFileDetails
             }
         }
     }
+}
+
+fn showcase_file_display(d: &PublishedFileDetails, full: bool) -> (&str, AppId, Option<(&str, bool)>) {
+    let image = if full && d.file_url().starts_with("https://") {
+        // fit_width discards the query string.
+        Some((d.file_url().split('?').next().unwrap_or(d.file_url()), true))
+    } else {
+        [d.preview_url(), d.file_url()]
+            .into_iter()
+            .find(|url| url.starts_with("https://"))
+            .map(|url| (url, false))
+    };
+    (d.title(), d.consumer_appid(), image)
 }
 
 /// A user-content picture resized by Steam to the showcase width, keeping
@@ -367,5 +389,51 @@ mod file_projection_tests {
         assert_eq!(files(&s[0]).iter().map(|f| f.id).collect::<Vec<_>>(), [11, 12]);
         assert_eq!(files(&s[1]).len(), 2);
         assert_eq!(files(&s[2])[0].id, 14);
+    }
+
+    #[test]
+    fn m49d_conflicting_success_details_cannot_select_the_showcase_hero_by_reply_order() {
+        let early = detail(10, 1, "own caption", "https://example.test/own", "https://example.test/own-full");
+        let mut late = detail(10, 1, "different caption", "https://example.test/other", "");
+        late.consumer_appid = Some(730);
+        let valid = detail(20, 1, "valid next", "https://example.test/good-preview", "https://example.test/good-full");
+        let duplicate = valid.clone();
+        let denied = detail(30, 15, "private", "", "");
+        let stale = detail(30, 1, "cached image", "https://example.test/cached", "");
+        for details in [
+            [early.clone(), late.clone(), early.clone(), valid.clone(), denied.clone(), stale.clone(), duplicate.clone()],
+            [late, early.clone(), early, duplicate, valid, stale, denied],
+        ] {
+            let mut rows = [
+                card(kind::ARTWORK, &[0, 10, 10, 30, 20]),
+                card(kind::ARTWORK, &[20, 10]),
+                card(kind::WORKSHOP, &[10, 10, 20]),
+            ];
+            project_showcase_files(&mut rows, &details);
+            assert_eq!(files(&rows[0]).iter().map(|f| f.id).collect::<Vec<_>>(), [20]);
+            assert_eq!(files(&rows[1]).iter().map(|f| f.id).collect::<Vec<_>>(), [20]);
+            assert_eq!(files(&rows[0])[0].image.as_deref(), Some("https://example.test/good-full?imw=800&ima=fit&impolicy=Letterbox&letterbox=false"));
+            let workshop = files(&rows[2]);
+            assert_eq!(workshop.iter().map(|f| f.id).collect::<Vec<_>>(), [10, 20]);
+            assert!(workshop[0].image.is_none());
+            assert!(workshop[0].title.is_empty());
+            assert_eq!(workshop[0].app_id, 0);
+            assert_eq!(workshop[1].title, "valid next");
+            assert_eq!(rows[0].slots[1].notes, "同じ順序 / À suivre");
+            assert_eq!(rows[0].slots[1].app_id, 4242);
+        }
+    }
+
+    #[test]
+    fn m49d_gallery_uses_matching_projected_image_despite_unused_preview_differences() {
+        let a = detail(21, 1, "same", "https://example.test/preview-a", "https://example.test/full?a=1");
+        let b = detail(21, 1, "same", "https://example.test/preview-b", "https://example.test/full?b=1");
+        for details in [[a.clone(), b.clone()], [b, a]] {
+            let mut rows = [card(kind::ARTWORK, &[21]), card(kind::WORKSHOP, &[21])];
+            project_showcase_files(&mut rows, &details);
+            assert_eq!(files(&rows[0])[0].image.as_deref(), Some("https://example.test/full?imw=800&ima=fit&impolicy=Letterbox&letterbox=false"));
+            assert_eq!(files(&rows[0])[0].title, "same");
+            assert!(files(&rows[1])[0].image.is_none());
+        }
     }
 }

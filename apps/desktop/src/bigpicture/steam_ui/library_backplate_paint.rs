@@ -3039,4 +3039,142 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m49c_recent_cover_keeps_backplate_and_resident_uploads_through_rapid_return() {
+        use egui::{RawInput, Shape, ViewportId, load::SizedTexture};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+        let clip = Rect::from_min_max(pos2(12.0, 14.0), pos2(616.0, 448.0));
+        let unit = screen.width() / RECENT_REFERENCE_WIDTH;
+        let card = Rect::from_min_size(pos2(88.3, 100.5), vec2(86.0, 129.0));
+        let a_size = [80, 120];
+        let b_size = [320, 480]; // Large enough for the opaque 2:1 minification path.
+        let a_ink = Color32::from_rgb(173, 65, 29);
+        let b_ink = Color32::from_rgb(32, 104, 184);
+        let load = |name, size, ink| {
+            ctx.load_texture(name, ColorImage::filled(size, ink), egui::TextureOptions::LINEAR)
+        };
+        let mut a = Some(load("m49c-cover-a", a_size, a_ink));
+        let a_id = a.as_ref().unwrap().id();
+        let missing = TextureId::Managed(42_049);
+        let mut b = None;
+        let mut b_id = missing;
+        let mut backplate: Option<(Vec<egui::epaint::Vertex>, Vec<u32>)> = None;
+
+        // Project the host's artwork inputs, not its loader: ready A,
+        // missing/pending B, B arriving on top of resident A, settled B,
+        // immediate A return, then release B and finally A.
+        for frame in 0..7 {
+            if frame == 2 {
+                b = Some(load("m49c-cover-b", b_size, b_ink));
+                b_id = b.as_ref().unwrap().id();
+            }
+            if frame == 5 {
+                drop(b.take());
+            }
+            if frame == 6 {
+                drop(a.take());
+            }
+            let mut input = RawInput { screen_rect: Some(screen), ..Default::default() };
+            input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+            let mut out = ctx.run_ui(input, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                paint_recent_backplate(&p, screen, unit, true);
+                let rest = |p: &Painter, id, [w, h]: [usize; 2]| {
+                    super::super::library_material_paint::paint_resting_portrait(
+                        p, card, SizedTexture::new(id, vec2(w as f32, h as f32)),
+                        p.pixels_per_point(),
+                    )
+                };
+                match frame {
+                    0 | 4 => assert!(try_paint_recent_card_art(&p, card, a_id, a_size, true)),
+                    1 | 5 => {
+                        assert!(!try_paint_recent_card_art(&p, card, b_id, b_size, true));
+                        assert!(rest(&p, a_id, a_size));
+                    }
+                    2 => {
+                        assert!(rest(&p, a_id, a_size));
+                        let mut incoming = p.clone();
+                        incoming.multiply_opacity(0.5);
+                        assert!(rest(&incoming, b_id, b_size));
+                    }
+                    3 => assert!(try_paint_recent_card_art(&p, card, b_id, b_size, true)),
+                    _ => assert!(!try_paint_recent_card_art(&p, card, a_id, a_size, true)),
+                }
+                let receipt = ctx.data(|d| d.get_temp::<FocusedArtBackdrop>(focused_art_backdrop_id(&p)))
+                    .filter(|receipt| receipt.pass == ctx.cumulative_pass_nr())
+                    .map(|receipt| receipt.texture);
+                assert_eq!(receipt, match frame {
+                    0 | 4 => Some(a_id),
+                    3 => Some(b_id),
+                    _ => None,
+                });
+            });
+            textures.with_frame(&mut out, |cache, output| {
+                let expected = match frame {
+                    0 | 4 => vec![(a_id, 16)],
+                    1 | 5 => vec![(a_id, 4)],
+                    2 => vec![(a_id, 4), (b_id, 4)],
+                    3 => vec![(b_id, 16)],
+                    _ => vec![],
+                };
+                let mut art = Vec::new();
+                let mut background_count = 0;
+                let mut shadows = 0;
+                for clipped in &output.shapes {
+                    let Shape::Mesh(mesh) = &clipped.shape else { continue };
+                    if mesh.texture_id == a_id || mesh.texture_id == b_id {
+                        assert_eq!(clipped.clip_rect, clip);
+                        art.push((mesh.texture_id, mesh.vertices.len()));
+                        if frame == 2 {
+                            // The resident layer is opaque; the high-res incoming layer
+                            // must be one translucent quad, not nine source-over draws.
+                            let alpha = mesh.vertices[0].color.a();
+                            assert!(mesh.vertices.iter().all(|v| v.color.a() == alpha));
+                            assert_eq!(alpha == 255, mesh.texture_id == a_id);
+                            assert!(alpha > 0);
+                        }
+                    } else if mesh.vertices.len() == 33 * 33 {
+                        assert_eq!(clipped.clip_rect, clip);
+                        assert_eq!(mesh.calc_bounds(), screen);
+                        assert_ne!(mesh.vertices.first().unwrap().color, mesh.vertices.last().unwrap().color);
+                        assert!(mesh.vertices.iter().all(|v| v.color.a() == 255 && v.color != Color32::BLACK));
+                        if let Some((vertices, indices)) = &backplate {
+                            assert_eq!((&mesh.vertices, &mesh.indices), (vertices, indices),
+                                "changing cover must not replace or repin the body gradient");
+                        } else {
+                            backplate = Some((mesh.vertices.clone(), mesh.indices.clone()));
+                        }
+                        background_count += 1;
+                    } else if mesh.vertices.len() == 144 {
+                        shadows += 1;
+                    }
+                    assert_ne!(mesh.texture_id, missing);
+                }
+                assert_eq!(art, expected);
+                assert_eq!(background_count, 1);
+                assert_eq!(shadows, usize::from(matches!(frame, 0 | 3 | 4)));
+
+                for (id, ink, arrives, releases) in [(a_id, a_ink, 0, 6), (b_id, b_ink, 2, 5)] {
+                    if id == missing { continue; }
+                    assert_eq!(
+                        output.textures_delta.set.get(&id).map_or(0, |sets| sets.len()),
+                        usize::from(frame == arrives),
+                        "resident artwork must not be reuploaded by the painter",
+                    );
+                    assert_eq!(output.textures_delta.free.contains(&id), frame == releases);
+                    assert_eq!(
+                        cache.image(id).map(|image| image.pixels[0]),
+                        (arrives..=releases).contains(&frame).then_some(ink),
+                    );
+                }
+            });
+            if frame >= 5 { assert!(textures.image(b_id).is_none()); }
+            if frame == 6 { assert!(textures.image(a_id).is_none()); }
+        }
+    }
+
 }

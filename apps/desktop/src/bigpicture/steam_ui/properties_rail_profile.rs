@@ -573,4 +573,92 @@ mod tests {
         assert_eq!(compact.single_card_height(44.0), 44.0);
         assert_eq!(compact.detail_card_height(44.0), 44.0);
     }
+    #[test]
+    fn w53_m49c_rail_reflow_keeps_selected_row_and_caption_out_of_content() {
+        use super::super::{
+            GamePropertiesTab, PropertiesRailScroll, complete_row_clip, compute_properties_layout,
+            visible_property_tabs_for_capabilities,
+        };
+        use crate::bigpicture::paint::{MIN_HIT_TARGET_PX, layout_line};
+        use egui::{Color32, FontId, Rect, pos2, vec2};
+
+        // A persistent rail switches layouts while the same customization tab is
+        // selected; DLC and Workshop are before it, so its numeric index changes.
+        let tab = GamePropertiesTab::Customization;
+        for caption in [
+            "Customization • a deliberately long localized caption".repeat(6),
+            "自定义｜故意加长的本地化选项标题".repeat(12),
+        ] {
+            let ctx = egui::Context::default();
+            let mut scroll = PropertiesRailScroll::default();
+            let mut previous = None;
+            for (width, height, scale, capabilities, expected, count) in [
+                (1240.0, 533.0, 1.0, true, OdinWide, 11),
+                (620.0, 366.0, 1.42, false, Existing, 9),
+                (560.0, 322.0, 1.5, false, Existing, 9),
+                (1240.0, 533.0, 1.0, true, OdinWide, 11),
+            ] {
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+                let body = screen.shrink2(vec2(0.0, 40.0 * scale));
+                let raster = compute_properties_layout(body, scale);
+                let tabs = visible_property_tabs_for_capabilities(capabilities, capabilities, false);
+                let anchor = tabs.iter().position(|choice| *choice == tab).expect("retained tab");
+                assert_eq!(tabs.len(), count);
+                assert_eq!(anchor, count - 1);
+                assert_eq!(tabs[anchor].id(), tab.id());
+                if let Some((old_index, old_count)) = previous {
+                    assert_eq!(old_index == anchor, old_count == count);
+                }
+                previous = Some((anchor, count));
+
+                let profile = RailProfile::for_view(screen.size().into(), body.size().into(),
+                    scale, 1.0, Some(false));
+                assert_eq!(profile, expected);
+                let rows_top = raster.nav_rect.top() + 52.0 * scale;
+                let bottom = profile.rows_bottom(rows_top, raster.nav_rect.bottom(),
+                    scale, MIN_HIT_TARGET_PX);
+                let rows = Rect::from_min_max(pos2(raster.nav_rect.left(), rows_top),
+                    pos2(raster.nav_rect.right(), bottom));
+                let pitch = profile.row_height(rows.height(), count, scale, MIN_HIT_TARGET_PX);
+                let offset = scroll.update(anchor, count, pitch, rows.height(), 0.0);
+                let row = |index: usize| Rect::from_min_size(
+                    pos2(rows.left(), rows_top + (index as f32 * pitch - offset)),
+                    vec2(rows.width(), pitch),
+                );
+                let selected = row(anchor);
+                let other = row(anchor - 1);
+                assert!(offset > 0.0 && pitch >= MIN_HIT_TARGET_PX);
+                assert!(complete_row_clip(selected, rows));
+                assert!(selected.top() >= rows_top && selected.right() <= raster.content_rect.left());
+                assert!((selected.top() - other.bottom()).abs() < 0.001);
+                let clipped = Rect::from_min_max(rows.min, pos2(rows.right(), selected.bottom() - 2.0));
+                assert!(!complete_row_clip(selected, clipped), "partial label row is not a hit target");
+
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let pad_x = ((if expected == OdinWide { 31.0 } else { 26.0 }) * scale)
+                        .min(raster.nav_rect.width() * 0.25);
+                    let (leading, em) = profile.label(true, scale, pad_x);
+                    let leading = leading.min(selected.width() * 0.25);
+                    let available = (selected.width() - leading - pad_x).max(1.0);
+                    let painter = ui.painter().with_clip_rect(rows);
+                    let galley = layout_line(&painter, &caption, FontId::proportional(16.0 * scale * em),
+                        Color32::WHITE, available);
+                    assert!(galley.elided && galley.rows.len() == 1 && galley.size().x > 0.0);
+                    let text = Rect::from_min_size(
+                        pos2(selected.left() + leading, selected.center().y - galley.size().y / 2.0),
+                        galley.size(),
+                    );
+                    assert!(selected.contains_rect(text));
+                    assert!(text.right() <= raster.content_rect.left() - pad_x + 0.001);
+                    painter.galley(text.min - galley.rect.min.to_vec2(), galley, Color32::WHITE);
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(t) if t.galley.elided && t.galley.text() == caption
+                        && shape.clip_rect == rows)));
+            }
+        }
+    }
+
 }

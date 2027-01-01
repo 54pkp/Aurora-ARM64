@@ -1667,7 +1667,14 @@ impl AsyncSaveStatus {
     {
         if !permit.valid() { return Err("Recording publication authorization revoked"); }
         if self.replay_interval_pending(scope, ticket) { return Err(REPLAY_SEGMENT_REQUESTED); }
-        if self.in_flight >= 2 { return Err("Replay save is busy"); }
+        // A cancelled receipt may be queued before its original worker exits.
+        // Keep counting that worker, but not a delivered/undelivered receipt
+        // whose worker has already finished.
+        let cancelling = self.cancel_exits.values()
+            .filter(|worker| !worker.worker_exited()).count();
+        if self.in_flight.saturating_add(cancelling) >= 2 {
+            return Err("Replay save is busy");
+        }
         Ok(())
     }
 
@@ -7555,6 +7562,82 @@ fn w52_save_job_claim_and_real_storage_failure_never_become_cancelled() {
         );
         assert_eq!(state.lock().unwrap().completed[&job_id].result, Err(reason));
     }
+}
+
+
+#[test]
+fn m49c_cancelled_replay_counts_until_worker_exit_not_receipt_delivery() {
+    use std::sync::mpsc;
+    let scope = RecordingScope {
+        account: 1, app_id: 2, session: 3, output: "synthetic".into(),
+    };
+    let ring = Arc::new(ReplayLedger::new(PathBuf::from("memory-only"), "fixture".into()));
+    let make_read = |end| Arc::new(ReplayReadTicket {
+        source: Arc::downgrade(&ring), begin: 0, end,
+        pending_audio_generation: None, deadline: OnceLock::new(), seal: Mutex::new(None),
+    });
+    let first = PublicationPermit::new().for_managed_save();
+    let second = PublicationPermit::new().for_managed_save();
+    let third = PublicationPermit::new().for_managed_save();
+    let worker = first.4.as_ref().unwrap();
+    let (release, wait) = mpsc::channel::<()>();
+    worker.attach_worker(std::thread::spawn(move || { let _ = wait.recv(); }));
+    let read = make_read(6_000);
+    let mut status = AsyncSaveStatus::default();
+    for (job, read, permit) in [(11, make_read(5_000), first.clone()), (12, read.clone(), second.clone())] {
+        assert_eq!(status.check_replay_admission(&scope, &read, &permit), Ok(()));
+        status.in_flight += 1;
+        status.scoped_pending.insert(job, scope.clone());
+        status.replay_reads.insert(job, read);
+        status.save_permits.insert(job, permit);
+    }
+    let status = Mutex::new(status);
+    let third_read = make_read(7_000);
+    let target = PathBuf::from("synthetic-proposed.mp4");
+    let finish = |id, result, duration| record_scoped_save_receipt(
+        &status, id, Some(scope.app_id), Some(target.clone()), Some(scope.clone()),
+        result, duration, None,
+    );
+    assert!(first.try_cancel_save_job());
+    assert!(!first.try_cancel_save_job());
+    assert!(first.publish::<()>(|| panic!("cancelled publication")).is_err());
+    finish(11, Err("native worker closed"), None);
+    {
+        let status = status.lock().unwrap();
+        assert_eq!(status.in_flight, 1);
+        assert_eq!(status.completed[&11].result, Err(USER_CANCELLED));
+        assert!(status.last_completed_clip.is_none());
+        assert!(!status.delivery_ready(11));
+        assert_eq!(status.check_replay_admission(&scope, &read, &third), Err(REPLAY_SEGMENT_REQUESTED));
+        let admission = status.check_replay_admission(&scope, &third_read, &third);
+        assert_eq!(admission, Err("Replay save is busy"), "queued cancellation is not worker exit");
+    }
+
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !worker.worker_exited() {
+        assert!(Instant::now() < deadline, "synthetic worker did not return");
+        std::thread::yield_now();
+    }
+    {
+        let status = status.lock().unwrap();
+        assert!(status.delivery_ready(11));
+        assert_eq!(status.pending_delivery.len(), 1);
+        assert_eq!(status.check_replay_admission(&scope, &third_read, &third), Ok(()),
+            "undelivered receipt alone must not consume capacity");
+        assert_eq!(status.check_replay_admission(&scope, &read, &third), Err(REPLAY_SEGMENT_REQUESTED));
+    }
+    assert_eq!(second.publish(|| Ok(())), Ok(()));
+    finish(12, Ok(Some(target.clone())), Some(6_000));
+    finish(11, Ok(Some(target.clone())), Some(30_000)); // stale duplicate can't replace cancellation
+    let status = status.lock().unwrap();
+    assert_eq!(status.completed[&11].result, Err(USER_CANCELLED));
+    assert_eq!(status.completed[&11].duration_ms, None);
+    assert_eq!(status.completed[&12].result, Ok(target));
+    assert_eq!(status.completed[&12].duration_ms, Some(6_000));
+    assert_eq!(status.pending_delivery.iter().map(|receipt| receipt.job_id).collect::<Vec<_>>(), [11, 12]);
+    assert!(status.scoped_pending.is_empty() && status.save_permits.is_empty() && status.replay_reads.is_empty());
+    assert_eq!(status.in_flight, 0);
 }
 
 #[cfg(target_os="linux")]

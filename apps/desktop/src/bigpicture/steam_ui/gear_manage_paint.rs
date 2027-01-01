@@ -62,11 +62,14 @@ impl FlatGearRows {
         let (row_h, gap) = metrics;
         let extent = row_h * total.0 as f32 + gap * total.1 as f32;
         let max_scroll = (extent - (bottom - top).max(0.0)).max(0.0);
-        let fitted = if !whole_viewport || bottom <= top {
+        let fitted = if bottom <= top {
             None
         } else if scroll > 0.0 && scroll == max_scroll && top + extent != bottom {
+            // Fit the nominal tail even if an ancestor clips the other end
+            // of the aperture. The host still checks the actual body clip,
+            // so a real crop of this row does not become actionable.
             Some(total)
-        } else if scroll == 0.0 {
+        } else if whole_viewport && scroll == 0.0 {
             side_core.or_else(|| (top + extent == bottom).then_some(total))
         } else {
             None
@@ -550,5 +553,93 @@ fn m46l_gear_caption_and_passive_chevron_keep_raster_ink_inside_reserved_cells()
             assert!(title.is_none(), "fully offscreen caption has no text shape");
             assert!(!label_clip.contains_rect(lane), "scroll/host clipping was not widened");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m49c_gear_tail_fit_survives_top_only_host_clip_but_not_a_real_bottom_crop() {
+    use super::game_menu_row_paint::{GearRowTone, paint_gear_row_face};
+
+    // Compact window, fractional scale, three core rows followed by more
+    // actions. The final Back row fits at the nominal end of the aperture.
+    let s = 0.94_f32;
+    let bounds = Rect::from_min_max(pos2(0.0, 40.0 * s), pos2(1000.0, 450.0));
+    let metrics = SideMetrics { width: 280.0 * s, row_h: 48.0 * s,
+        margin: 16.0 * s, center_bias: 3.0 * s };
+    let row_h = metrics.row_h;
+    let gap = 2.0 * s;
+    let parent_h = 7.0 * row_h + 2.0 * gap;
+    let parent = Rect::from_min_size(pos2(bounds.center().x - metrics.width * 0.5, 86.820_01),
+        vec2(metrics.width, parent_h));
+    let (_, child) = side_panels(bounds, parent, metrics, 3.0 * row_h, 3.0 * row_h + gap)
+        .expect("compact split still fits");
+    let extent = 9.0 * row_h + 3.0 * gap;
+    let max_scroll = extent - child.height();
+    assert!((child.top() - max_scroll) + extent > child.bottom(),
+        "fixture must distinguish an exact anchored edge from a f32 overshoot");
+    let tail = |clip, scroll| {
+        let edges = FlatGearRows::new((child.top(), child.bottom()), clip == child,
+            scroll, (row_h, gap), (9, 3), Some((3, 1)));
+        Rect::from_min_max(pos2(child.left(), edges.edge(8, 3)),
+            pos2(child.right(), edges.edge(9, 3)))
+    };
+    let top_clipped = Rect::from_min_max(child.min + vec2(0.0, 2.0), child.max);
+    let bottom_clipped = Rect::from_min_max(child.min,
+        pos2(child.right(), child.bottom().next_down()));
+    let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
+
+    for (clip, scroll, full_row) in [
+        (child, max_scroll, true),
+        (top_clipped, max_scroll, true),
+        (bottom_clipped, max_scroll, false),
+        (top_clipped, max_scroll - 1.0, false),
+    ] {
+        let row = tail(clip, scroll);
+        let visible = row.intersect(clip);
+        let mut hit_rect = Rect::NOTHING;
+        let mut clicked = false;
+        let mut render = |events| {
+            let mut raw = egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.set_clip_rect(clip);
+                let response = ui.interact(visible, ui.scope_id().with("gear-tail"), egui::Sense::click());
+                hit_rect = response.interact_rect;
+                clicked = response.clicked();
+                let p = ui.painter();
+                let ink = paint_gear_row_face(p, row, GearRowTone::Normal, true, 0.0);
+                let cell = row.shrink2(vec2(14.0 * s, 0.0));
+                paint_bounded_label(p, cell, Align2::LEFT_CENTER, "Back",
+                    w::font(SpTypography::FIELD_LABEL * s), ink);
+            });
+            textures.finish(&mut out);
+            out.shapes
+        };
+        let pos = visible.center();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        render(vec![egui::Event::PointerMoved(pos)]);
+        render(vec![pointer(true)]);
+        let shapes = render(vec![pointer(false)]);
+        // egui reports the physical click even on the visible portion of a
+        // cropped row. The real host adds the strict witness below.
+        assert!(clicked);
+        assert_eq!(hit_rect, visible);
+        // The host uses the full row, not its intersected hit rectangle, for
+        // the strict input witness. A real bottom crop must still fail it.
+        assert_eq!(clip.contains_rect(row), full_row, "row {row:?}, clip {clip:?}");
+        if full_row {
+            assert_eq!(row.bottom(), child.bottom());
+        } else {
+            assert!(hit_rect.bottom() < row.bottom());
+        }
+        assert!(shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => text.galley.text() == "Back"
+                && clip.contains_rect(shape.clip_rect),
+            _ => false,
+        }));
     }
 }

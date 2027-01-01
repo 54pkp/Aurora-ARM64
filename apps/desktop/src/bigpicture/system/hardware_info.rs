@@ -190,6 +190,42 @@ pub(crate) struct OdinSystemSummary {
     pub update_channel: UpdateChannel,
 }
 
+/// Read one display value, not shell syntax. In particular do not allow a
+/// malformed quoted field to replace a valid earlier identity or fallback.
+#[cfg(any(test, target_os = "linux"))]
+fn os_release_display_value(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let mut value = String::with_capacity(raw.len());
+    if let Some(body) = raw.strip_prefix('"') {
+        let mut chars = body.chars();
+        loop {
+            match chars.next()? {
+                '"' if chars.as_str().is_empty() => break,
+                '"' => return None,
+                '\\' => {
+                    let escaped = chars.next()?;
+                    if !matches!(escaped, '"' | '\\' | '$' | '\x60') {
+                        value.push('\\');
+                    }
+                    value.push(escaped);
+                }
+                ch => value.push(ch),
+            }
+        }
+    } else if let Some(body) = raw.strip_prefix('\'') {
+        let body = body.strip_suffix('\'')?;
+        if body.contains('\'') {
+            return None;
+        }
+        value.push_str(body);
+    } else {
+        value.push_str(raw);
+    }
+
+    let trimmed = value.trim();
+    (!trimmed.is_empty() && !trimmed.chars().any(char::is_control)).then(|| trimmed.to_owned())
+}
+
 impl OdinSystemSummary {
     /// Parse `os_name` and `os_version` from `/etc/os-release` text.
     #[cfg(any(test, target_os = "linux"))]
@@ -207,16 +243,15 @@ impl OdinSystemSummary {
             let Some((key, raw_val)) = trimmed.split_once('=') else {
                 continue;
             };
-            let val = raw_val.trim().trim_matches('"').trim_matches('\'').trim();
-            if val.is_empty() || val.chars().any(char::is_control) {
-                continue;
-            }
-            match key.trim() {
-                "NAME" => name = Some(val.to_owned()),
-                "PRETTY_NAME" => pretty_name = Some(val.to_owned()),
-                "VERSION_ID" => version_id = Some(val.to_owned()),
-                "VERSION" => version = Some(val.to_owned()),
-                _ => {}
+            let slot = match key.trim() {
+                "NAME" => &mut name,
+                "PRETTY_NAME" => &mut pretty_name,
+                "VERSION_ID" => &mut version_id,
+                "VERSION" => &mut version,
+                _ => continue,
+            };
+            if let Some(value) = os_release_display_value(raw_val) {
+                *slot = Some(value);
             }
         }
 
@@ -1362,4 +1397,40 @@ POWER_SUPPLY_TEMP=345
             assert!(npu.is_read_only() && !npu.writable());
         }
     }
+
+    #[test]
+    fn m49c_os_identity_displays_escaped_names_without_corrupting_boot_readback() {
+        let mut system = OdinSystemSummary::default();
+        system.read_os_release_identity(concat!(
+            "NAME=\"Aurora \\\"Lab\\\" \\\\ Edition\"\n",
+            "VERSION_ID=\"52.7\"\n",
+        ));
+        assert_eq!(system.os_identity_details(Some("52.7 · image.2")),
+            ("Aurora \"Lab\" \\ Edition 52.7 · image.2".into(), None));
+        assert_eq!(system.os_identity_details(Some("52.70 · image.3")),
+            ("Aurora \"Lab\" \\ Edition 52.7".into(), Some("52.70 · image.3")));
+        for locale in [DisplayLocale::En, DisplayLocale::ZhCn, DisplayLocale::Fr] {
+            assert_eq!(system.format_rows(locale)[0].1, "Aurora \"Lab\" \\ Edition 52.7");
+        }
+
+        system.read_os_release_identity(concat!(
+            "NAME=\"broken\n",
+            "PRETTY_NAME='Aurora 52 LTS'\n",
+            "VERSION_ID=52\n",
+            "VERSION_ID=\"unfinished\\\"\n",
+        ));
+        assert_eq!(system.os_version, "52");
+        assert_eq!(system.os_identity_details(Some("52 · image.1")),
+            ("Aurora 52 LTS".into(), Some("52 · image.1")));
+        system.read_os_release_identity(concat!(
+            "NAME=\"\u{0007}\"\n",
+            "PRETTY_NAME='broken\"\n",
+            "VERSION_ID=\"\"\n",
+        ));
+        assert_eq!(system.os_identity_details(None), (String::new(), None));
+        for locale in [DisplayLocale::En, DisplayLocale::ZhCn, DisplayLocale::Fr] {
+            assert_eq!(system.format_rows(locale)[0].1, label_for!(locale.lang(), t!("Unknown")));
+        }
+    }
+
 }

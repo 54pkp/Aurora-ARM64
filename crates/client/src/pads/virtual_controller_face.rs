@@ -120,4 +120,31 @@ mod tests {
         std::fs::write(&path, vec![b' '; MAX_BYTES + 1]).unwrap();
         assert_eq!(load_saved_face_layout_from_path(&path, 42), None);
     }
+    #[test]
+    fn w53_m49d_target_switch_preserves_explicit_face_labels_across_recovery() {
+        use super::super::emulation::FaceButton::{East, North, South, West};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILENAME);
+        let before = r#"{"schema_version":1,"global_face_layout":"NintendoABXY","games":{"101":{"target":"xbox_360","face_layout":"XboxABXY"},"202":{"target":"deck"}}}"#;
+        let after = r#"{"schema_version":1,"global_face_layout":"NintendoABXY","games":{"101":{"target":"deck","face_layout":"XboxABXY"},"202":{"target":"xbox_360"}}}"#;
+        let physical = [South, East, West, North];
+
+        std::fs::write(&path, before).unwrap();
+        let explicit = load_saved_face_layout_from_path(&path, 101).unwrap();
+        let inherited = load_saved_face_layout_from_path(&path, 202).unwrap();
+        assert_eq!(physical.map(|button| explicit.remap_face(button)), physical);
+        assert_eq!(physical.map(|button| inherited.remap_face(button)), [East, South, North, West]);
+
+        // Unreadable transient content must not look like either layout.
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert_eq!(load_saved_face_layout_from_path(&path, 101), None);
+        assert_eq!(load_saved_face_layout_from_path(&path, 202), None);
+
+        std::fs::write(&path, after).unwrap();
+        assert_eq!(load_saved_face_layout_from_path(&path, 101), Some(explicit));
+        assert_eq!(load_saved_face_layout_from_path(&path, 202), Some(inherited));
+        let physical_mask = 0x1000 | 0x4000 | 0x0400 | 0x0001;
+        assert_eq!(explicit.remap_xinput_mask(physical_mask), physical_mask);
+        assert_eq!(inherited.remap_xinput_mask(physical_mask), 0x2000 | 0x8000 | 0x0400 | 0x0001);
+    }
 }

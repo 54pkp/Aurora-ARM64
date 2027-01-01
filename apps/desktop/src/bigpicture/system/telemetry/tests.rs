@@ -1013,3 +1013,96 @@ fn m46n_cpu_baseline_recovers_without_recounting_invalid_or_guest_ticks() {
         assert_eq!(load.at(stamp.started, 7), (expected, None));
     }
 }
+
+#[test]
+fn m49c_live_projection_retires_reset_gap_and_pre_wake_samples_together() {
+    let base = Instant::now();
+    let stamp = |ms, wake_epoch| HostReadStamp { started: base + Duration::from_millis(ms), wake_epoch };
+    let mut load = HostLoad::default();
+    let start = stamp(0, 7);
+    let live = stamp(16, 7);
+    load.update(start, cpu_ticks("cpu 100 0 0 100 0 0 0 0"), gpu_load("70 %"));
+    load.update(live, cpu_ticks("cpu 101 0 0 101 0 0 0 0"), gpu_load("75 %"));
+    let hot = HostTemperatureSample { stamp: live, celsius: (Some(60.0), Some(72.0)) };
+    let mut thermal = Some(hot);
+    assert_eq!(load.at(live.started, 7), (Some(50.0), Some(75.0)));
+    assert_eq!(thermal.unwrap().for_hud(live.started, 7, true), hot.celsius);
+    let frames = |times: &[u64]| SystemStatus::joined_interval_stats(times);
+    assert_eq!(frames(&[1, 16_000_001, 32_000_001]).unwrap().p95_ms, Some(16.0));
+
+    // A real counter reset after a valid sample cannot underflow into a new
+    // utilization, while a new measured 0% GPU value is not a missing value.
+    let reset = stamp(32, 7);
+    assert!(reset.can_publish(load.last, reset.started, 7, HOST_LOAD_MAX_AGE));
+    load.update(reset, cpu_ticks("cpu 0 0 0 0 0 0 0 0"), gpu_load("0 %"));
+    assert_eq!(load.at(reset.started, 7), (None, Some(0.0)));
+    for broken in [
+        &[16_000_001, 32_000_001, 1, 16_000_001][..],
+        &[1, 16_000_001, 16_000_001][..],
+        &[1, 16_000_001, 10_016_000_002][..],
+        &[][..],
+    ] {
+        assert!(frames(broken).is_none(), "a reset, duplicate, gap or empty frame window is not current");
+    }
+
+    // Suspend is not required to advance the monotonic clock. It must still
+    // retire independently fresh CPU/GPU and temperature receipts.
+    let wake = stamp(32, 8);
+    assert_eq!(wake.started, reset.started);
+    assert_eq!(load.at(wake.started, 8), (None, None));
+    assert_eq!(thermal.unwrap().for_hud(wake.started, 8, true), (None, None));
+    assert!(!reset.can_publish(load.last, wake.started, 8, HOST_LOAD_MAX_AGE));
+    assert!(!reset.can_publish(thermal.map(|last| last.stamp), wake.started, 8, HOST_TEMPERATURE_MAX_AGE));
+
+    assert!(wake.can_publish(load.last, wake.started, 8, HOST_LOAD_MAX_AGE));
+    assert!(wake.can_publish(thermal.map(|last| last.stamp), wake.started, 8, HOST_TEMPERATURE_MAX_AGE));
+    load.update(wake, None, None);
+    thermal = Some(HostTemperatureSample { stamp: wake, celsius: (None, None) });
+    assert_eq!(load.at(wake.started, 8), (None, None));
+    assert_eq!(thermal.unwrap().for_hud(wake.started, 8, true), (None, None));
+    assert!(!wake.can_publish(load.last, wake.started, 8, HOST_LOAD_MAX_AGE));
+
+    let first = stamp(48, 8);
+    load.update(first, cpu_ticks("cpu 1 0 0 0 0 0 0 0"), None);
+    assert_eq!(load.at(first.started, 8), (None, None));
+    let next = stamp(64, 8);
+    load.update(next, cpu_ticks("cpu 1 0 0 1 0 0 0 0"), Some(0.0));
+    assert_eq!(load.at(next.started, 8), (Some(0.0), Some(0.0)));
+    assert!(!wake.can_publish(load.last, next.started, 8, HOST_LOAD_MAX_AGE));
+    let cool = HostTemperatureSample { stamp: next, celsius: (None, Some(64.0)) };
+    assert!(next.can_publish(thermal.map(|last| last.stamp), next.started, 8, HOST_TEMPERATURE_MAX_AGE));
+    assert_eq!(cool.for_hud(next.started, 8, true), (None, Some(64.0)));
+    assert_eq!(cool.for_hud(next.started, 8, false), (None, None));
+    let expired = next.started + HOST_LOAD_MAX_AGE.max(HOST_TEMPERATURE_MAX_AGE) + Duration::from_nanos(1);
+    assert_eq!(load.at(expired, 8), (None, None));
+    assert_eq!(cool.for_hud(expired, 8, true), (None, None));
+    assert_eq!(frames(&[1, 16_000_001, 33_000_001]).unwrap().max_ms, Some(17.0));
+}
+
+#[test]
+fn m49c_busy_worker_does_not_wait_on_the_hud_cache_path() {
+    // Do not change global samples. The caller must return missing readouts
+    // before the other thread can release the actual worker cache locks.
+    let loads = HOST_LOAD.lock().unwrap_or_else(|e| e.into_inner());
+    let temperatures = HOST_TEMPERATURES.lock().unwrap_or_else(|e| e.into_inner());
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    let caller = std::thread::spawn(move || {
+        ready_tx.send(()).unwrap();
+        let usage = SystemStatus::cached_host_load();
+        let temp = SystemStatus::cached_host_temperatures(Instant::now(), true);
+        let _ = read_tx.send((usage, temp));
+    });
+    let result = if ready_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+        read_rx.recv_timeout(Duration::from_secs(5))
+    } else {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    };
+    drop(ready_rx);
+    // Cleanly release and join even when the guard against blocking regresses.
+    drop(temperatures);
+    drop(loads);
+    let _ = caller.join();
+    assert_eq!(result, Ok(((None, None), (None, None))),
+        "HUD cache reads must return before the worker releases either lock");
+}

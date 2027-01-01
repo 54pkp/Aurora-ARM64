@@ -183,15 +183,13 @@ pub(super) fn paint_tab_bar_in_viewport(
     if !primitives::rect_is_finite(rect) || !rect.is_positive() || tabs.is_empty() {
         return;
     }
-    let painter_clip = rect.intersect(p.clip_rect());
-    if !painter_clip.is_positive() {
-        return;
-    }
-    // The viewport clips ink and pointer hits, not the logical D-pad lanes.
-    // Keep registering when a scroller masks the whole band, but emit no ink.
-    let clipped = painter_clip.intersect(viewport);
+    // Both the parent painter and the viewport clip ink and pointer hits,
+    // not the logical D-pad lanes. Register the same geometry even when a
+    // scroller masks the whole band, without emitting ink.
+    let clipped = rect.intersect(p.clip_rect()).intersect(viewport);
     let visible = clipped.is_positive();
-    let p = &p.with_clip_rect(if visible { clipped } else { painter_clip });
+    let clipped_painter = p.with_clip_rect(clipped);
+    let p = if visible { &clipped_painter } else { p };
     let s = primitives::sanitize_scale(scale);
     let library = style == SpTabStyle::Library;
     let standard_h = (32.0 * s).min(rect.height());
@@ -1143,6 +1141,109 @@ mod w37_tab_band_tests {
             assert!(hit.contains_rect(label_clip) && hit.contains_rect(count_clip));
             assert!(label_clip.left() <= label_x && label_x < label_clip.right());
             assert!(label_clip.right() < count_x && count_x < count_clip.right());
+        }
+    }
+
+
+    #[test]
+    fn m49c_parent_clip_cannot_drop_compact_tabs_from_the_logical_band() {
+        let labels = [
+            "Installed games",
+            "A long translated tab title",
+            "Collections",
+            "Non-Steam",
+            "Soundtracks",
+            "Activity",
+            "Community content",
+            "Recently played",
+        ];
+        let tabs = labels.map(|label| SpTabItem {
+            id: Id::new(label),
+            label,
+            count: Some(12345),
+            unread_dot: label == "Activity",
+        });
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0));
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let band = Rect::from_min_size(pos2(100.0, 100.0), vec2(288.0, 60.0 * scale));
+            let no_overlap = band.translate(vec2(0.0, band.height()));
+            let left_crop = Rect::from_min_max(band.min + vec2(37.0, 0.0), band.max);
+            let right_crop = Rect::from_min_max(band.min, band.max - vec2(37.0, 0.0));
+            let mut original_lanes = None;
+
+            // Replay the caller's committed indexes as it steps in both directions.
+            // The painter consumes these indexes; it does not dispatch LB/RB.
+            for (active, focus, parent_clip, viewport) in [
+                (0, 1, screen, band),
+                (1, 2, screen, left_crop),
+                (2, 3, right_crop, screen),
+                (3, 4, screen, no_overlap),
+                (4, 5, no_overlap, screen),
+                (3, 2, no_overlap, band),
+                (2, 1, screen, right_crop),
+                (1, 0, screen, band),
+            ] {
+                let clip = band.intersect(parent_clip).intersect(viewport);
+                let mut lanes = Vec::new();
+                let mut output = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        let parent = ui.painter().with_clip_rect(parent_clip);
+                        paint_tab_bar_in_viewport(
+                            &parent, band, viewport, &tabs, active, GlyphFamily::SteamDeck,
+                            scale, None, SpTabStyle::Standard, false, [SteamGlyph::Lb, SteamGlyph::Rb],
+                            |idx, lane, pointer_clip| {
+                                assert_eq!(pointer_clip, clip);
+                                assert_eq!(idx, lanes.len());
+                                lanes.push(lane);
+                                TabState { focused: idx == focus, glow: 0.0 }
+                            },
+                        );
+                    },
+                );
+                crate::test_textures::finish_frame(&ctx, &mut output);
+                assert_eq!(lanes.len(), tabs.len(), "lost logical lanes at {scale}: {parent_clip:?}, {viewport:?}");
+                for (idx, lane) in lanes.iter().enumerate() {
+                    assert!(lane.is_positive() && band.contains_rect(*lane));
+                    assert!(lane.height() >= paint::MIN_HIT_TARGET_PX);
+                    if idx > 0 {
+                        assert!(lanes[idx - 1].right() <= lane.left());
+                    }
+                    if !clip.is_positive() {
+                        assert!(!lane.intersect(clip).is_positive(), "hidden tabs cannot take pointer input");
+                    }
+                }
+                assert_eq!(lanes.first().unwrap().left(), band.left());
+                assert_eq!(lanes.last().unwrap().right(), band.right());
+                if let Some(previous) = &original_lanes {
+                    assert_eq!(&lanes, previous, "viewport or selection shifted hit lanes");
+                } else {
+                    original_lanes = Some(lanes.clone());
+                }
+
+                let plates: Vec<_> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(shape)
+                        if shape.fill == SpPalette::SURFACE_TRANSLUCENT_15
+                            || shape.fill == SpPalette::FOCUS_BG =>
+                    {
+                        Some((shape.rect, shape.fill, clipped.clip_rect))
+                    }
+                    _ => None,
+                }).collect();
+                if clip.is_positive() {
+                    assert_eq!(plates.len(), 2);
+                    for (index, color) in [(active, SpPalette::SURFACE_TRANSLUCENT_15), (focus, SpPalette::FOCUS_BG)] {
+                        let &(plate, _, plate_clip) = plates.iter().find(|(_, fill, _)| *fill == color).unwrap();
+                        assert_eq!(plate.left(), lanes[index].left());
+                        assert_eq!(plate.right(), lanes[index].right());
+                        assert_eq!(plate_clip, clip);
+                    }
+                } else {
+                    assert!(plates.is_empty(), "hidden tabs cannot emit a plate");
+                    assert!(output.shapes.is_empty(), "hidden tabs cannot emit ink");
+                }
+            }
         }
     }
 

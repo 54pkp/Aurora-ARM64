@@ -2164,6 +2164,87 @@ mod tests {
         assert!(live.is_closed());
     }
 
+
+    #[tokio::test]
+    async fn retiring_overlay_discards_ready_old_input_before_loading_other_game() {
+        use std::future::{Future, poll_fn};
+        use std::pin::pin;
+        use std::task::Poll;
+        use tokio::io::AsyncWriteExt;
+
+        async fn transmit(peer: &mut tokio::io::DuplexStream, msg: FromGame) {
+            let body = msg.encode();
+            peer.write_u32_le(body.len() as u32).await.unwrap();
+            peer.write_all(&body).await.unwrap();
+        }
+
+        let old_app = 4_900_031;
+        let next_app = 4_900_032;
+        let pid = 73; // PID is deliberately reused across independent leases.
+        let hello = |token: &str| FromGame::Hello {
+            token: token.into(),
+            pid,
+            width: 16,
+            height: 16,
+        };
+        let (old_owner, old_lease) = tokio::sync::watch::channel(());
+        let (mut old_client, old_server) = tokio::io::duplex(1024);
+        let mut old = pin!(serve(old_server, Arc::new(move |token| {
+            (token == "retiring-overlay-fixture").then(|| (old_app, old_lease.clone()))
+        })));
+        transmit(&mut old_client, hello("retiring-overlay-fixture")).await;
+        poll_fn(|cx| {
+            assert!(old.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        let previous = take_for(old_app).pop().expect("valid retiring connection");
+        assert!(!previous.is_closed());
+
+        // Park the old reader with an open edge and an FPS update both ready.
+        // Retire its launch before that reader is polled again.
+        transmit(&mut old_client, FromGame::Opened(true)).await;
+        transmit(&mut old_client, FromGame::Fps(99)).await;
+        drop(old_owner);
+        assert!(previous.is_closed());
+        assert!(!previous.send(&ToGame::SetOpen(true)));
+
+        let (next_owner, next_lease) = tokio::sync::watch::channel(());
+        let (mut next_client, next_server) = tokio::io::duplex(1024);
+        let mut next = pin!(serve(next_server, Arc::new(move |token| {
+            (token == "next-overlay-fixture").then(|| (next_app, next_lease.clone()))
+        })));
+        transmit(&mut next_client, hello("next-overlay-fixture")).await;
+        transmit(&mut next_client, FromGame::Opened(false)).await;
+        transmit(&mut next_client, FromGame::Fps(42)).await;
+        poll_fn(|cx| {
+            assert!(next.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+
+        old.await;
+        assert!(matches!(
+            previous.from_game.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        let active = take_for(next_app).pop().expect("other game survives late old cleanup");
+        assert_eq!((active.app_id, active.pid), (next_app, pid));
+        assert_eq!(active.from_game.try_recv(), Ok(FromGame::Opened(false)));
+        assert_eq!(active.from_game.try_recv(), Ok(FromGame::Fps(42)));
+        assert!(matches!(
+            active.from_game.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(active.send(&ToGame::SetOpen(true)));
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_message(&mut next_client, MAX_FROM_GAME_BYTES),
+        ).await.unwrap().unwrap();
+        assert_eq!(ToGame::decode(&bytes).unwrap(), ToGame::SetOpen(true));
+        drop(next_owner);
+        next.await;
+        assert!(active.is_closed());
+    }
+
     #[test]
     fn caps_pre_hello_to_512_and_post_hello_to_64k() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();

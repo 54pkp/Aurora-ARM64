@@ -1008,4 +1008,96 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn m49c_general_locale_reflow_keeps_all_rows_revealable_and_retires_old_contact() {
+        use Band::*;
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 400.0));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let layout = |width: f32, s: f32, caption: &str, action: &str| {
+                let form = Fold { left: 29.25, top: 0.0, width, s };
+                let base = form.rect(Quota);
+                let font = w::font(13.0 * s);
+                let info_width = paint::text_width(ui.painter(), caption, font.clone());
+                let mut job = egui::text::LayoutJob::simple(caption.into(), font, Color32::WHITE, width);
+                job.wrap.break_anywhere = true;
+                let wrapped_h = ui.painter().layout_job(job).size().y + 4.0 * s;
+                let action_width = paint::text_width(ui.painter(), action, w::font(16.0 * s));
+                let quota = quota_retry_row(base, 46.0 * s, info_width, wrapped_h, action_width, s);
+                let retry = quota.button.expect("the pane has room for the complete Retry button");
+                let launch_form = form.after_quota(quota.rect);
+                let launch = launch_form.rect(Launch);
+                let heading = Rect::from_min_size(
+                    pos2(form.left, launch.bottom() + 10.0 * s),
+                    vec2(width, (32.0 * s).max(paint::MIN_HIT_TARGET_PX)),
+                );
+                let disclosure = advanced_rect(heading, s);
+                assert!(quota.rect.contains_rect(retry));
+                assert!(!quota.info.intersects(retry));
+                assert!(launch_form.rect(LaunchTitle).top() > quota.rect.bottom());
+                ([form.rect(Overlay), form.rect(Resolution), form.rect(Internal), form.rect(Cloud),
+                    retry, launch, disclosure], heading.bottom() + 12.0 * s)
+            };
+
+            let (wide, wide_content) = layout(900.0, 1.0, "Used: 12 MB / Available: —", "Retry");
+            let wide_clip = Rect::from_min_size(pos2(29.25, 41.0), vec2(900.0, 280.0));
+            let mut scroll = Scroller::default();
+            let placement = |row: Rect, clip: Rect, offset: f32| row.translate(vec2(0.0, clip.top() - offset));
+            let reveal = |scroll: &mut Scroller, row: Rect, clip: Rect, content: f32| {
+                scroll.reveal(row.top(), row.bottom(), clip.height(), 0.0);
+                scroll.clamp(content, clip.height());
+                placement(row, clip, scroll.target)
+            };
+
+            let old_launch = reveal(&mut scroll, wide[5], wide_clip, wide_content);
+            assert!(complete_row_clip(old_launch, wide_clip));
+            let mut gate = CompleteRowInput::default();
+            let visit = Id::unique("same-properties-visit");
+            // Mirror the production scope dimensions, retaining the same row ID
+            // across mode changes, not the old contact signature.
+            let signature = |r: Rect, clip: Rect, compact: bool| complete_row_clip(r, clip).then(|| {
+                visit.with(("launch", compact, true))
+                    .with((r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()))
+            });
+            let before = signature(old_launch, wide_clip, true);
+            assert!(!gate.observe(before, 7, false, false, false, false));
+            assert!(gate.observe(before, 8, true, true, false, false));
+            assert!(gate.pointer_press);
+
+            for (caption, action) in [
+                ("Espace utilisé : 12 Mo. Impossible de vérifier l’espace disponible pour les sauvegardes.", "Réessayer"),
+                ("Использовано: 12 МБ. Не удалось проверить свободное место для сохранений.", "Повторить"),
+            ] {
+                let mut gate = gate;
+                let mut scroll = scroll;
+                let caption = caption.repeat(3);
+                let (narrow, content) = layout(260.0, 1.5, &caption, action);
+                let clip = Rect::from_min_size(pos2(29.25, 41.0), vec2(260.0, 138.0));
+                assert!(narrow.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()));
+                assert!(!complete_row_clip(placement(narrow[5], clip, scroll.target), clip));
+                assert!(!gate.observe(None, 9, true, false, false, false));
+                let current = reveal(&mut scroll, narrow[5], clip, content);
+                let after = signature(current, clip, false);
+                assert!(after.is_some() && after != before);
+                assert!(!gate.observe(after, 10, false, false, true, false));
+                assert!(!gate.pointer_press, "revealing the reflowed row must not replay the old press");
+                assert!(gate.observe(after, 11, false, false, false, false));
+                assert!(gate.observe(after, 12, true, true, false, false));
+                assert!(gate.observe(after, 13, false, false, true, false) && gate.pointer_press);
+                gate.consume(13);
+                assert!(!gate.observe(after, 13, false, false, true, false));
+
+                // Move through the actual bands in each direction, all the
+                // way from Overlay to the disclosure after the grown Launch.
+                for row in narrow.iter().chain(narrow.iter().rev()).copied() {
+                    let r = reveal(&mut scroll, row, clip, content);
+                    assert!(clip.expand(0.001).contains_rect(r), "{r:?} must be fully revealable in {clip:?}");
+                }
+            }
+        });
+        textures.finish(&mut output);
+    }
 }

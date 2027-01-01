@@ -850,4 +850,117 @@ mod tests {
         assert_eq!(cleaned.magnifier_zoom, MagnifierZoom::X1_5);
         assert!(!cleaned.screen_reader_hints);
     }
+
+    #[test]
+    fn m49c_text_default_rejects_late_edit_and_keeps_reader_on_fresh_reset() {
+        use super::super::display_ergonomics::merge_preference_fields;
+        use serde_json::json;
+
+        let initial = json!({
+            "ui_text_scale_pct": 135,
+            "ui_view_scale": {"auto": {"restore": 1.25}},
+            "screen_reader_hints": true,
+            "screen_reader_settings": {
+                "enabled": true, "language": "fr", "volume": 46, "rate": 37, "pitch": 69,
+                "future_reader": {"profile": [1, 2, null]}
+            },
+            "future_appearance": {"layout": 4}
+        });
+        let from_value = |value: &serde_json::Value| {
+            AccessibilityConfig::from_json(&value.to_string()).unwrap()
+        };
+        let painted = from_value(&initial);
+        let mut late_default = painted.clone();
+        late_default.set_ui_text_scale_pct(DEFAULT_UI_TEXT_SCALE_PCT);
+
+        let mut confirmed = initial.clone();
+        confirmed["ui_text_scale_pct"] = json!(145);
+        confirmed[READER_SETTINGS_KEY]["pitch"] = json!(56);
+        let latest = from_value(&confirmed);
+        assert_eq!(
+            merge_preference_fields(&painted, &late_default, &latest, &mut confirmed.clone())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(from_value(&confirmed).ui_text_scale_pct, 145);
+        assert_eq!(from_value(&confirmed).reader_settings().pitch, 56);
+
+        let fresh = from_value(&confirmed);
+        let mut desired = fresh.clone();
+        desired.set_ui_text_scale_pct(DEFAULT_UI_TEXT_SCALE_PCT);
+        // An independent reader edit between paint and save must survive.
+        confirmed[READER_SETTINGS_KEY]["language"] = json!("es");
+        let observed = from_value(&confirmed);
+        let mut saved = confirmed.clone();
+        let actual = merge_preference_fields(&fresh, &desired, &observed, &mut saved).unwrap();
+        confirmed["ui_text_scale_pct"] = json!(DEFAULT_UI_TEXT_SCALE_PCT);
+        assert_eq!(saved, confirmed);
+        assert_eq!(actual.ui_text_scale_factor(), 1.0);
+        assert_eq!(actual.reader_settings(), observed.reader_settings());
+        assert_eq!(actual.ui_view_scale, observed.ui_view_scale);
+    }
+
+    #[test]
+    fn m49c_reader_default_steps_do_not_grant_or_replace_unrelated_preferences() {
+        use super::super::display_ergonomics::merge_preference_fields;
+        use serde_json::json;
+
+        for enabled in [true, false] {
+            let mut wire = json!({
+                "ui_text_scale_pct": 142,
+                "screen_reader_hints": !enabled,
+                "screen_reader_settings": {
+                    "enabled": enabled, "language": {"future_language": 3},
+                    "volume": 38, "rate": 71, "pitch": 62, "future_reader": [8, null]
+                },
+                "future_appearance": {"layout": 8}
+            });
+            let from_value = |value: &serde_json::Value| {
+                AccessibilityConfig::from_json(&value.to_string()).unwrap()
+            };
+            let before = from_value(&wire);
+            let defaults = ReaderSettings::default();
+            let current_reader = before.reader_settings();
+            assert_eq!(current_reader.language, ReaderLanguage::Auto);
+            let mut reset = before.clone();
+            reset.set_reader_settings(ReaderSettings {
+                volume: defaults.volume,
+                rate: defaults.rate,
+                pitch: defaults.pitch,
+                ..current_reader
+            });
+
+            wire[READER_SETTINGS_KEY]["volume"] = json!(54);
+            wire["ui_text_scale_pct"] = json!(148);
+            let current = from_value(&wire);
+            let mut scratch = wire.clone();
+            assert_eq!(
+                merge_preference_fields(&before, &reset, &current, &mut scratch)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert_eq!(from_value(&wire).reader_settings().volume, 54);
+            assert_eq!(from_value(&wire).reader_settings().rate, 71);
+
+            let mut fresh = current.clone();
+            fresh.set_reader_settings(ReaderSettings {
+                volume: defaults.volume,
+                rate: defaults.rate,
+                pitch: defaults.pitch,
+                ..current.reader_settings()
+            });
+            let mut saved = wire.clone();
+            let accepted = merge_preference_fields(&current, &fresh, &current, &mut saved).unwrap();
+            wire[READER_SETTINGS_KEY]["volume"] = json!(defaults.volume);
+            wire[READER_SETTINGS_KEY]["rate"] = json!(defaults.rate);
+            wire[READER_SETTINGS_KEY]["pitch"] = json!(defaults.pitch);
+            assert_eq!(wire, saved);
+            assert_eq!(accepted, from_value(&saved));
+            assert_eq!(accepted.reader_settings().enabled, enabled);
+            assert_eq!(accepted.screen_reader_hints, !enabled);
+            assert_eq!(accepted.ui_text_scale_pct, 148);
+        }
+    }
 }

@@ -656,6 +656,107 @@ mod m32i_footer_tests {
     }
 
     #[test]
+    fn m49c_native_footer_does_not_override_a_faded_or_hidden_foreground() {
+        let ctx = Context::default();
+        ctx.data_mut(|data| data.insert_temp(enabled_key(), true));
+        ctx.set_zoom_factor(1.5);
+        // Odd physical dimensions at synthetic 150% zoom. Partial ownership is
+        // a clip, not a smaller source rectangle or a different sampled grid.
+        let screen = Rect::from_min_max(Pos2::ZERO, egui::pos2(1013.0, 577.0));
+        let bar = Rect::from_min_max(egui::pos2(0.0, 518.0 / 1.5), screen.max / 1.5);
+        let left_owner = Rect::from_min_max(egui::pos2(240.0, 0.0), screen.max / 1.5);
+        let right_owner = Rect::from_min_max(Pos2::ZERO, egui::pos2(370.0, 577.0 / 1.5));
+        let hidden = Rect::from_min_max(Pos2::ZERO, egui::pos2(676.0, bar.top()));
+        let full = Rect::from_min_max(Pos2::ZERO, screen.max / 1.5);
+        let fill = egui::Color32::from_black_alpha(128);
+
+        for (lane, clip, opacity, blends) in [
+            ("full", full, 1.0, true),
+            ("left clipped", left_owner, 1.0, true),
+            ("right clipped", right_owner, 1.0, true),
+            ("occluded", hidden, 1.0, false),
+            ("faded", full, 0.75, false),
+            ("almost opaque fade", full, 0.998, false),
+            ("fully transparent", full, 0.0, false),
+            ("returned", full, 1.0, true),
+        ] {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut p = ui.painter().with_clip_rect(clip);
+                    p.set_opacity(opacity);
+                    paint(&p, bar);
+                    if blends {
+                        // Same order as paint_footer_chrome_with_text:
+                        // native sampled material first, translucent wash above.
+                        p.rect_filled(bar, egui::CornerRadius::ZERO, fill);
+                    }
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let callbacks: Vec<_> = out
+                .shapes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, shape)| match &shape.shape {
+                    egui::Shape::Callback(callback) => Some((index, shape.clip_rect, callback)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(callbacks.len(), usize::from(blends), "{lane}");
+            if !blends {
+                continue;
+            }
+            let (index, callback_clip, callback) = callbacks[0];
+            assert_eq!(callback.rect, bar, "{lane}");
+            assert_eq!(callback_clip, bar.intersect(clip), "{lane}");
+            assert!(
+                out.shapes[index + 1..].iter().any(|shape| {
+                    shape.clip_rect == clip
+                        && matches!(
+                            &shape.shape, egui::Shape::Rect(r) if r.rect == bar && r.fill == fill
+                        )
+                }),
+                "{lane}: translucent wash must follow the callback"
+            );
+
+            let info = PaintCallbackInfo {
+                viewport: callback.rect,
+                clip_rect: callback_clip,
+                pixels_per_point: out.pixels_per_point,
+                screen_size_px: [1013, 577],
+            };
+            assert_eq!(info.pixels_per_point, 1.5);
+            let region = Region::new(&info, 54).expect("ROOT-aligned native source");
+            let reference = Region::footer(1013, 577, 59, 54).unwrap();
+            assert_eq!(
+                (region.width, region.height, region.grid, region.crop),
+                (
+                    reference.width,
+                    reference.height,
+                    reference.grid,
+                    reference.crop
+                )
+            );
+            let scissor = info.clip_rect_in_pixels();
+            let expected = match lane {
+                "left clipped" => (360, 653),
+                "right clipped" => (0, 555),
+                _ => (0, 1013),
+            };
+            assert_eq!((scissor.left_px, scissor.width_px), expected, "{lane}");
+            assert_eq!(
+                (scissor.from_bottom_px, scissor.height_px),
+                (0, 59),
+                "{lane}"
+            );
+        }
+    }
+
+    #[test]
     fn m32i_footer_only_linear_root_for_gles_or_desktop_srgb_writes() {
         assert_eq!(root_attachment(glow::BACK, glow::BACK, true), Some(glow::BACK));
         assert_eq!(root_attachment(glow::BACK, glow::BACK, false), Some(glow::BACK_LEFT));

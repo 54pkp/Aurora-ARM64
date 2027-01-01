@@ -824,4 +824,78 @@ mod tests {
         assert!(stale_disconnect.pads.is_empty() && out.held.is_empty());
         assert_eq!(run(&mut out, &[pad(3, B)], false), [pad(3, B)]);
     }
+    #[test]
+    fn w53_m49d_in_flight_physical_report_does_not_replace_virtual_roster() {
+        use super::super::{ConnectionKind, ControllerFamily, DetectedController, LiveInput};
+        use std::{sync::mpsc, time::Duration};
+
+        let physical = DetectedController {
+            id: "synthetic-physical".into(),
+            name: "Identical name".into(),
+            family: ControllerFamily::Xbox,
+            vendor_id: 0x045e,
+            product_id: 0x028e,
+            connection: ConnectionKind::Wired,
+            slot: Some(0),
+            battery_percent: None,
+            backend: "SDL3",
+            has_rumble: true,
+            has_gyro: true,
+            live: LiveInput { raw_buttons: 0x1000, buttons: 0x1000, ..Default::default() },
+        };
+        let virtual_pad = DetectedController {
+            id: "synthetic-virtual".into(),
+            has_gyro: false,
+            live: LiveInput { raw_buttons: 0x1000, buttons: 0x2000, ..Default::default() },
+            ..physical.clone()
+        };
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let finish_rx = Mutex::new(finish_rx);
+        let tap = Tap::new();
+        let first = tap.attach(Arc::new(move |report| {
+            assert_eq!(report.controllers.len(), 2);
+            assert_eq!(report.controllers[0].id, "synthetic-physical");
+            assert!(report.controllers[0].has_gyro);
+            entered_tx.send(()).unwrap();
+            finish_rx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        std::thread::scope(|scope| {
+            let mixed = DetectionSnapshot {
+                controllers: vec![physical, virtual_pad.clone()],
+                ..Default::default()
+            };
+            let publisher_tap = &tap;
+            let publisher = scope.spawn(move || publisher_tap.notify(&mixed));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (seen_tx, seen_rx) = mpsc::channel();
+            let second = tap.attach(Arc::new(move |report| {
+                let observed: Vec<_> = report.controllers.iter()
+                    .map(|p| (p.id.clone(), p.has_gyro, p.live.raw_buttons, p.live.buttons))
+                    .collect();
+                seen_tx.send(observed).unwrap();
+            }));
+            drop(first);
+            // Once the physical pad is gone, its still-running callback is
+            // not the new visit's source, even with equal model and slot.
+            let survivor = DetectionSnapshot {
+                controllers: vec![virtual_pad],
+                ..Default::default()
+            };
+            tap.notify(&survivor);
+            finish_tx.send(()).unwrap();
+            publisher.join().unwrap();
+            // An in-flight callback may complete; only the new subscription
+            // sees future reports and gets the virtual pad's own labels.
+            tap.notify(&survivor);
+            for _ in 0..2 {
+                assert_eq!(
+                    seen_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    [("synthetic-virtual".into(), false, 0x1000, 0x2000)]
+                );
+            }
+            drop(second);
+            assert!(!tap.enabled.load(Ordering::Acquire));
+        });
+    }
 }
