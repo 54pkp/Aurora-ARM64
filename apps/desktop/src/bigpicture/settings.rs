@@ -182,6 +182,8 @@ use system::{
     recording_mode_label, recording_quality_label, format_clock_diag_status, bluetooth_overview_cache,
     internet_account_row, draw_cached_network_details, internet_wifi_notice, aurora_default_wifi_rows,
 };
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) use system::{qam_paired_devices, RadioSettingsVisit as QamPairedVisit};
 pub(super) use display::{persist_display_color_parts, report_display_color_save};
 pub(super) use display::{apply_reader_view,reader_view_snapshot,reader_view_hint_allowed,layout_reader_view_hint,paint_reader_view_hint};
 use display::{

@@ -17258,6 +17258,20 @@ fn w28_qam_output_requires_pair_of_visible_frames_separate_confirm_and_b_cancels
     assert!(qam.observe(view(2, 7)));
     assert_eq!(qam.choose(&old, &inventory, 0, true), Some(new));
     assert!(!qam.observe(None), "offscreen/covered row cannot retain proof");
+    let replacement = make(3, "other");
+    let mut twin = replacement.clone(); twin.label = "new".into();
+    let mut old = old; old.label = "new".into();
+    let live_only = [old.clone(), twin.clone()];
+    assert!(!qam.observe(view(7, 12)));
+    assert!(qam.observe(view(7, 13)));
+    assert_eq!(qam.choose(&old, &live_only, 1, false), None);
+    assert_eq!(qam.preview, Some(twin.clone()));
+    assert!(!qam.observe(None)); // projected proof lost: no Apply or migration
+    assert!(!qam.observe(view(8, 14)));
+    assert!(qam.observe(view(8, 15)));
+    assert_eq!(qam.choose(&old, &live_only, 0, true), None);
+    assert!(qam.observe(view(8, 16)));
+    assert_eq!(qam.choose(&old, &live_only, 0, true), Some(twin));
 }
 
 #[test]
@@ -17430,21 +17444,26 @@ fn steam_qam_output_row(
     let route = c.qam_output_generation();
     let (rect, whole) = qam_output_geometry(rows);
     let strip = whole.and_then(|_| quick_settings::OutputRouteLabelLine::new(rect, rows.s));
-    let scoped_inventory = if current.is_some() { c.outputs.as_slice() } else { &[] };
-    let label_witness = (route, c.settings_output_generation(), c.settings_output_lease().is_some());
+    let proof = current.as_ref().and_then(|out| c.qam_switch_choices(out, Instant::now()));
+    if let Some((_, remaining)) = proof { ctx.request_repaint_after(remaining); }
+    // The generic observed current is still useful without a switch proof.
+    // Neither the legacy list nor a Settings volume/route lease can grant an arrow.
+    let scoped_inventory = proof.map_or(current.as_slice(), |(choices, _)| choices);
+    let label_witness = (route, current_wake_epoch(), proof.is_some());
     let labelled = qam.sync_output_labels(scope, label_witness, scoped_inventory);
     let presentation_ready = labelled && strip.as_ref().is_some_and(|strip| {
         qam.faces.max_ordinal().is_some_and(|max| strip.badge_fits(rows.ui.painter(), max))
     });
     let item = qa_id("system-output");
     let focused_before = rows.focus.current == Some(item);
-    let candidates = c.outputs.len() > 1
-        && current.as_ref().is_some_and(|out| c.outputs.contains(out));
-    let focusable = available && rows.active && rows.ui.is_enabled() && candidates && scope.is_some();
+    let candidates = proof.is_some();
+    // Keep the read-only card in the scroll traversal, even with no writable destination.
+    let focusable = available && rows.active && rows.ui.is_enabled() && scope.is_some() && current.is_some();
     let busy = c.pending_audio || c.switching;
     // Keep scroll/focus registration through readback, but only complete,
     // visible, idle frames can grant direction, preview, or confirmation.
-    let ready = focusable && !busy && presentation_ready && !ctx.will_discard();
+    let ready = focusable && candidates && !busy && presentation_ready && !ctx.will_discard()
+        && rows.ui.is_visible() && rows.ui.opacity() >= 0.99 && super::handoff::focused(&ctx);
     let palette = SteamSkinPalette::steam_deck_dark();
     let hit = qam_output_contact(rows, item, rect, whole, focusable, !ready);
     let focused = hit.as_ref().is_some_and(|h| h.focused);
@@ -17480,7 +17499,7 @@ fn steam_qam_output_row(
         } else { (0, false) };
         if delta != 0 || confirm {
             consumed = true;
-            command = qam.choose(current, &c.outputs, delta, confirm);
+            command = qam.choose(current, scoped_inventory, delta, confirm);
             ctx.request_repaint();
         }
     }
@@ -17537,7 +17556,7 @@ fn steam_qam_output_row(
         rows.note(t!("Checking changes…"));
     } else {
         qam.receipt = None;
-        if current.is_none() || c.outputs.is_empty() {
+        if !candidates {
             rows.note(t!("Output selection unavailable."));
         }
     }
@@ -17965,8 +17984,35 @@ fn steam_quick_settings_rows(
         });
         adaptive_row_paint.for_frame(scope, ctx.cumulative_frame_nr(), !ctx.will_discard(), live)
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let bt_scope_key = Id::new(("native-qam-paired-owner", ctx.viewport_id()));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let bt_owner = (bluetooth_navigation_available && input_clear && !f.app.demo && !f.app.exiting
+        && !ctx.will_discard() && super::handoff::focused(&ctx) && ctx.viewport_id() == egui::ViewportId::ROOT
+        && ctx.current_pass_index() == 0 && rows.ui.is_enabled() && rows.ui.is_visible()
+        && rows.ui.opacity() >= 0.99 && !f.app.resume.as_ref().is_some_and(|r| r.has_pending()))
+        .then(|| Id::new((f.app.state.steam_id, login, f.app.state.launch_epoch,
+            f.app.state.playing_revision, bp.page_focus_epoch, drawer_instance, drawer_visit,
+            ctx.viewport_id(), ctx.pixels_per_point().to_bits(), current_wake_epoch())));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| d.insert_temp(bt_scope_key, (bt_owner, frame)));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let paired = if let Some(owner) = bt_owner.filter(|_| bluetooth_enabled == Some(true)
+        && bluetooth_disabled.is_none() && !sys.controls.pending_radio && radio_pending.is_none()) {
+        let scope = settings::QamPairedVisit::current(bp, f, &ctx);
+        settings::qam_paired_devices(&mut bp.settings, f, &ctx, scope, owner)
+    } else { Vec::new() };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let bt_faces: Vec<_> = paired.iter().map(|d| d.face.clone()).collect();
     let availability = QuickSettingsAvailability {
         airplane_disabled, wifi_disabled, bluetooth_disabled, bluetooth_navigation_available,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        bt_devices: &bt_faces,
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        bt_devices: &[],
         pad_order_token,
         audio_navigation_available,
         brightness_disabled, brightness_pending, microphone_disabled, microphone_placeholder,
@@ -18092,7 +18138,8 @@ fn steam_quick_settings_rows(
                     format!("{readback} · {} > {}", t!("Settings"), t!("Audio"))
                 }
             })
-            .or_else(|| reader_quick_settings_label(id, &model))).or_else(||
+            .or_else(|| reader_quick_settings_label(id, &model)))
+            .or_else(|| availability.bt_devices.iter().find(|dev| dev.id == id).map(|dev| dev.label.clone())).or_else(||
             quick_settings::bluetooth_navigation_visible(&model, availability)
                 .then(|| BluetoothSettingsEntry::from_id(id).map(|entry| entry.label().to_owned())).flatten())
     {
@@ -18427,6 +18474,44 @@ fn steam_quick_settings_rows(
                     return true;
                 }
             }
+        }
+        QuickSettingsSectionIntent::BluetoothDevice { row, publication } => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some(owner) = bt_owner
+                && let Some(device) = paired.iter().find(|d| d.face.id == row && d.face.publication == publication)
+                && rows.focus.current == Some(row) && rows.focus.exists(row) && !ctx.will_discard()
+                && accepts_quick_writes && input_clear && !bp.in_game() && native_qam_uncovered(bp, &ctx)
+                && bp.sys_status.controls.radios.bluetooth == super::system::RadioState::On
+                && !bp.sys_status.controls.pending_radio && qam_radio.pending().is_none()
+                && device.current(&bp.settings, Instant::now()) {
+                if device.connected() {
+                    if let (Some(scope), Some(scroll)) = (drag_scope, quick_settings::current_navigation_scroll(&ctx)) {
+                        let recall = BluetoothQamRecall { entry: BluetoothSettingsEntry::Options, scope, scroll };
+                        if bp.open_bluetooth_settings_from_qam(recall, f.now) {
+                            device.handoff(bp, f, &ctx);
+                            play_sound(&ctx, bp, f, Cue::Confirm);
+                            return true;
+                        }
+                    }
+                } else {
+                    let guard = ctx.clone();
+                    let wake = current_wake_epoch();
+                    let live = move || {
+                        let frame = guard.cumulative_frame_nr();
+                        current_wake_epoch() == wake && super::handoff::focused(&guard)
+                            && guard.data(|d| d.get_temp::<(Option<Id>, u64)>(bt_scope_key))
+                                .is_some_and(|(o, seen)| o == Some(owner)
+                                    && frame.checked_sub(seen).is_some_and(|age| age <= 1))
+                    };
+                    let (target, at) = device.connect_target();
+                    if bp.system.connect_painted_bluetooth(target, at, live, &ctx) {
+                        play_sound(&ctx, bp, f, Cue::Confirm);
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let _ = (row, publication);
         }
         QuickSettingsSectionIntent::OpenBluetoothSettings(entry) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

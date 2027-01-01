@@ -920,13 +920,15 @@ impl QamPulseRoute {
             Target::PulsePort { name, index, port } => (name, index, Some(port)),
             Target::Wire { .. } => return None,
         };
-        self.sinks.iter().find(|sink| sink.identity.name == *name
+        let mut matches = self.sinks.iter().filter(|sink| sink.identity.name == *name
             && sink.identity.index == *index
             && match port {
                 Some(port) => sink.selectable_ports.contains(port) || (target == &self.current
                     && sink.active_port.as_ref() == Some(port)),
                 None => sink.active_port.is_none() && sink.selectable_ports.is_empty(),
-            })
+            });
+        let only = matches.next()?;
+        matches.next().is_none().then_some(only)
     }
 
     fn switch(&self, from: &Target, to: &Target, now: Instant) -> Option<QamPulseSwitch> {
@@ -953,6 +955,80 @@ impl QamPulseRoute {
             destination_port,
         })
     }
+}
+
+// A projection for painting, not a writer ticket. The list always belongs to
+// one native QAM invocation and expires even if no new snapshot is published.
+#[derive(Clone, Debug)]
+struct QamSwitchMenu {
+    choices: Vec<Output>,
+    sampled_at: Instant,
+    epoch: u64,
+    owner: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PartialEq for QamSwitchMenu {
+    fn eq(&self, other: &Self) -> bool {
+        self.choices == other.choices && self.sampled_at == other.sampled_at
+            && self.epoch == other.epoch && Arc::ptr_eq(&self.owner, &other.owner)
+    }
+}
+
+impl QamSwitchMenu {
+    fn project(proof: &QamPulseRoute, current: &Output, inventory: &[Output],
+        owner: &Arc<std::sync::atomic::AtomicBool>, epoch: u64, now: Instant) -> Option<Self> {
+        if !owner.load(Ordering::Acquire) || proof.epoch != epoch || !proof.fresh(now)
+            || proof.current != current.target || !inventory.contains(current)
+            || inventory.iter().filter(|o| o.target == current.target).count() != 1 { return None; }
+        let mut choices = vec![current.clone()];
+        choices.extend(inventory.iter().filter(|o| o.target != current.target
+            && inventory.iter().filter(|other| other.target == o.target).count() == 1
+            && proof.switch(&current.target, &o.target, now).is_some()).cloned());
+        (choices.len() > 1).then(|| Self { choices, sampled_at: proof.sampled_at,
+            epoch: proof.epoch, owner: Arc::clone(owner) })
+    }
+
+    fn live(&self, current: &Output, epoch: u64, now: Instant) -> Option<(&[Output], Duration)> {
+        let age = now.checked_duration_since(self.sampled_at)?;
+        (self.owner.load(Ordering::Acquire) && self.epoch == epoch && age < QAM_PULSE_ROUTE_VALID
+            && self.choices.first() == Some(current))
+            .then(|| (self.choices.as_slice(), QAM_PULSE_ROUTE_VALID - age))
+    }
+}
+
+
+#[test]
+fn w53_qam_switch_menu_requires_fresh_per_destination_pulse_evidence() {
+    use audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+    let now = Instant::now();
+    let owner = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let server = SettingsAudioServer { cookie: 31, socket_device: 7, socket_inode: 8 };
+    let out = |index, name: &str| Output { target: Target::Pulse { index, name: name.into() },
+        label: if index == 1 { "Current" } else { "Studio" }.into() };
+    let sink = |index, name: &str, serial| QamPulseSink {
+        identity: SettingsAudioTarget { server, kind: SettingsAudioKind::Output, index, serial, name: name.into() },
+        active_port: None, selectable_ports: Vec::new() };
+    let current = out(1, "internal");
+    let a = out(2, "a");
+    let b = out(3, "b");
+    let inventory = vec![current.clone(), a.clone(), b.clone()];
+    let mut proof = QamPulseRoute { peer: "fixture".into(), server, epoch: 5, sampled_at: now,
+        current: current.target.clone(), sinks: vec![sink(1, "internal", 11), sink(3, "b", 13)] };
+    let project = |p: &QamPulseRoute, at, epoch| QamSwitchMenu::project(p, &current, &inventory, &owner, epoch, at);
+    let menu = project(&proof, now, 5).unwrap();
+    assert_eq!(menu.live(&current, 5, now).unwrap().0, &[current.clone(), b.clone()]);
+    assert!(menu.live(&current, 5, now + QAM_PULSE_ROUTE_VALID).is_none());
+    assert!(menu.live(&current, 6, now).is_none());
+    assert!(project(&proof, now, 6).is_none());
+    assert!(project(&proof, now + QAM_PULSE_ROUTE_VALID, 5).is_none());
+    proof.sinks.push(sink(2, "a", 12));
+    assert_eq!(project(&proof, now, 5).unwrap().choices, inventory);
+    proof.sinks.push(sink(2, "a", 121)); // ambiguous A is not permission, B still is.
+    assert_eq!(project(&proof, now, 5).unwrap().choices, vec![current.clone(), b]);
+    proof.sinks.truncate(1);
+    assert!(project(&proof, now, 5).is_none());
+    owner.store(false, Ordering::Release);
+    assert!(menu.live(&current, 5, now).is_none());
 }
 
 #[derive(Clone, Debug)]
@@ -1107,6 +1183,7 @@ impl NavPlaybackEndpoint {
 pub struct Controls {
     pub current: Option<Output>,
     pub outputs: Vec<Output>,
+    qam_switch_menu: Option<QamSwitchMenu>,
     pub light: Option<Backlight>,
     pub light_raw: Option<u32>,
     pub(crate) light_observation_revision: u64,
@@ -1402,6 +1479,11 @@ impl Controls {
     pub(in crate::bigpicture) fn settings_output_lease(&self)->Option<Arc<std::sync::atomic::AtomicBool>> {
         self.settings_output_lease.as_ref().filter(|lease|lease.live()).map(|lease|lease.0.clone())
     }
+    pub(in crate::bigpicture) fn qam_switch_choices(&self, current: &Output, now: Instant)
+        -> Option<(&[Output], Duration)> {
+        self.qam_switch_menu.as_ref()?.live(current, host::settings_output_epoch(), now)
+    }
+
     pub(in crate::bigpicture) fn qam_output_generation(&self) -> u64 {
         self.qam_route_generation
     }
@@ -5731,6 +5813,10 @@ impl State {
         if let Some(a) = &self.report.audio {
             state.current = Some(a.current.clone());
             state.outputs = a.outputs.clone();
+            if let (Some(proof), Some((_, owner))) = (&self.report.qam_pulse, &self.qam_audio_owner) {
+                state.qam_switch_menu = QamSwitchMenu::project(proof, &a.current, &a.outputs,
+                    owner, host::settings_output_epoch(), now);
+            }
             state.raw_volume = Some(a.volume);
             state.qam_observed_output_muted = Some(a.muted);
             state.decky_audio_observed_at = self.audio_at;
@@ -5951,17 +6037,38 @@ async fn drive_bt_quick_connect(
     }
 }
 
+// A native device-row connection narrows the existing quick-connect worker:
+// the observed address alone is never enough and no generic target is selected.
+struct PaintedBtConnect {
+    target: super::bluez_manager::BtDeviceWitness,
+    at: Instant,
+    current_owner: Box<dyn Fn() -> bool + Send + Sync>,
+}
+impl PaintedBtConnect {
+    fn permits(&self, selected: &super::bluez_manager::BtDeviceWitness, now: Instant) -> bool {
+        self.target == *selected && selected.paired && !selected.connected
+            && now.checked_duration_since(self.at).is_some_and(|age| age < Duration::from_secs(6))
+            && (self.current_owner)()
+    }
+}
+
 async fn run_bt_quick_connect(
-    shared: &Shared, id: u64, adapter: &str, mac: Option<&str>,
+    shared: &Shared, id: u64, adapter: &str, mac: Option<&str>, painted: Option<&PaintedBtConnect>,
 ) -> Result<(), BtQuickIssue> {
     use super::bluez_manager::native;
-    let live = || shared.0.lock().is_ok_and(|state| state.quick_connect_live(id));
+    let live = || shared.0.lock().is_ok_and(|state| state.quick_connect_live(id)
+        && (painted.is_none() || [&state.active, &state.active_fast, &state.queued].iter()
+            .all(|job| job.radio.is_none())))
+        && painted.is_none_or(|p| p.permits(&p.target, Instant::now()));
     let work = async {
         if !live() { return Err(BtQuickIssue::TargetChanged); }
         let bus = zbus::Connection::system().await
             .map_err(|e| BtQuickIssue::from(native::native_failure(&e)))?;
         let (controller, devices, witnesses, _) = native::bound_snapshot(&bus, adapter).await?;
         let selected = quick_connect_witness(adapter, mac, controller, &devices, &witnesses)?;
+        if painted.is_some_and(|p| !p.permits(&selected, Instant::now())) {
+            return Err(BtQuickIssue::TargetChanged);
+        }
         if !live() { return Err(BtQuickIssue::TargetChanged); }
         let cmd = build_hci_quick_connect_cmd(adapter, &selected.mac).map_err(|_| BtQuickIssue::TargetChanged)?;
         // This existing native method owns DeviceScopeMonitor, exact prewrite
@@ -7497,6 +7604,21 @@ impl SystemMonitor {
 
     /// One explicitly selected, bounded and owner-bound BlueZ quick connect.
     pub fn quick_connect_bluetooth(&mut self, adapter: &str, mac: Option<&str>, ctx: &egui::Context) -> bool {
+        self.start_bt_quick_connect(adapter, mac, None, ctx)
+    }
+
+    pub(in crate::bigpicture) fn connect_painted_bluetooth(&mut self,
+        target: super::bluez_manager::BtDeviceWitness, at: Instant,
+        current_owner: impl Fn() -> bool + Send + Sync + 'static, ctx: &egui::Context) -> bool {
+        let adapter = target.adapter.clone();
+        let mac = target.mac.clone();
+        let painted = PaintedBtConnect { target, at, current_owner: Box::new(current_owner) };
+        if !painted.permits(&painted.target, Instant::now()) { return false; }
+        self.start_bt_quick_connect(&adapter, Some(&mac), Some(painted), ctx)
+    }
+
+    fn start_bt_quick_connect(&mut self, adapter: &str, mac: Option<&str>,
+        painted: Option<PaintedBtConnect>, ctx: &egui::Context) -> bool {
         use super::bluez_manager;
         if !bluez_manager::is_valid_hci_adapter(adapter) { return false; }
         let mac = match mac {
@@ -7514,7 +7636,7 @@ impl SystemMonitor {
         let adapter = adapter.to_owned();
         let started = std::thread::Builder::new().name("bp-bt-quick-conn".into()).spawn(move || {
             let result = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => rt.block_on(run_bt_quick_connect(&shared, id, &adapter, mac.as_deref())),
+                Ok(rt) => rt.block_on(run_bt_quick_connect(&shared, id, &adapter, mac.as_deref(), painted.as_ref())),
                 Err(_) => Err(BtQuickIssue::Unavailable),
             };
             let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());

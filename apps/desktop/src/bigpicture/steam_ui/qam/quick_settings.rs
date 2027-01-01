@@ -178,6 +178,7 @@ pub(crate) enum QuickSettingsSectionIntent {
     ToggleWifi(bool),
     ToggleBluetooth(bool),
     OpenBluetoothSettings(BluetoothSettingsEntry),
+    BluetoothDevice { row: Id, publication: Id },
     OpenInGamePadOrder(u64),
     ToggleNightMode,
     ToggleAdaptiveBrightness,
@@ -523,6 +524,15 @@ pub(crate) struct AdaptiveBrightnessControl {
     pub disabled: Option<std::borrow::Cow<'static, str>>,
 }
 
+/// Paint/focus identity is stable; per-publication identity is a separate input witness.
+#[derive(Clone, Debug)]
+pub(crate) struct QuickBtDevice {
+    pub id: Id,
+    pub publication: Id,
+    pub label: String,
+    pub icon: &'static str,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct QuickSettingsAvailability<'a> {
     pub adaptive: Option<&'a AdaptiveBrightnessControl>,
@@ -532,6 +542,7 @@ pub(crate) struct QuickSettingsAvailability<'a> {
     // The host must separately prove the live, permitted Settings route;
     // a fixture or generic radio projection alone is not route authority.
     pub bluetooth_navigation_available: bool,
+    pub bt_devices: &'a [QuickBtDevice],
     /// Opaque generation of the observed game, drawer visit and controller roster.
     pub pad_order_token: Option<u64>,
     /// Actual host permits opening the existing Audio Settings visit; not gain permission.
@@ -1333,6 +1344,86 @@ fn draw_scoped_action(ui: &Ui, focus: &mut Focus, row: Option<QuickRow>, key: Id
         && hit.is_some_and(|h| h.activated)
 }
 
+// These real content-space rows use the same M45I hit, paint and contact guard as
+// the stock Add/Options siblings. A stable focus id alone is not a sampled target.
+#[allow(clippy::too_many_arguments)]
+fn draw_paired_bluetooth_rows(ui: &Ui, focus: &mut Focus, rows: &[QuickRow],
+    devices: &[QuickBtDevice], viewport: Rect, active: bool, partial: bool, place: Place,
+    scale: f32, scope: Option<QuickSettingsDragScope>, scrolling: bool, landing: Option<Id>,
+) -> Option<(Id, Id)> {
+    let mut selected = None;
+    for (row, dev) in rows.iter().zip(devices) {
+        if row.id == dev.id && draw_scoped_action(ui, focus, Some(*row),
+            ui.id().with((dev.id, dev.publication)), &dev.label, dev.icon, viewport, active,
+            partial, place, scale, scope, scrolling, landing) && selected.is_none() {
+            selected = Some((dev.id, dev.publication));
+        }
+    }
+    selected
+}
+
+#[test]
+fn w53_paired_qam_real_rows_require_two_paints_and_one_matching_release() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let pane = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(720.0, 200.0));
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 340.0));
+    let dev = |id: u32, pubn: u32, label: &str| QuickBtDevice { id: Id::new(id),
+        publication: Id::new(pubn), label: label.into(), icon: "" };
+    let a = dev(1, 11, "Twin 1  Audio  Connected  74%  Settings > Disconnect");
+    let b = dev(2, 12, "Twin 2  Audio  Disconnected  Connect");
+    let mut focus = Focus::default();
+    let mut time = 10.0;
+    let rect = |n: u32| Rect::from_min_size(egui::pos2(35.0, 35.0 + n as f32 * 46.0),
+        egui::vec2(650.0, 44.0));
+    let edge = |n, down, finger| { let pos = rect(n).center(); vec![Event::PointerMoved(pos),
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE },
+        Event::Touch { device_id: TouchDeviceId(1), id: TouchId(finger),
+            phase: if down { TouchPhase::Start } else { TouchPhase::End }, pos, force: None }] };
+    let mut frame = |focus: &mut Focus, faces: &[QuickBtDevice], event: Vec<Event>, dpr: f32, area, active, press| {
+        time += 0.1; let mut issued = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+            events: event, ..Default::default() }, |ui| {
+            focus.begin(ui, None, press);
+            let scope = QuickSettingsDragScope { account: 1, login: 2, launch_epoch: 3, game: None,
+                launch_revision: 0, drawer: 4, visit: 5, page_visit: 6, configure: Some(7),
+                viewport: ui.ctx().viewport_id(), pixels_per_point: dpr.to_bits(), bounds: pane };
+            let rows: Vec<_> = faces.iter().enumerate().map(|(i,d)| QuickRow {
+                id: d.id, rect: rect(i as u32), enabled: true }).collect();
+            issued = draw_paired_bluetooth_rows(ui, focus, &rows, faces, area, active, false,
+                Place::Page, 1.0, Some(scope), false, None);
+            focus.end(&[a.id, b.id], a.id);
+        });
+        textures.finish(&mut out);
+        let painted: Vec<_> = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape {
+            Some(t.galley.job.text.clone()) } else { None }).collect();
+        (issued, painted)
+    };
+    let both = vec![a.clone(), b.clone()];
+    let first = frame(&mut focus, &both, vec![], 1.0, pane, true, false);
+    assert_eq!(first.0, None); assert!(first.1.contains(&a.label) && first.1.contains(&b.label));
+    assert!(focus.exists(a.id) && focus.exists(b.id));
+    focus.current=Some(b.id);
+    assert_eq!(frame(&mut focus, &both, vec![], 1.0, pane, true, true).0, Some((b.id,b.publication)));
+    assert_eq!(frame(&mut focus, &both, edge(1,true,1), 1.0, pane, true, false).0, None);
+    assert_eq!(frame(&mut focus, &both, edge(1,false,1), 1.0, pane, true, false).0, Some((b.id,b.publication)));
+    assert_eq!(frame(&mut focus, &both, vec![], 1.0, pane, true, false).0, None);
+    for mode in 0..5 {
+        let mut altered = both.clone();
+        let mut area = pane; let mut scale = 1.0; let mut active = true;
+        frame(&mut focus, &both, vec![], 1.0, pane, true, false);
+        frame(&mut focus, &both, vec![], 1.0, pane, true, false);
+        assert_eq!(frame(&mut focus, &both, edge(1,true,2), 1.0, pane, true, false).0,None);
+        match mode { 0 => altered[1].publication = Id::new("hotplug"),
+            1 => altered.swap(0,1), 2 => scale = 1.5,
+            3 => area.max.y = rect(1).center().y, _ => active = false }
+        assert_eq!(frame(&mut focus, &altered, edge(1,false,2), scale, area, active, false).0,None);
+    }
+    let off = frame(&mut focus, &[], vec![], 1.0, pane, true, false);
+    assert!(off.0.is_none() && !off.1.iter().any(|s|s.contains("Twin")));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_pad_move(ui: &Ui, focus: &mut Focus, id: Id, label: &str, rect: Rect,
     viewport: Rect, active: bool, place: Place, scale: f32, scope: QuickSettingsDragScope) -> bool {
@@ -1495,6 +1586,7 @@ fn place_quick_reason(
 struct QuickRowsLayout {
     headers: [Rect; 4],
     rows: [Option<QuickRow>; 12],
+    bt_devices: Vec<QuickRow>,
     notes: Vec<(Rect, QuickReasonGalley)>,
     ssh_help: [bool; 2],
     end: f32,
@@ -1550,6 +1642,7 @@ impl QuickRowsLayout {
         ];
         let mut headers = [Rect::NOTHING; 4];
         let mut rows = [None; 12];
+        let mut bt_devices = Vec::new();
         let mut notes = Vec::new();
         for (section, (range, group)) in [&QUICK_ROW_ORDER[..2], &QUICK_ROW_ORDER[2..4],
             &QUICK_ROW_ORDER[4..11], &QUICK_ROW_ORDER[11..]]
@@ -1574,6 +1667,14 @@ impl QuickRowsLayout {
                 );
                 rows[index] = Some(QuickRow { id: row_id(QUICK_ROWS[index]), rect, enabled: enabled[index] });
                 y = rect.bottom();
+                if index == 5 && expanded_bluetooth {
+                    for device in availability.bt_devices {
+                        let rect = Rect::from_min_size(egui::pos2(pane.left(), y),
+                            egui::vec2(pane.width(), panel_paint::QUICK_BT_NAV_ROW_HEIGHT_CSS * s));
+                        bt_devices.push(QuickRow { id: device.id, rect, enabled: true });
+                        y = rect.bottom();
+                    }
+                }
                 if let Some(note) = match index {
                     3 => radio_notes[0].take(),
                     4 => radio_notes[1].take(),
@@ -1599,7 +1700,7 @@ impl QuickRowsLayout {
         }
         let ssh_help = [availability.airplane_disabled, availability.wifi_disabled]
             .map(|reason| reason.is_some_and(is_ssh_guard_reason));
-        Self { headers, rows, notes, ssh_help, end: y }
+        Self { headers, rows, bt_devices, notes, ssh_help, end: y }
     }
 
     fn neighbor(&self, from: Id, dir: Dir, clip: Rect) -> Option<QuickRow> {
@@ -1609,14 +1710,18 @@ impl QuickRowsLayout {
         // The host registers this real first extension card even while
         // scrolling. Returning from it must resolve the stock neighbour
         // before the visible-list fallback, which omits a clipped Auto row.
-        let ordered = QUICK_ROW_ORDER.map(|index| self.rows[index].map(|row| {
+        let mut ordered = Vec::with_capacity(QUICK_ROW_ORDER.len() + self.bt_devices.len());
+        for index in QUICK_ROW_ORDER {
+            ordered.push(self.rows[index].map(|row| {
             if matches!(index, 3 | 4) && self.ssh_help[index - 3] {
                 // A distinct read-only focus target. Never re-enable the switch.
                 QuickRow { id: radio_ssh_help_id(row.id), enabled: true, ..row }
             } else {
                 row
             }
-        }));
+            }));
+            if index == 5 { ordered.extend(self.bt_devices.iter().copied().map(Some)); }
+        }
         if dir == Dir::Up && from == row_id("system-output") {
             return ordered.iter().rev().flatten().copied().find(|r| can_reveal(*r));
         }
@@ -1870,6 +1975,8 @@ fn prepare_row_reveal(
         (from, dir?)
     };
     let target = layout.neighbor(from, direction, clip)?;
+    // A delayed reveal cannot land on a replacement at the same list position.
+    if dir.is_none() && previous.is_some_and(|p| p.target != target.id) { return None; }
     let same_move = previous.filter(|p| p.dir == Some(direction) && p.target == target.id);
     let ready = clip.contains_rect(target.rect);
     if !ready {
@@ -2559,6 +2666,11 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     ) && intent.is_none()
     {
         intent = Some(Intent::ToggleBluetooth(next));
+    }
+    if let Some((row, publication)) = draw_paired_bluetooth_rows(ui, focus, &layout.bt_devices,
+        availability.bt_devices, viewport, active, allow_partial_bottom, place, s,
+        drag_scope, manual_scroll, landing) && intent.is_none() {
+        intent = Some(Intent::BluetoothDevice { row, publication });
     }
     // Paint both siblings even when a prior control owns this frame. Only
     // the first admitted intent can leave the drawer.

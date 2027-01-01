@@ -5314,6 +5314,94 @@ fn bt_interactive_row(snap: &BluetoothProbeSnapshot, dev: &bluez_manager::Blueto
     Some((ticket, marker))
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone)]
+pub(in crate::bigpicture) struct QamPairedDevice {
+    pub(in crate::bigpicture) face: crate::bigpicture::steam_ui::qam::quick_settings::QuickBtDevice,
+    ticket: BtRowTicket,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl QamPairedDevice {
+    fn project(snap: &BluetoothProbeSnapshot, at: Instant, now: Instant, owner: Id,
+        roster: &mut BtIdentityRoster) -> Vec<Self> {
+        use crate::bigpicture::steam_ui::qam::quick_settings::QuickBtDevice;
+        if snap.failure.is_some() || !now.checked_duration_since(at).is_some_and(|age| age < BT_FORGET_TTL) {
+            return Vec::new();
+        }
+        let entries = roster.reconcile(snap, at);
+        snap.devices.iter().filter(|dev| dev.paired).filter_map(|dev| {
+            let ticket = BtRowTicket::capture(snap, &dev.mac, at)?;
+            let w = &ticket.target;
+            if w.owner.is_empty() || w.adapter_address.is_empty() || w.address_type.is_empty()
+                || w.path != format!("/org/bluez/{}/dev_{}", w.adapter, w.mac.replace(':', "_"))
+                || snap.witnesses.iter().filter(|other| other.path == w.path).count() != 1 { return None; }
+            let entry = entries.iter().find(|entry| entry.ticket == ticket)?;
+            let id = Id::new(("native-qam-paired-object", owner, &w.owner, &w.adapter, &w.adapter_address,
+                &w.path, &w.mac, &w.address_type, &ticket.controller));
+            let name = bt_labelled_name(&bt_display_name(dev), entry.marker().as_deref());
+            let state = if dev.connected { t!("Connected") } else { t!("Disconnected") };
+            // The existing native QAM quick worker may connect, but not disconnect.
+            // Disconnect must go to its real Settings owner for a separate new input.
+            let action = ticket.mode.label(dev.battery_pct.filter(|v| *v <= 100));
+            let action = if dev.connected { format!("{} > {action}", t!("Settings")) } else { action };
+            let label = format!("{name} · {} · {action}", bt_typed_status(state.to_owned(), dev.kind));
+            Some(Self { face: QuickBtDevice { id, publication: id.with(&ticket), label,
+                icon: bt_device_icon(dev.kind) }, ticket })
+        }).collect()
+    }
+
+    pub(in crate::bigpicture) fn current(&self, settings: &SettingsState, now: Instant) -> bool {
+        settings.bt_scan.is_none() && settings.bt_pair_modal.is_none() && settings.bt_forget_confirm.is_none()
+            && settings.bt_pair_session.as_ref().is_none_or(|session| !session.active())
+            && now.checked_duration_since(self.ticket.observed_at).is_some_and(|age| age < BT_FORGET_TTL)
+            && self.ticket.matches(settings.bt_cache.as_ref(), now, BT_FORGET_TTL)
+    }
+    pub(in crate::bigpicture) fn connected(&self) -> bool { self.ticket.target.connected }
+    pub(in crate::bigpicture) fn connect_target(&self) -> (bluez_manager::BtDeviceWitness, Instant) {
+        (self.ticket.target.clone(), self.ticket.observed_at)
+    }
+    pub(in crate::bigpicture) fn handoff(&self, bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) {
+        if self.current(&bp.settings, Instant::now()) && !bp.in_game() && !bp.pin_modal_open()
+            && !bp.is_lock_screen_active() && radio_settings_action(bp, f, ctx, BLUETOOTH,
+                RadioSettingsVisit::current(bp, f, ctx)) {
+            // Focus only. Never carry QAM's A/Release into a Settings action.
+            let id = self.ticket.id();
+            restore_modal_origin(bp, id);
+            let _ = bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+            bp.settings.rows_paused = Some(id);
+            bp.settings.bluetooth_transition_focus = Some((id, None));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(in crate::bigpicture) fn qam_paired_devices(settings: &mut SettingsState, f: &Frame, ctx: &egui::Context,
+    scope: RadioSettingsVisit, owner: Id) -> Vec<QamPairedDevice> {
+    let now = Instant::now();
+    if settings.bt_scan.is_some() || settings.bt_pair_modal.is_some() || settings.bt_forget_confirm.is_some()
+        || settings.bt_pair_session.as_ref().is_some_and(|s| s.active()) { return Vec::new(); }
+    let _ = drain_bluetooth_probe(settings, Instant::now);
+    // A read-only, bounded inventory sample, never discovery or an automatic connection.
+    if settings.bt_rx.is_none() && settings.bt_cache.as_ref().is_none_or(|(at, _)|
+        now.checked_duration_since(*at).is_none_or(|age| age >= BT_FORGET_TTL)) {
+        settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
+    }
+    let Some((at, snap)) = &settings.bt_cache else { return Vec::new(); };
+    if let Some(age) = now.checked_duration_since(*at).filter(|age| *age < BT_FORGET_TTL) {
+        ctx.request_repaint_after(BT_FORGET_TTL - age);
+    }
+    let key = Id::new(("native-qam-paired-labels", ctx.viewport_id()));
+    ctx.data_mut(|d| {
+        let (_, mut roster) = d.get_temp::<(Id, BtIdentityRoster)>(key)
+            .filter(|(prior, _)| *prior == owner).unwrap_or_else(|| (owner, BtIdentityRoster::new(scope, 1)));
+        let out = QamPairedDevice::project(snap, *at, now, owner, &mut roster);
+        d.insert_temp(key, (owner, roster));
+        out
+    })
+}
+
 fn bt_labelled_name(name: &str, marker: Option<&str>) -> String {
     marker.map_or_else(|| name.to_owned(), |marker| format!("{marker} · {name}"))
 }
@@ -5374,6 +5462,44 @@ mod w34_bt_row_ticket_tests {
             }],
             ..Default::default()
         }
+    }
+
+
+    #[test]
+    fn w53_qam_paired_rows_bind_duplicate_labels_to_disjoint_objects_and_samples() {
+        let now = Instant::now();
+        let owner = Id::new("synthetic-QAM");
+        let scope = RadioSettingsVisit { page_epoch: 1, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 2, online: true };
+        let mut roster = BtIdentityRoster::new(scope, 1);
+        let mut snap = sample(now);
+        let mut second = snap.devices[0].clone();
+        second.mac = "02:00:00:00:00:02".into(); second.connected = true;
+        second.battery_pct = Some(74); second.kind = bluez_manager::BluetoothDeviceKind::Audio;
+        let mut witness = snap.witnesses[0].clone();
+        witness.mac = second.mac.clone(); witness.connected = true;
+        witness.path = "/org/bluez/hci0/dev_02_00_00_00_00_02".into();
+        snap.devices.push(second); snap.witnesses.push(witness);
+        let rows = QamPairedDevice::project(&snap, now, now, owner, &mut roster);
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].face.id, rows[1].face.id);
+        assert!(rows[0].face.label.contains(t!("Connect")) && !rows[0].connected());
+        assert!(rows[1].face.label.contains(t!("Disconnect")) && rows[1].face.label.contains("74%"));
+        assert!(rows[1].face.label.contains(t!("Settings")) && rows[1].connected());
+        let later = now + Duration::from_millis(10); snap.sampled_at = Some(later);
+        snap.devices.reverse();
+        let fresh = QamPairedDevice::project(&snap, later, later, owner, &mut roster);
+        assert_eq!(fresh[0].face.id, rows[1].face.id);
+        assert_ne!(fresh[0].face.publication, rows[1].face.publication);
+        assert!(!rows[1].ticket.matches(Some(&(later, snap.clone())), later, BT_FORGET_TTL));
+        let other = QamPairedDevice::project(&snap, later, later, owner.with("new visit"), &mut roster);
+        assert_ne!(other[0].face.id, fresh[0].face.id);
+        snap.witnesses[1].adapter_address = "02:00:00:00:00:FF".into();
+        let replaced = QamPairedDevice::project(&snap, later, later, owner, &mut roster);
+        assert_ne!(replaced[0].face.id, fresh[0].face.id);
+        assert!(QamPairedDevice::project(&snap, later, later + BT_FORGET_TTL, owner, &mut roster).is_empty());
+        snap.adapter.powered = false;
+        assert!(QamPairedDevice::project(&snap, later, later, owner, &mut roster).is_empty());
     }
 
     // Fake BlueZ publications exercise the actual grouping and ticket capture.
@@ -6737,13 +6863,13 @@ fn bt_forget_device(snap: &BluetoothProbeSnapshot, mac: &str, at: Instant) -> Op
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RadioSettingsVisit {
+pub(in crate::bigpicture) struct RadioSettingsVisit {
     page_epoch: u64, viewport: egui::ViewportId, owner: Option<model::SteamId>,
     login_epoch: u64, online: bool,
 }
 
 impl RadioSettingsVisit {
-    fn current(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Self {
+    pub(in crate::bigpicture) fn current(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Self {
         Self { page_epoch: bp.page_focus_epoch, viewport: ctx.viewport_id(),
             owner: crate::bigpicture::identity::viewer(&f.app.state),
             login_epoch: f.app.state.launch_epoch, online: f.app.state.online() }
