@@ -232,6 +232,50 @@ mod tests {
     }
 
     #[test]
+    fn m42i_two_libraries_share_one_volume_at_exact_and_one_byte_boundaries() {
+        let a = Path::new("fixture/library-a/game");
+        let b = Path::new("fixture/library-b/game");
+        let backups = Path::new("fixture/rollback");
+        let large = 1u64 << 60;
+        let required = large + 257;
+        let mut batch = Batch::default();
+        batch.add(Some("a"), &a.join("slot"), Some(large), Some(11));
+        batch.add(Some("b"), &b.join("slot"), Some(257), None);
+
+        let measure = |free, b_device| {
+            batch.observe_selection(backups, None, |p, _| {
+                if p == a { Some((7, required)) }
+                else if p == b { Some((b_device, free)) }
+                else if p == backups { Some((8, 12)) }
+                else { panic!("unexpected restore location") }
+            })
+        };
+        let (exact, space) = measure(required, 7);
+        assert_eq!(space, RestoreSpace::Measured { required, available: required });
+        assert!(!space.insufficient());
+        let exact = exact.unwrap();
+
+        // Per-directory capacity can differ between observations; when they
+        // share a device, retain the smaller free-space sample for the total.
+        let (short, space) = measure(required - 1, 7);
+        assert_eq!(space, RestoreSpace::Measured { required, available: required - 1 });
+        assert!(space.insufficient());
+        assert!(exact.materially_differs(&short.unwrap()));
+
+        // Same paths, same free-byte counts, but a new device for library B
+        // invalidates the earlier confirmation even when the new plan fits.
+        let (moved, space) = measure(required, 9);
+        assert!(!space.insufficient());
+        assert!(exact.materially_differs(&moved.unwrap()));
+
+        let (shown, actual) = batch.observe_selection(backups, None, |p, _| {
+            (p != b).then_some((7, required))
+        });
+        assert!(shown.is_none());
+        assert_eq!(actual, RestoreSpace::Unknown);
+    }
+
+    #[test]
     fn independent_backup_device_and_space_shrink_on_confirmation() {
         for free in [40, 39] {
             let state = example()
