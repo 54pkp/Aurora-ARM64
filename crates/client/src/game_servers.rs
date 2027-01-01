@@ -27,6 +27,17 @@ fn text(inline: &str, index: Option<u32>, strings: &[String], default: &str) -> 
     }
 }
 
+fn display_text(inline: &str, index: Option<u32>, strings: &[String], default: &str) -> String {
+    // A missing table value does not replace a valid display default.
+    // Keep an explicit empty entry and do not change launch metadata lookup.
+    text(
+        inline,
+        index.filter(|i| (*i as usize) < strings.len()),
+        strings,
+        default,
+    )
+}
+
 pub fn servers(r: &CMsgGmsClientServerQueryResponse) -> Vec<GameServer> {
     let d = r.default_server_data.clone().unwrap_or_default();
     let strings = &r.server_strings;
@@ -41,10 +52,10 @@ pub fn servers(r: &CMsgGmsClientServerQueryResponse) -> Vec<GameServer> {
                 game_port: pick(s.game_port, d.game_port) as u16,
                 steam_id: s.steam_id(),
                 app_id: pick(s.app_id, d.app_id),
-                name: text(s.name_str(), s.name_strindex, strings, &text(d.name_str(), d.name_strindex, strings, "")),
-                map: text(s.map_str(), s.map_strindex, strings, &text(d.map_str(), d.map_strindex, strings, "")),
+                name: display_text(s.name_str(), s.name_strindex, strings, &text(d.name_str(), d.name_strindex, strings, "")),
+                map: display_text(s.map_str(), s.map_strindex, strings, &text(d.map_str(), d.map_strindex, strings, "")),
                 game_dir: text(s.gamedir_str(), s.gamedir_strindex, strings, &text(d.gamedir_str(), d.gamedir_strindex, strings, "")),
-                description: text(s.game_description_str(), s.game_description_strindex, strings, &text(d.game_description_str(), d.game_description_strindex, strings, "")),
+                description: display_text(s.game_description_str(), s.game_description_strindex, strings, &text(d.game_description_str(), d.game_description_strindex, strings, "")),
                 tags: text(s.gametype_str(), s.gametype_strindex, strings, &text(d.gametype_str(), d.gametype_strindex, strings, "")),
                 version: pick(s.revision, d.revision),
                 players: pick(s.players, d.players),
@@ -191,4 +202,61 @@ mod tests {
         let s = &servers(&r)[0];
         assert_eq!((s.name.as_str(), s.map.as_str(), s.players, s.max_players, s.secure, s.query_port), ("My server", "de_dust2", 3, 10, true, 27015));
     }
+
+    #[test]
+    fn master_projection_keeps_defaults_and_row_identity_with_missing_table_entry() {
+        use c_msg_gms_client_server_query_response::Server;
+        let indexed = Server {
+            deprecated_server_ip: Some(0xc000_0214),
+            game_port: Some(27016),
+            name_strindex: Some(0),
+            map_strindex: Some(1),
+            players: Some(u32::MAX),
+            ..Default::default()
+        };
+        let r = CMsgGmsClientServerQueryResponse {
+            servers: vec![
+                indexed.clone(),
+                Server {
+                    name_strindex: Some(u32::MAX),
+                    map_strindex: Some(50),
+                    gamedir_strindex: Some(51),
+                    players: Some(3),
+                    ..indexed.clone()
+                },
+                Server { name_strindex: Some(2), ..indexed.clone() },
+                Server { name_str: Some("Inline title".into()), name_strindex: Some(90), ..indexed },
+            ],
+            default_server_data: Some(Server {
+                query_port: Some(27015),
+                app_id: Some(42),
+                name_strindex: Some(3),
+                map_str: Some("fallback_map".into()),
+                gamedir_str: Some("default_dir".into()),
+                max_players: Some(16),
+                ..Default::default()
+            }),
+            server_strings: vec![
+                "\u{7d42}\u{70b9}\u{5730}\u{56f3}".repeat(32),
+                "custom_map".into(),
+                String::new(),
+                "\u{03a3}\u{03c4}\u{03b1}\u{03b8}\u{03bc}\u{03cc}\u{03c2}".into(),
+            ],
+            ..Default::default()
+        };
+        let rows: Vec<_> = servers(&r).into_iter().map(entry_from_wire).collect();
+        assert_eq!(rows.len(), 4); // Desktop, not the wire decoder, owns list deduplication.
+        assert_eq!((&rows[0].name, &rows[0].map), (&r.server_strings[0], &r.server_strings[1]));
+        assert_eq!((rows[0].players, rows[0].max_players), (u32::MAX, 16));
+        assert_eq!((rows[1].name.as_str(), rows[1].map.as_str()), (r.server_strings[3].as_str(), "fallback_map"));
+        assert_eq!((rows[1].players, rows[1].max_players), (3, 16));
+        assert_eq!(rows[0].game_dir, "default_dir");
+        assert!(rows[1].game_dir.is_empty()); // Do not infer launch metadata.
+        assert!(rows[2].name.is_empty()); // Explicit valid empty slot still wins.
+        assert_eq!(rows[3].name, "Inline title");
+        assert_eq!(rows[0].addr, "192.0.2.20:27015");
+        let row = ServerRowKey::from(&rows[0]);
+        assert!(rows.iter().all(|entry| ServerRowKey::from(entry) == row));
+    }
+
 }
