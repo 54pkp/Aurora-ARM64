@@ -13225,11 +13225,23 @@ impl BigPicture {
         })
     }
 
+    fn reader_view_host_allowed(&self, ctx: &egui::Context, demo: bool) -> bool {
+        if !self.deck_preview {
+            return !demo;
+        }
+        // The same deck presentation flag is used by untrusted desktop previews.
+        // Only the dedicated launcher's verified native session may use that path.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { ModeLabelsInput::live(self, demo).reader_view_preview_allowed(crate::odin_session::reader_home_context(ctx)) }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = ctx; false }
+    }
+
     fn reader_view_scope(&self,ctx:&egui::Context,app:&SteamApp,painted:bool)->Option<input::ReaderViewScope>{
         let scope=self.public_reader_scope(ctx,app,focus::reader::Layer::Page)?;
         let login_generation=app.qam_identity_epochs().0;
         if self.page()!=Page::Settings || !self.settings.is_section(settings::ACCESSIBILITY)
-            || self.deck_preview||self.in_game()||self.playback!=Playback::Idle
+            || !self.reader_view_host_allowed(ctx, app.demo)||self.in_game()||self.playback!=Playback::Idle
             || app.state.playing.is_some()||app.state.launching.is_some()||app.overlay.is_visible()
             || self.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Settings)
             || login_generation==0||input::quicktest_boundary_frame(ctx)
@@ -19210,6 +19222,11 @@ impl ModeLabelsInput {
             && !self.demo
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn reader_view_preview_allowed(self, native_panel: bool) -> bool {
+        self.is_dedicated_odin_session() && native_panel
+    }
+
     fn system_mode(self) -> &'static str {
         if self.steam_deck {
             t!("Steam Deck")
@@ -21526,6 +21543,28 @@ mod layout_tests {
         assert_eq!(bp.page(), page);
         bp.back(2.0);
         assert_eq!(bp.page(), Page::Search);
+    }
+
+    #[test]
+    fn m42w_reader_view_accepts_only_the_dedicated_odin_preview_on_its_native_panel() {
+        let odin = ModeLabelsInput {
+            linux_arm64: true, odin_session: true, steam_deck: false, deck_preview: true,
+            windowed: false, probe: false, demo: false,
+        };
+        assert!(odin.reader_view_preview_allowed(true));
+        // The splash label alone is not a physical session proof (e.g. a fallback).
+        assert!(!odin.reader_view_preview_allowed(false));
+        for preview in [
+            ModeLabelsInput { windowed: true, ..odin },
+            ModeLabelsInput { probe: true, ..odin },
+            ModeLabelsInput { demo: true, ..odin },
+            ModeLabelsInput { linux_arm64: false, ..odin },
+            ModeLabelsInput { odin_session: false, ..odin },
+            ModeLabelsInput { steam_deck: true, ..odin },
+            ModeLabelsInput { deck_preview: false, ..odin },
+        ] {
+            assert!(!preview.reader_view_preview_allowed(true));
+        }
     }
 
     #[test]
