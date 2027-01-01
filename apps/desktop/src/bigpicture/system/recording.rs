@@ -7324,10 +7324,16 @@ fn record_scoped_save_receipt(
     let already_diagnosed = result.as_ref().err().is_some_and(|reason|
         recording_storage_fault(reason) || *reason == "Recording storage limit reached");
     let (result, duration_ms, recovery_path) = match (managed, previous_phase) {
-        (Some(control), Some(SaveJobPhase::Cancelling)) if !already_diagnosed => {
+        (Some(control), Some(SaveJobPhase::Cancelling)) => {
+            // Accepted cancellation still owns the worker-exit fence when a
+            // diagnosed storage failure is the more useful terminal result.
             guard.cancel_exits.insert(job_id, control);
-            let recovery = if result.is_err() { recovery_path } else { None };
-            (Err(USER_CANCELLED), None, recovery)
+            if already_diagnosed {
+                (result, duration_ms, recovery_path)
+            } else {
+                let recovery = if result.is_err() { recovery_path } else { None };
+                (Err(USER_CANCELLED), None, recovery)
+            }
         }
         (Some(_), Some(phase)) if phase != SaveJobPhase::Publishing && matches!(result, Ok(Some(_))) => {
             (Err("Recording publication authorization revoked"), None, None)

@@ -383,6 +383,197 @@ mod tests {
     }
 
     #[test]
+    fn m43v_replay_cancel_storage_fault_waits_for_worker_and_releases_same_tail() {
+        use super::super::{
+            AsyncSaveStatus, ClosedReplaySegment, PublicationPermit, RECORDING_VOLUME_FULL,
+            REPLAY_SEGMENT_REQUESTED, RecordingScope, ReplayLedger, ReplayReadTicket, ReplaySegmentSave,
+            TrimSourceStamp, record_scoped_save_receipt,
+        };
+        use std::{
+            path::PathBuf,
+            sync::{Arc, Mutex, mpsc},
+            time::{Duration, Instant, UNIX_EPOCH},
+        };
+
+        const OLD: u64 = 41;
+        const NEXT: u64 = 42;
+        let scope = RecordingScope {
+            account: 1,
+            app_id: 2,
+            session: 3,
+            output: "fixture".into(),
+        };
+        let source = Arc::new(ReplayLedger::new("synthetic-ring".into(), "fixture".into()));
+        source
+            .state
+            .lock()
+            .unwrap()
+            .closed
+            .push_back(ClosedReplaySegment {
+                seq: 7,
+                start_ms: 10_000,
+                end_ms: 40_000,
+                path: "synthetic-fragment".into(),
+                stamp: TrimSourceStamp {
+                    len: 1,
+                    modified: UNIX_EPOCH,
+                    #[cfg(unix)]
+                    unix: (0, 0, 0, 0),
+                },
+                closed_at: Instant::now(),
+            });
+        let jobs = Arc::new(Mutex::new(AsyncSaveStatus::default()));
+        let read = || {
+            Arc::new(ReplayReadTicket {
+                source: Arc::downgrade(&source),
+                begin: 10_000,
+                end: 40_000,
+                pending_audio_generation: None,
+                deadline: OnceLock::new(),
+                seal: Mutex::new(None),
+            })
+        };
+        let admit = |job, grant: &PublicationPermit| {
+            let read = read();
+            let mut status = jobs.lock().unwrap();
+            status.check_replay_admission(&scope, &read, grant)?;
+            status.in_flight += 1;
+            status.scoped_pending.insert(job, scope.clone());
+            status.replay_reads.insert(job, read);
+            status.save_permits.insert(job, grant.clone());
+            Ok::<_, &'static str>(())
+        };
+        let old = PublicationPermit::new().for_managed_save();
+        let old_handle = old.4.as_ref().unwrap();
+        let old_path = PathBuf::from("synthetic-old.mp4");
+        let next = PublicationPermit::new().for_managed_save();
+        assert_eq!(admit(OLD, &old), Ok(()));
+        old_handle.advances_to(SaveJobPhase::WritingClip);
+
+        let segment = ReplaySegmentSave::claim(&source, 7).unwrap();
+        let (cancelled, finish) = mpsc::channel();
+        let (reported, recorded) = mpsc::channel();
+        let (release, exit) = mpsc::channel();
+        let (worker_jobs, worker_scope, worker_path, worker_permit) =
+            (Arc::clone(&jobs), scope.clone(), old_path.clone(), old.clone());
+        let timeout = Duration::from_secs(5);
+        old_handle.attach_worker(std::thread::spawn(move || {
+            finish.recv_timeout(timeout).unwrap();
+            assert_eq!(
+                worker_permit.publish::<()>(|| panic!("cancelled worker cannot publish")),
+                Err("Recording publication authorization revoked")
+            );
+            drop(segment); // Production releases the unpublished claim before reporting.
+            record_scoped_save_receipt(
+                &worker_jobs,
+                OLD,
+                Some(worker_scope.app_id),
+                Some(worker_path),
+                Some(worker_scope),
+                Err(RECORDING_VOLUME_FULL),
+                None,
+                None,
+            );
+            reported.send(()).unwrap();
+            let _ = exit.recv_timeout(timeout);
+        }));
+        let cancel = |job| {
+            jobs.lock()
+                .unwrap()
+                .job_permit(&scope, job)
+                .is_some_and(PublicationPermit::try_cancel_save_job)
+        };
+        assert!(cancel(OLD));
+        assert_eq!(admit(NEXT, &next), Err(REPLAY_SEGMENT_REQUESTED));
+        assert!(matches!(
+            ReplaySegmentSave::claim(&source, 7),
+            Err(REPLAY_SEGMENT_REQUESTED)
+        ));
+        cancelled.send(()).unwrap();
+        recorded.recv_timeout(timeout).unwrap();
+        assert!(!old_handle.worker_exited());
+        {
+            let status = jobs.lock().unwrap();
+            assert_eq!(status.completed[&OLD].result, Err(RECORDING_VOLUME_FULL));
+            assert_eq!(status.completed[&OLD].duration_ms, None);
+            assert_eq!(status.completed[&OLD].recovery_path, None);
+            assert!(status.last_completed_clip.is_none());
+            assert!(
+                !status.delivery_ready(OLD),
+                "diagnosed cancel escaped its worker-exit fence"
+            );
+            assert!(status.has_active_save());
+        }
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + timeout;
+        while !old_handle.worker_exited() {
+            assert!(Instant::now() < deadline, "synthetic replay worker did not exit");
+            std::thread::yield_now();
+        }
+        assert!(jobs.lock().unwrap().delivery_ready(OLD));
+        assert_eq!(admit(NEXT, &next), Ok(()));
+        let mut retry = ReplaySegmentSave::claim(&source, 7).expect("cancelled claim was not released");
+        let next_handle = next.4.as_ref().unwrap();
+        let (release_next, wait_next) = mpsc::channel::<()>();
+        next_handle.attach_worker(std::thread::spawn(move || {
+            let _ = wait_next.recv_timeout(timeout);
+        }));
+        assert_eq!(next_handle.phase(), SaveJobPhase::Queued);
+        assert!(!cancel(OLD));
+        assert!(!old.try_cancel_save_job());
+        record_scoped_save_receipt(
+            &jobs,
+            OLD,
+            Some(scope.app_id),
+            Some(old_path.clone()),
+            Some(scope.clone()),
+            Ok(Some(old_path)),
+            Some(30_000),
+            None,
+        );
+        assert!(jobs.lock().unwrap().job_permit(&scope, NEXT).unwrap().valid());
+
+        assert_eq!(
+            next.publish(|| {
+                retry.mark_linked();
+                Ok(())
+            }),
+            Ok(())
+        );
+        drop(retry);
+        let new_path = PathBuf::from("synthetic-next.mp4");
+        record_scoped_save_receipt(
+            &jobs,
+            NEXT,
+            Some(scope.app_id),
+            Some(new_path.clone()),
+            Some(scope.clone()),
+            Ok(Some(new_path.clone())),
+            Some(30_000),
+            None,
+        );
+        release_next.send(()).unwrap();
+        let status = jobs.lock().unwrap();
+        assert_eq!(status.completed[&OLD].result, Err(RECORDING_VOLUME_FULL));
+        assert_eq!(status.completed[&NEXT].result, Ok(new_path));
+        assert_eq!(
+            status
+                .pending_delivery
+                .iter()
+                .map(|r| r.job_id)
+                .collect::<Vec<_>>(),
+            [OLD, NEXT]
+        );
+        assert_eq!(status.in_flight, 0);
+        assert!(status.replay_reads.is_empty());
+        assert!(matches!(
+            ReplaySegmentSave::claim(&source, 7),
+            Err(REPLAY_SEGMENT_REQUESTED)
+        ));
+    }
+
+    #[test]
     fn m28o_finish_phase_distinguishes_cancel_publish_and_unclaimed_open_phases() {
         for phase in [
             SaveJobPhase::Queued,
