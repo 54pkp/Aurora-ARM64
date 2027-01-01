@@ -1180,6 +1180,17 @@ fn w53_thread_reply_never_edits_until_actual_field_visible() {
 #[cfg(test)]
 #[test]
 fn w53_thread_reply_publishes_wayland_ime_rect_only_when_visible_and_focused() {
+    check_thread_reply_wayland_ime(false);
+}
+
+#[cfg(test)]
+#[test]
+fn w53_thread_reply_retires_missing_popup_anchor_without_losing_current_ime() {
+    check_thread_reply_wayland_ime(true);
+}
+
+#[cfg(test)]
+fn check_thread_reply_wayland_ime(missing_anchor: bool) {
     use crate::bigpicture::{osk_prefs::{OskPositionMode, OskPreferences}, steam_skin_switch::ActiveSkin};
     use crate::test_textures::FrameTextures;
     use egui::{Event, IMEPurpose, RawInput, ViewportId};
@@ -1206,6 +1217,10 @@ fn w53_thread_reply_publishes_wayland_ime_rect_only_when_visible_and_focused() {
                 let mut reply = Actions::default();
                 reply.draft = draft.into();
                 reply.cursor = Some(cursor);
+                let key_a = Id::unique(("bp-osk-k", 2usize, 1usize));
+                let stale_anchor = Id::new(("fixture-reply-ime-popup", dock_top, detail));
+                let mut painted_anchor = None;
+                let mut previous_ime = None;
 
                 // A new OSK Area measures invisibly in the first single pass. A
                 // cold open must not lend Wayland a predicted field/caret.
@@ -1232,8 +1247,19 @@ fn w53_thread_reply_publishes_wayland_ime_rect_only_when_visible_and_focused() {
                     viewport.focused = Some(focused);
                     viewport.minimized = Some(false);
                     let mut actual_keyboard = None;
+                    let mut current_pass_ime = None;
+                    let mut preexisting_ime = false;
+                    // Explicitly give the retirement frame the last *real*
+                    // published rectangle, as if an earlier same-pass painter
+                    // had left it behind. A fresh egui run itself starts empty.
+                    let retiring = matches!(step, 1 | 3 | 7) || (step == 5 && !missing_anchor);
+                    let old_output = if retiring { previous_ime } else { None };
                     let mut out = ctx.run_ui(input, |ui| {
                         ui.set_clip_rect(clip);
+                        preexisting_ime = ctx.output(|o| o.ime.is_some());
+                        if let Some(old) = old_output {
+                            ctx.output_mut(|o| o.ime = Some(old));
+                        }
                         if step == -1 {
                             reply.open_editor(&ctx, scope);
                             let ed = reply.editor.as_mut().unwrap();
@@ -1245,11 +1271,13 @@ fn w53_thread_reply_publishes_wayland_ime_rect_only_when_visible_and_focused() {
                         }
                         if step == 5 {
                             let ed = reply.editor.as_mut().unwrap();
-                            assert!(ed.keyboard.open_extended_popup(
-                                Id::new(("fixture-reply-ime-popup", dock_top, detail)),
-                                Rect::from_min_size(pos2(120.0, 480.0), vec2(48.0, 48.0)),
-                                'a',
-                            ));
+                            // Steam OSK re-resolves the anchor against the
+                            // current visible caps. The open API alone does
+                            // not establish an owner: an arbitrary ID is
+                            // correctly retired by the real overlay.
+                            let rect = painted_anchor.expect("step 4 painted the real a cap");
+                            let anchor = if missing_anchor { stale_anchor } else { key_a };
+                            assert!(ed.keyboard.open_extended_popup(anchor, rect, 'a'));
                             assert!(ed.keyboard.has_extended_popup());
                         }
                         let mut presses: Vec<_> = button.into_iter().map(|p| (p, false)).collect();
@@ -1257,10 +1285,24 @@ fn w53_thread_reply_publishes_wayland_ime_rect_only_when_visible_and_focused() {
                         assert!(presses.is_empty());
                         reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, detail);
                         actual_keyboard = osk::painted_keyboard_rect(&ctx);
+                        current_pass_ime = ctx.output(|o| o.ime);
                     });
                     textures.finish(&mut out);
+                    assert_eq!(out.platform_output.num_completed_passes, 1);
+                    assert!(!preexisting_ime, "old output must not cross egui runs step={step}");
+                    if retiring {
+                        assert!(old_output.is_some(), "retirement must clear a real preceding rectangle step={step}");
+                    }
+                    assert_eq!(
+                        current_pass_ime.map(|ime| (ime.rect, ime.cursor_rect)),
+                        out.platform_output.ime.map(|ime| (ime.rect, ime.cursor_rect)),
+                        "distinguish actual pass ownership from appended output step={step}",
+                    );
+                    previous_ime = out.platform_output.ime;
+                    assert_eq!(reply.draft, draft, "IME rectangle lifecycle must not edit the draft");
+                    assert!(reply.offer.is_none() && reply.pending.is_none() && !reply.sending);
 
-                    let expect_ime = matches!(step, 0 | 2 | 4 | 6);
+                    let expect_ime = matches!(step, 0 | 2 | 4 | 6) || (step == 5 && missing_anchor);
                     if expect_ime {
                         let keyboard = actual_keyboard.expect("real keyboard paint");
                         assert_eq!(keyboard.center().y < bounds.center().y, dock_top);
@@ -1283,6 +1325,19 @@ fn w53_thread_reply_publishes_wayland_ime_rect_only_when_visible_and_focused() {
                         assert!(!keyboard.intersect(ime.cursor_rect).is_positive(),
                             "cursor_rect={:?} overlaps keyboard={:?} step={step} scale={scale} top={dock_top} detail={detail}",
                             ime.cursor_rect, keyboard);
+                        if step == 4 {
+                            let cap = ctx.read_response(key_a).expect("a cap in the actual returned keyboard");
+                            assert!(cap.rect.is_positive() && keyboard.contains_rect(cap.rect),
+                                "a cap must be fully in the real keyboard scale={scale} top={dock_top} detail={detail}");
+                            assert!(ctx.read_response(stale_anchor).is_none(),
+                                "the deliberately absent anchor must not be a registered widget");
+                            painted_anchor = Some(cap.rect);
+                        }
+                        if step == 5 && missing_anchor {
+                            assert!(!reply.editor.as_ref().unwrap().keyboard.has_extended_popup(),
+                                "the absent cap must retire even though the current focused field remains valid");
+                            break;
+                        }
                         if step == 6 {
                             let ed = reply.editor.as_ref().expect("B on extended popup must keep editor open");
                             assert!(!ed.keyboard.has_extended_popup());
