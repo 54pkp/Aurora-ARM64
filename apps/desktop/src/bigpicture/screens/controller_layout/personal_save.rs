@@ -1217,6 +1217,23 @@ impl PersonalRename {
     }
 }
 
+// Renaming only changes the exact record's title and revision. Preserve the
+// reviewed action set; unlike opening a different record, there is no new
+// mapping or set order to project.
+fn apply_rename_receipt(picker: &mut Picker, previous: &PersonalTemplate, record: PersonalTemplate) {
+    if let Some(opener) = picker
+        .personal_record_opener
+        .as_mut()
+        .filter(|opener| opener.matches(previous))
+    {
+        opener.revision = record.revision;
+    }
+    picker.personal_rows_checked = false;
+    picker.personal_rows = None;
+    picker.notice = Some(Notice::PersonalRenamed(record.id, record.revision));
+    picker.personal_record = Some(record);
+}
+
 pub(super) fn draw_rename(picker: &mut Picker, proof: &std::sync::Arc<PersonalProof>,
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32, step: f32,
     rect: &impl Fn(f32) -> Rect, key: &impl Fn(usize) -> Id, ready: bool,
@@ -1258,16 +1275,7 @@ pub(super) fn draw_rename(picker: &mut Picker, proof: &std::sync::Arc<PersonalPr
                     RenameReply::Saved(record) if proof.current(bp, f, picker.native_endpoint.as_ref()) => {
                         // The worker verified publication of this exact record.
                         // No prior receipt can update an editor that replaced it.
-                        if let Some(opener) = picker.personal_record_opener.as_mut()
-                            .filter(|opener| opener.matches(&edit.record))
-                        {
-                            opener.revision = record.revision;
-                        }
-                        picker.personal_rows_checked = false;
-                        picker.personal_rows = None;
-                        picker.notice = Some(Notice::PersonalRenamed(record.id, record.revision));
-                        picker.personal_record = Some(record);
-                        picker.summary_set = 0;
+                        apply_rename_receipt(picker, &edit.record, record);
                         close = true;
                     }
                     RenameReply::InvalidName => edit.failure = Some(t!("Already exists")),
@@ -1371,8 +1379,10 @@ pub(super) fn draw_rename(picker: &mut Picker, proof: &std::sync::Arc<PersonalPr
         // Dropping the pending lease revokes an uncommitted write and drains
         // its private receiver. It cannot paint or close a replacement draft.
         picker.personal_rename_return = true;
+        picker.review_contact_retired |= ui.input(|i| i.pointer.primary_down());
         picker.displayed = None;
         bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
         bp.focus.moved = true;
         ui.ctx().request_repaint();
     } else {
@@ -1455,6 +1465,82 @@ impl RenamePending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_personal_rename_keeps_reviewed_action_set_and_exact_return_anchor() {
+        let scope = PersonalScope {
+            owner: 7,
+            app: 42,
+            device: PersonalDevice {
+                id: "fixture".into(),
+                backend: "SDL3".into(),
+                vendor: 1,
+                product: 2,
+            },
+        };
+        let mut document = LayoutDocument::automatic();
+        document.set_title("Original");
+        let added = document.add_action_set("Walk").unwrap();
+        let other = document.add_action_set("Drive").unwrap();
+        let original = PersonalTemplate {
+            id: 7,
+            revision: 4,
+            scope: scope.clone(),
+            origin: PersonalOrigin {
+                choice: BindingChoice::Auto,
+                revision: 1,
+                document: document.write(),
+            },
+            content: PersonalContent::Document(document.write()),
+        };
+        let mut picker = Picker {
+            view: View::PersonalTemplates,
+            summary_set: 2,
+            personal_record: Some(original.clone()),
+            personal_rows_checked: true,
+            personal_rows: Some(vec![original.clone()]),
+            personal_record_opener: Some(PersonalRecordOpener {
+                scope,
+                id: original.id,
+                revision: original.revision,
+                scroll: 135.0,
+            }),
+            ..Picker::default()
+        };
+        let before = Preview::new(document.clone());
+        let selected = before.action_sets[picker.summary_set - 1].name.clone();
+        assert!(selected == added || selected == other);
+        document.set_title("新名称");
+        let renamed = PersonalTemplate {
+            revision: 5,
+            content: PersonalContent::Document(document.write()),
+            ..original.clone()
+        };
+
+        apply_rename_receipt(&mut picker, &original, renamed.clone());
+
+        let actual = picker.personal_record.as_ref().unwrap();
+        let after = Preview::new(actual.document().unwrap());
+        assert_eq!(actual, &renamed);
+        assert_eq!(picker.summary_set, 2);
+        assert_eq!(after.action_sets[picker.summary_set - 1].name, selected);
+        assert_eq!(actual.origin, original.origin);
+        let opener = picker.personal_record_opener.as_ref().unwrap();
+        assert!(opener.matches(actual));
+        assert!(!opener.matches(&original));
+        assert_eq!(opener.scroll, 135.0);
+        assert!(matches!(picker.notice, Some(Notice::PersonalRenamed(7, 5))));
+        assert!(!picker.personal_rows_checked && picker.personal_rows.is_none());
+
+        // A no-op repeat must not promote a different record's return anchor.
+        let unrelated = picker.personal_record_opener.as_mut().unwrap();
+        unrelated.id = 81;
+        unrelated.revision = 1;
+        apply_rename_receipt(&mut picker, &renamed, renamed.clone());
+        let unrelated = picker.personal_record_opener.as_ref().unwrap();
+        assert_eq!((unrelated.id, unrelated.revision), (81, 1));
+        assert_eq!(picker.summary_set, 2);
+    }
 
     fn base_rename_fixture(doc: LayoutDocument, revision: u64) -> ActionSetContext {
         use sha2::{Digest, Sha256};
