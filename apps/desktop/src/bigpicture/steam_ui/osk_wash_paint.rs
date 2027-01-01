@@ -282,13 +282,9 @@ fn paint_test_osk_mode_ink(
     word: &str,
     scale: f32,
 ) {
-    // Both hosts share this painter but mount it under different parents.
-    // The function-local module loads the real source without listing a
-    // second copy of its tests alongside the host's normal module.
-    #[allow(dead_code)]
-    #[path = "osk_extra_paint.rs"]
-    mod frame_ink;
-    use frame_ink::{
+    // Both hosts expose their already mounted shared ink sibling here.
+    // Do not load the painter or register its tests a second time.
+    use super::extra_paint::{
         CandidateBarStatus, layout_candidate_bar_measured, layout_emoji_panel,
         paint_candidate_bar, paint_emoji_panel_chrome,
     };

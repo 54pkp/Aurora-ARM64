@@ -32,6 +32,9 @@ mod main_menu_row_paint;
 mod game_menu_row_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/osk_extra_paint.rs"]
 mod osk_extra_paint;
+// Use the same sibling module name as desktop osk.rs for shared tests.
+#[cfg(test)]
+use osk_extra_paint as extra_paint;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/gap5_geometry.rs"]
 mod gap5_geometry;
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/gap15_rules.rs"]
