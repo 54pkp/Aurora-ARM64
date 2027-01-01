@@ -1044,11 +1044,14 @@ impl GameVolumeView {
 struct TrackReceipt {
     request: u64,
     target: Intent,
+    // Only the native per-app mixer sets this, on an otherwise live reveal.
+    // Scope/route retirement still drops the receipt (including ABA changes).
+    reveal_display_only: bool,
 }
 
 impl TrackReceipt {
     fn new(request: u64, target: Intent) -> Self {
-        Self { request, target }
+        Self { request, target, reveal_display_only: false }
     }
 }
 
@@ -1461,6 +1464,10 @@ impl Panel {
         true
     }
 
+    pub(super) fn presented_audio_owner(&self) -> Option<AudioScope> {
+        self.audio_owner.filter(|_| self.audio_visit.as_ref().is_some_and(|v| v.load(Ordering::Acquire)))
+    }
+
     pub(super) fn sync_audio_scope(&mut self, bp: &mut BigPicture, f: &Frame<'_>, eligible: bool) -> Option<AudioScope> {
         let s = &f.app.state;
         let owner = (eligible && !f.app.demo && !f.app.exiting
@@ -1477,14 +1484,11 @@ impl Panel {
         let now = Instant::now();
         if self.audio_owner != owner {
             self.app_volume.retire_steam_launch();
-            self.mixer.reset();
-            self.mixer_opener.retire();
+            self.dismiss_mixer();
             self.mic_mute = MicMuteGate::default();
             self.game_volume_view = None;
             self.game_mixer_request = None;
-            self.per_app_mixer_request = None;
             self.game_terminal_note = None;
-            self.per_app_terminal_note = None;
             self.mic_mute_request = None;
             self.revoke_audio_visit();
             self.audio_owner = owner;
@@ -1604,11 +1608,9 @@ impl Panel {
         f: &mut Frame<'_>,
         step: Step,
         action_free: bool,
+        owner: Option<AudioScope>,
     ) -> bool {
         let mut view = GameVolumeView::resolve(bp.playback, f.app.state.playing);
-        let eligible = rows.active && super::super::handoff::focused(rows.ui.ctx())
-            && !rows.ui.ctx().will_discard();
-        let owner = self.sync_audio_scope(bp, f, eligible);
         // A local shortcut's profile may be absent or synthetic. Only the
         // library's unique current direct-child lease may authorize its track.
         let lease = match (view, owner) {
@@ -1719,34 +1721,61 @@ impl Panel {
         f: &Frame<'_>,
         step: Step,
         action_free: bool,
+        reveal_ui: Option<&egui::Ui>,
     ) -> bool {
         let ctx = rows.ui.ctx().clone();
         let eligible = rows.active && !f.app.exiting && !f.app.demo
             && super::super::handoff::focused(&ctx) && !ctx.will_discard();
-        if !eligible {
+        let reveal_ui = reveal_ui.filter(|ui| !ui.is_enabled() && !rows.active
+            && !f.app.exiting && !f.app.demo && super::super::handoff::focused(&ctx)
+            && !ctx.will_discard() && self.presented_audio_owner().is_some());
+        let mode = super::NativeAudioPaint::for_parent(
+            eligible || reveal_ui.is_some(), true, true, reveal_ui.is_some());
+        // Isolate the opener too: its nominal row registers a logical focus ID
+        // even when the pointer hit-clip is empty. Only height may escape the
+        // disabled paint; the parent's real focus collection stays untouched.
+        super::with_qam_mixer_rows(rows, reveal_ui, |rows| {
+            let toggled = self.paint_mixer_opener(rows, mode, action_free);
+            if toggled {
+                if !self.mixer_open
+                    && let (Some(owner), Some(visit)) = (self.audio_owner, self.audio_visit.as_ref())
+                {
+                    bp.system.publish_qam_mixer_probe_targets(owner, Arc::clone(visit), Vec::new(), &ctx);
+                }
+                play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
+                ctx.request_repaint();
+            }
+            if !self.mixer_open {
+                return toggled;
+            }
+            self.show_mixer_rows(rows, bp, f, step, action_free && !toggled, mode == super::NativeAudioPaint::Reveal) || toggled
+        })
+    }
+
+    // Share the real opener/retirement transition with the synthetic frame
+    // regressions, without constructing or contacting a SystemMonitor.
+    fn paint_mixer_opener(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        mode: super::NativeAudioPaint,
+        action_free: bool,
+    ) -> bool {
+        use super::NativeAudioPaint;
+        if mode == NativeAudioPaint::Inactive {
             self.dismiss_mixer();
         }
+        let live = mode == NativeAudioPaint::Live;
         let toggled = draw_mixer_opener(
             &mut self.mixer_opener, rows, Self::mixer_button_id(),
-            self.mixer_open, eligible, action_free,
+            self.mixer_open, live, action_free && live,
         );
         if toggled {
             self.mixer.reset();
             self.per_app_mixer_request = None;
             self.per_app_terminal_note = None;
             self.mixer_open = !self.mixer_open;
-            if !self.mixer_open
-                && let (Some(owner), Some(visit)) = (self.audio_owner, self.audio_visit.as_ref())
-            {
-                bp.system.publish_qam_mixer_probe_targets(owner, Arc::clone(visit), Vec::new(), &ctx);
-            }
-            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
-            ctx.request_repaint();
         }
-        if !self.mixer_open {
-            return toggled;
-        }
-        self.show_mixer_rows(rows, bp, f, step, action_free && !toggled) || toggled
+        toggled
     }
 
     /// Contents-only entry for a native Quick Settings mixer subpage.
@@ -1757,10 +1786,12 @@ impl Panel {
         f: &Frame<'_>,
         step: Step,
         action_free: bool,
+        revealing: bool,
     ) -> bool {
         let ctx = rows.ui.ctx().clone();
         let eligible = rows.active && super::super::handoff::focused(&ctx) && !ctx.will_discard();
-        let owner = self.sync_audio_scope(bp, f, eligible);
+        let owner = if revealing { self.presented_audio_owner() }
+            else { self.sync_audio_scope(bp, f, eligible) };
         let control = &bp.sys_status.controls;
         let publication = (!f.app.demo && !control.unavailable && !control.loading && !control.switching)
             .then(|| control.app_stream_backend.map(|backend| super::app_volume_target::Publication {
@@ -1785,16 +1816,38 @@ impl Panel {
                 );
             }
         }
-        let intent = self.mixer.draw(
-            rows, step, publication, owner.is_some() && action_free, control.pending_mixer,
-        );
-        if let (Some(scope), Some(visit)) = (owner, self.audio_visit.as_ref()) {
+        // Detach the existing receipt for display only before invalidating
+        // its old execution lease. Never adopt an already unowned request.
+        if revealing && let Some(r) = self.per_app_mixer_request.as_mut()
+            && self.mixer.owns_receipt(&r.target)
+        {
+            r.reveal_display_only = true;
+        }
+        let intent = if revealing {
+            super::paint_qam_mixer_reveal(&mut self.mixer, rows, publication, control.pending_mixer);
+            None
+        } else {
+            self.mixer.draw(rows, step, publication, owner.is_some() && action_free, control.pending_mixer)
+        };
+        if !revealing && let (Some(scope), Some(visit)) = (owner, self.audio_visit.as_ref()) {
             bp.system.publish_qam_mixer_probe_targets(
                 scope, Arc::clone(visit), self.mixer.probe_targets().to_vec(), &ctx,
             );
         }
         self.per_app_mixer_request = self.per_app_mixer_request.take()
-            .filter(|r| self.mixer.owns_receipt(&r.target));
+            .filter(|r| {
+                if r.reveal_display_only {
+                    // A reveal has revoked the old control's execution lease.
+                    // Retain only receipt *display* for the same observed track
+                    // and owner; do not resurrect the lease on the next live
+                    // paint. Owner/route retirement above still clears it.
+                    owner.is_some() && r.target.owner() == owner
+                        && latest_receipt_id.is_none_or(|id| id <= r.request)
+                        && publication.is_some_and(|latest| r.target.note_identity().matches_publication(latest))
+                } else {
+                    self.mixer.owns_receipt(&r.target)
+                }
+            });
         if self.per_app_terminal_note.as_ref().is_some_and(|note| {
             !note.valid(owner, self.audio_visit.as_ref(), global_rev, latest_receipt_id, publication, now)
         }) {
@@ -1964,10 +2017,9 @@ impl Panel {
         f: &Frame<'_>,
         step: Step,
         action_free: bool,
+        owner: Option<AudioScope>,
     ) -> bool {
         let ctx = rows.ui.ctx().clone();
-        let eligible = rows.active && !ctx.will_discard() && super::super::handoff::focused(&ctx);
-        let owner = self.sync_audio_scope(bp, f, eligible);
         let sent = self.show_mic_mute_in_scope(rows, &bp.sys_status, &mut bp.system, step, action_free, owner);
         if sent {
             play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
@@ -2601,7 +2653,7 @@ impl Panel {
         // The fallback host section exposes the same exact-track mixer.
         // Steam Quick Settings may call this widget in its native section.
         if !controls.unavailable {
-            self.show_mixer(rows, bp, f, step, true);
+            self.show_mixer(rows, bp, f, step, true, None);
         }
         rows.separator();
     }
@@ -2617,6 +2669,181 @@ fn output_tile_widths(rect_width: f32, s: f32) -> (f32, f32) {
 mod tests {
     use super::super::super::system::Target;
     use super::*;
+    #[test]
+    fn w53_native_stock_reveal_preserves_expanded_mixer_until_real_retirement() {
+        use super::super::{NativeAudioPaint, QuickAccess, Section, Dir, Place, Press,
+            clipped_child, quick_settings as qs, rail};
+        use super::super::app_volume_target::{Publication, StreamBackend};
+        use super::super::super::system::audio_mixer::{AppAudioStream, PulseStreamReceipt, PulseTrackOwner};
+        use egui::{Id, Rect, Rangef, Pos2, vec2};
+        use ui::Theme;
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
+                    super::super::super::steam_skin_switch::ActiveSkin::SteamGameMode));
+                let s = 1.42_f32 * 1.50;
+                let view = Rect::from_min_size(pos2(300.0, 100.0),
+                    vec2(300.0 * (1.50 / 1.30), 261.05 * s));
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+                let theme = Theme::default();
+                let opener = Panel::mixer_button_id();
+                let output = qa_id("system-output");
+                let auto = qa_id("auto-scale-ui");
+                let tab = Id::new("m42q-native-stock-rail");
+                let owner = AudioScope { account: 1, login: 2, playing: Some(42), playing_revision: 5 };
+                let visit = Arc::new(AtomicBool::new(true));
+                let mut drawer = QuickAccess::new(0.0, Section::System);
+                drawer.controls.audio_owner = Some(owner);
+                drawer.controls.audio_visit = Some(Arc::clone(&visit));
+                drawer.controls.mixer_open = true;
+                drawer.sections[Section::System.index()].focus.current = Some(output);
+                let streams = [41_u32, 42].map(|id| AppAudioStream {
+                    stream_id: id.to_string(), app_identity: Default::default(),
+                    app_name: format!("Synthetic track {id}"), binary_name: "fixture".into(),
+                    app_id: Some(42), secure_pid: Some(id),
+                    pulse_receipt: Some(PulseStreamReceipt {
+                        sink: 7, serial: 300 + u64::from(id), game: Some(42),
+                        process_pid: Some(id), secure_pid: Some(id), observed_gain: true,
+                        observed_mute: Some(false),
+                        track_owner: Some(PulseTrackOwner { daemon_cookie: 9, process_start: u64::from(id),
+                            sink_serial: 33 }),
+                    }),
+                    volume_pct: 26, muted: false,
+                });
+                let publication = Publication { streams: &streams,
+                    owner: Some(owner), backend: StreamBackend::ObservedPulseSinkInput };
+                let model = qs::QuickSettingsSectionsModel {
+                    brightness_pct: Some(48), can_set_brightness: true,
+                    volume_pct: Some(52), volume_muted: false, can_set_volume: true,
+                    microphone_pct: Some(41), airplane_mode: Some(false), wifi_enabled: Some(false),
+                    bluetooth_enabled: Some(false), night_mode: Some(false), auto_scale_ui: Some(false),
+                };
+                let availability = qs::QuickSettingsAvailability {
+                    airplane_disabled: Some("Unavailable"), wifi_disabled: Some("Unavailable"),
+                    bluetooth_disabled: Some("Unavailable"), ..Default::default()
+                };
+                let mut now = 2.0;
+                let mut run = |drawer: &mut QuickAccess, scroll_css: f32, dir, press: bool,
+                    current_visit: bool, clear: bool| {
+                    now += 0.025;
+                    let pos = scroll_css * s;
+                    let section = &mut drawer.sections[Section::System.index()];
+                    let panel = &mut drawer.controls;
+                    let mut record = None;
+                    let mut sent_opener_focus = false;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                        ..Default::default() }, |ui| {
+                        let body = clipped_child(ui, view, view);
+                        let frame = rail::begin_focus(&body, &mut section.focus, rail::RailInput {
+                            preferred_entry: &[], visible_tabs: &[tab], active_tab: tab,
+                            decky_subpage: false, dir, pressed: press, active: clear,
+                        });
+                        section.focus.item(&body, tab, Rect::from_min_size(
+                            pos2(view.right(), view.top()), vec2(48.0, 48.0)), ui.clip_rect(), Place::Bar);
+                        qs::begin_row_reveal_pass(&ctx, pos, false);
+                        let drag = qs::QuickSettingsDragTargets {
+                            scope: Some(qs::QuickSettingsDragScope {
+                                account: owner.account, login: owner.login, launch_epoch: 3,
+                                game: owner.playing, launch_revision: owner.playing_revision,
+                                drawer: 6, visit: 1, page_visit: 7, configure: Some(8),
+                                viewport: ctx.viewport_id(), pixels_per_point: ctx.pixels_per_point().to_bits(),
+                                bounds: view,
+                            }),
+                            ..Default::default()
+                        };
+                        let (end, action) = qs::draw_scoped_quick_settings_sections(
+                            &body, &mut section.focus, frame.step.0, frame.step.1, view, view,
+                            view.top() - pos, s, clear, pos > 0.5, Place::Page, &model, availability, drag);
+                        let (offer, settled) = super::super::take_stock_row_reveal(&ctx, &mut section.focus);
+                        let revealing = offer.is_some() || settled;
+                        // Same native Output anchor as the stock-parent W48 regression.
+                        let span = super::super::super::steam_ui::qam::panel_paint::qam_content_span(view, s);
+                        let output_rect = Rect::from_min_size(pos2(span.min, end), vec2(span.span(), 88.0 * s));
+                        if !revealing && clear {
+                            section.focus.item(&body, output, output_rect, view, Place::Page);
+                        }
+                        let paint = NativeAudioPaint::for_parent(clear,
+                            current_visit && panel.presented_audio_owner().is_some(), clear, revealing);
+                        let mut rows = DrawerRows { ui: &body, focus: &mut section.focus,
+                            theme: &theme, clip: view, span, y: output_rect.bottom(), s,
+                            active: paint == NativeAudioPaint::Live, place: Place::Page, open_style: true };
+                        let reveal_ui = (paint == NativeAudioPaint::Reveal).then(|| {
+                            let mut disabled = clipped_child(ui, body.max_rect(), body.clip_rect());
+                            disabled.disable();
+                            disabled
+                        });
+                        let (toggled, sent, height) = super::super::with_qam_mixer_rows(
+                            &mut rows, reveal_ui.as_ref(), |rows| {
+                                let toggled = panel.paint_mixer_opener(rows, paint, action.is_none() && !revealing);
+                                let start = rows.y;
+                                let mut sent = false;
+                                if panel.mixer_open {
+                                    if paint == NativeAudioPaint::Reveal {
+                                        super::super::paint_qam_mixer_reveal(&mut panel.mixer, rows, Some(publication), false);
+                                    } else {
+                                        sent = panel.mixer.draw(rows, Step { item: frame.step.0, delta: frame.step.1 },
+                                            Some(publication), action.is_none(), false).is_some();
+                                    }
+                                }
+                                (toggled, sent, rows.y - start)
+                            });
+                        if paint == NativeAudioPaint::Reveal {
+                            // Capture observations only; assert after consuming the frame.
+                            sent_opener_focus = rows.focus.exists(opener);
+                        }
+                        let open = panel.mixer_open;
+                        let probes = panel.mixer.probe_targets().len();
+                        let auto_visible = rows.focus.exists(auto);
+                        if offer.is_none() {
+                            if frame.entered_empty { rows.focus.end_drawer_entry(&[], tab); }
+                            else { rows.focus.end(&[], tab); }
+                        }
+                        record = Some((offer, settled, action, height, open, toggled, sent, probes,
+                            rows.focus.current, auto_visible));
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert!(!sent_opener_focus, "passive opener leaked into the parent's focus set");
+                    record.expect("real parent and mixer painted")
+                };
+
+                let before = run(&mut drawer, 550.0, None, false, true, true);
+                assert!(before.4 && before.3 > 0.0 && !before.9);
+                assert_eq!(before.8, Some(output));
+                let first = run(&mut drawer, 550.0, Some(Dir::Up), true, true, true);
+                let (key, rect) = first.0.expect("clipped stock row offered a real reveal");
+                assert_eq!(key, auto);
+                let target = rect.top() / s - 8.0;
+                let middle = run(&mut drawer, rect.top() / s + 1.0, None, true, true, true);
+                let settle = run(&mut drawer, target, None, true, true, true);
+                assert!(middle.0.is_some() && !middle.1, "interpolation is still a read-only reveal");
+                assert!(settle.1 && settle.8 == Some(auto), "same visit lands on Auto");
+                for frame in [first, middle, settle] {
+                    assert!(frame.4 && !frame.5 && !frame.6 && frame.7 == 0 && frame.2.is_none());
+                    assert!((frame.3 - before.3).abs() < 0.1, "expanded cohort must not collapse or jump");
+                }
+                assert!(Arc::ptr_eq(drawer.controls.audio_visit.as_ref().unwrap(), &visit));
+                assert!(visit.load(Ordering::Acquire));
+                drawer.input(&[(Press::B, false)], 10.0);
+                assert!(!drawer.controls.mixer_open && drawer.closing.is_none());
+                assert_eq!(drawer.sections[Section::System.index()].focus.current, Some(opener));
+
+                // A real invalid/obscured visit goes through the actual
+                // opener's retirement path, rather than preserving the layout.
+                for (current_visit, clear) in [(false, true), (true, false)] {
+                    drawer.controls.mixer_open = true;
+                    let retired = run(&mut drawer, 550.0, None, false, current_visit, clear);
+                    assert!(!retired.4 && retired.3 == 0.0 && !retired.6 && retired.7 == 0);
+                }
+                drawer.controls.mixer_open = true;
+                drawer.controls.reset_app_volume();
+                assert!(!drawer.controls.mixer_open && !visit.load(Ordering::Acquire));
+            });
+        }
+    }
     #[test]
     fn w34_dedicated_volume_requires_a_unique_consistent_playback_and_retires_receipts() {
         use crate::builtin::library::RunningShortcut;
