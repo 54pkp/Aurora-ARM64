@@ -37853,6 +37853,11 @@ fn ordinary_picker_hides_history(area: Rect, clip: Rect, view: Rect, height: f32
     uncovered.is_positive() && visible.is_positive() && visible.height() >= 40.0 * scale
 }
 
+pub(super) fn repaint_chat_picker_host_back(bp: &BigPicture, app: &crate::app::SteamApp,
+    ctx: &egui::Context, target: ChatTarget) {
+    chat_history::repaint_picker_host_back(bp, app, ctx, target);
+}
+
 fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: ChatTarget) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -38508,10 +38513,11 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         chat_history::picker_history_gap(bp, ui, f, target, false, false);
         return f.view.height();
     }
-    let picker_reader_surface = chat_interactive && connected && !quick_was_open
+    let picker_reader_conditions = connected && !quick_was_open && !url_modal_open
         && !bp.drafts.quick_chat_open() && !bp.chat_keys && !bp.osk_open()
         && pending_url.is_none() && !f.app.exiting && !bp.osk.composing()
         && bp.drafts.accepts_picker_owner(&f.app.state);
+    let picker_reader_surface = chat_interactive && picker_reader_conditions;
     if area.height() < 40.0 * s {
         // Prove the actual ordinary tray, not merely a boolean overlay or
         // an already-too-short viewport, removed the last drawable parent.
@@ -38715,10 +38721,22 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         (sc.target - sc.pos).abs() > 0.5
     };
     let explicit_scroll = wheel != 0.0 || nudge != 0.0;
+    let picker_return_surface = !bp.chat_emoticon_picker && !ordinary_picker_invalidated && !ordinary_picker_reopened;
+    // The actual host Back close remains paint-only. Only this exact receipt
+    // can park a previously painted reader until the next ordinarily live
+    // transcript; never substitute these conditions for chat_interactive.
+    let host_picker_back = bp.chat_picker_back_paint_only(f.app, ui.ctx(), target)
+        .then(|| {
+            // A real scroll in the closing batch still retires the old
+            // reader, even if the disabled body cannot receive the packet.
+            let scroll_packet = ui.input(|i| i.raw.events.iter().any(|event|
+                matches!(event, egui::Event::MouseWheel { delta, .. } if *delta != egui::Vec2::ZERO)));
+            picker_return_surface && picker_reader_conditions && !scroll_packet && f.stick_scroll == 0.0
+        });
     let prepend = chat_history::restore_prepend(bp, ui, f, target, area,
         follow || explicit_scroll || motion, explicit_scroll,
-        picker_reader_surface && !bp.chat_emoticon_picker
-            && !ordinary_picker_invalidated && !ordinary_picker_reopened);
+        picker_reader_surface && picker_return_surface, host_picker_back,
+        BigPicture::chat_picker_back_new_input(ui.ctx()));
     let sc = bp.scroller(&key);
     if let Some(offset) = prepend {
         sc.pos = offset;
