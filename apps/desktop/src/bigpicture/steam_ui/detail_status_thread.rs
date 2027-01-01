@@ -77,6 +77,8 @@ struct Reader {
     first_draw: bool,
     resume_pending: bool,
     editor_scroll: Option<(Scroller, f32)>,
+    reading_anchor: Option<ReadingAnchor>,
+    reading_reload: bool,
     stage: Stage,
     rows: Vec<FriendThreadComment>,
     cursor: Option<FriendThreadCursor>,
@@ -90,6 +92,95 @@ struct Reader {
     test_access: Option<bool>,
     #[cfg(test)]
     test_transient: (bool, bool),
+}
+
+/// An inert reading coordinate from this exact Reader, not a reply/gesture
+/// token. Keep the first visible comment by receipt ID, not by array index.
+#[derive(Clone, Copy)]
+struct ReadingAnchor {
+    comment: u64,
+    offset: f32,
+    clip_in_view: f32,
+    gap: f32,
+    scale: f32,
+    frame: u64,
+}
+
+impl ReadingAnchor {
+    fn observe(comment: u64, row: Rect, clip: Rect, top: f32, view_top: f32, scale: f32, frame: u64) -> Option<Self> {
+        if comment == 0 || !row.is_positive() || !row.is_finite()
+            || !clip.is_positive() || !clip.is_finite() || !scale.is_finite() || scale <= 0.0
+        {
+            return None;
+        }
+        let offset = row.top() - top;
+        let clip_in_view = clip.top() - view_top;
+        let gap = (row.top() - clip.top()) / scale;
+        (offset.is_finite() && clip_in_view.is_finite() && gap.is_finite()).then_some(Self {
+            comment, offset, clip_in_view, gap, scale, frame,
+        })
+    }
+
+    fn reflow(self, next: Self, row: Rect, clip: Rect, editor_return: bool) -> Option<f32> {
+        if self.comment != next.comment
+            || (!editor_return && next.frame.checked_sub(self.frame) != Some(1))
+        {
+            return None;
+        }
+        // Scroll-only changes affect gap, but must not pull the new reading
+        // position back to an old one. Compare content-space geometry instead.
+        if !editor_return && self.scale == next.scale
+            && (next.offset - self.offset).abs() < 0.5
+            && (next.clip_in_view - self.clip_in_view).abs() < 0.5
+        {
+            return None;
+        }
+        let desired = (self.gap * next.scale)
+            .clamp(-(row.height() - 1.0).max(0.0), (clip.height() - 1.0).max(0.0));
+        let delta = row.top() - clip.top() - desired;
+        (delta.is_finite() && delta.abs() >= 0.5).then_some(delta)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_reading_anchor(
+    anchor: &mut Option<ReadingAnchor>, geometry: &painter::CommentGeometry<'_>,
+    scroll: &mut Scroller, top: f32, view_top: f32, scale: f32, frame: u64,
+    manual: bool, scoped_return: bool,
+) -> (f32, bool) {
+    let clip = geometry.bounds;
+    let sampled = |id, rect, shifted_top| ReadingAnchor::observe(
+        id, rect, clip, shifted_top, view_top, scale, frame);
+    let mut actual_shift = 0.0;
+    if !manual && scroll.pos.is_finite() && let Some(old) = *anchor
+        && let Some(mut matches) = geometry.rows().map(|r| r.filter(|(id, _)| *id == old.comment))
+        && let Some((id, row)) = matches.next()
+        && matches.next().is_none()
+        && let Some(next) = sampled(id, row, top)
+        && let Some(delta) = old.reflow(next, row, clip, scoped_return)
+    {
+        let target = (scroll.pos + delta).max(0.0);
+        if target.is_finite() && target != scroll.pos {
+            actual_shift = scroll.pos - target;
+            scroll.pos = target;
+            scroll.target = target;
+        }
+    }
+    // Read-only geometry, never a hidden response or a reply target.
+    let moved = vec2(0.0, actual_shift);
+    *anchor = geometry.rows().and_then(|mut rows| rows.find_map(|(id, rect)| {
+        let row = rect.translate(moved);
+        (row.intersect(clip).is_positive()).then(|| sampled(id, row, top + actual_shift)).flatten()
+    }));
+    // The prefix was already painted. When any part remains visible
+    // on either side, repaint the entire frame using the corrected
+    // scroll instead of shifting only the comment/footer subtree.
+    let shift = if geometry.content_top().max(geometry.content_top() + actual_shift) <= clip.top() {
+        actual_shift
+    } else {
+        0.0
+    };
+    (shift, actual_shift != 0.0)
 }
 
 // An exact reader whose access witness was retired or pre-flight failed may
@@ -327,7 +418,7 @@ pub(super) fn open(bp: &mut BigPicture, ui: &Ui, f: &Frame, nav: DetailNavScope,
     ctx.data_mut(|d| d.insert_temp(key, Arc::new(Mutex::new(Reader {
         origin, visit, parent_scroll, parent_scale: f.s, parent_gap, parent_key,
         scale: f.s, last_focus: None, first_draw: true,
-        resume_pending: true, editor_scroll: None,
+        resume_pending: true, editor_scroll: None, reading_anchor: None, reading_reload: false,
         stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
         access: None, revision: 0, actions: Actions::default(), intent: None, suspended: None,
         #[cfg(test)]
@@ -400,6 +491,8 @@ impl Reader {
             { self.test_transient = (false, false); self.test_access = None; }
             self.suspended = None;
             self.rows.clear(); self.cursor = None; self.access = None;
+            self.reading_anchor = None;
+            self.reading_reload = false;
             self.stage = Stage::Unknown;
             self.revision = self.revision.saturating_add(1);
             return screen.with("heading");
@@ -426,6 +519,8 @@ impl Reader {
             self.suspended = None;
         }
         self.rows.clear(); self.cursor = None; self.pending = None; self.access = None;
+        self.reading_anchor = None;
+        self.reading_reload = false;
         self.stage = stage;
     }
 
@@ -561,6 +656,10 @@ impl Reader {
                         self.actions.availability=(None,None);
                         self.revision=self.revision.saturating_add(1);
                         self.begin(f,ctx,false);
+                        // A confirmed reply can reload this same visit's listing.
+                        // Park only its inert reading coordinate during that exact
+                        // read; a failed/replaced read still clears it in fail().
+                        self.reading_reload = self.pending.is_some() && self.reading_anchor.is_some();
                         self.actions.feedback=Some("Reply posted");
                         bp.focus.current=Some(screen.with("heading"));
                     }
@@ -993,6 +1092,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
         if reader.revision!=previous_revision
             && let Some(focus)=painter::history_receipt_focus(screen,previous,previous_count,
                 reader.stage,&reader.rows,anchor_focused) {
+            reader.reading_anchor = None; // Explicit history landing takes precedence.
             bp.focus.current=Some(focus);
             bp.focus.by_pointer=false;
             bp.focus.moved=true;
@@ -1068,6 +1168,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
     // The editor temporarily reports a viewport-sized page. Restore the
     // underlying scroll only when the reader can paint its real content.
     let mut top=top;
+    let scoped_return = reader.editor_scroll.is_some() || reader.reading_reload;
     if real_pass(ctx) && display {
         reader.scale = f.s;
         if let Some((scroll,old_scale))=reader.editor_scroll.take() {
@@ -1086,6 +1187,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
         model::detail_social::AppUserNewsKind::UserStatus(text)=>Some(text.as_str()),_=>None
     });
     let mut selection=None;
+    let mut reflowed = false;
+    let mut anchor = reader.reading_anchor;
+    let observe_reading = active && display && stage.has_verified_content() && real_pass(ctx);
     let action_active=display && !stage.retries_older() && real_pass(ctx) && reader.pending.is_none();
     let (height, action) = painter::draw_detail_scoped_with_prefix(bp, ui, f, top, screen, revision,
         stage, rows, display && reader.cursor.is_some(), real_pass(ctx) && !reader.actions.busy(),
@@ -1103,9 +1207,35 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
         |_, ui, id, rect, bounds, hit, active, controller| {
             observe_detail_gesture(ui, ("detail-thread-action",id), Some(screen.with((id,revision))),
                 rect, bounds, hit, active, controller)
+        },
+        |bp, ui, geometry| {
+            if !observe_reading { return 0.0; }
+            let manual = f.stick_scroll != 0.0 || f.lb || f.rb || f.start
+                || f.x || f.y || f.lt || f.rt
+                || bp.focus.last_dir.is_some() || bp.recording_fresh_a
+                || ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_down()
+                    || i.raw.events.iter().any(|e| matches!(e,
+                        egui::Event::Touch { .. } | egui::Event::PointerButton { .. }
+                        | egui::Event::MouseWheel { .. } | egui::Event::Key { pressed: true, .. })));
+            let (shift, changed) = restore_reading_anchor(
+                &mut anchor, geometry, bp.scroller("page"), top, f.view.top(), f.s,
+                ui.ctx().cumulative_frame_nr(), manual, scoped_return,
+            );
+            reflowed = changed;
+            if changed { ui.ctx().request_repaint(); }
+            shift
         });
     if real_pass(ctx) {
-        if let Some(choice)=selection {
+        if !reader.reading_reload || reader.stage != Stage::LoadingFirst {
+            reader.reading_anchor = observe_reading.then_some(anchor).flatten();
+            reader.reading_reload = false;
+        }
+        if reflowed {
+            // The corrected frame cannot donate a pointer/controller edge to
+            // the old geometry. A deliberate fresh input skipped reflow.
+            bp.focus.take_press();
+            bp.recording_fresh_a = false;
+        } else if let Some(choice)=selection {
             reader.action_choice(choice,bp,f,ctx);
         } else { match action {
             Some(Action::Older) if display && matches!(stage, Stage::Ready | Stage::Filtered) =>
@@ -1681,6 +1811,8 @@ mod tests {
             first_draw: false,
             resume_pending: false,
             editor_scroll: None,
+            reading_anchor: None,
+            reading_reload: false,
             stage: Stage::Ready,
             rows: vec![FriendThreadComment { id: 11, author: 22, timestamp: 101, text: "existing".into() }],
             cursor: None,
@@ -2410,6 +2542,104 @@ mod tests {
         fn clear_qam(bp: &mut BigPicture) {
             bp.quick_access = None;
         }
+    }
+
+
+    #[test]
+    fn w53_m42h_detail_reader_keeps_live_comment_on_reflow_and_editor_back() {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        with_reader_env(&ctx, 42, |app, bp, origin, _| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            app.client = client::Client::from_sender(tx);
+            let (stored, _) = install_synthetic_reader(&ctx, app, origin, 1.0,
+                "synthetic local reply", false, true);
+            let model = offline_reader_model(42);
+            let scope = origin.screen();
+            let target = scope.with((42_u64, 0));
+            let comment = |id, text: String| FriendThreadComment {
+                id, author: 22, timestamp: id as u32, text,
+            };
+            {
+                let mut reader = stored.lock().unwrap();
+                reader.rows = vec![comment(11, "Long earlier comment will wrap. ".repeat(32)),
+                    comment(42, "source comment label".into()),
+                    comment(51, "Only trailing space below the comment. ".repeat(40))];
+                reader.revision += 1;
+            }
+            let mut frame = |app: &mut SteamApp, bp: &mut BigPicture, w, s, press: Option<Press>,
+                             open: bool, probe: bool| {
+                let view = Rect::from_min_size(pos2(0.0, 40.0), vec2(w, 440.0));
+                let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                let mut event = RawInput {screen_rect: Some(view), focused: true, time: Some(now),
+                    ..Default::default()};
+                event.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+                let mut commands = Vec::new();
+                let mut rect = None;
+                let mut ran = false;
+                let mut out = ctx.run_ui(event, |ui| {
+                    ui.set_clip_rect(view);
+                    if probe { bp.focus.current = Some(target); }
+                    bp.recording_fresh_a = false;
+                    bp.focus.begin(ui, None, false);
+                    if let Some(press) = press {
+                        capture_editor(bp, &ctx, app, &mut vec![(press,false)], true);
+                    }
+                    let f = Frame {app, actions: &mut commands, t: ui::Theme::default(), s, view,
+                        pad: 24.0, now, x:false, y:false, lb:false, rb:false, lt:false, rt:false,
+                        start:false, stick_scroll:0.0};
+                    let top = view.top() - bp.scroller("page").pos;
+                    ran = page(bp,ui,&f,top,&model).is_some();
+                    if probe { rect = bp.focus.focused().map(|(r,_)| r); }
+                    if open {
+                        let mut reader = stored.lock().unwrap();
+                        reader.action_choice(Choice::Edit,bp,&f,&ctx);
+                    }
+                });
+                textures.finish(&mut out);
+                assert!(ran, "retained real reader must own the detail view");
+                assert!(commands.is_empty(), "paint and local editor must not emit commands");
+                rect.map(|r|r.top()-view.top())
+            };
+            let offset=frame(app,bp,770.0,1.0,None,false,true).expect("real comment stop");
+            {
+                let scroll = bp.scroller("page");
+                scroll.pos = offset-18.0;
+                scroll.target = scroll.pos;
+            }
+            let gap=frame(app,bp,770.0,1.0,None,false,true).unwrap();
+            assert!((gap-18.0).abs()<0.1);
+            assert_eq!(stored.lock().unwrap().reading_anchor.unwrap().comment,42);
+
+            // An older receipt appends only. It cannot move the reading point.
+            {
+                let mut reader=stored.lock().unwrap();
+                reader.rows.push(comment(93,"loaded older comment".into()));
+                reader.revision+=1;
+            }
+            let earlier=frame(app,bp,770.0,1.0,None,false,true).unwrap();
+            assert!((earlier-gap).abs()<0.1);
+            // Open and close the actual local editor (synthetic controller B).
+            frame(app,bp,770.0,1.0,None,true,false);
+            assert!(editor_open(&ctx));
+            frame(app,bp,435.0,1.42,Some(Press::B),false,false);
+            assert!(!editor_open(&ctx));
+            {
+                let mut reader=stored.lock().unwrap();
+                reader.rows.insert(0,comment(81,"new comment arrives above the source".into()));
+                reader.revision+=1;
+            }
+            let restored = frame(app,bp,435.0,1.42,None,false,true).unwrap();
+            let repeated = frame(app,bp,435.0,1.42,None,false,true).unwrap();
+            assert!((restored-gap*1.42).abs()<0.1, "first resumed paint: {restored}");
+            assert!((repeated-restored).abs()<0.1, "no second correction");
+            assert_eq!(stored.lock().unwrap().reading_anchor.unwrap().comment,42);
+            let back=consume_back(bp,&ctx,app,false,1.42);
+            assert!(matches!(back,Some(FriendOverflowBack::Collapsed(id)) if id==origin.focus()));
+            assert!(rx.try_recv().is_err(), "no comment was posted or read from a real service");
+        });
     }
 
     #[test]
