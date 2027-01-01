@@ -133,6 +133,37 @@ impl Window {
     }
 }
 
+// The desktop test is a separate crate. Keep Window and all arbitrary
+// receipt constructors private, even in the dev-dependency configuration.
+// Only the two pages of the offline picker-return trace are available.
+#[cfg(feature = "desktop-chat-roster-test")]
+#[doc(hidden)]
+#[derive(Default)]
+pub struct DesktopPickerTrace(Window);
+
+#[cfg(feature = "desktop-chat-roster-test")]
+impl DesktopPickerTrace {
+    pub fn recent(&mut self) -> Read {
+        self.0
+            .recent(76_561_000_000_000_041, 17, 76_561_000_000_000_042, 1)
+            .expect("initial synthetic picker read")
+    }
+
+    pub fn accept_recent(&mut self, read: Read) {
+        assert_eq!((read.serial, read.before), (1, None));
+        assert_eq!(self.0.finish(read, Some((100, 0)), true, true), Some(true));
+    }
+
+    pub fn older(&mut self, frontier: Frontier) -> Read {
+        self.0.older(frontier, 2).expect("same synthetic picker frontier")
+    }
+
+    pub fn accept_older(&mut self, read: Read) {
+        assert_eq!((read.serial, read.before), (2, Some((100, 0))));
+        assert_eq!(self.0.finish(read, Some((99, 0)), false, true), Some(true));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

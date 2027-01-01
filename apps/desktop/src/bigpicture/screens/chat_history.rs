@@ -2845,10 +2845,10 @@ mod tests {
                 // Only the added cases qualify a real typed earlier page.
                 // Reuse exactly the client reducer's synthetic Window/Read
                 // path; no actor dispatch, live client, or old legacy DM page.
-                let mut direct = client::friend_history_cursor::Window::default();
+                let mut direct = client::friend_history_cursor::DesktopPickerTrace::default();
                 match target {
                     ChatTarget::Friend(_) if mode >= 4 => {
-                        let first = direct.recent(owner, 17, peer, 1).unwrap();
+                        let first = direct.recent();
                         app.state.apply(&client::Event::DirectHistoryStarted(first));
                         let rows = (0..10).map(|i| {
                             let mut row = dm(100 + i, message(i));
@@ -2859,7 +2859,7 @@ mod tests {
                         }).collect();
                         app.state.apply(&client::Event::DirectHistoryPage { read: first,
                             rows: Some(rows), more: true });
-                        assert_eq!(direct.finish(first, Some((100, 0)), true, true), Some(true));
+                        direct.accept_recent(first);
                         assert_eq!(app.state.friend_history_page(peer), (Some((100, 0)), true, None));
                     }
                     ChatTarget::Friend(_) => for i in 0..10 {
@@ -2901,11 +2901,11 @@ mod tests {
                                 app.state.older_friend_history(peer, cursor) else {
                                     panic!("real direct history frontier absent");
                                 };
-                            let read = direct.older(frontier, 2).unwrap();
+                            let read = direct.older(frontier);
                             app.state.apply(&client::Event::DirectHistoryStarted(read));
                             app.state.apply(&client::Event::DirectHistoryPage { read,
                                 rows: Some(vec![((99, 0), dm(99, text))]), more: false });
-                            assert_eq!(direct.finish(read, Some((99, 0)), false, true), Some(true));
+                            direct.accept_older(read);
                             assert_eq!(app.state.friend_history_page(peer), (Some((99, 0)), false, None));
                         }
                         ChatTarget::Group(..) => {
