@@ -807,8 +807,22 @@ fn project_review_rows(
     let turn = bp.settings.chat_filter.turn(origin);
     let owns_fallback = bp.focus.current.is_some_and(|id| id == row_id(READ) || id == row_id(BACK));
     let retained = ctx.current_pass_index() == 0 && !ctx.will_discard();
-    let review = bp.settings.chat_filter.current.as_mut()?;
+    // A current visit is necessary but not sufficient to keep its mode picker.
+    // Its source row disappears when the exact editable readback is lost.
+    // Close it before the generic picker can return to yesterday's MODE row.
     let mut focus = None;
+    let mut retired_picker = false;
+    if readback.is_none() && own_choice(bp) {
+        if retained {
+            if bp.settings.listed_dropdown.close(ctx).is_some() {
+                focus = Some(retry_focus(origin, observed));
+                retired_picker = true;
+            }
+        } else {
+            ctx.request_repaint();
+        }
+    }
+    let review = bp.settings.chat_filter.current.as_mut()?;
     if let Some(draft) = review.draft.filter(|d| Some(d.review) != readback) {
         // Expiry/hint retires the proof, not the user's same-visit intent.
         review.draft = None;
@@ -848,7 +862,14 @@ fn project_review_rows(
         // below. Retire the previous edge before its geometry can receive it.
         refocus_body(bp,READ);
         bp.focus.redirect_direction(row_id(READ));
-    } else if let Some(row)=focus { refocus_body(bp,row); }
+    } else if let Some(row)=focus {
+        refocus_body(bp,row);
+        if retired_picker {
+            // Reveal the live destination in the current scroll viewport; do
+            // not activate it with the key or touch owned by the closing sheet.
+            bp.focus.redirect_direction(row_id(row));
+        }
+    }
     let turn=arm(bp,ctx,origin);
     if !retained && observed != ChatPolicyStatus::Pending && bp.settings.chat_filter.current.as_ref()
         .is_some_and(|review| review.read_return.is_some())
@@ -1181,6 +1202,49 @@ mod tests {
         assert_eq!(bp.focus.current,None);
         assert_eq!(visible_scope(Some(returned),false),Some(returned));
         assert_eq!(bp.settings.chat_filter.turn(returned).visit,None);
+    }
+
+    #[test]
+    fn w53_m43m_chat_filter_expired_mode_picker_returns_to_current_read_only_action() {
+        for (observed, target) in [
+            (ChatPolicyStatus::Expired, READ),
+            (ChatPolicyStatus::Failed(ChatPolicyFailure::Transport), READ),
+            (ChatPolicyStatus::Pending, BACK),
+            (ChatPolicyStatus::SessionChanged, BACK),
+        ] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            let o = origin();
+            bp.settings.chat_filter.current = Some(review(o, 71));
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let step = menu_step(MODES.into_iter().map(mode_label), Some(0),
+                    |_, _, _, _| panic!("an obsolete picker callback must never run"));
+                let picker = ListedChoiceOrigin {
+                    section: FRIENDS_CHAT, row: row_id(MODE), title: "synthetic".into(),
+                    value: mode_label(MODES[0]), options: step.menu.clone().unwrap(),
+                };
+                bp.settings.listed_dropdown.route_row(ui.ctx(), picker, step, true);
+            });
+            textures.finish(&mut output);
+            assert!(own_choice(&bp));
+            bp.focus.current = Some(row_id(MODE));
+            let old_turn = bp.settings.chat_filter.turn(o);
+            let mut projected = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                projected = project_review_rows(&mut bp, ui.ctx(), o, observed, None, 2.0, false);
+            });
+            textures.finish(&mut output);
+            let projected = projected.unwrap();
+            assert!(!own_choice(&bp));
+            assert_eq!(bp.focus.current, Some(row_id(target)));
+            assert!(bp.focus.moved);
+            assert_ne!(bp.settings.chat_filter.turn(o), old_turn);
+            assert!(projected.iter().any(|r| matches!(r, Row::Button { key, .. } if *key == target)));
+            assert!(!projected.iter().any(|r| matches!(r, Row::Button { key, .. } if *key == CONFIRM)));
+            let current = bp.settings.chat_filter.current.as_ref().unwrap();
+            assert!(current.draft.is_none() && current.attempt.is_none());
+        }
     }
 
     #[test]
