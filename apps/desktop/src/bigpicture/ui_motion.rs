@@ -9,6 +9,21 @@
 
 use egui::{Rect, pos2};
 
+/// Returns `true` when reduced-motion / instant-menus mode is active in `ctx` temp storage.
+#[inline]
+pub(crate) fn is_reduced_motion_ctx(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::unique("aurora_reduced_motion"))
+            .unwrap_or(false)
+    })
+}
+
+/// Publishes the current `bigpicture_instant_menus` / reduced-motion preference to `ctx`.
+#[inline]
+pub(crate) fn set_reduced_motion_ctx(ctx: &egui::Context, enabled: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_reduced_motion"), enabled));
+}
+
 /// Maximum per-frame delta time accepted by any motion primitive (50 ms / 20 FPS floor).
 ///
 /// Prevents sleep/wake jumps or GC/OS pauses from causing wild overshoot or `NaN`.
@@ -1566,8 +1581,6 @@ mod tests {
 
     #[test]
     fn m43f_reduced_motion_retires_reversed_focus_and_only_fresh_navigation_rearms() {
-        use crate::bigpicture::paint::{is_reduced_motion_ctx, set_reduced_motion_ctx};
-
         for hz in [15.0_f32, 120.0] {
             let step = 1.0 / hz;
             let ctx = egui::Context::default();
