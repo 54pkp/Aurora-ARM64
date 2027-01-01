@@ -7301,7 +7301,7 @@ pub struct SteamApp {
     last_sleep_inhibit_status: String,
     critical_battery_banner_secs: Option<u8>,
     root_notice_gate: RootNoticeGate,
-    pending_policy_sleep: bool,
+    pending_policy_sleep: PendingPolicySleep,
     last_manual_sleep_releasing: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     last_download_mode_request: bool,
@@ -8520,7 +8520,7 @@ impl SteamApp {
             last_sleep_inhibit_status: String::new(),
             critical_battery_banner_secs: None,
             root_notice_gate: RootNoticeGate::default(),
-            pending_policy_sleep: false,
+            pending_policy_sleep: PendingPolicySleep::default(),
             last_manual_sleep_releasing: false,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             last_download_mode_request: false,
@@ -10463,7 +10463,7 @@ impl SteamApp {
     }
 
     pub(crate) fn on_user_input_activity(&mut self) {
-        self.pending_policy_sleep = false;
+        self.pending_policy_sleep = PendingPolicySleep::default();
         use crate::bigpicture::system::display_ergonomics::IdlePowerAction;
         if let IdlePowerAction::RestoreBacklight { target_raw } =
             self.idle_power_state.on_user_activity(std::time::Instant::now())
@@ -10492,7 +10492,12 @@ impl SteamApp {
         let _ = target_raw;
     }
 
-    fn trigger_policy_sleep(&mut self) {
+    fn trigger_policy_sleep(&mut self, cause: PolicySleepCause) {
+        if self.pending_policy_sleep.any() {
+            // One cold probe may serve both independently authorized causes.
+            self.pending_policy_sleep.arm(cause);
+            return;
+        }
         use crate::bigpicture::system::power::PowerAction;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(monitor) = &self.resume {
@@ -10501,7 +10506,7 @@ impl SteamApp {
         if !self.bigpicture.power.perform(PowerAction::Sleep) {
             let snap = self.bigpicture.power.snapshot();
             if should_arm_pending_policy_sleep(&snap) {
-                self.pending_policy_sleep = true;
+                self.pending_policy_sleep.arm(cause);
                 self.bigpicture.power.probe();
             }
         }
@@ -10509,7 +10514,7 @@ impl SteamApp {
 
     fn tick_power_and_battery_policies(&mut self, ctx: &egui::Context) {
         use crate::bigpicture::system::display_ergonomics::{
-            BatteryAlertAction, BatteryAlertLevel, IdlePowerAction, KeepAliveInput,
+            BatteryAlertAction, BatteryAlertLevel, IdlePowerAction, KeepAliveInput, PowerSleepPolicy,
             POWER_SLEEP_POLICY_REV_CTX_KEY, SLEEP_INHIBIT_STATUS_CTX_KEY, evaluate_keepalive,
         };
         use crate::bigpicture::system::power::PowerAction;
@@ -10521,11 +10526,53 @@ impl SteamApp {
         });
         let policy = self.power_sleep_policy_cache.get_or_reload(now, ctx_rev, false);
 
+        let battery_percent = self.bigpicture.sys_status.battery_percent;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let discharging = self.bigpicture.sys_status.battery_discharge_direction();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let discharging =
+            Some(battery_percent.is_some() && !self.bigpicture.sys_status.battery_charging);
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let (trusted_source, deferred_discharge) = (self.bigpicture.sys_status.on_ac_power(), discharging);
+        // The portable snapshot folds Unknown and Discharging into the same false bit.
+        // Only an explicitly observed charge/full state proves AC on this path.
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let (trusted_source, deferred_discharge) = if self.bigpicture.sys_status.battery_charging {
+            (Some(true), Some(false))
+        } else {
+            (None, None)
+        };
+        // Retain the legacy source for dim/keep-alive, not as a cold-probe witness.
+        let on_ac = trusted_source
+            .unwrap_or(self.bigpicture.sys_status.battery_charging || battery_percent.is_none());
+        let mut activity = None;
+        let read_activity = |app: &Self| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let shortcut_running = app.bigpicture.is_shortcut_running();
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let shortcut_running = false;
+            let download = has_active_downloads(&app.state);
+            let game = app.state.playing.is_some() || shortcut_running;
+            let inhibited = (policy.inhibit_during_activity && (game || download))
+                || app.bigpicture.watching_broadcast();
+            (download, game, inhibited)
+        };
+
         let mut power_snap = self.bigpicture.power.snapshot();
-        if self.pending_policy_sleep {
-            match step_pending_policy_sleep(&power_snap) {
+        let had_pending = self.pending_policy_sleep.any();
+        if had_pending {
+            let (_, _, inhibited) = *activity.insert(read_activity(self));
+            let step = self.pending_policy_sleep.advance(
+                &power_snap,
+                &mut self.idle_power_state,
+                PolicySleepFrame {
+                    now, policy, source: trusted_source, inhibited,
+                    critical: self.battery_guard.permits_pending_sleep(battery_percent, deferred_discharge),
+                },
+            );
+            match step {
                 PendingPolicySleepStep::ExecuteSleep => {
-                    self.pending_policy_sleep = false;
                     if !self.demo {
                         let _ = self.bigpicture.power.perform(PowerAction::Sleep);
                         power_snap = self.bigpicture.power.snapshot();
@@ -10534,9 +10581,7 @@ impl SteamApp {
                 PendingPolicySleepStep::Wait => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
-                PendingPolicySleepStep::Clear => {
-                    self.pending_policy_sleep = false;
-                }
+                PendingPolicySleepStep::Clear => {}
             }
         }
 
@@ -10550,7 +10595,7 @@ impl SteamApp {
 
         let manual_sleep_releasing = compute_manual_sleep_releasing(
             &power_snap,
-            self.pending_policy_sleep,
+            self.pending_policy_sleep.any(),
             preparing_for_sleep,
         );
         let sleep_release_started = manual_sleep_releasing && !self.last_manual_sleep_releasing;
@@ -10571,14 +10616,10 @@ impl SteamApp {
         let transfer_changed = std::mem::replace(&mut self.last_download_mode_request, live_transfer) != live_transfer;
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let transfer_changed = false;
-        let battery_percent = self.bigpicture.sys_status.battery_percent;
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let discharging = self.bigpicture.sys_status.battery_discharge_direction();
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let discharging =
-            Some(battery_percent.is_some() && !self.bigpicture.sys_status.battery_charging);
 
-        if !periodic_due && !rev_changed && !sleep_release_started && !transfer_changed {
+        let pending_ended = had_pending && !self.pending_policy_sleep.any();
+        // Re-establish any current inhibition immediately when a pending cause retires.
+        if !periodic_due && !rev_changed && !sleep_release_started && !transfer_changed && !pending_ended {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if discharging.is_none()
                 && update_low_battery_guard(
@@ -10595,23 +10636,8 @@ impl SteamApp {
         }
         self.last_power_policy_tick = Some(now);
 
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let on_ac = self
-            .bigpicture
-            .sys_status
-            .on_ac_power()
-            .unwrap_or(self.bigpicture.sys_status.battery_charging || self.bigpicture.sys_status.battery_percent.is_none());
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let on_ac = self.bigpicture.sys_status.battery_charging
-            || self.bigpicture.sys_status.battery_percent.is_none();
-
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let shortcut_running = self.bigpicture.is_shortcut_running();
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let shortcut_running = false;
-
-        let active_download = has_active_downloads(&self.state);
-        let active_game = self.state.playing.is_some() || shortcut_running;
+        let (active_download, active_game, activity_inhibited) =
+            activity.unwrap_or_else(|| read_activity(self));
         let idle_secs = self.idle_power_state.idle_secs(now);
 
         let decision = evaluate_keepalive(
@@ -10645,8 +10671,15 @@ impl SteamApp {
         let _ = reason_str;
 
         // Zero-DPMS idle screen dim & auto-sleep (inhibited during gameplay/downloads/broadcast).
-        let activity_inhibited = (policy.inhibit_during_activity && (active_game || active_download))
-            || self.bigpicture.watching_broadcast();
+        // Without a typed portable discharge reading, retain the pre-existing *hot*
+        // behavior only. Never arm a cold probe or resurrect a revoked intent by fallback.
+        let portable_hot = cfg!(not(all(target_os = "linux", target_arch = "aarch64")))
+            && !power_snap.loading && power_snap.capabilities.is_some();
+        let idle_policy = if self.idle_power_state.allows_sleep_source(trusted_source, portable_hot) {
+            policy
+        } else {
+            PowerSleepPolicy { ac_sleep_mins: 0, battery_sleep_mins: 0, ..policy }
+        };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (cur_raw, max_raw) = crate::odin_resume::recovery::read_odin3_dsi_backlight_snapshot()
             .map(|s| (Some(s.raw), s.max))
@@ -10654,13 +10687,13 @@ impl SteamApp {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let (cur_raw, max_raw) = (None, 0u32);
 
-        match self.idle_power_state.tick(now, policy, on_ac, activity_inhibited, cur_raw, max_raw) {
+        match self.idle_power_state.tick(now, idle_policy, on_ac, activity_inhibited, cur_raw, max_raw) {
             IdlePowerAction::DimBacklight { target_raw }
             | IdlePowerAction::RestoreBacklight { target_raw } => {
                 self.spawn_zero_dpms_backlight(target_raw);
             }
             IdlePowerAction::TriggerAutoSleep if !self.demo => {
-                self.trigger_policy_sleep();
+                self.trigger_policy_sleep(PolicySleepCause::Idle);
             }
             IdlePowerAction::TriggerAutoSleep | IdlePowerAction::None => {}
         }
@@ -10694,7 +10727,7 @@ impl SteamApp {
             BatteryAlertAction::TriggerCriticalSleep => {
                 self.critical_battery_banner_secs = None;
                 if !self.demo {
-                    self.trigger_policy_sleep();
+                    self.trigger_policy_sleep(PolicySleepCause::CriticalBattery);
                 }
             }
             BatteryAlertAction::None => {
@@ -12531,6 +12564,60 @@ fn should_arm_pending_policy_sleep(
         && snap.indeterminate.is_none()
 }
 
+#[derive(Clone, Copy)]
+enum PolicySleepCause {
+    Idle,
+    CriticalBattery,
+}
+
+#[derive(Default)]
+struct PendingPolicySleep {
+    idle: bool,
+    critical: bool,
+}
+
+struct PolicySleepFrame {
+    now: std::time::Instant,
+    policy: crate::bigpicture::system::display_ergonomics::PowerSleepPolicy,
+    source: Option<bool>,
+    inhibited: bool,
+    critical: bool,
+}
+
+impl PendingPolicySleep {
+    fn any(&self) -> bool {
+        self.idle || self.critical
+    }
+
+    fn arm(&mut self, cause: PolicySleepCause) {
+        match cause {
+            PolicySleepCause::Idle => self.idle = true,
+            PolicySleepCause::CriticalBattery => self.critical = true,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        snap: &crate::bigpicture::system::power::PowerStatus,
+        idle: &mut crate::bigpicture::system::display_ergonomics::IdlePowerState,
+        frame: PolicySleepFrame,
+    ) -> PendingPolicySleepStep {
+        // Revoke when evidence changes, including while the probe is still loading.
+        self.idle = self.idle
+            && idle.retain_pending_sleep(frame.now, frame.policy, frame.source, frame.inhibited);
+        self.critical &= frame.critical;
+        let step = if self.any() {
+            step_pending_policy_sleep(snap)
+        } else {
+            PendingPolicySleepStep::Clear
+        };
+        if step != PendingPolicySleepStep::Wait {
+            *self = Self::default();
+        }
+        step
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PendingPolicySleepStep {
     ExecuteSleep,
@@ -12972,7 +13059,7 @@ impl SteamApp {
         let current = self.current_resume_state();
         match action {
             crate::odin_resume::Action::PrepareForSleep => {
-                self.pending_policy_sleep = false;
+                self.pending_policy_sleep = PendingPolicySleep::default();
                 if !self.demo {
                     client::pads::flush_neutral_for_sleep();
                 }
@@ -13007,7 +13094,7 @@ impl SteamApp {
             }
             crate::odin_resume::Action::Resume => {
                 self.bigpicture.on_system_wake_confirmed();
-                self.pending_policy_sleep = false;
+                self.pending_policy_sleep = PendingPolicySleep::default();
                 // Deterministically enforce lock_on_wake on ALL Action::Resume paths
                 // (normal, overtaken PrepareForSleep, and CLOCK_BOOTTIME jump wakes).
                 self.bigpicture.on_wake_from_sleep(crate::bigpicture::pin_modal::current_unix_secs());
@@ -16481,6 +16568,107 @@ mod steam_handoff_fallback_tests {
             PendingPolicySleepStep::Clear
         );
         assert!(!super::compute_manual_sleep_releasing(&stale_dropped, false, false));
+
+        use super::{PendingPolicySleep, PolicySleepCause, PolicySleepFrame};
+        use crate::bigpicture::system::display_ergonomics::{
+            BatteryAlertAction, BatteryAlertLevel, BatteryGuard, IdlePowerAction, IdlePowerState,
+            PowerSleepPolicy,
+        };
+        use std::time::{Duration, Instant};
+
+        let t = Instant::now();
+        let at = t + Duration::from_secs(60);
+        let cold = PowerStatus { supported: true, loading: true, ..Default::default() };
+        let policy = |ac, bat| PowerSleepPolicy {
+            ac_sleep_mins: ac, battery_sleep_mins: bat, ac_dim_mins: 0, battery_dim_mins: 0,
+            ..Default::default()
+        };
+        let arm_idle = |idle: &mut IdlePowerState, pending: &mut PendingPolicySleep, now, p, ac| {
+            assert_eq!(idle.tick(now, p, ac, false, None, 0), IdlePowerAction::TriggerAutoSleep);
+            assert!(super::should_arm_pending_policy_sleep(&cold));
+            pending.arm(PolicySleepCause::Idle);
+        };
+        // One counter stands in for perform(Sleep); no power backend or device is constructed.
+        let step = |pending: &mut PendingPolicySleep, idle: &mut IdlePowerState, status: &PowerStatus,
+                    now, p, src, inhibited, critical, sent: &mut usize| {
+            let result = pending.advance(status, idle, PolicySleepFrame {
+                now, policy: p, source: src, inhibited, critical,
+            });
+            if result == PendingPolicySleepStep::ExecuteSleep { *sent += 1; }
+            result
+        };
+
+        for (was_ac, new_source, new_policy, inhibited) in [
+            (true, Some(false), policy(1, 0), false),   // AC -> battery Never
+            (false, Some(true), policy(0, 1), false),   // battery -> AC Never
+            (true, Some(true), policy(0, 0), false),    // disabled
+            (true, Some(true), policy(2, 0), false),    // extended, not yet due
+            (true, None, policy(1, 0), false),          // unknown; no fallback AC
+            (true, Some(true), policy(1, 0), true),     // new game/download/broadcast inhibition
+            (true, Some(false), policy(1, 1), false),   // another valid source is a new intent
+        ] {
+            for invalid_during_load in [false, true] {
+                let initial = if was_ac { policy(1, 0) } else { policy(0, 1) };
+                let mut idle = IdlePowerState::new(t);
+                let mut pending = PendingPolicySleep::default();
+                let mut sent = 0;
+                arm_idle(&mut idle, &mut pending, at, initial, was_ac);
+                assert_eq!(step(&mut pending, &mut idle, &cold, at, initial, Some(was_ac), false, false, &mut sent),
+                    PendingPolicySleepStep::Wait);
+                let stale = if invalid_during_load { &cold } else { &ready };
+                assert_eq!(step(&mut pending, &mut idle, stale, at, new_policy, new_source, inhibited, false, &mut sent),
+                    PendingPolicySleepStep::Clear);
+                // Even an ABA back to the original evidence cannot revive the abandoned probe.
+                assert_eq!(step(&mut pending, &mut idle, &ready, at, initial, Some(was_ac), false, false, &mut sent),
+                    PendingPolicySleepStep::Clear);
+                assert_eq!(sent, 0);
+                if new_source.is_none() {
+                    assert!(!idle.allows_sleep_source(None, true)); // even a now-hot portable cache
+                }
+                assert!(idle.allows_sleep_source(Some(was_ac), false));
+                // No input is needed to re-arm after a pure preference/source change.
+                let boundary = if inhibited { at + Duration::from_secs(120) } else { t + Duration::from_secs(120) };
+                let new_p = policy(2, 2);
+                assert_eq!(idle.tick(boundary - Duration::from_secs(1), new_p, was_ac, false, None, 0), IdlePowerAction::None);
+                arm_idle(&mut idle, &mut pending, boundary, new_p, was_ac);
+                assert_eq!(step(&mut pending, &mut idle, &ready, boundary, new_p, Some(was_ac), false, false, &mut sent),
+                    PendingPolicySleepStep::ExecuteSleep);
+                assert_eq!(step(&mut pending, &mut idle, &ready, boundary, new_p, Some(was_ac), false, false, &mut sent),
+                    PendingPolicySleepStep::Clear);
+                assert_eq!(idle.tick(boundary, new_p, was_ac, false, None, 0), IdlePowerAction::None);
+                assert_eq!(sent, 1);
+            }
+        }
+
+        // Real completed 15 s critical countdown, not an idle timeout or a battery threshold alone.
+        for (pct, direction, want_critical) in [
+            (Some(5), Some(true), true), (Some(6), Some(true), false),
+            (None, Some(true), false), (Some(5), None, false), (Some(5), Some(false), false),
+        ] {
+            let mut guard = BatteryGuard::default();
+            assert!(!guard.permits_pending_sleep(Some(5), Some(true)));
+            assert_eq!(super::update_low_battery_guard(&mut guard, t, Some(5), Some(true)),
+                BatteryAlertAction::Toast(BatteryAlertLevel::Critical5));
+            assert_eq!(super::update_low_battery_guard(&mut guard, t, Some(5), Some(true)),
+                BatteryAlertAction::StartCriticalCountdown { secs_remaining: 15 });
+            assert_eq!(super::update_low_battery_guard(&mut guard, at, Some(5), Some(true)),
+                BatteryAlertAction::TriggerCriticalSleep);
+            let mut idle = IdlePowerState::new(t);
+            let mut pending = PendingPolicySleep::default();
+            let mut sent = 0;
+            // Both causes can join the same cold probe; revoking idle cannot erase critical.
+            arm_idle(&mut idle, &mut pending, at, policy(1, 1), false);
+            pending.arm(PolicySleepCause::CriticalBattery);
+            let never = policy(0, 0);
+            assert_eq!(step(&mut pending, &mut idle, &cold, at, never, Some(false), true,
+                guard.permits_pending_sleep(Some(5), Some(true)), &mut sent), PendingPolicySleepStep::Wait);
+            let qualifies = guard.permits_pending_sleep(pct, direction);
+            assert_eq!(qualifies, want_critical);
+            let expected = if want_critical { PendingPolicySleepStep::ExecuteSleep } else { PendingPolicySleepStep::Clear };
+            assert_eq!(step(&mut pending, &mut idle, &ready, at, never, Some(false), true, qualifies, &mut sent), expected);
+            assert_eq!(step(&mut pending, &mut idle, &ready, at, never, Some(false), true, true, &mut sent), PendingPolicySleepStep::Clear);
+            assert_eq!(sent, usize::from(want_critical));
+        }
     }
 
     #[test]

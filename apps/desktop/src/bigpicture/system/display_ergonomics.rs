@@ -1829,7 +1829,10 @@ enum IdleDimState {
 pub(crate) struct IdlePowerState {
     last_activity: Instant,
     dim: IdleDimState,
-    sleep_triggered: bool,
+    // Source and effective (sanitized) minutes that actually fired this idle interval.
+    sleep_triggered: Option<(bool, u16)>,
+    // The portable fallback cannot revive a cold intent after losing its source.
+    pending_source_lost: bool,
 }
 
 impl IdlePowerState {
@@ -1837,7 +1840,8 @@ impl IdlePowerState {
         Self {
             last_activity: now,
             dim: IdleDimState::Ready,
-            sleep_triggered: false,
+            sleep_triggered: None,
+            pending_source_lost: false,
         }
     }
 
@@ -1849,7 +1853,8 @@ impl IdlePowerState {
     /// observation; only the policy tick can safely emit a restoration.
     pub(crate) fn on_user_activity(&mut self, now: Instant) -> IdlePowerAction {
         self.last_activity = now;
-        self.sleep_triggered = false;
+        self.sleep_triggered = None;
+        self.pending_source_lost = false;
         if matches!(self.dim, IdleDimState::Overridden) {
             self.dim = IdleDimState::Ready;
         }
@@ -1860,7 +1865,45 @@ impl IdlePowerState {
     pub(crate) fn on_wake(&mut self, now: Instant) {
         self.last_activity = now;
         self.dim = IdleDimState::Ready;
-        self.sleep_triggered = false;
+        self.sleep_triggered = None;
+        self.pending_source_lost = false;
+    }
+
+    pub(crate) fn allows_sleep_source(&mut self, source: Option<bool>, portable_hot: bool) -> bool {
+        if source.is_some() {
+            self.pending_source_lost = false;
+            true
+        } else {
+            portable_hot && !self.pending_source_lost
+        }
+    }
+
+    fn due_sleep_window(
+        &self, now: Instant, policy: PowerSleepPolicy, source: Option<bool>, inhibited: bool,
+    ) -> Option<(bool, u16)> {
+        let ac = source?;
+        let mins = policy.sanitized().sleep_mins_for(ac);
+        (!inhibited && mins != 0 && self.idle_secs(now) >= u64::from(mins) * 60)
+            .then_some((ac, mins))
+    }
+
+    /// Only an outstanding cold-probe intent may release its unspent one-shot.
+    /// Do not reset the idle clock for a settings/source change or touch the dim round.
+    pub(crate) fn retain_pending_sleep(
+        &mut self, now: Instant, policy: PowerSleepPolicy, source: Option<bool>, inhibited: bool,
+    ) -> bool {
+        if self.sleep_triggered.is_some()
+            && self.sleep_triggered == self.due_sleep_window(now, policy, source, inhibited)
+        {
+            return true;
+        }
+        if inhibited {
+            self.on_user_activity(now);
+        } else {
+            self.sleep_triggered = None;
+        }
+        self.pending_source_lost |= source.is_none();
+        false
     }
 
     /// Evaluate idle dim and auto-sleep timers. Never emits DPMS toggles;
@@ -1878,13 +1921,12 @@ impl IdlePowerState {
         if activity_inhibited {
             self.on_user_activity(now);
         }
-        if self.sleep_triggered {
+        if self.sleep_triggered.is_some() {
             return IdlePowerAction::None;
         }
         let idle_secs = self.idle_secs(now);
-        let sleep_mins = policy.sleep_mins_for(on_ac);
-        if sleep_mins > 0 && idle_secs >= u64::from(sleep_mins).saturating_mul(60) {
-            self.sleep_triggered = true;
+        if let Some(window) = self.due_sleep_window(now, policy, Some(on_ac), activity_inhibited) {
+            self.sleep_triggered = Some(window);
             return IdlePowerAction::TriggerAutoSleep;
         }
 
@@ -1980,6 +2022,13 @@ pub(crate) struct BatteryGuard {
 }
 
 impl BatteryGuard {
+    /// A completed critical countdown is not an idle timeout. Keep its own
+    /// discharge/level authority until dispatch; an unknown sample is not evidence.
+    pub(crate) fn permits_pending_sleep(&self, percent: Option<u8>, discharging: Option<bool>) -> bool {
+        self.triggered_this_discharge && !self.cancelled_this_discharge
+            && discharging == Some(true) && matches!(percent, Some(0..=5))
+    }
+
     /// Cancel an active critical-battery sleep countdown for the current discharge cycle.
     pub(crate) fn cancel_countdown(&mut self) -> bool {
         if self.countdown_started_at.take().is_some() {
