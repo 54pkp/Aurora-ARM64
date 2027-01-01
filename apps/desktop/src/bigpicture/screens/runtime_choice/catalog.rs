@@ -1362,6 +1362,93 @@ mod tests {
     }
 
     #[test]
+    fn m43m_runtime_rescan_preserves_manual_pin_across_offline_architecture_change() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        init_synthetic_steam_root(root);
+        let tool_root = root.join("compatibilitytools.d");
+        let manual_dir =
+            write_custom_tool(&tool_root, "manual", "Manual-Proton", "Proton 11", "11.0", 183);
+        write_custom_tool(&tool_root, "inherited", "Global-Proton", "Proton 11", "11.0", 183);
+
+        let pin = Some("Manual-Proton".to_owned());
+        let global = Some("Global-Proton".to_owned());
+        let install = Ok(seed(1, "game.exe"));
+        let env = SyntheticCatalogEnv::new(
+            Some(root.to_path_buf()), pin.as_deref(), global.as_deref()
+        );
+        let request = |review| {
+            Request::new(42, pin.clone(), global.clone(), install.clone(), review)
+                .with_env(env.clone())
+        };
+        let row = |snapshot: &Snapshot, choice: &str| {
+            snapshot.catalog.iter()
+                .find(|row| row.check.choice.as_deref() == Some(choice))
+                .unwrap().clone()
+        };
+        let mut initial = Job::new(Id::new("m43m-catalog-original"), 1, None, false, request(None));
+        let old_snapshot = initial.request.read().expect("original catalog");
+        let old = old_snapshot.saved.clone();
+        assert_eq!(old.choice, pin);
+        assert!(old.can_apply());
+        assert_eq!(old, row(&old_snapshot, "Manual-Proton").check);
+        assert_ne!(
+            row(&old_snapshot, "Manual-Proton").label,
+            row(&old_snapshot, "Global-Proton").label
+        );
+        assert_eq!(
+            old_snapshot.automatic_check.tool.as_ref().unwrap().name,
+            "Global-Proton"
+        );
+
+        // No scan from an unavailable root can inherit a cached capability,
+        // select the twin by label, or change either saved preference.
+        *env.root.lock().unwrap() = None;
+        assert!(matches!(request(Some(old.clone())).read(), Err(Issue::Storage)));
+        assert!(
+            initial.admit_snapshot(old_snapshot, 2, &pin, &global, &pin, &global, &install)
+                .is_none()
+        );
+        assert_eq!(initial.failure(), Some((Issue::Storage, 2)));
+        assert_eq!(env.live_pin(42), pin);
+        assert_eq!(env.live_global(), global);
+
+        // Same registration and display, but the manual payload switched ISA.
+        // A new read establishes only the current evidence; the valid global
+        // candidate must not silently replace the explicit manual pin.
+        let payload = manual_dir.join("files").join("bin-arm64").join("wine");
+        std::fs::write(&payload, elf64_payload(62)).unwrap();
+        *env.root.lock().unwrap() = Some(root.to_path_buf());
+        let mut retry = Job::new(
+            Id::new("m43m-catalog-reconnect"), 3, None, false, request(Some(old.clone())),
+        );
+        let fresh = retry.request.read().expect("fresh catalog after reconnect");
+        let fresh = retry.admit_snapshot(fresh, 4, &pin, &global, &pin, &global, &install)
+            .expect("admit only the fresh catalog");
+        assert_eq!(fresh.saved.choice, pin);
+        assert_eq!(fresh.saved.issue, Some(Issue::Architecture));
+        assert_eq!(fresh.saved, row(&fresh, "Manual-Proton").check);
+        assert!(!fresh.saved.can_apply());
+        assert!(row(&fresh, "Global-Proton").check.can_apply());
+        assert_eq!(fresh.automatic_check.tool.as_ref().unwrap().name, "Global-Proton");
+        assert!(unchanged_review(Some(&old), fresh.review.clone()).is_none());
+        assert_eq!(
+            apply_review(&old, &fresh.saved, &pin, &pin, || panic!("stale review wrote")),
+            ApplyReview::Changed
+        );
+
+        // Restoring ARM64 permits a fresh explicit review, never re-opening
+        // the just-invalidated confirmation or replacing the pin on read.
+        std::fs::write(&payload, elf64_payload(183)).unwrap();
+        let repaired = request(Some(fresh.saved.clone())).read().expect("restored catalog");
+        assert_eq!(repaired.saved, row(&repaired, "Manual-Proton").check);
+        assert!(repaired.saved.can_apply());
+        assert!(unchanged_review(Some(&fresh.saved), repaired.review.clone()).is_none());
+        assert_eq!(env.live_pin(42), pin);
+        assert_eq!(env.live_global(), global);
+    }
+
+    #[test]
     fn w53_runtime_catalog_isolated_late_disposal_retires_worker_and_releases_permit() {
         let _guard = TEST_SCAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rt = tokio::runtime::Builder::new_multi_thread()
