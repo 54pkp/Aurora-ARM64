@@ -2687,6 +2687,74 @@ mod hdr_preview_tests {
     }
 
     #[test]
+    fn w53_m43v_hdr_mode_roundtrip_projects_independent_rail_limits() {
+        const KEYS: [&str; 4] = [
+            "disp-hdr-preview-ev",
+            "disp-hdr-preview-mid",
+            "disp-hdr-preview-sat",
+            "disp-hdr-preview-shoulder",
+        ];
+        const LOW: [&str; 4] = ["-2.00 EV", "0.50×", "0%", "0%"];
+        const HIGH: [&str; 4] = ["+2.00 EV", "2.00×", "150%", "100%"];
+        let rails = |draft: HdrDraft| {
+            let mut rows = Vec::new();
+            hdr_rows(&mut rows, draft, true);
+            rows.into_iter()
+                .filter_map(|row| match row {
+                    Row::Choice {
+                        key, value, at_start, at_end, wide_slider: Some(slider),
+                        slider_fraction, ..
+                    } => Some((key, value, at_start, at_end, slider, slider_fraction)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for (scale, width) in [(1.0, 620.0), (1.42, 310.0), (1.5, 250.0)] {
+            let closed = HdrDraft::initial(visit(), 8);
+            let standard = closed.next(HdrAction::Toggle).unwrap();
+            let soft = standard.next(HdrAction::Preset(1)).unwrap();
+            let mut draft = soft;
+            for (i, key) in KEYS.into_iter().enumerate() {
+                for upper in [true, false] {
+                    let rows = rails(draft);
+                    let (ref actual_key, _, _, _, slider, fraction) = rows[i];
+                    assert_eq!(actual_key, key);
+                    let card = Rect::from_min_size(pos2(40.0, 80.0), vec2(width, 120.0 * scale));
+                    let field = settings_wide_slider_track(card, slider.kind, scale).0;
+                    let travel = primitives::compute_sp_slider_geometry(field, 0.5, scale).track;
+                    assert!(card.contains_rect(field) && field.is_positive() && travel.is_positive());
+
+                    let x = if upper { field.right() } else { field.left() };
+                    let limit = if upper { HDR_COUNTS[i] - 1 } else { 0 };
+                    let pick = settings_wide_slider_pick(slider, fraction, field, scale, x);
+                    assert_eq!(pick, Some(limit), "{key} at scale {scale}");
+                    let mut expected = draft.steps;
+                    expected[i] = limit;
+                    draft = draft.next(HdrAction::Parameter(i, pick.unwrap())).unwrap();
+                    assert_eq!(draft.steps, expected, "editing {key} moved a different rail");
+
+                    let rows = rails(draft);
+                    let (_, ref label, at_start, at_end, slider, fraction) = rows[i];
+                    assert_eq!(label, if upper { HIGH[i] } else { LOW[i] });
+                    assert_eq!((at_start, at_end), (!upper, upper));
+                    assert_eq!(fraction, Some(if upper { 1.0 } else { 0.0 }));
+                    assert_eq!(settings_wide_slider_pick(slider, fraction, field, scale, x), None);
+                    assert!(draft.next(HdrAction::Parameter(i, HDR_COUNTS[i])).is_none());
+                }
+            }
+
+            assert_eq!(draft.steps, [0, 0, 0, 0]);
+            let back_to_soft = draft.next(HdrAction::Preset(1)).unwrap();
+            assert_eq!(back_to_soft.steps, soft.steps);
+            assert_eq!(back_to_soft.next(HdrAction::Preset(0)).unwrap().steps, standard.steps);
+            let cancelled = draft.next(HdrAction::Toggle).unwrap();
+            assert!(rails(cancelled).is_empty());
+            assert_eq!(cancelled.next(HdrAction::Toggle).unwrap().steps, standard.steps);
+        }
+    }
+
+    #[test]
     fn hdr_preview_drafts_do_not_cross_visits_or_wakes() {
         let a = HdrDraft::initial(visit(), 22).next(HdrAction::Toggle).unwrap()
             .next(HdrAction::Preset(1)).unwrap().next(HdrAction::Parameter(0, 12)).unwrap();
