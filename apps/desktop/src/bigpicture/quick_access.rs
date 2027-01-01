@@ -21481,11 +21481,17 @@ pub(in crate::bigpicture) mod m41n_notice {
         let (_, p) = r.hold(&stable, 6);
         r.frame(Some(Press::B), vec![]).quiet(false);
         assert!(r.bp.quick_access.as_ref().is_none_or(|d| d.closing.is_some()), "real Back owns close");
-        // Its projected up can drain only; it cannot enter either the closing row or a replacement.
-        r.frame(None, edge(p, 6, false)).quiet(false);
+        // Keep the native finger physically held through close and re-entry. A release over an empty
+        // drawer would be a vacuous negative: first prove the replacement row is live at the same point.
+        r.idle().quiet(false);
         assert!(r.bp.quick_access.is_none(), "instant reduced-motion close has really completed");
         r.open();
-        r.warm().quiet(false);
+        let reopened = r.warm();
+        assert_eq!(reopened.exact_hit(0).center(), p);
+        assert_eq!(reopened.live().held, None, "the replacement did not mint a receipt for the old down");
+        let late = r.frame(Some(Press::A), edge(p, 6, false));
+        late.quiet(false);
+        assert_eq!((late.live().action, late.live().held), (None, None));
     }
 }
 
