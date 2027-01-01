@@ -147,6 +147,15 @@ impl InputPermit {
             && matches!(self.navigation_frame.zip(other.navigation_frame), Some((older, newer)) if older < newer)
     }
 
+    fn confirmation_after_fence(&self, previous: &Self) -> bool {
+        previous.independent_navigation(self)
+            && (previous.master_generation < self.master_generation
+                || matches!(
+                    previous.focus_generation.zip(self.focus_generation),
+                    Some((old, new)) if old < new
+                ))
+    }
+
     fn at_or_before_navigation(&self, other: &Self) -> bool {
         self.same_navigation_owner(other) && self.navigation_frame <= other.navigation_frame
     }
@@ -996,6 +1005,7 @@ pub(crate) struct RateLimiter {
     // An intervening action must not let a retained focus frame play twice.
     last_focus_owner: Option<InputPermit>,
     last_per_cue: [Option<Instant>; 4],
+    last_confirm_owner: Option<InputPermit>,
     focus_window: [Option<Instant>; MAX_FOCUS_CUES_PER_WINDOW],
     focus_head: usize,
     total_window: [Option<Instant>; MAX_TOTAL_CUES_PER_WINDOW],
@@ -1009,6 +1019,7 @@ impl Default for RateLimiter {
             last_owner: None,
             last_focus_owner: None,
             last_per_cue: [None; 4],
+            last_confirm_owner: None,
             focus_window: [None; MAX_FOCUS_CUES_PER_WINDOW],
             focus_head: 0,
             total_window: [None; MAX_TOTAL_CUES_PER_WINDOW],
@@ -1049,15 +1060,21 @@ impl RateLimiter {
         {
             return false;
         }
-        let independent = item.cue == Cue::FocusMove
+        let independent_move = item.cue == Cue::FocusMove
             && pair.is_some_and(|(last, next)| last.independent_navigation(next));
-        self.can_allow_with_navigation(item.cue, now, independent)
+        // Suppressed traversal or an old modal action must not silence the
+        // first verified confirmation after a foreground/audio fence. Limit
+        // the exception to the same live input lane, and keep the hard cap.
+        let fresh_confirm = item.cue == Cue::Confirm
+            && item.owner.as_ref().zip(self.last_confirm_owner.as_ref())
+                .is_some_and(|(next, last)| next.confirmation_after_fence(last));
+        self.can_allow_with_navigation(item.cue, now, independent_move || fresh_confirm)
     }
 
-    fn can_allow_with_navigation(&self, cue: Cue, now: Instant, independent: bool) -> bool {
+    fn can_allow_with_navigation(&self, cue: Cue, now: Instant, bypass_debounce: bool) -> bool {
         // 1. Per-cue debounce prevents alternating-cue bursts from bypassing
         //    each cue's minimum interval.
-        if !independent && let Some(prev_same_at) = self.last_per_cue[cue.index()] {
+        if !bypass_debounce && let Some(prev_same_at) = self.last_per_cue[cue.index()] {
             if now.saturating_duration_since(prev_same_at) < cue.min_interval() {
                 return false;
             }
@@ -1066,7 +1083,7 @@ impl RateLimiter {
         // 2. Focus-move ticks also respect FOCUS_DEBOUNCE after any other cue
         //    so a scroll tick right after confirm/tab doesn't overlap/crackle,
         //    while distinct action cues remain immediately responsive after focus.
-        if !independent && let Some((prev_cue, prev_at)) = self.last_played {
+        if !bypass_debounce && let Some((prev_cue, prev_at)) = self.last_played {
             let elapsed = now.saturating_duration_since(prev_at);
             let min_gap = if prev_cue == cue {
                 cue.min_interval()
@@ -1107,6 +1124,9 @@ impl RateLimiter {
                 self.last_focus_owner = Some(permit.clone());
             }
             Self::record_in_window(&mut self.focus_window, &mut self.focus_head, now);
+        }
+        if cue == Cue::Confirm {
+            self.last_confirm_owner = owner.clone();
         }
         self.last_owner = owner;
         self.last_per_cue[cue.index()] = Some(now);
@@ -2312,6 +2332,96 @@ use crate::test_textures::FrameTextures;
         assert!(mb.admit_playback(&fresh, t + Duration::from_millis(6)));
         assert!(!mb.try_enqueue_owned(Cue::Confirm, t + Duration::from_millis(7), Some(permit())));
         assert!(mb.try_enqueue_owned(Cue::Confirm, t + Duration::from_millis(6) + ACTION_DEBOUNCE, Some(permit())));
+    }
+
+    #[test]
+    fn m43f_first_owned_confirmation_after_foreground_is_not_a_repeat() {
+        assert_first_confirmation_after_fence(false);
+    }
+
+    #[test]
+    fn m43f_first_owned_confirmation_after_unmute_is_not_a_repeat() {
+        assert_first_confirmation_after_fence(true);
+    }
+
+    fn assert_first_confirmation_after_fence(mute: bool) {
+        let mailbox = Mailbox::new();
+        let root = InputEpoch::default();
+        let unrelated = InputEpoch::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let ticket = |epoch: &InputEpoch, frame| {
+            epoch.permit(mailbox.master_generation())
+                .with_navigation(frame, mailbox.focus_generation.load(Ordering::Acquire))
+        };
+        let take = || mailbox.pending.lock().unwrap().take().unwrap();
+
+        assert!(mailbox.try_enqueue_owned(Cue::Confirm, at(0), Some(ticket(&root, 1))));
+        let previous = take();
+        assert!(mailbox.admit_playback(&previous, at(0)));
+        assert!(!mailbox.try_enqueue_owned(Cue::Confirm, at(1), Some(ticket(&root, 2))));
+
+        // Old direction feedback may already be held by the worker.
+        assert!(mailbox.try_enqueue_owned(Cue::FocusMove, at(2), Some(ticket(&root, 2))));
+        let old_move = take();
+        if mute {
+            mailbox.observe_audio_readback(None, true);
+            assert!(!mailbox.try_enqueue_owned(Cue::Confirm, at(3), Some(ticket(&root, 3))));
+            mailbox.observe_audio_readback(None, false);
+            assert!(!mailbox.authorized(&previous));
+        } else {
+            // The actual modal cancellation keeps its accepted Back,
+            // but its old traversal feedback must not follow it.
+            assert!(mailbox.try_enqueue_owned(Cue::Back, at(3), Some(ticket(&root, 3))));
+            mailbox.revoke_focus();
+            let back = take();
+            assert_eq!(back.cue, Cue::Back);
+            assert!(mailbox.admit_playback(&back, at(4)));
+            assert!(mailbox.authorized(&previous));
+        }
+        assert!(!mailbox.admit_playback(&old_move, at(5)));
+        assert!(!mailbox.try_enqueue_owned(Cue::Confirm, at(6), Some(ticket(&root, 1))));
+        assert!(!mailbox.try_enqueue_owned(Cue::Confirm, at(6), Some(ticket(&unrelated, 4))));
+        assert!(!mailbox.try_enqueue(Cue::Confirm, at(6)));
+
+        // A new accepted confirmation under the current ROOT ticket
+        // is not the old same-surface debounce repeat.
+        let fresh = ticket(&root, 4);
+        assert!(mailbox.try_enqueue_owned(Cue::Confirm, at(7), Some(fresh.clone())));
+        assert!(!mailbox.try_enqueue_owned(Cue::Confirm, at(8), Some(fresh)));
+        let confirm = take();
+        assert_eq!((confirm.cue, confirm.queued_at), (Cue::Confirm, at(7)));
+        assert!(mailbox.admit_playback(&confirm, at(8)));
+        assert!(!mailbox.try_enqueue_owned(Cue::Confirm, at(9), Some(ticket(&root, 5))));
+        assert!(mailbox.pending.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn m43f_fresh_confirmation_still_cannot_escape_the_hard_burst_cap() {
+        let mailbox = Mailbox::new();
+        let root = InputEpoch::default();
+        let t = Instant::now();
+        let ticket = |frame| {
+            root.permit(mailbox.master_generation())
+                .with_navigation(frame, mailbox.focus_generation.load(Ordering::Acquire))
+        };
+        for frame in 0..MAX_TOTAL_CUES_PER_WINDOW as u64 {
+            let now = t + Duration::from_millis(frame * 26);
+            let cue = [Cue::Confirm, Cue::Back, Cue::TabSwitch][frame as usize % 3];
+            assert!(mailbox.try_enqueue_owned(cue, now, Some(ticket(frame))));
+            let item = mailbox.pending.lock().unwrap().take().unwrap();
+            assert!(mailbox.admit_playback(&item, now));
+        }
+        mailbox.revoke_focus();
+        assert!(!mailbox.try_enqueue_owned(
+            Cue::Confirm,
+            t + Duration::from_millis(235),
+            Some(ticket(10))
+        ));
+        let after_window = t + BURST_WINDOW;
+        assert!(mailbox.try_enqueue_owned(Cue::Confirm, after_window, Some(ticket(11))));
+        let item = mailbox.pending.lock().unwrap().take().unwrap();
+        assert!(mailbox.admit_playback(&item, after_window));
     }
 
     #[test]
