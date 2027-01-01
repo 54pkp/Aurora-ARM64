@@ -436,6 +436,65 @@ fn keyboard_reveal_pages(label: &egui::Galley, height: f32) -> Vec<(usize, f32, 
     text_reveal_pages(label, budget)
 }
 
+/// Draw-time navigation only: a tall controller caption needs more than one
+/// reading stop, just like a tall keyboard caption. The first stop keeps the
+/// historical chord ID; subsequent stops never register actionable geometry.
+#[allow(clippy::too_many_arguments)]
+fn register_chord_caption_stops(
+    ui: &Ui,
+    focus: &mut Focus,
+    id: Id,
+    rect: Rect,
+    clip: Rect,
+    place: Place,
+    label: &egui::Galley,
+    origin_y: f32,
+    continuations: &mut Vec<(Id, Id)>,
+) -> bool {
+    let (first, extra) = chord_caption_stop_geometry(rect, clip.height(), label, origin_y);
+    let mut focused = focus.item(ui, id, first, Rect::NOTHING, place).focused;
+    for (start, anchor) in extra {
+        let part = id.with(("help-caption-part", start));
+        continuations.push((part, id));
+        focused |= focus.item(ui, part, anchor, Rect::NOTHING, place).focused;
+    }
+    focused
+}
+
+fn chord_caption_stop_geometry(
+    rect: Rect,
+    height: f32,
+    label: &egui::Galley,
+    origin_y: f32,
+) -> (Rect, Vec<(usize, Rect)>) {
+    if !height.is_finite() || height <= 0.0 || rect.height() <= height {
+        return (rect, Vec::new());
+    }
+    let budget = (height * 0.7).max(1.0).min(height);
+    let first = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + budget));
+    let extra = text_reveal_pages(label, budget).into_iter().filter_map(|(start, top, bottom)| {
+        let bottom = (origin_y + bottom).min(rect.bottom());
+        if bottom <= first.bottom() {
+            return None;
+        }
+        let top = (origin_y + top).max(rect.top()).max(bottom - budget);
+        (bottom > top).then(|| {
+            (start, Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), bottom)))
+        })
+    }).collect();
+    (first, extra)
+}
+
+fn retire_chord_read_stop(ui: &Ui, focus: &mut Focus, next: Id) {
+    // A currently focused reading stop can disappear while covered. Its
+    // confirm edge or held pointer must not be transferred to the real Back
+    // control (or to a different destination) when the page is shown again.
+    focus.take_press();
+    focus.retire_drawer_pointer_for_repaint();
+    focus.redirect_direction(next);
+    ui.ctx().request_repaint();
+}
+
 fn keyboard_help_lines() -> impl Iterator<Item = (&'static str, String)> {
     use super::super::super::input::{self, Press};
     input::key_map(false)
@@ -500,15 +559,33 @@ fn draw_help_sheet(
     let width = end_x - span.min;
     let pad = (10.0 * s).min(width * 0.08);
     let inner_w = (width - 2.0 * pad).max(1.0);
+    let active = active && ui.is_enabled() && ui.is_visible() && !ui.is_sizing_pass()
+        && !ui.ctx().will_discard() && clip.is_positive();
+    let stop_key = ui.id().with("qam-help-controller-caption-stops");
+    let original_focus = focus.current;
+    let continued_chord = if active {
+        let view = ui.ctx().viewport_id();
+        let key = stop_key.with(view);
+        ui.ctx().data(|d| {
+            d.get_temp::<Vec<(Id, Id)>>(key)
+                .and_then(|old| old.into_iter().find(|(part, _)| Some(*part) == original_focus))
+                .map(|(_, row)| row)
+        })
+    } else {
+        None
+    };
+    let focused_chord = continued_chord.or(original_focus);
+    let mut continuations = Vec::new();
     if model.family == GlyphFamily::Keyboard {
-        if active && focus.current.is_some_and(|id| {
+        if active && focused_chord.is_some_and(|id| {
             id == guide_row_id(SAVE_CLIP_UNAVAILABLE)
                 || rows(model).iter().any(|row| id == guide_row_id(row.key))
         }) {
-            focus.redirect_direction(guide_row_id("help-detail-back"));
-            focus.take_press();
-            focus.retire_drawer_pointer_for_repaint();
-            ui.ctx().request_repaint();
+            retire_chord_read_stop(ui, focus, guide_row_id("help-detail-back"));
+        }
+        if active {
+            let key = stop_key.with(ui.ctx().viewport_id());
+            ui.ctx().data_mut(|d| d.insert_temp(key, continuations));
         }
         // The real mapper owns the labels, and the real Back is still the
         // only button. Register measured text independently of paint clipping
@@ -552,9 +629,8 @@ fn draw_help_sheet(
         } else {
             (chord, unavailable)
         };
-        if focus.current == Some(retired) {
-            focus.redirect_direction(next);
-            ui.ctx().request_repaint();
+        if focused_chord == Some(retired) {
+            retire_chord_read_stop(ui, focus, next);
         }
     }
 
@@ -565,12 +641,11 @@ fn draw_help_sheet(
         stop.label = covered_stop_review_caption(i18n::language());
     }
     if active && current_rows.iter().any(|row| {
-        !row.enabled && row.key != SAVE_CLIP_CHORD && focus.current == Some(guide_row_id(row.key))
+        !row.enabled && row.key != SAVE_CLIP_CHORD && focused_chord == Some(guide_row_id(row.key))
     }) {
         // A layout collision or lost page capability can also retire a
-        // focused row. Restore the real Back control instead of an orphan ID.
-        focus.redirect_direction(guide_row_id("help-detail-back"));
-        ui.ctx().request_repaint();
+        // focused continuation. Restore the real Back control, not an orphan.
+        retire_chord_read_stop(ui, focus, guide_row_id("help-detail-back"));
     }
     for row in current_rows {
         if !row.enabled {
@@ -584,7 +659,11 @@ fn draw_help_sheet(
                     pos2(span.min, y),
                     vec2(width, label.size().y + 12.0 * s),
                 );
-                let focused = focus.item(ui, unavailable, rect, Rect::NOTHING, place).focused;
+                let origin = pos2(rect.left() + pad, rect.top() + 6.0 * s)
+                    - label.rect.min.to_vec2();
+                let focused = register_chord_caption_stops(
+                    ui, focus, unavailable, rect, clip, place, &label, origin.y, &mut continuations,
+                );
                 if focused {
                     focus.hide_ring();
                 }
@@ -598,8 +677,7 @@ fn draw_help_sheet(
                     } else {
                         SpPalette::LABEL_SUBTEXT
                     };
-                    let origin = pos2(rect.left() + pad, rect.top() + 6.0 * s);
-                    p.galley(origin - label.rect.min.to_vec2(), label, ink);
+                    p.galley(origin, label, ink);
                 }
             }
             continue;
@@ -632,8 +710,18 @@ fn draw_help_sheet(
         // Keep D-pad registration/scroll but do not create an egui click
         // response. A pointer click on an instruction must not give a Confirm
         // cue or publish a footer Select for a non-action.
-        let hit = focus.item(ui, guide_row_id(row.key), rect, Rect::NOTHING, place);
-        if hit.focused {
+        let content_top = rect.center().y - 0.5 * content_h;
+        let group_y = if stacked { content_top } else { rect.center().y - group_h * 0.5 };
+        let label_at = if stacked {
+            pos2(rect.left() + pad, group_y + group_h + 5.0 * s)
+        } else {
+            pos2(rect.left() + pad + group_w + pad, rect.center().y - label.size().y * 0.5)
+        };
+        let focused = register_chord_caption_stops(
+            ui, focus, guide_row_id(row.key), rect, clip, place, &label, label_at.y,
+            &mut continuations,
+        );
+        if focused {
             focus.hide_ring();
         }
         y = rect.bottom();
@@ -643,7 +731,7 @@ fn draw_help_sheet(
             continue;
         }
         let p = body.with_clip_rect(visible);
-        if hit.focused {
+        if focused {
             p.rect_filled(rect, CornerRadius::same(2), SpPalette::GREYNEUTRAL_8);
         }
         let ppp = ui.ctx().pixels_per_point().max(1.0);
@@ -655,8 +743,6 @@ fn draw_help_sheet(
         );
 
         let group_x = rect.left() + pad;
-        let content_top = rect.center().y - 0.5 * content_h;
-        let group_y = if stacked { content_top } else { rect.center().y - group_h * 0.5 };
         let mut x = group_x + (group_w - chord_w) * 0.5;
         let badge_y = group_y + badge_h * 0.5;
         let guide =
@@ -678,13 +764,24 @@ fn draw_help_sheet(
             p.galley(pos2(group_x + (group_w - hold.size().x) * 0.5, key.bottom() + 3.0 * glyph_s),
                 hold, SpPalette::LABEL_SUBTEXT);
         }
-        let label_at = if stacked { pos2(group_x, group_y + group_h + 5.0*s) }
-            else { pos2(group_x + group_w + pad, rect.center().y - label.size().y * 0.5) };
         let label_clip = Rect::from_min_max(label_at, pos2(rect.right() - pad, rect.bottom()))
             .intersect(visible);
         if label_clip.is_positive() {
             p.with_clip_rect(label_clip).galley(label_at, label, SpPalette::HIGH_EMPHASIS);
         }
+    }
+    if active {
+        if let Some(row) = continued_chord
+            && focus.current == original_focus
+            && original_focus.is_some_and(|id| !focus.exists(id))
+            && focus.exists(row)
+        {
+            // Reflow can make the extra reading stop unnecessary; keep the
+            // logical chord, not an old coordinate or disabled input target.
+            retire_chord_read_stop(ui, focus, row);
+        }
+        let key = stop_key.with(ui.ctx().viewport_id());
+        ui.ctx().data_mut(|d| d.insert_temp(key, continuations));
     }
     y
 }
@@ -1550,6 +1647,88 @@ mod tests {
             paint_guide(&mut focus, short_clip, scroller.target, 1.75, &live, true);
         assert_eq!(back, (true, true));
         assert!(back_resp);
+    }
+
+    #[test]
+    fn w53_m42n_long_controller_hint_reads_in_pages_and_retires_on_return() {
+        use super::super::super::super::focus::Dir;
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 420.0));
+        let clip = Rect::from_min_size(pos2(400.0, 40.0), vec2(132.0, 96.0));
+        let stop = id(6);
+        let back = guide_row_id("help-detail-back");
+        let theme = ui::Theme::daylight();
+        crate::builtin::with_language(i18n::Lang::French, || {
+            let mut focus = Focus::default();
+            focus.current = Some(stop);
+            let mut time = 1.0;
+            let mut frame = |focus: &mut Focus, model: &HelpModel, active, reviewable, dir, press| {
+                time += 0.1;
+                let mut receipt = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen), focused: true, time: Some(time),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let mut body = ui.new_child(egui::UiBuilder::new()
+                            .id_salt("m42n-guide-test").max_rect(clip));
+                        body.set_clip_rect(clip);
+                        focus.begin_drawer(&body, dir, press, |_| false, false);
+                        let mut rows = super::super::DrawerRows {
+                            ui: &body, theme: &theme, focus, clip, span: clip.x_range(),
+                            y: clip.top(), s: 1.5, active, place: Place::Page, open_style: true,
+                        };
+                        let (returned, _) = draw_action(&mut rows, back, "Retour", true, ActionStyle {
+                            min_height: 44.0, gap: 12.0, font: 22.0, pad_x: 8.0,
+                            pad_y: 4.0, radius: 2.0, emphasize_focus: false,
+                        });
+                        draw_qam_help(rows.ui, rows.focus, rows.clip, rows.span, rows.y, rows.s,
+                            active, rows.place, model, reviewable);
+                        let id = rows.focus.current;
+                        let has_widget = id.is_some_and(|id| id != back &&
+                            body.ctx().viewport(|v| v.this_pass.widgets.get(id).is_some()));
+                        receipt = Some((returned, id, rows.focus.focused().map(|(rect, _)| rect),
+                            has_widget, rows.focus.exists(stop), rows.focus.take_press()));
+                    },
+                );
+                textures.finish(&mut out);
+                receipt.expect("painted a help pass")
+            };
+            let mut model = full();
+            model.family = GlyphFamily::Nintendo;
+            let (returned, first, first_rect, widget, present, _) =
+                frame(&mut focus, &model, true, true, None, false);
+            assert!(!returned && present && !widget);
+            assert_eq!(first, Some(stop));
+            assert!(first_rect.unwrap().height() < clip.height());
+            let (returned, next, next_rect, widget, present, unclaimed) =
+                frame(&mut focus, &model, true, true, Some(Dir::Down), true);
+            assert!(!returned && !widget && present && !unclaimed);
+            assert_ne!(next, Some(stop), "the wrapped tail must be reachable");
+            assert_ne!(next, Some(back));
+            assert!(next_rect.unwrap().center().y > first_rect.unwrap().center().y);
+            assert!(next_rect.unwrap().height() <= clip.height());
+
+            // The owner changed behind the cover. A covered pass cannot
+            // retarget the hidden reader or deliver an old confirm to Back.
+            model.swap_ab = true;
+            model.physical_south_quick_access = true;
+            let (returned, still, _, _, present, _) =
+                frame(&mut focus, &model, false, false, None, false);
+            assert!(!returned && !present);
+            assert_eq!(still, next);
+
+            let (returned, current, _, _, present, unclaimed) =
+                frame(&mut focus, &model, true, false, None, true);
+            assert!(!returned && !present && !unclaimed);
+            assert_eq!(current, Some(back), "retire the exact obsolete caption continuation");
+            let (returned, _, _, _, _, _) = frame(&mut focus, &model, true, false, None, true);
+            assert!(returned, "a fresh confirm on the actual Back control still works");
+        });
     }
 
     #[test]
