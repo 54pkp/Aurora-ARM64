@@ -258,6 +258,39 @@ fn stable_placement(first: Option<FloatingPlacement>, last: Option<FloatingPlace
     (last == Some(first)).then_some(first)
 }
 
+// Geometry is optional, but a focus change already read from the compositor
+// is not. Publish each seat observation before the next cancellable IPC read:
+// a timeout, malformed reply or disconnect must not revive the old editor.
+async fn sample_floating_placement<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut S, initial: OwnedWindow, app: u32, pid: u32, layer_output: &str,
+    mut observe: impl FnMut(bool) -> bool,
+) -> Result<Option<FloatingPlacement>> {
+    let current = |tree: &Value| focused_app_and_workspace(tree, false, Some(app))
+        == Some((initial.view, initial.native_workspace));
+    let before = ipc::outputs(socket).await?;
+    let native = initial.view.shell == TargetShell::Wayland;
+    let first = ipc::window_tree(socket).await?;
+    let first_current = current(&first);
+    if native && !first_current {
+        observe(false);
+        return Ok(None);
+    }
+    let last = ipc::window_tree(socket).await?;
+    let last_current = current(&last);
+    if native && !last_current {
+        observe(false);
+        return Ok(None);
+    }
+    let after = ipc::outputs(socket).await?;
+    // Geometry still requires both matching trees, stable outputs and a live
+    // local ticket. Keep the existing XWayland route and its check order.
+    let mut placement = |tree: &Value, current| {
+        if !observe(current) { return None; }
+        floating_placement_from_tree(initial.view, pid, layer_output, tree, &before, &after)
+    };
+    Ok(stable_placement(placement(&first, first_current), placement(&last, last_current)))
+}
+
 fn in_game_scope(cgroup: &str, app: u32, owner: u32) -> bool {
     focus::in_game_scope(cgroup, app, owner)
 }
@@ -912,21 +945,8 @@ impl Guard {
         let placement = self.rt.block_on(async {
             timeout(Duration::from_millis(35), async {
                 let mut socket = self.session.connect(&self.session.path).await?;
-                let before = ipc::outputs(&mut socket).await?;
-                let tree = ipc::window_tree(&mut socket).await?;
-                // An output can stay unchanged while a Proton dialog changes
-                // focus, location or owner. Re-sample the actual focused client.
-                let latest = ipc::window_tree(&mut socket).await?;
-                // Bracket both trees, not just the first, with the output sample.
-                let after = ipc::outputs(&mut socket).await?;
-                let check = |scene: &Value| {
-                    if !self.observe_target(focused_app_and_workspace(scene, false, Some(app))
-                         == Some((self.initial.view, self.initial.native_workspace))) {
-                        return None;
-                    }
-                    floating_placement_from_tree(self.initial.view, pid, layer_output, scene, &before, &after)
-                };
-                Ok::<_, Box<dyn std::error::Error>>(stable_placement(check(&tree), check(&latest)))
+                sample_floating_placement(&mut socket, self.initial, app, pid, layer_output,
+                    |stable| self.observe_target(stable)).await
             })
             .await
             .ok()?
@@ -1639,6 +1659,67 @@ mod tests {
         let mut replacement = live.clone();
         replacement["id"] = 43.into();
         assert_ne!(focused_app(&make(10, true, vec![replacement]), false, Some(7)), Some(first.0));
+    }
+
+    #[test]
+    fn m43m_observed_replacement_retires_input_even_if_later_geometry_never_arrives() {
+        use tokio::io::{AsyncWriteExt, duplex};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let bounds = json!({"x":0, "y":0, "width":1280, "height":720});
+            let outputs = json!([{"name":"panel", "active":true, "scale":1, "rect":bounds}]);
+            let scene = |con, popup| json!({"type":"root", "nodes":[{"type":"output", "name":"panel",
+                "active":true, "rect":bounds, "current_workspace":"game", "nodes":[{"type":"workspace",
+                "id":5,"name":"game","visible":true,"nodes":[{"type":"con","id":con,"pid":77,
+                "shell":"xdg_shell","app_id":"steam_app_7","fullscreen_mode":1,"focused":true,
+                "visible":true,"popup":popup,"rect":bounds,"window_rect":bounds}]}]}]});
+            let original = scene(41, false);
+            let replacement = scene(42, false); // same live game process and geometry
+            let menu = scene(41, true); // now a transient, not a valid text target
+            let window = |con| OwnedWindow { view: View { con, pid:77, shell:TargetShell::Wayland,
+                xid:None }, started:10, native_workspace:Some(5) };
+
+            // Reply frames for real GET_OUTPUTS / GET_TREE, carried only on an
+            // in-memory duplex stream. EOF after the last synthetic reply.
+            async fn replay(
+                replies: &[(u32, &Value)], window: OwnedWindow, lease: &InputLease,
+            ) -> Result<Option<FloatingPlacement>> {
+                let (mut client, mut peer) = duplex(32 * 1024);
+                for &(kind, value) in replies {
+                    let body = serde_json::to_vec(value)?;
+                    peer.write_all(b"i3-ipc").await?;
+                    peer.write_all(&(body.len() as u32).to_ne_bytes()).await?;
+                    peer.write_all(&kind.to_ne_bytes()).await?;
+                    peer.write_all(&body).await?;
+                }
+                peer.shutdown().await?;
+                sample_floating_placement(&mut client, window, 7, 77, "panel",
+                    |stable| lease.observe(stable)).await
+            }
+
+            for other in [&replacement, &menu] {
+                for second in [false, true] {
+                    let old = InputLease::default();
+                    let mut frames = vec![(3, &outputs)];
+                    if second { frames.push((4, &original)); }
+                    frames.push((4, other));
+                    let interrupted = replay(&frames, window(41), &old).await;
+                    assert!(!old.live(), "observed wrong target must retire before the next read");
+                    assert!(interrupted.unwrap().is_none());
+                    // A delayed report of the old window must not rearm it.
+                    let returned = [(3, &outputs), (4, &original), (4, &original), (3, &outputs)];
+                    assert!(replay(&returned, window(41), &old).await.unwrap().is_none());
+                }
+            }
+            let fresh = InputLease::default();
+            // Geometry loss alone is not a target change. An independent
+            // editor on the actual replacement still gets a verified placement.
+            assert!(replay(&[(3, &outputs), (4, &replacement), (4, &replacement)],
+                window(42), &fresh).await.is_err());
+            assert!(fresh.live());
+            let valid = [(3, &outputs), (4, &replacement), (4, &replacement), (3, &outputs)];
+            assert_eq!(replay(&valid, window(42), &fresh).await.unwrap().unwrap().window_size_px, [1280, 720]);
+        });
     }
 
     #[test]
