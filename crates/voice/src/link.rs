@@ -133,14 +133,78 @@ pub struct LossStats {
     pub missing: u64,
 }
 
+// Quality readback is a short observation, not proof of connectivity.
+// Silence can be intentional; never manufacture sequence gaps from elapsed
+// time. Start a new observation segment after an outage or an aged sample.
+const RECEIVE_QUALITY_IDLE: Duration = Duration::from_secs(5);
+const RECEIVE_QUALITY_SPAN: Duration = Duration::from_secs(10);
+
+struct RecentLoss {
+    started: PcmTime,
+    last_forward: PcmTime,
+    first_seq: u64,
+    stats: LossStats,
+}
+
+impl RecentLoss {
+    fn fresh(&self, now: PcmTime) -> bool {
+        now.monotonic >= self.last_forward.monotonic
+            && !now.exceeds(self.last_forward, RECEIVE_QUALITY_IDLE)
+            && !now.exceeds(self.started, RECEIVE_QUALITY_SPAN)
+    }
+
+    fn start(seq: u64, now: PcmTime) -> Self {
+        Self {
+            started: now,
+            last_forward: now,
+            first_seq: seq,
+            stats: LossStats { received: 1, missing: 0 },
+        }
+    }
+}
+
 #[derive(Default)]
 struct ReceiveWindow {
     highest: Option<u64>,
     gaps: u64,
     seen: u64,
+    recent: Option<RecentLoss>,
 }
 
 impl ReceiveWindow {
+    // Keep the lifetime admission/duplicate filter separate from the
+    // observation interval. A known late gap may correct the current
+    // interval, but never starts or extends its freshness clock.
+    fn observe_at(&mut self, seq: u64, stats: &mut LossStats, now: PcmTime) -> bool {
+        let previous = self.highest;
+        let was_gap = previous.is_some_and(|highest| {
+            highest.checked_sub(seq).is_some_and(|distance| {
+                distance < 64 && self.gaps & (1_u64 << distance) != 0
+            })
+        });
+        if !self.observe(seq, stats) {
+            return false;
+        }
+        if previous.is_none_or(|highest| seq > highest) {
+            if let (Some(previous), Some(recent)) = (previous, self.recent.as_mut().filter(|recent| recent.fresh(now))) {
+                let advance = seq - previous;
+                recent.stats.missing = recent.stats.missing.saturating_add(advance - 1);
+                recent.stats.received = recent.stats.received.saturating_add(1);
+                recent.last_forward = now;
+            } else {
+                self.recent = Some(RecentLoss::start(seq, now));
+            }
+        } else if was_gap {
+            if let Some(recent) = self.recent.as_mut().filter(|recent| {
+                recent.fresh(now) && seq > recent.first_seq
+            }) {
+                recent.stats.missing = recent.stats.missing.saturating_sub(1);
+                recent.stats.received = recent.stats.received.saturating_add(1);
+            }
+        }
+        true
+    }
+
     // The RTC supplies extended sequence numbers, including across the
     // 16-bit wire wrap. Bit 0 is the newest packet in this roster window.
     fn observe(&mut self, seq: u64, stats: &mut LossStats) -> bool {
@@ -212,6 +276,13 @@ fn receive_audio_event(
     own:u32,speakers:&[u32],windows:&mut HashMap<u32,ReceiveWindow>,stats:&mut LossStats,
     ssrc:u32,seq:u64,payload:&[u8],
 )->Option<LinkEvent>{
+    receive_audio_event_at(own, speakers, windows, stats, ssrc, seq, payload, PcmTime::now())
+}
+
+fn receive_audio_event_at(
+    own:u32,speakers:&[u32],windows:&mut HashMap<u32,ReceiveWindow>,stats:&mut LossStats,
+    ssrc:u32,seq:u64,payload:&[u8],now:PcmTime,
+)->Option<LinkEvent>{
     // Reject own/zero/unlisted packets before either accounting or copying
     // data into the worker event batch. A packet already delivered in a
     // previous batch still requires the engine's current version/identity
@@ -228,7 +299,7 @@ fn receive_audio_event(
     windows
         .entry(ssrc)
         .or_default()
-        .observe(seq, stats)
+        .observe_at(seq, stats, now)
         .then(|| LinkEvent::Audio {
             ssrc,
             seq,
@@ -410,6 +481,149 @@ mod voice_egress_tests {
     }
 }
 
+// Exclude old or retired speaker observations; None means unknown, not
+// zero loss. The lifetime counter is still available separately.
+fn receive_quality_snapshot(
+    phase: LinkPhase, windows: &HashMap<u32, ReceiveWindow>, now: PcmTime,
+) -> Option<LossStats> {
+    if phase != LinkPhase::Online {
+        return None;
+    }
+    windows.values().filter_map(|window| {
+        window.recent.as_ref().filter(|recent| recent.fresh(now)).map(|recent| recent.stats)
+    }).reduce(|a, b| LossStats {
+        received: a.received.saturating_add(b.received),
+        missing: a.missing.saturating_add(b.missing),
+    })
+}
+
+fn receive_path_changed(
+    phase: &mut LinkPhase, windows: &mut HashMap<u32, ReceiveWindow>, online: bool,
+) -> Option<LinkEvent> {
+    let event = phase.path_changed(online);
+    if event == Some(LinkEvent::Lost) {
+        for window in windows.values_mut() {
+            // Do not clear the sequence window: previously emitted packets
+            // remain duplicates even after this path comes back.
+            window.recent = None;
+        }
+    }
+    event
+}
+
+
+#[cfg(test)]
+mod receive_quality_tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    fn tick(start: PcmTime, elapsed: Duration) -> PcmTime {
+        PcmTime { monotonic: start.monotonic + elapsed, wall: start.wall + elapsed }
+    }
+
+    fn observe(
+        windows: &mut HashMap<u32, ReceiveWindow>, total: &mut LossStats,
+        ssrc: u32, seq: u64, at: PcmTime,
+    ) -> bool {
+        receive_audio_event_at(90, &[7, 11], windows, total, ssrc, seq, &[1], at).is_some()
+    }
+
+    #[test]
+    fn m43t_quality_silence_and_late_gap_do_not_revive_stale_observation() {
+        let start = PcmTime::now();
+        let mut windows = HashMap::new();
+        let mut total = LossStats::default();
+        let snapshot = |windows: &HashMap<u32, ReceiveWindow>, at| {
+            receive_quality_snapshot(LinkPhase::Online, windows, at)
+        };
+        assert_eq!(snapshot(&windows, start), None);
+        assert!(observe(&mut windows, &mut total, 7, 10, start));
+        assert!(observe(&mut windows, &mut total, 7, 13, start));
+        assert!(observe(&mut windows, &mut total, 7, 11, start));
+        assert_eq!(snapshot(&windows, start), Some(LossStats { received: 3, missing: 1 }));
+        let late = tick(start, RECEIVE_QUALITY_IDLE);
+        assert_eq!(snapshot(&windows, late), None, "silent observation is not 0% loss");
+        assert!(!observe(&mut windows, &mut total, 7, 13, late));
+        assert!(receive_audio_event_at(90, &[7, 11], &mut windows, &mut total, 7, 14, &[], late).is_none());
+        assert!(receive_audio_event_at(90, &[7, 11], &mut windows, &mut total, 63, 14, &[1], late).is_none());
+        assert!(observe(&mut windows, &mut total, 7, 12, late));
+        assert_eq!(snapshot(&windows, late), None, "late old gap cannot reanimate quality");
+        assert_eq!(total, LossStats { received: 4, missing: 0 });
+        assert!(observe(&mut windows, &mut total, 7, 20, late));
+        assert_eq!(snapshot(&windows, late), Some(LossStats { received: 1, missing: 0 }));
+        assert_eq!(total, LossStats { received: 5, missing: 6 }, "lifetime gaps preserved");
+        assert!(observe(&mut windows, &mut total, 7, 17, late));
+        assert_eq!(snapshot(&windows, late), Some(LossStats { received: 1, missing: 0 }));
+        assert!(observe(&mut windows, &mut total, 7, 22, late));
+        assert_eq!(snapshot(&windows, late), Some(LossStats { received: 2, missing: 1 }));
+        assert!(observe(&mut windows, &mut total, 7, 21, late));
+        assert_eq!(snapshot(&windows, late), Some(LossStats { received: 3, missing: 0 }));
+    }
+
+    #[test]
+    fn m43t_quality_path_loss_retirement_preserves_sequence_admission() {
+        let start = PcmTime::now();
+        let mut windows = HashMap::new();
+        let mut total = LossStats::default();
+        let mut phase = LinkPhase::Online;
+        assert!(observe(&mut windows, &mut total, 7, 10, start));
+        assert!(observe(&mut windows, &mut total, 7, 12, start));
+        assert!(observe(&mut windows, &mut total, 11, 100, start));
+        assert_eq!(receive_quality_snapshot(phase, &windows, start),
+            Some(LossStats { received: 3, missing: 1 }));
+        assert_eq!(receive_path_changed(&mut phase, &mut windows, false), Some(LinkEvent::Lost));
+        assert_eq!(receive_quality_snapshot(phase, &windows, start), None);
+        assert_eq!(receive_path_changed(&mut phase, &mut windows, false), None);
+        assert_eq!(receive_path_changed(&mut phase, &mut windows, true), Some(LinkEvent::Back));
+        assert_eq!(receive_quality_snapshot(phase, &windows, start), None);
+        assert!(!observe(&mut windows, &mut total, 7, 12, start), "duplicate not re-admitted");
+        assert!(observe(&mut windows, &mut total, 7, 11, start), "late gap keeps playout contract");
+        assert_eq!(receive_quality_snapshot(phase, &windows, start), None);
+        assert!(observe(&mut windows, &mut total, 11, 150, start));
+        assert_eq!(receive_quality_snapshot(phase, &windows, start),
+            Some(LossStats { received: 1, missing: 0 }));
+        assert_eq!(receive_path_changed(&mut phase, &mut windows, true), None);
+        assert_eq!(receive_quality_snapshot(phase, &windows, start),
+            Some(LossStats { received: 1, missing: 0 }));
+        let mut speakers = vec![7, 11];
+        replace_receive_roster(90, &mut speakers, &mut windows, &[7]);
+        assert_eq!(receive_quality_snapshot(phase, &windows, start), None);
+        assert_eq!(receive_quality_snapshot(phase, &HashMap::new(), start), None,
+            "new transport starts with no observation");
+    }
+
+    #[test]
+    fn m43t_quality_is_bounded_per_speaker_and_detects_clock_discontinuity() {
+        let start = PcmTime {
+            monotonic: Instant::now(),
+            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+        };
+        let mut windows = HashMap::new();
+        let mut total = LossStats::default();
+        let snapshot = |windows: &HashMap<u32, ReceiveWindow>, at| {
+            receive_quality_snapshot(LinkPhase::Online, windows, at)
+        };
+        assert!(observe(&mut windows, &mut total, 7, 1, start));
+        assert!(observe(&mut windows, &mut total, 7, 4, start));
+        assert!(observe(&mut windows, &mut total, 11, 100, start));
+        for step in 1..5 {
+            let at = tick(start, Duration::from_secs(2 * step));
+            assert!(observe(&mut windows, &mut total, 11, 100 + step, at));
+        }
+        let eight = tick(start, Duration::from_secs(8));
+        assert_eq!(snapshot(&windows, eight), Some(LossStats { received: 5, missing: 0 }),
+            "one active speaker cannot keep an old peer's loss fresh");
+        let ten = tick(start, RECEIVE_QUALITY_SPAN);
+        assert_eq!(snapshot(&windows, ten), None, "bounded sample span expires even during traffic");
+        assert!(observe(&mut windows, &mut total, 11, 105, ten));
+        assert_eq!(snapshot(&windows, ten), Some(LossStats { received: 1, missing: 0 }));
+        for wall in [ten.wall + RECEIVE_QUALITY_IDLE, ten.wall - RECEIVE_QUALITY_IDLE] {
+            let resumed = PcmTime { monotonic: ten.monotonic, wall };
+            assert_eq!(snapshot(&windows, resumed), None, "suspend or wall discontinuity");
+        }
+    }
+}
+
 /// One connection to a voice server.
 pub struct Link {
     rtc: Rtc,
@@ -563,8 +777,17 @@ impl Link {
         self.offer()
     }
 
+    /// Lifetime sequence accounting for this transport generation. Not a
+    /// current quality indicator; it intentionally preserves old counts.
     pub fn loss_stats(&self) -> LossStats {
         self.loss_stats
+    }
+
+    /// Bounded, current inbound quality observation, or None while offline,
+    /// silent, newly rebuilt, or awaiting the first fresh forward packet.
+    /// A caller displaying current quality must treat None as unknown.
+    pub fn recent_loss_stats(&self) -> Option<LossStats> {
+        receive_quality_snapshot(self.phase, &self.receive_window, PcmTime::now())
     }
 
     /// Why a connection that never came up failed.
@@ -694,9 +917,10 @@ impl Link {
                     let event = match state {
                         IceConnectionState::Connected | IceConnectionState::Completed => {
                             self.reached = Reached::Reachable;
-                            self.phase.path_changed(true)
+                            receive_path_changed(&mut self.phase, &mut self.receive_window, true)
                         }
-                        IceConnectionState::Disconnected => self.phase.path_changed(false),
+                        IceConnectionState::Disconnected =>
+                            receive_path_changed(&mut self.phase, &mut self.receive_window, false),
                         _ => None,
                     };
                     if let Some(event) = event {
@@ -887,13 +1111,22 @@ mod tests {
         let mut link = Link::new();
         let before = Description::from_json(&link.offer()).unwrap();
         link.loss_stats.received = 9;
+        link.phase = LinkPhase::Online;
+        let own = link.ssrc();
+        let remote = if own == 7 { 11 } else { 7 };
+        link.expect_speakers(&[remote]);
+        assert!(receive_audio_event(own, &link.speakers, &mut link.receive_window,
+            &mut link.loss_stats, remote, 1, &[1]).is_some());
+        assert!(link.recent_loss_stats().is_some());
         link.close();
+        assert_eq!(link.recent_loss_stats(), None);
         assert!(link.offer().is_empty());
         assert!(link.socket.is_none());
         let after = Description::from_json(&link.rebuild()).unwrap();
         assert!(after.ufrag != before.ufrag || after.pwd != before.pwd);
         assert!(link.socket.is_none());
         assert_eq!(link.loss_stats(), LossStats::default());
+        assert_eq!(link.recent_loss_stats(), None);
     }
 
     #[test]
