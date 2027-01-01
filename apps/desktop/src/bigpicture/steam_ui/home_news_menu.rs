@@ -178,7 +178,11 @@ struct Projection {
     visit: u64,
     prefs: Preference,
     hidden_in_feed: bool,
+    retry_at: Option<f64>,
+    read_frame: u64,
 }
+const HIDDEN_RETRY_SECONDS: f64 = 2.0;
+
 fn projection_id(ctx: &egui::Context) -> Id { state_id(ctx).with("projection") }
 fn sync_projection(ctx: &egui::Context, current: Option<&Scope>, root: PathBuf, model: &HomeModel,
     read: impl FnOnce(&Path, SteamId) -> io::Result<Hidden>) -> Option<Preference> {
@@ -188,14 +192,26 @@ fn sync_projection(ctx: &egui::Context, current: Option<&Scope>, root: PathBuf, 
         return None;
     };
     let session = (scope.owner, scope.login, scope.launch);
+    let now = ctx.input(|i| i.time);
     let old = ctx.data(|d| d.get_temp::<Projection>(id));
-    let prefs = match old.filter(|p| p.session == session && p.visit == scope.visit && p.prefs.root == root) {
-        Some(p) => p.prefs,
-        None => Preference { value: read(&root, scope.owner).ok().map(Arc::new), root },
-    };
-    let hidden_in_feed = prefs.value.as_ref().is_some_and(|v| model.news.iter().any(|c|
+    let mut projected = old.filter(|p| p.session == session && p.visit == scope.visit && p.prefs.root == root)
+        .unwrap_or_else(|| Projection { session, visit: scope.visit,
+            prefs: Preference { root, value: None }, hidden_in_feed: false, retry_at: Some(now), read_frame: 0 });
+    if projected.retry_at.is_some_and(|due| now >= due) {
+        // A failed read is unknown, not empty. Read outside the Context lock;
+        // known snapshots (including a missing preference file) stay cached.
+        projected.prefs.value = read(&projected.prefs.root, scope.owner).ok()
+            .filter(|value| value.valid(scope.owner)).map(Arc::new);
+        projected.retry_at = projected.prefs.value.is_none().then_some(now + HIDDEN_RETRY_SECONDS);
+        projected.read_frame = ctx.cumulative_frame_nr();
+    }
+    if let Some(due) = projected.retry_at {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
+    }
+    projected.hidden_in_feed = projected.prefs.value.as_ref().is_some_and(|v| model.news.iter().any(|c|
         v.entries.contains(&NewsKey(c.app_id, c.gid.clone()))));
-    ctx.data_mut(|d| d.insert_temp(id, Projection { session, visit: scope.visit, prefs: prefs.clone(), hidden_in_feed }));
+    let prefs = projected.prefs.clone();
+    ctx.data_mut(|d| d.insert_temp(id, projected));
     Some(prefs)
 }
 
@@ -818,11 +834,17 @@ pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeModel, 
 
 fn begin_scoped(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, live: Option<&HomeNewsLive>,
     current: Option<Scope>, start: bool, switching_tab: bool, root: PathBuf) {
-    let ctx = ui.ctx();
-    let prefs = sync_projection(ctx, current.as_ref(), root, model, |root, owner| {
+    begin_scoped_with_reader(bp, ui, model, live, current, start, switching_tab, root, |root, owner| {
         if cfg!(test) && root.as_os_str().is_empty() { Ok(Hidden::empty(owner)) }
         else { read_hidden(root, owner) }
     });
+}
+
+fn begin_scoped_with_reader(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, live: Option<&HomeNewsLive>,
+    current: Option<Scope>, start: bool, switching_tab: bool, root: PathBuf,
+    read: impl FnOnce(&Path, SteamId) -> io::Result<Hidden>) {
+    let ctx = ui.ctx();
+    let prefs = sync_projection(ctx, current.as_ref(), root, model, read);
     let current = current.filter(|s| menu_allowed(bp) && model.show_whats_new && model.active_tab == HomeTab::WhatsNew
         && home_art_interaction_allowed(bp, ui) && live.is_some_and(|live| live_matches(s, live)));
     if !menu_input_pass(ctx) {
@@ -996,7 +1018,7 @@ pub(super) fn restore_row(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, wid
     let id = restore_id(p.session);
     let state = ctx.data(|d| d.get_temp::<State>(menu_state_id));
     let active = ui.is_enabled() && menu_allowed(bp) && home_art_interaction_allowed(bp, ui)
-        && state.is_some_and(|s| !s.retired && s.menu.is_none()
+        && state.as_ref().is_some_and(|s| !s.retired && s.menu.is_none()
             && (s.scope.owner, s.scope.login, s.scope.launch) == p.session
             && s.scope.visit == p.visit && s.prefs.root == p.prefs.root);
     let rect = Rect::from_min_size(pos2(left, top + 8.0*scale), vec2(width, (44.0*scale).max(32.0)));
@@ -1013,10 +1035,17 @@ pub(super) fn restore_row(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, wid
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     }
     if active && complete && home_art_interaction_allowed(bp, ui) && ctx.current_pass_index() == 0 && !ctx.will_discard() {
+        // Restore needs a fresh contact against the current snapshot and Home
+        // visit, not just a click on the same geometry when a read recovers.
+        let presentation = id.with((p.visit, &p.prefs.root, p.read_frame));
+        let accepted = hit.as_ref().is_some_and(|h| {
+            super::super::detail::thread_action_card::home_reader_control(ui, presentation, 0,
+                id, rect, clip, h, bp.focus.last_dir.is_none(), controller && state.is_some_and(|s| s.fresh))
+        });
         ctx.data_mut(|d| {
             if let Some(mut s) = take_home_temp::<State>(d, menu_state_id) {
                 s.restore = Some((rect, s.frame));
-                if hit.as_ref().is_some_and(|h| h.activated) && s.previous_restore == Some(rect) && (!controller || s.fresh) {
+                if accepted && s.previous_restore == Some(rect) {
                     s.pending = Some(PendingEdit { scope: s.scope.clone(), edit: Edit::RestoreAll, expected: value, order: None });
                     s.retired = true;
                 }
@@ -1370,6 +1399,7 @@ pub(super) fn commit_pending(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, model:
     let Some(mut state) = ctx.data_mut(|d| take_home_temp::<State>(d, id)) else { return; };
     if let Some(pending) = state.pending.take() {
         if scope(bp, f.app).as_ref() == Some(&pending.scope) && pending.scope == state.scope
+            && state.prefs.value.as_ref().is_some_and(|value| Arc::ptr_eq(value, &pending.expected))
             && home_art_interaction_allowed(bp, ui) && ctx.current_pass_index() == 0 && !ctx.will_discard()
             && !cfg!(test) {
             // Never route a local preference to a different config root.
@@ -1398,12 +1428,16 @@ pub(super) fn commit_pending(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, model:
             // A successful write or a failed compare/readback replaces the
             // presentation snapshot too; never apply it to another session.
             let projected = projection_id(ctx);
+            let read_frame = ctx.cumulative_frame_nr();
+            let now = ctx.input(|i| i.time);
             ctx.data_mut(|d| {
                 if let Some(mut p) = d.get_temp::<Projection>(projected)
                     && p.session == (state.scope.owner, state.scope.login, state.scope.launch)
                     && p.visit == state.scope.visit && p.prefs.root == state.prefs.root
                 {
                     p.prefs = state.prefs.clone();
+                    p.retry_at = p.prefs.value.is_none().then_some(now + HIDDEN_RETRY_SECONDS);
+                    p.read_frame = read_frame;
                     d.insert_temp(projected, p);
                 }
             });
@@ -1490,6 +1524,76 @@ mod tests {
             let menu_enabled = !matches!(step, 1..=6 | 14);
             assert_eq!(sample, Some((model.news.len() - usize::from(hidden), !hidden, hidden, menu_enabled, false)),
                 "Home step {step}: hidden rows and menu authorization have independent lifetimes");
+        }
+    }
+
+    #[test]
+    fn w53_hidden_news_permission_retry_requires_current_snapshot_and_fresh_restore() {
+        let root = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let mut model = super::super::tests::sample_home_model(HomeTab::WhatsNew);
+        model.news[0].gid = "retry-fixture-a".into();
+        let a = model.news[0].clone();
+        let key = NewsKey(a.app_id, a.gid.clone());
+        let scope = Scope { owner: 42, login: 3, launch: 7, visit: 11, country: "us".into(), language: "english" };
+        let mut live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
+            exhausted: false, owner: scope.owner, login_epoch: scope.login, country: scope.country.clone(),
+            language: scope.language, articles: vec![(a.app_id, a.post_index, a.gid.clone())], missing_return_origin: None };
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.tab = Tab::Home;
+        bp.steam_home_tab = HomeTab::WhatsNew;
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+        let point = pos2(100.0, 48.0);
+        let mut reads = 0;
+        persist_edit(root.path(), &Hidden::empty(scope.owner), &Edit::Hide(key.clone())).unwrap();
+        for (step, time) in [0.0, 0.05, 0.1, 2.05, 4.1, 4.2, 4.3, 4.4, 4.5, 6.7, 8.8, 10.9, 13.0, 15.1].into_iter().enumerate() {
+            let mut current = scope.clone();
+            if step == 8 { current.login += 1; }
+            if step == 9 { current.launch += 1; }
+            if step == 10 { current.visit += 1; }
+            if step == 11 { current.owner += 1; }
+            let dir = if step >= 12 || step == 7 { empty.path() } else { root.path() };
+            live.login_epoch = current.login;
+            live.owner = current.owner;
+            let events = if matches!(step, 1 | 4) {
+                vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Primary, pressed: step == 1,
+                    modifiers: egui::Modifiers::NONE,
+                }]
+            } else { vec![] };
+            let press = matches!(step, 5 | 6 | 8..=12);
+            let mut observed = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), focused: true, time: Some(time), events, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, press);
+                bp.focus.current = Some(restore_id((current.owner, current.login, current.launch)));
+                bp.focus.by_pointer = false;
+                bp.recording_fresh_a = press && step != 5;
+                begin_scoped_with_reader(&mut bp, ui, &model, Some(&live), Some(current.clone()),
+                    false, false, dir.to_owned(), |root, owner| {
+                        reads += 1;
+                        if step < 4 || matches!(step, 8..=11) { Err(io::ErrorKind::PermissionDenied.into()) }
+                        else { read_hidden(root, owner) }
+                    });
+                let hidden = hidden_projection(ui.ctx(), &model)
+                    .is_some_and(|filtered| !filtered.news.iter().any(|c| c.app_id == a.app_id && c.gid == a.gid));
+                let restore = restore_row(&mut bp, ui, 30.0, 20.0, 280.0, view, 1.0) > 0.0;
+                let id = state_id(ui.ctx());
+                let pending = ui.ctx().data(|d| d.get_temp::<State>(id))
+                    .and_then(|s| s.pending)
+                    .is_some_and(|p| matches!(p.edit, Edit::RestoreAll) && p.expected.entries.contains(&key));
+                observed = Some((hidden, restore, pending));
+            });
+            textures.finish(&mut out);
+            let recovered = matches!(step, 4..=6);
+            assert_eq!(observed, Some((recovered, recovered, step == 6)), "step {step}");
+            assert_eq!(reads, [1, 1, 1, 2, 3, 3, 3, 4, 5, 6, 7, 8, 9, 9][step], "step {step}");
+            assert!(read_hidden(root.path(), scope.owner).unwrap().entries.contains(&key), "fixture is not mutated");
         }
     }
 
