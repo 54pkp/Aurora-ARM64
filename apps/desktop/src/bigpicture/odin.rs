@@ -2164,6 +2164,7 @@ impl Drawer {
             self.keyboard_focus = focus;
             self.dirty = true;
             if withdrawn || focus == Some(false) {
+                self.sheet.sync_native_help_scope(None);
                 self.events.clear();
                 if let Some(ctx) = seat {
                     retire_native_seat_input(ctx, now.saturating_duration_since(self.started).as_secs_f64());
@@ -2233,6 +2234,7 @@ impl Drawer {
         self.keys.retain(|p| *p != Press::A);
     }
     fn revoke_input(&mut self) {
+        self.sheet.sync_native_help_scope(None);
         self.sheet.pointer_hint = None;
         if let Some(rt)=&self.runtime {
             super::steam_ui::chrome::retire_native_guide_footer(&rt.ctx);
@@ -3023,6 +3025,27 @@ impl Drawer {
         self.dirty |= self.last_notice_state.as_ref() != Some(&signature);
         self.last_notice_state = Some(signature);
         let wait = [wait, notice_wait, critical.map(|_| Duration::from_secs(1))].into_iter().flatten().min();
+        let sound_front = !probe && root.active && !app.demo && !app.exiting
+            && !root.pin_modal_open() && !root.is_lock_screen_active()
+            && self.input_epoch != 0 && self.keyboard_focus != Some(false)
+            && self.sound_owner == Some((qa_epoch, root.playback))
+            && match root.playback {
+                Playback::Idle => false,
+                Playback::Steam(id) => app.state.playing == Some(id),
+                _ => true,
+            };
+        let drawer_focus = self.keyboard_focus == Some(true)
+            || self.navigation.as_ref().is_some_and(odin_layer::Navigation::granted)
+            || self.bridge_capture.as_ref().is_some_and(CaptureEpoch::is_live);
+        // Observe custody even with no present slot: an intervening cover,
+        // disconnect or replacement launch permanently retires the old visit.
+        let help_scope = (sound_front && drawer_focus && self.mapped && !self.closing
+            && self.editor.is_none() && critical.is_none() && !root.recording_drawer_blocked()
+            && !root.launch_modal_owns_input() && root.menu.is_none() && root.quick_access.is_none()
+            && root.game_gear_menu.is_none() && root.library_filter_drawer.is_none()
+            && !root.chat_emoticon_picker).then(||
+                native_help_session(app, root.playback, self.native_instance, self.input_epoch)).flatten();
+        self.sheet.sync_native_help_scope(help_scope);
         let Some(rt) = self.runtime.as_mut() else { return false };
         if let Some(at) = next_layer_wake(&mut self.hud_wake, Instant::now(), wait) {
             if !rt.host.wake_at(at) { return false; }
@@ -3082,18 +3105,6 @@ impl Drawer {
         set_drawer_seat_focus(&mut raw, self.keyboard_focus);
         // The root can keep receiving compositor frames while a layer is up.
         // Share the control worker but never share page stacks or egui ids.
-        let sound_front = !probe && root.active && !app.demo && !app.exiting
-            && !root.pin_modal_open() && !root.is_lock_screen_active()
-            && self.input_epoch != 0 && self.keyboard_focus != Some(false)
-            && self.sound_owner == Some((qa_epoch, root.playback))
-            && match root.playback {
-                Playback::Idle => false,
-                Playback::Steam(id) => app.state.playing == Some(id),
-                _ => true,
-            };
-        let drawer_focus = self.keyboard_focus == Some(true)
-            || self.navigation.as_ref().is_some_and(odin_layer::Navigation::granted)
-            || self.bridge_capture.as_ref().is_some_and(CaptureEpoch::is_live);
         let replay_view = (sound_front && drawer_focus && !root.recording_drawer_blocked()
             && root.game_gear_menu.is_none() && root.library_filter_drawer.is_none()
             && !root.chat_emoticon_picker
@@ -3238,6 +3249,17 @@ impl Drawer {
                 root.drafts.cancel_confirmation();
                 std::mem::swap(&mut root.drafts, &mut bp.drafts);
                 bp.frame(app, ui, actions);
+                // A page can mutate the app or open a cover in this same pass.
+                if bp.native_help_return.is_some() || bp.native_help_pending.is_some() {
+                    bp.sync_native_help_scope(help_scope.filter(|scope|
+                        native_help_session(app, root.playback, self.native_instance, self.input_epoch)
+                            == Some(*scope)));
+                }
+                if bp.finish_native_help_back(now, ui.ctx().cumulative_frame_nr()) {
+                    self.drawer_opened_at = Some(now);
+                    transitioned = true;
+                    ui.ctx().request_repaint();
+                }
                 if show_hud {
                     let hidden = root.level_hud.same_target_slider_visible(ui.ctx(),
                         bp.quick_access.as_ref(), &bp.sys_status);
@@ -3288,6 +3310,13 @@ impl Drawer {
                 owned && !probe && physical.is_empty() && self.keys.as_slice() == [press]);
             let mut presses: Vec<_> = physical.into_iter().map(|p| (p, true)).collect();
             presses.extend(self.keys.drain(..).map(|p| (p, false)));
+            if bp.quick_access.as_mut().is_some_and(|qa|
+                qa.block_native_help_batch(ui.ctx().cumulative_frame_nr(), !presses.is_empty()))
+            {
+                // The page Back batch and every edge before the restored
+                // row's complete neutral presentation belong to the old view.
+                presses.clear();
+            }
             let guide_osk_chord = presses.iter().any(|(press, _)| *press == Press::ToggleOsk);
             quick_access::app_volume_target::stamp_gain_direction(ui.ctx(), 0);
             let decky_back_scope = bp.quick_access.as_ref()
@@ -3835,6 +3864,26 @@ fn publish_native_replay_gate(ctx: &Context, view: crate::app::NativeReplayView,
     ctx.data_mut(|data| data.insert_temp(native_replay_gate_id(), gate));
 }
 
+fn native_help_session(app: &SteamApp, game: Playback, layer: u64, configure: u64)
+    -> Option<super::NativeHelpScope>
+{
+    let (login, instance) = app.qam_identity_epochs();
+    let exact_game = match game {
+        Playback::Steam(id) => id != 0 && app.state.playing == Some(id)
+            && app.state.playing_revision != 0 && instance != 0,
+        Playback::Shortcut { serial, .. } => serial != 0 && app.state.playing.is_none(),
+        _ => false,
+    };
+    (exact_game && layer != 0 && configure != 0 && app.overlay.ingame.is_none()
+        && !app.demo && !app.exiting && app.state.online()
+        && app.state.phase == client::state::Phase::LoggedIn && !app.login.cancelling
+        && app.login.signing_in.is_none() && app.state.steam_id != 0 && login != 0
+        && app.state.launch_epoch != 0 && app.state.launching.is_none())
+        .then_some(super::NativeHelpScope { owner: app.state.steam_id, login,
+            launch: app.state.launch_epoch, game, revision: app.state.playing_revision,
+            instance, layer, configure })
+}
+
 fn native_replay_uncovered(bp: &BigPicture) -> bool {
     bp.active && !bp.chat_input_blocked && !bp.recording_drawer_blocked()
         && bp.menu.is_none() && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
@@ -3913,6 +3962,7 @@ fn drawer_should_close(
 }
 
 fn reset_drawer_sheet_on_close(sheet: &mut BigPicture) {
+    sheet.sync_native_help_scope(None);
     sheet.pointer_hint = None;
     sheet.menu = None;
     sheet.quick_access = None;

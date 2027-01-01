@@ -4919,6 +4919,34 @@ fn m29j_qam_soundtrack_wait_requires_new_neutral_and_visible_press() {
     assert_eq!(draw(Some(next), true, false), (Some(SoundtrackCardIntent::Transport(A::Next)), Some(to)));
 }
 
+fn native_help_neutral(i: &egui::InputState) -> bool {
+    !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
+        && !i.key_down(egui::Key::Enter) && !i.key_down(egui::Key::Space)
+        && !i.key_down(egui::Key::Escape)
+        && !i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { .. }
+            | egui::Event::Touch { .. } | egui::Event::MouseWheel { .. }))
+}
+
+// The native host can draw several passes for the same input frame.
+#[derive(Debug)]
+struct NativeHelpPaint {
+    back_frame: u64,
+    busy_frame: Option<u64>,
+    presented: Option<u64>,
+}
+
+impl NativeHelpPaint {
+    fn ready(&self, frame: u64) -> bool {
+        self.presented.is_some_and(|shown| frame == shown.saturating_add(1) && frame > shown)
+    }
+
+    fn present(&mut self, frame: u64, complete: bool, neutral: bool) -> bool {
+        let shown = frame > self.back_frame && complete && neutral && self.busy_frame != Some(frame);
+        self.presented = shown.then_some(frame);
+        shown
+    }
+}
+
 // A queued input must not authorize a replacement game, account, or cover.
 // The new owner must paint a separate neutral frame before accepting input.
 struct QamPresentedGate<K> {
@@ -5361,6 +5389,7 @@ pub struct QuickAccess {
     help_owner: Option<model::SteamId>,
     help_support_identity: Option<HelpSupportIdentity>,
     help_support_gate: QamPresentedGate<Id>,
+    native_help_paint: Option<NativeHelpPaint>,
     steam_mode: bool,
     tab_motion: QamTabMotion,
     rail_icon_tweens: [Option<QamRailIconTween>; STEAM_RAIL_TABS_WITH_VOICE.len()],
@@ -5515,6 +5544,7 @@ impl QuickAccess {
             help_owner: None,
             help_support_identity: None,
             help_support_gate: QamPresentedGate::default(),
+            native_help_paint: None,
             // Input can arrive before the first paint publishes a context skin.
             steam_mode: super::steam_skin_switch::ActiveSkin::default().is_steam_game_mode(),
             tab_motion: QamTabMotion::default(),
@@ -6298,6 +6328,26 @@ impl QuickAccess {
         drawer
     }
 
+    pub(super) fn from_native_help_back(now: f64, back_frame: u64) -> Self {
+        let mut drawer = Self::from_support_back(now);
+        drawer.native_help_paint = Some(NativeHelpPaint { back_frame, busy_frame: None, presented: None });
+        drawer
+    }
+
+    pub(super) fn awaiting_native_help(&self) -> bool {
+        self.native_help_paint.is_some()
+    }
+
+    pub(super) fn block_native_help_batch(&mut self, frame: u64, has_edge: bool) -> bool {
+        let Some(paint) = &mut self.native_help_paint else { return false };
+        if paint.ready(frame) {
+            self.native_help_paint = None;
+            return false;
+        }
+        if has_edge { paint.busy_frame = Some(frame); }
+        true
+    }
+
     pub(super) fn select(&mut self, section: Section) {
         if self.section != section || self.help_active || self.voice_active {
             self.tab_motion.step_direction = 0;
@@ -6808,6 +6858,7 @@ impl QuickAccess {
     }
 
     pub fn input(&mut self, presses: &[(Press, bool)], now: f64) {
+        if self.awaiting_native_help() { return; }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         if self.native_recall.is_some() {
             // Odin delivers edges one at a time, including old confirm and
@@ -9753,8 +9804,9 @@ fn show_with_geometry(
     let native_web_body_shield = drawer_surface && drawer.native_web_body_shield;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let native_web_body_shield = false;
+    let native_help_waiting = drawer.awaiting_native_help();
     let reopening = drawer.fence_reopen_paint(ui.ctx());
-    if outside && !drawer.stock_pan.owns_contact() && !drawer.game_audio_pan.owns_contact() && !reopening && !native_recalling && !settings_recalling && !preset_owns_frame && !native_web_body_shield
+    if outside && !native_help_waiting && !drawer.stock_pan.owns_contact() && !drawer.game_audio_pan.owns_contact() && !reopening && !native_recalling && !settings_recalling && !preset_owns_frame && !native_web_body_shield
         && !drawer.pending.perf_battery_back && drawer.dismiss_outside(now, focused, editing)
     {
         if let Some(cue) = drawer.pending_sound.take() {
@@ -9788,7 +9840,7 @@ fn show_with_geometry(
     // Keep the existing non-Odin renderer and compatibility input paths.
     let native_odin = cfg!(all(target_os = "linux", target_arch = "aarch64"));
     let scoped_input_active = !native_odin || drawer.scoped_input.observe(input_scope, input_frame);
-    let active = active && scoped_input_active;
+    let active = active && scoped_input_active && !native_help_waiting;
     let span = if steam_skin {
         qam::panel_paint::qam_content_span(content_pane, s)
     } else {
@@ -9833,7 +9885,7 @@ fn show_with_geometry(
     let was_basic = drawer.perf_profile.steam_basic_view();
     let help_active = drawer.help_active;
     let active_section = drawer.section;
-    let body_input_blocked = steam_skin && drawer.body_input_gate.blocked();
+    let body_input_blocked = steam_skin && (native_help_waiting || drawer.body_input_gate.blocked());
     let voice_active = drawer.voice_active;
     let section = if voice_active {
         &mut drawer.voice_state
@@ -10581,18 +10633,10 @@ fn show_with_geometry(
         }
 
 
-        if help_nav == Some(HelpNav::Enter(HelpEntry::Support))
-            && let HelpSupport::Local(owner) = help_support
-        {
-            // This page is local. Its existing external Steam Support action
-            // has a separate consent surface; Help never opens a browser.
-            help_nav = None;
+        dispatch_local_help_support(&mut help_nav, help_support, |owner| {
             play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             bp.open_support_from_qam(owner, f.now);
-            true
-        } else {
-            false
-        }
+        })
     } else {
         match active_section {
             Section::System => {
@@ -11305,7 +11349,7 @@ fn show_with_geometry(
         let binding = native_qam_row_binding(active_steam_tab, id, bp)?;
         NativeQamBookmark::capture(id, binding, row, body_clip).map(|bookmark| (game, bookmark))
     }).flatten();
-    if steam_skin && body_active && !close && !did_reveal && !native_recalling {
+    if steam_skin && (body_active || native_help_waiting) && !close && !did_reveal && !native_recalling {
         if !ui.ctx().will_discard() && !ui.is_sizing_pass()
             && help_active && !drawer.group_visit.is_open()
             && section.focus.focused().is_some()
@@ -11500,7 +11544,8 @@ fn show_with_geometry(
             i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released(),
             i.pointer.any_released(),
         ));
-        let visible = active && !close && !animating && ui.is_visible() && ui.opacity() >= 0.99
+        let visible = (active || native_help_waiting && source_active && scoped_input_active)
+            && !close && !animating && ui.is_visible() && ui.opacity() >= 0.99
             && body_clip.is_positive() && body_clip.is_finite() && body_ui.is_rect_visible(body_clip)
             && bp.page_focus_epoch == motion_epoch && !drawer.preset_owns_input() && !bp.osk_open()
             && !bp.pin_modal_open() && !bp.is_lock_screen_active()
@@ -11508,7 +11553,25 @@ fn show_with_geometry(
             && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none()
             && bp.game_gear_menu.is_none() && bp.shortcut_picker.is_none() && !f.app.exiting;
         let aligned = drawer.tab_motion.slide.is_none();
-        drawer.body_input_gate.presented(active_steam_tab, aligned, visible, pointer_busy);
+        let support_ready = drawer.native_help_paint.as_mut().is_none_or(|paint| {
+            let id = HelpEntry::Support.id();
+            let clip = body_clip.intersect(body_ui.clip_rect()).intersect(body_ui.painter().clip_rect());
+            let complete = visible && aligned && help_active && matches!(drawer.help_visit, HelpVisit::Root)
+                && drawer.help_state.focus.current == Some(id) && !body_ui.is_sizing_pass()
+                && !body_ui.ctx().will_discard() && native_qam_uncovered(bp, ui.ctx())
+                && drawer.help_state.focus.focused().is_some_and(|(rect, place)|
+                    matches!(place, Place::Page) && rect.is_positive() && clip.contains_rect(rect));
+            let (neutral, end_of_input) = ui.input(|i| (native_help_neutral(i),
+                !i.raw.events.is_empty() || paint.busy_frame == Some(input_frame)));
+            let ready = paint.present(input_frame, complete, neutral);
+            // A key-up or native pad edge is not itself neutral. Ask for the
+            // next quiet frame without polling a held key or a clipped layout.
+            if ready || pointer_released || complete && (end_of_input || input_frame == paint.back_frame) {
+                ui.ctx().request_repaint();
+            }
+            ready
+        });
+        drawer.body_input_gate.presented(active_steam_tab, aligned, visible && support_ready, pointer_busy);
         if !drawer.body_input_gate.blocked() || (aligned && visible && pointer_released) {
             // Release itself is inert, so request one neutral frame even if
             // reduced motion removed the animation's usual repaint authority.
@@ -23218,6 +23281,15 @@ fn help_button(rows: &mut DrawerRows<'_>, style: Option<Gap12>, id: Id, label: &
     rows.active && activated
 }
 
+// Local navigation only. The Support page still owns all external confirmation.
+fn dispatch_local_help_support(nav: &mut Option<HelpNav>, support: HelpSupport, open: impl FnOnce(SteamId)) -> bool {
+    if *nav == Some(HelpNav::Enter(HelpEntry::Support)) && let HelpSupport::Local(owner) = support {
+        *nav = None;
+        open(owner);
+        true
+    } else { false }
+}
+
 fn help_root_rows(rows: &mut DrawerRows<'_>, style: Option<Gap12>) -> Option<HelpNav> {
     let mut next = None;
     for entry in HelpEntry::ALL {
@@ -23977,6 +24049,107 @@ fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {
             assert_eq!(paint_frame(None, false, true, vec![egui::Event::PointerMoved(pos), pointer(true)]), None);
             assert_eq!(paint_frame(None, false, true, vec![pointer(false)]), entered);
         }
+    }
+}
+
+#[cfg(test)]
+fn m42s_help_scope() -> super::NativeHelpScope {
+    super::NativeHelpScope { owner: 7, login: 8, launch: 9, game: super::Playback::Steam(42),
+        revision: 10, instance: 11, layer: 12, configure: 13 }
+}
+
+#[test]
+fn m42s_native_help_support_child_back_then_root_returns_once() {
+    let scope = m42s_help_scope();
+    let mut bp = BigPicture::game_drawer();
+    bp.playback = scope.game;
+    bp.sync_native_help_scope(Some(scope));
+    bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenRightQam);
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let theme = Theme::daylight();
+    let view = Rect::from_min_size(pos2(0., 0.), vec2(600., 480.));
+    let clip = Rect::from_min_size(pos2(150., 20.), vec2(430., 440.));
+    let mut focus = Focus::default();
+    focus.current = Some(HelpEntry::Support.id());
+    let mut nav = None;
+    let mut textures = crate::test_textures::FrameTextures::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    for confirm in [false, true] {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+            let body = clipped_child(ui, clip, clip);
+            focus.begin_drawer(&body, None, confirm, |_| false, false);
+            let mut rows = DrawerRows { ui: &body, theme: &theme, focus: &mut focus, clip,
+                span: clip.x_range(), y: clip.top(), s: 1.5, active: true, place: Place::Page, open_style: true };
+            nav = help_root_rows(&mut rows, Gap12::for_surface(view, view, 1., 1.5, true));
+        });
+        textures.finish(&mut out);
+        if !confirm { assert!(nav.is_none()); }
+    }
+    assert_eq!(nav, Some(HelpNav::Enter(HelpEntry::Support)));
+    assert!(dispatch_local_help_support(&mut nav, HelpSupport::Local(7), |owner|
+        bp.open_support_from_qam(owner, 0.1)));
+    assert_eq!(bp.surface, super::PictureSurface::Pages);
+    assert!(bp.qam_support_return.is_none() && bp.native_help_return.is_some());
+    bp.open(Page::Support(7, Some(42)), 0.2);
+    bp.back(0.3);
+    assert_eq!(bp.page(), Page::Support(7, None));
+    assert!(!bp.finish_native_help_back(0.3, 3));
+    bp.back(0.4);
+    assert!(bp.quick_access.is_none() && bp.finish_native_help_back(0.4, 4));
+    assert!(!bp.finish_native_help_back(0.4, 4));
+    assert_eq!(bp.surface, super::PictureSurface::Drawer);
+    let qa = bp.quick_access.as_mut().unwrap();
+    assert_eq!(qa.active_steam_tab(), SteamRailTab::Help);
+    assert_eq!(qa.help_state.focus.current, Some(HelpEntry::Support.id()));
+    assert!(qa.block_native_help_batch(4, true));
+    assert!(!qa.native_help_paint.as_mut().unwrap().present(4, true, true));
+    assert!(qa.block_native_help_batch(5, false));
+    assert!(!qa.native_help_paint.as_mut().unwrap().present(5, false, true));
+    assert!(qa.block_native_help_batch(6, false));
+    assert!(!qa.native_help_paint.as_mut().unwrap().present(6, true, false));
+    assert!(qa.block_native_help_batch(7, false));
+    assert!(qa.native_help_paint.as_mut().unwrap().present(7, true, true));
+    assert!(qa.block_native_help_batch(7, false));
+    assert!(!qa.block_native_help_batch(8, true));
+}
+
+#[test]
+fn m42s_native_help_no_ticket_on_replacement_cover_or_ordinary_support() {
+    let original = m42s_help_scope();
+    for changed in [
+        Some(super::NativeHelpScope { login: 108, ..original }),
+        Some(super::NativeHelpScope { launch: 109, ..original }),
+        Some(super::NativeHelpScope { game: super::Playback::Steam(43), ..original }),
+        Some(super::NativeHelpScope { revision: 110, ..original }),
+        Some(super::NativeHelpScope { instance: 111, ..original }),
+        Some(super::NativeHelpScope { layer: 112, ..original }),
+        Some(super::NativeHelpScope { configure: 113, ..original }),
+        None,
+    ] {
+        let mut bp = BigPicture::game_drawer();
+        bp.playback = original.game;
+        bp.sync_native_help_scope(Some(original));
+        bp.open_support_from_qam(7, 1.);
+        bp.sync_native_help_scope(changed);
+        bp.sync_native_help_scope(Some(original)); // reacquiring the old scope cannot revive it
+        bp.back(2.);
+        assert!(!bp.finish_native_help_back(2., 2) && bp.quick_access.is_none());
+    }
+    for scenario in 0..4 {
+        let mut bp = BigPicture::game_drawer();
+        bp.playback = original.game;
+        bp.sync_native_help_scope(Some(original));
+        if scenario == 0 { bp.open(Page::Support(7, None), 1.); }
+        else { bp.open_support_from_qam(7, 1.); }
+        match scenario {
+            1 => { bp.launch_dialog = true; bp.sync_native_help_scope(Some(original)); bp.launch_dialog = false; }
+            2 => { bp.open(Page::Game(42), 1.1); bp.back(1.2); }
+            3 => { bp.back(1.1); bp.open(Page::Support(7, None), 1.2); }
+            _ => {}
+        }
+        bp.back(2.);
+        assert!(!bp.finish_native_help_back(2., 2) && bp.quick_access.is_none());
     }
 }
 

@@ -868,6 +868,49 @@ fn shortcut_home_return(
         && matches!(before, Playback::Shortcut { serial, .. } if Some(serial) == exited)
 }
 
+// Supplied only by the live Odin layer; unlike Playback alone, it cannot be
+// reused by another launch, login, configuration, or remapped drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NativeHelpScope {
+    owner: SteamId,
+    login: u64,
+    launch: u64,
+    game: Playback,
+    revision: u64,
+    instance: u64,
+    layer: u64,
+    configure: u64,
+}
+
+#[derive(Debug)]
+struct NativeHelpReturn {
+    scope: NativeHelpScope,
+    tab: Tab,
+    parent: Vec<Page>,
+    depth: usize,
+}
+
+impl NativeHelpReturn {
+    fn retain_arrival(&mut self, tab: Tab, stack: &[Page]) -> bool {
+        let next = stack.len();
+        if next.abs_diff(self.depth) != 1 || !self.on_support_path(tab, stack) {
+            return false;
+        }
+        self.depth = next;
+        true
+    }
+
+    fn on_support_path(&self, tab: Tab, stack: &[Page]) -> bool {
+        tab == self.tab && stack.strip_prefix(self.parent.as_slice()).is_some_and(|tail| {
+            tail.split_first().is_some_and(|(root, children)| {
+                *root == Page::Support(self.scope.owner, None)
+                    && children.iter().all(|p| matches!(p, Page::Support(owner, Some(_))
+                        if *owner == self.scope.owner))
+            })
+        })
+    }
+}
+
 /// Game overlays navigate in a separate Big Picture state. The launcher
 /// underneath the game keeps its own page stack, focus, scroll and keyboard.
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
@@ -1785,6 +1828,9 @@ pub struct BigPicture {
     qam_return_section: Option<quick_access::Section>,
     // Exact Support root entry reached from the launcher Help tab.
     qam_support_return: Option<(SteamId, usize)>,
+    native_help_live: Option<NativeHelpScope>,
+    native_help_return: Option<NativeHelpReturn>,
+    native_help_pending: Option<(NativeHelpReturn, u64)>,
     // Only the exact original Bluetooth Settings child visit may recall a
     // typed source row. Parent section return itself keeps its old contract.
     qam_bluetooth_return: Option<(Page, usize, u64, quick_access::BluetoothQamRecall)>,
@@ -2223,6 +2269,12 @@ impl BigPicture {
         ev: focus_arbitrator::FocusEvent,
     ) -> focus_arbitrator::FocusTransitionEffect {
         let eff = self.focus_arbitrator.apply_event(ev);
+        if (self.native_help_return.is_some() || self.native_help_pending.is_some())
+            && self.surface == PictureSurface::Pages && eff.layer_changed && eff.active_layer.is_overlay()
+        {
+            self.native_help_return = None;
+            self.native_help_pending = None;
+        }
         if eff.layer_changed || eff.routing_changed || eff.intercept_changed || eff.refocus_launcher_window {
             // A cover then close in a single root pass must still retire the
             // original one-shot screenshot request.
@@ -4388,6 +4440,12 @@ impl BigPicture {
                 self.workshop.retire_subscribed_management_exit(owner, app);
             }
         }
+        self.native_help_pending = None;
+        if self.native_help_return.as_mut().is_some_and(|origin|
+            !origin.retain_arrival(self.tab, &self.stack))
+        {
+            self.native_help_return = None;
+        }
         if self.qam_support_return.is_some_and(|(owner, depth)| {
             self.stack.get(depth) != Some(&Page::Support(owner, None))
         }) {
@@ -4860,6 +4918,9 @@ impl BigPicture {
     }
 
     fn back_with_odin_motion_reader(&mut self,now:f64,reader:impl FnOnce()->(Option<u64>,u64)) {
+        if self.native_help_return.is_some() && !self.native_help_uncovered() {
+            self.native_help_return = None;
+        }
         if steam_ui::compat_feedback::consume_back(self) { return; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !self.activate_product.is_open() && !self.pin_modal_open()
@@ -4992,6 +5053,7 @@ impl BigPicture {
             let qam_audio_child_visit = self.page_focus_epoch;
             let install_storage_restore = self.install_storage_return.take()
                 .filter(|origin| origin.matches_child(self));
+            let native_help = self.take_native_help_root_back();
             let popped = self.stack.pop();
             let restore_support_help = self.qam_support_return.is_some_and(|(owner, depth)| {
                 popped == Some(Page::Support(owner, None)) && self.stack.len() == depth
@@ -5008,6 +5070,7 @@ impl BigPicture {
             self.controller_property_paint = None;
             self.controller_property_pending = None;
             self.arrive(now, -1.0);
+            self.native_help_pending = native_help.map(|origin| (origin, self.page_focus_epoch));
             if restore_support_help && self.can_restore_qam() && self.is_steam_skin() {
                 self.quick_access = Some(quick_access::QuickAccess::from_support_back(now));
                 self.apply_focus_event(focus_arbitrator::FocusEvent::OpenRightQam);
@@ -5223,10 +5286,72 @@ impl BigPicture {
             && signed_recording_owner(app).is_some()
     }
 
+    fn native_help_uncovered(&self) -> bool {
+        self.active && !self.chat_input_blocked && !self.recording_drawer_blocked()
+            && self.menu.is_none() && self.quick_access.is_none()
+            && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none()
+            && !self.chat_emoticon_picker && self.support_pending.is_none()
+    }
+
+    fn sync_native_help_scope(&mut self, scope: Option<NativeHelpScope>) {
+        if self.native_help_live != scope || (self.surface == PictureSurface::Pages
+            && !self.native_help_uncovered())
+        {
+            self.native_help_return = None;
+            self.native_help_pending = None;
+            if self.quick_access.as_ref().is_some_and(|qa| qa.awaiting_native_help()) {
+                self.quick_access = None;
+            }
+        }
+        self.native_help_live = scope;
+    }
+
+    fn take_native_help_root_back(&mut self) -> Option<NativeHelpReturn> {
+        let origin = self.native_help_return.as_ref()?;
+        if self.surface != PictureSurface::Pages || !self.native_help_uncovered()
+            || self.native_help_live != Some(origin.scope) || self.playback != origin.scope.game
+            || self.stack.len() != origin.parent.len() + 1 || origin.depth != self.stack.len()
+            || !origin.on_support_path(self.tab, &self.stack)
+        { return None; }
+        self.native_help_return.take()
+    }
+
+    // Called by the native Pages host AFTER its old input batch has ended.
+    // Generic page pops, host revocation and direct launcher visits never arm it.
+    fn finish_native_help_back(&mut self, now: f64, back_frame: u64) -> bool {
+        let Some((origin, visit)) = self.native_help_pending.take() else { return false };
+        if self.surface != PictureSurface::Pages || self.native_help_live != Some(origin.scope)
+            || self.playback != origin.scope.game || self.page_focus_epoch != visit
+            || self.tab != origin.tab || self.stack != origin.parent || !self.native_help_uncovered()
+        { return false; }
+        self.queued.clear();
+        self.handoff_tap = None;
+        self.osk.cancel_confirm();
+        self.surface = PictureSurface::Drawer;
+        self.quick_access = Some(quick_access::QuickAccess::from_native_help_back(now, back_frame));
+        self.apply_focus_event(focus_arbitrator::FocusEvent::OpenRightQam);
+        true
+    }
+
     fn open_support_from_qam(&mut self, owner: SteamId, now: f64) {
         let depth = self.stack.len();
         let target = Page::Support(owner, None);
+        let origin = self.native_help_live.filter(|s| self.surface == PictureSurface::Drawer
+            && self.native_help_uncovered() && s.owner == owner && s.game == self.playback)
+            .map(|scope| NativeHelpReturn { scope, tab: self.tab, parent: self.stack.clone(),
+                depth: depth + 1 });
         self.open(target.clone(), now);
+        if let Some(origin) = origin && self.surface == PictureSurface::Pages
+            && self.stack.len() == origin.depth && origin.on_support_path(self.tab, &self.stack)
+        {
+            self.native_help_return = Some(origin);
+            if self.focus_arbitrator.active_layer() == focus_arbitrator::ForegroundLayer::RightQam {
+                self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
+            }
+            self.queued.clear();
+            self.handoff_tap = None;
+            self.osk.cancel_confirm();
+        }
         if !self.in_game() && self.stack.len() == depth + 1 && self.page() == target {
             self.qam_support_return = Some((owner, depth));
         }
@@ -14723,6 +14848,11 @@ impl BigPicture {
                                     && self.drafts.accepts_picker_owner(&app.state)
                             }).map(|target| (target, self.chat_picker_back_scope(app, &ctx, target)));
                             self.back(now);
+                            if self.native_help_pending.is_some() {
+                                nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                                ctx.request_repaint();
+                                return;
+                            }
                             if let Some((target, scope)) = picker_close
                                 && self.page_focus_frame_current(&page, input_page_epoch)
                                 && self.page() == Page::Chat(target) && self.chat_for == Some(target)
