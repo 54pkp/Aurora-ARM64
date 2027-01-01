@@ -130,11 +130,42 @@ struct PhrasePreview {
 
 impl PhrasePreview {
     fn follows(&self, earlier: &Self) -> bool {
-        self.owner == earlier.owner && self.scope == earlier.scope
-            && earlier.frame.checked_add(1) == Some(self.frame)
-            && self.rect == earlier.rect && self.scale == earlier.scale
-            && self.pixels_per_point == earlier.pixels_per_point
+        earlier.precedes(self.owner, self.scope, self.frame, self.rect, self.scale, self.pixels_per_point)
             && self.pages == earlier.pages
+    }
+
+    fn precedes(&self, owner: Id, scope: Id, frame: u64, rect: Rect, scale: f32, pixels_per_point: f32) -> bool {
+        self.owner == owner && self.scope == scope && self.frame.checked_add(1) == Some(frame)
+            && self.rect == rect && self.scale == scale && self.pixels_per_point == pixels_per_point
+    }
+
+    // Route preview input against the previously visible owner, before a
+    // simultaneous pointer release can move focus to a different phrase.
+    fn browse(&mut self, ui: &Ui, key: Id, lb: bool, rb: bool) -> bool {
+        if self.pages <= 1 { return false; }
+        let (prev_rect, text_rect, _, next_rect) = preview_apertures(self.rect);
+        let compact = text_rect.width() < 70.0;
+        let prev = key.with((self.owner, false));
+        let next = key.with((self.owner, true));
+        let targets = [(prev, prev_rect), (next, next_rect)];
+        let compact_target = [(prev, self.rect)];
+        let (released, _) = self.tap.cell_gesture(ui, if compact { &compact_target } else { &targets });
+        let (page_up, page_down) = ui.input(|input| {
+            let pressed = |key| input.raw.events.iter().any(|event| matches!(event,
+                egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. }
+                    if *k == key && modifiers.is_none()));
+            (pressed(egui::Key::PageUp), pressed(egui::Key::PageDown))
+        });
+        let previous = lb || page_up || released == Some(prev);
+        let following = rb || page_down || released == Some(next);
+        if !previous && !following { return false; }
+        self.page = if compact && released == Some(prev) && self.page == 0 && !following {
+            self.pages - 1
+        } else {
+            preview_page(self.page, self.pages, previous, following)
+        };
+        self.tap = VisibleTap::default();
+        true
     }
 }
 
@@ -179,9 +210,8 @@ fn preview_page(page: usize, pages: usize, previous: bool, next: bool) -> usize 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_phrase_preview(ui: &Ui, p: &egui::Painter, f: &Frame, key: Id,
-    old: Option<&PhrasePreview>, stable: bool, scope: Id, frame: u64, owner: Id,
-    rect: Rect, s: f32, label: &str) -> Option<(PhrasePreview, bool, bool)>
+fn draw_phrase_preview(p: &egui::Painter, old: Option<&PhrasePreview>, scope: Id, frame: u64,
+    owner: Id, rect: Rect, s: f32, pixels_per_point: f32, label: &str) -> Option<(PhrasePreview, bool)>
 {
     let (prev_rect, mut text_rect, count_rect, next_rect) = preview_apertures(rect);
     let compact = text_rect.width() < 70.0;
@@ -200,41 +230,15 @@ fn draw_phrase_preview(ui: &Ui, p: &egui::Painter, f: &Frame, key: Id,
         return None;
     }
     let mut state = PhrasePreview {
-        owner, scope, frame, rect, scale: s, pixels_per_point: ui.ctx().pixels_per_point(),
-        pages, page: pages - 1, tap: VisibleTap::default(),
+        owner, scope, frame, rect, scale: s, pixels_per_point, pages, page: pages - 1,
+        tap: VisibleTap::default(),
     };
     // Default to the distinguishing tail on every newly focused phrase.
     // Read earlier/later rows with LB/RB, Page Up/Down or the arrow targets.
     let prior = old.filter(|old| state.follows(old));
-    let mut browsing = false;
     if let Some(old) = prior {
         state.page = old.page;
-        if stable && pages > 1 {
-            let prev = key.with((owner, false));
-            let next = key.with((owner, true));
-            state.tap = old.tap;
-            let targets = [(prev, prev_rect), (next, next_rect)];
-            let compact_target = [(prev, rect)];
-            let (released, _) = state.tap.cell_gesture(ui,
-                if compact { &compact_target } else { &targets });
-            let (page_up, page_down) = ui.input(|input| {
-                let pressed = |key| input.raw.events.iter().any(|event| matches!(event,
-                    egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. }
-                        if *k == key && modifiers.is_none()));
-                (pressed(egui::Key::PageUp), pressed(egui::Key::PageDown))
-            });
-            let previous = f.lb || page_up || released == Some(prev);
-            let following = f.rb || page_down || released == Some(next);
-            browsing = previous || following;
-            state.page = if compact && released == Some(prev) && state.page == 0 && !following {
-                pages - 1
-            } else {
-                preview_page(state.page, pages, previous, following)
-            };
-            if browsing {
-                state.tap = VisibleTap::default();
-            }
-        }
+        state.tap = old.tap;
     }
     let arrow = |rect: Rect, glyph: &str, enabled| {
         paint::line(p, rect.center(), Align2::CENTER_CENTER, glyph, w::font_semibold(19.0 * s),
@@ -251,7 +255,7 @@ fn draw_phrase_preview(ui: &Ui, p: &egui::Painter, f: &Frame, key: Id,
             w::font(11.0 * s), fg, count_rect.width());
     }
     paint_preview_row(p, text_rect, galley, state.page, fg);
-    Some((state, prior.is_some(), browsing))
+    Some((state, prior.is_some()))
 }
 
 #[derive(Clone)]
@@ -441,10 +445,29 @@ pub(super) fn draw(
     let stable = first && !repaired && focus.is_some() && prior.is_some()
         && bp.focus.last_dir.is_none() && bp.drafts.quick_chat_armed(frame)
         && bp.drafts.accepts_picker_edge(target, frame);
-    let mut tap = if stable { prior.map_or_else(VisibleTap::default, |previous| previous.tap) }
+    let preview_rect = Rect::from_min_max(header.min,
+        pos2(header.right() - undo_width, header.bottom()));
+    let pixels_per_point = ctx.pixels_per_point();
+    let mut old_preview = ctx.data(|d| d.get_temp::<PhrasePreview>(preview_key));
+    let mut browsing = false;
+    if let Some(old) = &mut old_preview {
+        if stable && old.precedes(owner, scope, frame, preview_rect, s, pixels_per_point) {
+            browsing = old.browse(ui, preview_key, f.lb, f.rb);
+        } else {
+            old.tap = VisibleTap::default();
+        }
+    }
+    if browsing {
+        // Paging reads private text only. Keep the current slot and retire
+        // both a same-frame confirmation and any in-flight slot contact.
+        let _ = bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
+    let picks_live = stable && !browsing;
+    let mut tap = if picks_live { prior.map_or_else(VisibleTap::default, |previous| previous.tap) }
         else { VisibleTap::default() };
     // Moving a finger retires its tap; Quick Chat has no swipe paging.
-    let (released, native_drag) = if stable { tap.cell_gesture(ui, &targets) } else { (None, false) };
+    let (released, native_drag) = if picks_live { tap.cell_gesture(ui, &targets) } else { (None, false) };
     if native_drag {
         bp.focus.retire_drawer_pointer_for_repaint();
     }
@@ -498,15 +521,12 @@ pub(super) fn draw(
             paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(15.0 * s),
                 fg, (rect.width() - 16.0 * s).max(1.0));
         }
-        if picked_slot(current, id, enabled && (activated || native_target == Some(id)), stable) {
+        if picked_slot(current, id, enabled && (activated || native_target == Some(id)), picks_live) {
             selected = Some(index);
         }
     }
-    let old_preview = ctx.data(|d| d.get_temp::<PhrasePreview>(preview_key));
-    let preview_rect = Rect::from_min_max(header.min,
-        pos2(header.right() - undo_width, header.bottom()));
     let preview = long_focus.and_then(|(id, phrase)| draw_phrase_preview(
-        ui, &p, f, preview_key, old_preview.as_ref(), stable, scope, frame, id, preview_rect, s, phrase,
+        &p, old_preview.as_ref(), scope, frame, id, preview_rect, s, pixels_per_point, phrase,
     ));
     if preview.is_none() {
         let heading = if fits.contains(&true) { t!("Quick Chat") } else { t!("Character limit") };
@@ -517,7 +537,7 @@ pub(super) fn draw(
     // A long phrase must already have a matching private paint. The edge
     // that first focuses it, or that changes/repages the preview, never inserts.
     if let Some(index) = selected.filter(|_| long_focus.is_none()
-        || preview.as_ref().is_some_and(|(_, same_preview, browsing)| *same_preview && !*browsing))
+        || preview.as_ref().is_some_and(|(_, same_preview)| *same_preview))
     {
         if bp.drafts.apply_quick_chat(&ctx, &f.app.state, target, set, index, &mut bp.osk) {
             bp.chat_emoticon_picker = false;
@@ -531,7 +551,7 @@ pub(super) fn draw(
         let focus = current.filter(|id| targets.iter().any(|(key, _)| key == id));
         ctx.data_mut(|d| {
             d.insert_temp(key, PaintedSlots { scope, frame, painted, focus, tap });
-            if let Some((state, _, _)) = preview {
+            if let Some((state, _)) = preview {
                 d.insert_temp(preview_key, state);
             } else {
                 d.remove::<PhrasePreview>(preview_key);
@@ -974,9 +994,57 @@ mod tests {
     }
 
     #[test]
+    fn w53_quick_chat_preview_navigation_keeps_pages_and_rejects_stale_contacts() {
+        use egui::{Event, RawInput, TouchPhase};
+
+        for (width, scale) in [(360.0, 1.0), (170.0, 1.5)] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 130.0));
+            let rect = Rect::from_min_size(pos2(16.0, 8.0), vec2(width, 48.0));
+            let key = Id::new("w53-quick-chat-preview-input");
+            let owner = slot_id(ChatTarget::Friend(101), 0);
+            let scope = key.with("current visit");
+            let mut preview = PhrasePreview {
+                owner, scope, frame: 7, rect, scale, pixels_per_point: 1.0, pages: 4,
+                page: 3, tap: VisibleTap::default(),
+            };
+            assert!(preview.precedes(owner, scope, 8, rect, scale, 1.0));
+            assert!(!preview.precedes(owner, scope, 8, rect, scale, 1.5));
+            assert!(!preview.precedes(owner, scope, 9, rect, scale, 1.0));
+            let prev = preview_apertures(rect).0.center();
+            let touch = |phase, pos| Event::Touch {
+                device_id: egui::TouchDeviceId(2), id: egui::TouchId(3), phase, pos, force: None,
+            };
+            let outside = rect.right_bottom() + vec2(12.0, 12.0);
+            let page_up = Event::Key { key: egui::Key::PageUp, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers::NONE };
+            for (events, lb, rb, expected, page) in [
+                (vec![touch(TouchPhase::End, prev)], false, false, false, 3),
+                (vec![touch(TouchPhase::Start, prev)], false, false, false, 3),
+                (vec![touch(TouchPhase::End, outside)], false, false, false, 3),
+                (vec![page_up], false, false, true, 2),
+                (vec![], true, true, true, 2),
+                (vec![touch(TouchPhase::Start, prev)], false, false, false, 2),
+                (vec![touch(TouchPhase::End, prev)], false, false, true, 1),
+                (vec![], false, false, false, 1),
+                (vec![], false, true, true, 2),
+            ] {
+                let mut browsed = false;
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    browsed = preview.browse(ui, key, lb, rb);
+                });
+                textures.finish(&mut out);
+                assert_eq!((browsed, preview.page, preview.owner), (expected, page, owner));
+            }
+        }
+    }
+
+    #[test]
     fn w53_quick_chat_real_tray_previews_focused_tail_without_edit_or_send() {
         use crate::bigpicture::{Page, osk::ActivityCursor, osk_prefs::quick_chat::synthetic_snapshot};
-        use egui::{Event, RawInput};
+        use egui::{Event, RawInput, TouchPhase};
 
         // Follow the native emote/Quick Chat fixture: one offline demo app
         // per child and an isolated temporary profile, never real settings.
@@ -1014,16 +1082,18 @@ mod tests {
         app.state.friends.insert(42, model::Relationship::Friend);
 
         let target = ChatTarget::Friend(42);
-        for (scale, lang, prefix, first_tail, second_tail) in [
-            (1.0, i18n::Lang::English, "Shared long prefix ".repeat(11), 'X', 'Y'),
-            (1.5, i18n::Lang::SimplifiedChinese, "同前缀长短语".repeat(35), '甲', '乙'),
+        for (scale, size, lang, prefix, first_tail, second_tail) in [
+            (1.0, vec2(430.0, 150.0), i18n::Lang::English, "Shared long prefix ".repeat(11), 'X', 'Y'),
+            (1.5, vec2(520.0, 240.0), i18n::Lang::English, "Shared long prefix ".repeat(11), 'X', 'Y'),
+            (1.5, vec2(520.0, 240.0), i18n::Lang::SimplifiedChinese, "同前缀长短语".repeat(35), '甲', '乙'),
+            (1.5, vec2(430.0, 150.0), i18n::Lang::SimplifiedChinese, "同前缀长短语".repeat(35), '甲', '乙'),
         ] {
             i18n::set_language(lang);
             let mut set = synthetic_snapshot(41, 1, "short");
             set.slots[0] = format!("{prefix}{first_tail}");
             set.slots[1] = format!("{prefix}{second_tail}");
-            let view = Rect::from_min_size(pos2(20.0, 20.0), vec2(430.0, 150.0));
-            let screen = Rect::from_min_size(Pos2::ZERO, vec2(470.0, 190.0));
+            let view = Rect::from_min_size(pos2(20.0, 20.0), size);
+            let screen = Rect::from_min_size(Pos2::ZERO, size + vec2(40.0, 40.0));
             let ctx = egui::Context::default();
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
             ui::install_fonts_with(&ctx, false);
@@ -1038,9 +1108,21 @@ mod tests {
             bp.drafts.text = original.into();
             bp.osk.caret = 4;
             bp.osk.selected_all = true;
+            bp.chat_follow = false;
+            let scroll_key = format!("chat-{target:?}");
+            bp.scroller(&scroll_key).pos = 73.0;
+            bp.scroller(&scroll_key).target = 73.0;
+            let ((header, slots, _), painted_scale) = fit_slot_layout(view, scale).unwrap();
+            if size.x == 520.0 {
+                assert_eq!(painted_scale, 1.5, "this projection must retain full manual scale");
+            }
+            let touch = |phase| Event::Touch {
+                device_id: egui::TouchDeviceId(6), id: egui::TouchId(4), phase,
+                pos: slots[2].center(), force: None,
+            };
             let page_up = Event::Key { key: egui::Key::PageUp, physical_key: None, pressed: true,
                 repeat: false, modifiers: egui::Modifiers::NONE };
-            let mut paint = |bp: &mut BigPicture, index, open, events: Vec<Event>, expect_preview, tail| {
+            let mut paint = |bp: &mut BigPicture, index, open, back, events: Vec<Event>, expect_preview, tail| {
                 let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
                 let mut actions = Vec::new();
                 let mut drawn = false;
@@ -1048,6 +1130,10 @@ mod tests {
                     events, focused: true, ..Default::default() }, |ui| {
                     bp.focus.begin(ui, None, false);
                     bp.drafts.observe_reader(ui.ctx(), &app.state, 1, bp.page_focus_epoch, target, true);
+                    if back {
+                        bp.back(now);
+                        bp.drafts.cancel_quick_chat(ui.ctx(), &app.state, target, &mut bp.osk);
+                    }
                     if open {
                         let cursor = ActivityCursor::capture(&bp.drafts.text, bp.osk.caret, None, bp.osk.selected_all);
                         bp.chat_emoticon_picker = bp.drafts.begin_quick_chat(ui.ctx(), &app.state,
@@ -1072,6 +1158,9 @@ mod tests {
                     if let Some((text, clip)) = previews.first() {
                         let expect = &set.slots[index.unwrap()];
                         assert_eq!(&text.galley.job.text, expect);
+                        assert!(popup_fully_visible(*clip, header));
+                        assert!(slots.iter().all(|slot| !slot.intersect(*clip).is_positive()));
+                        assert!(clip.bottom() < view.bottom());
                         let row = text.galley.rows.last().unwrap();
                         assert!(row.text().ends_with(expect.chars().last().unwrap()));
                         let ink_row = row.rect().translate(text.pos.to_vec2());
@@ -1080,20 +1169,31 @@ mod tests {
                 });
                 assert!(actions.is_empty());
                 assert_eq!(drawn, index.is_some());
+                if let Some(index) = index {
+                    assert_eq!(bp.focus.current, Some(slot_id(target, index)));
+                }
+                assert!(!bp.chat_follow);
+                let scroll = bp.scroller(&scroll_key);
+                assert_eq!((scroll.pos, scroll.target), (73.0, 73.0));
                 assert_eq!(bp.drafts.text, original);
                 assert_eq!(bp.osk.caret, 4);
                 assert!(bp.osk.selected_all);
                 assert!(bp.drafts.take_send(41, target, true, false).is_none());
             };
-            paint(&mut bp, None, false, vec![], false, false);
-            paint(&mut bp, Some(0), true, vec![], true, true);
-            paint(&mut bp, Some(0), false, vec![], true, true);
-            paint(&mut bp, Some(0), false, vec![page_up], true, false);
-            paint(&mut bp, Some(1), false, vec![], true, true);
-            paint(&mut bp, Some(2), false, vec![], false, false);
-            bp.back(2.0);
+            paint(&mut bp, None, false, false, vec![], false, false);
+            paint(&mut bp, Some(0), true, false, vec![], true, true);
+            paint(&mut bp, Some(0), false, false, vec![], true, true);
+            // A release over another live slot in the same frame must not
+            // move the paging owner or displace the newly painted page.
+            paint(&mut bp, Some(0), false, false, vec![touch(TouchPhase::Start)], true, true);
+            paint(&mut bp, Some(0), false, false, vec![page_up, touch(TouchPhase::End)], true, false);
+            paint(&mut bp, Some(0), false, false, vec![], true, false);
+            paint(&mut bp, Some(1), false, false, vec![], true, true);
+            paint(&mut bp, Some(2), false, false, vec![touch(TouchPhase::Start)], false, false);
+            paint(&mut bp, None, false, true, vec![touch(TouchPhase::End)], false, false);
             assert_eq!(bp.page(), Page::Chat(target));
             assert!(!bp.chat_emoticon_picker);
+            assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
             assert_eq!(bp.drafts.text, original);
         }
         println!("{DONE}");
