@@ -2245,6 +2245,16 @@ impl DetailTabResume{
     fn new(scope:Id,app:AppId,shape:DetailResumeShape)->Self{
         Self{scope,app,shape,points:[None;4],waiting:None,validating:None}
     }
+    // Drop every old tab point on a shape change. Only this frame's
+    // measured, still-live Reader return can already own the new landing.
+    fn reshape(&mut self,scope:Id,shape:DetailResumeShape,tab:DetailTab,reader_return:bool){
+        let keep_reader = reader_return && self.scope==scope && self.shape.language==shape.language
+            && tab==DetailTab::Activity;
+        *self=Self::new(scope,self.app,shape);
+        if !keep_reader {
+            self.waiting=Some(TabLanding{tab,point:TabReadPoint{pos:0.0,anchor:None},fallback:0.0,revisit:false});
+        }
+    }
     fn switch(&mut self,from:DetailTab,to:DetailTab,paint:TabReadPoint,title:f32){
         let saved=self.points[from.index()].filter(|p|(p.pos-paint.pos).abs()<1.0);
         self.points[from.index()]=Some(TabReadPoint{anchor:paint.anchor.or(saved.and_then(|p|p.anchor)),..paint});
@@ -2357,9 +2367,7 @@ pub(in crate::bigpicture) fn prepare_detail_tab_resume(bp:&mut BigPicture,ui:&mu
     }
     let tab=bp.steam_detail_tab;
     if memory.scope!=scope||memory.shape!=shape {
-        // Changed account/scale invalidates even a pending old tab row.
-        memory=DetailTabResume::new(scope,app,shape);
-        memory.waiting=Some(TabLanding{tab,point:TabReadPoint{pos:0.0,anchor:None},fallback:0.0,revisit:false});
+        memory.reshape(scope,shape,tab,status_thread::owns_shape_return(bp,ui,f));
     }
     let Some(landing)=memory.take_landing(scope,shape,tab)else{
         ctx.data_mut(|d|d.insert_temp(key,memory));return pos;
@@ -2403,6 +2411,37 @@ fn finish_detail_tab_resume(bp:&mut BigPicture,ui:&Ui,f:&Frame<'_>,model:&GameDe
     }
     ctx.data_mut(|d|d.insert_temp(key,memory));
     ctx.request_repaint();
+}
+
+#[test]
+fn w53_m39z_shape_rebases_only_same_scope_activity_reader_return() {
+    let scope = Id::new("same login and visit");
+    let old = DetailResumeShape { width: 720, height: 820, scale: 100, dpr: 100,
+        text: 100, language: Id::new("en") };
+    let resized = DetailResumeShape { width: 530, ..old };
+    for (new_scope, shape, tab, certified, owns) in [
+        (scope, resized, DetailTab::Activity, true, true),
+        (scope, resized, DetailTab::Activity, false, false),
+        (Id::new("new visit"), resized, DetailTab::Activity, true, false),
+        (scope, DetailResumeShape { language: Id::new("de"), ..resized }, DetailTab::Activity, true, false),
+        (scope, resized, DetailTab::Community, true, false),
+    ] {
+        let mut memory = DetailTabResume::new(scope, 42, old);
+        let old_point = TabReadPoint { pos: 440.0, anchor: Some(Id::new("old row")) };
+        memory.points.fill(Some(old_point));
+        memory.switch(DetailTab::Community, tab, old_point, 67.0);
+        memory.validating = Some((17, memory.waiting.unwrap()));
+        memory.reshape(new_scope, shape, tab, certified);
+        assert!(memory.points.iter().all(Option::is_none) && memory.validating.is_none());
+        assert!(memory.scope == new_scope && memory.shape == shape && memory.app == 42);
+        let pending = memory.take_landing(new_scope, shape, tab);
+        if owns { assert!(pending.is_none(), "generic prepare/finish cannot replace exact row"); }
+        else {
+            let safe = pending.expect("generic safe tab landing");
+            assert!(safe.tab == tab && safe.point.pos == 0.0 && safe.point.anchor.is_none() && !safe.revisit);
+        }
+        assert!(memory.take_landing(new_scope, shape, tab).is_none());
+    }
 }
 
 #[test]
