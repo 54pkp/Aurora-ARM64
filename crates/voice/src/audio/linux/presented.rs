@@ -192,6 +192,15 @@ impl PresentedReference for PresentedQueue {
         let mut s=self.slot.try_lock().ok()?;
         if !self.sync(&mut s) || s.origin!=Some(origin){return None;}
         let r=s.receipt?;
+        // The capture callback resolves the *current* output, even when its
+        // PCM was acquired just before that output's first presentation. It
+        // cannot use that window, but neither should it consume or erase it.
+        // Only tolerate a bounded, ordered lead on both clocks; a clock jump
+        // or expired reference still scrubs the slot below.
+        if r.origin==origin && captured.monotonic < r.window_ended.monotonic
+            && elapsed(r.window_ended,captured).is_some_and(|d|d<MAX_CAPTURE_AGE) {
+            return None;
+        }
         if r.origin!=origin || !elapsed(captured,r.window_ended).is_some_and(|d|d<MAX_CAPTURE_AGE){
             s.clear();return None;
         }
@@ -365,5 +374,81 @@ mod tests {
         let receipt = q.try_copy(ch2, w2.observed, &mut out).unwrap();
         assert_eq!(receipt.origin, ch2);
         assert_eq!(out, silent);
+    }
+
+    #[test]
+    fn w53_m43h_late_capture_does_not_consume_swapped_or_restored_output() {
+        let base = PcmTime::now();
+        let mut previous = None;
+        // Reopen on another output, then fall back to the original device.
+        for (i, serial) in [12, 34, 12].into_iter().enumerate() {
+            let mut current = scope(14);
+            current.output_device.0 = serial;
+            current.output_generation += i as u64;
+            let q = PresentedQueue::new();
+            assert!(q.attach_once() && q.arm_scope(current));
+            let offset = Duration::from_millis(1 + 100 * i as u64);
+            let ticket = q.begin_at(at(base, offset)).unwrap();
+            // A new stream may begin again at sample zero, including on fallback.
+            let first = window(base, 0, offset);
+            let pcm = [[0.5, -0.375, 0.125][i]; PLAYED_WINDOW];
+            assert!(q.publish_clocked(ticket, first, &pcm));
+            let mut out = [f32::NAN; PLAYED_WINDOW];
+            if let Some((old_q, old_scope, old_ticket, old_window, old_sequence)) = previous.take() {
+                let old_q: PresentedQueue = old_q;
+                assert!(!old_q.receipt_current(old_scope, old_sequence));
+                assert!(!old_q.publish_clocked(old_ticket, old_window, &pcm));
+                assert!(q.try_copy(old_scope, first.observed, &mut out).is_none());
+            }
+            // The engine looks up the current output when processing a queued
+            // capture. Acquisition was before this route's first presentation.
+            if i > 0 {
+                let early = at(base, offset - Duration::from_millis(1));
+                assert!(q.try_copy(current, early, &mut out).is_none());
+                assert!(out.iter().all(|s| s.is_nan()));
+            }
+            let r = q.try_copy(current, first.observed, &mut out)
+                .expect("a late capture erased the replacement output's first receipt");
+            assert_eq!(r.origin, current);
+            assert_eq!(out, pcm);
+            assert!(q.receipt_current(current, r.sequence));
+            assert!(q.try_copy(current, first.observed, &mut out).is_none());
+
+            let next = window(base, FRAME as u64, offset + Duration::from_millis(20));
+            let silence = [0.0; PLAYED_WINDOW];
+            assert!(q.publish_clocked(ticket, next, &silence));
+            let r2 = q.try_copy(current, next.observed, &mut out).unwrap();
+            assert_eq!(r2.sequence, r.sequence + 1);
+            assert_eq!(out, silence);
+            q.retire_source();
+            previous = Some((q, current, ticket, next, r2.sequence));
+        }
+    }
+
+    #[test]
+    fn w53_m43h_invalid_or_expired_capture_still_scrubs_pending_window() {
+        let base = PcmTime::now();
+        let s = scope(14);
+        let w = window(base, 0, Duration::from_millis(5));
+        let mut split = base;
+        // Monotonic says "before", wall clock says "after". This is not an
+        // ordered earlier capture; do not preserve the tap through a clock jump.
+        split.wall = w.ended.wall + Duration::from_millis(1);
+        let far_early = PcmTime {
+            monotonic: w.ended.monotonic - MAX_CAPTURE_AGE,
+            wall: w.ended.wall - MAX_CAPTURE_AGE,
+        };
+        for rejected in [split, at(w.ended, MAX_CAPTURE_AGE), far_early] {
+            let q = PresentedQueue::new();
+            assert!(q.attach_once() && q.arm_scope(s));
+            let ticket = q.begin_at(base).unwrap();
+            assert!(q.publish_clocked(ticket, w, &[0.25; PLAYED_WINDOW]));
+            let mut out = [f32::NAN; PLAYED_WINDOW];
+            assert!(q.try_copy(s, rejected, &mut out).is_none());
+            assert!(q.try_copy(s, w.observed, &mut out).is_none());
+            assert!(out.iter().all(|v| v.is_nan()));
+            let slot = q.slot.lock().unwrap();
+            assert!(slot.receipt.is_none() && slot.pcm.iter().all(|&v| v == 0.0));
+        }
     }
 }
