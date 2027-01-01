@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use str0m::crypto::dtls::DtlsVersion;
 use str0m::format::Codec;
@@ -140,6 +141,7 @@ const RECEIVE_QUALITY_IDLE: Duration = Duration::from_secs(5);
 const RECEIVE_QUALITY_SPAN: Duration = Duration::from_secs(10);
 
 struct RecentLoss {
+    retired: AtomicBool,
     started: PcmTime,
     last_forward: PcmTime,
     first_seq: u64,
@@ -148,9 +150,18 @@ struct RecentLoss {
 
 impl RecentLoss {
     fn fresh(&self, now: PcmTime) -> bool {
-        now.monotonic >= self.last_forward.monotonic
-            && !now.exceeds(self.last_forward, RECEIVE_QUALITY_IDLE)
-            && !now.exceeds(self.started, RECEIVE_QUALITY_SPAN)
+        if now.monotonic < self.last_forward.monotonic {
+            return false;
+        }
+        // Once either clock proves this segment expired, a subsequent wall
+        // clock correction cannot make it current again. Readback observes
+        // expiry through &self without changing packet admission.
+        if now.exceeds(self.last_forward, RECEIVE_QUALITY_IDLE)
+            || now.exceeds(self.started, RECEIVE_QUALITY_SPAN)
+        {
+            self.retired.store(true, Ordering::Relaxed);
+        }
+        !self.retired.load(Ordering::Relaxed)
     }
 
     fn start(seq: u64, now: PcmTime) -> Self {
@@ -158,6 +169,7 @@ impl RecentLoss {
             started: now,
             last_forward: now,
             first_seq: seq,
+            retired: AtomicBool::new(false),
             stats: LossStats { received: 1, missing: 0 },
         }
     }
@@ -622,6 +634,52 @@ mod receive_quality_tests {
             assert_eq!(snapshot(&windows, resumed), None, "suspend or wall discontinuity");
         }
     }
+
+    #[test]
+    fn m44r_wall_clock_correction_cannot_revive_retired_receive_quality() {
+        let start = PcmTime {
+            monotonic: Instant::now() + Duration::from_secs(1),
+            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+        };
+        let restored = tick(start, Duration::from_millis(100));
+        for wall in [start.wall - RECEIVE_QUALITY_IDLE, start.wall + RECEIVE_QUALITY_IDLE] {
+            for observe_expiry_by_packet in [false, true] {
+                let mut windows = HashMap::new();
+                let mut total = LossStats::default();
+                let snapshot = |windows: &HashMap<u32, ReceiveWindow>, now| {
+                    receive_quality_snapshot(LinkPhase::Online, windows, now)
+                };
+                assert!(observe(&mut windows, &mut total, 7, 10, start));
+                assert!(observe(&mut windows, &mut total, 7, 14, start));
+                let earlier = PcmTime { monotonic: start.monotonic - Duration::from_millis(1), ..start };
+                assert_eq!(snapshot(&windows, earlier), None);
+                assert_eq!(snapshot(&windows, start), Some(LossStats { received: 2, missing: 3 }));
+
+                // Instant can remain nearly frozen while the wall witness
+                // invalidates the sample, then wall time can be corrected back.
+                let discontinuity = PcmTime { monotonic: start.monotonic + Duration::from_millis(1), wall };
+                if observe_expiry_by_packet {
+                    assert!(observe(&mut windows, &mut total, 7, 11, discontinuity));
+                } else {
+                    assert_eq!(snapshot(&windows, discontinuity), None);
+                }
+                assert_eq!(snapshot(&windows, restored), None,
+                    "a retired observation must stay unknown after wall correction");
+
+                assert!(observe(&mut windows, &mut total, 7, 12, restored));
+                assert!(!observe(&mut windows, &mut total, 7, 14, restored));
+                assert_eq!(snapshot(&windows, restored), None,
+                    "late admission still works but cannot refresh retired quality");
+                assert!(observe(&mut windows, &mut total, 11, 100, restored));
+                assert_eq!(snapshot(&windows, restored), Some(LossStats { received: 1, missing: 0 }),
+                    "active peer does not revive the retired stream");
+                assert!(observe(&mut windows, &mut total, 7, 16, restored));
+                assert_eq!(snapshot(&windows, restored), Some(LossStats { received: 2, missing: 0 }),
+                    "fresh forward admission starts a new segment without an old gap");
+            }
+        }
+    }
+
 }
 
 /// One connection to a voice server.
