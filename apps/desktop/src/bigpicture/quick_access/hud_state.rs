@@ -386,4 +386,187 @@ mod tests {
         assert_eq!(preview_level(Some(reopened), Some(reopened), level), level);
         assert_eq!(preview_level(Some(reopened), Some(reopened), Some(PerfOverlayLevel::Off)), None);
     }
+
+    #[test]
+    fn m43r_qam_preview_replaces_current_level_across_cover_output_and_text_changes() {
+        use super::super::super::focus::{Focus, Place};
+        use PerfOverlayLevel::{DetailVertical, FpsOnly, FullVertical, HorizontalBar, Off};
+        use egui::{Color32, FontDefinitions, FontFamily, Rangef, Rect, Shape, pos2, vec2};
+
+        let ctx = egui::Context::default();
+        let mut fonts = FontDefinitions::default();
+        let fallback = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(ui::widgets::font_semibold(16.0).family, fallback);
+        ctx.set_fonts(fonts);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let theme = ui::Theme::default();
+        let mut focus = Focus::default();
+        let focus_id = egui::Id::unique("m43r-qam-hud-preview-focus");
+        focus.current = Some(focus_id);
+        let plate_color = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        // Seed the same Context with one genuine painted live sample. The
+        // covered frames below must never present that reading as their own.
+        use super::super::super::perf_hud_layout::{
+            HudCorner, HudLocale, PerfHudSnapshot, paint_perf_hud,
+        };
+        let initial_screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(392.0, 134.0));
+        let mut live_input = egui::RawInput {
+            screen_rect: Some(initial_screen),
+            ..Default::default()
+        };
+        live_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(1.42);
+        let mut live = ctx.run_ui(live_input, |ui| {
+            let snapshot = PerfHudSnapshot {
+                native_fps: Some(197.0),
+                ..Default::default()
+            };
+            let _ = paint_perf_hud(
+                ui.ctx(),
+                FpsOnly,
+                &snapshot,
+                HudCorner::TopLeft,
+                HudLocale::En,
+            );
+        });
+        textures.finish(&mut live);
+        assert!(
+            live.shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, Shape::Text(t) if t.galley.text() == "197"))
+        );
+
+        let mut previous = None;
+        let mut draw = |width, configure, visit, pct, choice, reuse_previous| {
+            // Hold physical scale fixed while changing the text setting. A
+            // short viewport still has the native drawer's scroll-space budget.
+            let size = vec2(width, 134.0);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let clip = screen.shrink(8.0);
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(1.42);
+            let mut current = None;
+            let mut after = 14.0;
+            let mut out = ctx.run_ui(raw, |ui| {
+                current = CoveredHudVisit::new(
+                    session(),
+                    NativeQamPaintScope {
+                        viewport: ui.ctx().viewport_id(),
+                        pass: ui.ctx().cumulative_pass_nr(),
+                        visit,
+                        ..paint()
+                    },
+                    configure,
+                    ui.ctx().cumulative_frame_nr(),
+                );
+                let witness = if reuse_previous { previous } else { current };
+                let mut rows = super::super::DrawerRows {
+                    ui,
+                    theme: &theme,
+                    focus: &mut focus,
+                    clip,
+                    span: Rangef::new(18.0, width - 18.0),
+                    y: 14.0,
+                    s: 1.42,
+                    active: true,
+                    place: Place::Page,
+                    open_style: true,
+                };
+                if let Some(level) = preview_level(current, witness, choice) {
+                    paint_preview(&mut rows, level, pct);
+                }
+                after = rows.y;
+            });
+            textures.finish(&mut out);
+            if current.is_some() {
+                previous = current;
+            }
+            assert_eq!(focus.current, Some(focus_id));
+            let mut plate = None;
+            let mut missing = 0;
+            for painted in out.shapes {
+                match &painted.shape {
+                    Shape::Rect(r) if r.fill == plate_color => {
+                        assert!(clip.contains_rect(painted.clip_rect));
+                        assert!(r.rect.left() >= clip.left() && r.rect.right() <= clip.right());
+                        assert!(
+                            plate.replace(r.rect).is_none(),
+                            "old and new plates cannot coexist"
+                        );
+                    }
+                    Shape::Text(t) if t.galley.text() == "197" => {
+                        panic!("retired live sample reappeared")
+                    }
+                    Shape::Text(t) if t.galley.text() == "--" => {
+                        assert!(clip.contains_rect(painted.clip_rect));
+                        missing += 1;
+                    }
+                    _ => {}
+                }
+            }
+            (after, plate, missing)
+        };
+        let empty = (14.0, None, 0);
+        let first = draw(392.0, Some(6), 3, 100, Some(FpsOnly), false);
+        let bar = draw(392.0, Some(6), 3, 100, Some(HorizontalBar), false);
+        let detail = draw(392.0, Some(6), 3, 100, Some(DetailVertical), false);
+        let full = draw(392.0, Some(6), 3, 100, Some(FullVertical), false);
+        for (level, preview) in [
+            (FpsOnly, first),
+            (HorizontalBar, bar),
+            (DetailVertical, detail),
+            (FullVertical, full),
+        ] {
+            assert!(
+                preview.1.is_some() && preview.2 > 0,
+                "first paint of {level:?} requires an explicit unknown reading"
+            );
+        }
+        assert_ne!(first.1, bar.1);
+        assert!(full.0 > detail.0 && detail.0 > first.0);
+        assert_eq!(
+            draw(392.0, None, 3, 100, Some(FullVertical), true),
+            empty,
+            "closed"
+        );
+        assert_eq!(
+            draw(392.0, Some(7), 4, 150, Some(FullVertical), true),
+            empty,
+            "no current witness on reopen"
+        );
+        assert_eq!(
+            draw(392.0, Some(7), 4, 150, None, false),
+            empty,
+            "no current preference"
+        );
+        let reopened = draw(392.0, Some(7), 4, 150, Some(FpsOnly), false);
+        assert!(reopened.1.is_some() && reopened.2 > 0);
+        assert!(
+            reopened.0 > first.0,
+            "independent large text must already affect layout on first paint"
+        );
+
+        // Resize/move the native drawer again with a different configure. The
+        // previous frame's large-text pill is not evidence for this output.
+        assert_eq!(
+            draw(332.0, Some(8), 4, 100, Some(HorizontalBar), true),
+            empty
+        );
+        let moved_bar = draw(332.0, Some(8), 4, 100, Some(HorizontalBar), false);
+        assert!(moved_bar.1.is_some() && moved_bar.2 > 0);
+        assert_ne!(moved_bar.1, bar.1);
+        assert_eq!(draw(332.0, Some(8), 4, 100, Some(Off), false), empty);
+        assert_eq!(draw(392.0, Some(9), 5, 100, Some(FpsOnly), false), first);
+    }
 }
