@@ -14521,36 +14521,25 @@ impl BigPicture {
                 qa.input(&presses, now);
             }
         } else if self.game_gear_menu.is_some() {
-            if presses.iter().any(|(p, _)| *p == Press::Guide) {
-                self.open_menu(now);
-                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
-            } else if presses.iter().any(|(p, _)| *p == Press::QuickAccess) {
-                self.open_quick_access(&ctx, quick_access::Section::System, now);
-                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
-            } else {
-                let mut should_close = false;
-                if let Some(gear) = &mut self.game_gear_menu {
-                    for (p, _) in &presses {
-                        match p {
-                            // Move is only staged by handle_press. The Gear
-                            // renderer owns its real accepted focus transition.
-                            Press::Move(_) => {}
-                            // A is only a request: the drawn row owns acceptance.
-                            Press::B | Press::Start => {
-                                nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
-                            }
-                            _ => {}
-                        }
-                        if gear.handle_press(*p, now) {
-                            should_close = true;
-                            break;
-                        }
-                    }
+            let route = route_gear_root_batch(
+                &presses,
+                |press| self.game_gear_menu.as_mut().is_some_and(|gear| gear.handle_press(press, now)),
+                || nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds),
+            );
+            match route {
+                GearRootBatch::OpenMenu => {
+                    self.open_menu(now);
+                    nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
                 }
-                if should_close {
+                GearRootBatch::OpenQuickAccess => {
+                    self.open_quick_access(&ctx, quick_access::Section::System, now);
+                    nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                }
+                GearRootBatch::Close => {
                     self.close_game_gear_menu();
                     ctx.request_repaint();
                 }
+                GearRootBatch::Stay => {}
             }
         } else if self.library_filter_drawer.is_some() {
             if presses.iter().any(|(p, _)| *p == Press::Guide) {
@@ -17425,6 +17414,154 @@ fn isolate_root_return_batch(
         presses.push(edge);
         true
     } else { false }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GearRootBatch {
+    Stay,
+    Close,
+    OpenMenu,
+    OpenQuickAccess,
+}
+
+fn route_gear_root_batch(
+    presses: &[(Press, bool)],
+    mut handle: impl FnMut(Press) -> bool,
+    mut back: impl FnMut(),
+) -> GearRootBatch {
+    if presses.iter().any(|(press, _)| *press == Press::Guide) {
+        return GearRootBatch::OpenMenu;
+    }
+    if presses.iter().any(|(press, _)| *press == Press::QuickAccess) {
+        return GearRootBatch::OpenQuickAccess;
+    }
+    let mut backed = false;
+    for &(press, _) in presses {
+        // Esc and pad B drain as separate edges. One Gear-owned batch gets
+        // one B transition (and one cue), even if it pops to a live parent.
+        if press == Press::B && std::mem::replace(&mut backed, true) {
+            continue;
+        }
+        if matches!(press, Press::B | Press::Start) {
+            back();
+        }
+        // Confirm and direction are requests: the Gear renderer still
+        // owns row acceptance, focus restoration, and retired gestures.
+        if handle(press) {
+            return GearRootBatch::Close;
+        }
+    }
+    GearRootBatch::Stay
+}
+
+#[cfg(test)]
+#[test]
+fn m43g_gear_root_batch_routes_one_back_and_keeps_drawer_and_start_precedence() {
+    use GearRootBatch::*;
+    let mut seen = Vec::new();
+    let mut cues = 0;
+    for (presses, result, forwarded, expected_cues) in [
+        (vec![(Press::B, true), (Press::B, false)], Stay, vec![Press::B], 1),
+        (vec![(Press::B, false), (Press::B, true)], Stay, vec![Press::B], 1),
+        (vec![(Press::B, false), (Press::B, false)], Stay, vec![Press::B], 1),
+        (vec![(Press::B, false), (Press::A, false), (Press::B, true)],
+            Stay, vec![Press::B, Press::A], 1),
+        (vec![(Press::Start, true), (Press::B, false)], Close, vec![Press::Start], 1),
+        (vec![(Press::B, true), (Press::QuickAccess, false)],
+            OpenQuickAccess, vec![], 0),
+        (vec![(Press::QuickAccess, false), (Press::B, true), (Press::Guide, false)],
+            OpenMenu, vec![], 0),
+        (vec![(Press::A, false), (Press::Move(Dir::Down), false)],
+            Stay, vec![Press::A, Press::Move(Dir::Down)], 0),
+    ] {
+        assert_eq!(route_gear_root_batch(&presses, |press| {
+            seen.push(press);
+            press == Press::Start
+        }, || cues += 1), result);
+        assert_eq!(std::mem::take(&mut seen), forwarded);
+        assert_eq!(std::mem::take(&mut cues), expected_cues);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m43g_gear_child_batch_returns_to_painted_manage_before_independent_root_back() {
+    use steam_ui::game_menus::{draw_gear_menu, GameGearMenuModel, GameGearMenuState, GearMenuView};
+    let model = GameGearMenuModel {
+        detail_gear: true,
+        gap6_keyboard_play: None,
+        host: None,
+        storage: None,
+        app_id: 440,
+        title: "Synthetic game".into(),
+        is_soundtrack: false,
+        installed: true,
+        favorite: false,
+        hidden: false,
+        private: Some(false),
+        can_open_controller: true,
+        can_manage_controller_defaults: false,
+        can_reset_controller_defaults: false,
+        can_move_install: true,
+        has_multiple_copies: false,
+        can_manage_local_collections: false,
+        local_collections: vec![],
+        steam_account: 42,
+        steam_static_rows: vec![],
+        steam_read_only_collections: vec![],
+    };
+    let manage = Id::unique(("sp-gear-row", model.app_id, GearMenuView::Root as u8, "manage", 0usize));
+    for (first, second) in [(true, false), (false, true), (false, false)] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let mut now = 1.0;
+        let mut frame = |gear: &mut GameGearMenuState, model: &GameGearMenuModel, events| {
+            now += 0.1;
+            let mut outcome = (None, false);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
+            }, |ui| {
+                outcome = draw_gear_menu(gear, ui, screen, 1.0, now, 0.0, model);
+            });
+            textures.finish(&mut out);
+            (outcome, gear.take_accepted_confirm())
+        };
+        let mut gear = GameGearMenuState::new(model.app_id, 0.0);
+        gear.observe_login(model.steam_account, 1);
+        gear.focus.current = Some(manage);
+        assert_eq!(frame(&mut gear, &model, vec![]), ((None, false), false));
+        assert!(!gear.handle_press(Press::A, 1.0));
+        assert_eq!(frame(&mut gear, &model, vec![]), ((None, false), true));
+        assert_eq!(gear.view, GearMenuView::Manage);
+        assert_eq!(frame(&mut gear, &model, vec![]), ((None, false), false));
+
+        let mut cues = 0;
+        let batch = [(Press::B, first), (Press::A, false), (Press::Move(Dir::Up), false),
+            (Press::B, second)];
+        assert_eq!(route_gear_root_batch(&batch, |p| gear.handle_press(p, 2.0), || cues += 1),
+            GearRootBatch::Stay);
+        assert_eq!(cues, 1);
+        assert_eq!(gear.view, GearMenuView::Root);
+        assert_eq!(gear.focus.current, Some(manage));
+        // The old release cannot act on the restored parent, even when the
+        // install row set changes between the two painted menu levels.
+        let mut retired_install = model.clone();
+        retired_install.installed = false;
+        retired_install.can_move_install = false;
+        let old_release = egui::Event::PointerButton {
+            pos: screen.center(), button: egui::PointerButton::Primary,
+            pressed: false, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(&mut gear, &retired_install, vec![old_release]), ((None, false), false));
+        assert_eq!(gear.view, GearMenuView::Root);
+        assert_eq!(gear.focus.current, Some(manage));
+        assert_eq!(route_gear_root_batch(&[(Press::B, false)], |p| gear.handle_press(p, 3.0),
+            || cues += 1), GearRootBatch::Close);
+        assert_eq!(cues, 2);
+    }
 }
 
 #[cfg(test)]
