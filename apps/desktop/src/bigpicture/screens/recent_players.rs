@@ -158,11 +158,41 @@ struct ReturnOrigin {
     scroll_target: f32,
 }
 
+#[derive(Clone, Copy)]
+struct PresentedRowsLayout {
+    rows: RowsLayout,
+    top: f32,
+    row_height: f32,
+    clip: Rect,
+}
+
+impl PresentedRowsLayout {
+    fn full_row(self, index: usize) -> bool {
+        let y = self.top + self.rows.top(index);
+        self.clip.is_positive() && self.row_height > 0.0
+            && y >= self.clip.top() && y + self.row_height <= self.clip.bottom()
+    }
+
+    fn lost_visible_anchor(self, before: Self, old: usize, current: usize) -> bool {
+        // The same settled viewport lost a visible identity because its row
+        // moved, not because the user scrolled or a different viewport opened.
+        self.top == before.top
+            && self.clip == before.clip
+            && self.row_height == before.row_height
+            && self.rows.pitch == before.rows.pitch
+            && before.full_row(old)
+            && !self.full_row(current)
+    }
+}
+
 #[derive(Clone)]
 struct PresentedOrder {
     owner: Option<model::SteamId>,
     launch_epoch: u64,
+    page_epoch: u64,
+    frame: u64,
     ids: Vec<model::SteamId>,
+    layout: PresentedRowsLayout,
 }
 
 fn return_key(bp: &BigPicture, ctx: &egui::Context) -> Id {
@@ -307,12 +337,15 @@ fn restore_return(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn repair_live_refresh(
     bp: &mut BigPicture,
     ui: &Ui,
     owner: Option<model::SteamId>,
     launch_epoch: u64,
     live_ids: &[model::SteamId],
+    layout: PresentedRowsLayout,
+    manual_scroll: bool,
     returned: bool,
 ) -> bool {
     if !ui.is_enabled()
@@ -323,6 +356,8 @@ fn repair_live_refresh(
         return false;
     }
     let key = presented_order_key(bp, ui.ctx());
+    let frame = ui.ctx().cumulative_frame_nr();
+    let page_epoch = bp.page_focus_epoch;
     let previous = ui.data_mut(|d| {
         let prev = d.get_temp::<PresentedOrder>(key);
         d.insert_temp(
@@ -330,7 +365,10 @@ fn repair_live_refresh(
             PresentedOrder {
                 owner,
                 launch_epoch,
+                page_epoch,
+                frame,
                 ids: live_ids.to_vec(),
+                layout,
             },
         );
         prev
@@ -338,16 +376,26 @@ fn repair_live_refresh(
     let Some(prev) = previous.filter(|_| !returned) else {
         return false;
     };
-    let focused_old = bp
-        .focus
-        .current
-        .and_then(|cur| prev.ids.iter().copied().find(|&sid| row_id(sid) == cur));
-    let Some(old_sid) = focused_old else {
+    let Some(old_index) = bp.focus.current.and_then(|cur| {
+        prev.ids.iter().position(|&sid| row_id(sid) == cur)
+    }) else {
         return false;
     };
+    let old_sid = prev.ids[old_index];
     let same_session = prev.owner == owner && prev.launch_epoch == launch_epoch;
-    if same_session && live_ids.contains(&old_sid) {
-        return false;
+    if same_session && let Some(current_index) = live_ids.iter().position(|&id| id == old_sid) {
+        if manual_scroll || bp.focus.by_pointer || prev.page_epoch != page_epoch
+            || prev.frame.checked_add(1) != Some(frame)
+            || !layout.lost_visible_anchor(prev.layout, old_index, current_index)
+        {
+            return false;
+        }
+        // The root can now reveal the current off-screen geometry. Do not
+        // activate the row or overwrite any manual scroll in this frame.
+        bp.focus.moved = true;
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        return true;
     }
     let dest = if same_session {
         nearest_live_neighbor(&prev.ids, live_ids, old_sid).map(row_id)
@@ -433,7 +481,14 @@ pub(super) fn draw(
         bp.focus.moved = false;
         ui.ctx().request_repaint();
     }
-    let repaired = repair_live_refresh(bp, ui, owner, launch_epoch, &live_ids, returned);
+    let manual_scroll = f.stick_scroll != 0.0
+        || ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.primary_down()
+            || i.pointer.primary_pressed() || i.pointer.primary_released());
+    let repaired = repair_live_refresh(
+        bp, ui, owner, launch_epoch, &live_ids,
+        PresentedRowsLayout { rows: layout, top, row_height: row_h, clip },
+        manual_scroll, returned,
+    );
     let retired = returned || repaired;
 
     let presentable = active && super::super::handoff::focused(ui.ctx()) && !ui.ctx().will_discard();
@@ -793,9 +848,14 @@ mod tests {
                 screen_rect: Some(clip), focused: true, ..Default::default()
             }, |ui| {
                 bp.focus.begin(ui, None, false);
-                repaired = Some(repair_live_refresh(&mut bp, ui, Some(owner), epoch, &ids, false));
-                let index = ids.iter().position(|id| Some(row_id(*id)) == bp.focus.current);
                 let y = -bp.scroller("page").pos;
+                repaired = Some(repair_live_refresh(
+                    &mut bp, ui, Some(owner), epoch, &ids,
+                    PresentedRowsLayout { rows: RowsLayout { first: 0.0, pitch }, top: y,
+                        row_height: row_h, clip },
+                    false, false,
+                ));
+                let index = ids.iter().position(|id| Some(row_id(*id)) == bp.focus.current);
                 for i in friend_window(ids.len(), y, row_h, pitch, clip, true, index) {
                     let rect = Rect::from_min_size(pos2(0.0, y + pitch * i as f32), vec2(clip.width(), row_h));
                     bp.focus.item(ui, row_id(ids[i]), rect, clip, Place::Page);
@@ -814,6 +874,78 @@ mod tests {
             assert_eq!(*reveal.get_or_insert(page.target), page.target);
             page.pos = page.target;
         }
+    }
+
+    #[test]
+    fn w53_recent_players_live_reorder_reveals_only_the_original_visible_controller_row() {
+        let owner = 76561198000000200;
+        let ids: Vec<_> = (1..=9).map(|n| owner + n).collect();
+        let selected = ids[2];
+        let mut reordered = ids.clone();
+        reordered.rotate_right(4);
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 185.0));
+        let layout = PresentedRowsLayout {
+            rows: RowsLayout { first: 64.0, pitch: 60.0 },
+            top: -72.0,
+            row_height: 56.0,
+            clip,
+        };
+        let index = reordered.iter().position(|&id| id == selected).unwrap();
+        assert!(layout.full_row(2) && !layout.full_row(index));
+
+        for (manual, pointer, next, expected) in [
+            (false, false, reordered.as_slice(), true),
+            (true, false, reordered.as_slice(), false),
+            (false, true, reordered.as_slice(), false),
+            (false, false, ids.as_slice(), false),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.switch_tab(Tab::Friends, 0.1, true);
+            bp.focus.current = Some(row_id(selected));
+            let mut passes = Vec::new();
+            for (live, press) in [(ids.as_slice(), false), (next, true), (next, false)] {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(clip), focused: true, ..Default::default()
+                }, |ui| {
+                    bp.focus.begin(ui, None, press);
+                    bp.focus.by_pointer = pointer;
+                    let repaired = repair_live_refresh(
+                        &mut bp, ui, Some(owner), 7, live, layout, manual, false,
+                    );
+                    let focused = live.iter().position(|&id| row_id(id) == bp.focus.current.unwrap());
+                    let first_y = layout.top + layout.rows.first;
+                    let mut opened = None;
+                    let mut gate = friend_categories::InputGate::begin(ui, Id::new("recent-reflow"), true, !repaired);
+                    for i in friend_window(live.len(), first_y, layout.row_height, layout.rows.pitch,
+                        clip, true, focused)
+                    {
+                        let key = row_id(live[i]);
+                        let y = layout.top + layout.rows.top(i);
+                        let rect = Rect::from_min_size(pos2(0.0, y), vec2(clip.width(), layout.row_height));
+                        let hit = bp.focus.item(ui, key, rect, clip, Place::Page);
+                        if gate.allow(key, rect, clip, &hit) { opened = Some(live[i]); }
+                    }
+                    gate.finish(ui);
+                    passes.push((repaired, bp.focus.moved, bp.focus.current, opened,
+                        bp.focus.focused().map(|(rect, _)| rect.top())));
+                });
+                textures.finish(&mut out);
+            }
+            assert!(!passes[0].0 && !passes[2].0, "do not re-run the reveal");
+            assert_eq!(passes[1].0, expected);
+            assert_eq!(passes[1].2, Some(row_id(selected)));
+            if expected {
+                assert!(passes[1].1, "the root scroll follows the actual registered row");
+                assert_eq!(passes[1].3, None, "the reorder frame cannot open a profile");
+                assert_eq!(passes[1].4, Some(layout.top + layout.rows.top(index)));
+            }
+        }
+        // Manual/in-flight viewport movement itself is not a refresh displacement.
+        let scrolled = PresentedRowsLayout { top: layout.top - 10.0, ..layout };
+        assert!(!scrolled.lost_visible_anchor(layout, 2, index));
     }
 
     #[test]
