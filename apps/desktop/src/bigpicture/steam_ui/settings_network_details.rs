@@ -2430,8 +2430,23 @@ mod tests {
         let ambiguous=EthernetReadback{status:EthernetStatus::NoInternet,routes:None};
         let fields=ethernet_readouts(&ambiguous);
         assert_eq!(fields.len(),8);
-        assert_eq!(fields[0].value,t!("Connected without Internet"));
+        // A physical link may outlive its last route receipt. Without current
+        // route evidence it must not retain the old Internet-failure label.
+        assert_eq!(fields[0].value,t!("Connected"));
         assert!(fields[1..].iter().all(|field|field.value==t!("Unknown")));
+        let confirmed_offline = EthernetReadback {
+            status: EthernetStatus::NoInternet,
+            routes: Some(EthernetRoutes {
+                device: Some("eth-current".into()),
+                ipv4: "198.51.100.20/24".into(),
+                reachability: EthernetReachability::NoInternet,
+                ..Default::default()
+            }),
+        };
+        let fields = ethernet_readouts(&confirmed_offline);
+        assert_eq!(fields[0].value, t!("Connected without Internet"));
+        assert_eq!(fields[1].value, t!("No Internet access"));
+        assert_eq!(fields[2].value, "198.51.100.20/24");
         let stale=EthernetReadback{status:EthernetStatus::Disconnected,..invalid};
         assert_eq!(ethernet_readouts(&stale).len(),1);
         assert_eq!(retired_route_focus(Some(info_id("wired-internet")),true,Some(&stale),true),Some(info_id("wired-status")));

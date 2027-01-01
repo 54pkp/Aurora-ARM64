@@ -871,19 +871,22 @@ pub(crate) fn load() {
         }
         return;
     }
-    if crate::ipc::target().is_none() {
+    let Some(issued) = crate::ipc::target() else {
+        cursor_poll_stop();
         return;
-    }
+    };
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
         {
             let mut s = st();
             s.load_state = LoadState::Loading;
         }
-        let spawned = std::thread::Builder::new().name("controller-layout".into()).spawn(|| {
+        let cursor_carrier = crate::ipc::CursorCarrier::new(issued);
+        let spawned = std::thread::Builder::new().name("controller-layout".into()).spawn(move || {
             struct AbortGuard(bool);
             impl Drop for AbortGuard {
                 fn drop(&mut self) {
+                    cursor_poll_stop();
                     if !self.0 {
                         let mut s = st();
                         if matches!(s.load_state, LoadState::Loading) {
@@ -993,7 +996,7 @@ pub(crate) fn load() {
                         .cloned()};
                     if let Some(doc)=doc{native_right::prepare(&doc);}
                 }
-                std::thread::sleep(Duration::from_millis(500));
+                cursor_refresh_window(cursor_carrier.as_ref());
             }
         });
         if spawned.is_err() {
@@ -1078,11 +1081,26 @@ fn poll(s: &mut Input) -> bool {
     true
 }
 
-// Real transport remains OPEN until the authorized Request/Reply owner
-// connects it. Call this only from that bounded background transport, never
-// the SDK input hot path. It performs at most one exchange per call and no
-// thread is started here. The callback must enforce its supplied timeout
-// and pair the reply to this exact authenticated request, not a cached policy.
+// Service the transient cursor route during the existing layout worker's
+// refresh interval. Ordinary and explicitly selected mappings stay on their
+// original path. No worker is started for this feature.
+fn cursor_refresh_window(carrier: Option<&crate::ipc::CursorCarrier>) {
+    let period = Duration::from_millis(500);
+    let end = Instant::now() + period;
+    loop {
+        if Instant::now() >= end { break; }
+        let delay = carrier.filter(|c| c.current())
+            .filter(|_| st().cursor_candidate().is_some())
+            .and_then(|c| cursor_poll_step(|q, budget| {
+                let remaining = end.saturating_duration_since(Instant::now());
+                c.exchange(q, remaining.min(budget))
+            }));
+        if delay.is_none() { cursor_poll_stop(); }
+        let left = end.saturating_duration_since(Instant::now());
+        std::thread::sleep(delay.unwrap_or(left).max(Duration::from_millis(1)).min(left));
+    }
+}
+
 struct CursorFlightGuard {
     ticket: CursorTicket,
     armed: bool,
@@ -2546,6 +2564,28 @@ mod tests {
             CursorBegin::Send(t)=>t,
             _=>panic!("expected one admitted exchange"),
         }
+    }
+
+    #[test]
+    fn m46j_cursor_wire_cancellation_releases_inflight_without_rearming_manual() {
+        let mut s=cursor_fixture();
+        let now=Instant::now();
+        let first=cursor_send(&mut s,now,|_|None);
+        let frame=serde_json::to_vec(&Request::CursorExchange(first.query.clone())).unwrap();
+        assert!(matches!(serde_json::from_slice::<Request>(&frame).unwrap(),
+            Request::CursorExchange(q) if q==first.query && q.delivered.is_none()));
+        let seat=first.scope.seat;
+        // A manual operation while the cursor response is in flight must win.
+        s.cursor.manual.insert(seat);
+        s.cursor_refresh_with(now,&mut ||panic!("nothing installed yet"));
+        let bytes=serde_json::to_vec(&Reply::CursorPolicy(cursor_test_policy(4,true,45))).unwrap();
+        let Reply::CursorPolicy(p)=serde_json::from_slice::<Reply>(&bytes).unwrap() else {panic!()};
+        s.cursor_finish(&first,Some(p),now+Duration::from_millis(2),
+            &mut ||panic!("no synthetic clear"),|_,_,_,_|panic!("stale reply"));
+        assert!(s.cursor.pending.is_none() && s.cursor.installed.is_none());
+        assert!(matches!(s.cursor_begin(now+Duration::from_millis(40),|_|panic!(),
+            &mut ||panic!()),CursorBegin::Idle));
+        assert!(s.cursor.manual.contains(&seat));
     }
 
     #[test]

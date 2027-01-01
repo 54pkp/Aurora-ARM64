@@ -1846,6 +1846,11 @@ pub fn reload_ergonomics(profile: haptics::ControllerErgonomicsProfile) {
     if current.rumble.test_motors(true) != (0,0) && next.rumble.test_motors(true) == (0,0) {
         haptics::game_rumble_off();
     }
+    if current.rumble.ui_haptics != haptics::HapticUiStrength::Off
+        && next.rumble.ui_haptics == haptics::HapticUiStrength::Off
+    {
+        retire_ui_haptics();
+    }
     *current = next;
 }
 
@@ -5174,6 +5179,19 @@ fn other_sdl_motor(owner: &haptics::MotorOwner, sdl: &sdl_dyn::Sdl, gp: sdl_dyn:
     write_sdl_motor(owner, sdl, gp, haptics::MotorSource::Other, low, high, ms).accepted()
 }
 
+fn submit_sdl_ui(owner: &haptics::MotorOwner, sdl: &sdl_dyn::Sdl, gp: sdl_dyn::Gp,
+    playback: HapticPlayback,
+) -> bool {
+    let (low, high, ms) = playback.motors;
+    owner.lock().unwrap_or_else(|e| e.into_inner()).write(
+        haptics::MotorSource::Other, haptics::MotorTransport::Sdl, (low, high), ms,
+        std::time::Instant::now(),
+        || playback.submit_if_current(|| {
+            (unsafe { (sdl.connected)(gp) }) && unsafe { (sdl.rumble)(gp, low, high, ms) }
+        }).then(std::time::Instant::now),
+    ).accepted()
+}
+
 fn release_sdl_motor(owner: &haptics::MotorOwner, sdl: &sdl_dyn::Sdl, gp: sdl_dyn::Gp, retire: bool) {
     let mut motor = owner.lock().unwrap_or_else(|e| e.into_inner());
     motor.release_sdl(std::time::Instant::now(), |stamp| !retire && pulse_accepted_current(stamp),
@@ -5779,8 +5797,10 @@ pub fn soft_reprobe_controllers() {
 /// Flush neutral state (all buttons released, all sticks/triggers centered) to all
 /// active virtual gamepads before entering suspend so no button or axis stays latched.
 pub fn flush_neutral_for_sleep() {
-    // Retire only pre-sleep diagnostic tickets. Their original readers/workers
-    // observe the revoked receipt and release their exact owned motor effect.
+    // Retire old UI/OSK feedback even when no reader polls during suspend.
+    retire_ui_haptics();
+    // Diagnostic tickets are separate: their original readers/workers observe
+    // the revoked receipt and release only their exact owned motor effect.
     TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner()).cancel_scoped_for_sleep();
     FLUSH_NEUTRAL.store(true, std::sync::atomic::Ordering::Release);
 }
@@ -5837,6 +5857,7 @@ struct HapticIntent {
 #[derive(Clone, Copy)]
 struct HapticPlayback {
     motors: (u16, u16, u32),
+    generation: u64,
     keyboard_revision: Option<u64>,
     #[cfg(any(target_os = "linux", test))]
     side: HapticSide,
@@ -5845,16 +5866,37 @@ struct HapticPlayback {
 }
 
 impl HapticPlayback {
+    fn current_in(self, queue: &HapticQueue) -> bool {
+        self.generation != u64::MAX
+            && self.generation == queue.generation
+            && queue.target.is_some()
+            && self.keyboard_revision.is_none_or(|revision| {
+                revision == OSK_HAPTIC_REVISION.load(std::sync::atomic::Ordering::Acquire)
+            })
+    }
+
+    #[cfg(target_os = "linux")]
     fn current(self) -> bool {
-        self.keyboard_revision.is_none_or(|revision| {
-            revision == OSK_HAPTIC_REVISION.load(std::sync::atomic::Ordering::Acquire)
-                && ui_haptics_enabled()
-        })
+        self.current_in(&HAPTICS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn submit_if_current(self, send: impl FnOnce() -> bool) -> bool {
+        self.submit_in(&HAPTICS, send)
+    }
+
+    fn submit_in(self, mailbox: &Mutex<HapticQueue>, send: impl FnOnce() -> bool) -> bool {
+        // Keep validation and the immediate driver send on one side of a
+        // retirement boundary. The caller already owns the motor. The closure
+        // must not perform discovery or acquire another runtime lock.
+        let queue = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+        self.current_in(&queue) && send()
     }
 }
 
 impl HapticIntent {
-    fn prepare(self, global: haptics::HapticUiStrength, revision: u64) -> Option<HapticPlayback> {
+    fn prepare(self, global: haptics::HapticUiStrength, revision: u64, generation: u64)
+        -> Option<HapticPlayback>
+    {
         use haptics::HapticUiStrength::Off;
         if global == Off { return None; }
         let (strength, keyboard_revision) = match self.origin {
@@ -5866,7 +5908,7 @@ impl HapticIntent {
         // Prepare once. SDL and its native fallback must use identical amplitudes.
         let motors = scale_haptic_pulse(self.kind.pulse(self.side), strength)?;
         Some(HapticPlayback {
-            motors, keyboard_revision,
+            motors, generation, keyboard_revision,
             #[cfg(any(target_os = "linux", test))]
             side: self.side,
             #[cfg(any(target_os = "linux", test))]
@@ -5878,6 +5920,7 @@ impl HapticIntent {
 #[derive(Default)]
 struct HapticQueue {
     target: Option<String>,
+    generation: u64,
     pending: std::collections::VecDeque<HapticIntent>,
     // The keyboard setting/revocation must not affect other UI pulses.
     last_cross: [[Option<std::time::Instant>; 2]; 2],
@@ -5887,9 +5930,15 @@ impl HapticQueue {
     fn bind(&mut self, target: Option<String>) {
         if self.target != target {
             self.target = target;
-            self.pending.clear();
-            self.last_cross = [[None; 2]; 2];
+            self.retire_all();
         }
+    }
+
+    fn retire_all(&mut self) {
+        // Never reuse an old generation; exhaustion fails closed.
+        self.generation = self.generation.saturating_add(1);
+        self.pending.clear();
+        self.last_cross = [[None; 2]; 2];
     }
 
     fn retire_keyboard(&mut self) {
@@ -5898,6 +5947,7 @@ impl HapticQueue {
     }
 
     fn push(&mut self, mut intent: HapticIntent, now: std::time::Instant) {
+        if self.generation == u64::MAX { return; }
         let mut side = intent.side;
         if intent.kind == TouchpadHaptic::KeyCross {
             let bank = if intent.origin.is_keyboard() { 1 } else { 0 };
@@ -5951,6 +6001,12 @@ fn update_haptic_scope(targets: impl IntoIterator<Item = (String, u8)>) {
     let mut queue = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
     queue.bind(target);
     HAPTICS_PENDING.store(!queue.pending.is_empty(), std::sync::atomic::Ordering::Release);
+}
+
+fn retire_ui_haptics() {
+    let mut queue = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
+    queue.retire_all();
+    HAPTICS_PENDING.store(false, std::sync::atomic::Ordering::Release);
 }
 
 fn sdl_haptic_priority(sdl: &sdl_dyn::Sdl, gp: sdl_dyn::Gp, vendor: u16,
@@ -6018,10 +6074,13 @@ pub fn retire_osk_haptics() {
 fn enqueue_touchpad_haptic(
     side: HapticSide, kind: TouchpadHaptic, keyboard: Option<haptics::HapticUiStrength>,
 ) {
-    if keyboard == Some(haptics::HapticUiStrength::Off) || !ui_haptics_enabled() {
-        return;
-    }
+    use haptics::HapticUiStrength::Off;
+    if keyboard == Some(Off) { return; }
     {
+        // Pair the enabled check with enqueue. Both this path and the profile
+        // writer take ergonomics before the mailbox; neither can straddle Off.
+        let profile = ergonomics_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if profile.rumble.ui_haptics == Off { return; }
         let mut q = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
         if q.target.is_some() {
             let origin = keyboard.map_or(HapticOrigin::GlobalUi, |strength| HapticOrigin::Keyboard(
@@ -6037,32 +6096,29 @@ fn enqueue_touchpad_haptic(
     platform::ensure_ui_reader();
 }
 
-fn next_haptic() -> Option<(String, HapticIntent)> {
+fn next_haptic() -> Option<(String, HapticIntent, u64)> {
     if !HAPTICS_PENDING.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
-    let (target, intent) = {
-        let mut q = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
-        let item = q.pending.pop_front();
-        if q.pending.is_empty() {
-            HAPTICS_PENDING.store(false, std::sync::atomic::Ordering::Release);
-        }
-        (q.target.clone()?, item?)
-    };
-    Some((target, intent))
+    let mut q = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
+    let item = q.pending.pop_front();
+    if q.pending.is_empty() {
+        HAPTICS_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    }
+    Some((q.target.clone()?, item?, q.generation))
 }
 
 fn dispatch_ui_haptic(deliver: impl FnOnce(&str, HapticPlayback) -> bool) -> bool {
-    let Some((target, intent)) = next_haptic() else { return false; };
+    let Some((target, intent, generation)) = next_haptic() else { return false; };
     let revision = OSK_HAPTIC_REVISION.load(std::sync::atomic::Ordering::Acquire);
-    deliver_ui_haptic(&target, intent, ergonomics().rumble.ui_haptics, revision, deliver)
+    deliver_ui_haptic(&target, intent, ergonomics().rumble.ui_haptics, revision, generation, deliver)
 }
 
 fn deliver_ui_haptic(target: &str, intent: HapticIntent, level: haptics::HapticUiStrength,
-    revision: u64, deliver: impl FnOnce(&str, HapticPlayback) -> bool,
+    revision: u64, generation: u64, deliver: impl FnOnce(&str, HapticPlayback) -> bool,
 ) -> bool {
-    let Some(playback) = intent.prepare(level, revision) else { return false; };
-    // Readers revalidate connection identity and the keyboard revision at submission.
+    let Some(playback) = intent.prepare(level, revision, generation) else { return false; };
+    // Readers revalidate the connection and mailbox generation at submission.
     deliver(target, playback)
 }
 
@@ -6811,10 +6867,8 @@ mod platform {
             for (_, stamp) in rumble_targets { super::record_pulse(Some(stamp), false); }
             super::update_haptic_scope(haptic_targets);
             let _ = super::dispatch_ui_haptic(|id, playback| {
-                let (low, high, ms) = playback.motors;
                 pads.iter().find(|pad| pad.conn_id == id && unsafe { (sdl.connected)(pad.gp) })
-                    .is_some_and(|pad| playback.current()
-                        && super::other_sdl_motor(&pad.motor_owner, sdl, pad.gp, low, high, ms))
+                    .is_some_and(|pad| super::submit_sdl_ui(&pad.motor_owner, sdl, pad.gp, playback))
             });
             for pad in &pads { super::release_sdl_motor(&pad.motor_owner, sdl, pad.gp, false); }
             if summary_dirty {
@@ -10199,8 +10253,7 @@ mod platform {
                     && pad.scoped_id(&pair) == id
                     && unsafe { (sdl.connected)(pad.gp) }) else { return false; };
                 if !playback.current() { return false; }
-                let (low, high, ms) = playback.motors;
-                if super::other_sdl_motor(&pad.motor_owner, sdl, pad.gp, low, high, ms) { return true; }
+                if super::submit_sdl_ui(&pad.motor_owner, sdl, pad.gp, playback) { return true; }
                 pad.kernel_input.as_deref().is_some_and(|kernel|
                     other_hidraw_motor(&pad.motor_owner, kernel, playback))
             });
@@ -10729,9 +10782,11 @@ mod platform {
         let Some((sysfs, name, identity)) = target else { return false; };
         let Ok(fd) = File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK)
             .open(Path::new("/dev").join(name)) else { return false; };
-        if sysfs.canonicalize().ok().as_ref() != Some(&identity) || !playback.current() { return false; }
+        if sysfs.canonicalize().ok().as_ref() != Some(&identity) { return false; }
         let request = libc::_IOWR::<[u8; 65]>(u32::from(b'H'), 6);
-        unsafe { libc::ioctl(fd.as_raw_fd(), request, report.as_mut_ptr()) >= 0 }
+        playback.submit_if_current(|| unsafe {
+            libc::ioctl(fd.as_raw_fd(), request, report.as_mut_ptr()) >= 0
+        })
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -12704,14 +12759,14 @@ mod tests {
                 let keyboard = |strength| HapticIntent { side, kind, origin: HapticOrigin::Keyboard(strength, 12) };
                 let ordinary = HapticIntent { side, kind, origin: HapticOrigin::GlobalUi };
                 let (left, right, ms) = kind.pulse(side);
-                assert!(keyboard(Off).prepare(Medium, 12).is_none());
-                assert!(keyboard(High).prepare(Off, 12).is_none());
-                assert!(keyboard(High).prepare(High, 13).is_none());
-                assert!(ordinary.prepare(Off, 12).is_none());
+                assert!(keyboard(Off).prepare(Medium, 12, 0).is_none());
+                assert!(keyboard(High).prepare(Off, 12, 0).is_none());
+                assert!(keyboard(High).prepare(High, 13, 0).is_none());
+                assert!(ordinary.prepare(Off, 12, 0).is_none());
                 let [low, medium, high] = [Low, Medium, High].map(|level| {
-                    let output = keyboard(level).prepare(Medium, 12).unwrap();
+                    let output = keyboard(level).prepare(Medium, 12, 0).unwrap();
                     for global in [Low, High] {
-                        let another = keyboard(level).prepare(global, 12).unwrap();
+                        let another = keyboard(level).prepare(global, 12, 0).unwrap();
                         assert_eq!(output.motors, another.motors);
                     }
                     assert_eq!(output.motors, scale_haptic_pulse((left, right, ms), level).unwrap());
@@ -12720,7 +12775,7 @@ mod tests {
                 });
                 assert!(low.motors.0.max(low.motors.1) < medium.motors.0.max(medium.motors.1));
                 assert!(medium.motors.0.max(medium.motors.1) < high.motors.0.max(high.motors.1));
-                let control = ordinary.prepare(Medium, 13).unwrap();
+                let control = ordinary.prepare(Medium, 13, 0).unwrap();
                 assert_eq!(control.motors, medium.motors);
                 let gain = |playback: HapticPlayback| {
                     let (l, r, duration) = playback.motors;
@@ -12760,6 +12815,51 @@ mod tests {
         assert_eq!(q.pending.len(), 2);
         q.bind(Some("same-model-reconnected".into()));
         assert!(q.pending.is_empty());
+    }
+
+    #[test]
+    fn m46j_retired_ui_claims_cannot_reenter_same_connection_or_reuse_epoch() {
+        let mailbox = Mutex::new(HapticQueue::default());
+        let claim = |queue: &HapticQueue| HapticIntent {
+            side: HapticSide::Left,
+            kind: TouchpadHaptic::PressClick,
+            origin: HapticOrigin::GlobalUi,
+        }.prepare(haptics::HapticUiStrength::Medium, 0, queue.generation).unwrap();
+
+        let first = {
+            let mut queue = mailbox.lock().unwrap();
+            queue.bind(Some("same-connection".into()));
+            let first = claim(&queue);
+            queue.retire_all();
+            assert_eq!(queue.target.as_deref(), Some("same-connection"));
+            first
+        };
+        assert!(!first.submit_in(&mailbox, || panic!("retired pulse reached driver")));
+
+        let next = claim(&mailbox.lock().unwrap());
+        assert!(next.submit_in(&mailbox, || true));
+        {
+            let mut queue = mailbox.lock().unwrap();
+            queue.bind(None);
+            queue.bind(Some("same-connection".into()));
+        }
+        assert!(!next.submit_in(&mailbox, || panic!("rebinding revived an old claim")));
+
+        let exhausted = {
+            let mut queue = mailbox.lock().unwrap();
+            queue.generation = u64::MAX - 1;
+            let last = claim(&queue);
+            queue.retire_all();
+            queue.retire_all();
+            assert_eq!(queue.generation, u64::MAX);
+            queue.push(HapticIntent {
+                side: HapticSide::Left, kind: TouchpadHaptic::PressClick, origin: HapticOrigin::GlobalUi,
+            }, std::time::Instant::now());
+            assert!(queue.pending.is_empty());
+            assert_ne!(last.generation, queue.generation);
+            claim(&queue)
+        };
+        assert!(!exhausted.submit_in(&mailbox, || panic!("epoch exhaustion admitted a pulse")));
     }
 
     #[test]
@@ -13290,7 +13390,7 @@ mod tests {
                         let owner = MotorOwner::default();
                         let mut sends = 0;
                         let intent = HapticIntent { side, kind, origin: HapticOrigin::GlobalUi };
-                        let delivered = deliver_ui_haptic("bound", intent, level, 0, |id, playback| {
+                        let delivered = deliver_ui_haptic("bound", intent, level, 0, 0, |id, playback| {
                             let (l_scaled, r_scaled, ms) = playback.motors;
                             let (s, k) = (playback.side, playback.kind);
                             assert_eq!((id, s, k, ms), ("bound", side, kind, duration));

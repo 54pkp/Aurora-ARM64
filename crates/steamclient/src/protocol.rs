@@ -131,6 +131,8 @@ pub enum Request {
     NativeRightOpen { revision:u64, instance:u64, digest:String },
     /// A distinct post-dispatch observation of the game-side action mixer.
     InputActionObserved(InputActionObservation),
+    /// Launch-scoped, short-lived local controller policy; not an action-observation receipt.
+    CursorExchange(CursorSetExchange),
     /// The game asked for Steam's overlay: `dialog` is "invite" (target: lobby
     /// id), "invite_connect" (target: connect string), one of
     /// ActivateGameOverlay's names ("friends", "players", "community"…), or
@@ -547,6 +549,7 @@ pub enum Reply {
     InputConfig { bindings: String, source: String },
     InputLayout { revision: u64, bindings: String, source: String },
     InputActionContext { instance: u64, layout_sha256: String },
+    CursorPolicy(CursorSetPolicy),
     NativeRightEndpoint { address:String, host_pid:u32, epoch:u64, device:u32 },
     /// EResult, the item's folder, size on disk and last update time.
     UgcDownloaded { eresult: i32, folder: String, size: u64, updated: u32 },

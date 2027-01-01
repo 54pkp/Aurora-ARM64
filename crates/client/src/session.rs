@@ -21419,6 +21419,16 @@ impl Online {
                 };
                 let _ = reply.send(response);
             }
+            Request::CursorExchange(q) => {
+                // A cursor request is neither focus proof nor permission to use a
+                // different controller. Keep the original launch, PID, document,
+                // endpoint and fresh compositor-sample checks on every request.
+                let policy = (!qa_active && !private && q.valid()).then(|| {
+                    let (instance, cache) = self.action_ipc_layout(app_id, &token, pid)?;
+                    cache.cursor_set_exchange(me, self.launch_epoch, app_id, &token, instance, pid, &q)
+                }).flatten();
+                let _ = reply.send(policy.map(Reply::CursorPolicy).unwrap_or(Reply::Ok));
+            }
             Request::InputActionObserved(observation) => {
                 let accepted = self.action_ipc_layout(app_id, &token, pid).is_some_and(|(instance, cache)| {
                     cache.record_action_observation(me, self.launch_epoch, app_id, &token, instance, pid, &observation)
@@ -21873,6 +21883,8 @@ mod w114_private_qa_session_tests {
             Request::LbUpload{lb:1,method:1,score:2,details:vec![]},
             Request::UgcDownload{id:3}, Request::UgcDeleteItem{id:3},
             Request::ItemDefs, Request::InputConfig, Request::InputLayout{known_revision:None},
+            Request::CursorExchange(crate::ipc::protocol::CursorSetExchange { instance: 1, revision: 1,
+                digest: "a".repeat(64), device: 1, slot: 0, connection: 1, delivered: None }),
             Request::InputLayoutApplied{revision:1}, Request::GameInvite{friend:42,connect:String::new()},
             Request::FavoriteServerAdd(FavoriteServer{app_id:id,..Default::default()}),
             Request::FavoriteServerRemove{app_id:id,ip:1,conn_port:2,query_port:2,flags:1},
@@ -21916,7 +21928,7 @@ fn qa_ipc_request_allowed(req: &crate::ipc::protocol::Request, app_id: AppId) ->
         | UgcSubscribe { .. } | UgcVote { .. } | UgcDownload { .. } | UgcCreateItem { .. }
         | UgcUpdateItem(_) | UgcDeleteItem { .. } | Inventory(_) | ItemDefs
         | PlayedWith { .. } | InputConfig | InputLayout { .. } | InputLayoutApplied { .. }
-        | InputActionContext { .. } | InputActionObserved(_) | NativeRightOpen { .. }
+        | InputActionContext { .. } | InputActionObserved(_) | CursorExchange(_) | NativeRightOpen { .. }
         | GameInvite { .. } | Rendezvous { .. } => Err(DENIED),
     }
 }

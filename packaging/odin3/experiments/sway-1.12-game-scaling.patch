@@ -80,7 +80,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  		wlr_output_state_finish(&pending);
  		return 0;
  	}
-@@ -306,12 +312,14 @@
+@@ -306,12 +312,15 @@
  	}
  
  	if (!wlr_output_commit_state(output->wlr_output, &pending)) {
@@ -89,13 +89,14 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	} else if (pending.committed & WLR_OUTPUT_STATE_BUFFER) {
  		// Sway and the private wlroots are pinned together. Only classify
  		// successful commits from this exact scene repaint.
++		odin_scaling_restore_commit(output);
  		odin_queue(&output->odin, output->wlr_output->commit_seq,
  			scene_output->WLR_PRIVATE.prev_scanout);
 +		odin_scaling_commit(output, true);
  	}
  	wlr_output_state_finish(&pending);
  	return 0;
-@@ -319,6 +327,7 @@
+@@ -319,6 +328,7 @@
  
  static void handle_frame(struct wl_listener *listener, void *user_data) {
  	odin_game_input_revalidate();
@@ -103,6 +104,14 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	odin_capture_revalidate();
  	struct sway_output *output =
  		wl_container_of(listener, output, frame);
+@@ -478,6 +488,7 @@
+ 	struct wlr_output_event_present *output_event = data;
+ 
++	odin_scaling_present(output, output_event->commit_seq, output->enabled && output_event->presented);
+ 	bool physical = false;
+ #if WLR_HAS_DRM_BACKEND
+ 	physical = wlr_output_is_drm(output->wlr_output);
+ #endif
 diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
 --- a/sway/desktop/transaction.c
 +++ b/sway/desktop/transaction.c
@@ -233,11 +242,12 @@ diff --git a/sway/tree/output.c b/sway/tree/output.c
  	if (!sway_assert(!output->enabled, "output is already enabled")) {
  		return;
  	}
-@@ -277,6 +279,7 @@
+@@ -277,6 +279,8 @@
  }
  
  void output_disable(struct sway_output *output) {
 +	odin_scaling_revoke();
++	odin_scaling_output_off(output);
  	if (!sway_assert(output->enabled, "Expected an enabled output")) {
  		return;
  	}
@@ -392,7 +402,7 @@ diff --git a/sway/game_scaling.c b/sway/game_scaling.c
 new file mode 100644
 --- /dev/null
 +++ b/sway/game_scaling.c
-@@ -0,0 +1,1068 @@
+@@ -0,0 +1,1213 @@
 +// Private independent native game scaling lease. No desktop/output mode mutation.
 +#ifndef _GNU_SOURCE
 +#define _GNU_SOURCE
@@ -472,7 +482,11 @@ new file mode 100644
 +	int sw, sh, tw, th, ox, oy, bw, bh, native_w, native_h;
 +	float scale;
 +	enum wl_output_transform transform, buffer_transform;
-+	struct wlr_box src, dst;
++	// src/dst drive scene construction; only shown_src/dst may drive input.
++	struct wlr_box src, dst, shown_src, shown_dst, ticket_src, ticket_dst;
++	uint32_t ticket, ticket_mode, ticket_seq, ticket_configured, ticket_sampled;
++	uint32_t ticket_w, ticket_h;
++	bool shown;
 +	struct wlr_fbox buffer_src;
 +	bool modified, pending, sample, restoring;
 +	bool limit_pending, limit_owns_size, limit_configured, limit_acked, limit_buffer_ready;
@@ -687,9 +701,53 @@ new file mode 100644
 +		s->transform == in->buffer_transform &&
 +		xdg->current.configure_serial == in->configure;
 +}
++static void repaint(struct sway_output *out) {
++	if (out && !out->node.destroying && out->enabled && out->wlr_output &&
++			out->wlr_output->enabled && out->scene_output) {
++		wlr_damage_ring_add_whole(&out->scene_output->damage_ring);
++		wlr_output_schedule_frame(out->wlr_output);
++	}
++}
++
++bool odin_scaling_fenced(struct sway_seat *seat) {
++	// The lock does not inherit a game seat or its block. Edges already
++	// withheld are still paired with their own physical release.
++	if (!seat || server.session_lock.lock) return false;
++	if (active && active->seat == seat && (active->pending || active->limit_pending))
++		return true;
++	if (root && root->outputs) for (int i = 0; i < root->outputs->length; ++i) {
++		struct sway_output *out = root->outputs->items[i];
++		if (!out->node.destroying && out->enabled && out->scale_restore_seat == seat)
++			return true;
++	}
++	return false;
++}
++
++void odin_scaling_output_off(struct sway_output *out) {
++	struct sway_seat *seat = out->scale_restore_seat;
++	out->scale_restore_seat = NULL;
++	out->scale_restore_build = false;
++	out->scale_restore_ticket = out->scale_early_seq = 0;
++	if (seat && !odin_scaling_fenced(seat)) odin_scaling_flush_tablets(seat);
++}
++
++void odin_scaling_seat_lost(struct sway_seat *seat) {
++	// A non-owning recovery reference may outlive the scale resource,
++	// but never this seat. Do not configure devices on a dying seat.
++	if (root && root->outputs) for (int i = 0; i < root->outputs->length; ++i) {
++		struct sway_output *out = root->outputs->items[i];
++		if (out->scale_restore_seat == seat) {
++			out->scale_restore_seat = NULL;
++			out->scale_restore_build = false;
++			out->scale_restore_ticket = out->scale_early_seq = 0;
++		}
++	}
++}
++
 +static bool quiet(struct scaling *in) {
 +	struct sway_seat *s = in->seat;
-+	return odin_menu_default_op(s) && !s->cursor->pressed_button_count &&
++	return odin_scaling_edges_quiet(s) && !odin_scaling_fenced(s) &&
++		odin_menu_default_op(s) && !s->cursor->pressed_button_count &&
 +		!wlr_seat_touch_num_points(s->wlr_seat) &&
 +		!wlr_seat_keyboard_has_grab(s->wlr_seat) &&
 +		!wlr_seat_pointer_has_grab(s->wlr_seat);
@@ -728,37 +786,38 @@ new file mode 100644
 +	return active && active->modified && active->surface == s;
 +}
 +bool odin_scaling_layout_to_surface(struct wlr_surface *s, double lx, double ly, double *sx, double *sy) {
-+	if (!scaled(s)) return false;
++	if (!scaled(s) || !active->shown || active->pending || active->limit_pending) return false;
 +	struct scaling *in = active;
-+	*sx = in->src.x + (lx - in->ox - in->dst.x) * in->src.width / in->dst.width;
-+	*sy = in->src.y + (ly - in->oy - in->dst.y) * in->src.height / in->dst.height;
++	*sx = in->shown_src.x + (lx - in->ox - in->shown_dst.x) * in->shown_src.width / in->shown_dst.width;
++	*sy = in->shown_src.y + (ly - in->oy - in->shown_dst.y) * in->shown_src.height / in->shown_dst.height;
 +	return true;
 +}
 +bool odin_scaling_surface_to_layout(struct wlr_surface *s, double sx, double sy, double *lx, double *ly) {
-+	if (!scaled(s)) return false;
++	if (!scaled(s) || !active->shown || active->pending || active->limit_pending) return false;
 +	struct scaling *in = active;
-+	*lx = in->ox + in->dst.x + (sx - in->src.x) * in->dst.width / in->src.width;
-+	*ly = in->oy + in->dst.y + (sy - in->src.y) * in->dst.height / in->src.height;
++	*lx = in->ox + in->shown_dst.x + (sx - in->shown_src.x) * in->shown_dst.width / in->shown_src.width;
++	*ly = in->oy + in->shown_dst.y + (sy - in->shown_src.y) * in->shown_dst.height / in->shown_src.height;
 +	return true;
 +}
 +bool odin_scaling_delta(struct wlr_surface *s, double *dx, double *dy, bool inverse) {
-+	if (!scaled(s)) return false;
++	if (!scaled(s) || !active->shown || active->pending || active->limit_pending) return false;
 +	struct scaling *in = active;
-+	*dx *= inverse ? (double)in->src.width / in->dst.width : (double)in->dst.width / in->src.width;
-+	*dy *= inverse ? (double)in->src.height / in->dst.height : (double)in->dst.height / in->src.height;
++	*dx *= inverse ? (double)in->shown_src.width / in->shown_dst.width : (double)in->shown_dst.width / in->shown_src.width;
++	*dy *= inverse ? (double)in->shown_src.height / in->shown_dst.height : (double)in->shown_dst.height / in->shown_src.height;
 +	return true;
 +}
 +bool odin_scaling_crop(struct wlr_surface *surface, struct wlr_box *box) {
-+	if (!scaled(surface)) return false;
-+	*box = active->src;
++	if (!scaled(surface) || !active->shown || active->pending || active->limit_pending) return false;
++	*box = active->shown_src;
 +	return true;
 +}
 +static bool accepts(struct wlr_scene_buffer *buffer, double *x, double *y) {
 +	struct scaling *in = active;
-+	if (!in || !in->modified || in->buffer != buffer ||
-+			*x < 0 || *y < 0 || *x >= in->dst.width || *y >= in->dst.height) return false;
-+	*x = in->src.x + *x * in->src.width / in->dst.width;
-+	*y = in->src.y + *y * in->src.height / in->dst.height;
++	if (!in || !in->modified || !in->shown || in->pending || in->limit_pending ||
++			in->buffer != buffer ||
++			*x < 0 || *y < 0 || *x >= in->shown_dst.width || *y >= in->shown_dst.height) return false;
++	*x = in->shown_src.x + *x * in->shown_src.width / in->shown_dst.width;
++	*y = in->shown_src.y + *y * in->shown_src.height / in->shown_dst.height;
 +	return wlr_surface_point_accepts_input(in->surface, *x, *y);
 +}
 +static uint32_t filter_wire(enum wlr_scale_filter_mode mode) {
@@ -958,6 +1017,17 @@ new file mode 100644
 +	if (in->pending && notify) apply_rejected(in->resource, epoch, in->generation,
 +		in->seq, in->mode, in->filtered, in->filter);
 +	if (in->limit_pending && notify) limit_rejected(in->resource, epoch, in->generation, in->seq);
++	// Keep fresh input out until a new native scene (not the just-revoked
++	// build or the delayed scaled scanout) has actually been presented.
++	bool changed = in->modified || in->shown || in->pending || in->limit_pending || in->limit_owns_size;
++	if (changed && in->output && !in->output->node.destroying && in->output->enabled) {
++		in->output->scale_restore_seat = in->seat;
++		in->output->scale_restore_build = false;
++		in->output->scale_restore_ticket = in->output->scale_early_seq = 0;
++		repaint(in->output);
++	}
++	in->ticket = 0;
++	in->shown = false;
 +	in->pending = false;
 +	in->limit_pending = in->limit_buffer_ready = false;
 +	in->epoch = 0;
@@ -1005,7 +1075,12 @@ new file mode 100644
 +	scaling_revoke_lease(in, SCOPE_LOST, true); (void)data; \
 +}
 +LOST(lost_output, output_destroy)
-+LOST(lost_seat, seat_destroy)
++static void lost_seat(struct wl_listener *l, void *data) {
++	struct scaling *in = wl_container_of(l, in, seat_destroy);
++	struct sway_seat *seat = in->seat;
++	scaling_revoke_lease(in, SCOPE_LOST, true);
++	odin_scaling_seat_lost(seat); (void)data;
++}
 +#undef LOST
 +static void lost_unmap(struct wl_listener *l, void *data) {
 +	struct scaling *in = wl_container_of(l, in, unmap);
@@ -1124,6 +1199,10 @@ new file mode 100644
 +}
 +void odin_scaling_prepare(struct sway_output *output) {
 +	odin_scaling_revalidate();
++	output->scale_early_seq = 0;
++	output->scale_restore_build = output->scale_restore_seat != NULL;
++	// A failed or bufferless native rebuild is not a recovery receipt.
++	if (output->scale_restore_build && !output->scale_restore_ticket) repaint(output);
 +	if (active && active->output == output) {
 +		active->sample = false;
 +		active->filter_configured = active->filter_sampled = FILTER_NATIVE;
@@ -1165,6 +1244,26 @@ new file mode 100644
 +	}
 +	return true;
 +}
++// Match an exact output sequence. Never promote a dropped, foreign, or
++// overtaken ticket; a new sampled commit may then provide evidence.
++enum scale_feedback { SCALE_IGNORE, SCALE_RETRY, SCALE_SHOWN };
++static enum scale_feedback feedback(uint32_t ticket, uint32_t seq, bool presented) {
++	if (!ticket || !seq) return SCALE_IGNORE;
++	if (seq == ticket) return presented ? SCALE_SHOWN : SCALE_RETRY;
++	return presented && (uint32_t)(seq - ticket) < UINT32_C(0x80000000) ?
++		SCALE_RETRY : SCALE_IGNORE;
++}
++static bool same_box(struct wlr_box a, struct wlr_box b) {
++	return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
++}
++static void seal(struct scaling *in, uint32_t commit) {
++	if (in->ticket) return;
++	in->ticket = commit;
++	in->ticket_seq = in->seq;
++	in->ticket_src = in->src; in->ticket_dst = in->dst; in->ticket_mode = in->mode;
++	in->ticket_configured = in->filter_configured; in->ticket_sampled = in->filter_sampled;
++	in->ticket_w = in->limit_actual_w; in->ticket_h = in->limit_actual_h;
++}
 +static void ready(struct scaling *in);
 +void odin_scaling_commit(struct sway_output *output, bool committed) {
 +	struct scaling *in = active;
@@ -1186,15 +1285,9 @@ new file mode 100644
 +				!commit || commit <= in->last_commit || commit <= in->limit_output_commit) {
 +			scaling_revoke_lease(in, GEOMETRY, true); return;
 +		}
-+		in->limit_pending = in->limit_buffer_ready = false;
-+		if (!in->limit_width) in->limit_owns_size = false;
-+		in->last_commit = commit;
-+		wl_event_source_timer_update(in->timeout, 0);
-+		// Client geometry uses this refreshed source under the same real
-+		// output generation, not the old ready dimensions before the resize.
-+		ready(in);
-+		aurora_game_scaling_v1_send_limit_result(in->resource, in->epoch, in->generation,
-+			in->seq, APPLIED, w, h, commit);
++		seal(in, commit);
++		if (output->scale_early_seq == commit)
++			odin_scaling_present(output, commit, output->scale_early_shown);
 +		return;
 +	}
 +	int lx, ly;
@@ -1204,19 +1297,81 @@ new file mode 100644
 +		!output->wlr_output->commit_seq || output->wlr_output->commit_seq <= in->last_commit) {
 +		scaling_revoke_lease(in, GEOMETRY, true); return;
 +	}
-+	in->pending = false;
-+	in->last_commit = output->wlr_output->commit_seq;
-+	wl_event_source_timer_update(in->timeout, 0);
-+	if (in->filtered) {
-+		aurora_game_scaling_v1_send_filtered_result(in->resource, in->epoch, in->generation,
-+			in->seq, in->mode, in->filter, APPLIED, in->filter_configured, in->filter_sampled,
-+			in->src.x,in->src.y,in->src.width,in->src.height,
-+			in->dst.x,in->dst.y,in->dst.width,in->dst.height, in->last_commit);
-+	} else {
-+		aurora_game_scaling_v1_send_result(in->resource, in->epoch, in->generation, in->seq,
-+			in->mode, APPLIED, in->src.x,in->src.y,in->src.width,in->src.height,
-+			in->dst.x,in->dst.y,in->dst.width,in->dst.height, in->last_commit);
++	uint32_t commit = output->wlr_output->commit_seq;
++	seal(in, commit);
++	if (output->scale_early_seq == commit)
++		odin_scaling_present(output, commit, output->scale_early_shown);
++}
++
++void odin_scaling_restore_commit(struct sway_output *out) {
++	if (!out->scale_restore_seat || !out->scale_restore_build || out->scale_restore_ticket) return;
++	out->scale_restore_ticket = out->wlr_output->commit_seq;
++	if (out->scale_early_seq == out->scale_restore_ticket)
++		odin_scaling_present(out, out->scale_early_seq, out->scale_early_shown);
++}
++
++void odin_scaling_present(struct sway_output *out, uint32_t seq, bool presented) {
++	if (!seq) return;
++	// Some backends emit feedback before commit_state returns. It is only
++	// evidence after the same scene's successful buffer commit is sealed.
++	out->scale_early_seq = seq;
++	out->scale_early_shown = presented;
++	if (out->scale_restore_seat) {
++		enum scale_feedback f = feedback(out->scale_restore_ticket, seq, presented);
++		if (f == SCALE_SHOWN) {
++			struct sway_seat *seat = out->scale_restore_seat;
++			odin_scaling_output_off(out);
++			if (seat && !seat->cursor->active_constraint) cursor_rebase(seat->cursor);
++		} else if (f == SCALE_RETRY) {
++			out->scale_restore_ticket = 0;
++			repaint(out);
++		}
++		return;
 +	}
++	struct scaling *in = active;
++	if (!in || in->output != out || !in->epoch || (!in->pending && !in->limit_pending)) return;
++	enum scale_feedback f = feedback(in->ticket, seq, presented);
++	if (f == SCALE_IGNORE) return;
++	if (f == SCALE_RETRY) { in->ticket = 0; repaint(out); return; }
++	// Projection and authority may have changed between submission and feedback.
++	if (in->seq != in->ticket_seq || in->mode != in->ticket_mode ||
++			!eligible(in) || !geometry_same(in) ||
++			!same_box(in->src, in->ticket_src) || !same_box(in->dst, in->ticket_dst)) {
++		scaling_revoke_lease(in, GEOMETRY, true); return;
++	}
++	if (in->limit_pending && (!in->limit_buffer_ready || !limit_role(in) ||
++			!in->surface->buffer || (uintptr_t)in->surface->buffer != in->limit_accepted_import ||
++			in->buffer->buffer != &in->surface->buffer->base ||
++			in->limit_actual_w != in->ticket_w || in->limit_actual_h != in->ticket_h)) {
++		scaling_revoke_lease(in, GEOMETRY, true); return;
++	}
++	in->ticket = 0;
++	in->last_commit = seq;
++	wl_event_source_timer_update(in->timeout, 0);
++	if (in->limit_pending) {
++		in->shown = false;
++		in->limit_pending = in->limit_buffer_ready = false;
++		if (!in->limit_width) in->limit_owns_size = false;
++		ready(in);
++		aurora_game_scaling_v1_send_limit_result(in->resource, in->epoch, in->generation,
++			in->seq, APPLIED, in->ticket_w, in->ticket_h, seq);
++	} else {
++		in->shown_src = in->ticket_src; in->shown_dst = in->ticket_dst;
++		in->shown = in->mode != 0;
++		in->pending = false;
++		if (in->filtered) {
++			aurora_game_scaling_v1_send_filtered_result(in->resource, in->epoch, in->generation,
++				in->seq, in->mode, in->filter, APPLIED, in->ticket_configured, in->ticket_sampled,
++				in->shown_src.x,in->shown_src.y,in->shown_src.width,in->shown_src.height,
++				in->shown_dst.x,in->shown_dst.y,in->shown_dst.width,in->shown_dst.height, seq);
++		} else {
++			aurora_game_scaling_v1_send_result(in->resource, in->epoch, in->generation, in->seq,
++				in->mode, APPLIED, in->shown_src.x,in->shown_src.y,in->shown_src.width,in->shown_src.height,
++				in->shown_dst.x,in->shown_dst.y,in->shown_dst.width,in->shown_dst.height, seq);
++		}
++	}
++	odin_scaling_flush_tablets(in->seat);
++	if (active == in && !in->seat->cursor->active_constraint) cursor_rebase(in->seat->cursor);
 +}
 +static void ready(struct scaling *in) {
 +	aurora_game_scaling_v1_send_ready(in->resource, in->epoch, in->generation,
@@ -1331,22 +1486,21 @@ new file mode 100644
 +				(int)floor(src.x + x * src.width / dst.width),
 +				(int)floor(src.y + y * src.height / dst.height), NULL)) goto reject;
 +	}
++	in->pending = true; // fence before changing any scene state
 +	stop_filter(in);
 +	in->filtered = filtered;
 +	in->filter = filter;
 +	in->output_filter = in->output->scale_filter;
 +	in->mode = mode;
 +	if (mode) { in->src = src; in->dst = dst; }
-+	in->pending = true;
 +	if (!install(in) || wl_event_source_timer_update(in->timeout, 2000) < 0) {
 +		scaling_revoke_lease(in, GEOMETRY, true); return;
 +	}
 +	// Force a repaint even if the requested geometry is already equal.
 +	wlr_output_schedule_frame(in->output->wlr_output);
 +	wlr_damage_ring_add_whole(&in->output->scene_output->damage_ring);
-+	
-+	// Do not rebase a locked/confined pointer as a side effect of a resize.
-+	if (!in->seat->cursor->active_constraint) cursor_rebase(in->seat->cursor);
++
++	// Rebase, without replaying an edge, after this exact scene is visible.
 +	return;
 +reject:
 +	apply_rejected(resource, epoch, generation, seq, mode, filtered, filter);
@@ -1395,6 +1549,7 @@ new file mode 100644
 +	if (logical_w <= 0 || logical_h <= 0) goto reject_size;
 +	// Stop old v1 geometry before changing the source. No focus, pointer
 +	// rebase, physical output mode or other window mutation is performed.
++	in->limit_pending = true; // restoring the old scale also changes hit geometry
 +	stop_filter(in);
 +	restore(in);
 +	in->mode = 0;
@@ -1429,7 +1584,7 @@ new file mode 100644
 +	if (epoch && in->epoch == epoch && peer(client) == in->owner) {
 +		struct sway_seat *seat = in->seat;
 +		scaling_revoke_lease(in, SCOPE_LOST, true);
-+		if (!seat->cursor->active_constraint) cursor_rebase(seat->cursor);
++		if (!odin_scaling_fenced(seat) && !seat->cursor->active_constraint) cursor_rebase(seat->cursor);
 +	}
 +}
 +static void destroy(struct wl_client *client, struct wl_resource *resource) {
@@ -1465,7 +1620,7 @@ diff --git a/include/sway/game_scaling.h b/include/sway/game_scaling.h
 new file mode 100644
 --- /dev/null
 +++ b/include/sway/game_scaling.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,30 @@
 +#ifndef SWAY_GAME_SCALING_H
 +#define SWAY_GAME_SCALING_H
 +#include <stdbool.h>
@@ -1473,6 +1628,14 @@ new file mode 100644
 +struct wl_display;
 +struct wl_global;
 +struct sway_output;
++struct sway_seat;
++bool odin_scaling_fenced(struct sway_seat *seat);
++bool odin_scaling_edges_quiet(struct sway_seat *seat);
++void odin_scaling_flush_tablets(struct sway_seat *seat);
++void odin_scaling_seat_lost(struct sway_seat *seat);
++void odin_scaling_output_off(struct sway_output *out);
++void odin_scaling_restore_commit(struct sway_output *out);
++void odin_scaling_present(struct sway_output *out, uint32_t seq, bool presented);
 +struct wlr_surface;
 +struct wlr_box;
 +bool odin_scaling_crop(struct wlr_surface *surface, struct wlr_box *box);
@@ -1488,3 +1651,100 @@ new file mode 100644
 +bool odin_scaling_surface_to_layout(struct wlr_surface *surface, double sx, double sy, double *lx, double *ly);
 +bool odin_scaling_delta(struct wlr_surface *surface, double *dx, double *dy, bool inverse);
 +#endif
+diff --git a/include/sway/output.h b/include/sway/output.h
+--- a/include/sway/output.h
++++ b/include/sway/output.h
+@@ -74,4 +74,7 @@
+ 	struct odin_drm_flip { uint32_t seq, flags; } odin_drm_flip;
+ 	bool allow_tearing;
+ 	bool hdr;
++	struct sway_seat *scale_restore_seat; // cleared before seat teardown
++	uint32_t scale_restore_ticket, scale_early_seq;
++	bool scale_restore_build, scale_early_shown;
+ };
+diff --git a/sway/odin_menu.c b/sway/odin_menu.c
+--- a/sway/odin_menu.c
++++ b/sway/odin_menu.c
+@@ -1,5 +1,6 @@
+ // One in-process, surface-bound navigation channel. No text, keycodes or
+ // modifiers on the wire. No grab, new seat, activation or focus transition.
++#include "sway/game_scaling.h"
+ #include <limits.h>
+ #include <linux/input-event-codes.h>
+ #include <stdio.h>
+@@ -165,6 +166,31 @@
+ 	return true;
+ }
+ 
++// Prove there is no live physical stream before switching geometry. The
++// existing edge ledger is device-keyed and drains swallowed tails even after
++// the scaling resource or presentation fence is gone.
++bool odin_scaling_edges_quiet(struct sway_seat *seat) {
++	if (!enabled || !quiet(&seat->odin_synthetic) ||
++			seat->cursor->simulating_pointer_from_touch || seat->cursor->pointer_touch_up ||
++			seat->cursor->simulating_pointer_from_tool_tip || seat->cursor->simulating_pointer_from_tool_button ||
++			seat->wlr_seat->pointer_state.button_count || wlr_seat_touch_has_grab(seat->wlr_seat) ||
++			seat->wlr_seat->drag || !wl_list_empty(&seat->cursor->tablets) ||
++			!wl_list_empty(&seat->cursor->tablet_pads)) return false;
++	struct sway_seat_device *dev;
++	wl_list_for_each(dev, &seat->devices, link) if (!quiet(&dev->odin_inputs)) return false;
++	return true;
++}
++
++void odin_scaling_flush_tablets(struct sway_seat *seat) {
++	if (odin_scaling_fenced(seat) || odin_menu_shields(seat)) return;
++	struct sway_seat_device *dev;
++	wl_list_for_each(dev, &seat->devices, link) {
++		if (!dev->odin_tablet_deferred) continue;
++		dev->odin_tablet_deferred = false;
++		seat_configure_device(seat, dev->input_device);
++	}
++}
++
+ // A NULL result admits this menu. Mapping and routing check the same
+ // predicates silently; only the first authenticated acquire logs a refusal.
+ static const char *ineligible(struct navigation *nav) {
+@@ -370,6 +396,7 @@
+ }
+ 
+ bool odin_menu_accepts(struct sway_seat *seat, struct wlr_surface *surface) {
++	if (odin_scaling_fenced(seat)) return false; // not even an underlying menu hit
+ 	if (!odin_menu_shields(seat)) {
+ 		return true; // no custom routing
+ 	}
+@@ -387,7 +414,9 @@
+ 
+ bool odin_menu_defer_tablet(struct sway_seat_device *dev) {
+ 	if (!odin_menu_shields(dev->sway_seat)) {
+-		return false;
++		if (!odin_scaling_fenced(dev->sway_seat)) return false;
++		dev->odin_tablet_deferred = true;
++		return true;
+ 	}
+ 	// A tablet/pad can deliver directly, outside cursor pointer routing.
+ 	// Do not attach a newly hot-plugged one during this grant. Never detach
+@@ -413,6 +442,7 @@
+ }
+ 
+ void odin_menu_forget_seat(struct sway_seat *seat) {
++	odin_scaling_seat_lost(seat);
+ 	if (active && active->seat == seat) {
+ 		active->seat_dying = true;
+ 		finish(active, true);
+@@ -442,6 +472,7 @@
+ }
+ 
+ bool odin_menu_pointer_drain(struct sway_seat *seat, struct wlr_input_device *device) {
++	if (odin_scaling_fenced(seat)) return true;
+ 	// Allow only guarded menu-local motion/axis while this mouse owns
+ 	// an authentic menu press. After close the very same edges drain.
+ 	if (active && active->seat == seat && active->mouse == device && device) {
+@@ -567,7 +598,7 @@
+ 	if (!enabled) {
+ 		return false;
+ 	}
+-	bool menu = odin_menu_shields(seat);
++	bool menu = odin_menu_shields(seat) || odin_scaling_fenced(seat);
+ 	if (menu && edge == ODIN_BEGIN && kind == ODIN_BUTTON) {
+ 		seat->odin_check_drain = true;
+ 	}

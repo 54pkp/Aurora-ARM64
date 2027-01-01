@@ -236,6 +236,7 @@ struct RailPresentation {
     frame: u64,
     sampled: f64,
     items: Vec<RailItemSpan>,
+    rail_focused: bool,
     motion: RailMotion,
 }
 
@@ -352,6 +353,7 @@ pub(crate) fn paint_library_rail(
     }.clamp(0.0, max_scroll);
 
     let now = ctx.input(|i| i.time);
+    let mut presentation = None;
     let scroll = if let Some(scope) = motion_scope.filter(|_| visible && now.is_finite()
         && rail_clip.is_finite() && max_scroll.is_finite() && max_scroll > 0.0)
     {
@@ -374,7 +376,7 @@ pub(crate) fn paint_library_rail(
             && old.items.len() == items.len()
             && old.items.iter().zip(&items).all(|(a, b)| a.category == b.category))
         {
-            if old.items == items && old.motion.to == target {
+            let motion = if old.items == items && old.motion.to == target {
                 old.motion
             } else {
                 let sampled = old.motion.at(now);
@@ -386,14 +388,34 @@ pub(crate) fn paint_library_rail(
                 };
                 // In flight, redirect linearly from the current visible pose.
                 RailMotion { from, linear: old.motion.in_flight(now), ..settled }
+            };
+            let sampled = motion.at(now);
+            // From the body, a shoulder commits a category without moving focus
+            // onto its tab. If its face does not fit at this pose, start at the nearest
+            // offset that reveals it. Otherwise retain the exact sampled curve.
+            // A rail-owned focus is a separate browsing cursor with its own reveal.
+            if !old.rail_focused && active == reveal
+                && (if selected_w > width { sampled != target }
+                    else { sampled > prefix || sampled + width < prefix + selected_w })
+            {
+                let from = if selected_w > width {
+                    target // Preserve the leading edge of a single oversized item.
+                } else {
+                    let lo = (prefix + selected_w - width).clamp(0.0, max_scroll);
+                    let hi = prefix.clamp(lo, max_scroll);
+                    sampled.clamp(lo, hi)
+                };
+                RailMotion { from, linear: motion.linear, ..settled }
+            } else {
+                motion
             }
         } else {
             // First reveal or a different visit, geometry or set: place it directly.
             settled
         };
-        ctx.data_mut(|d| d.insert_temp(id, RailPresentation {
-            scope: rail_scope, frame, sampled: now, items, motion,
-        }));
+        presentation = Some(RailPresentation {
+            scope: rail_scope, frame, sampled: now, items, rail_focused: false, motion,
+        });
         if motion.in_flight(now) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(
                 (motion.started + RailMotion::SECONDS - now).min(1.0 / 120.0),
@@ -426,6 +448,10 @@ pub(crate) fn paint_library_rail(
         x += *item_w + gap;
     }
 
+    if let Some(mut state) = presentation {
+        state.rail_focused = focused_item.is_some();
+        ctx.data_mut(|d| d.insert_temp(id, state));
+    }
     let mut x = start_x;
     let painter = p.with_clip_rect(rail_clip);
     for (i, (label, count, label_w, _count_w, item_w)) in labels.into_iter().enumerate() {
@@ -2155,6 +2181,63 @@ mod tests {
         assert_eq!(sample(7.10, 0, new_visit, smaller), after_geometry_change);
         let after_clip_change = sample(7.12, 0, new_visit, vertically_shifted);
         assert!((after_clip_change[0].left() - vertically_shifted.left()).abs() < 0.02);
+    }
+
+    #[test]
+    fn m46j_body_selection_reveals_a_lost_face_and_preserves_visible_easing() {
+        use RecentRailCategory::*;
+        let cats = [SteamOsCompatible, AllGames, Installed, Favorites,
+            Collections, NonSteam, Soundtracks, RemotePlay];
+        let ctx = library_rail_test_context();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1420., 650.));
+        let clip = Rect::from_min_max(pos2(444., 40.), pos2(818., 98.));
+        let scope = Some(egui::Id::unique("m46j-committed-tab"));
+        let sample = |now, label, active, crop| {
+            let tabs = cats.map(|category| RailTab { category, label, count: None });
+            let mut hits = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                time: Some(now), screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                paint_library_rail(&ui.painter().with_clip_rect(crop), Pos2::ZERO, 1.,
+                    &tabs, active, active, GlyphFamily::SteamDeck, [SteamGlyph::Lb, SteamGlyph::Rb],
+                    scope, false, |_, hit, actual| { assert_eq!(actual, crop); hits.push(hit); false });
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let hit = hits[active];
+            let ink = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.fill == Color32::from_white_alpha(38)
+                && (r.rect.center() - hit.center()).length() < 0.02
+                && r.rect.intersect(s.clip_rect).is_positive()));
+            (hits, ink)
+        };
+
+        let long = "Long translated category";
+        for (now, active) in [(1., 0), (1.03, 7), (1.06, 6), (1.08, 7), (1.10, 0)] {
+            let (hits, ink) = sample(now, long, active, clip);
+            assert!(ink && clip.expand(0.02).contains_rect(hits[active]));
+        }
+        // A single oversized item cannot fit: its natural hit and first glyph
+        // stay at the leading edge without inventing a second interactive tab.
+        let narrow = Rect::from_min_max(pos2(580., 40.), pos2(680., 98.));
+        for (now, active) in [(2., 0), (2.03, 7), (2.06, 0)] {
+            let (hits, ink) = sample(now, long, active, narrow);
+            assert!(ink && hits[active].width() > narrow.width());
+            assert!((hits[active].left() - narrow.left()).abs() < 0.02);
+        }
+        // The next destination is already in view. Its original measured
+        // 200ms sine ramp must not snap or restart on subsequent samples.
+        let (start, _) = sample(3., "Short", 0, clip);
+        assert!(clip.contains_rect(start[3]));
+        let (initial, ink) = sample(3.5, "Short", 3, clip);
+        assert!(ink);
+        assert_eq!(initial, start);
+        let (quarter, _) = sample(3.55, "Short", 3, clip);
+        let (half, _) = sample(3.60, "Short", 3, clip);
+        let (end, _) = sample(3.71, "Short", 3, clip);
+        let dx = end[0].left() - start[0].left();
+        assert!(dx.abs() > 1.);
+        assert!((quarter[0].left() - start[0].left() - dx * 0.1464466).abs() < 0.02);
+        assert!((half[0].left() - start[0].left() - dx * 0.5).abs() < 0.02);
     }
 
     #[test]
