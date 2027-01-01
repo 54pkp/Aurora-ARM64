@@ -12558,6 +12558,10 @@ struct QamPerfEditFrame {
     color_rails: [Option<(Id, Rect, Rect)>; 2],
     gpu_proof: Option<perf_profile::GpuEditProof>,
     gpu_rail: Option<(Id, Rect, Rect)>,
+    gpu_pad_scope: Option<Id>,
+    gpu_pad_hold: Option<QamFpsPadHold>,
+    gpu_keys_owned: bool,
+    gpu_expected_proof: Option<perf_profile::GpuEditProof>,
     // Painted mode and filter track, including the exact selected and admissible stops.
     profile_rails: [Option<(Id, Rect, Rect, usize, u8)>; 2],
     half_rate_proof: Option<Id>,
@@ -12588,7 +12592,9 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
             color_revision: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             color_output: None,
-            color_rails: [None; 2], gpu_proof: None, gpu_rail: None, profile_rails: [None; 2],
+            color_rails: [None; 2], gpu_proof: None, gpu_rail: None,
+            gpu_pad_scope: None, gpu_pad_hold: None, gpu_keys_owned: false, gpu_expected_proof: None,
+            profile_rails: [None; 2],
             half_rate_proof: None, reset_contact: None, boundary: None,
         });
     });
@@ -12621,6 +12627,10 @@ fn fence_qam_perf_boundary(rows: &mut DrawerRows<'_>, boundary: QamPerfBoundary)
         frame.color_rails = [None; 2];
         frame.gpu_proof = None;
         frame.gpu_rail = None;
+        frame.gpu_pad_scope = None;
+        frame.gpu_pad_hold = None;
+        frame.gpu_keys_owned = false;
+        frame.gpu_expected_proof = None;
         frame.profile_rails = [None; 2];
         frame.half_rate_proof = None;
         frame.reset_contact = None;
@@ -12676,6 +12686,10 @@ fn qam_perf_edit_profile(
                 frame.fps_pad_hold = None;
                 frame.gpu_proof = None;
                 frame.gpu_rail = None;
+                frame.gpu_pad_scope = None;
+                frame.gpu_pad_hold = None;
+                frame.gpu_keys_owned = false;
+                frame.gpu_expected_proof = None;
                 frame.profile_rails = [None; 2];
                 frame.half_rate_proof = None;
                 frame.reset_contact = None;
@@ -12710,6 +12724,10 @@ fn qam_perf_gpu_proof(ctx: &egui::Context, proof: perf_profile::GpuEditProof) {
         if let Some(frame) = &mut gate.current {
             if frame.gpu_proof.as_ref() != Some(&proof) {
                 frame.gpu_rail = None;
+                frame.gpu_pad_scope = None;
+                frame.gpu_pad_hold = None;
+                frame.gpu_keys_owned = false;
+                frame.gpu_expected_proof = None;
                 frame.rows.retain(|(item, _)| !is_gpu_perf_edit(*item));
             }
             frame.gpu_proof = Some(proof);
@@ -12798,7 +12816,7 @@ fn end_qam_perf_edits(ctx: &egui::Context) -> Option<(Id, Rect)> {
             frame
         });
         let target = gate.previous.as_ref().filter(|frame| frame.boundary.is_none())
-            .and_then(|frame| Some((frame.fps_pad_scope?, frame.number)));
+            .and_then(|frame| Some((frame.fps_pad_scope.or(frame.gpu_pad_scope)?, frame.number)));
         (gate.reveal.take().filter(|_| !discard), target, track_pad)
     });
     if track_pad { input::paint_qam_fps_pad(ctx, target); }
@@ -13994,7 +14012,28 @@ fn qam_scoped_notch_rail(
         i.pointer.primary_released().then(|| i.pointer.interact_pos()).flatten(),
     ));
     let over = grab.is_positive() && rows.ui.rect_contains_pointer(grab);
-    let (number, owner, eligible, stable, touch, delta) = ctx.data_mut(|data| {
+    // GPU and FPS share the existing single physical directional inbox; only
+    // the visible focused rail can own its scope. Keep the other notch tracks
+    // on their existing input path.
+    let gpu = color_revision.is_none() && profile_allowed.is_none();
+    let viewport = ctx.viewport_id();
+    let (horizontal_held, fresh_key, repeated_key) = rows.ui.input(|i| {
+        use egui::{Event, Key};
+        let horizontal = |key| matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::A | Key::D);
+        let held = [Key::ArrowLeft, Key::ArrowRight, Key::A, Key::D].into_iter().any(|key| i.key_down(key));
+        let mut fresh = false;
+        let mut repeated = false;
+        for event in &i.raw.events {
+            if let Event::Key { key, pressed: true, repeat, .. } = *event
+                && horizontal(key)
+            {
+                fresh |= !repeat;
+                repeated |= repeat;
+            }
+        }
+        (held, fresh, repeated)
+    });
+    let (number, owner, eligible, stable, touch, delta, register_pad, physical) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let frame = gate.current.as_mut()?;
         let profile_paint = profile_allowed.map(|mask| (item, bar, visible, selected, mask));
@@ -14031,9 +14070,41 @@ fn qam_scoped_notch_rail(
                 *slot = Some((item, bar, visible));
             }
         }
-        let delta = if focused && frame.input.focus == Some(item) {
-            step.for_item(item, frame.input.a)
-        } else { 0 };
+        let focus_matches = focused && frame.input.focus == Some(item);
+        let delta = if focus_matches { step.for_item(item, frame.input.a) } else { 0 };
+        let mut physical = None;
+        let mut register_pad = false;
+        let mut step_allowed = true;
+        if gpu {
+            // A settled picture alone is not a fresh controller edge. Across
+            // owner/profile/geometry/capability interruption, create a new
+            // inbox scope even when both rails look identical. The only proof
+            // change that can retain a hold is our exact preceding edit.
+            let previous = gate.previous.as_ref().filter(|before| eligible
+                && before.number.checked_add(1) == Some(frame.number)
+                && before.owner == frame.owner && before.profile == frame.profile
+                && before.viewport == frame.viewport && before.gpu_rail == Some((item, bar, visible))
+                && (before.gpu_proof == frame.gpu_proof
+                    || before.gpu_expected_proof.as_ref().is_some_and(|expected|
+                        frame.gpu_proof.as_ref() == Some(expected))));
+            let owns_keys = previous.is_some_and(|before| before.gpu_keys_owned);
+            step_allowed = !repeated_key || fresh_key || owns_keys;
+            frame.gpu_keys_owned = eligible && focus_matches && horizontal_held
+                && (owns_keys || (fresh_key && stable && delta != 0 && step_allowed));
+            let ready_pad = frame.input.track_pad && eligible && focus_matches
+                && !frame.input.pad_boundary && !frame.input.a && !down && release.is_none();
+            frame.gpu_pad_scope = ready_pad.then(|| previous.and_then(|before| before.gpu_pad_scope)
+                .unwrap_or_else(|| frame.owner.with(("physical-gpu", viewport, frame.profile, item, frame.number))));
+            let previous_pad = previous.filter(|before| before.gpu_pad_scope == frame.gpu_pad_scope);
+            frame.gpu_pad_hold = previous_pad.and_then(|before| before.gpu_pad_hold).filter(|_| ready_pad);
+            physical = (frame.input.track_pad && frame.input.pad_dir.is_some() && delta != 0 && !frame.input.a)
+                .then(|| frame.gpu_pad_scope.zip(previous_pad).and_then(|(owner, before)| {
+                    let dir = frame.input.pad_dir?;
+                    (delta.signum() == if dir == Dir::Left { -1 } else { 1 })
+                        .then_some((owner, before.number, dir, frame.gpu_pad_hold))
+                }));
+            register_pad = frame.input.track_pad && focused && !focus_matches;
+        }
         let owner = if let Some(mask) = profile_allowed {
             frame.owner.with((frame.profile, item, "profile-rail", selected, mask))
         } else { color_revision.map_or_else(
@@ -14041,9 +14112,13 @@ fn qam_scoped_notch_rail(
             |revision| frame.owner.with((frame.profile, item, revision)),
         ) };
         Some((frame.number, owner, eligible,
-            stable, frame.input.touch && !frame.input.a && delta == 0, delta))
+            stable, frame.input.touch && !frame.input.a && delta == 0,
+            if step_allowed { delta } else { 0 }, register_pad, physical))
     })?;
-    if eligible && !stable && (focused || over) { ctx.request_repaint(); }
+    let pad_hold = physical.flatten().and_then(|(owner, before, dir, held)|
+        qam_fps_pad_accept(input::take_qam_fps_pad(ctx, owner, before, dir), held));
+    let delta = if physical.is_some() && pad_hold.is_none() { 0 } else { delta };
+    if eligible && ((!stable && (focused || over)) || register_pad) { ctx.request_repaint(); }
     let (released, _) = primitives::visible_selection_pointer(
         rows.ui, owner, grab, clip, stable && touch,
         over && release.is_some(), over && down,
@@ -14067,6 +14142,11 @@ fn qam_scoped_notch_rail(
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         if gate.used_frame == Some(number) { return None; }
         gate.used_frame = Some(number);
+        if gpu && !released && let Some(frame) = &mut gate.current {
+            if let Some(hold) = pad_hold { frame.gpu_pad_hold = Some(hold); }
+            frame.gpu_expected_proof = frame.gpu_proof.as_ref()
+                .and_then(|proof| proof.after_rail_target(next));
+        }
         Some(next)
     })
 }
