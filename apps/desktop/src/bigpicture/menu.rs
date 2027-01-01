@@ -4863,6 +4863,18 @@ pub(super) fn show_with_picture_scale(
             };
             root_glass_motion(ui.ctx(), DrawerEdge::Left, menu.opened, now, menu.closing,
                 Menu::slide_secs(steam_skin), immediate);
+            // Only this draw may describe the current signed native job. No
+            // action, worker target, amount or rate travels with the label.
+            menu.main_menu_selection.download_phase = if active && menu.view == View::Main
+                && !is_ingame_drawer && !menu.parent_retired && menu.closing.is_none()
+                && !bp.pin_modal_open() && !f.app.login.cancelling && f.app.login.signing_in.is_none()
+                // The avatar's generation is not the native transfer's login epoch.
+                && parent_scope.menu.owner == f.app.state.steam_id
+                && parent_scope.menu.login == f.app.state.launch_epoch
+                && parent_scope.menu.owner != 0 && parent_scope.menu.login != 0
+            {
+                steam_ui::chrome::menu_download_phase(f)
+            } else { None };
             menu.draw_steam_main(
                 ui,
                 menu_screen,
@@ -5359,9 +5371,7 @@ pub(super) fn show_with_picture_scale(
             if page == Page::Media(0) && open_idle_media_drawer_child(&menu, bp, ui, f, active) {
                 return;
             }
-            menu.navigated = true;
-            bp.open(page, now);
-            menu.closing = Some(now);
+            open_selected_menu_page(&mut menu, bp, page, now);
         }
         Some(MenuAction::RunningNotes(id)) => {
             if let Some(scope) = menu.running_controls_card(&f.app.state, id) {
@@ -5583,6 +5593,59 @@ pub(super) fn show_with_picture_scale(
         f.app.client.send(command);
     }
     bp.menu = Some(menu);
+}
+
+// Called after the normal row, owner, contact and restricted-page gates.
+// Reconfirming global Media closes only the drawer. Keep its parent focus
+// and the original history entry for the next Back.
+fn open_selected_menu_page(menu: &mut Menu, bp: &mut BigPicture, page: Page, now: f64) {
+    menu.closing = Some(now);
+    #[cfg(target_os = "linux")]
+    if page == Page::Media(0) && bp.page() == page {
+        return;
+    }
+    menu.navigated = true;
+    bp.open(page, now);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn w53_global_media_reconfirmation_closes_only_the_drawer() {
+    let mut bp = BigPicture::default();
+    bp.active = true;
+    bp.surface = super::PictureSurface::Launcher;
+    bp.open(Page::Game(42), 1.0);
+    let state = client::State::default();
+    let select_media = |menu: &mut Menu, bp: &mut BigPicture, now| {
+        let MenuAction::Page(page) = map_main_menu_target(
+            steam_ui::main_menu::MainMenuTarget::Media, &state,
+        ) else { panic!("idle Media must map to the global page") };
+        open_selected_menu_page(menu, bp, page, now);
+    };
+    let mut first = Menu::new(2.0);
+    select_media(&mut first, &mut bp, 2.1);
+    assert!(first.navigated && bp.page() == Page::Media(0));
+    let stack = bp.stack.clone();
+    let epoch = bp.page_focus_epoch;
+    let mut again = Menu::new(3.0);
+    again.parent_focus = Some(menu_id("media"));
+    select_media(&mut again, &mut bp, 3.1);
+    assert_eq!(again.closing, Some(3.1));
+    assert!(!again.navigated);
+    assert_eq!(again.parent_focus, Some(menu_id("media")));
+    assert_eq!(bp.stack, stack);
+    assert_eq!(bp.page_focus_epoch, epoch);
+    bp.back(4.0);
+    assert_eq!(bp.page(), Page::Game(42));
+    bp.open(Page::Media(42), 5.0);
+    let mut global = Menu::new(6.0);
+    select_media(&mut global, &mut bp, 6.1);
+    assert!(global.navigated && bp.page() == Page::Media(0));
+    bp.back(7.0);
+    assert_eq!(bp.page(), Page::Media(42));
+    bp.switch_tab(Tab::Friends, 8.0, true);
+    assert!(bp.stack.is_empty());
+    assert_eq!(bp.tab, Tab::Friends);
 }
 
 enum MenuAction {
