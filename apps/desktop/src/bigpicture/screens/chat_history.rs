@@ -2591,11 +2591,47 @@ mod tests {
         }
     }
 
+    // A stack Box::new(make()) can retain wide by-value constructor returns underneath
+    // the entire host replay in debug builds. Store the initialized fixture across an
+    // await in a pinned heap frame, as the power-page harness does. Pack the empty
+    // frame in its own call before polling it; the constructor and painter never run
+    // while a T-sized packing temporary is live. No executor or extra thread/stack.
+    #[inline(never)]
+    fn chat_fixture_frame<T, R>(
+        make: impl FnOnce() -> T,
+        visit: impl FnOnce(&mut T) -> R,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = R>>> {
+        Box::pin(async move {
+            let mut value = make();
+            std::future::ready(()).await;
+            visit(&mut value)
+        })
+    }
+
+    fn with_chat_fixture<T, R>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T) -> R) -> R {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let mut frame = chat_fixture_frame(make, visit);
+        match frame.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result,
+            Poll::Pending => unreachable!("chat fixture has no pending work"),
+        }
+    }
+
+    fn with_chat_replay_app(replay: impl FnOnce(&mut crate::app::SteamApp)) {
+        with_chat_fixture(
+            || crate::app::SteamApp::new(
+                &eframe::CreationContext::_new_kittest(egui::Context::default()), None),
+            replay,
+        );
+    }
+
+    fn reset_chat_replay_state(slot: &mut client::State) {
+        with_chat_fixture(client::State::default, |fresh| std::mem::swap(slot, fresh));
+    }
+
     #[test]
     fn m36v_picker_return_real_chat_page_reorders_while_parent_is_unpainted() {
-        use super::super::{BigPicture, ChatTarget, Frame, Page, chat_page};
-        use super::super::super::{chat_drafts::ChatOverlay, steam_skin_switch::ActiveSkin};
-        use egui::{Rect, pos2, vec2};
         // Real painter only in an isolated synthetic profile. The fixture
         // never attaches a real client or installs a network image loader.
         const CHILD: &str = "AURORA_M36V_PICKER_RETURN_CHILD";
@@ -2618,21 +2654,15 @@ mod tests {
         }
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
-        // Box::new in the replay function still permits a wide stack temporary
-        // in an unoptimized native test. Finish each constructor before
-        // entering the next one or painting the page on the original thread.
-        #[inline(never)]
-        fn picker_box<T>(make: impl FnOnce() -> T) -> Box<T> {
-            Box::new(make())
-        }
+        with_chat_replay_app(run_picker_return_cases);
+        println!("{DONE}");
+    }
 
-        #[inline(never)]
-        fn picker_reset<T: Default>(place: &mut T) {
-            *place = T::default();
-        }
-
-        let mut app = picker_box(|| crate::app::SteamApp::new(
-            &eframe::CreationContext::_new_kittest(egui::Context::default()), None));
+    #[inline(never)]
+    fn run_picker_return_cases(app: &mut crate::app::SteamApp) {
+        use super::super::{BigPicture, ChatTarget, Frame, Page, chat_page};
+        use super::super::super::{chat_drafts::ChatOverlay, steam_skin_switch::ActiveSkin};
+        use egui::{Rect, pos2, vec2};
         assert!(app.demo);
         app.demo = false;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2645,11 +2675,11 @@ mod tests {
             from: peer, time, ordinal, text, invite: None, group_invite: None, deleted: false,
             server_msg: None, reactions: vec![], mentioned_me: false, media: vec![] };
         for target in [ChatTarget::Friend(peer), ChatTarget::Group(3, 4)] {
-            let mut proved = false;
             // Geometry search over fixed short actual viewports, not timing or
             // warm-up retries. Both kinds must have a real omitted parent paint.
-            for height in [440.0, 470.0, 500.0, 530.0, 560.0, 590.0] {
-                picker_reset(&mut app.state);
+            let heights = [440.0, 470.0, 500.0, 530.0, 560.0, 590.0];
+            let proved = heights.into_iter().any(|height| with_chat_fixture(BigPicture::default, |bp| {
+                reset_chat_replay_state(&mut app.state);
                 app.state.steam_id = owner;
                 app.state.launch_epoch = 17;
                 app.state.phase = client::state::Phase::LoggedIn;
@@ -2680,7 +2710,6 @@ mod tests {
                 ctx.data_mut(|d| d.insert_temp(super::super::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
                 ui::install_fonts_with(&ctx, false);
                 let mut textures = crate::test_textures::FrameTextures::default();
-                let mut bp = picker_box(BigPicture::default);
                 bp.active = true;
                 bp.open(Page::Chat(target), 0.0);
                 bp.chat_for = Some(target);
@@ -2689,7 +2718,7 @@ mod tests {
                 bp.drafts.select(Some(target));
                 let opener = super::super::chat_emoticons::button_id();
                 let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, height));
-                let key = history_key(&bp, &ctx);
+                let key = history_key(bp, &ctx);
                 let scroll_key = format!("chat-{target:?}");
                 let mut step = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, seed: bool| {
                     let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
@@ -2716,26 +2745,26 @@ mod tests {
                     textures.finish(&mut output);
                     assert!(actions.is_empty());
                     assert!(rx.try_recv().is_err(), "synthetic chat frame must not issue any client request");
-                    let history = ctx.data(|d| d.get_temp::<History>(key)).unwrap();
-                    (history, output)
+                    let history = Box::new(ctx.data(|d| d.get_temp::<History>(key)).unwrap());
+                    history
                 };
-                let _ = step(&mut bp, &mut app, true);
-                let Some(layout) = bp.chat_layout_cache.as_ref().filter(|l| l.target == target) else { continue; };
-                let Some((top, ..)) = layout.laid.get(3) else { continue; };
+                let _ = step(bp, app, true);
+                let Some(layout) = bp.chat_layout_cache.as_ref().filter(|l| l.target == target) else { return false; };
+                let Some((top, ..)) = layout.laid.get(3) else { return false; };
                 let old_pos = (*top - 12.0).max(0.0);
                 let sc = bp.scroller(&scroll_key);
                 sc.pos = old_pos;
                 sc.target = old_pos;
                 bp.chat_follow = false;
-                let (painted, _) = step(&mut bp, &mut app, false);
-                let Some(reading) = painted.reading.filter(|r| painted.picker_origin_frame == Some(r.frame)) else { continue; };
+                let painted = step(bp, app, false);
+                let Some(reading) = painted.reading.filter(|r| painted.picker_origin_frame == Some(r.frame)) else { return false; };
                 assert!(reading.anchors.iter().any(Option::is_some));
                 bp.drafts.remember_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Emoticons, Some(opener));
                 bp.chat_emoticon_picker = true;
                 bp.focus.current = Some(super::super::chat_emoticons::first_item_id());
-                let (covered, _) = step(&mut bp, &mut app, false);
-                if covered.picker_reading.is_none() { continue; }
-                let (covered, _) = step(&mut bp, &mut app, false);
+                let covered = step(bp, app, false);
+                if covered.picker_reading.is_none() { return false; }
+                let covered = step(bp, app, false);
                 assert!(covered.picker_reading.is_some() && covered.reading.is_none());
                 assert!(bp.chat_emoticon_picker);
                 bp.back(2.0); // shared B / Esc return; no synthetic send or key packet
@@ -2747,7 +2776,7 @@ mod tests {
                     ChatTarget::Friend(_) => app.state.chats.get_or_default(peer).insert(0, dm(99, long)),
                     ChatTarget::Group(..) => app.state.group_messages.get_or_default((3, 4)).insert(0, group(100, 1, long)),
                 }
-                let (returned, _) = step(&mut bp, &mut app, false);
+                let returned = step(bp, app, false);
                 let new = returned.reading.expect("first uncovered parent really painted");
                 assert!(returned.picker_reading.is_none() && returned.picker_read_hold);
                 assert!(!bp.chat_follow);
@@ -2757,12 +2786,10 @@ mod tests {
                     .expect("same unique visible row survived the earlier arrival");
                 assert!((restored.inset - old.inset).abs() <= 1.0);
                 assert_eq!(bp.focus.current, Some(opener));
-                proved = true;
-                break;
-            }
+                true
+            }));
             assert!(proved, "no actual short ordinary-picker-covered parent for {target:?}");
         }
-        println!("{DONE}");
     }
 
     // This pass, not last pass's cached response to the same ID.
@@ -2805,13 +2832,6 @@ mod tests {
 
     #[test]
     fn m37k_native_chat_host_back_restores_reader_after_paint_only() {
-        use super::super::{BigPicture, ChatTarget, Frame, Page, chat_history_id};
-        use super::super::super::{input::Press, steam_skin_switch::ActiveSkin, PictureSurface};
-        use crate::app::chat_tab_restore::{ReaderPosition, Saved, Session};
-        use egui::{Event, Key, Modifiers, Rect, pos2, vec2};
-        use crate::bigpicture::system::{
-            accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference,
-        };
         // Real painter only in an isolated synthetic profile. The fixture
         // never attaches a real client or installs a network image loader.
         const CHILD: &str = "AURORA_M37K_NATIVE_CHAT_BACK_CHILD";
@@ -2834,8 +2854,19 @@ mod tests {
         }
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
-        let mut app = Box::new(crate::app::SteamApp::new(
-            &eframe::CreationContext::_new_kittest(egui::Context::default()), None));
+        with_chat_replay_app(run_native_chat_back_cases);
+        println!("{DONE}");
+    }
+
+    #[inline(never)]
+    fn run_native_chat_back_cases(app: &mut crate::app::SteamApp) {
+        use super::super::{BigPicture, ChatTarget, Frame, Page, chat_history_id};
+        use super::super::super::{input::Press, steam_skin_switch::ActiveSkin, PictureSurface};
+        use crate::app::chat_tab_restore::{ReaderPosition, Saved, Session};
+        use egui::{Event, Key, Modifiers, Rect, pos2, vec2};
+        use crate::bigpicture::system::{
+            accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference,
+        };
         assert!(app.demo);
         app.demo = false;
         app.prefs.ui_nav_sounds = false;
@@ -2863,16 +2894,16 @@ mod tests {
             // membership witness. Normal clamp/scroll/precedence cases run
             // for both direct messages and group rooms.
             if mode >= 10 && matches!(target, ChatTarget::Friend(_)) { continue; }
-            let mut proved = false;
             let mut open_parent_painted = false;
             // The preference is a multiplier, not the pixel scale of the ROOT page.
             // At width 760 the original 520..760 hosts can still paint history with
             // the ordinary tray open. Keep them as controls. The compact hosts span
             // both layouts (a DM voice row is not guaranteed for a group), including
             // the 44-point hit floor. No extra idle frames or forced parent clip.
-            for height in [760.0, 520.0, 560.0, 600.0, 640.0, 680.0, 720.0,
-                400.0, 352.0, 324.0, 288.0, 240.0] {
-                app.state = client::State::default();
+            let heights = [760.0, 520.0, 560.0, 600.0, 640.0, 680.0, 720.0,
+                400.0, 352.0, 324.0, 288.0, 240.0];
+            let proved = heights.into_iter().any(|height| with_chat_fixture(BigPicture::default, |bp| {
+                reset_chat_replay_state(&mut app.state);
                 if mode >= 10 {
                     app.chat_tab_restore_session = Session::default();
                     app.prefs.chat_tab_restore = Saved::default();
@@ -2967,7 +2998,6 @@ mod tests {
                 ctx.data_mut(|d| d.insert_temp(super::super::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
                 ui::install_fonts_with(&ctx, false);
                 let mut textures = crate::test_textures::FrameTextures::default();
-                let mut bp = Box::new(BigPicture::default());
                 bp.active = true;
                 bp.surface = PictureSurface::Launcher;
                 bp.skin.set_skin(ActiveSkin::SteamGameMode);
@@ -2982,7 +3012,7 @@ mod tests {
                 bp.drafts.select(Some(target));
                 let opener = super::super::chat_emoticons::button_id();
                 let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, height));
-                let key = history_key(&bp, &ctx);
+                let key = history_key(bp, &ctx);
                 let scroll_key = format!("chat-{target:?}");
                 let last_body = std::cell::Cell::new(None);
                 let wheel_sample = std::cell::Cell::new(None);
@@ -3035,7 +3065,7 @@ mod tests {
                     if matches!(mode, 6 | 7) { wheel_sample.set(sample); }
                     assert!(actions.is_empty());
                     assert!(rx.try_recv().is_err(), "synthetic chat frame must not issue any client request");
-                    let history = ctx.data(|d| d.get_temp::<History>(key)).unwrap();
+                    let history = Box::new(ctx.data(|d| d.get_temp::<History>(key)).unwrap());
                     if matches!(mode, 6 | 7) {
                         row_paint.set((|| {
                             let (body, ink) = last_body.get()?;
@@ -3052,7 +3082,7 @@ mod tests {
                     }
                     (history, paint_only)
                 };
-                let (seeded, _) = step(&mut bp, &mut app, true, vec![], vec![]);
+                let (seeded, _) = step(bp, app, true, vec![], vec![]);
                 assert!(ctx.viewport_id() == egui::ViewportId::ROOT && bp.active && !bp.in_game()
                     && bp.is_steam_skin() && !app.demo && is_signed_in(&app.state)
                     && crate::offline_ui::session_owner(&app.state) == Some(owner));
@@ -3074,15 +3104,15 @@ mod tests {
                     sc.pos = first;
                     sc.target = first;
                     bp.chat_follow = false;
-                    let (painted, _) = step(&mut bp, &mut app, false, vec![], vec![]);
+                    let (painted, _) = step(bp, app, false, vec![], vec![]);
                     Some(painted.reading.expect("alternate actual reader before the picker"))
                 } else { None };
                 let sc = bp.scroller(&scroll_key);
                 sc.pos = old_pos;
                 sc.target = old_pos;
                 bp.chat_follow = false;
-                let (painted, _) = step(&mut bp, &mut app, false, vec![], vec![]);
-                let Some(reading) = painted.reading.filter(|r| painted.picker_origin_frame == Some(r.frame)) else { continue; };
+                let (painted, _) = step(bp, app, false, vec![], vec![]);
+                let Some(reading) = painted.reading.filter(|r| painted.picker_origin_frame == Some(r.frame)) else { return false; };
                 assert!(reading.anchors.iter().any(Option::is_some));
                 const WHEEL_POINTS: f32 = 6.0;
                 let live_body = if matches!(mode, 6 | 7) {
@@ -3095,14 +3125,14 @@ mod tests {
                     assert_ne!(other.anchors[0].unwrap().row, reading.anchors[0].unwrap().row);
                 }
                 bp.focus.current = Some(opener);
-                let (covered, _) = step(&mut bp, &mut app, false, vec![Press::Y], vec![]);
+                let (covered, _) = step(bp, app, false, vec![Press::Y], vec![]);
                 let Some(held) = covered.picker_reading else {
                     // An open tray by itself does not prove it hid the parent.
                     if bp.chat_emoticon_picker && !bp.drafts.quick_chat_open() && last_body.get().is_some() {
                         open_parent_painted |= height >= 520.0;
                         assert!(!covered.picker_read_hold);
                     }
-                    continue;
+                    return false;
                 };
                 assert!(bp.chat_emoticon_picker && !bp.drafts.quick_chat_open());
                 assert!(last_body.get().is_none() && covered.reading.is_none(), "covered parent still painted");
@@ -3110,7 +3140,7 @@ mod tests {
                 assert_eq!(held.position.frame, reading.frame);
                 assert_eq!(held.position.pos, reading.pos);
                 assert_eq!(held.position.anchors, reading.anchors);
-                let (covered, _) = step(&mut bp, &mut app, false, vec![], vec![]);
+                let (covered, _) = step(bp, app, false, vec![], vec![]);
                 assert!(covered.picker_reading.is_some() && covered.reading.is_none());
                 assert!(bp.chat_emoticon_picker);
                 if mode < 4 {
@@ -3132,7 +3162,7 @@ mod tests {
                         (vec![Press::A], vec![])
                     }
                 };
-                let (closing, host_receipt) = step(&mut bp, &mut app, false, presses, events);
+                let (closing, host_receipt) = step(bp, app, false, presses, events);
                 assert_eq!(bp.page(), Page::Chat(target));
                 assert!(!bp.chat_emoticon_picker);
                 let returned = if mode < 2 || mode >= 4 {
@@ -3156,7 +3186,7 @@ mod tests {
                             // the next independently drawn frame can accept earlier rows.
                             let (live_area, ink) = live_body.unwrap();
                             if q <= 2.0 * WHEEL_POINTS + 1.0 || q >= live_total - live_area.height() - 1.0 {
-                                continue; // choose only an interior Q from the existing geometry matrix
+                                return false; // choose only an interior Q from the existing geometry matrix
                             }
                             wheel_q = Some(q);
                             events.extend([Event::PointerMoved(ink.center()), Event::MouseWheel {
@@ -3177,7 +3207,7 @@ mod tests {
                                 d.insert_temp(key, h);
                             });
                             let long = "competing earlier synthetic row ".repeat(18);
-                            arrive_earlier(&mut app, cursor, long);
+                            arrive_earlier(app, cursor, long);
                         }
                         if mode >= 10 {
                             let other = alternate.unwrap();
@@ -3204,7 +3234,7 @@ mod tests {
                             });
                         }
                     }
-                    let (next, host_receipt) = step(&mut bp, &mut app, false, vec![], events);
+                    let (next, host_receipt) = step(bp, app, false, vec![], events);
                     assert!(!host_receipt);
                     if mode == 6 || mode == 7 {
                         assert!(next.picker_reading.is_none() && !next.picker_read_hold && !next.picker_host_back_pending());
@@ -3235,8 +3265,8 @@ mod tests {
                                 h.remember_prepend(moved.anchors);
                                 data.insert_temp(key, h);
                             });
-                            arrive_earlier(&mut app, cursor, "wheel earlier synthetic row ".repeat(26));
-                            let (arrived, host) = step(&mut bp, &mut app, false, vec![], vec![]);
+                            arrive_earlier(app, cursor, "wheel earlier synthetic row ".repeat(26));
+                            let (arrived, host) = step(bp, app, false, vec![], vec![]);
                             assert!(!host && arrived.prepend.is_none() && arrived.picker_reading.is_none()
                                 && !arrived.picker_read_hold && !arrived.picker_host_back_pending());
                             let after = arrived.reading.expect("the following real frame painted the earlier page");
@@ -3246,13 +3276,12 @@ mod tests {
                             assert!(after.pos > moved.pos && (visible.inset - anchor.inset).abs() <= 1.0);
                             let (body, ink) = last_body.get().expect("live body after the prepend");
                             let clip = (ink.top() - body.top(), ink.bottom() - body.top());
-                            let rows = laid_reader_rows(&bp, &app.state, target, true).unwrap();
+                            let rows = laid_reader_rows(bp, &app.state, target, true).unwrap();
                             let stale = relocated_scroll(rows.iter().copied(), reading.anchors, clip)
                                 .expect("old P still independently locatable");
                             assert!((after.pos - stale).abs() > 25.0, "parked P replayed over the new reader");
                         }
-                        proved = true;
-                        break;
+                        return true;
                     }
                     next
                 } else {
@@ -3300,10 +3329,10 @@ mod tests {
                     // prepend witness, avoiding residual smooth-wheel packets.
                     assert!(bp.focus.exists(super::super::chat_history_id()));
                     bp.focus.current = Some(super::super::chat_history_id());
-                    step(&mut bp, &mut app, false,
+                    step(bp, app, false,
                         vec![Press::Move(super::super::super::Dir::Down)], vec![])
                 } else {
-                    step(&mut bp, &mut app, false, vec![], events)
+                    step(bp, app, false, vec![], events)
                 };
                 assert!(scrolled.picker_reading.is_none() && !scrolled.picker_read_hold);
                 assert!(bp.scroller(&scroll_key).target > new.pos);
@@ -3312,7 +3341,7 @@ mod tests {
                     // independent no-input frame certifies the moved reader.
                     // Replay an eligible newly arrived earlier page against
                     // this new anchor, not the consumed picker receipt.
-                    let (settled, _) = step(&mut bp, &mut app, false, vec![], vec![]);
+                    let (settled, _) = step(bp, app, false, vec![], vec![]);
                     let moved = settled.reading.expect("new independent scroll painted");
                     assert!(moved.pos > new.pos && !settled.picker_read_hold);
                     let cursor = if matches!(target, ChatTarget::Friend(_)) { (100, 0) } else { (100, 2) };
@@ -3323,23 +3352,21 @@ mod tests {
                         d.insert_temp(key, h);
                     });
                     let long = "new earlier synthetic row ".repeat(26);
-                    arrive_earlier(&mut app, cursor, long);
-                    let (arrived, _) = step(&mut bp, &mut app, false, vec![], vec![]);
+                    arrive_earlier(app, cursor, long);
+                    let (arrived, _) = step(bp, app, false, vec![], vec![]);
                     let retained = arrived.reading.expect("new prepend retained actual reader");
                     assert!(retained.pos > moved.pos && arrived.prepend.is_none() && !arrived.picker_read_hold);
                     let a = moved.anchors[0].unwrap();
                     let b = retained.anchors.iter().flatten().find(|b| b.row == a.row).unwrap();
                     assert!((a.inset - b.inset).abs() <= 1.0);
                 }
-                proved = true;
-                break;
-            }
+                true
+            }));
             assert!(open_parent_painted, "missing ordinary open-tray / visible-parent control: {target:?} mode {mode} scale {scale}");
             assert!(proved, "no actual short ordinary-picker-covered parent for {target:?} mode {mode} scale {scale}");
         }
         }
         }
-        println!("{DONE}");
     }
 
     #[test]
