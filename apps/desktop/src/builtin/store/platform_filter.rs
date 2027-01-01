@@ -170,13 +170,11 @@ impl PlatformCatalog {
         let mut seen = HashSet::new();
         let ids: Vec<_> = ids.filter(|id| *id != 0 && seen.insert(*id)).take(MAX_PLATFORM_CARDS).collect();
         if ids.is_empty() { return Ok(HashMap::new()); }
-        let mut evidence = HashMap::new();
-        for batch in ids.chunks(50) {
-            for (id, proof) in self.client.item_platform_evidence(batch).await? {
-                if seen.contains(&id) {
-                    evidence.insert(id, query_witness(proof.positive()));
-                }
-            }
+        let (evidence, incomplete) = collect_platform_lookup(&ids, self.selection, |batch|
+            self.client.item_platform_evidence(batch)
+        ).await?;
+        if let Some(error) = incomplete {
+            tracing::warn!("store platform hydration: {error}");
         }
         Ok(evidence)
     }
@@ -198,6 +196,43 @@ impl PlatformCatalog {
         retain_query_items(&mut items, self.selection);
         Ok((items, next))
     }
+}
+
+/// Independent batches can prove rows even when another batch failed. Never
+/// convert a failed read into an empty filtered list: require an affirmative
+/// witness for the current selection before returning a partial projection.
+async fn collect_platform_lookup<'a, E, Fetch, FetchResult>(
+    ids: &'a [AppId],
+    selection: PlatformSelection,
+    mut fetch: Fetch,
+) -> std::result::Result<(HashMap<AppId, u8>, Option<E>), E>
+where
+    Fetch: FnMut(&'a [AppId]) -> FetchResult,
+    FetchResult: std::future::Future<Output = std::result::Result<HashMap<AppId, PlatformEvidence>, E>>,
+{
+    let mut evidence = HashMap::new();
+    let mut first_error = None;
+    for batch in ids.chunks(50) {
+        match fetch(batch).await {
+            Ok(rows) => {
+                for id in batch {
+                    if let Some(proof) = rows.get(id) {
+                        evidence.insert(*id, query_witness(proof.positive()));
+                    }
+                }
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        if !evidence.values().any(|&proof| selection.accepts(proof)) {
+            return Err(error);
+        }
+        return Ok((evidence, Some(error)));
+    }
+    Ok((evidence, None))
 }
 
 pub(super) fn popup_source_zero(page: &SearchPage) -> bool {
@@ -388,6 +423,66 @@ mod tests {
         retain_items(&mut items, PlatformSelection::from_mask(0b101), &evidence);
         assert_eq!(items.iter().map(|row| row.app_id).collect::<Vec<_>>(), [5, 3, 2]);
         assert!(!items[0].windows && items[1].windows);
+    }
+
+    fn ready_platform_lookup<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        match future.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            std::task::Poll::Ready(ready) => ready,
+            std::task::Poll::Pending => panic!("synthetic platform evidence must be ready"),
+        }
+    }
+
+    #[test]
+    fn platform_lookup_keeps_confirmed_linux_from_either_successful_batch() {
+        use std::future::ready;
+        let ids: Vec<AppId> = (1..=51).collect();
+        let linux = PlatformSelection::from_mask(0b100);
+        let windows = PlatformEvidence { windows: Some(true), ..Default::default() };
+        let linux_proof = PlatformEvidence { linux: Some(true), ..Default::default() };
+        for match_id in [1, 51] {
+            let (proof, failure) = ready_platform_lookup(collect_platform_lookup(&ids, linux, |batch| {
+                ready(if batch.contains(&match_id) {
+                    // A row claimed by the wrong batch is not evidence even
+                    // if that ID also belongs to the overall lookup.
+                    let foreign = if match_id == 1 { 51 } else { 1 };
+                    Ok(HashMap::from([(match_id, linux_proof), (foreign, linux_proof),
+                        (2, windows), (3, PlatformEvidence::default())]))
+                } else {
+                    Err("other batch unavailable")
+                })
+            })).unwrap();
+            assert_eq!(failure, Some("other batch unavailable"));
+            let mut cards = vec![item(51), item(3), item(2), item(1)];
+            retain_items(&mut cards, linux, &proof);
+            assert_eq!(cards.iter().map(|row| row.app_id).collect::<Vec<_>>(), [match_id]);
+            assert!(!cards[0].windows);
+        }
+    }
+
+    #[test]
+    fn platform_lookup_failure_is_not_an_empty_or_compatibility_verdict() {
+        use std::future::ready;
+        let ids: Vec<AppId> = (1..=51).collect();
+        let linux = PlatformSelection::from_mask(0b100);
+        for selection in [linux, PlatformSelection::from_mask(0b010)] {
+            let filtered = ready_platform_lookup(collect_platform_lookup(&ids, selection, |batch| {
+                ready(if batch.contains(&1) {
+                    Ok(HashMap::from([
+                        (1, PlatformEvidence { windows: Some(true), ..Default::default() }),
+                        (2, PlatformEvidence { linux: Some(false), ..Default::default() }),
+                        (3, PlatformEvidence::default()),
+                    ]))
+                } else {
+                    Err("unresolved batch")
+                })
+            }));
+            assert_eq!(filtered, Err("unresolved batch"));
+        }
+        let (proof, failure) = ready_platform_lookup(collect_platform_lookup(&ids, linux, |_| {
+            ready(Ok::<_, &str>(HashMap::new()))
+        })).unwrap();
+        assert!(proof.is_empty() && failure.is_none());
     }
 
     #[test]
