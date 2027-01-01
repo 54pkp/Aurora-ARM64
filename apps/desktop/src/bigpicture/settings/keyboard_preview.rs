@@ -358,8 +358,11 @@ fn preview_chrome(
     let width = right - left;
     let board_bottom = close.top() - pad;
     let chrome = board_bottom - top;
-    let title_room = chrome * 0.20;
     let sample_room = chrome * 0.17;
+    // A growing visit-local sample may wrap, but cannot move the caps that just
+    // produced it. Reserve its full band; keep a usable board on short screens.
+    let board_room = card.height() * 0.41;
+    let title_room = (chrome * 0.20).min((chrome - sample_room - pad - board_room).max(0.0));
     let text = crate::bigpicture::steam_ui::settings_paint::text_scale_factor(
         crate::bigpicture::steam_ui::settings_paint::native_text_scale_pct(painter.ctx()));
     let title = super::dropdowns::fitted_option_label(painter, title,
@@ -369,14 +372,13 @@ fn preview_chrome(
     let desc_y = top + title.size().y.min(title_room) + pad * 0.5;
     painter.with_clip_rect(Rect::from_min_max(pos2(left, top), pos2(right, top + title_room)))
         .galley(pos2(left, top), title, Color32::WHITE);
-    let desc_h = label.size().y.min(sample_room);
     let desc_origin = pos2(left, desc_y);
-    let desc_clip = Rect::from_min_max(desc_origin, pos2(right, desc_y + desc_h));
+    let desc_clip = Rect::from_min_max(desc_origin, pos2(right, desc_y + sample_room));
     let sample_bounds = Rect::from_min_size(desc_origin, label.size())
         .intersect(desc_clip)
         .intersect(painter.clip_rect());
     painter.with_clip_rect(desc_clip).galley(desc_origin, label, Color32::LIGHT_GRAY);
-    let board = Rect::from_min_max(pos2(left, desc_y + desc_h + pad * 0.5), pos2(right, board_bottom));
+    let board = Rect::from_min_max(pos2(left, desc_clip.bottom() + pad * 0.5), pos2(right, board_bottom));
     PreviewChrome { board, close, sample_bounds }
 }
 
@@ -1487,6 +1489,65 @@ mod tests {
                     eprintln!("[preview-locale] actual-pinyin-return:verified");
                 });
             }
+        });
+    }
+
+    #[test]
+    fn w53_m43n_narrow_preview_keeps_real_caps_when_local_sample_wraps() {
+        use osk::ThemePreviewOp::*;
+        use OskInputLanguage::{EnUsQwerty, FrFrAzerty};
+
+        private_preview_fixture(|| {
+            PreviewHarness::with_open(i18n::Lang::English, EnUsQwerty, 1.0, |h| {
+                h.screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 600.0));
+                h.scale = 1.5;
+                h.density = Some(1.42);
+                h.auto_geometry = true;
+                h.bp.settings.accessibility_cfg.ui_text_scale_pct = 150;
+                h.bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty, FrFrAzerty];
+                notifications::publish_osk_prefs(&h.ctx, &h.bp.settings.osk_prefs);
+                let before = h.bp.settings.osk_prefs.clone();
+                h.settle();
+                h.confirm(Layout);
+                assert_eq!(h.paint().layout, FrFrAzerty);
+
+                // Hit the real AZERTY accent mapping; never alias it to a US
+                // modifier or alter the Unicode sequence in the local sample.
+                h.tap(Char('^'));
+                assert_eq!(h.sample(), "^");
+                let start = h.frame(vec![], None, None);
+                let short_sample = start.notices[2].expect("sample is painted");
+                let back = start.notices[1].expect("Back is painted");
+                let before_wrap = h.paint().hits.clone();
+                assert!(visible_position_label(&start.shapes, "^", h.hit(Char('^')).rect).is_some(),
+                    "AZERTY accent legend must remain visible on its own cap");
+                for (i, hit) in before_wrap.iter().enumerate() {
+                    assert!(before_wrap[i + 1..].iter().all(|next|
+                        !hit.rect.intersect(next.rect).is_positive()), "actionable cap interiors overlap");
+                }
+
+                h.tap(OpenEmoji);
+                h.tap(EmojiCategory(12));
+                let emoji = "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}";
+                h.tap(EmojiText(emoji));
+                h.frame(vec![], Some(Press::B), None);
+                h.settle();
+                assert_eq!(h.paint().layout, FrFrAzerty);
+                for _ in 0..24 {
+                    h.tap(Char('w'));
+                }
+                assert_eq!(h.sample(), format!("^{emoji}{}", "w".repeat(24)));
+                let long = h.frame(vec![], None, None);
+                let wrapped_sample = long.notices[2].expect("wrapped sample remains painted");
+                assert!(wrapped_sample.height() > short_sample.height());
+                assert_eq!(long.notices[1], Some(back));
+                assert_eq!(h.paint().hits, before_wrap, "wrapped sample must not move a cap or change its mapping");
+                assert!(before_wrap.iter().all(|hit| !back.intersects(hit.rect)
+                    && !wrapped_sample.intersects(hit.rect)));
+                h.confirm(Layout);
+                assert_eq!(h.paint().layout, EnUsQwerty);
+                h.assert_local_return(&before);
+            });
         });
     }
 
