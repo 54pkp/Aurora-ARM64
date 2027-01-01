@@ -940,6 +940,8 @@ const CONTROLLER_CALIBRATION_BACK: &str = "ctrl-back-calibration-test";
 struct ControllerCalibrationParent {
     // The hub and wizard never own input together. A guide can suspend a hub overview.
     return_hub: Option<ControllerHub>,
+    // Only the selected calibration surface owns this passive subscription.
+    stick_readback: Option<controller::SelectedStickReadback>,
     panel: ControllerPanel,
     row_index: Option<usize>,
     scroll: f32,

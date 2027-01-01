@@ -515,6 +515,10 @@ fn retain_selected_detail_visit(bp: &mut BigPicture, ctx: &egui::Context,
         return;
     }
     retire_device_pulse(ctx);
+    if let Some(reader) = bp.settings.controller_calibration_parent.as_mut().and_then(|p| p.stick_readback.take())
+        && bp.focus.current.is_some_and(|id| reader.painted.contains(&Some(id))) {
+        focus_device_detail(bp, CONTROLLER_CALIBRATION_BACK, Some(0));
+    }
     if selected {
         visit.lost = true;
         if let Some(device) = bp.settings.controller_calibration_parent.as_mut()
@@ -1557,6 +1561,224 @@ struct LocalCalibrationTarget {
     wake: u64,
 }
 
+// A row is backed by a publication, not a repaint of poll_controllers' cached
+// roster. The two sticks have independent validity epochs: moving a stick does
+// not disarm its row, but losing a side, a write grant or freshness does.
+const STICK_SAMPLE_AGE: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[derive(Default)]
+struct StickFeed {
+    at: Option<Instant>,
+    axes: [Option<[f32; 4]>; 2],
+    writable: bool,
+    epoch: [u64; 2],
+    lost: bool,
+}
+
+impl StickFeed {
+    fn fresh(&self, now: Instant) -> bool {
+        !self.lost && self.at.and_then(|at| now.checked_duration_since(at))
+            .is_some_and(|age| age < STICK_SAMPLE_AGE)
+    }
+
+    fn publish(&mut self, observed: Option<([Option<[f32; 4]>; 2], bool)>, now: Instant) {
+        if self.lost { return; }
+        let Some((axes, writable)) = observed else {
+            self.lost = true;
+            self.axes = [None; 2];
+            self.writable = false;
+            self.at = None;
+            return;
+        };
+        for i in 0..2 {
+            if !self.fresh(now) || self.axes[i].is_some() != axes[i].is_some()
+                || self.writable != writable
+            {
+                self.epoch[i] = self.epoch[i].wrapping_add(1);
+            }
+        }
+        self.at = Some(now);
+        self.axes = axes;
+        self.writable = writable;
+    }
+
+    fn allows(&self, side: usize, epoch: u64, now: Instant) -> bool {
+        self.fresh(now) && self.writable && self.axes[side].is_some() && self.epoch[side] == epoch
+    }
+
+    // Called only under the feed mutex for the final, non-I/O publication.
+    // A retired frame cannot authorize a write after the filesystem gate.
+    fn publish_if_current(&self, side: usize, epoch: u64, now: Instant,
+        wake_matches: bool, apply: &mut dyn FnMut() -> bool) -> bool {
+        wake_matches && self.allows(side, epoch, now) && apply()
+    }
+}
+
+pub(super) struct SelectedStickReadback {
+    visit: u64,
+    generation: u32,
+    wake: u64,
+    owner: DeviceDetailVisit,
+    painted: [Option<Id>; 2],
+    feed: std::sync::Arc<std::sync::Mutex<StickFeed>>,
+    _reader: Box<dyn Send + Sync>,
+}
+
+impl SelectedStickReadback {
+    fn attach(owner: &DeviceDetailVisit, pad: &client::DetectedController) -> Option<Self> {
+        if !owner.can_start_test(native_source_required()) || owner.source.fallback.is_some() {
+            return None;
+        }
+        let generation = client::ActionSetSummary::input_action_device_generation(&pad.id).filter(|g| *g != 0)?;
+        if native_source_required() && owner.source.generation != Some(generation) { return None; }
+        let wake = current_wake_epoch();
+        let observer = owner.clone();
+        let feed = std::sync::Arc::new(std::sync::Mutex::new(StickFeed::default()));
+        let sink = feed.clone();
+        let reader = client::DetectionSnapshot::observe_inputs(move |next| {
+            let current = observer.resolve_current(&next.controllers).filter(|p|
+                current_wake_epoch() == wake
+                    && client::ActionSetSummary::input_action_device_generation(&p.id) == Some(generation));
+            let observation = current.map(|p| {
+                // Read evidence can still belong to one exact endpoint while a
+                // second pad makes the persisted model-key setting ambiguous.
+                let target = unique_calibration_target(p, &next.controllers, wake, |_| Some(generation));
+                (pad_test::calibration_stick_axes(&p.live), target.is_some())
+            });
+            sink.lock().unwrap_or_else(|e| e.into_inner()).publish(observation, Instant::now());
+        });
+        Some(Self { visit: next_device_visit(), generation, wake, owner: owner.clone(),
+            feed, painted: [None; 2], _reader: Box::new(reader) })
+    }
+}
+
+fn selected_stick_scope(bp: &BigPicture, ctx: &Context, owner: &DeviceDetailVisit) -> bool {
+    bp.active && current_controller_panel(bp) == Some(ControllerPanel::Tests)
+        && bp.settings.controller_hub.is_none() && bp.settings.input_test.is_none()
+        && bp.settings.gap18_advanced_parent.is_none() && !settings_dropdown_open(bp)
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
+        && !bp.activate_product.is_open() && crate::bigpicture::handoff::focused(ctx)
+        && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
+        && !owner.lost && device_detail_visit(ctx).as_ref() == Some(owner)
+        && bp.settings.controller_calibration_parent.as_ref().and_then(|p| p.return_hub.as_ref())
+            .is_some_and(|hub| visit_matches_hub(hub, owner))
+}
+
+impl SettingsState {
+    /// This observation belongs to one visible settings visit, not the launcher.
+    pub(in crate::bigpicture) fn retire_selected_stick_readback(&mut self) {
+        if let Some(parent) = self.controller_calibration_parent.as_mut() {
+            parent.stick_readback = None;
+        }
+    }
+}
+
+pub(super) fn suspend_hidden_stick_readback(bp: &mut BigPicture, ctx: &Context) {
+    let Some(reader) = bp.settings.controller_calibration_parent.as_ref()
+        .and_then(|p| p.stick_readback.as_ref()) else { return; };
+    if selected_stick_scope(bp, ctx, &reader.owner) { return; }
+    let restore = bp.active && current_controller_panel(bp) == Some(ControllerPanel::Tests)
+        && bp.focus.current.is_some_and(|id| reader.painted.contains(&Some(id)));
+    bp.settings.retire_selected_stick_readback();
+    if restore { focus_device_detail(bp, CONTROLLER_CALIBRATION_BACK, Some(0)); }
+}
+
+fn selected_stick_grant(bp: &BigPicture, f: &Frame, ctx: &Context, visit: u64,
+    target: &LocalCalibrationTarget, side: usize, epoch: u64) -> bool {
+    let Some(reader) = bp.settings.controller_calibration_parent.as_ref().and_then(|p| p.stick_readback.as_ref()) else {
+        return false;
+    };
+    if f.app.exiting || reader.visit != visit || reader.owner.scope.is_none()
+        || reader.owner.scope != preference_scope(f) || reader.generation != target.generation
+        || reader.wake != target.wake || reader.wake != current_wake_epoch()
+        || !selected_stick_scope(bp, ctx, &reader.owner)
+    { return false; }
+    let live = client::poll_controllers();
+    let actual = reader.owner.resolve_current(&live.controllers).and_then(|pad| {
+        pad_test::calibration_stick_axes(&pad.live)[side]?;
+        unique_calibration_target(pad, &live.controllers, current_wake_epoch(),
+            client::ActionSetSummary::input_action_device_generation)
+    });
+    actual.as_ref() == Some(target) && reader.feed.lock().unwrap_or_else(|e| e.into_inner())
+        .allows(side, epoch, Instant::now())
+}
+
+fn step_selected_stick(before: &client::ControllerSettings, key: &str, side: usize,
+    shown: client::PadCalibration, override_before: Option<client::PadCalibration>,
+    delta: i32) -> Option<client::ControllerSettings> {
+    if !device_calibration_matches(before, key, shown, override_before) { return None; }
+    let mut cal = shown;
+    let value = match side { 0 => &mut cal.left_deadzone, 1 => &mut cal.right_deadzone, _ => return None };
+    let next_value = deadzone_step(*value, delta)?;
+    if next_value == *value { return None; }
+    *value = next_value;
+    let mut next = before.clone();
+    next.set_device_calibration(key.to_owned(), cal);
+    Some(next)
+}
+
+fn selected_stick_rows(reader: &mut SelectedStickReadback, target: Option<&LocalCalibrationTarget>,
+    cfg: &client::ControllerSettings, now: Instant) -> Vec<Row> {
+    let feed = reader.feed.lock().unwrap_or_else(|e| e.into_inner());
+    reader.painted = [None; 2];
+    let mut rows = Vec::with_capacity(2);
+    for (side, label) in [t!("Left stick deadzone"), t!("Right stick deadzone")].into_iter().enumerate() {
+        let Some([rx, ry, cx, cy]) = feed.axes[side].filter(|_| feed.fresh(now)) else {
+            rows.push(Row::Info { label: label.into(), value: t!("Input unavailable").into() });
+            continue;
+        };
+        let feedback = format!("{}: X {rx:+.2}  Y {ry:+.2}   {}: X {cx:+.2}  Y {cy:+.2}",
+            t!("Raw"), t!("Calibrated"));
+        let epoch = feed.epoch[side];
+        let Some(target) = target.filter(|t| reader.owner.scope.is_some()
+            && t.generation == reader.generation && t.wake == reader.wake && feed.allows(side, epoch, now)) else {
+            rows.push(Row::Info { label: label.into(), value: feedback });
+            continue;
+        };
+        let shown = cfg.calibration_for(&target.key);
+        let value = if side == 0 { shown.left_deadzone } else { shown.right_deadzone };
+        let Some(readback) = deadzone_readback(value) else {
+            rows.push(Row::Info { label: label.into(), value: feedback });
+            continue;
+        };
+        let override_before = cfg.device_calibrations.get(&target.key).copied();
+        let target = target.clone();
+        let visit = reader.visit;
+        let key = selected_stick_row_key(visit, side, epoch);
+        reader.painted[side] = Some(controller_calibration_row_id(&key));
+        rows.push(choice(key, label, &feedback, readback, value == 0., value == 0.5,
+            step_act(move |bp, f, ctx, delta| {
+                let before = client::controller_settings();
+                if !selected_stick_grant(bp, f, ctx, visit, &target, side, epoch) {
+                    ctx.request_repaint();
+                    return;
+                }
+                let Some(next) = step_selected_stick(&before, &target.key, side, shown, override_before, delta) else {
+                    ctx.request_repaint();
+                    return;
+                };
+                // The standard persistence path repeats the exact grant and
+                // compares the before-image. The sensor is never written here.
+                if crate::app::commit_controller_preferences_guarded(&before, next,
+                    || selected_stick_grant(bp, f, ctx, visit, &target, side, epoch),
+                    |apply| {
+                        bp.settings.controller_calibration_parent.as_ref().and_then(|p| p.stick_readback.as_ref())
+                            .is_some_and(|r| r.visit == visit && r.feed.lock().unwrap_or_else(|e| e.into_inner())
+                                .publish_if_current(side, epoch, Instant::now(), r.wake == current_wake_epoch(), apply))
+                    }).is_err()
+                {
+                    f.actions.push(Action::Toast(t!("Could not confirm saved calibration. Check the controller and try again.").into()));
+                }
+                ctx.request_repaint();
+            })));
+    }
+    rows
+}
+
+fn selected_stick_row_key(visit: u64, side: usize, epoch: u64) -> String {
+    format!("ctrl-live-stick-{visit}-{side}-{epoch}")
+}
+
 fn unique_calibration_target(
     pad: &client::DetectedController, pads: &[client::DetectedController], wake: u64,
     generation: impl FnOnce(&str) -> Option<u32>,
@@ -1939,14 +2161,17 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
             } else {
                 bp.settings.observe_controllers(bp.pads, ctx).0.clone()
             };
+            let mut owner = device_detail_visit(ctx);
+            let reader_retired = bp.settings.controller_calibration_parent.as_ref()
+                .and_then(|p| p.stick_readback.as_ref()).is_some_and(|r|
+                    owner.as_ref() != Some(&r.owner) || r.feed.lock().unwrap_or_else(|e| e.into_inner()).lost);
             let selected = bp.settings.controller_calibration_parent.as_mut()
                 .and_then(|parent| parent.return_hub.as_mut())
                 .and_then(|hub| hub.device.as_mut());
             if let Some(device) = selected {
-                let mut owner = device_detail_visit(ctx);
                 let native_reader_required = native_source_required();
                 let selected_pad = device.observe(&devices.controllers).map(|index| &devices.controllers[index]);
-                let observed = selected_pad.is_some_and(|pad| {
+                let observed = !reader_retired && selected_pad.is_some_and(|pad| {
                     owner.as_ref().map_or(!native_reader_required, |visit| {
                         visit.resolve_current(&devices.controllers).is_some_and(|resolved| std::ptr::eq(resolved, pad))
                     })
@@ -1993,8 +2218,30 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
                     };
                 }
                 keep_selected_calibration_focus(bp, &key, !tests.is_empty());
-                ctx.request_repaint_after(std::time::Duration::from_millis(250));
-                return calibration_rows_with_inputs(tests);
+                // This parent is the Settings editor. The separate input tester
+                // and the generic calibration/wizard routes stay unchanged.
+                let mut rows = calibration_rows_with_inputs(tests);
+                let editable_surface = owner.as_ref().is_some_and(|o|
+                    valid && selected_stick_scope(bp, ctx, o));
+                let parent = bp.settings.controller_calibration_parent.as_mut().expect("selected tests parent");
+                let prior_focus = parent.stick_readback.as_ref().map(|r| r.painted).unwrap_or_default();
+                if let (Some(owner), Some(pad)) = (owner.as_ref().filter(|_| editable_surface), selected_pad) {
+                    if parent.stick_readback.is_none() {
+                        parent.stick_readback = SelectedStickReadback::attach(owner, pad);
+                    }
+                    let target = unique_calibration_target(pad, &devices.controllers, current_wake_epoch(),
+                        client::ActionSetSummary::input_action_device_generation);
+                    if let Some(reader) = parent.stick_readback.as_mut().filter(|r| &r.owner == owner) {
+                        let at = rows.len().saturating_sub(1); // keep Refresh last
+                        rows.splice(at..at, selected_stick_rows(reader, target.as_ref(), &client::controller_settings(), Instant::now()));
+                    }
+                } else { parent.stick_readback = None; }
+                if bp.focus.current.is_some_and(|id| prior_focus.contains(&Some(id))
+                    && !rows.iter().any(|r| matches!(r, Row::Choice { key, .. } if controller_calibration_row_id(key) == id))) {
+                    focus_device_detail(bp, CONTROLLER_CALIBRATION_BACK, Some(0));
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return rows;
             }
             return controller_calibration_rows(bp, &devices);
         }
@@ -2124,7 +2371,7 @@ pub(super) fn open_controller_panel(bp: &mut BigPicture, panel: ControllerPanel)
     let row_index = bp.settings.last_row_index;
     let sc = bp.scroller("rows");
     let (scroll, scroll_target) = (sc.pos, sc.target);
-    bp.settings.controller_calibration_parent = Some(ControllerCalibrationParent { return_hub: None, panel, row_index, scroll, scroll_target });
+    bp.settings.controller_calibration_parent = Some(ControllerCalibrationParent { return_hub: None, stick_readback: None, panel, row_index, scroll, scroll_target });
     if matches!(panel, ControllerPanel::Calibration(_)) {
         bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
     }
@@ -2953,6 +3200,120 @@ mod ui_w06_settings_controller {
             current_controller_panel(&bp), bp.page_focus_epoch, current_wake_epoch(), ctx.viewport_id(),
         );
         assert!(!gyro_visit.admits(controller_wizard::TestOrigin::WizardGyro, after_back));
+    }
+
+    #[test]
+    fn m43b_stick_editor_rejects_unconfirmed_axes_expired_publication_and_old_grant() {
+        let mut live = client::LiveInput::default();
+        let mut feed = StickFeed::default();
+        let t0 = Instant::now();
+        assert_eq!(pad_test::calibration_stick_axes(&live), [None, None]);
+        live.pad_test.axes = [Some(true), Some(true), Some(true), Some(true), None, None];
+        live.raw_lx = 0.10; live.raw_ly = -0.30;
+        live.lx = 0.0; live.ly = -0.20;
+        live.raw_rx = 0.74; live.raw_ry = 0.20; live.rx = 0.60; live.ry = 0.05;
+        let axes = pad_test::calibration_stick_axes(&live);
+        assert_eq!(axes, [Some([0.10, -0.30, 0., -0.20]), Some([0.74, 0.20, 0.60, 0.05])]);
+        feed.publish(Some((axes, true)), t0);
+        let orig = feed.epoch;
+        assert!(feed.allows(0, orig[0], t0) && feed.allows(1, orig[1], t0));
+        live.ry = f32::NAN;
+        let missing = pad_test::calibration_stick_axes(&live);
+        assert_eq!(missing, [axes[0], None]);
+        feed.publish(Some((missing, true)), t0);
+        assert!(feed.allows(0, orig[0], t0));
+        assert!(!feed.allows(1, orig[1], t0));
+        feed.publish(Some((axes, true)), t0);
+        assert!(!feed.allows(1, orig[1], t0), "old control cannot spend a recovered side");
+        let t1 = t0 + STICK_SAMPLE_AGE;
+        assert!(!feed.allows(0, orig[0], t1));
+        feed.publish(Some((axes, false)), t1);
+        assert!(feed.fresh(t1) && feed.axes == axes, "exact pad may be observed when model-key writes are ambiguous");
+        assert!(!feed.publish_if_current(0, feed.epoch[0], t1, true, &mut || panic!("ambiguous")));
+        feed.publish(Some((axes, true)), t1);
+        assert!(!feed.publish_if_current(0, orig[0], t1, true, &mut || panic!("old visit")));
+        assert!(!feed.publish_if_current(0, feed.epoch[0], t1, false, &mut || panic!("wake")));
+        assert!(feed.publish_if_current(0, feed.epoch[0], t1, true, &mut || true));
+        feed.publish(None, t1);
+        feed.publish(Some((axes, true)), t1);
+        assert!(!feed.fresh(t1), "disconnect cannot rebind this visit to a same-name pad");
+    }
+
+    #[test]
+    fn m43b_selected_stick_step_only_changes_displayed_side_on_original_override() {
+        let mut cfg = client::ControllerSettings::default();
+        cfg.calibration.left_deadzone = 0.13;
+        cfg.calibration.right_deadzone = 0.41;
+        let mut peer = cfg.calibration;
+        peer.rumble_enabled = !peer.rumble_enabled;
+        cfg.set_device_calibration("other", peer);
+        let first = step_selected_stick(&cfg, "selected", 1, cfg.calibration_for("selected"), None, -1).unwrap();
+        assert_eq!(first.calibration, cfg.calibration);
+        assert_eq!(first.calibration_for("other"), peer);
+        let mut expected = cfg.calibration; expected.right_deadzone = 0.40;
+        assert_eq!(first.calibration_for("selected"), expected);
+        assert!(step_selected_stick(&first, "selected", 0, cfg.calibration, None, 1).is_none());
+        let both = step_selected_stick(&first, "selected", 0, expected, Some(expected), 1).unwrap();
+        expected.left_deadzone = 0.15;
+        assert_eq!(both.calibration_for("selected"), expected);
+        assert_eq!(both.calibration, cfg.calibration);
+        assert_eq!(both.calibration_for("other"), peer);
+        assert!(step_selected_stick(&both, "selected", 1, expected, None, 1).is_none());
+    }
+
+    #[test]
+    fn m43b_selected_calibration_rows_keep_read_only_test_separate_and_restore_parent() {
+        let ctx = egui::Context::default();
+        let mut bp = fixture_page();
+        bp.active = true;
+        let mut pad = fixture_pad("present");
+        pad.vendor_id = 1; pad.product_id = 2;
+        let roster = client::DetectionSnapshot { controllers: vec![pad.clone()], ..Default::default() };
+        let (_, v) = detail_test_fixture(&mut bp, &ctx, &roster, &pad, Some(10));
+        let mut owner = v.owner;
+        owner.scope = Some(pad_details::DevicePreferenceScope { owner: 11, epoch: 2 });
+        ctx.data_mut(|d| d.insert_temp(device_detail_visit_id(), owner.clone()));
+        bp.settings.controller_cache = Some((Instant::now(), roster.clone()));
+        assert!(!selected_stick_scope(&bp, &ctx, &owner), "Details Quick Test is not the selected calibration parent");
+        assert!(open_device_calibration(&mut bp));
+        assert!(selected_stick_scope(&bp, &ctx, &owner));
+        let now = Instant::now();
+        let mut feed = StickFeed::default();
+        feed.publish(Some(([Some([0., 0., 0., 0.]), Some([0.5, 0.2, 0.4, 0.1])], true)), now);
+        let mut reader = SelectedStickReadback { visit: 15, generation: 10, wake: 3, owner: owner.clone(),
+            painted: [None; 2], feed: std::sync::Arc::new(std::sync::Mutex::new(feed)), _reader: Box::new(()) };
+        let target = unique_calibration_target(&pad, &roster.controllers, 3, |_| Some(10)).unwrap();
+        let cfg = client::ControllerSettings::default();
+        let rows = selected_stick_rows(&mut reader, Some(&target), &cfg, now);
+        let [Row::Choice { key: l, note: ln, .. }, Row::Choice { key: r, note: rn, .. }] = rows.as_slice()
+            else { panic!("both proven sides should be adjustable") };
+        assert_ne!(l, r); assert_ne!(ln, rn);
+        assert_eq!(reader.painted, [Some(controller_calibration_row_id(l)), Some(controller_calibration_row_id(r))]);
+        assert!(selected_stick_rows(&mut reader, None, &cfg, now).iter().all(|r| matches!(r, Row::Info { .. })));
+        reader.owner.scope = None;
+        assert!(selected_stick_rows(&mut reader, Some(&target), &cfg, now).iter().all(|r| matches!(r, Row::Info { .. })));
+        reader.owner = owner.clone();
+        let weak = std::sync::Arc::downgrade(&reader.feed);
+        bp.settings.controller_calibration_parent.as_mut().unwrap().stick_readback = Some(reader);
+        assert!(close_controller_calibration(&mut bp));
+        assert!(weak.upgrade().is_none(), "parent exit drops its subscription and sample");
+        assert!(!selected_stick_scope(&bp, &ctx, &owner));
+        apply_controller_calibration_transition(&mut bp);
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id(&owner.endpoint.card_key())));
+
+        // Reopening creates a new visit. Cross-page navigation must drop even
+        // if the Settings parent never has a chance to paint another frame.
+        let (_, reopened) = detail_test_fixture(&mut bp, &ctx, &roster, &pad, Some(10));
+        assert_ne!(reopened.owner.nonce, owner.nonce);
+        assert!(open_device_calibration(&mut bp));
+        let feed = std::sync::Arc::new(std::sync::Mutex::new(StickFeed::default()));
+        let weak = std::sync::Arc::downgrade(&feed);
+        bp.settings.controller_calibration_parent.as_mut().unwrap().stick_readback = Some(
+            SelectedStickReadback { visit: 16, generation: 10, wake: 3, owner: reopened.owner,
+                painted: [None; 2], feed, _reader: Box::new(()) });
+        bp.open(Page::Tab(crate::bigpicture::Tab::Home), 1.0);
+        assert!(!matches!(bp.page(), Page::Settings));
+        assert!(weak.upgrade().is_none(), "no subscription follows a different page");
     }
 
     #[test]
