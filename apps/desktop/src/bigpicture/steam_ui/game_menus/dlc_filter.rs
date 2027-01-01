@@ -109,6 +109,7 @@ pub(super) struct ProjectionCache {
     prepared: Vec<PreparedRow>,
     projection_key: Option<(CorpusKey, (usize, u64), Sort, String)>,
     indices: Arc<[usize]>,
+    presented_rows: u64,
     #[cfg(test)]
     rebuilds: u64,
     #[cfg(test)]
@@ -154,6 +155,14 @@ impl ProjectionCache {
             return Arc::clone(&self.indices);
         }
         let indices = project_prepared(&self.prepared, bytes, query, sort);
+        // Keep the row action witness bound to what was painted, not only
+        // to numeric offsets into a corpus that can be replaced in place.
+        let mut presented = DefaultHasher::new();
+        indices.len().hash(&mut presented);
+        for &index in &indices {
+            rows[index].hash(&mut presented);
+        }
+        self.presented_rows = presented.finish();
         let shared: Arc<[usize]> = Arc::from(indices);
         self.indices = Arc::clone(&shared);
         self.projection_key = Some((corpus_key, bytes_key, sort, query.to_owned()));
@@ -162,6 +171,10 @@ impl ProjectionCache {
             self.rebuilds = self.rebuilds.saturating_add(1);
         }
         shared
+    }
+
+    pub(super) fn presented_rows(&self) -> u64 {
+        self.presented_rows
     }
 
     #[cfg(test)]
@@ -211,6 +224,42 @@ mod tests {
         assert_eq!(status(true,0,0),Status::Empty);
         assert_eq!(status(true,4,0),Status::NoMatch);
         assert_eq!(status(true,4,1),Status::Available);
+    }
+
+    #[test]
+    fn w53_m43f_dlc_presentation_distinguishes_same_indices() {
+        let mut rows = vec![
+            (11, "Hidden".into()),
+            (12, "\u{6269}\u{5c55}\u{4e00}".repeat(18)),
+            (13, "\u{6269}\u{5c55}\u{4e8c}".repeat(18)),
+        ];
+        let query = "\u{6269}\u{5c55}";
+        let mut cache = ProjectionCache::default();
+        let original = cache.project(&rows, &[], query, Sort::NameAsc);
+        let witness = cache.presented_rows();
+        assert_eq!(original.len(), 2);
+
+        // An in-place replacement keeps all offsets and geometry plausible.
+        // The visible actions must nevertheless require fresh proof.
+        rows[2].0 = 14;
+        let replaced = cache.project(&rows, &[], query, Sort::NameAsc);
+        assert_eq!(original, replaced);
+        assert_ne!(witness, cache.presented_rows());
+
+        let replacement_witness = cache.presented_rows();
+        rows[0].1 = "Still hidden".into();
+        let unchanged = cache.project(&rows, &[], query, Sort::NameAsc);
+        assert_eq!(unchanged, replaced);
+        assert_eq!(replacement_witness, cache.presented_rows());
+
+        rows[2].1.push_str(" renamed");
+        assert_eq!(cache.project(&rows, &[], query, Sort::NameAsc), replaced);
+        assert_ne!(replacement_witness, cache.presented_rows());
+
+        let no_match = cache.project(&rows, &[], "unmatched", Sort::NameAsc);
+        assert_eq!(restore_anchor(Some(12), &rows, &no_match), None);
+        let cleared = cache.project(&rows, &[], "", Sort::NameAsc);
+        assert_eq!(restore_anchor(Some(12), &rows, &cleared), Some(12));
     }
 
     #[test]
