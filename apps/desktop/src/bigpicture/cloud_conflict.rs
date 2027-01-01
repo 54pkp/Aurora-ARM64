@@ -981,6 +981,7 @@ pub(crate) struct ReviewSession {
     continue_focused: bool,
     pending_source: Option<ConflictAction>,
     source_revision: u64,
+    pointer_held: bool,
     held_copy: Option<client::CloudReportSource>,
     manual_copy: Option<(client::CloudReportSource, u64, Option<u64>)>,
     manual_retry: Option<(u64, std::time::Instant)>,
@@ -1025,6 +1026,7 @@ impl ReviewSession {
             continue_focused: false,
             pending_source: None,
             source_revision: 0,
+            pointer_held: false,
             held_copy: None,
             manual_copy: None,
             manual_retry: None,
@@ -1429,6 +1431,19 @@ impl ReviewSession {
             if renewed { self.manual_retry_unsent = false; }
             self.replace_presented_report(report.clone(), frame);
         }
+    }
+
+    // egui can synthesize clicked() from the compatibility PointerUp even
+    // when the native contact was cancelled. Rotate before registering hits:
+    // an up delivered on a later frame must not find its old control either.
+    fn observe_pointer_projection(&mut self, events: &[egui::Event]) -> bool {
+        let projection = super::input::primary_projection(events, self.pointer_held);
+        self.pointer_held = projection.held_after;
+        if projection.retired.is_some() {
+            self.source_revision = self.source_revision.wrapping_add(1);
+            return false;
+        }
+        true
     }
 
     fn pointer_control_id(&self, presentation: Id, control: ReviewControl, rect: Rect) -> Id {
@@ -2901,6 +2916,7 @@ pub(crate) fn show(
 
     let Some(session) = bp.cloud_conflict.session.as_mut() else { return };
     let now = std::time::Instant::now();
+    let pointer_allowed = input_pass && ui.input(|i| session.observe_pointer_projection(&i.raw.events));
     session.observe_presentation(frame, input_visible);
     if input_visible && input_pass {
         session.observe_held_cancel_timeout(&f.app.state, now, frame);
@@ -3302,7 +3318,7 @@ pub(crate) fn show(
         } else {
             meta.paint(p, t, s, steam_skin, rect, icon, accent);
         }
-        if ready && visible {
+        if ready && visible && pointer_allowed {
             let response = ui.interact(rect, session.pointer_control_id(control_identity, control, rect), Sense::click());
             if pointer_focus && response.hovered() {
                 session.focus_control_pointer(control, armed);
@@ -3354,7 +3370,7 @@ pub(crate) fn show(
         let enabled = painted.contains(control);
         let rect = button.local.translate(footer_offset);
         if !review_fully_visible(rect, footer_clip) { continue; }
-        let response = (ready && enabled).then(|| {
+        let response = (ready && enabled && pointer_allowed).then(|| {
             ui.interact(rect, session.pointer_control_id(control_identity, control, rect), Sense::click())
         });
         let hovered = response.as_ref().is_some_and(|response| response.hovered());
@@ -8666,6 +8682,68 @@ mod tests {
         });
     }
 
+
+    #[test]
+    fn m43f_cloud_cancelled_touch_cannot_spend_a_reviewed_source() {
+        use ConflictAction::{KeepLocalUpload, UseCloudWithBackup};
+        use egui::{Event, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        use ReviewControl::{Action, Continue};
+
+        for source in [KeepLocalUpload, UseCloudWithBackup] {
+            for late_up in [false, true] {
+                let report = sample_report(true);
+                let mut s = ReviewSession::open(7, report.app_id, PathBuf::from("fixture/copy"),
+                    report.clone(), None, DriveLocation::Internal, 10);
+                assert_eq!(s.click_control(Action(source), 11), None);
+                assert_eq!(s.selected_source(), Some(source));
+                s.set_focus(Continue);
+
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+                let rect = Rect::from_center_size(screen.center(), vec2(140.0, 48.0));
+                let p = rect.center();
+                let edge = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE };
+                let touch = |phase| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(2),
+                    phase, pos: p, force: None };
+                let mut requests = Vec::new();
+                let mut pass = |s: &mut ReviewSession, n: u64, events: Vec<Event>| {
+                    let mut chosen = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                        time: Some(n as f64 / 60.0), focused: true, events, ..Default::default()
+                    }, |ui| {
+                        let allowed = ui.input(|i| s.observe_pointer_projection(&i.raw.events));
+                        let id = s.pointer_control_id(Id::new("m43f-cloud-continue"), Continue, rect);
+                        let click = (allowed && s.control_enabled(Continue)
+                            && ui.interact(rect, id, Sense::click()).clicked()).then_some(Continue);
+                        chosen = apply_review_pointer(s, None, false, click, n);
+                    });
+                    textures.finish(&mut out);
+                    if let Some(action) = chosen.filter(|&a| s.admits_dispatch(a, 7, true, Some(&report))) {
+                        requests.push(action);
+                    }
+                    chosen
+                };
+                assert_eq!(pass(&mut s, 12, vec![Event::PointerMoved(p)]), None);
+                assert_eq!(pass(&mut s, 13, vec![touch(TouchPhase::Start), edge(true)]), None);
+                let mut abort = vec![touch(TouchPhase::Cancel)];
+                if !late_up { abort.extend([edge(false), Event::PointerGone]); }
+                assert_eq!(pass(&mut s, 14, abort), None, "cancel is not a release");
+                if late_up {
+                    assert_eq!(pass(&mut s, 15, vec![edge(false), Event::PointerGone]), None,
+                        "late compatible up still belongs to the cancelled contact");
+                }
+                assert_eq!(s.selected_source(), Some(source), "a lost touch is not modal Back");
+                assert_eq!(pass(&mut s, 16, vec![Event::PointerMoved(p)]), None);
+                assert_eq!(pass(&mut s, 17, vec![touch(TouchPhase::Start), edge(true)]), None);
+                assert_eq!(pass(&mut s, 18, vec![touch(TouchPhase::End), edge(false), Event::PointerGone]),
+                    Some(source), "an independent fresh tap still confirms the reviewed source");
+                assert_eq!(pass(&mut s, 19, vec![]), None);
+                assert_eq!(requests, [source]);
+            }
+        }
+    }
 
     #[test]
     fn w53_m42d_projected_sources_require_new_consent_after_version_or_capacity_change() {
