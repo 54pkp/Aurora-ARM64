@@ -365,4 +365,109 @@ mod tests {
             textures.finish(&mut output);
         }
     }
+
+    #[test]
+    fn m44d_mixed_clusters_keep_reverse_selection_and_ime_at_painted_scroll_column() {
+        use crate::bigpicture::osk::{
+            library_launcher_caret_at, paint_single_line_selection, single_line_ime_cursor_rect,
+        };
+        let ctx = egui::Context::default();
+        // Embedded project faces only: no host font discovery in this test.
+        let mut fonts = egui::FontDefinitions::default();
+        for (name, bytes) in [
+            ("m44d-geist", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Geist-Bold.ttf")).as_slice()),
+            ("m44d-inter", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Bold.ttf")).as_slice()),
+        ] {
+            fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_static(bytes)));
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, name.into());
+        }
+        ctx.set_fonts(fonts);
+        let theme = ui::Theme::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let prefix = "long synthetic editing draft ".repeat(12);
+        let units = [
+            "e\u{301}", "\u{1f1fa}\u{1f1f8}", "\u{1f1e8}\u{1f1f3}",
+            "\u{2764}\u{fe0f}", "\u{1f469}\u{200d}\u{1f680}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}",
+        ];
+        let text = format!("{prefix}{}Z", units.concat());
+        let mut start = prefix.chars().count();
+        let mut spans = Vec::new();
+        for unit in units {
+            let end = start + unit.chars().count();
+            spans.push((start, end));
+            start = end;
+        }
+        for &(start, end) in &spans {
+            assert_eq!(osk_cluster(&text, start, false), Some((start, end)));
+            assert_eq!(osk_cluster(&text, end, true), Some((start, end)));
+            for inside in start + 1..end {
+                assert_eq!(osk_snap_caret(&text, inside), end);
+                assert_eq!(launcher_selection_bounds(&text, inside..start), Some(start..end));
+            }
+        }
+        for (scale, dpr) in [(1.0_f32, 1.0), (1.5, 1.5)] {
+            ctx.set_pixels_per_point(dpr);
+            let inner = egui::Rect::from_min_size(
+                egui::pos2(36.0, 44.0), egui::vec2(210.0, 40.0) * scale);
+            let narrow = egui::Rect::from_min_max(
+                egui::pos2(inner.left() + 185.0 * scale, inner.top() + 2.0), inner.max);
+            let font = egui::FontId::proportional(18.0 * scale);
+            for &(start, end) in &spans {
+                for (anchor, caret) in [(start, end), (end, start)] {
+                    for visible in [inner, narrow, inner] {
+                        let mut measured = None;
+                        let mut output = ctx.run_ui(egui::RawInput::default(), |panel| {
+                            let p = panel.painter().with_clip_rect(visible);
+                            let ime = single_line_ime_cursor_rect(
+                                &p, inner, &text, font.clone(), theme.text, caret);
+                            let picked = library_launcher_caret_at(
+                                &p, inner, &text, font.clone(), theme.text, caret, ime.center());
+                            paint_single_line_selection(&p, inner, &text, "", font.clone(),
+                                &theme, 0.0, true, caret, Some(anchor..caret));
+                            measured = Some((ime, picked));
+                        });
+                        textures.finish(&mut output);
+                        let (ime, picked) = measured.expect("real OSK frame");
+                        let drawn = output.shapes.iter().find_map(|clipped| {
+                            if clipped.clip_rect == visible {
+                                if let egui::Shape::Text(shape) = &clipped.shape {
+                                    if shape.galley.job.text == text { return Some(shape); }
+                                }
+                            }
+                            None
+                        }).expect("actual clipped draft TextShape");
+                        assert!(drawn.pos.x < inner.left(), "fixture must horizontally scroll");
+                        let x = |i| drawn.pos.x + drawn.galley.pos_from_cursor(
+                            egui::text::CCursor::new(i)).min.x;
+                        assert!(visible.contains_rect(ime));
+                        assert!((ime.center().x - x(caret)).abs() < 0.01);
+                        assert_eq!(picked, caret, "IME column must invert to the same painted cluster stop");
+                        assert!(output.shapes.iter().any(|clipped| clipped.clip_rect == visible &&
+                            matches!(&clipped.shape, egui::Shape::LineSegment { points, stroke }
+                                if stroke.width == 2.5 && points.iter().all(|point| (point.x - x(caret)).abs() < 0.01))));
+                        assert!(output.shapes.iter().any(|clipped| clipped.clip_rect == visible &&
+                            matches!(&clipped.shape, egui::Shape::Rect(rect)
+                                if rect.fill == theme.accent.gamma_multiply(0.35)
+                                && (rect.rect.left() - x(start)).abs() < 0.01
+                                && (rect.rect.right() - x(end)).abs() < 0.01)));
+                        let cursor = ActivityCursor::capture(&text, picked, Some(anchor), false);
+                        assert!(cursor.current(&text));
+                        assert_eq!((cursor.caret, cursor.anchor), (caret, Some(anchor)));
+                        assert!(!cursor.current(&format!("{text}!")));
+                        for step in 0..=16 {
+                            let at = egui::pos2(x(start) + (x(end) - x(start)) * step as f32 / 16.0,
+                                visible.center().y);
+                            if visible.contains(at) {
+                                let stop = launcher_caret_from_paint(
+                                    &text, &drawn.galley, drawn.pos, at);
+                                assert!([start, end].contains(&stop), "visible pointer split cluster");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 }
