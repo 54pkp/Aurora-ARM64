@@ -327,6 +327,38 @@ mod tests {
             assert_eq!(symbols(lang), &SYMBOLS);
         }
     }
+
+    #[test]
+    fn w53_m42b_direct_case_and_symbol_coordinates_preserve_exact_scalars() {
+        for (lang, row, col, faces) in [
+            (FrFrAzerty, 0, 2, ['é', '2', 'É', '2']),
+            (FrFrAzerty, 1, 11, ['$', '£', '$', '£']),
+            (DeDeQwertz, 0, 11, ['ß', '?', 'ẞ', '?']),
+            (EsEsQwerty, 0, 0, ['º', 'ª', 'º', 'ª']),
+            (DaDkQwerty, 0, 4, ['4', '¤', '4', '¤']),
+        ] {
+            for ((shift, caps), face) in [(false, false), (true, false), (false, true), (true, true)]
+                .into_iter()
+                .zip(faces)
+            {
+                assert_eq!(matrix(lang).unwrap().compact_rows(shift, caps)[row].chars().nth(col),
+                    Some(face), "{lang:?} at {row}:{col}, shift={shift}, caps={caps}");
+            }
+        }
+        for (lang, flat, face) in [
+            (ElGr, 20, '\u{037e}'),
+            (ElGr, 21, '\u{0387}'),
+            (UkUa, 16, '\u{02bc}'),
+            (UkUa, 17, '\u{2019}'),
+            (UkUa, 18, '₴'),
+            (DaDkQwerty, 19, '$'),
+            (FrFrAzerty, 19, '#'),
+        ] {
+            assert_eq!(symbols(lang)[flat / 8][flat % 8], face);
+            assert_eq!(compact_symbols(lang)[flat / 6].chars().nth(flat % 6), Some(face));
+        }
+    }
+
 }
 
 impl Matrix {
@@ -340,5 +372,146 @@ impl Matrix {
             self.row2.iter().map(|&(lo, hi)| face(lo, hi)).collect(),
             self.row3.iter().map(|&(lo, hi)| face(lo, hi)).collect(),
         ]
+    }
+}
+
+#[cfg(test)]
+mod compact_runtime_tests {
+    use super::super::{Key, OskInputLanguage::*, OskPreferences, OskState, Theme, draw_desktop};
+    use egui::{Context, Event, Id, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
+
+    struct Compact {
+        ctx: Context,
+        state: OskState,
+        screen: Rect,
+        time: f64,
+    }
+
+    impl Compact {
+        fn frame(&mut self, events: Vec<Event>) -> (Option<Key>, Vec<egui::epaint::ClippedShape>) {
+            self.time += 0.05;
+            let mut key = None;
+            let mut out = self.ctx.run_ui(RawInput {
+                screen_rect: Some(self.screen),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            }, |ui| key = draw_desktop(ui, &mut self.state, &Theme::default(), "Done"));
+            crate::test_textures::finish_frame(&self.ctx, &mut out);
+            (key, out.shapes)
+        }
+
+        fn click(&mut self, id: Id) -> Option<Key> {
+            let rect = self.ctx.read_response(id).unwrap().rect;
+            assert!(rect.is_positive() && self.screen.contains_rect(rect));
+            let pos = rect.center();
+            let edge = |pressed| vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            assert_eq!(self.frame(edge(true)).0, None);
+            let key = self.frame(edge(false)).0;
+            assert_eq!(self.frame(vec![]).0, None, "no replay on next frame");
+            key
+        }
+
+        fn control(&mut self, index: usize) {
+            assert_eq!(self.click(Id::unique(("desk-osk-special", index))), None);
+        }
+
+        fn scalar(&mut self, row: usize, col: usize, expected: char) {
+            let (key, shapes) = self.frame(vec![]);
+            assert_eq!(key, None);
+            let id = self.state.compact_cap_id(row, col);
+            let hit = self.ctx.read_response(id).unwrap().rect;
+            let expected_text = expected.to_string();
+            assert!(shapes.iter().any(|shape| {
+                let Shape::Text(text) = &shape.shape else { return false };
+                let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                text.galley.job.text == expected_text && !text.galley.elided
+                    && ink.is_positive() && ink.is_finite() && hit.contains_rect(ink)
+                    && shape.clip_rect.contains_rect(ink)
+            }), "U+{:04X} must paint inside the current cap", expected as u32);
+            assert_eq!(self.click(id), Some(Key::Char(expected)));
+        }
+    }
+
+    #[test]
+    fn w53_m42b_compact_symbols_reentry_switches_exact_locale_face_and_output() {
+        for width in [480.0, 720.0] {
+            let ctx = Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let default_stack = fonts.families[&egui::FontFamily::Proportional].clone();
+            for (name, bytes) in [
+                ("semibold", &include_bytes!("../../../../../crates/ui/assets/fonts/Inter-SemiBold.ttf")[..]),
+                ("medium", &include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Medium.ttf")[..]),
+            ] {
+                let mut stack = default_stack.clone();
+                stack.insert(0, name.into());
+                fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_static(bytes)));
+                fonts.families.insert(egui::FontFamily::Name(name.into()), stack);
+            }
+            ctx.set_fonts(fonts);
+            let mut state = OskState::default();
+            state.apply_preferences(OskPreferences {
+                enabled_languages: vec![ElGr, UkUa, DaDkQwerty, FrFrAzerty],
+                current_layout: Some(ElGr),
+                ..Default::default()
+            });
+            state.nav_sounds = false;
+            let mut compact = Compact {
+                ctx, state, screen: Rect::from_min_size(Pos2::ZERO, vec2(width, 260.0)), time: 1.0,
+            };
+            assert_eq!(compact.frame(vec![]).0, None);
+            assert_eq!(compact.frame(vec![]).0, None);
+            assert_eq!(compact.state.current_language(), ElGr);
+            compact.control(1); // Symbols
+            compact.scalar(3, 2, '\u{037e}');
+            compact.scalar(3, 3, '\u{0387}');
+            compact.control(1); // ABC
+            assert!(!compact.state.symbols);
+            compact.control(1); // Re-enter the same symbol layer.
+            compact.scalar(3, 2, '\u{037e}');
+
+            compact.control(2); // Real Globe closes Symbols and cycles layout.
+            assert_eq!(compact.state.current_language(), UkUa);
+            assert!(!compact.state.symbols);
+            compact.control(1);
+            compact.scalar(2, 4, '\u{02bc}');
+            compact.scalar(2, 5, '\u{2019}');
+            compact.scalar(3, 0, '₴');
+
+            compact.control(2);
+            assert_eq!(compact.state.current_language(), DaDkQwerty);
+            assert!(!compact.state.symbols);
+            compact.control(0); // Shift
+            compact.scalar(0, 4, '¤');
+            compact.control(1);
+            compact.scalar(3, 1, '$');
+
+            compact.control(2);
+            assert_eq!(compact.state.current_language(), FrFrAzerty);
+            assert!(!compact.state.symbols && !compact.state.shift);
+            compact.scalar(0, 2, 'é');
+            // Retained Caps is possible after the other surface set it.
+            compact.state.caps = true;
+            compact.scalar(0, 2, 'É');
+            compact.control(0);
+            compact.scalar(0, 2, '2');
+            compact.scalar(1, 11, '£');
+            compact.control(1);
+            compact.scalar(3, 1, '#');
+
+            compact.control(2);
+            assert_eq!(compact.state.current_language(), ElGr);
+            assert!(!compact.state.symbols && !compact.state.shift);
+            compact.control(1);
+            compact.scalar(3, 3, '\u{0387}');
+        }
     }
 }
