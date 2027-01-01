@@ -1893,6 +1893,27 @@ fn gear_full_rect(rect: Rect, clip: Rect) -> bool {
     primitives::rect_is_finite(rect) && primitives::rect_is_finite(clip)
         && rect.is_positive() && clip.is_positive() && clip.contains_rect(rect)
 }
+/// A real Manage→Root return may paint passive current-parent geometry
+/// even though its whole input batch is retired. This never authorizes
+/// an action/contact on that frame, nor another child or later frame.
+fn gear_passive_manage_return(
+    from_manage: bool, root: bool, back_frame: Option<u64>, frame: u64,
+    live_surface: bool, opaque: bool,
+) -> bool {
+    from_manage && root && back_frame == Some(frame) && live_surface && opaque
+}
+
+fn gear_row_witness_eligible(
+    pointer_eligible: bool, passive_return: bool, enabled: bool,
+    stationary: bool, drag_blocked: bool, retained: bool, fully_visible: bool,
+) -> bool {
+    // Inactive return's drawer gesture reports old-contact drainage as
+    // blocked even though its scroll cannot move. That is not a reason to
+    // erase current passive geometry; active input still needs !blocked.
+    ((pointer_eligible && !drag_blocked) || (passive_return && enabled))
+        && stationary && retained && fully_visible
+}
+
 fn gear_guarded_row(view: GearMenuView, row: &GearMenuRowSpec) -> bool {
     row.host_intent.is_some() || view == GearMenuView::Manage
         || (view == GearMenuView::Root && matches!(row.key, "favorite" | "manage" | "play_ready"))
@@ -1961,6 +1982,7 @@ pub(crate) struct GameGearMenuState {
     pending_press: bool,
     submenu_back_pending: bool,
     submenu_back_frame: Option<u64>,
+    submenu_back_from_manage: bool,
     retired_manage_opener_frame: Option<u64>,
     root_return_focus: Option<Id>,
     root_return_scroll: Scroller,
@@ -2054,6 +2076,7 @@ impl GameGearMenuState {
             pending_press: false,
             submenu_back_pending: false,
             submenu_back_frame: None,
+            submenu_back_from_manage: false,
             retired_manage_opener_frame: None,
             root_return_focus: None,
             root_return_scroll: Scroller::default(),
@@ -2090,6 +2113,7 @@ impl GameGearMenuState {
         self.retire_account_privacy();
         self.visit = self.visit.wrapping_add(1);
         self.input_guard = GearInputGuard::default();
+        self.submenu_back_from_manage = false;
         self.accepted_confirm = false;
         self.scroll.cancel_drawer_gesture();
         self.pending_press = false;
@@ -2141,7 +2165,9 @@ impl GameGearMenuState {
     }
 
     fn pop_submenu(&mut self) {
+        let from_manage = self.view == GearMenuView::Manage;
         self.retire_input();
+        self.submenu_back_from_manage = from_manage;
         self.submenu_back_pending = true;
         self.view = GearMenuView::Root;
         self.focus = Focus::default();
@@ -3262,9 +3288,13 @@ pub(crate) fn draw_gear_menu(
     let fresh_frame = state.input_guard.begin(frame);
     let local_pointer = matches!(view, GearMenuView::Root | GearMenuView::Manage);
     let layer = ui.layer_id();
-    let pointer_eligible = ui.is_enabled() && ui.is_visible()
+    let live_surface = ui.is_enabled() && ui.is_visible()
         && ui.memory(|m| m.allows_interaction(layer))
-        && super::super::handoff::focused(ui.ctx()) && !input_retired;
+        && super::super::handoff::focused(ui.ctx());
+    let pointer_eligible = live_surface && !input_retired;
+    let passive_return = gear_passive_manage_return(state.submenu_back_from_manage,
+        view == GearMenuView::Root, state.submenu_back_frame, frame,
+        live_surface, ui.opacity() >= 0.99);
     let (events, pointer_busy, pointer_moved, repeat, wheel) = ui.input(|i| (
         i.events.clone(),
         i.pointer.primary_down() || i.pointer.primary_released() || i.pointer.primary_pressed()
@@ -3300,9 +3330,9 @@ pub(crate) fn draw_gear_menu(
         // do not let its generic clicked() emit a premature confirm.
         state.focus.suppress_drawer_pointer();
     }
-    let positioned = state.scroll.pos.is_finite() && state.scroll.target.is_finite()
+    let stationary = state.scroll.pos.is_finite() && state.scroll.target.is_finite()
         && (state.scroll.pos - state.scroll.target).abs() < 0.01
-        && wheel == 0.0 && stick_delta == 0.0 && !animating && !drag_blocked;
+        && wheel == 0.0 && stick_delta == 0.0 && !animating;
     let observed_login = state.login.filter(|(owner, epoch)| *owner == model.steam_account && *epoch != 0);
     let prior_tap = state.input_guard.tap.take();
     let mut next_tap = None;
@@ -3376,14 +3406,15 @@ pub(crate) fn draw_gear_menu(
             });
         }
         let clicked = local_response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-        let witness = observed_login.filter(|_| pointer_eligible && positioned && !ui.ctx().will_discard()
-            && gear_full_rect(rect, body_clip)).map(|(owner, epoch)| GearRowWitness {
+        let witness = observed_login.filter(|_| gear_row_witness_eligible(
+            pointer_eligible, passive_return, enabled, stationary, drag_blocked,
+            !ui.ctx().will_discard(), gear_full_rect(rect, body_clip))).map(|(owner, epoch)| GearRowWitness {
                 owner, epoch, app: model.app_id, view, visit: state.visit, id, row: row.clone(),
                 rect, clip: body_clip,
             });
         let continuous = witness.as_ref().is_some_and(|w| state.input_guard.continuous(w));
         let mut released = false;
-        if guarded && let Some(w) = &witness && continuous {
+        if guarded && pointer_eligible && let Some(w) = &witness && continuous {
             let existing = prior_tap.as_ref().filter(|tap| &tap.witness == w).cloned();
             if fresh_frame {
                 let (down, release) = gear_contact_edges(&events, w, existing);
@@ -3397,7 +3428,7 @@ pub(crate) fn draw_gear_menu(
             state.input_guard.observed.push(w);
         }
         let local_click = clicked && pointer_eligible && !drag_blocked;
-        let row_ready = fresh_frame && !state.input_guard.consumed && continuous;
+        let row_ready = pointer_eligible && fresh_frame && !state.input_guard.consumed && continuous;
         let confirmed_click = local_click && (!guarded
             || (row_ready && released && !press && dir.is_none()));
         if let Some(resp) = &local_response {
@@ -25432,6 +25463,274 @@ mod tests {
         });
     }
 
+    #[test]
+    fn w53_gear_passive_manage_return_gate_keeps_action_separate() {
+        let eligible = gear_passive_manage_return(true, true, Some(12), 12, true, true);
+        assert!(eligible);
+        for rejected in [
+            gear_passive_manage_return(false, true, Some(12), 12, true, true),
+            gear_passive_manage_return(true, false, Some(12), 12, true, true),
+            gear_passive_manage_return(true, true, None, 12, true, true),
+            gear_passive_manage_return(true, true, Some(12), 13, true, true),
+            gear_passive_manage_return(true, true, Some(12), 12, false, true),
+            gear_passive_manage_return(true, true, Some(12), 12, true, false),
+        ] { assert!(!rejected); }
+        // Inactive old-release drain blocks actions, not stationary paint.
+        assert!(gear_row_witness_eligible(false, eligible, true, true, true, true, true));
+        assert!(gear_row_witness_eligible(false, eligible, true, true, false, true, true));
+        assert!(!gear_row_witness_eligible(false, eligible, false, true, true, true, true));
+        assert!(!gear_row_witness_eligible(false, eligible, true, false, true, true, true));
+        assert!(!gear_row_witness_eligible(false, eligible, true, true, true, false, true));
+        assert!(!gear_row_witness_eligible(false, eligible, true, true, true, true, false));
+        assert!(!gear_row_witness_eligible(false, false, true, true, false, true, true));
+        // Unchanged ordinary active row domain: genuine drag still blocks.
+        assert!(gear_row_witness_eligible(true, false, true, true, false, true, true));
+        assert!(!gear_row_witness_eligible(true, false, true, true, true, true, true));
+        assert!(!gear_row_witness_eligible(true, false, true, false, false, true, true));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum M41vGearReturnCase { Touch, Pad, LoneRelease, Covered, Clipped, Gap, Discarded, ChangedReceipt, ChangedGeometry }
+
+    fn m41v_gear_full_root_update_model(app_id: AppId, owner: model::SteamId, receipt: GearHostReceipt) -> GameGearMenuModel {
+        let mut model = sample_game_gear_model(false, true);
+        model.app_id = app_id;
+        model.steam_account = owner;
+        model.title = "Same synthetic title".into();
+        model.can_manage_local_collections = false;
+        model.local_collections.clear();
+        model.can_manage_controller_defaults = false;
+        model.can_reset_controller_defaults = false;
+        model.host = Some(GearHostModel {
+            state: GearHostState::Installed, primary: Some(GearHostAction::Update),
+            show_primary: true, can_uninstall: false, receipt,
+        });
+        model
+    }
+
+    fn m41v_gear_manage_return_draw(
+        old: GameGearMenuModel, after_child: impl FnOnce() -> GameGearMenuModel,
+        epoch: u64, scale: f32, case: M41vGearReturnCase,
+    ) {
+        use M41vGearReturnCase as C;
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut now = 1.0;
+        let mut frame = |gear: &mut GameGearMenuState, model: &GameGearMenuModel,
+            events: Vec<egui::Event>, clip: Rect, draw_scale: f32, disabled: bool,
+            discard_return: bool, gap: bool| {
+            now += 0.1;
+            let mut result = (None, false);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                focused: true, events, ..Default::default() }, |ui| {
+                if gap { return; }
+                if discard_return {
+                    if ui.ctx().current_pass_index() != 0 { return; }
+                    ui.ctx().request_discard("synthetic discarded Gear return, retained owner absent");
+                }
+                if disabled { ui.disable(); }
+                ui.set_clip_rect(clip);
+                result = draw_gear_menu(gear, ui, screen, draw_scale, now, 0.0, model);
+            });
+            textures.finish(&mut out);
+            (result, gear.take_accepted_confirm())
+        };
+        let empty = ((None, false), false);
+        let app = old.app_id;
+        let manage = gear_row_id(app, GearMenuView::Root, "manage", 0);
+        let update = gear_row_id(app, GearMenuView::Root, "host_update", 0);
+        let mut gear = GameGearMenuState::new(app, 0.0);
+        gear.observe_login(old.steam_account, epoch);
+        gear.focus.current = Some(manage);
+        assert_eq!(frame(&mut gear, &old, vec![], screen, scale, false, false, false), empty);
+        let first_update = gear.input_guard.observed.iter().find(|w| w.id == update)
+            .expect("actual complete Root Update before child").clone();
+        assert!(gear_full_rect(first_update.rect, first_update.clip));
+        assert!(gear.input_guard.observed.iter().any(|w| w.id == manage));
+        assert!(!gear.handle_press(Press::A, 1.0));
+        let opened = frame(&mut gear, &old, vec![], screen, scale, false, false, false);
+        assert_eq!(opened, ((None, false), true), "actual first A enters Manage");
+        assert_eq!(gear.view, GearMenuView::Manage);
+        assert_eq!(frame(&mut gear, &old, vec![], screen, scale, false, false, false), empty);
+        let child = gear.input_guard.observed.first().expect("actual complete Manage row").clone();
+        let old_pos = child.rect.center();
+        let touch = |id, phase, pos| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None,
+        };
+        let primary = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(&mut gear, &old, vec![touch(10, egui::TouchPhase::Start, old_pos),
+            primary(old_pos, true)], screen, scale, false, false, false), empty);
+        assert!(gear.input_guard.tap.is_some(), "real child contact was pending before B");
+        // On ARM the caller now delivers real typed MoveAccepted/Terminal
+        // to the synthetic State, deliberately without painting active.
+        let fresh = after_child();
+        assert_eq!((fresh.app_id, fresh.steam_account, &fresh.title), (app, old.steam_account, &old.title));
+        let old_host = old.host.as_ref().unwrap();
+        let fresh_host = fresh.host.as_ref().unwrap();
+        assert_eq!(old_host.primary, Some(GearHostAction::Update));
+        assert_eq!(fresh_host.primary, old_host.primary);
+        assert_ne!(fresh_host.receipt, old_host.receipt);
+        assert!(!gear.handle_press(Press::B, 2.0));
+        assert!(!gear.handle_press(Press::A, 2.0));
+        assert!(!gear.handle_press(Press::Move(Dir::Up), 2.0));
+        assert!(gear.input_guard.tap.is_none() && gear.input_guard.previous.is_empty());
+        let clip = if case == C::Clipped {
+            Rect::from_min_max(pos2(screen.left(), first_update.rect.bottom()-1.0), screen.max)
+        } else { screen };
+        if case == C::Discarded { ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap()); }
+        let returned = frame(&mut gear, &fresh, vec![touch(10, egui::TouchPhase::End, old_pos),
+            primary(old_pos, false)], clip, scale, case == C::Covered, case == C::Discarded, false);
+        if case == C::Discarded { ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap()); }
+        assert_eq!(returned, empty, "same batch old A/direction/release must not act: {case:?}");
+        assert_eq!(gear.view, GearMenuView::Root);
+        if !matches!(case, C::Covered | C::Clipped | C::Discarded) {
+            assert_eq!(gear.focus.current, Some(manage));
+            assert!((gear.scroll.pos - gear.scroll.target).abs() < 0.01);
+        }
+        assert!(gear.input_guard.tap.is_none() && gear.input_guard.previous.is_empty());
+        let painted = gear.input_guard.observed.iter().find(|w| w.id == update);
+        if matches!(case, C::Covered | C::Clipped | C::Discarded) {
+            assert!(painted.is_none(), "invalid return must not mint full row: {case:?}");
+        } else {
+            let w = painted.expect("current passive geometry after real B, even during old release drainage");
+            assert_eq!(w.rect, first_update.rect);
+            assert_ne!(w.visit, first_update.visit);
+            assert_eq!(w.row.host_intent, Some((GearHostAction::Update, fresh_host.receipt.clone())));
+            assert!(gear_full_rect(w.rect, w.clip));
+        }
+        if case == C::Pad {
+            assert!(!gear.handle_press(Press::A, 3.0));
+            assert_eq!(frame(&mut gear, &fresh, vec![], screen, scale, false, false, false),
+                ((None, false), true), "first independent adjacent A opens the actual Manage child");
+            assert_eq!(gear.view, GearMenuView::Manage);
+            assert!(!gear.take_accepted_confirm());
+            return;
+        }
+        if case == C::Gap {
+            assert_eq!(frame(&mut gear, &fresh, vec![], screen, scale, false, false, true), empty);
+        }
+        let pos = first_update.rect.center();
+        if case == C::LoneRelease {
+            assert_eq!(frame(&mut gear, &fresh, vec![touch(10, egui::TouchPhase::End, pos),
+                primary(pos, false)], screen, scale, false, false, false), empty);
+            assert!(gear.input_guard.tap.is_none());
+            return;
+        }
+        let mut current = fresh.clone();
+        if case == C::ChangedReceipt {
+            current.host.as_mut().unwrap().receipt.key = fresh_host.receipt.key.with("new synthetic receipt");
+        }
+        let fresh_scale = if case == C::ChangedGeometry { scale * 1.05 } else { scale };
+        assert_eq!(frame(&mut gear, &current, vec![touch(11, egui::TouchPhase::Start, pos),
+            primary(pos, true)], screen, fresh_scale, false, false, false), empty);
+        if matches!(case, C::ChangedReceipt | C::ChangedGeometry) {
+            let current_row = gear.input_guard.observed.iter().find(|w| w.id == update)
+                .expect("changed live Update still really painted");
+            assert!(current_row.rect.contains(pos));
+            if case == C::ChangedReceipt { assert_eq!(current_row.rect, first_update.rect); }
+            else { assert_ne!(current_row.rect, first_update.rect); }
+        }
+        if case == C::Touch {
+            assert!(gear.input_guard.tap.is_some(), "first adjacent independent down must be captured");
+            assert_eq!(frame(&mut gear, &current, vec![touch(11, egui::TouchPhase::End, pos),
+                primary(pos, false)], screen, fresh_scale, false, false, false),
+                ((Some(GameGearAction::Host(app, GearHostAction::Update, fresh_host.receipt.clone())), true), false));
+            // Host receives only that exact fresh typed action, never a pad
+            // confirmation. Do not dispatch it; production host revalidates.
+            assert_eq!(frame(&mut gear, &current, vec![touch(11, egui::TouchPhase::End, pos),
+                primary(pos, false)], screen, fresh_scale, false, false, false), empty);
+        } else {
+            assert!(gear.input_guard.tap.is_none(), "changed/uncertified prior geometry cannot capture down: {case:?}");
+            assert_eq!(frame(&mut gear, &current, vec![touch(11, egui::TouchPhase::End, pos),
+                primary(pos, false)], screen, fresh_scale, false, false, false), empty);
+        }
+    }
+
+    #[test]
+    fn w53_gear_manage_back_retains_only_fresh_current_rows() {
+        use M41vGearReturnCase as C;
+        for scale in [1.0, 1.5] {
+            for case in [C::Touch, C::Pad, C::LoneRelease, C::Covered, C::Clipped,
+                C::Gap, C::Discarded, C::ChangedReceipt, C::ChangedGeometry] {
+                let make = |job| m41v_gear_full_root_update_model(440, 42, GearHostReceipt {
+                    key: Id::new(("synthetic-selected-copy", 440, 42, 9, job)),
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    volume: None,
+                });
+                m41v_gear_manage_return_draw(make(1), || make(2), 9, scale, case);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w53_gear_move_terminal_while_manage_back_admits_first_fresh_input() {
+        use crate::builtin::library::Library;
+        use client::odin_storage::{MoveSnapshot, MoveTicket, Selection};
+        use local::manage::{MovePhase, Progress};
+        use M41vGearReturnCase as C;
+        for scale in [1.0, 1.5] {
+            for case in [C::Touch, C::Pad] {
+                let volume = |root: &str, mount: u64| -> local::odin_storage::LibraryId {
+                    serde_json::from_value(serde_json::json!({
+                        "root":root,"canonical":root,"boot":"fixture-boot","mount":mount,
+                        "unique_mount":mount,"mount_point":"/fixture","device":mount,
+                        "root_inode":1,"apps_inode":2,"apps_device":mount
+                    })).unwrap()
+                };
+                let copy = model::InstalledGame {
+                    app_id: 440, name: "Same synthetic title".into(), library: "/fixture/P".into(),
+                    install_dir: "/fixture/P/steamapps/common/Title".into(),
+                    size_on_disk: 64, last_updated: None, last_update_bytes: None,
+                    last_played: None, playtime_minutes: None, state: model::InstallState::UpdateRequired,
+                };
+                let mut state = Box::new(client::State::default());
+                state.steam_id = 42;
+                state.launch_epoch = 9;
+                state.account = "fixture".into();
+                state.phase = client::state::Phase::LoggedIn;
+                state.link = client::Link::Online;
+                let make = |state: &client::State| {
+                    // This responsibility file does not expose private
+                    // screens.rs receipt constructors; use the same actual
+                    // read-only Library move stamp in the synthetic model.
+                    let stamp = Library::detail_move_stamp(state, copy.app_id);
+                    let key = Id::new(("synthetic-current-owner-copy", copy.app_id,
+                        state.steam_id, state.launch_epoch, &copy.library, &copy.install_dir, stamp));
+                    let mut model = m41v_gear_full_root_update_model(copy.app_id, state.steam_id,
+                        GearHostReceipt { key, volume: Some(volume("/fixture/P", 10)) });
+                    if Library::update_blocked_by_move(state, copy.app_id) {
+                        model.host.as_mut().unwrap().primary = None;
+                    }
+                    model
+                };
+                let initial = make(&state);
+                let ticket = MoveTicket::new(42, 9, copy.app_id, 83, Selection::selected(
+                    volume("/fixture/P", 10), volume("/fixture/destination", 20)).unwrap(), &copy);
+                let snap = |phase, done_bytes| {
+                    let mut s = MoveSnapshot::read(ticket.clone(), &Progress::default());
+                    s.phase = phase; s.done_bytes = done_bytes; s.total_bytes = 64;
+                    s
+                };
+                m41v_gear_manage_return_draw(initial, || {
+                    state.apply(&client::Event::MoveAccepted(snap(MovePhase::Preparing, 0)));
+                    assert_eq!(Library::detail_move_stamp(&state, copy.app_id), Some((83, true)));
+                    assert!(make(&state).host.unwrap().primary.is_none());
+                    state.apply(&client::Event::MoveTerminal {
+                        snapshot: snap(MovePhase::Cancelled, 0), result: Err("fixture stop".into()),
+                    });
+                    assert_eq!(Library::detail_move_stamp(&state, copy.app_id), Some((83, false)));
+                    assert!(!Library::update_blocked_by_move(&state, copy.app_id));
+                    make(&state)
+                }, 9, scale, case);
+            }
+        }
+    }
     #[test]
     fn w29_gear_full_row_and_exact_consecutive_geometry_not_one_pixel() {
         for scale in [1.0, 1.5] {
