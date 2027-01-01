@@ -1,6 +1,6 @@
 //! Independent physical stick outer-ring command levels. No continuous-axis
 //! routing, calibration mutation, or output authorization occurs here.
-use super::NativeSource;
+use super::{NativeSource, haptics::StickCurveConfig};
 
 // Radial enter/exit on the calibrated physical pair (before output swapping,
 // gain, gyro, or touch contributions). A retired gesture must really return
@@ -19,28 +19,43 @@ pub(super) struct RingGate {
     armed: [bool; 2],
     down: [bool; 2],
     mapped: u32,
+    response: [StickCurveConfig; 2],
 }
 
 impl RingGate {
-    pub(super) fn sample(
+    pub(super) fn sample_with_response(
         &mut self,
         raw: [i16; 4],
         effective: [[i16; 2]; 2],
         mapped: u32,
         menu: u8,
         boundary: bool,
+        response: [StickCurveConfig; 2],
     ) -> (u32, u32) {
         let mut levels = 0;
         let mut blocked = 0;
         for (i, source) in NativeSource::RINGS.into_iter().enumerate() {
             let bit = source.bit();
-            if boundary || (mapped ^ self.mapped) & bit != 0 || menu & (1 << i) != 0 {
+            if mapped & bit == 0 {
+                self.armed[i] = false;
+                self.down[i] = false;
+                continue;
+            }
+            // Match apply_stick_curve's normalization, including clamped,
+            // non-finite and signed-zero settings.
+            let response = response[i].clamped();
+            // A different response can cross either threshold while the
+            // physical stick has not moved. Retire this side's command
+            // clock, without attributing a release to the old gesture.
+            if boundary
+                || (mapped ^ self.mapped) & bit != 0
+                || menu & (1 << i) != 0
+                || self.response[i] != response
+            {
                 self.armed[i] = false;
                 self.down[i] = false;
             }
-            if mapped & bit == 0 {
-                continue;
-            }
+            self.response[i] = response;
             let physical = radius([raw[2 * i], raw[2 * i + 1]]);
             let distance = radius(effective[i]);
             if menu & (1 << i) != 0 || !self.armed[i] {
@@ -63,6 +78,106 @@ impl RingGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl RingGate {
+        fn sample(
+            &mut self,
+            raw: [i16; 4],
+            effective: [[i16; 2]; 2],
+            mapped: u32,
+            menu: u8,
+            boundary: bool,
+        ) -> (u32, u32) {
+            self.sample_with_response(raw, effective, mapped, menu, boundary, [StickCurveConfig::default(); 2])
+        }
+    }
+
+    #[test]
+    fn m43h_same_route_stick_response_edit_retires_only_that_ring_and_its_pair() {
+        use super::super::{
+            ActionDeviceDuration, ActionDeviceInstant, NativeActivator, NativeCommand,
+            NativeCommandBank, NativeCommandProgram, NativeSourceGate, NativeTarget,
+        };
+        use crate::vpad::VirtualPadState;
+
+        let [left, right] = NativeSource::RINGS;
+        let entries = std::collections::BTreeMap::from([(right, NativeTarget::X)]);
+        let commands = NativeCommandBank::from([(left, NativeCommandProgram {
+            commands: vec![
+                NativeCommand { id: 1, target: NativeTarget::A,
+                    activator: NativeActivator::Press, subcommands: vec![] },
+                NativeCommand { id: 2, target: NativeTarget::B,
+                    activator: NativeActivator::DoublePress { window_ms: 200 }, subcommands: vec![] },
+            ],
+        })]);
+        let scope = serde_json::json!({"preset": 4});
+        let route = Some(((1, 2, 3, 4), Some(7), Some((&scope, None)), &entries, &commands));
+        let normal = StickCurveConfig::default();
+        let edited = StickCurveConfig { inner_deadzone: 0.50, outer_deadzone: 1.0, ..normal };
+        let mut gate = NativeSourceGate::default();
+        let start = ActionDeviceInstant::now();
+        let mut sample = |ms, raw: [i16; 4], left_response| {
+            let response = [left_response, normal];
+            let shaped = |side: usize| {
+                let x = f32::from(raw[2 * side]) / 32767.0;
+                let y = f32::from(raw[2 * side + 1]) / 32767.0;
+                let (x, y) = super::super::haptics::apply_stick_curve(x, y, &response[side]);
+                [(x * 32767.0).round() as i16, (y * 32767.0).round() as i16]
+            };
+            let [lx, ly] = shaped(0);
+            let [rx, ry] = shaped(1);
+            let analog = VirtualPadState { lx, ly, rx, ry, ..Default::default() };
+            let now = start + ActionDeviceDuration::from_millis(ms);
+            let (levels, blocked) = gate.sample_stick_rings(route, raw, analog, 0, now, response);
+            let mut out = analog;
+            gate.project_programs(route, levels, blocked, now).apply(&mut out);
+            assert_eq!([out.lx, out.ly, out.rx, out.ry], [lx, ly, rx, ry]);
+            (out.buttons, blocked)
+        };
+        let (a, b, x) = (NativeTarget::A.mask(), NativeTarget::B.mask(), NativeTarget::X.mask());
+        let both = left.bit() | right.bit();
+        let held = [19000, 19000, 30000, 0];
+        let reverse = [-19000, -19000, 30000, 0];
+        let center = [0, 0, 30000, 0];
+        assert_eq!(sample(0, [0; 4], normal), (0, both));
+        assert_eq!(sample(10, held, normal), (a | x, 0));
+        assert_eq!(sample(20, held, edited), (x, left.bit()));
+        assert_eq!(sample(30, held, normal), (x, left.bit()));
+        assert_eq!(sample(40, reverse, normal), (x, left.bit()));
+        assert_eq!(sample(50, center, normal), (x, left.bit()));
+        assert_eq!(sample(60, held, normal), (a | x, 0)); // no false first release
+        assert_eq!(sample(70, center, normal), (x, 0)); // real first release
+        assert_eq!(sample(80, center, edited), (x, left.bit())); // pending pair expires
+        assert_eq!(sample(90, center, normal), (x, left.bit()));
+        assert_eq!(sample(100, reverse, normal), (a | x, 0));
+        assert_eq!(sample(110, center, normal), (x, 0));
+        assert_eq!(sample(120, held, normal), (a | b | x, 0)); // real new pair works
+        assert_eq!(sample(130, [0; 4], normal), (0, 0));
+    }
+
+    #[test]
+    fn m43h_normalized_stick_response_does_not_retire_an_equivalent_edit() {
+        use super::super::configured_stick_response;
+
+        let base = StickCurveConfig::default();
+        // A game override masks both the device and ergonomic inner deadzones.
+        let normal = configured_stick_response(0.15, base, Some(0.35));
+        let equivalent = configured_stick_response(0.40, StickCurveConfig {
+            inner_deadzone: 0.40, anti_deadzone: -0.0, ..base
+        }, Some(0.35));
+        let left = NativeSource::LeftStickRing.bit();
+        let mut gate = RingGate::default();
+        assert_eq!(gate.sample_with_response([0; 4], [[0; 2]; 2], left, 0, true, [normal, base]), (0, left));
+        let held = [30000, 0, 0, 0];
+        let shaped = [[30000, 0], [0, 0]];
+        assert_eq!(gate.sample_with_response(held, shaped, left, 0, false, [normal, base]), (left, 0));
+        assert_eq!(gate.sample_with_response(held, shaped, left, 0, false, [equivalent, base]), (left, 0));
+        let invalid = configured_stick_response(0.15, base, Some(f32::NAN));
+        assert_eq!(gate.sample_with_response(held, shaped, left, 0, false, [invalid, base]), (0, left));
+        let normalized = configured_stick_response(0.15, base, Some(base.inner_deadzone));
+        assert_eq!(gate.sample_with_response([0; 4], [[0; 2]; 2], left, 0, false, [invalid, base]), (0, left));
+        assert_eq!(gate.sample_with_response(held, shaped, left, 0, false, [normalized, base]), (left, 0));
+    }
 
     #[test]
     fn w52_stick_ring_eight_directions_and_radial_hysteresis() {
@@ -143,7 +258,7 @@ mod tests {
             );
             let (rings, ring_blocked) = gate.sample_stick_rings(
                 route, [lx, 0, 0, 0], VirtualPadState { lx: effective_lx, ..Default::default() },
-                menu, now,
+                menu, now, [StickCurveConfig::default(); 2],
             );
             gate.project_programs(route, triggers | rings, trigger_blocked | ring_blocked, now).buttons
         };
@@ -211,7 +326,7 @@ mod tests {
                 [Default::default(); 2], [None; 2], [true; 2], now,
             );
             let (rings, ring_blocked) = gate.sample_stick_rings(
-                route, [lx, 0, 0, 0], VirtualPadState { lx, ..Default::default() }, 0, now,
+                route, [lx, 0, 0, 0], VirtualPadState { lx, ..Default::default() }, 0, now, [StickCurveConfig::default(); 2],
             );
             let projected = gate.project_programs(route, triggers | rings,
                 trigger_blocked | ring_blocked, now);
