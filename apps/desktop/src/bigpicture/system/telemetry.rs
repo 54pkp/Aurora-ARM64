@@ -321,6 +321,37 @@ impl Battery {
 
 }
 
+fn header_radio_pending_notice(wifi_pending: bool, bluetooth_pending: bool) -> Option<String> {
+    if wifi_pending {
+        Some(t!("Wi-Fi operation pending").into())
+    } else if bluetooth_pending {
+        Some(format!("{} · {}", t!("Bluetooth"), t!("Operation pending")))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m43g_header_radio_notice_names_bluetooth_without_overriding_wifi() {
+    let bluetooth = format!("{} · {}", t!("Bluetooth"), t!("Operation pending"));
+    assert_eq!(
+        header_radio_pending_notice(false, true).as_deref(),
+        Some(bluetooth.as_str()),
+    );
+    for bluetooth_pending in [false, true] {
+        assert_eq!(
+            header_radio_pending_notice(true, bluetooth_pending).as_deref(),
+            Some(t!("Wi-Fi operation pending")),
+        );
+    }
+    assert_eq!(header_radio_pending_notice(false, false), None);
+    let mut status = SystemStatus::default();
+    status.controls.radios.bluetooth = super::controls::RadioState::On;
+    assert_eq!(status.header_radio_notice(), None);
+    assert_eq!(status.header_bluetooth_readback(), (true, false));
+}
+
 impl SystemStatus {
     pub(crate) fn battery_alert(&self) -> bool {
         self.health.battery.alert()
@@ -413,10 +444,11 @@ impl SystemStatus {
     /// results are not proof of disconnected/disabled hardware.
     pub(crate) fn header_radio_notice(&self) -> Option<String> {
         use super::controls::RadioError;
-        if self.controls.wifi_read_pending() {
-            Some(t!("Wi-Fi operation pending").into())
-        } else if self.controls.bluetooth_read_pending() {
-            Some(t!("Operation pending").into())
+        if let Some(notice) = header_radio_pending_notice(
+            self.controls.wifi_read_pending(),
+            self.controls.bluetooth_read_pending(),
+        ) {
+            Some(notice)
         } else if self.controls.radio_error!=RadioError::None {
             Some(format!("{} · {}",t!("Radio"),t!("Unavailable")))
         } else if self.visible_wifi_link() == Wifi::Connecting {
