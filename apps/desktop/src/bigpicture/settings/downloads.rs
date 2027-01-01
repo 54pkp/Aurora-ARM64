@@ -3540,11 +3540,22 @@ fn current_recorded_storage_rank(bp: &BigPicture, f: &Frame, ctx: &egui::Context
     Some((receipt, recorded_storage_projection(receipt, &f.app.local.libraries, entries, identities, readouts)))
 }
 
+pub(in crate::bigpicture) fn recorded_storage_status_label() -> &'static str {
+    t!("Recorded across libraries")
+}
+
+pub(in crate::bigpicture) fn recorded_storage_status_row(status: Option<&str>) -> Row {
+    let read_only = t!("Read-only");
+    Row::Info {
+        label: recorded_storage_status_label().into(),
+        value: status.map_or_else(|| read_only.into(), |status| format!("{status} · {read_only}")),
+    }
+}
+
 fn recorded_storage_rows(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context,
     mut visit: RecordedStorageVisit, state: RootStorageState) -> Vec<Row>
 {
-    let mut out = vec![recorded_storage_entry(bp, f, ctx, true),
-        Row::Info { label: t!("Recorded across libraries").into(), value: t!("Read-only").into() }];
+    let mut out = vec![recorded_storage_entry(bp, f, ctx, true)];
     let key = recorded_storage_key(ctx);
     // A preview/retained refresh is useful for the volume labels but is
     // never a current aggregate receipt. No stale totals survive this view.
@@ -3576,19 +3587,19 @@ fn recorded_storage_rows(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context,
         let status = if matches!(state, RootStorageState::Scanning | RootStorageState::Refreshing | RootStorageState::Preview) {
             t!("Scanning…")
         } else { t!("Unavailable") };
-        out.push(Row::Info { label: t!("Recorded across libraries").into(), value: status.into() });
+        // Explanatory text and empty-state status are one passive row, not
+        // two targets with the same localized bp-status/reveal identity.
+        out.push(recorded_storage_status_row(Some(status)));
         return out;
     };
     let complete = rank.verified == rank.expected && rank.unresolved == 0;
+    let empty_status = rank.apps.is_empty().then(|| if complete { t!("None found") } else { t!("Unknown") });
+    out.push(recorded_storage_status_row(empty_status));
     out.push(Row::Info { label: t!("Library folders").into(), value: format!("{}/{}{}",
         rank.verified, rank.expected, if complete { String::new() }
             else { format!(" · {}", t!("Scan incomplete")) }) });
     if rank.unresolved != 0 {
         out.push(Row::Info { label: t!("Duplicate or unknown entries").into(), value: rank.unresolved.to_string() });
-    }
-    if rank.apps.is_empty() {
-        out.push(Row::Info { label: t!("Recorded across libraries").into(),
-            value: if complete { t!("None found") } else { t!("Unknown") }.into() });
     }
     let titles = storage_top_apps::VolumeTitles::current(&f.app.state, bp.is_steam_skin() && !f.app.demo);
     for mut app in rank.apps {
@@ -4078,6 +4089,31 @@ fn compat_storage_details_row(
     }
 }
 
+pub(in crate::bigpicture) fn storage_drive_health_label() -> &'static str {
+    t!("Drive health")
+}
+
+pub(in crate::bigpicture) fn storage_drive_health_row(
+    mount: &hardware_info::StorageMountSummary,
+    capacity: Option<local::storage_breakdown::VolumeCapacity>,
+    refreshing: bool,
+    locale: hardware_info::DisplayLocale,
+) -> Row {
+    let value = if refreshing {
+        t!("Scanning…").into()
+    } else {
+        // The summary is descriptive. Its library-specific free-space
+        // sentinel can be absent even on a verified co-volume secondary
+        // root. Only the exact current capacity can prove zero available.
+        let mut observed = mount.clone();
+        let capacity = capacity.filter(|cap| cap.used().is_some());
+        observed.total_bytes = capacity.map_or(0, |cap| cap.total);
+        observed.available_bytes = capacity.map_or(0, |cap| cap.available);
+        observed.format_drive_health_badge(locale)
+    };
+    Row::Info { label: storage_drive_health_label().into(), value }
+}
+
 fn append_storage_volume(
     out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context, receipt: Instant,
     entries: &[StorageEntry], retained: Option<&RetainedVolume>,
@@ -4264,8 +4300,8 @@ fn append_storage_volume(
     } else if entry.verified_removable_mount.is_some() {
         out.push(Row::Info { label: t!("Eject removable drive").into(), value: t!("Scanning…").into() });
     }
-    out.push(Row::Info { label: t!("Drive health").into(),
-        value: entry.mount_summary.format_drive_health_badge(locale) });
+    out.push(storage_drive_health_row(&entry.mount_summary,
+        sample.and_then(|row| row.usage.capacity), retained.is_some(), locale));
     let residue_complete = retained.is_none()
         && sample.is_some_and(|row| row.app_usage_complete && row.usage.categories.is_some());
     let residue = storage_details::ResidueReadout::from_entry(entry, residue_complete);
@@ -8265,6 +8301,16 @@ mod volume_snapshot_tests {
                     let has_info=|rows:&[Row],heading:&str,value:&str| rows.iter().any(|r|matches!(r,
                         Row::Info {label,value:v} if label==heading && v.contains(value)));
 
+                    let assert_single_rank_status = |rows: &[Row], status: &str| {
+                        let notes: Vec<_> = rows.iter().filter_map(|r| match r {
+                            Row::Info { label, value } if label == recorded_storage_status_label() => Some(value.as_str()),
+                            _ => None,
+                        }).collect();
+                        assert_eq!(notes.len(), 1, "the only localized status is one focus/reveal target");
+                        assert!(notes[0].contains(status) && notes[0].contains(t!("Read-only")));
+                        assert!(ranked_keys(rows).is_empty(), "no stale AppID or action is available");
+                    };
+
                     let at=Instant::now();
                     let (identities,phase,readouts)=make_ready(at,0);
                     let baseline=recorded_storage_projection(at,&roots,&entries,&identities,&readouts);
@@ -8353,7 +8399,7 @@ mod volume_snapshot_tests {
                     seed(&mut bp,&app,entries.clone(),at,identities,phase,None,true);
                     let alias=draw(&mut bp,&mut app,None);
                     assert!(ranked_keys(&alias).is_empty());
-                    assert!(has_info(&alias,t!("Recorded across libraries"),t!("Unknown")));
+                    assert_single_rank_status(&alias, t!("Unknown"));
                     assert_eq!(bp.focus.current,Some(recorded_storage_row(RECORDED_STORAGE_ENTRY)));
 
                     // While the actual host has a previous paint-only
@@ -8367,12 +8413,12 @@ mod volume_snapshot_tests {
                         ProbePhase::Scanning(rx),Some(retained),false);
                     let scanning=draw(&mut bp,&mut app,None);
                     assert!(ranked_keys(&scanning).is_empty());
-                    assert!(has_info(&scanning,t!("Recorded across libraries"),t!("Scanning…")));
+                    assert_single_rank_status(&scanning, t!("Scanning…"));
                     seed(&mut bp,&app,entries.clone(),Instant::now(),Default::default(),
                         ProbePhase::Failed,None,false);
                     let failed=draw(&mut bp,&mut app,None);
                     assert!(ranked_keys(&failed).is_empty());
-                    assert!(has_info(&failed,t!("Recorded across libraries"),t!("Unavailable")));
+                    assert_single_rank_status(&failed, t!("Unavailable"));
 
                     let at=Instant::now();
                     let (identities,phase,_)=make_ready(at,0);
@@ -8383,14 +8429,14 @@ mod volume_snapshot_tests {
                     let (identities,phase,_)=make_ready(at,0);
                     seed(&mut bp,&app,vec![a.clone(),a.clone()],at,identities,phase,None,true);
                     let duplicated_root=draw(&mut bp,&mut app,None);
-                    assert!(ranked_keys(&duplicated_root).is_empty(), "duplicate exact root cannot revive an old rank");
+                    assert_single_rank_status(&duplicated_root, t!("Unknown"));
 
                     let at=Instant::now();
                     let (identities,phase,_)=make_ready(at,0);
                     let empty=roots.iter().map(|root|make(root,&[],false)).collect();
                     seed(&mut bp,&app,empty,at,identities,phase,None,true);
                     let empty=draw(&mut bp,&mut app,None);
-                    assert!(has_info(&empty,t!("Recorded across libraries"),t!("None found")));
+                    assert_single_rank_status(&empty, t!("None found"));
                     assert!(ranked_keys(&empty).is_empty());
 
                     let at=Instant::now();
@@ -8398,6 +8444,13 @@ mod volume_snapshot_tests {
                     seed(&mut bp,&app,entries.clone(),at,identities,phase,None,true);
                     let recovered=draw(&mut bp,&mut app,None);
                     assert_eq!(ranked_keys(&recovered),[app42.clone(),app99.clone(),app7.clone()]);
+                    assert!(recovered.iter().any(|row| matches!(row,
+                        Row::Button { key, checked: false, .. } if key == &app42)));
+                    draw(&mut bp,&mut app,Some(&app42));
+                    let freshly_expanded = draw(&mut bp,&mut app,None);
+                    assert!(freshly_expanded.iter().any(|row| matches!(row,
+                        Row::Button { key, checked: true, .. } if key == &app42)));
+                    assert!(has_info(&freshly_expanded,&roots[1].display().to_string(),&storage_top_apps::recorded_bytes_label(70)));
                     draw(&mut bp,&mut app,Some(RECORDED_STORAGE_ENTRY));
                     assert_eq!((bp.scroller("rows").pos,bp.scroller("rows").target),(27.0,31.0));
                     assert_eq!(bp.focus.current,Some(recorded_storage_row(RECORDED_STORAGE_ENTRY)));
@@ -9423,11 +9476,19 @@ mod volume_snapshot_tests {
         let now = Instant::now();
         let a = test_volume_key("/fixture/one/Games", 1, now);
         let b = test_volume_key("/fixture/two/Games", 2, now);
+        use local::storage_breakdown::VolumeCapacity;
+
+        let total = 10_000_000_000;
+        let old_available = 123_456_789;
+        let healthy_available = 8_000_000_000;
         let make_entry = |key: &storage_details::VolumeKey| {
             let mut observed = entry(&key.root);
             observed.breakdown.library = key.root.clone();
-            observed.breakdown.free_space_bytes = Some(8);
-            observed.free_bytes = Some(8);
+            let available = if key.root == a.root { old_available } else { healthy_available };
+            observed.breakdown.free_space_bytes = Some(available);
+            observed.free_bytes = Some(available);
+            observed.mount_summary.total_bytes = total;
+            observed.mount_summary.available_bytes = available;
             observed
         };
         let scope = ScanScope { visit: 1, owner: 7, login: 2, session_owner: Some(7), demo: false,
@@ -9443,6 +9504,13 @@ mod volume_snapshot_tests {
                         app_usage_complete: false, media_owner: None, media_agreement: None, runtimes: Arc::from([]),
                     })).collect()),
                 identities, installable: Default::default() } };
+        let health = |entry: &StorageEntry, capacity, refreshing, locale| {
+            let Row::Info { label, value } =
+                storage_drive_health_row(&entry.mount_summary, capacity, refreshing, locale)
+            else { panic!("drive health must remain passive"); };
+            assert_eq!(label, storage_drive_health_label());
+            value
+        };
         let refresh = now + STORAGE_REFRESH_AGE;
         retire_volume_authority(&mut scan, &mut cache, scope.clone(), refresh);
         assert!(cache.is_none(), "old scan is no longer authoritative");
@@ -9464,6 +9532,38 @@ mod volume_snapshot_tests {
         let keys = volume_keys_from_identities(retained.receipt, &retained.entries, &retained.identities);
         assert!(!selected_volume_matches(&keys, Some(&b), None, &a));
         assert!(selected_volume_matches(&keys, Some(&b), None, &b));
+        let old_a = &retained.entries[0];
+        let other_b = &retained.entries[1];
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let locale = hardware_info::DisplayLocale::current();
+                let low = health(old_a, VolumeCapacity::measured(total, old_available), false, locale);
+                assert!(low.contains(hardware_info::DriveHealthLevel::LowSpace.label(locale))
+                    && low.contains("99%") && low.contains("123 MB"));
+                assert_eq!(health(old_a, VolumeCapacity::measured(total, old_available), true, locale), t!("Scanning…"));
+                assert_eq!(health(other_b, VolumeCapacity::measured(total, healthy_available), true, locale), t!("Scanning…"));
+                let healthy = health(old_a, VolumeCapacity::measured(total, healthy_available), false, locale);
+                assert!(healthy.contains(hardware_info::DriveHealthLevel::Healthy.label(locale))
+                    && healthy.contains("20%") && healthy.contains("8.0 GB") && !healthy.contains("123 MB"));
+                let zero = health(old_a, VolumeCapacity::measured(total, 0), false, locale);
+                assert!(zero.contains(hardware_info::DriveHealthLevel::LowSpace.label(locale))
+                    && zero.contains("100%") && zero.contains("0 MB"));
+                for unobserved in [old_a, other_b] {
+                    let text = health(unobserved, None, false, locale);
+                    assert!(text.contains(hardware_info::DriveHealthLevel::Unavailable.label(locale))
+                        && !text.contains('%') && !text.contains("0 MB") && !text.contains("123 MB"));
+                }
+            });
+        }
+        // The old A mount doesn't supply a sample for B, a replaced A, or
+        // a new ticket. An unplugged A is no longer among the chosen keys.
+        let a_replacement = storage_details::VolumeKey { mount: storage_details::MountInstance {
+            inode: 99, ..a.mount.clone() }, ..a.clone() };
+        let a_next = storage_details::VolumeKey { receipt: refresh, ..a.clone() };
+        assert!(sampled_volume_readout(&retained.readouts, now, &a).is_some());
+        assert!(sampled_volume_readout(&retained.readouts, now, &a_replacement).is_none());
+        assert!(sampled_volume_readout(&retained.readouts, now, &a_next).is_none());
+        assert!(!selected_volume_matches(&[(1, b.clone())], Some(&a), None, &a));
         let duplicate = vec![(0, b.clone()), (1, b.clone())];
         assert!(!selected_volume_matches(&duplicate, Some(&b), None, &b));
         // The exact same retained receipt does not become a live write/copy lease.

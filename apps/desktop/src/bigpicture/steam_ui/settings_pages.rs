@@ -456,6 +456,25 @@ fn storage_last_notice_galley(p:&egui::Painter,label:&str,value:&str,font:egui::
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn storage_wraps_passive_status(label: &str) -> bool {
+    label == host::downloads::storage_drive_health_label()
+        || label == host::downloads::recorded_storage_status_label()
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn storage_passive_reveal_top(label: &str, top: f32, bottom: f32, view: f32) -> f32 {
+    // A normal row reveals in full. For a drive health row taller than the
+    // aperture, reveal the bottom slice so the measured capacity tail is
+    // actually readable with a controller. The full row still scrolls and
+    // retains its one registration, highlight, and passive action policy.
+    if label == host::downloads::storage_drive_health_label() && view.is_finite() && view > 0.0 {
+        top.max(bottom - view)
+    } else {
+        top
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 struct StorageInfoNotice {
     inset: f32,
     height: f32,
@@ -470,7 +489,7 @@ impl StorageInfoNotice {
     ) -> Option<Self> {
         // Match the dedicated host Row::Info label, not the contents of a
         // drive name (which can itself contain separators or an arrow).
-        if !confirmed_empty
+        if !confirmed_empty && !storage_wraps_passive_status(label)
             && label != format!("{} · {}", t!("Storage volume"), t!("Drive unavailable"))
         {
             return None;
@@ -574,6 +593,117 @@ fn w53_storage_fallback_notice_wraps_both_mount_identities_at_the_native_row_wid
                 assert!(visible.contains("[B26]"), "scrolled tail missing: {visible:?}");
             }
         }
+    }
+}
+
+#[test]
+fn m45s_storage_status_paints_full_capacity_and_keeps_one_passive_focus_and_reveal() {
+    use crate::bigpicture::{focus::{Dir, Focus, Place}, system::hardware_info};
+    use egui::{Color32, Event, FontId, Id, MouseWheelUnit, Modifiers, RawInput, Rect, Shape, pos2, vec2};
+    use local::storage_breakdown::VolumeCapacity;
+
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || {
+            for (width, text_scale) in [(145.0, 1.0), (145.0, 1.5), (194.0, 1.0), (194.0, 1.5)] {
+                let ctx = egui::Context::default();
+                ui::install_fonts_with(&ctx, false);
+                let mut focus = Focus::default();
+                let back = Id::unique(("bp-set-row", host::STORAGE, "storage-recorded-across-libraries"));
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 580.0));
+                let pane = Rect::from_min_size(pos2(12.0, 8.0), vec2(width, 540.0));
+                let drive = hardware_info::StorageMountSummary {
+                    kind: hardware_info::StorageKind::ExternalUsb,
+                    filesystem: "synthetic-long-filesystem-identity".into(),
+                    ..Default::default()
+                };
+                let locale = hardware_info::DisplayLocale::current();
+                let health = host::downloads::storage_drive_health_row(
+                    &drive, VolumeCapacity::measured(20_000_000_000, 315_901_000), false, locale,
+                );
+                let scanning = host::downloads::recorded_storage_status_row(Some(t!("Scanning…")));
+                let unavailable = host::downloads::recorded_storage_status_row(Some(t!("Unavailable")));
+                let empty = host::downloads::recorded_storage_status_row(Some(t!("None found")));
+                let unknown = host::downloads::recorded_storage_status_row(Some(t!("Unknown")));
+                let healthy_suffix = if lang == i18n::Lang::English { "316 MB free)" } else { "可用 316 MB）" };
+
+                for (row, suffix) in [
+                    (&health, healthy_suffix), (&scanning, t!("Read-only")),
+                    (&unavailable, t!("Read-only")), (&empty, t!("Read-only")), (&unknown, t!("Read-only")),
+                ] {
+                    let Row::Info { label, value } = row else { panic!("status is a passive Info row"); };
+                    let id = Id::unique(("bp-status", host::STORAGE, label.as_str()));
+                    focus.current = Some(back);
+                    let mut scroll_y = 0.0f32;
+                    for (frame, direction, wheel, target) in [
+                        (0, None, false, back), (1, Some(Dir::Down), false, id), (2, None, false, id),
+                        (3, Some(Dir::Up), true, back), (4, Some(Dir::Down), false, id), (5, None, false, id),
+                    ] {
+                        let events = if wheel {
+                            vec![Event::PointerMoved(pane.center()), Event::MouseWheel {
+                                unit: MouseWheelUnit::Point, delta: vec2(0.0, -12.0),
+                                modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move,
+                                source: egui::MouseWheelSource::Wheel,
+                            }]
+                        } else { Vec::new() };
+                        let mut seen = Vec::new();
+                        let mut status_rect = Rect::NOTHING;
+                        let mut out = ctx.run_ui(RawInput {
+                            screen_rect: Some(screen), focused: true, events, ..Default::default()
+                        }, |ui| {
+                            focus.begin(ui, direction, false);
+                            if wheel {
+                                let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+                                assert!(scroll < 0.0, "real wheel event moves the content before reveal");
+                                scroll_y += -scroll;
+                            }
+                            let top = pane.top() - scroll_y;
+                            let back_rect = Rect::from_min_size(pos2(pane.left(), top), vec2(width, 44.0));
+                            if focus.item(ui, back, back_rect, pane, Place::Bar).focused {
+                                seen.push((back, back_rect));
+                            }
+                            let inset = host::steam_skin_settings::settings_field_inset(width, 1.42);
+                            let layout = StorageInfoNotice::measure(ui.painter(), label, value,
+                                FontId::proportional(16.0 * 1.42 * text_scale),
+                                width - 2.0 * inset, inset, 1.42, false).expect("full native status layout");
+                            status_rect = Rect::from_min_size(pos2(pane.left(), back_rect.bottom() + 8.0),
+                                vec2(width, layout.height));
+                            let hit = focus.item(ui, id, status_rect, pane, Place::Bar);
+                            assert!(!hit.activated);
+                            if hit.focused { seen.push((id, status_rect)); }
+                            layout.paint(ui.painter(), status_rect, pane, Color32::WHITE);
+                            focus.end(&[back, id], back);
+                        });
+                        crate::test_textures::finish_frame(&ctx, &mut out);
+                        assert_eq!(focus.current, Some(target));
+                        assert_eq!(seen.len(), 1, "only one highlighted row contributes reveal");
+                        assert_eq!(seen[0].0, target);
+                        if target == id { assert_eq!(seen[0].1, status_rect); }
+                        let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                            Shape::Text(text) if text.galley.job.text.ends_with(value.as_str()) => Some((text, shape.clip_rect)),
+                            _ => None,
+                        }).expect("production layout painted the full status text");
+                        assert!(!text.galley.elided);
+                        let visible: String = text.galley.rows.iter()
+                            .filter(|row| clip.expand(0.75).contains_rect(row.rect().translate(text.pos.to_vec2())))
+                            .flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                        // The direction's measured reveal takes effect on the next paint.
+                        // On an overheight card the pending tail is not yet in the aperture.
+                        if matches!(frame, 2 | 5) {
+                            assert!(visible.contains(suffix), "{lang:?}/{width}/{text_scale}: {visible:?}");
+                        }
+                        if direction.is_some() {
+                            if target == id {
+                                let top = storage_passive_reveal_top(label, status_rect.top(), status_rect.bottom(), pane.height());
+                                let end = status_rect.bottom().min(top + pane.height());
+                                scroll_y = (scroll_y + (end - pane.bottom()).max(0.0)).max(0.0);
+                            } else {
+                                scroll_y = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -9172,6 +9302,7 @@ mod row_renderer {
                         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
                         // Read-only status rows must be reachable with a controller too.
                         if section == SYSTEM
+                            || (section == STORAGE && super::storage_wraps_passive_status(&label))
                             || (cfg!(all(target_os = "linux", target_arch = "aarch64")) && (matches!(section, LIBRARY | STORAGE) || (section == DOWNLOADS && steam_launcher)))
                         {
                             let storage_info = section == STORAGE;
@@ -9220,8 +9351,8 @@ mod row_renderer {
                             };
                             let use_tall_update_card = take_tall_system_card(&mut update_card_remaining)
                                 && !update_status;
-                            let storage_notice = if storage_info && steam_skin {
-                                let confirmed_empty = downloads::confirmed_empty_volume_notice_matches(
+                            let storage_notice = if storage_info && (steam_skin || super::storage_wraps_passive_status(&label)) {
+                                let confirmed_empty = steam_skin && downloads::confirmed_empty_volume_notice_matches(
                                     bp, f, ui.ctx(), &label, &value,
                                 );
                                 // Keep the confirmed-empty row's existing width. The fallback
@@ -9267,7 +9398,10 @@ mod row_renderer {
                                 if !steam_skin {
                                     bp.focus.ring_around_clipped(r, 14.0 * s, row_clip);
                                 }
-                                reveal = Some(bounds);
+                                let (_, start, end) = bounds;
+                                reveal = Some((id, if storage_info {
+                                    super::storage_passive_reveal_top(&label, start, end, row_clip.height())
+                                } else { start }, end));
                             }
                             offer_system_device_version(
                                 child.ctx(), id, device_version,
