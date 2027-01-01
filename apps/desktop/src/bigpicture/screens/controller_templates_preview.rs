@@ -541,6 +541,36 @@ fn reveal_returned_card(scroll: &mut crate::bigpicture::focus::Scroller, rect: R
     }
 }
 
+// Prefer the original footer on ordinary layouts. In a short view, give
+// up decorative spacing and the extra row height before giving up Back.
+fn preview_footer(view_h: f32, s: f32) -> Option<(f32, f32)> {
+    let body_min = 24.0 * s;
+    let row_min = (35.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let room = view_h - body_min;
+    if !room.is_finite() || room < row_min {
+        return None;
+    }
+    let row_h = (53.0 * s).max(row_min).min(room);
+    let gap = (6.0 * s).min((room - row_h) * 0.5);
+    Some((row_h, gap))
+}
+
+fn preview_scroll_delta(delta: f32, body_h: f32, s: f32) -> f32 {
+    if !delta.is_finite() || !body_h.is_finite() || body_h <= 0.0 {
+        return 0.0;
+    }
+    // Leave a reading overlap after each settled directional step. In
+    // particular a single scaled step must not jump over the entire clip.
+    let step = (body_h - 26.0 * s).max(body_h * 0.5);
+    delta.clamp(-step, step)
+}
+
+fn preview_tail_pad(body_h: f32, s: f32) -> f32 {
+    // Keep the last binding in the final settled viewport rather than letting
+    // trailing decoration fill the whole short aperture.
+    (32.0 * s).min((body_h - 24.0 * s).max(0.0))
+}
+
 fn draw(
     bp: &mut BigPicture, ui: &Ui, origin: Option<&Origin>, view: Rect,
     left: f32, top: f32, width: f32, scale: f32, text_color: egui::Color32,
@@ -573,11 +603,14 @@ fn draw(
     let armed = !returning && frame > phase_frame && ui.ctx().current_pass_index() == 0
         && !ui.ctx().will_discard();
     let hit_clip = if armed { clip } else { Rect::NOTHING };
-    let back_h = (53.0 * s).max(paint::MIN_HIT_TARGET_PX);
-    let footer_h = back_h + 12.0 * s;
-    // The detail pane has just one action. Keep it fully visible while the
-    // body scrolls; the list retains its original inline Back and focus order.
-    let fixed_back = matches!(screen, Screen::Preview(_)) && clip.height() >= footer_h + 24.0 * s;
+    let preview = matches!(screen, Screen::Preview(_));
+    let footer = preview.then(|| preview_footer(clip.height(), s)).flatten();
+    let (back_h, gap) = footer.unwrap_or(((53.0 * s).max(paint::MIN_HIT_TARGET_PX), 6.0 * s));
+    let fixed_back = footer.is_some();
+    let footer_h = back_h + 2.0 * gap;
+    // The list keeps its inline Back and focus order. Only a viewport that
+    // genuinely cannot fit a usable Back beside the body uses inline Back
+    // in Preview; the existing direct B/Escape path remains available.
     let body_clip = if fixed_back {
         Rect::from_min_max(clip.min, pos2(clip.right(), clip.bottom() - footer_h))
     } else {
@@ -591,7 +624,7 @@ fn draw(
     };
     put(t!("Templates"), w::font_bold(34.0 * s));
     put(t!("Preview only. No layout is read or changed."), w::font(18.0 * s));
-    let back_y = if fixed_back { clip.bottom() - back_h - 6.0 * s } else { y };
+    let back_y = if fixed_back { clip.bottom() - back_h - gap } else { y };
     let back_row = Rect::from_min_size(pos2(left, back_y), vec2(width, back_h));
     let back = primitives::sp_row_action(ui, &mut bp.focus, back_id(panel, screen), back_row,
         hit_clip, t!("Back"), None, Some(icons::CARET_LEFT), false, s);
@@ -623,9 +656,10 @@ fn draw(
                 let font = if index == 0 { w::font_bold(24.0 * s) } else { w::font(18.0 * s) };
                 let mut job = egui::text::LayoutJob::simple(line.to_owned(), font, text_color, width.max(1.0));
                 job.wrap.break_anywhere = true;
+                job.wrap.overflow_character = None;
                 let galley = p.layout_job(job);
                 let rect = paint::line_galley(&p, pos2(left, y), egui::Align2::LEFT_TOP, line, galley, text_color);
-                y = rect.bottom() + 8.0 * s;
+                y = rect.bottom() + if index + 1 < lines.len() { 8.0 * s } else { 0.0 };
             }
         }
     }
@@ -635,14 +669,24 @@ fn draw(
         // paint. This frame still reports the outgoing preview's extent.
     }
     let scroll_reserve = if fixed_back { footer_h } else { 0.0 };
-    Some((y - top).max(0.0) + 24.0 * s + scroll_reserve)
+    let tail_pad = if preview { preview_tail_pad(body_clip.height(), s) } else { 24.0 * s };
+    Some((y - top).max(0.0) + tail_pad + scroll_reserve)
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, game: AppId) -> Option<f32> {
     if !is_open(bp) && !transition_frame(bp, ui.ctx()) { return None }
     let origin = live_origin(bp, ui, f, game);
-    draw(bp, ui, origin.as_ref(), f.view, f.view.left() + f.pad, top,
-        f.view.width() - 2.0 * f.pad, f.s, f.t.text)
+    let height = draw(bp, ui, origin.as_ref(), f.view, f.view.left() + f.pad, top,
+        f.view.width() - 2.0 * f.pad, f.s, f.t.text);
+    if bp.settings.controller_templates.active.as_ref()
+        .is_some_and(|active| matches!(active.screen, Screen::Preview(_)))
+    {
+        let s = primitives::sanitize_scale(f.s);
+        let clip_h = f.view.intersect(ui.clip_rect()).height();
+        let reserve = preview_footer(clip_h, s).map_or(0.0, |(h, gap)| h + 2.0 * gap);
+        f.stick_scroll = preview_scroll_delta(f.stick_scroll, clip_h - reserve, s);
+    }
+    height
 }
 
 #[cfg(test)]
@@ -925,6 +969,78 @@ mod tests {
         assert_eq!(get_scroll(&mut bp), (29., 51.));
         frame(&ctx, |_| bp.back(2.0)); // separate deliberate gesture/frame
         assert_eq!(bp.page(), Page::Game(current.game));
+    }
+
+    #[test]
+    fn m43c_short_template_footer_and_steps_share_the_body_aperture() {
+        for s in [1.0, 1.42, 1.5] {
+            let height = 72.0 * s;
+            let (row, gap) = preview_footer(height, s).expect("room for Back and one body line");
+            let body = height - row - 2.0 * gap;
+            assert!(row >= paint::MIN_HIT_TARGET_PX && gap >= 0.0);
+            assert!(body >= 24.0 * s - 0.01);
+            assert!(body > preview_tail_pad(body, s));
+            let down = preview_scroll_delta(110.0 * s, body, s);
+            assert!(down > 0.0 && down < body);
+            assert_eq!(preview_scroll_delta(-110.0 * s, body, s), -down);
+            assert_eq!(preview_scroll_delta(1.0, body, s), 1.0);
+            assert!(preview_footer(24.0 * s, s).is_none());
+            let (normal, gap) = preview_footer(400.0, s).unwrap();
+            assert_eq!(normal, (53.0 * s).max(paint::MIN_HIT_TARGET_PX));
+            assert_eq!(gap, 6.0 * s);
+            assert_eq!(preview_scroll_delta(110.0 * s, 280.0, s), 110.0 * s);
+        }
+    }
+
+    #[test]
+    fn m43c_short_template_paint_keeps_back_visible_at_the_final_binding() {
+        for s in [1.42, 1.5] {
+            let ctx = Context::default();
+            let current = origin(54321);
+            let mut bp = virtual_controller(&ctx, current.game);
+            let template = ControllerTemplateId::WebBrowser;
+            let screen = Screen::Preview(template);
+            let compact = Rect::from_min_size(pos2(8.0, 8.0), vec2(220.0, 72.0 * s));
+            let left = compact.left() + 12.0;
+            let width = compact.width() - 24.0;
+            frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
+            frame(&ctx, |_| assert!(update(&mut bp, Intent::Preview(template))));
+            let panel = bp.settings.controller_templates.active.as_ref().unwrap().panel_id;
+            let back = back_id(panel, screen);
+            let mut extent = 0.0;
+            frame(&ctx, |ui| {
+                bp.focus.begin(ui, None, false);
+                extent = draw(&mut bp, ui, Some(&current), compact, left, compact.top(), width,
+                    s, egui::Color32::WHITE).unwrap();
+            });
+            assert!(extent > compact.height());
+            let end = extent - compact.height();
+            set_scroll(&mut bp, (end, end));
+            let shapes = frame(&ctx, |ui| {
+                bp.focus.begin(ui, None, false);
+                draw(&mut bp, ui, Some(&current), compact, left, compact.top() - end, width,
+                    s, egui::Color32::WHITE).unwrap();
+                let (row, _) = bp.focus.focused().expect("registered Back");
+                assert_eq!(bp.focus.current, Some(back));
+                assert!(compact.intersect(ui.clip_rect()).contains_rect(row));
+                assert!(row.height() >= paint::MIN_HIT_TARGET_PX);
+            });
+            let lines = preview_lines(template, current.game);
+            let last = lines.last().unwrap();
+            assert!(shapes.iter().any(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == last =>
+                    shape.clip_rect.intersect(Rect::from_min_size(text.pos, text.galley.size())).is_positive(),
+                _ => false,
+            }), "last localized binding must remain visible when scroll settles");
+            assert!(!has_text(&shapes, "Apply template") && !has_text(&shapes, "Undo"));
+            frame_input(&ctx, vec![enter_edge(true)], |ui| {
+                bp.focus.begin(ui, None, frame_confirm(ui, true));
+                assert!(draw(&mut bp, ui, Some(&current), compact, left, compact.top() - end, width,
+                    s, egui::Color32::WHITE).is_some());
+                assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
+                assert!(handle_direct_back(&mut bp), "duplicate Back on the transition frame is consumed");
+            });
+        }
     }
 
     #[test]
