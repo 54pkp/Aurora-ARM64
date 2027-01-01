@@ -4950,6 +4950,159 @@ mod selection_tests {
     }
 
     #[test]
+    fn m42b_gyro_touch_return_retires_pending_sample_and_old_visit_before_twin_reentry() {
+        use super::super::{apply_controller_calibration_transition, navigate_controller_panel};
+        use client::pads::{GyroReportSource, GyroReportStamp};
+
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let mut bp = BigPicture::default();
+        enter_synthetic_gyro_wizard(&mut bp, &ctx);
+        let a = odin_deck("m42b-wizard-return-a");
+        let mut b = a.clone();
+        b.id = "m42b-wizard-return-b".into();
+        let both = DetectionSnapshot {
+            controllers: vec![a.clone(), b.clone()], ..Default::default()
+        };
+        let original_b = gyro_request(&bp, &ctx, &both, &b.id, 22);
+        let original_visit = original_b.wizard_visit;
+        let mut first = gyro_request(&bp, &ctx, &both, &a.id, 11);
+        assert_ne!(first.row_id, original_b.row_id);
+        // Synthetic endpoints have no producer generation in the real UI
+        // clock path. Admission still requires the exact endpoint and visit.
+        first.generation = None;
+        assert!(activate_with_generation(&mut bp, &ctx, first, || both.clone(), |request| {
+            let mut test = example();
+            test.shared = Arc::new(Mutex::new(View {
+                host: Some(request.origin),
+                wizard_visit: request.wizard_visit,
+                transport: Some(request.transport),
+                generation: request.generation,
+                ..Default::default()
+            }));
+            test.pad = request.pad;
+            test
+        }, |_| None, || None));
+        let (old_reader, old_pad) = {
+            let test = bp.settings.input_test.as_ref().unwrap();
+            (test.shared.clone(), test.pad.clone())
+        };
+        let now = Instant::now();
+        let tick = Duration::from_millis(8);
+        assert!(old_reader.lock().unwrap().ingest_pads_with_generation(
+            &old_pad, &both.controllers, false, now, |_| None,
+        ));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 640.0));
+        let mut render = |bp: &mut BigPicture, at, events, presses| {
+            let mut drew = false;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                drew = input_test_at_with_clock(bp, ui, &Theme::default(), 1.0, presses, false, at, || at);
+            });
+            textures.finish(&mut output);
+            assert!(drew);
+        };
+        render(&mut bp, now, vec![], &[]);
+        let point = ctx.read_response(Id::unique("close-controller-test")).unwrap().rect.center();
+        let touch = |pressed| vec![
+            egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                pos: point,
+                force: None,
+            },
+            egui::Event::PointerButton {
+                pos: point, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let down = now + tick;
+        let mut touch_down = vec![egui::Event::PointerMoved(point)];
+        touch_down.extend(touch(true));
+        render(&mut bp, down, touch_down, &[]);
+        assert!(!bp.settings.input_test.as_ref().unwrap().leaving);
+
+        // Queue the terminal observation immediately before the old visit's
+        // actual touch release. This is an in-memory observation only; there
+        // is no a/b runtime calibration scope and no real writer.
+        let released = down + tick;
+        let rate = [0.2, 0.1, -0.1];
+        let baseline = GyroReportStamp {
+            source: GyroReportSource::OdinEvdev, generation: 31, timestamp_ns: 1, received_at: down,
+        };
+        {
+            let test = bp.settings.input_test.as_mut().unwrap();
+            let mut cal = GyroCalibrator::with_params(true, 2, 15.0);
+            cal.start().unwrap();
+            assert!(finish_gyro_sample(&mut cal, Some(rate), false).is_none());
+            assert!(matches!(cal.state(), CalibrationState::Sampling { collected: 1, .. }));
+            test.gyro_calibrator = cal;
+            let mut reader = old_reader.lock().unwrap();
+            assert!(reader.motion_capture.start(Some(baseline), down));
+            let final_report = GyroReportStamp { timestamp_ns: 2, received_at: released, ..baseline };
+            reader.motion_capture.publish_scoped(Some(final_report), true, rate, released);
+            let terminal = reader.motion_capture.clone().take(released);
+            assert_eq!(terminal, Some(rate));
+            let mut no_return = test.gyro_calibrator.clone();
+            assert!(finish_gyro_sample(&mut no_return, terminal, false).is_some());
+            assert!(matches!(no_return.state(), CalibrationState::Completed));
+        }
+        render(&mut bp, released, touch(false), &[(Press::A, false)]);
+        let test = bp.settings.input_test.as_ref().unwrap();
+        assert!(test.leaving, "the real Close response initiated return");
+        assert!(matches!(test.gyro_calibrator.state(), CalibrationState::Cancelled));
+        assert_eq!(test.gyro_calibrator.bias(), GyroBias::default());
+        assert!(old_reader.lock().unwrap().motion_capture.take(released).is_none());
+        assert!(gyro_calibration_snapshot(&a.id).is_none());
+        assert!(gyro_calibration_snapshot(&b.id).is_none());
+
+        // Only twin B remains and a controller word from it lands while the
+        // old touch return is settling. It is not a replacement for A.
+        b.live.raw_buttons = 0x2000;
+        let late = released + tick;
+        assert!(old_reader.lock().unwrap().ingest_pads_with_generation(
+            &old_pad, std::slice::from_ref(&b), false, late, |_| None,
+        ));
+        render(&mut bp, late, vec![], &[(Press::A, false)]);
+        assert!(bp.settings.input_test.is_some(), "late press must drain inside old overlay");
+        render(&mut bp, late + tick, vec![], &[]);
+        render(&mut bp, late + tick + QUIET, vec![], &[]);
+        assert!(bp.settings.input_test.is_none());
+        assert_eq!(TestRequest::current_wizard_visit(&bp, &ctx), original_visit);
+        assert!(!bp.focus.take_press());
+        assert_eq!(bp.focus.current, Some(super::super::controller::controller_calibration_row_id("ctrl-refresh")));
+        assert!(wizard_gyro_cancel_row(&bp, &ctx).is_none(), "explicit return is not a later disconnect receipt");
+
+        assert!(navigate_controller_panel(&mut bp, false));
+        apply_controller_calibration_transition(&mut bp);
+        assert_eq!(bp.focus.current, Some(super::super::controller::controller_calibration_row_id("ctrl-rdz")));
+        assert!(navigate_controller_panel(&mut bp, true));
+        apply_controller_calibration_transition(&mut bp);
+        assert_ne!(TestRequest::current_wizard_visit(&bp, &ctx), original_visit);
+        assert!(!old_reader.lock().unwrap().ingest_pads_with_generation(
+            &old_pad, &both.controllers, false, late + tick + QUIET + tick, |_| None,
+        ));
+        assert!(old_reader.lock().unwrap().retired);
+
+        b.live.raw_buttons = 0;
+        let replacement = DetectionSnapshot { controllers: vec![b.clone()], ..Default::default() };
+        assert!(!activate_with_generation(&mut bp, &ctx, original_b, || replacement.clone(),
+            |_| panic!("retired visit re-opened same-model controller"), |_| Some(22), || None));
+        assert!(bp.settings.input_test.is_none());
+        let new_b = gyro_request(&bp, &ctx, &replacement, &b.id, 22);
+        let row = new_b.row_id;
+        assert!(activate_with_generation(&mut bp, &ctx, new_b, || replacement,
+            begin_synthetic_gyro, |_| Some(22), || None));
+        let new_test = bp.settings.input_test.as_ref().unwrap();
+        assert_eq!(new_test.pad.id, b.id);
+        assert!(!Arc::ptr_eq(&old_reader, &new_test.shared));
+        assert!(!new_test.shared.lock().unwrap().motion_capture.started());
+        assert_eq!(bp.focus.current, Some(row));
+    }
+
+    #[test]
     fn w53_gyro_wizard_stale_input_hides_readings_and_allows_explicit_back() {
         use super::super::{ActiveSkin, apply_live_skin_with_path, ControllerPanel,
             open_controller_panel, navigate_controller_panel};
