@@ -90,6 +90,7 @@ pub(super) struct ViewLayoutSnapshot {
     // Only authenticated document digest; never a cache/preview digest.
     resolved_digest: Option<String>,
     saved_gyro: Option<SavedGyroView>,
+    saved_commands: Option<super::SavedNativeCommands>,
     saved_rear: Option<EffectiveRearView>,
     rear_status: super::RearViewReadback,
     source_read: Option<super::ReadState>,
@@ -472,7 +473,7 @@ impl ViewLayoutSnapshot {
         });
         let mut out = Self { key: scope.back_id(), wake: scope.wake, choice: saved_choice.clone(), rows: Vec::new(),
             details: Vec::new(), document: resolved_document.map(DocumentView::from_document), resolved_identity,
-            resolved_digest, saved_gyro:None, saved_rear:None, rear_status:super::RearViewReadback::Unknown, source_read:None,
+            resolved_digest, saved_gyro:None, saved_commands:None, saved_rear:None, rear_status:super::RearViewReadback::Unknown, source_read:None,
             rear_device:None, rear_retired:false, pad_input:false, browse_available:false, local_buttons:None,
             observed_device:None,
             preview_document: preview_projection, preview_identity };
@@ -652,6 +653,41 @@ impl ViewLayoutSnapshot {
 
     pub(super) fn set_gyro_readback(&mut self, readback:Option<SavedGyroView>){
         self.saved_gyro=readback.filter(|_|self.resolved_digest.is_some());
+    }
+
+    pub(super) fn set_saved_commands(&mut self, commands: Option<super::SavedNativeCommands>) {
+        // ReadUnavailable retires the original authoritative receipt until a
+        // fresh visit/read. Do not resurrect it on an otherwise identical frame.
+        self.saved_commands = commands.filter(|saved| !self.rear_retired
+            && self.source_read == Some(super::ReadState::Ready)
+            && self.resolved_digest.as_ref() == Some(&saved.digest) && self.choice == saved.choice);
+    }
+
+    fn command_group(&self, scope: ReadOnlyVisit, selection: ViewSelection,
+        group: Option<&DocumentGroup>) -> Option<DocumentGroup> {
+        let bank = self.saved_commands.as_ref()?;
+        if selection.surface != ViewSurface::Gamepad || self.source_read != Some(super::ReadState::Ready)
+            || !self.matches(scope, &bank.choice) || (scope.visit.owner, scope.visit.game) != (bank.owner, bank.game)
+            || self.resolved_digest.as_ref() != Some(&bank.digest)
+            || self.document.as_ref()?.preset_key(selection) != Some(&bank.preset) { return None; }
+        let mut result = group?.clone();
+        for (&source, program) in &bank.programs {
+            let (control, machine, gesture, physical) = native_location(source);
+            for cmd in &program.commands {
+                let trigger = super::native_activator_label(cmd.activator);
+                let timing = super::native_activator_timing(cmd.activator)
+                    .map_or_else(String::new, |ms| format!(" ({ms} ms)"));
+                let outputs = std::iter::once(cmd.target).chain(cmd.subcommands.iter().copied())
+                    .map(|target| target.label()).collect::<Vec<_>>().join(" + ");
+                let label = format!("{} · {physical} · {trigger}{timing} → {outputs}", t!("Local override (saved)"));
+                result.bindings.push(DocumentBinding {
+                    pad_icon: trackpad_input_icon(machine, gesture),
+                    focus_key: Some(Id::new(("native-saved-command", bank.key, source as u8, cmd.id, &label))),
+                    source: machine.into(), input: String::new(), label, control,
+                });
+            }
+        }
+        Some(result)
     }
 
     pub(super) fn set_rear_readback(&mut self, readback: Option<EffectiveRearView>) {
@@ -905,6 +941,42 @@ fn trackpad_input_icon(source: &str, input: &str) -> Option<ConfiguratorIcon> {
         "dpad_west" => I::TrackpadLeft(left), "dpad_east" => I::TrackpadRight(left),
         _ => return None,
     })
+}
+
+// Placement and localized physical identity are one mapping. A generic
+// single-surface pad never borrows a side-specific diagram position.
+fn native_location(source: client::pads::NativeSource) -> (Option<Control>, &'static str, &'static str, String) {
+    use client::pads::NativeSource::*;
+    match source {
+        LtFull => (Some(Control::LT), "left_trigger", "", t!("Left Trigger Full Pull").to_owned()),
+        LtSoft => (Some(Control::LT), "left_trigger", "", t!("Left Trigger Soft Pull").to_owned()),
+        RtFull => (Some(Control::RT), "right_trigger", "", t!("Right Trigger Full Pull").to_owned()),
+        RtSoft => (Some(Control::RT), "right_trigger", "", t!("Right Trigger Soft Pull").to_owned()),
+        LeftStickClick => (Some(Control::L3), "left_joystick", "", t!("Left Stick Click").to_owned()),
+        LeftStickTouch => (Some(Control::LeftStick), "left_joystick", "", t!("Left Stick Touch").to_owned()),
+        RightStickClick => (Some(Control::R3), "right_joystick", "", t!("Right Stick Click").to_owned()),
+        RightStickTouch => (Some(Control::RightStick), "right_joystick", "", t!("Right Stick Touch").to_owned()),
+        LeftStickRing => (Some(Control::LeftStick), "left_joystick", "", format!("{} · {}", t!("Left Stick"), t!("Outer Ring Command"))),
+        RightStickRing => (Some(Control::RightStick), "right_joystick", "", format!("{} · {}", t!("Right Stick"), t!("Outer Ring Command"))),
+        LeftPadClick => (None, "left_trackpad", "click", t!("Left Trackpad Click").to_owned()),
+        LeftPadTouch => (None, "left_trackpad", "touch", t!("Left Trackpad Touch").to_owned()),
+        LeftPadUp => (None, "left_trackpad", "dpad_north", t!("Left Trackpad Up").to_owned()),
+        LeftPadDown => (None, "left_trackpad", "dpad_south", t!("Left Trackpad Down").to_owned()),
+        LeftPadLeft => (None, "left_trackpad", "dpad_west", t!("Left Trackpad Left").to_owned()),
+        LeftPadRight => (None, "left_trackpad", "dpad_east", t!("Left Trackpad Right").to_owned()),
+        RightPadClick => (None, "right_trackpad", "click", t!("Right Trackpad Click").to_owned()),
+        RightPadTouch => (None, "right_trackpad", "touch", t!("Right Trackpad Touch").to_owned()),
+        RightPadUp => (None, "right_trackpad", "dpad_north", t!("Right Trackpad Up").to_owned()),
+        RightPadDown => (None, "right_trackpad", "dpad_south", t!("Right Trackpad Down").to_owned()),
+        RightPadLeft => (None, "right_trackpad", "dpad_west", t!("Right Trackpad Left").to_owned()),
+        RightPadRight => (None, "right_trackpad", "dpad_east", t!("Right Trackpad Right").to_owned()),
+        SinglePadClick => (None, "trackpad", "click", t!("Trackpad Click").to_owned()),
+        SinglePadTouch => (None, "trackpad", "touch", t!("Trackpad Touch").to_owned()),
+        SinglePadUp => (None, "trackpad", "dpad_north", t!("Trackpad Up").to_owned()),
+        SinglePadDown => (None, "trackpad", "dpad_south", t!("Trackpad Down").to_owned()),
+        SinglePadLeft => (None, "trackpad", "dpad_west", t!("Trackpad Left").to_owned()),
+        SinglePadRight => (None, "trackpad", "dpad_east", t!("Trackpad Right").to_owned()),
+    }
 }
 
 fn diagram_icon(binding: &DocumentBinding, device: SummaryDeviceKind) -> Option<(usize, ConfiguratorIcon)> {
@@ -1760,7 +1832,9 @@ pub(super) fn draw_selected(
     let doc = snapshot.displayed_document(selection);
     let source_group = doc.and_then(|doc| doc.group(selection));
     let rear = snapshot.rear_group(selection, source_group);
-    let group = rear.as_ref().or(source_group);
+    let original = rear.as_ref().or(source_group);
+    let native = snapshot.command_group(scope, selection, original);
+    let group = native.as_ref().or(original);
     let (lower_group, selected_rows) = lower_rows(snapshot, scope, selection, doc, group);
     let lower_changed = reconcile_lower_focus(ui, focus, scope, selection, lower_group,
         selected_rows.iter().filter_map(|(_, id)| *id).collect());
@@ -1999,9 +2073,9 @@ pub(super) fn draw_selected(
                 ui,diagram,s,SummaryDeviceKind::SteamDeck,group,Some(diagram_focus)),
             (Some(AuthoredDevice::Xbox),Some(group),_) => paint_document_diagram_focused(
                 ui,diagram,s,SummaryDeviceKind::Xbox,group,Some(diagram_focus)),
-            (Some(AuthoredDevice::PlayStation),_,Some(source)) => paint_approximate_document_diagram(
+            (Some(AuthoredDevice::PlayStation),Some(source),Some(_)) => paint_approximate_document_diagram(
                 ui,diagram,s,paint::GlyphFamily::PlayStation,source,diagram_focus),
-            (Some(AuthoredDevice::Nintendo),_,Some(source)) => paint_approximate_document_diagram(
+            (Some(AuthoredDevice::Nintendo),Some(source),Some(_)) => paint_approximate_document_diagram(
                 ui,diagram,s,paint::GlyphFamily::Nintendo,source,diagram_focus),
             // Valid source commands, but no recognized physical family:
             // list the actual commands, never guess a device silhouette.
@@ -2312,6 +2386,102 @@ mod tests {
             assert!((bottom - scroll_at_end - screen.bottom()).abs() < 0.01);
         });
         finish_frame(&ctx, &mut out);
+    }
+
+    fn m43g_command_fixture() -> (serde_json::Value, Vec<client::pads::NativeBindingGroup>, ReadOnlyVisit,
+        LayoutDocument, ViewLayoutSnapshot) {
+        use client::pads::{NativeActivator as A, NativeCommand, NativeCommandProgram, NativeSource, NativeTarget as T};
+        let scope = ReadOnlyVisit { visit: ViewVisit { owner: 76561197960265729, ..visit().visit }, ..visit() };
+        let doc = LayoutDocument::parse(&W26_LAYOUT.replace("controller_neptune", "controller_xboxone")
+            .replace("Second group", "First group")).unwrap();
+        let mut sheet = ViewLayoutSnapshot::from_resolved_snapshot(scope, "Fixture", &BindingChoice::Auto,
+            Some(&doc), None, None, None, "en").unwrap();
+        sheet.set_source_read(Some(super::super::ReadState::Ready));
+        let exact = serde_json::json!({"scope_version":2, "owner":scope.visit.owner, "account":1, "game":42,
+            "login_epoch":9, "choice":BindingChoice::Auto, "layout_sha256":sheet.resolved_digest.as_ref().unwrap(),
+            "copy_sha256":"b".repeat(64), "set":"one", "index":0,
+            "device":{"backend":"SDL3","id":"fixture-one","vendor":0x28de,"product":0x1205,"generation":8,"epoch":"fixture"}});
+        let bank = client::pads::NativeBindingGroup { scope: exact.clone(), entries: Default::default(),
+            commands: [(NativeSource::RtFull, NativeCommandProgram { commands: vec![
+                NativeCommand { id:4, target:T::X, activator:A::Press, subcommands:vec![T::Lb] },
+                NativeCommand { id:9, target:T::Y, activator:A::LongPress { hold_ms:500 }, subcommands:vec![] },
+            ] })].into(), menus:Default::default() };
+        (exact, vec![bank], scope, doc, sheet)
+    }
+
+    #[test]
+    fn m43g_saved_commands_require_the_exact_bank_and_current_read() {
+        use super::super::{ReadState, RearViewReadback, SavedNativeCommands};
+        let (exact, groups, scope, _, mut sheet) = m43g_command_fixture();
+        let saved = SavedNativeCommands::from_groups(&exact, &groups).unwrap();
+        for (key,value) in [
+            ("owner",serde_json::json!(76561197960265730u64)), ("game",serde_json::json!(43)),
+            ("login_epoch",serde_json::json!(10)), ("copy_sha256",serde_json::json!("e".repeat(64))),
+            ("choice",serde_json::json!(BindingChoice::Community(73))), ("layout_sha256",serde_json::json!("f".repeat(64))),
+            ("set",serde_json::json!("two")), ("index",serde_json::json!(1)),
+        ] {
+            let mut changed = exact.clone(); changed[key] = value;
+            assert!(SavedNativeCommands::from_groups(&changed, &groups).is_none(), "{key}");
+        }
+        for (key,value) in [("id",serde_json::json!("fixture-two")),("generation",serde_json::json!(9)),("epoch",serde_json::json!("new"))] {
+            let mut changed = exact.clone(); changed["device"][key] = value;
+            assert!(SavedNativeCommands::from_groups(&changed, &groups).is_none(), "same-model endpoint {key}");
+        }
+        assert!(SavedNativeCommands::from_groups(&exact, &[groups[0].clone(),groups[0].clone()]).is_none());
+        let selection = ViewSelection::default();
+        sheet.set_saved_commands(Some(saved.clone()));
+        let rows = |sheet:&ViewLayoutSnapshot, scope, selection| {
+            let group = sheet.displayed_document(selection).and_then(|d|d.group(selection));
+            sheet.command_group(scope, selection, group)
+        };
+        assert!(rows(&sheet, scope, selection).is_some());
+        assert!(rows(&sheet, ReadOnlyVisit{ generation:scope.generation+1, ..scope }, selection).is_none());
+        assert!(rows(&sheet, scope, ViewSelection{group:1,..selection}).is_none());
+        assert!(rows(&sheet, scope, ViewSelection{surface:ViewSurface::Desktop,group:0}).is_none());
+        for state in [ReadState::Checking, ReadState::Preview, ReadState::Missing, ReadState::Failed] {
+            let mut bad = sheet.clone(); bad.set_source_read(Some(state)); bad.set_saved_commands(Some(saved.clone()));
+            assert!(rows(&bad, scope, selection).is_none());
+        }
+        sheet.set_rear_status(Some(ReadState::Ready), RearViewReadback::ReadUnavailable);
+        sheet.set_saved_commands(Some(saved));
+        assert!(rows(&sheet, scope, selection).is_none());
+    }
+
+    #[test]
+    fn m43g_view_layout_draws_saved_triggers_separately_without_replacing_vdf() {
+        let (exact, groups, scope, doc, mut sheet) = m43g_command_fixture();
+        let original = doc.write();
+        let before = groups[0].clone();
+        let saved = super::super::SavedNativeCommands::from_groups(&exact, &groups).unwrap();
+        sheet.set_saved_commands(Some(saved));
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut focus = Focus::default();
+        let gamepad = ViewSelection::default();
+        for (selection, present) in [(gamepad,true),(ViewSelection{group:1,..gamepad},false),
+            (ViewSelection{surface:ViewSurface::Desktop,group:0},false),(gamepad,true)] {
+            let raw = egui::RawInput { screen_rect:Some(Rect::from_min_size(pos2(0.0,0.0),vec2(520.0,5400.0))), ..Default::default() };
+            let mut answer = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                focus.begin(ui, None, false);
+                answer = Some(draw_selected(ui, &mut focus, 10.0, 0.0, 490.0, 1.5, scope,
+                    &sheet, &BindingChoice::Auto, selection, false, true));
+            });
+            textures.finish(&mut out);
+            let (height,intent) = answer.unwrap();
+            assert!(height > 0.0); assert_eq!(intent,None);
+            let has = |needle:&str| out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if !text.galley.elided && text.galley.text().contains(needle)));
+            assert_eq!(has(&format!("{} → X + LB", t!("Regular press"))), present);
+            assert_eq!(has(&format!("{} (500 ms) → Y", t!("Long press"))), present);
+            if present {
+                assert!(has(t!("Right Trigger Full Pull")) && has(t!("Local override (saved)")));
+                assert!(has("Space"), "original VDF command remains independently readable");
+            }
+        }
+        assert_eq!(doc.write(), original);
+        assert_eq!(groups[0], before);
     }
 
     #[test]
