@@ -859,7 +859,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
             | Event::GroupMessageDeleted { .. } | Event::GroupMessageReaction { .. }
             | Event::NotificationAccess { .. } | Event::InventoryAccess { .. } | Event::FeeRules(_)
             | Event::Regions(_) | Event::Email { .. } | Event::Level(_) | Event::Profile(_)
-            | Event::OfflinePlaytime(_) => return Silent,
+            | Event::OfflinePlaytime(_) | Event::OfflinePlayHistory { .. } => return Silent,
             Event::Personas(_) | Event::Friends(_) | Event::AppNames(_)
             | Event::AchievementProgress(_) | Event::Achievements { .. } | Event::AchievementUnlocks { .. }
             | Event::FamilyRunningApps { .. } | Event::Notifications(_) | Event::CloudPending(_)
@@ -885,7 +885,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         | Event::AchievementUnlocks { .. } | Event::Wishlist(_) | Event::Cart(_) | Event::FollowedApps(_)
         | Event::StoreRecsStarted(_) | Event::StoreRecommendations { .. } => C::Catalog,
         Event::Wallet { .. } | Event::AccountInfo { .. } | Event::FeeRules(_) | Event::Regions(_)
-        | Event::Email { .. } | Event::Level(_) | Event::Profile(_) | Event::OfflinePlaytime(_)
+        | Event::Email { .. } | Event::Level(_) | Event::Profile(_) | Event::OfflinePlaytime(_) | Event::OfflinePlayHistory { .. }
         | Event::InventoryAccess { .. } => C::Account,
         Event::NotificationAccess { .. } | Event::Notifications(_) | Event::NotificationsArrived(_)
         | Event::NotificationPopupOffer { .. } | Event::NotificationPopupRetired => C::Notif,

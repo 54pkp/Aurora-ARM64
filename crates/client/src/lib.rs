@@ -3546,6 +3546,8 @@ pub enum Event {
     /// Play sessions recorded while not connected: (game, seconds in all,
     /// seconds not on Steam yet). Replaces the earlier list.
     OfflinePlaytime(Vec<(AppId, u64, u64)>),
+    /// Atomic persisted duration/date snapshot, emitted on the originating login's sink.
+    OfflinePlayHistory { owner: SteamId, rows: Vec<(AppId, u64, u64, Option<u64>)> },
     /// Games whose Steam Cloud upload waits for a connection (full list).
     CloudPending(Vec<AppId>),
     /// Same owner/login/connection/read publication, not two independent list events.

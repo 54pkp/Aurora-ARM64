@@ -22378,7 +22378,7 @@ impl Online {
 
     /// Offline play time and waiting cloud uploads, for the UI.
     fn send_offline_lists(&self, sink: &Sink) {
-        sink(Event::OfflinePlaytime(offline::playtime_totals(&offline::play_sessions(self.me))));
+        sink(offline_play_history_event(self.me, &offline::play_sessions(self.me)));
         self.send_pending_saves(sink);
     }
 
@@ -23069,7 +23069,7 @@ impl Online {
                         }
                         Err(e) => tracing::warn!("offline play time not sent: {e}"),
                     }
-                    sink(Event::OfflinePlaytime(offline::playtime_totals(&offline::play_sessions(me))));
+                    sink(offline_play_history_event(me, &offline::play_sessions(me)));
                 }
             }
             if offline::SEND_TO_STEAM {
@@ -23179,7 +23179,7 @@ fn w52_m26s_requested_terminal_is_adjacent_not_abnormal() {
     events.clear();
     publish_offline_stop(41, &[], 7, true, |event| events.push(event));
     assert!(matches!(events.as_slice(), [
-        Event::OfflinePlaytime(_),
+        Event::OfflinePlayHistory { owner: 7, .. },
         Event::RequestedGameExit { owner: 7, app_id: 41 },
         Event::GameStopped { app_id: 41 },
     ]));
@@ -23217,10 +23217,14 @@ fn w24_native_launcher_terminal_is_adjacent_and_rejects_retired_scope() {
     }
 }
 
+fn offline_play_history_event(owner: SteamId, sessions: &[offline::PlaySession]) -> Event {
+    Event::OfflinePlayHistory { owner, rows: offline::persisted_play_history(sessions, Some(unix_now())) }
+}
+
 /// Deliver a matched local-stop pair in order; no intervening cloud I/O and no
 /// derived totals from a different owner's account or an unpersisted duration.
 fn publish_offline_stop(app_id: AppId, sessions: &[offline::PlaySession], owner: SteamId, requested: bool, mut emit: impl FnMut(Event)) {
-    emit(Event::OfflinePlaytime(offline::playtime_totals(sessions)));
+    emit(offline_play_history_event(owner, sessions));
     emit_requested_game_exit(app_id, owner, requested, &mut emit);
     emit(Event::GameStopped { app_id });
 }
@@ -23231,7 +23235,7 @@ fn local_stop_notifies_current_totals_once_before_stopped() {
     let mut events = Vec::new();
     publish_offline_stop(41, &[session.clone(), session], 7, false, |event| events.push(event));
     let mut received = events.into_iter();
-    assert!(matches!(received.next(), Some(Event::OfflinePlaytime(rows)) if rows == [(41, 65, 65)]));
+    assert!(matches!(received.next(), Some(Event::OfflinePlayHistory { owner: 7, rows }) if rows == [(41, 65, 65, Some(100))]));
     assert!(matches!(received.next(), Some(Event::GameStopped { app_id: 41 })));
     assert!(received.next().is_none());
 }

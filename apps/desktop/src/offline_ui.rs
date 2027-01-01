@@ -1895,10 +1895,12 @@ fn indexed_play_history_at(
         .or_else(|| local.and_then(|g| g.playtime_minutes));
     let remote_last = remote.and_then(|g| g.last_played);
     let local_last = local.and_then(|g| g.last_played);
-    let last = client::offline::latest_personal_last_played(remote_last, local_last, now);
+    let ledger_start = state.offline_last_played.get(&id).copied();
+    let last = client::offline::latest_personal_last_played(remote_last, local_last, now)
+        .max(local::valid_personal_last_played(ledger_start, now));
     // A contradictory future/clock-unverified time is unknown, not evidence
     // that the game was never played. Duration arithmetic remains independent.
-    let unverified_date = [remote_last, local_last].into_iter().flatten()
+    let unverified_date = [remote_last, local_last, ledger_start].into_iter().flatten()
         .any(|date| date > 0 && local::valid_personal_last_played(Some(date), now).is_none());
     // The reported part can already be in the account total. Never add it again.
     let (total, pending) = state.offline_playtime.get(&id).copied().unwrap_or_default();
@@ -1912,6 +1914,24 @@ fn indexed_play_history_at(
 mod play_history_tests {
     use super::play_history;
     use client::{Event, State};
+
+    #[test]
+    fn m45v_ledger_story_is_owner_bound_and_does_not_add_reported_minutes_twice() {
+        let mut s = State::default();
+        let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
+        let snapshot = || Event::OfflinePlayHistory { owner: 2, rows: vec![(41, 240, 60, Some(300))] };
+        let read = |s: &State, remote_last| {
+            let remote = model::PlayerGame { app_id: 41, playtime_minutes: 10, last_played: remote_last, ..Default::default() };
+            super::indexed_play_history_at(s, 41, None, Some(&remote), Some(400))
+        };
+        s.apply(&login(2)); s.apply(&snapshot());
+        assert_eq!((read(&s, Some(100)).last, read(&s, None).minutes), (Some(300), Some(11)));
+        assert_eq!(read(&s, Some(390)).last, Some(390));
+        s.apply(&login(1)); s.apply(&snapshot());
+        assert_eq!((read(&s, None).last, read(&s, None).minutes), (None, Some(10)));
+        s.apply(&Event::OfflinePlaytime(vec![(41, 180, 60)]));
+        assert_eq!(read(&s, None).last, None);
+    }
 
     #[test]
     fn retired_and_demo_sessions_do_not_project_history_or_pending_rows() {

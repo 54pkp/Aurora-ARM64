@@ -588,6 +588,8 @@ pub struct State {
     /// Play time recorded while not connected: game -> (seconds in all,
     /// seconds not on Steam yet).
     pub offline_playtime: HashMap<AppId, (u64, u64)>,
+    /// Starts proven by the current owner's persisted play ledger (display only).
+    pub offline_last_played: std::collections::BTreeMap<AppId, u64>,
     /// Games whose Steam Cloud upload waits for a connection.
     pub cloud_pending: std::collections::HashSet<AppId>,
     /// For display only. Ownership of the record does not verify current files.
@@ -1895,6 +1897,7 @@ impl State {
                     self.notifications = None;
                     self.reset_account_catalog();
                     self.offline_playtime.clear();
+                    self.offline_last_played.clear();
                     self.cloud.clear();
                     self.cloud_syncing.clear();
                     self.cloud_pending.clear();
@@ -3549,7 +3552,16 @@ impl State {
                     self.retire_cart();
                 }
             }
-            Event::OfflinePlaytime(list) => self.offline_playtime = list.iter().map(|&(a, total, pending)| (a, (total, pending))).collect(),
+            Event::OfflinePlaytime(list) => {
+                self.offline_playtime = list.iter().map(|&(a, total, pending)| (a, (total, pending))).collect();
+                self.offline_last_played.clear(); // Duration-only legacy snapshot.
+            }
+            Event::OfflinePlayHistory { owner, rows } => {
+                if self.phase == Phase::LoggedIn && *owner != 0 && *owner == self.steam_id && self.account != "demo" {
+                    self.offline_playtime = rows.iter().map(|&(a, total, pending, _)| (a, (total, pending))).collect();
+                    self.offline_last_played = rows.iter().filter_map(|&(a, _, _, last)| Some((a, last?))).collect();
+                }
+            }
             Event::CloudPending(list) => {
                 self.cloud_pending_owned.clear();
                 self.cloud_pending = list.iter().copied().collect();

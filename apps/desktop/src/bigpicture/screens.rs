@@ -2232,6 +2232,7 @@ fn recent_games_fingerprint(app: &SteamApp, hidden: &std::collections::BTreeSet<
     // Replacements of an equally long catalog/history can change displayed names.
     (app.local_rev, app.apps_rev, app.player_games_rev).hash(&mut h);
     crate::offline_ui::owns_local_history(&app.state, &app.local.accounts).hash(&mut h);
+    app.state.offline_last_played.hash(&mut h);
     for row in &app.state.offline_playtime {
         row.hash(&mut h);
     }
@@ -4427,6 +4428,7 @@ fn hash_steam_catalog_source(app: &SteamApp, folders: &FolderCheck, h: &mut impl
             g.size_on_disk, std::mem::discriminant(&g.state)).hash(h);
     }
     crate::offline_ui::owns_local_history(state, &app.local.accounts).hash(h);
+    state.offline_last_played.hash(h);
     for row in &state.offline_playtime { row.hash(h); }
     let history = state.player_games.get(&state.steam_id).and_then(|r| r.as_ref().ok());
     history.map(Vec::len).hash(h);
@@ -9267,6 +9269,7 @@ fn library_fingerprint(
         .hash(&mut h);
     client::family::state_fingerprint(&f.app.state).hash(&mut h);
     crate::offline_ui::owns_local_history(&f.app.state, &f.app.local.accounts).hash(&mut h);
+    f.app.state.offline_last_played.hash(&mut h);
     for row in &f.app.state.offline_playtime {
         row.hash(&mut h);
     }
@@ -9791,6 +9794,21 @@ mod w22_library_search_sort {
     }
 
     #[test]
+    fn m45v_recent_grid_uses_the_same_persisted_date_as_the_card() {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 2, account: "fixture".into() });
+        state.apply(&client::Event::OfflinePlayHistory { owner: 2, rows: vec![(42, 60, 60, Some(300))] });
+        let old = model::PlayerGame { app_id: 41, last_played: Some(200), ..Default::default() };
+        let mut rows = [41, 42].into_iter().map(|id| {
+            let history = crate::offline_ui::indexed_play_history(&state, id, None, Some(&old));
+            row(id, "Same title".into(), true, history.last.unwrap_or(0), None, None)
+        }).collect();
+        order_steam_library_rows(&mut rows, "", Sort::Recent, Some(Sort::Recent), None, None);
+        assert_eq!(rows.iter().map(|r| (r.item.app_id, r.item.last_played_unix)).collect::<Vec<_>>(),
+            [(42, Some(300)), (41, Some(200))]);
+    }
+
+    #[test]
     fn explicit_default_choice_is_scoped_and_never_revives_after_change() {
         let current = scope();
         let mut view = LibraryView::default();
@@ -10277,6 +10295,7 @@ fn steam_library_source_fingerprint(ui: &Ui, app: &SteamApp, folders: &FolderChe
     (folders.fingerprint, folder_digest, history_digest).hash(&mut h);
     ordinary_install_inventory_complete(app).hash(&mut h);
     crate::offline_ui::owns_local_history(state, &app.local.accounts).hash(&mut h);
+    state.offline_last_played.hash(&mut h);
     for row in &state.offline_playtime { row.hash(&mut h); }
     // Launch/transfer progress belongs to Home, not the Library catalog.
     h.finish()

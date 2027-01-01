@@ -296,6 +296,7 @@ fn account_event(event: &Event) -> bool {
             | ConnectionErrorScoped { .. }
             | Link(_)
             | OfflinePlaytime(_)
+        | OfflinePlayHistory { .. }
             | AccountInfo { .. }
             | Wallet { .. }
             | Apps(_)
@@ -874,6 +875,10 @@ mod tests {
         drop(generation);
         let current = LoginEvents::new(&out);
         worker(Event::OfflinePlaytime(vec![(7, 90, 0)]));
+        let dated = || Event::OfflinePlayHistory { owner: 7, rows: vec![(7, 90, 0, Some(123))] };
+        worker(dated()); // Retired source, even if the account number is reused.
+        (current.events)(dated());
+        assert!(matches!(rx.try_recv(), Ok(Event::OfflinePlayHistory { owner: 7, rows }) if rows == [(7, 90, 0, Some(123))]));
         (current.events)(Event::OfflinePlaytime(vec![(8, 30, 30)]));
         assert!(matches!(rx.try_recv(), Ok(Event::OfflinePlaytime(v)) if v == [(8, 30, 30)]));
         assert!(rx.try_recv().is_err());
