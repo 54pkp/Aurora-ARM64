@@ -20321,10 +20321,6 @@ mod tests {
     /// projection and opaque native evidence are synthetic; no writer runs.
     #[test]
     fn w53_action_set_review_back_waits_for_the_same_painted_source() {
-        use crate::app::SteamApp;
-        use crate::bigpicture::{focus::Dir, steam_ui::controller as overview};
-        use cfg_paint::ConfiguratorNavTab as Tab;
-        const GAME: AppId = 4242;
         const NAME: &str = "w53_action_set_review_back_waits_for_the_same_painted_source";
         const CHILD: &str = "AURORA_M43L_ACTION_SET_RETURN_CHILD";
         const DONE: &str = "M43L_ACTION_SET_RETURN_OK";
@@ -20349,12 +20345,24 @@ mod tests {
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let mut textures = crate::test_textures::FrameTextures::default();
-        let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        super::super::with_screen_replay_app(ctx.clone(), |app| {
+            paint_action_set_review_return(&ctx, app, &mut textures);
+        });
+        println!("{DONE}");
+    }
+
+    // Keep construction of the large app, reset state and per-case picture
+    // out of the frame that replays input and paints on the default test stack.
+    fn paint_action_set_review_return(ctx: &egui::Context, app: &mut crate::app::SteamApp,
+        textures: &mut crate::test_textures::FrameTextures) {
+        use crate::bigpicture::{focus::Dir, steam_ui::controller as overview};
+        use cfg_paint::ConfiguratorNavTab as Tab;
+        const GAME: AppId = 4242;
         assert!(app.demo && app.local.games.is_empty());
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         app.client = client::Client::from_sender(tx);
         app.demo = false;
-        app.state = client::State::default();
+        super::super::reset_screen_replay_state(app);
         app.state.link = client::Link::Online;
         app.state.phase = client::state::Phase::LoggedIn;
         app.state.steam_id = model::account_to_steam_id(91);
@@ -20388,10 +20396,9 @@ mod tests {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1700.0, 1300.0));
         let frame_base = ctx.cumulative_frame_nr();
         for overview_mode in [false, true] {
-            for case in 0..8 {
+            let mut paint_case = |case, bp: &mut BigPicture| {
                 // Success with real index reordering, or explicit failure/absence,
                 // changed visit/digest, invalid scope, user direction or fresh Back.
-                let mut bp = BigPicture::default();
                 bp.active = true;
                 bp.surface = crate::bigpicture::PictureSurface::Launcher;
                 bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
@@ -20484,16 +20491,16 @@ mod tests {
                     let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(now),
                         events, focused: true, ..Default::default() }, |ui| {
                         let mut actions = Vec::new();
-                        let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                        let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
                             s: 1.0, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
                             lt: false, rt: false, start: false, stick_scroll: 0.0 };
                         bp.preferred = None;
                         bp.focus.begin(ui, (case == 6 && frame == 2).then_some(Dir::Down),
                             frame < 3 || frame == 4);
                         if overview_mode {
-                            prepare_overview_return(&mut bp, ui, GAME);
+                            prepare_overview_return(bp, ui, GAME);
                             bp.preferred = bp.preferred.or(Some(neutral));
-                            let quick = overview_summary_scoped(&mut bp, ui, &f, GAME, None);
+                            let quick = overview_summary_scoped(bp, ui, &f, GAME, None);
                             let model = overview::ControllerOverviewModel {
                                 app_id: GAME, game_title: "Synthetic fixture",
                                 steam_input_preference: overview::ControllerInputPreference::FollowDefault,
@@ -20508,10 +20515,10 @@ mod tests {
                         } else {
                             let mut picker = std::mem::take(&mut bp.settings.layout);
                             let first = picker.displayed.replace(picker.epoch) != Some(picker.epoch);
-                            if first { fence_action_set_return_paint(&mut bp, ui, &mut picker.action_set_return_contact); }
-                            drain_action_set_return_contact(&mut bp, ui, &mut picker.action_set_return_contact);
+                            if first { fence_action_set_return_paint(bp, ui, &mut picker.action_set_return_contact); }
+                            drain_action_set_return_contact(bp, ui, &mut picker.action_set_return_contact);
                             let input_ready = !first && !bp.focus.moved;
-                            draw_steam_configurator_editor(&mut bp, ui, &mut f, &mut picker, visit, GAME,
+                            draw_steam_configurator_editor(bp, ui, &mut f, &mut picker, visit, GAME,
                                 0.0, input_ready, &BindingChoice::Auto, &template, &cfg, &cfg,
                                 None, &spec, &[]);
                             bp.settings.layout = picker;
@@ -20548,9 +20555,11 @@ mod tests {
                     assert!(bp.settings.layout.view == View::Closed);
                 }
                 assert!(bp.settings.layout.action_set_focus_return.is_none());
+            };
+            for case in 0..8 {
+                super::super::with_screen_fixture(BigPicture::default, |bp| paint_case(case, bp));
             }
         }
-        println!("{DONE}");
     }
 
     #[test]

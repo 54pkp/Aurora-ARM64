@@ -26191,15 +26191,32 @@ fn m43g_presented_guide_chord_reaches_public_lens_once_in_both_drains() {
         assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("M43G_GUIDE_OK"), "{result:?}");
         return;
     }
-    // Box the constructor result directly: an intermediate by-value fixture
-    // would reserve another complete SteamApp while SteamApp::new runs.
+    // The debug constructor's by-value return slot is still large even
+    // with Box::new(make()). As in the isolated screen/desktop fixtures,
+    // allocate the unpolled future in its own frame, keep T in its pinned
+    // heap frame across a ready await, then borrow it for the actual replay.
+    // The original libtest child/thread and its default stack do all work.
     #[inline(never)]
-    fn make_app(ctx: &egui::Context) -> Box<crate::app::SteamApp> {
-        let mut app = Box::new(crate::app::SteamApp::new(
-            &eframe::CreationContext::_new_kittest(ctx.clone()), None,
-        ));
-        configure_qam_painter_test_app(&mut app);
-        app
+    fn with_guide_fixture<T>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T)) {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        #[inline(never)]
+        fn storage<T>(
+            make: impl FnOnce() -> T, visit: impl FnOnce(&mut T),
+        ) -> std::pin::Pin<Box<impl Future<Output = ()>>> {
+            Box::pin(async move {
+                let mut value = make();
+                std::future::ready(()).await;
+                visit(&mut value);
+            })
+        }
+
+        let mut fixture = storage(make, visit);
+        match fixture.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(()) => {},
+            Poll::Pending => unreachable!("guide fixture has no pending work"),
+        }
     }
 
     #[inline(never)]
@@ -26215,8 +26232,7 @@ fn m43g_presented_guide_chord_reaches_public_lens_once_in_both_drains() {
     // frame locals. Only the actual presentation pass needs the painter locals.
     #[inline(never)]
     fn run_drain(ctx: &egui::Context, app: &crate::app::SteamApp,
-        textures: &mut crate::test_textures::FrameTextures, split: bool) {
-        let mut bp = Box::<BigPicture>::default();
+        bp: &mut BigPicture, textures: &mut crate::test_textures::FrameTextures, split: bool) {
         bp.active = true;
         bp.skin.set_skin(super::steam_skin_switch::ActiveSkin::SteamGameMode);
         bp.open(super::Page::Tab(super::Tab::Downloads), 0.0);
@@ -26233,9 +26249,9 @@ fn m43g_presented_guide_chord_reaches_public_lens_once_in_both_drains() {
                 let scope = |bp: &BigPicture| super::magnifier::launcher_session(app)
                     .zip(super::magnifier::public_page(bp,app,ctx));
                 if let Some(event) = show.take() {
-                    let original = scope(&bp);
+                    let original = scope(bp);
                     bp.drain_guide_sheet(ctx,event,true,original);
-                    present_guide(ui, &mut bp);
+                    present_guide(ui, bp);
                 } else if step == 1 {
                     if let Some(event) = chord.take() { bp.drain_guide_sheet(ctx,event,true,None); }
                     if !split { bp.drain_guide_sheet(ctx,input::PadEvent::GuideChordSheet(false,None),true,None); }
@@ -26256,11 +26272,21 @@ fn m43g_presented_guide_chord_reaches_public_lens_once_in_both_drains() {
     }
 
     let ctx = egui::Context::default();
-    let app = make_app(&ctx);
-    let mut textures = crate::test_textures::FrameTextures::default();
-    for split in [false, true] {
-        run_drain(&ctx, &app, &mut textures, split);
-    }
+    with_guide_fixture(
+        || crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None),
+        |app| {
+            configure_qam_painter_test_app(app);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            for split in [false, true] {
+                // BigPicture is also wide. Construct each original fresh page
+                // before entering the drain, and keep page and app borrows in
+                // their heap fixtures throughout the same real frame sequence.
+                with_guide_fixture(BigPicture::default, |bp| {
+                    run_drain(&ctx, app, bp, &mut textures, split);
+                });
+            }
+        },
+    );
     println!("M43G_GUIDE_OK");
 }
 
