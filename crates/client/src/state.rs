@@ -5,7 +5,7 @@ use model::{
     AppId, ChatGroup, ChatMessage, ChatRoomId, GroupBanInfo, GroupChatId, GroupInviteInfo, GroupInviteLink, GroupMessage, OwnedApp, Persona,
     PersonaState, ProfileInfo, Relationship, SteamId, steam_id_to_account,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -325,6 +325,7 @@ pub struct State {
     avatar_motion_profiles: crate::read_cache::ReadCache<SteamId, (Option<String>, Option<String>), 64>,
     /// Loaded inventories by (account, app, context).
     pub inventories: crate::read_cache::ReadCache<(SteamId, AppId, u64), model::Inventory, 32>,
+    inventory_reads: HashSet<(SteamId, AppId, u64)>,
     /// Market prices by (app, market hash name).
     pub market_prices: crate::read_cache::ReadCache<(AppId, String), Result<model::MarketPrice, String>, 128>,
     pub my_listings: Option<Result<model::MyListings, String>>,
@@ -442,6 +443,7 @@ pub struct State {
     pub fee_rules: model::fees::Rules,
     /// Games with inventories, by account.
     pub inventory_apps: HashMap<SteamId, Result<Vec<model::InventoryApp>, String>>,
+    inventory_app_reads: HashSet<SteamId>,
     /// Games on profiles (yours and friends'), or why they're hidden.
     pub player_games: crate::read_cache::ReadCache<SteamId, Result<Vec<model::PlayerGame>, String>, 32>,
     /// Your achievements per game: (unlocked, total).
@@ -1825,6 +1827,8 @@ impl State {
                 self.notification_access = None;
                 self.cloud_pending_owned.clear();
                 self.inventory_access = None;
+                self.inventory_reads.clear();
+                self.inventory_app_reads.clear();
                 self.retire_quotes();
                 self.my_reviews.clear();
                 self.wishlist_status = Default::default();
@@ -1889,8 +1893,15 @@ impl State {
                 }
                 self.profiles.insert(p.steam_id, p.clone());
             }
+            Event::InventoryReadStarted { steam_id, app_id, context_id } => {
+                if self.phase == Phase::LoggedIn && self.online() {
+                    self.inventory_reads.insert((*steam_id, *app_id, *context_id));
+                }
+            }
             Event::Inventory(inv) => {
-                self.inventories.insert((inv.steam_id, inv.app_id, inv.context_id), inv.clone());
+                let key = (inv.steam_id, inv.app_id, inv.context_id);
+                self.inventory_reads.remove(&key);
+                self.inventories.insert(key, inv.clone());
             }
             Event::MarketPrice { app_id, hash_name, full, result } => {
                 let Some(currency) = self.market_currency() else { return };
@@ -2355,7 +2366,13 @@ impl State {
             // A listing can be awaiting confirmation or already reflected in
             // a newer inventory read. The UI requests a fresh snapshot once.
             Event::ItemListed { .. } | Event::ListingCancelled { .. } | Event::BuyOrderCancelled { .. } => {}
+            Event::InventoryAppsReadStarted { steam_id } => {
+                if self.phase == Phase::LoggedIn && self.online() {
+                    self.inventory_app_reads.insert(*steam_id);
+                }
+            }
             Event::InventoryApps { steam_id, result } => {
+                self.inventory_app_reads.remove(steam_id);
                 self.inventory_apps.insert(*steam_id, result.clone());
             }
             Event::PlayerGames { steam_id, result } => {
@@ -3467,6 +3484,8 @@ impl State {
                     self.retire_voice();
                     self.notification_access = None;
                     self.inventory_access = None;
+                    self.inventory_reads.clear();
+                    self.inventory_app_reads.clear();
                     self.retire_quotes();
                     self.my_reviews.clear();
                     self.wishlist_status = Default::default();
@@ -4166,6 +4185,16 @@ impl State {
     /// Connected to Steam (not offline mode, not reconnecting).
     pub fn online(&self) -> bool {
         self.link == crate::Link::Online
+    }
+
+    /// True while the admitted read has not returned; an older cache entry
+    /// (including an empty one) is not the outcome of this request.
+    pub fn inventory_refreshing(&self, steam_id: SteamId, app_id: AppId, context_id: u64) -> bool {
+        self.inventory_reads.contains(&(steam_id, app_id, context_id))
+    }
+
+    pub fn inventory_apps_refreshing(&self, steam_id: SteamId) -> bool {
+        self.inventory_app_reads.contains(&steam_id)
     }
 
     fn preparing_launch(&self, app_id: AppId) -> bool {

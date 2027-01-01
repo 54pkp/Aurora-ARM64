@@ -3638,6 +3638,8 @@ pub enum Event {
     Profile(ProfileInfo),
     /// Your account's email address (shown in Settings → Account).
     Email { address: String, validated: bool },
+    /// The exact transport has admitted a new request for this item category.
+    InventoryReadStarted { steam_id: SteamId, app_id: AppId, context_id: u64 },
     Inventory(model::Inventory),
     MarketPrice { app_id: AppId, hash_name: String, full: bool, result: Result<model::MarketPrice, String> },
     /// A listing receipt is not an inventory snapshot. Ok(true) requires a further confirmation.
@@ -3765,6 +3767,8 @@ pub enum Event {
     FeeRules(model::fees::Rules),
     ListingCancelled { listing_id: u64, result: Result<(), String> },
     BuyOrderCancelled { order_id: u64, result: Result<(), String> },
+    /// The exact transport has admitted a new directory read for this owner.
+    InventoryAppsReadStarted { steam_id: SteamId },
     /// Games with inventories for an account, or why it's unknown ("private").
     InventoryApps { steam_id: SteamId, result: Result<Vec<model::InventoryApp>, String> },
     /// Games on a profile, or why they can't be shown ("private").
