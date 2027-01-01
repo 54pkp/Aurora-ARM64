@@ -7298,6 +7298,136 @@ mod tray_restore_tests {
     }
 }
 
+// Ordinary inventory refresh and an explicit Installed Files rescan use
+// the same library worker, but only the exact latter receipt can discharge
+// its UI wait. The inventory is global, not owned by a Properties visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum InstalledScanState { Idle, Requested, Unconfirmed }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalReloadStamp {
+    sequence: u64,
+    installed_owner: Option<(u64,u64)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InstalledScanFlight<V> {
+    stamp: LocalReloadStamp,
+    viewport: V,
+    frame: u64,
+    requested_at: f64,
+    dispatched: bool,
+    failed: bool,
+}
+
+struct LocalReloadTracker<V> {
+    next: u64,
+    published: u64,
+    installed: Option<InstalledScanFlight<V>>,
+}
+impl<V> Default for LocalReloadTracker<V> {
+    fn default() -> Self { Self { next: 0, published: 0, installed: None } }
+}
+impl<V: Copy + Eq> LocalReloadTracker<V> {
+    fn next_stamp(&mut self, installed_owner: Option<(u64,u64)>) -> Option<LocalReloadStamp> {
+        self.next = self.next.checked_add(1)?;
+        Some(LocalReloadStamp { sequence: self.next, installed_owner })
+    }
+    fn state(&self, owner: Option<(u64,u64)>, now: f64) -> InstalledScanState {
+        let Some(flight) = self.installed.filter(|f| owner.is_some() && f.stamp.installed_owner == owner)
+            else { return InstalledScanState::Idle; };
+        if !flight.failed && now.is_finite() && now >= flight.requested_at
+            && now < flight.requested_at + 15.0 {
+            InstalledScanState::Requested
+        } else { InstalledScanState::Unconfirmed }
+    }
+    fn reserve(&mut self, owner: (u64,u64), viewport: V, frame: u64, now: f64) -> bool {
+        if owner.0 == 0 || owner.1 == 0 || !now.is_finite()
+            || self.state(Some(owner),now) == InstalledScanState::Requested { return false; }
+        let Some(stamp) = self.next_stamp(Some(owner)) else { return false; };
+        self.installed=Some(InstalledScanFlight {
+            stamp,viewport,frame,requested_at:now,dispatched:false,failed:false
+        });
+        true
+    }
+    fn take_reserved(&mut self, owner: Option<(u64,u64)>, viewport: V, frame: u64) -> Option<LocalReloadStamp> {
+        let flight=self.installed.as_mut()?;
+        if owner.is_none() || owner!=flight.stamp.installed_owner || viewport!=flight.viewport
+            || frame!=flight.frame || flight.dispatched || flight.failed { return None; }
+        flight.dispatched=true;
+        Some(flight.stamp)
+    }
+    fn retire_installed(&mut self) { self.installed=None; }
+    fn complete(&mut self, stamp: LocalReloadStamp, owner: Option<(u64,u64)>, success: bool) -> bool {
+        // Generic results may publish, but never release Installed Files.
+        // Reject any stale publication (even if it arrives in the same drain).
+        let publish=success && stamp.sequence!=0 && stamp.sequence<=self.next
+            && stamp.sequence>self.published;
+        if stamp.installed_owner.is_some() {
+            let Some(flight)=self.installed.as_mut() else{return false;};
+            if flight.stamp!=stamp || owner!=stamp.installed_owner || !flight.dispatched
+                || flight.failed {return false;}
+            if !publish {flight.failed=true; return false;}
+            self.installed=None;
+        }
+        if publish {self.published=stamp.sequence;}
+        publish
+    }
+}
+
+struct LocalReloadReceipt {
+    stamp: LocalReloadStamp,
+    snapshot: Option<LocalState>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_installed_scan_tracker_contract(){
+    use InstalledScanState::*;
+    let owner=(7,1);
+    let mut tracker=LocalReloadTracker::<u8>::default();
+    assert_eq!(tracker.state(Some(owner),10.0),Idle);
+    assert!(tracker.reserve(owner,3,1,10.0));
+    assert!(!tracker.reserve(owner,3,2,10.2));
+    assert!(tracker.take_reserved(Some(owner),4,1).is_none());
+    assert!(tracker.take_reserved(Some(owner),3,2).is_none());
+    let r1=tracker.take_reserved(Some(owner),3,1).unwrap();
+    assert!(tracker.take_reserved(Some(owner),3,1).is_none());
+    assert_eq!(tracker.state(Some(owner),10.2),Requested);
+    let generic=tracker.next_stamp(None).unwrap();
+    assert!(tracker.complete(generic,Some(owner),true));
+    assert_eq!(tracker.state(Some(owner),10.3),Requested);
+    assert_eq!(tracker.state(Some(owner),25.0),Unconfirmed);
+    assert!(tracker.reserve(owner,3,2,25.1));
+    let r2=tracker.take_reserved(Some(owner),3,2).unwrap();
+    assert_ne!(r1,r2);
+    assert!(tracker.complete(r2,Some(owner),true));
+    assert_eq!(tracker.state(Some(owner),25.2),Idle);
+    assert!(!tracker.complete(r1,Some(owner),true));
+    assert!(!tracker.complete(generic,Some(owner),true));
+    assert!(tracker.reserve(owner,3,3,26.0));
+    let failed=tracker.take_reserved(Some(owner),3,3).unwrap();
+    assert!(!tracker.complete(failed,Some(owner),false));
+    assert_eq!(tracker.state(Some(owner),26.1),Unconfirmed);
+    assert!(!tracker.complete(failed,Some(owner),true));
+    assert!(tracker.reserve(owner,3,4,26.2));
+    let old=tracker.take_reserved(Some(owner),3,4).unwrap();
+    tracker.retire_installed();
+    assert!(!tracker.complete(old,Some((7,2)),true));
+    assert_eq!(tracker.state(Some((7,2)),26.3),Idle);
+    assert!(!tracker.complete(old,Some(owner),true));
+    assert!(tracker.reserve((7,2),3,5,27.0));
+    let r3=tracker.take_reserved(Some((7,2)),3,5).unwrap();
+    let newer_generic=tracker.next_stamp(None).unwrap();
+    assert!(tracker.complete(newer_generic,Some((7,2)),true));
+    assert_eq!(tracker.state(Some((7,2)),27.1),Requested);
+    assert!(!tracker.complete(r3,Some((7,2)),true));
+    assert_eq!(tracker.state(Some((7,2)),27.2),Unconfirmed);
+}
+
+#[cfg(test)]
+#[test]
+fn m46i_local_reload_order_exact_receipts(){test_installed_scan_tracker_contract();}
+
 pub struct SteamApp {
     native_launcher_exit: NativeLauncherExitGate,
     client_lifecycle: std::cell::RefCell<client_lifecycle::Controller>,
@@ -7346,8 +7476,9 @@ pub struct SteamApp {
     pub(crate) apps_rev: u64,
     #[allow(dead_code)]
     pub(crate) player_games_rev: u64,
-    local_tx: mpsc::Sender<LocalState>,
-    local_rx: mpsc::Receiver<LocalState>,
+    local_reload: std::cell::RefCell<LocalReloadTracker<egui::ViewportId>>,
+    local_tx: mpsc::Sender<LocalReloadReceipt>,
+    local_rx: mpsc::Receiver<LocalReloadReceipt>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     boot_net: Option<odin_boot_net::Wait>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8568,6 +8699,7 @@ impl SteamApp {
             local_rev: 0,
             apps_rev: 0,
             player_games_rev: 0,
+            local_reload: Default::default(),
             local_tx,
             local_rx,
             registry,
@@ -9085,8 +9217,42 @@ impl SteamApp {
         policy
     }
 
+    fn installed_scan_owner(&self) -> Option<(u64,u64)> {
+        (!self.demo && !self.exiting && self.state.phase == Phase::LoggedIn
+            && self.state.steam_id!=0 && self.state.launch_epoch!=0)
+            .then_some((self.state.steam_id,self.state.launch_epoch))
+    }
+
+    pub(crate) fn installed_scan_state(&self, now: f64) -> InstalledScanState {
+        self.local_reload.borrow().state(self.installed_scan_owner(),now)
+    }
+
+    // Reserve only from the existing authorized Properties input path.
+    // The corresponding ReloadLocal action is taken once in this frame;
+    // no generic reload entry can reserve or claim an installed receipt.
+    pub(crate) fn reserve_installed_scan(&self, ctx: &egui::Context, now: f64) -> bool {
+        let Some(owner)=self.installed_scan_owner() else {return false;};
+        let viewport=ctx.viewport_id();
+        let frame=ctx.cumulative_frame_nr();
+        self.local_reload.borrow_mut().reserve(owner,viewport,frame,now)
+    }
+
+    fn take_installed_scan(&self, ctx: &egui::Context) -> Option<LocalReloadStamp> {
+        let owner=self.installed_scan_owner();
+        let viewport=ctx.viewport_id();
+        let frame=ctx.cumulative_frame_nr();
+        self.local_reload.borrow_mut().take_reserved(owner,viewport,frame)
+    }
+
     fn reload_local_async(&self, ctx: &egui::Context) {
+        if client::store::preview_root().is_some() {return;}
+        let stamp=self.local_reload.borrow_mut().next_stamp(None);
+        if let Some(stamp)=stamp {self.reload_local_stamped(ctx,stamp);}
+    }
+
+    fn reload_local_stamped(&self, ctx: &egui::Context, stamp: LocalReloadStamp) {
         if client::store::preview_root().is_some() {
+            self.local_reload.borrow_mut().complete(stamp,self.installed_scan_owner(),false);
             return;
         }
         let root = (!self.local.steam_root.as_os_str().is_empty())
@@ -9094,14 +9260,61 @@ impl SteamApp {
         let tx = self.local_tx.clone();
         let ctx = ctx.clone();
         self._rt.spawn_blocking(move || {
-            match local::load(root) {
-                Ok(l) => {
-                    let _ = tx.send(l);
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                }
-                Err(e) => tracing::warn!("local Steam library: {e}"),
-            }
+            let snapshot=match local::load(root) {
+                Ok(l) => Some(l),
+                Err(e) => {tracing::warn!("local Steam library: {e}");None}
+            };
+            let _ = tx.send(LocalReloadReceipt { stamp,snapshot });
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
+    }
+
+    fn admit_local_reload(&mut self, receipt: LocalReloadReceipt) -> Option<LocalState> {
+        let owner=self.installed_scan_owner();
+        if !self.local_reload.borrow_mut().complete(receipt.stamp,owner,receipt.snapshot.is_some()){
+            return None;
+        }
+        receipt.snapshot
+    }
+
+    fn accept_local_reload(&mut self, receipt: LocalReloadReceipt, ctx: &egui::Context) -> bool {
+        let Some(l)=self.admit_local_reload(receipt) else{return false;};
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(watch)=&mut self.boot_media {
+            watch.observe_snapshot(&l,ctx);
+        } else if !self.boot_media_started {
+            self.boot_media_started=true;
+            self.boot_media=odin_boot_media::Watch::start(&l,ctx,self.demo);
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _=ctx;
+        self.local=l;
+        true
+    }
+
+    // Existing isolated Properties fixtures inject controlled completions
+    // through the same reducer, never invoke local::load or production actor.
+    #[cfg(test)]
+    pub(crate) fn test_take_installed_scan(&self,ctx:&egui::Context)->Option<LocalReloadStamp>{
+        assert!(client::store::preview_root().is_some());
+        self.take_installed_scan(ctx)
+    }
+    #[cfg(test)]
+    pub(crate) fn test_begin_generic_reload(&self)->LocalReloadStamp{
+        assert!(client::store::preview_root().is_some());
+        self.local_reload.borrow_mut().next_stamp(None).expect("fixture sequence")
+    }
+    #[cfg(test)]
+    pub(crate) fn test_deliver_local_reload(&mut self,ctx:&egui::Context,
+        stamp:LocalReloadStamp,snapshot:Option<LocalState>)->bool{
+        assert!(client::store::preview_root().is_some());
+        // Same ordering/owner/typed completion reducer; no real boot media
+        // watcher or worker is involved in this synthetic fixture.
+        let Some(l)=self.admit_local_reload(LocalReloadReceipt{stamp,snapshot}) else{return false;};
+        let _=ctx;
+        self.local=l;
+        self.local_rev=self.local_rev.wrapping_add(1);
+        true
     }
 
     fn reload_saved_async(&self, ctx: &egui::Context) {
@@ -9457,18 +9670,10 @@ impl SteamApp {
         // initial auto-login side effect jump ahead of current session events.
         let mut initial_saved_interrupted = false;
         let mut local_updated = false;
-        while let Ok(l) = self.local_rx.try_recv() {
-            // Feed each inventory to the watcher: an older completion in this
-            // same drain must not hide a newer subscription before it is seen.
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if let Some(watch) = &mut self.boot_media {
-                watch.observe_snapshot(&l, ctx);
-            } else if !self.boot_media_started {
-                self.boot_media_started = true;
-                self.boot_media = odin_boot_media::Watch::start(&l, ctx, self.demo);
-            }
-            self.local = l;
-            local_updated = true;
+        while let Ok(receipt) = self.local_rx.try_recv() {
+            // The watcher sees each admitted publication in delivery order,
+            // never a stale completion that would roll back the inventory.
+            local_updated |= self.accept_local_reload(receipt,ctx);
         }
         if local_updated {
             self.local_rev = self.local_rev.wrapping_add(1);
@@ -9650,6 +9855,12 @@ impl SteamApp {
             Toast::mark_saved_shots_before_stop(&mut self.toasts, &self.state, self.overlay.game,
                 self.qam_login_generation, admitted, now);
             self.state.apply(admitted);
+            if prev_steam_id!=self.state.steam_id || prior_launch_epoch!=self.state.launch_epoch
+                || prior_login!=(self.state.phase==Phase::LoggedIn)
+                || matches!(admitted,Event::LoggedIn{..}|Event::LoggedOut{..}
+                    |Event::LoginCancelled|Event::LoginFailed(_)) {
+                self.local_reload.borrow_mut().retire_installed();
+            }
             if !self.demo && !self.exiting && !cancelling {
                 self.client.maybe_read_initial_family_running(&mut self.state, admitted);
             }
@@ -10989,7 +11200,11 @@ impl SteamApp {
                     self.navigate("community".into(), Some(arg));
                 }
                 Action::ReloadLocal => {
-                    self.reload_local_async(ctx);
+                    if let Some(stamp)=self.take_installed_scan(ctx) {
+                        self.reload_local_stamped(ctx,stamp);
+                    } else {
+                        self.reload_local_async(ctx);
+                    }
                 }
                 Action::MarkRead(id) => {
                     self.state.unread.remove(&id);

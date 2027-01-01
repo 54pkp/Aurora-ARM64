@@ -604,6 +604,59 @@ fn slider_adaptive_css(width:f32,s:f32)->(f32,f32) {
     else { (0.0,0.0) }
 }
 
+/// Shared layout in logical points. Input must not treat the label and
+/// description rows of the calibration card as part of this control.
+#[derive(Clone, Copy)]
+pub(crate) struct CalibrationSliderRail {
+    pub(crate) track: Rect,
+    pub(crate) thumb_radius: f32,
+    pad: f32,
+    extra_track: f32,
+}
+
+impl CalibrationSliderRail {
+    pub(crate) fn new(card: Rect, scale: f32) -> Option<Self> {
+        if !card.is_finite() || !card.is_positive() { return None; }
+        let s = primitives::sanitize_scale(scale);
+        let pad = (12.0 * s).min(card.width() * 0.25);
+        let inner_w = ((card.right() - pad) - (card.left() + pad)).max(0.0);
+        let (extra_track, _) = slider_adaptive_css(card.width(), s);
+        let track = Rect::from_min_size(
+            pos2(card.left() + pad, card.top() + (51.0 + extra_track) * s),
+            vec2((CALIBRATION_SLIDER_TRACK_W_CSS * s).min(inner_w), CALIBRATION_SLIDER_TRACK_H_CSS * s),
+        );
+        if !track.is_finite() || !track.is_positive() { return None; }
+        Some(Self { track, thumb_radius: (CALIBRATION_SLIDER_THUMB_D_CSS * 0.5 * s).min(pad), pad, extra_track })
+    }
+
+    pub(crate) fn thumb(self, raw: u16, max: u16) -> Pos2 {
+        let value = (f32::from(raw) / f32::from(max.max(1))).clamp(0.0, 1.0);
+        pos2(self.track.left() + self.track.width() * value, self.track.center().y)
+    }
+
+    // A horizontal target as tall as the visible thumb. Only the current
+    // thumb can extend it beyond the track endpoints.
+    fn band(self) -> Rect {
+        Rect::from_min_max(
+            pos2(self.track.left(), self.track.center().y - self.thumb_radius),
+            pos2(self.track.right(), self.track.center().y + self.thumb_radius),
+        )
+    }
+
+    pub(crate) fn hit_rect(self, raw: u16, max: u16) -> Rect {
+        self.band().union(Rect::from_center_size(self.thumb(raw, max), vec2(2.0*self.thumb_radius, 2.0*self.thumb_radius)))
+    }
+
+    pub(crate) fn contains(self, pos: Pos2, raw: u16, max: u16, display: egui::emath::TSTransform) -> bool {
+        (display * self.band()).contains(pos)
+            || pos.distance(display * self.thumb(raw, max)) <= self.thumb_radius * display.scaling
+    }
+
+    pub(crate) fn raw_at(self, x: f32, max: u16) -> u16 {
+        (((x - self.track.left()) / self.track.width()).clamp(0.0, 1.0) * f32::from(max)).round() as u16
+    }
+}
+
 /// Paint the official `1007 × 100 CSS` Calibration deadzone slider card
 /// (`983 × 6 CSS r=3` track, `24 × 24 CSS` circular thumb, `#8B929A` default triangle,
 /// top-right numeric readout, and `12/16 CSS #B8BCBF` description).
@@ -620,17 +673,16 @@ pub(crate) fn paint_calibration_slider_card(
     focused: bool,
 ) -> Rect {
     let s = primitives::sanitize_scale(scale);
-    if !card.is_finite() || !card.is_positive(){return Rect::NOTHING;}
-    let (extra_track,_) = slider_adaptive_css(card.width(),s);
+    let Some(rail) = CalibrationSliderRail::new(card, s) else { return Rect::NOTHING; };
+    let extra_track = rail.extra_track;
     let p=p.with_clip_rect(p.clip_rect().intersect(card));
     let p=&p;
     let bg = if focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 };
     p.rect_filled(card, primitives::corner_radius(2.0 * s), bg);
 
-    let pad = (12.0 * s).min(card.width() * 0.25);
+    let pad = rail.pad;
     let inner_left = card.left() + pad;
     let inner_right = card.right() - pad;
-    let inner_w = (inner_right - inner_left).max(0.0);
     let label_ink = if focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
 
     // Top header row: label left, numeric readout right (`y = card.top + 12 CSS`)
@@ -651,10 +703,8 @@ pub(crate) fn paint_calibration_slider_card(
     paint_cal_text_box(p, value_rect, Align2::RIGHT_TOP, &readout, w::font(16.0 * s), label_ink);
 
     // Full-width slider track (`983 × 6 CSS`, `r = 3 CSS`, `y = card.top + 51 CSS`)
-    let track_h = CALIBRATION_SLIDER_TRACK_H_CSS * s;
-    let track_w = (CALIBRATION_SLIDER_TRACK_W_CSS * s).min(inner_w);
-    let track_y = card.top() + (51.0 + extra_track) * s;
-    let track = Rect::from_min_size(pos2(inner_left, track_y), vec2(track_w, track_h));
+    let track = rail.track;
+    let track_h = track.height();
     let track_cr = primitives::corner_radius(CALIBRATION_SLIDER_TRACK_R_CSS * s);
     let max_raw = f32::from(max_slider_raw.max(1));
     let frac = (f32::from(deadzone_raw) / max_raw).clamp(0.0, 1.0);
@@ -679,8 +729,8 @@ pub(crate) fn paint_calibration_slider_card(
     p.add(Shape::convex_polygon(triangle, CALIBRATION_DEFAULT_TRIANGLE_COLOR, Stroke::NONE));
 
     // Circular handle (`24 × 24 CSS`, `#FFFFFF`, `0 0 5px rgba(0,0,0,0.35)` rim)
-    let thumb_r = (CALIBRATION_SLIDER_THUMB_D_CSS * 0.5 * s).min(pad);
-    let thumb_center = pos2(track.left() + fill_w, track.center().y);
+    let thumb_r = rail.thumb_radius;
+    let thumb_center = rail.thumb(deadzone_raw, max_slider_raw);
     p.circle_filled(thumb_center, thumb_r + 0.6 * s, SpPalette::SHADOW_SUBTLE);
     p.circle_filled(thumb_center, thumb_r, SpPalette::FOCUS_BG);
 

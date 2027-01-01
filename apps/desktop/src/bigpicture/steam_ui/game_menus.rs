@@ -5890,29 +5890,9 @@ fn paint_installed_manage_option(ui: &Ui, focus: &mut Focus, row: Id, rect: Rect
         && complete_row_clip(rect, clip) && complete_row_clip(rect, ui.clip_rect())
 }
 
-// Keep these helpers at module scope. The installed-files body is a block
-// expression included inside the Properties painter. Its nested tests cannot
-// be discovered by the Rust test harness.
-#[derive(Clone, Copy)]
-struct InstalledScanRequest { scope: Id, revision: u64, requested_at: f64 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum InstalledScanState { Idle, Requested, Unconfirmed }
-fn installed_scan_state(request: Option<InstalledScanRequest>, scope: Id,
-    revision: u64, now: f64) -> InstalledScanState {
-    let Some(request) = request.filter(|r| r.scope == scope && r.revision == revision)
-        else { return InstalledScanState::Idle; };
-    // A request is not completion. A newer inventory is evaluated from
-    // scratch; a timeout only says no newer inventory arrived.
-    if now.is_finite() && now >= request.requested_at && now < request.requested_at + 15.0 {
-        InstalledScanState::Requested
-    } else { InstalledScanState::Unconfirmed }
-}
-fn properties_inventory_request(ctx: &egui::Context, owner: model::SteamId, epoch: u64,
-    id: AppId, visit: (u64, u64), revision: u64, now: f64) -> InstalledScanState {
-    let key = Id::unique(("bp-installed-files-panel", ctx.viewport_id())).with("inventory-request");
-    let scope = Id::new((owner, epoch, id, visit.0, visit.1));
-    installed_scan_state(ctx.data(|d| d.get_temp::<InstalledScanRequest>(key)), scope, revision, now)
-}
+// Inventory completion is App/worker-owned rather than a Properties visit
+// temp. Presentation/input identity remains in the existing visit witnesses.
+use crate::app::InstalledScanState;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PropertiesCopyEvidence { Unobserved, Incomplete, Requested, Unconfirmed, Absent, Unverified, Verified }
@@ -15961,8 +15941,7 @@ fn draw_properties_inner(
 
             // Both fields correspond to the exact selected install, not the
             // public branch catalog, another copy or the wall-clock now.
-            let request = properties_inventory_request(ui.ctx(), f.app.state.steam_id, f.app.state.launch_epoch,
-                id, (bp.page_focus_epoch, bp.page_since.to_bits()), f.app.local_rev, f.now);
+            let request = f.app.installed_scan_state(f.now);
             let evidence = properties_published_copy(&f.app.local, f.app.local_rev, id, installed.as_ref(), request);
             let exact = installed.as_ref().filter(|_| evidence == PropertiesCopyEvidence::Verified);
             let build = bp.manage.installed_build_for_copy(id, exact).map(|(build, _)| build.to_string());
@@ -17811,6 +17790,11 @@ mod tests {
     }
 
     #[test]
+    fn w53_installed_files_rescan_reentry_retains_latest_inventory() {
+        run_properties_frames_fixture(PropertiesFixture::ScanReentry);
+    }
+
+    #[test]
     fn m32h_beta_private_presentation_lease_multiframe() {
         run_properties_frames_fixture(PropertiesFixture::BetaVisit);
     }
@@ -18998,6 +18982,7 @@ mod tests {
         CopyEvidence,
         RuntimeEntry,
         AcfRescan,
+        ScanReentry,
     }
 
     fn run_properties_frames_fixture(case: PropertiesFixture) {
@@ -19016,6 +19001,7 @@ mod tests {
                 PropertiesFixture::RuntimeEntry => "m44z_open_properties_runtime_recovery_requires_new_selection",
                 PropertiesFixture::General => "wave7_draw_properties_multiframe",
                 PropertiesFixture::AcfRescan => "w53_m43g_installed_unknown_acf_rescan_multiframe",
+                PropertiesFixture::ScanReentry => "w53_installed_files_rescan_reentry_retains_latest_inventory",
                 PropertiesFixture::BetaVisit => "m32h_beta_private_presentation_lease_multiframe",
                 PropertiesFixture::CompatCatalog => "m35g_compat_catalog_policy_retires_real_properties_picker",
                 PropertiesFixture::UpdatesReturn => "m38m_updates_parent_same_id_block_return",
@@ -19052,7 +19038,7 @@ mod tests {
         assert!(app.demo);
         #[cfg(target_os = "linux")]
         if !cloud_only && !matches!(case, PropertiesFixture::UpdatesReturn | PropertiesFixture::UpdatesRetire
-            | PropertiesFixture::UpdatesReturnEdges | PropertiesFixture::AcfRescan) {
+            | PropertiesFixture::UpdatesReturnEdges | PropertiesFixture::AcfRescan | PropertiesFixture::ScanReentry) {
             app.seed_properties_compatibility_fixture(profile.path());
         }
         // Select the normal presentation using synthetic account/library data.
@@ -19122,8 +19108,8 @@ mod tests {
                 app.local.scanned_volumes.clear();
                 app.local.scanned_volume_gen = 0;
             }
-            if case == PropertiesFixture::AcfRescan {
-                exercise_installed_acf_rescan(&mut app, &ctx, id, profile.path());
+            if matches!(case,PropertiesFixture::AcfRescan|PropertiesFixture::ScanReentry) {
+                exercise_installed_acf_rescan(&mut app,&ctx,id,profile.path(),case==PropertiesFixture::ScanReentry);
                 println!("{DONE}");
                 return;
             }
@@ -19281,19 +19267,20 @@ mod tests {
                         scene.app.local.games.clear(); scene.app.local.installations.clear();
                     }
                     check(&mut scene, "Not installed", "Not installed", Some("Not installed"));
-                    let scope = Id::new((scene.app.state.steam_id, scene.app.state.launch_epoch, id,
-                        scene.bp.page_focus_epoch, scene.bp.page_since.to_bits()));
-                    let key = Id::unique(("bp-installed-files-panel", scene.ctx.viewport_id())).with("inventory-request");
-                    let now = 1.0 + scene.ctx.cumulative_frame_nr() as f64 / 60.0;
-                    for (requested_at, label) in [(now, "Scan requested"), (now - 20.0, "Not confirmed")] {
-                        scene.ctx.data_mut(|d| d.insert_temp(key, InstalledScanRequest {
-                            scope, revision: scene.app.local_rev, requested_at,
-                        }));
-                        check(&mut scene, label, label, Some(label));
-                    }
-                    scene.app.local_rev += 1; scene.app.local.games.push(a.clone());
+                    let now=1.0+scene.ctx.cumulative_frame_nr() as f64/60.0;
+                    assert!(scene.app.reserve_installed_scan(scene.ctx,now));
+                    let first=scene.app.test_take_installed_scan(scene.ctx).expect("exact synthetic dispatch");
+                    check(&mut scene,"Scan requested","Scan requested",Some("Scan requested"));
+                    assert!(!scene.app.test_deliver_local_reload(scene.ctx,first,None));
+                    check(&mut scene,"Not confirmed","Not confirmed",Some("Not confirmed"));
+                    let now=1.0+scene.ctx.cumulative_frame_nr() as f64/60.0;
+                    assert!(scene.app.reserve_installed_scan(scene.ctx,now));
+                    let next=scene.app.test_take_installed_scan(scene.ctx).expect("fresh synthetic dispatch");
+                    let mut snapshot=scene.app.local.clone();
+                    snapshot.games.push(a.clone());
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    scene.app.local.installations.push(a.clone());
+                    snapshot.installations.push(a.clone());
+                    assert!(scene.app.test_deliver_local_reload(scene.ctx,next,Some(snapshot)));
                     check(&mut scene, "17", &format!("{} UTC", ui::date_time(a.last_updated.unwrap())), None);
                     assert_eq!(scene.app.local.games[0].install_dir, a.install_dir);
                 });
@@ -19549,7 +19536,7 @@ mod tests {
     }
 
     fn exercise_installed_acf_rescan(
-        app: &mut crate::app::SteamApp, ctx: &egui::Context, id: AppId, profile: &std::path::Path,
+        app: &mut crate::app::SteamApp, ctx: &egui::Context, id: AppId, profile: &std::path::Path, reentry: bool,
     ) {
         let source = profile.join("acf-rescan-source");
         let destination = profile.join("acf-rescan-destination");
@@ -19563,7 +19550,7 @@ mod tests {
         let acf = source.join("steamapps").join(format!("appmanifest_{id}.acf"));
         // Use the normal scanner on a synthetic ACF; never execute the actions
         // below or put a production client behind the isolated test frame.
-        let publish = |app: &mut crate::app::SteamApp, field: &str, expected: u64| {
+        let publish = |app: &mut crate::app::SteamApp, field: &str, expected: u64, stamp: Option<crate::app::LocalReloadStamp>| {
             std::fs::write(&acf, format!(
                 r#""AppState" {{ "appid" "{id}" "name" "{folder}" "installdir" "{folder}" "StateFlags" "4" "buildid" "17" {field} }}"#
             )).unwrap();
@@ -19574,6 +19561,7 @@ mod tests {
             assert_eq!(inventory.games[0].app_id, id);
             assert_eq!(inventory.games[0].library, source);
             assert_eq!(inventory.games[0].size_on_disk, expected);
+            let mut snapshot=app.local.clone();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 assert!(inventory.scanned_library(&source).is_ok());
@@ -19581,16 +19569,17 @@ mod tests {
                 assert!(inventory.incomplete_scans.is_empty());
                 assert_eq!(inventory.installations.len(), 1);
                 assert_eq!(inventory.installations[0].size_on_disk, expected);
-                app.local.installations = inventory.installations;
-                app.local.incomplete_scans = inventory.incomplete_scans;
-                app.local.scanned_volumes = inventory.scanned_volumes;
-                app.local.scanned_volume_gen = inventory.scanned_volume_gen;
+                snapshot.installations = inventory.installations;
+                snapshot.incomplete_scans = inventory.incomplete_scans;
+                snapshot.scanned_volumes = inventory.scanned_volumes;
+                snapshot.scanned_volume_gen = inventory.scanned_volume_gen;
             }
-            app.local.games = inventory.games;
-            app.local.libraries = inventory.libraries;
-            app.local_rev = app.local_rev.checked_add(1).unwrap();
+            snapshot.games = inventory.games;
+            snapshot.libraries = inventory.libraries;
+            let stamp=stamp.unwrap_or_else(|| app.test_begin_generic_reload());
+            assert!(app.test_deliver_local_reload(ctx,stamp,Some(snapshot)));
         };
-        publish(app, "", 0);
+        publish(app, "", 0,None);
         let rail = GamePropertiesTab::InstalledFiles;
         let move_id = Id::unique(("bp-installed-move-picker", id));
         let verify_id = Id::unique(("bp-manage-verify", id));
@@ -19608,10 +19597,12 @@ mod tests {
         let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(screen.right(), screen.bottom() - 72.0));
+        let offset=std::cell::Cell::new(0.0);
         let tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
                     textures: &mut crate::test_textures::FrameTextures, a: bool, events: Vec<egui::Event>| {
-            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0+offset.get();
             let mut actions = Vec::new();
+            let mut stamp=None;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), focused: true, time: Some(now), events, ..Default::default()
             }, |ui| {
@@ -19623,52 +19614,163 @@ mod tests {
                     lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
                 };
                 draw_properties(bp, &mut content, &mut f, view.top(), id);
+                if f.actions.iter().any(|a|matches!(a,extensions::Action::ReloadLocal)) {
+                    stamp=f.app.test_take_installed_scan(ui.ctx());
+                }
                 bp.focus.end(&[bp.preferred.unwrap_or(rail.id())], rail.id());
             });
             textures.finish(&mut out);
             let labels = collect_text_strings(&out.shapes);
-            (labels, actions)
+            (labels, actions, stamp)
         };
         let has_label = |labels: &[String], label: &str| labels.iter().any(|ink| ink.contains(label));
         crate::builtin::with_language(i18n::Lang::English, || {
-            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            let (_, actions, _) = tick(app, &mut bp, &mut textures, false, vec![]);
             assert!(actions.is_empty());
-            let (labels, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            let (labels, actions, _) = tick(app, &mut bp, &mut textures, false, vec![]);
             assert!(has_label(&labels, t!("Unknown")));
             assert!(has_label(&labels, t!("Rescan libraries")) && bp.focus.exists(scan));
             assert!(actions.is_empty());
 
             bp.focus.current = Some(scan);
-            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            let (_, actions, _) = tick(app, &mut bp, &mut textures, false, vec![]);
             assert!(actions.is_empty());
-            let (_, actions) = tick(app, &mut bp, &mut textures, true, vec![]);
+            let (_, actions, r1) = tick(app, &mut bp, &mut textures, true, vec![]);
             assert!(matches!(actions.as_slice(), [extensions::Action::ReloadLocal]));
-            let (labels, actions) = tick(app, &mut bp, &mut textures, true, vec![]);
+            let r1=r1.expect("real Installed Files activation reserves exact worker");
+            let (labels, actions, _) = tick(app, &mut bp, &mut textures, true, vec![]);
             assert!(has_label(&labels, t!("Unknown")) && has_label(&labels, t!("Scan requested")));
             assert!(actions.is_empty(), "pending scan cannot dispatch again");
 
-            publish(app, r#""SizeOnDisk" "nonnumeric""#, 0);
-            let (labels, actions) = tick(app, &mut bp, &mut textures, true, vec![]);
+            if reentry {
+                let old_visit=bp.page_focus_epoch;
+                let now=1.0+ctx.cumulative_frame_nr() as f64/60.0;
+                bp.back(now); bp.open(Page::GameManage(id),now+0.01);
+                assert_ne!(bp.page_focus_epoch,old_visit);
+                bp.manage.property_tab=rail; bp.focus.current=Some(rail.id());
+                let (labels,actions,stamp)=tick(app,&mut bp,&mut textures,true,vec![]);
+                assert!(has_label(&labels,t!("Unknown")) && has_label(&labels,t!("Scan requested")));
+                assert!(actions.is_empty() && stamp.is_none(),"old A in fresh visit cannot replay");
+                // Generic refresh publishes the same current inventory, but is
+                // not the installed request's terminal. Both Properties lanes wait.
+                let generic=app.test_begin_generic_reload();
+                let mut generic_snapshot=app.local.clone();
+                generic_snapshot.games[0].size_on_disk=4096;
+                #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                {generic_snapshot.installations[0].size_on_disk=4096;}
+                assert!(app.test_deliver_local_reload(ctx,generic,Some(generic_snapshot)));
+                bp.manage.property_tab=GamePropertiesTab::Updates;
+                bp.focus.current=Some(GamePropertiesTab::Updates.id());
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(has_label(&labels,t!("Scan requested")));
+                assert!(actions.is_empty());
+                bp.manage.property_tab=rail; bp.focus.current=Some(rail.id());
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(has_label(&labels,t!("Unknown")) && !has_label(&labels,&ui::bytes(4096)));
+                assert!(actions.is_empty());
+                offset.set(16.0);
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(has_label(&labels,t!("Not confirmed")) && has_label(&labels,t!("Unknown")));
+                assert!(actions.is_empty());
+                bp.focus.current=Some(scan);
+                let (_,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(actions.is_empty());
+                let (_,actions,r2)=tick(app,&mut bp,&mut textures,true,vec![]);
+                assert!(matches!(actions.as_slice(),[extensions::Action::ReloadLocal]));
+                let r2=r2.expect("fresh A after timeout creates another exact worker");
+                assert_ne!(r1,r2);
+                let mut latest=app.local.clone();
+                let stale=latest.clone();
+                latest.games[0].size_on_disk=2048;
+                latest.games[0].last_updated=Some(1_700_000_000);
+                #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                {latest.installations[0].size_on_disk=2048; latest.installations[0].last_updated=Some(1_700_000_000);}
+                assert!(app.test_deliver_local_reload(ctx,r2,Some(latest)));
+                let rev=app.local_rev;
+                assert!(!app.test_deliver_local_reload(ctx,r1,Some(stale)));
+                assert_eq!(app.local_rev,rev);
+                assert_eq!(app.local.games[0].size_on_disk,2048);
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,true,vec![]);
+                assert!(has_label(&labels,&ui::bytes(2048)) && !has_label(&labels,t!("Scan requested")));
+                assert!(actions.is_empty(),"held old A cannot become another action");
+                let (_,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(actions.is_empty());
+                // Same-name volume replacement/missing fresh proof must not
+                // inherit the previous complete receipt. No actual remount.
+                let generic=app.test_begin_generic_reload();
+                let mut changed=app.local.clone();
+                #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                {
+                    let (_,proof)=changed.scanned_volumes.iter_mut().find(|(path,_)|path==&source).unwrap();
+                    *proof=Err(local::odin_storage::StorageError::LibraryChanged);
+                }
+                #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+                {changed.games[0].size_on_disk=0;}
+                assert!(app.test_deliver_local_reload(ctx,generic,Some(changed)));
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(has_label(&labels,t!("Unknown")) && !has_label(&labels,&ui::bytes(2048)));
+                assert!(actions.is_empty());
+                // A current exact failure retains Not confirmed, not a
+                // fabricated empty inventory or authorization.
+                bp.focus.current=Some(scan);
+                let (_,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(actions.is_empty());
+                let (_,actions,r3)=tick(app,&mut bp,&mut textures,true,vec![]);
+                assert!(matches!(actions.as_slice(),[extensions::Action::ReloadLocal]));
+                let r3=r3.expect("fresh scan on changed/unknown copy");
+                assert!(!app.test_deliver_local_reload(ctx,r3,None));
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(has_label(&labels,t!("Not confirmed")) && has_label(&labels,t!("Unknown")));
+                assert!(actions.is_empty());
+                bp.focus.current=Some(scan);
+                let (_,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(actions.is_empty());
+                let (_,actions,r4)=tick(app,&mut bp,&mut textures,true,vec![]);
+                assert!(matches!(actions.as_slice(),[extensions::Action::ReloadLocal]));
+                let r4=r4.expect("fresh retry after exact failure");
+                let mut empty=app.local.clone();
+                empty.games.clear();
+                #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                {empty.installations.clear();empty.incomplete_scans.clear();}
+                let rev=app.local_rev;
+                app.state.steam_id+=1;
+                app.state.launch_epoch+=1;
+                assert!(!app.test_deliver_local_reload(ctx,r4,Some(empty.clone())));
+                assert_eq!(app.local_rev,rev);
+                assert_eq!(app.installed_scan_state(18.0),InstalledScanState::Idle);
+                // Exact fresh scan of a complete empty inventory for the
+                // current login: genuine absence, never inferred from failure.
+                let now=1.0+ctx.cumulative_frame_nr() as f64/60.0+offset.get();
+                assert!(app.reserve_installed_scan(ctx,now));
+                let exact_empty=app.test_take_installed_scan(ctx).unwrap();
+                assert!(app.test_deliver_local_reload(ctx,exact_empty,Some(empty)));
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(has_label(&labels,t!("Not installed")));
+                assert!(actions.is_empty());
+                return;
+            }
+            publish(app, r#""SizeOnDisk" "nonnumeric""#, 0,Some(r1));
+            let (labels, actions, _) = tick(app, &mut bp, &mut textures, true, vec![]);
             assert!(has_label(&labels, t!("Unknown")) && has_label(&labels, t!("Rescan libraries")));
             assert!(actions.is_empty(), "an old A edge cannot start a scan in the new publication");
-            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            let (_, actions, _) = tick(app, &mut bp, &mut textures, false, vec![]);
             assert!(actions.is_empty());
             let pos = ctx.read_response(scan).expect("fully painted recovery button").rect.center();
             let button = |pressed| egui::Event::PointerButton {
                 pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
             };
-            let (_, actions) = tick(app, &mut bp, &mut textures, false,
+            let (_, actions, _) = tick(app, &mut bp, &mut textures, false,
                 vec![egui::Event::PointerMoved(pos), button(true)]);
             assert!(actions.is_empty());
             app.state.launch_epoch += 1;
-            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![button(false)]);
+            let (_, actions, _) = tick(app, &mut bp, &mut textures, false, vec![button(false)]);
             assert!(actions.is_empty(), "same-position release from the prior login must retire");
 
             bp.focus.current = Some(scan);
-            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            let (_, actions, _) = tick(app, &mut bp, &mut textures, false, vec![]);
             assert!(actions.is_empty());
-            publish(app, r#""SizeOnDisk" "2048""#, 2048);
-            let (labels, actions) = tick(app, &mut bp, &mut textures, true, vec![]);
+            publish(app, r#""SizeOnDisk" "2048""#, 2048,None);
+            let (labels, actions, _) = tick(app, &mut bp, &mut textures, true, vec![]);
             assert!(has_label(&labels, &ui::bytes(2048)));
             assert!(!has_label(&labels, t!("Rescan libraries")) && !bp.focus.exists(scan));
             // Returning to an action parks its ID in preferred. The retiring
@@ -19680,7 +19782,7 @@ mod tests {
 
             // Check exactly the next input-free paint: a permanently missing
             // focus, a different row, or a deferred action is still a failure.
-            let (labels, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            let (labels, actions, _) = tick(app, &mut bp, &mut textures, false, vec![]);
             assert_eq!(bp.focus.current, Some(fallback));
             assert!(bp.focus.exists(fallback) && !bp.focus.exists(scan));
             assert!(has_label(&labels, &ui::bytes(2048)) && !has_label(&labels, t!("Rescan libraries")));

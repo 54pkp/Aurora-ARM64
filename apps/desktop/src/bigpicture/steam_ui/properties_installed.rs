@@ -303,14 +303,11 @@
                 && report.target_library.as_path() != source
                 && targets.iter().filter(|path| *path == &report.target_library).count() == 1
         }
-        fn queue_installed_scan(ctx: &egui::Context, actions: &mut Vec<extensions::Action>,
-            key: Id, scope: Id, revision: u64, now: f64, state: InstalledScanState) -> bool {
-            if state == InstalledScanState::Requested || !now.is_finite()
-                || actions.iter().any(|a| matches!(a, extensions::Action::ReloadLocal)) {
-                return false;
-            }
+        fn queue_installed_scan(app:&crate::app::SteamApp, ctx:&egui::Context,
+            actions:&mut Vec<extensions::Action>, now:f64) -> bool {
+            if actions.iter().any(|a| matches!(a,extensions::Action::ReloadLocal))
+                || !app.reserve_installed_scan(ctx,now) {return false;}
             actions.push(extensions::Action::ReloadLocal);
-            ctx.data_mut(|d| d.insert_temp(key, InstalledScanRequest { scope, revision, requested_at: now }));
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             true
         }
@@ -606,26 +603,9 @@
             assert!(!paired_inventory(Some((4,false,true)),4));
             assert!(!paired_inventory(Some((4,true,false)),4));
             assert!(paired_inventory(Some((4,false,false)),5));
-            let scope=Id::new(("synthetic-installed-scan",1u64,2u64,3u32));
-            let request=Some(InstalledScanRequest{scope,revision:5,requested_at:10.0});
-            assert_eq!(installed_scan_state(request,scope,5,10.2),InstalledScanState::Requested);
-            assert_eq!(installed_scan_state(request,scope,5,25.0),InstalledScanState::Unconfirmed);
-            assert_eq!(installed_scan_state(request,scope,6,10.2),InstalledScanState::Idle);
-            assert_eq!(installed_scan_state(request,scope.with("relogin"),5,10.2),InstalledScanState::Idle);
-            let isolated = egui::Context::default();
-            let key = scope.with("request-test");
-            let mut queued = Vec::new();
-            assert!(queue_installed_scan(&isolated,&mut queued,key,scope,5,10.0,InstalledScanState::Idle));
-            assert_eq!(queued.len(),1);
-            assert!(matches!(queued[0],extensions::Action::ReloadLocal));
-            let stamp=isolated.data(|d|d.get_temp::<InstalledScanRequest>(key));
-            let mut next_pass = Vec::new();
-            assert!(!queue_installed_scan(&isolated,&mut next_pass,key,scope,5,10.2,
-                installed_scan_state(stamp,scope,5,10.2)));
-            assert!(next_pass.is_empty());
-            assert!(queue_installed_scan(&isolated,&mut next_pass,key,scope,5,25.1,
-                installed_scan_state(stamp,scope,5,25.1)));
-            assert_eq!(next_pass.len(),1);
+            // Same original regression, now exercised by the actual receipt
+            // tracker instead of a general publication-revision surrogate.
+            crate::app::test_installed_scan_tracker_contract();
             // Use actual measured galleys, not guessed character counts.
             static REVIEW_FIXTURES: std::sync::Once = std::sync::Once::new();
             REVIEW_FIXTURES.call_once(|| {
@@ -717,20 +697,18 @@
         let clip = clip.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
         let back_key = installed_back_key(ui.ctx());
         let panel_key = Id::unique(("bp-installed-files-panel",ui.ctx().viewport_id()));
-        let scan_key = panel_key.with("inventory-request");
-        // One outstanding opener for this Context, including after a retired
-        // visit. A new visit never inherits its result or starts a duplicate.
+        // Keep input geometry/visit scoped, while the actual inventory
+        // request survives a return into the same authenticated session.
+        // The browse worker still retains its own existing visit contract.
         let browse_key = Id::unique("bp-installed-browse-worker");
         let scan_scope = Id::new((f.app.state.steam_id,f.app.state.launch_epoch,id,
             bp.page_focus_epoch,bp.page_since.to_bits()));
         let scan_revision = f.app.local_rev;
-        let prior_scan = ui.ctx().data(|d|d.get_temp::<InstalledScanRequest>(scan_key));
-        let scan_state = installed_scan_state(prior_scan, scan_scope, scan_revision, f.now);
-        if prior_scan.is_some() && scan_state == InstalledScanState::Idle {
-            ui.ctx().data_mut(|d|d.remove::<InstalledScanRequest>(scan_key));
-        }
+        let scan_state = f.app.installed_scan_state(f.now);
         let scan_pending = scan_state == InstalledScanState::Requested;
+        let scan_blocked = scan_state != InstalledScanState::Idle;
         if scan_pending { ui.ctx().request_repaint_after(std::time::Duration::from_millis(250)); }
+        let scan_reason = if scan_pending { t!("Scan requested") } else { t!("Not confirmed") };
         let scan_caption = if scan_pending { t!("Scan requested") } else { t!("Rescan") };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let qa_legacy = installed.as_ref().is_some_and(|g|
@@ -1694,7 +1672,7 @@
             let installed_writes_ready = installed_writes_ready(language_write_ready, active_language_hold);
             let busy = !installed_writes_ready
                 || work_state.active()
-                || scan_pending
+                || scan_blocked
                 || transfer_state == manage::PropertiesTransferState::Recovery;
             let move_libraries: Vec<_> = f.app.local.libraries.iter()
                 .filter(|path| *path != &g.library).cloned().collect();
@@ -1756,7 +1734,7 @@
             let retired_receipt = take_installed_back_receipt(ui.ctx(), back_key.with("retired"))
                 .filter(|receipt| installed_back_current(*receipt,copy.account,copy.app,copy.visit,frame));
             let retired=retired_receipt.is_some();
-            let allow_scoped_panel = installed_panel_available(base_enabled, copy_live, conflicting_work || scan_pending);
+            let allow_scoped_panel = installed_panel_available(base_enabled, copy_live, conflicting_work || scan_blocked);
             let visible = old.as_ref().filter(|v| {
                 allow_scoped_panel && !retired && !panel_scope_changed && v.copy == copy
                     && ((v.frame..=v.frame.saturating_add(1)).contains(&frame)
@@ -2110,8 +2088,8 @@
                 Some(block)
             } else if !copy_live {
                 disk_reason
-            } else if scan_pending {
-                Some(t!("Scan requested"))
+            } else if scan_blocked {
+                Some(scan_reason)
             } else if running {
                 Some(t!("Available when no game is running"))
             } else if busy {
@@ -2233,7 +2211,7 @@
                 let controller_before = bp.focus.controller_press_on(verify_id);
                 let reason = intent.is_none().then(|| {
                     if !copy_live { disk_reason.unwrap_or_else(||t!("Unknown")) }
-                    else if scan_pending { t!("Scan requested") }
+                    else if scan_blocked { scan_reason }
                     else if running { t!("Available when no game is running") }
                     else if let Some(status) = verify_pending { status }
                     else if let Some(other) = scoped_other_copy { other.label(i18n::language()) }
@@ -2263,7 +2241,7 @@
                 let verify_locked = !has_manage_snapshot || busy || running || !copy_live || !base_enabled;
                 let reason = verify_locked.then(|| {
                     if !copy_live { disk_reason.unwrap_or_else(||t!("Unknown")) }
-                    else if scan_pending { t!("Scan requested") }
+                    else if scan_blocked { scan_reason }
                     else if running { t!("Available when no game is running") }
                     else if busy { work_reason.unwrap_or_else(|| t!("Busy")) }
                     else if !signed_in { t!("Sign in") }
@@ -2353,7 +2331,7 @@
                 } else {
                     action(ui, &mut bp.focus, &mut y, manage_id, t!("Manage installed files"),
                            t!("Manage"), (!manage_ready).then(|| if conflicting_work { work_reason.unwrap_or_else(|| t!("Busy")) }
-                               else if scan_pending { t!("Scan requested") }
+                               else if scan_blocked { scan_reason }
                                else if !copy_live { disk_reason.unwrap_or_else(||t!("Unknown")) } else { t!("Unavailable") }))
                 };
                 if manage_pressed && fresh {
@@ -2375,8 +2353,7 @@
                 } else { t!("Rescan libraries") };
                 if action(ui, &mut bp.focus, &mut y, scan_id, scan_title,
                           scan_caption, (!can_rescan).then(|| t!("Unavailable"))) && fresh
-                    && queue_installed_scan(ui.ctx(), f.actions, scan_key, scan_scope,
-                        scan_revision, f.now, scan_state)
+                    && queue_installed_scan(&*f.app,ui.ctx(),f.actions,f.now)
                 {
                     bp.focus.pause_frame();
                     ui.ctx().request_repaint();
@@ -2531,8 +2508,8 @@
                             disk_reason.unwrap_or_else(|| t!("Unknown"))
                         } else if running {
                             t!("Close the game first.")
-                        } else if scan_pending {
-                            t!("Scan requested")
+                        } else if scan_blocked {
+                            scan_reason
                         } else if busy {
                             work_reason.unwrap_or_else(|| t!("Busy"))
                         } else {
@@ -2729,8 +2706,8 @@
                             t!("Close the game first.")
                         } else if snap.uninstalling {
                             t!("Uninstalling…")
-                        } else if scan_pending {
-                            t!("Scan requested")
+                        } else if scan_blocked {
+                            scan_reason
                         } else if busy {
                             work_reason.unwrap_or_else(|| t!("Busy"))
                         } else {
@@ -2868,7 +2845,7 @@
                             None,Some(scan_caption),false,s).activated
                     };
                     if witness.accept(ui,row,activated)
-                        && queue_installed_scan(ui.ctx(),f.actions,scan_key,scan_scope,scan_revision,f.now,scan_state)
+                        && queue_installed_scan(&*f.app,ui.ctx(),f.actions,f.now)
                     {
                         bp.focus.pause_frame();
                         ui.ctx().request_repaint();

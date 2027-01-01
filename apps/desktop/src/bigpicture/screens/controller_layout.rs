@@ -7344,6 +7344,7 @@ struct CalibrationVisit {
     retired_binding: Option<CalBinding>,
     presented_inventory: Option<u64>,
     draft: Option<CalDraft>,
+    slider_contact: Option<Id>,
     failed: bool,
     saved: bool,
 }
@@ -7370,11 +7371,12 @@ impl CalibrationVisit {
             // A host hotplug can recreate this visit at a new editor epoch.
             // Never turn that re-entry into permission to pick the new device.
             _subscription: guard, binding: None, retired_binding: None, presented_inventory: None,
-            draft: None, failed: false, saved: false }
+            draft: None, slider_contact: None, failed: false, saved: false }
     }
     fn invalidate(&mut self) {
         self.feed.lock().unwrap_or_else(|e| e.into_inner()).retire();
         self.draft = None;
+        self.slider_contact = None;
         self.retired_binding = self.binding.take().or(self.retired_binding);
         self.failed = false;
         self.saved = false;
@@ -7402,6 +7404,7 @@ impl CalibrationVisit {
         self.draft = Some(CalDraft::new(d.clone(), current.calibration_for(&d.key),
             current.device_calibrations.get(&d.key).copied()));
         self.binding = Some(binding);
+        self.slider_contact = None;
         self.failed = false;
         self.saved = false;
         true
@@ -7492,6 +7495,50 @@ impl CalibrationVisit {
     }
 }
 
+/// Regression for a pointer that starts over a label and subsequently crosses the
+/// adaptive track. Keep the renderer's real texture-receipt lifecycle on every frame.
+#[cfg(test)]
+#[test]
+fn w53_calibration_rail_rejects_label_origin_and_tracks_endpoints() {
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    for (width, scale) in [(780.0, 1.0), (225.0, 1.0), (780.0, 1.5), (225.0, 1.5)] {
+        let ctx = egui::Context::default();
+        let card = Rect::from_min_size(pos2(10.0, 10.0), vec2(width * scale, 220.0 * scale));
+        let screen = card.expand(10.0);
+        let id = Id::unique("w53-bound-calibration-rail");
+        let mut raw = 6144;
+        let mut contact = None;
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>| {
+            time += 1.0 / 60.0;
+            let mut drawn = Rect::NOTHING;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                if let Some(next) = calibration_slider_pointer(ui, id, card, scale, raw, true, &mut contact) { raw = next; }
+                drawn = cal_paint::paint_calibration_slider_card(ui.painter(), card, scale,
+                    "Deadzone", "Adjust then save", raw, 4096, cal_paint::CALIBRATION_SLIDER_MAX_RAW, false);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            (raw, drawn)
+        };
+        let press = |pos| Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        let release = |pos| Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+        let (_, rail) = frame(vec![]);
+        let label = pos2(card.right() - 25.0 * scale, card.top() + 19.0 * scale);
+        let hi = pos2(rail.right(), rail.center().y);
+        let lo = pos2(rail.left(), rail.center().y);
+        frame(vec![Event::PointerMoved(label)]);
+        frame(vec![press(label)]);
+        assert_eq!(frame(vec![Event::PointerMoved(hi)]).0, 6144);
+        assert_eq!(frame(vec![release(hi)]).0, 6144);
+        frame(vec![Event::PointerMoved(lo)]);
+        frame(vec![press(lo)]);
+        assert_eq!(frame(vec![release(lo)]).0, 0);
+        frame(vec![Event::PointerMoved(hi)]);
+        frame(vec![press(hi)]);
+        assert_eq!(frame(vec![release(hi)]).0, 16384);
+    }
+}
+
 fn cal_status(ui: &Ui, rect: Rect, text: &str, scale: f32) {
     paint::line(ui.painter(), rect.center(), egui::Align2::CENTER_CENTER, text,
         w::font_medium(14.0 * scale), egui::Color32::from_rgb(184,188,191), (rect.width()-12.0*scale).max(1.0));
@@ -7516,6 +7563,47 @@ fn calibration_action_tail(
         status.bottom() - view.top() + (8.0 + cal_paint::CALIBRATION_FOOTER_H_CSS) * scale,
     );
     (select, save, status, page_h)
+}
+
+// Own a drag only from a fresh primary press on this binding's visible
+// rail/thumb. egui hit-tests the previous pass with a proximity radius,
+// so a clicked/dragged response alone does not prove its origin was valid.
+fn calibration_slider_pointer(
+    ui: &Ui, id: Id, card: Rect, scale: f32, raw: u16, ready: bool, contact: &mut Option<Id>,
+) -> Option<u16> {
+    use egui::{Event, PointerButton::Primary};
+    let max = cal_paint::CALIBRATION_SLIDER_MAX_RAW;
+    let Some(rail) = cal_paint::CalibrationSliderRail::new(card, scale) else {
+        *contact = None;
+        return None;
+    };
+    let clip = rail.hit_rect(raw, max).intersect(card).intersect(ui.clip_rect());
+    let drag = ui.interact(clip, id, egui::Sense::click_and_drag());
+    let (press, down, cancelled) = ui.input(|i| (
+        i.events.iter().rev().find_map(|ev| match ev {
+            Event::PointerButton { pos, button: Primary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        }),
+        i.pointer.button_down(Primary),
+        !i.focused || i.events.iter().any(|ev| matches!(ev,
+            Event::Touch { phase: egui::TouchPhase::Cancel, .. } | Event::WindowFocused(false))),
+    ));
+    if !ready || !clip.is_positive() || cancelled {
+        *contact = None;
+        return None;
+    }
+    if let Some(pos) = press {
+        // Compare in displayed coordinates. Inverting a fractional layer transform
+        // can round a pixel exactly on the painted endpoint outside the rail.
+        let display = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or(egui::emath::TSTransform::IDENTITY);
+        *contact = ((display * clip).contains(pos) && rail.contains(pos, raw, max, display)
+            && (drag.is_pointer_button_down_on() || drag.clicked_by(Primary) || drag.dragged_by(Primary)))
+            .then_some(id);
+    }
+    let action = *contact == Some(id) && (drag.clicked_by(Primary) || drag.dragged_by(Primary)
+        || drag.drag_stopped_by(Primary));
+    if !down || *contact != Some(id) { *contact = None; }
+    action.then(|| drag.interact_pointer_pos().map(|pos| rail.raw_at(pos.x, max))).flatten()
 }
 
 // Keep the official left/right rail and deadzone card; only a fresh bound
@@ -7600,6 +7688,7 @@ fn draw_steam_calibration_page(
     let index = (side == Side::Right) as usize;
     let mut slider_focused = false;
     let can_write = editable.is_some();
+    if !can_write && let Some(s) = session.as_mut() { s.slider_contact = None; }
     if let Some(binding) = editable {
         let slider = slider_id(side, binding);
         // Keep one actual drag target. The old device's pointer capture and
@@ -7612,17 +7701,14 @@ fn draw_steam_calibration_page(
                 s.edit(binding, side, |raw|
                     (i32::from(raw)+horizontal_step).clamp(0,i32::from(CAL_BACKEND_MAX)) as u16);
             }
-            let drag = ui.interact(probe.slider_card.intersect(ui.clip_rect()),slider.with("drag"),egui::Sense::click_and_drag());
-            if ready && (drag.clicked() || drag.dragged()) && let Some(pos) = drag.interact_pointer_pos() {
-                let inset = 12.0 * cs;
-                let start = probe.slider_card.left()+inset;
-                let track = (probe.slider_card.width()-2.0*inset).max(1.0);
-                let raw = (((pos.x-start)/track).clamp(0.0,1.0)*f32::from(cal_paint::CALIBRATION_SLIDER_MAX_RAW)).round() as u16;
-                if s.edit(binding, side, |_| raw) {
-                    bp.focus.current = Some(slider);
-                    slider_focused = true;
-                    ui.ctx().request_repaint();
-                }
+            if let Some(raw) = s.draft.as_ref().map(|d| d.raw[index])
+                && let Some(value) = calibration_slider_pointer(ui, slider.with("drag"), probe.slider_card,
+                    cs, raw, ready, &mut s.slider_contact)
+                && s.edit(binding, side, |_| value)
+            {
+                bp.focus.current = Some(slider);
+                slider_focused = true;
+                ui.ctx().request_repaint();
             }
         }
     }
