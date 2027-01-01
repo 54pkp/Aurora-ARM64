@@ -13740,14 +13740,8 @@ impl eframe::App for SteamApp {
             // Publish this pass's real callback policy even if the visible
             // ROOT return must wait for a later Wayland focus/occlusion event.
             self.drm_root_quiet.store(quiet, std::sync::atomic::Ordering::Release);
-            let is_root = ctx.viewport_id() == egui::ViewportId::ROOT;
             let game_running = self.bigpicture.is_game_running();
-            if ctx.input(|i| self.drm_root_return.observe(
-                is_root, quiet, game_running, i.raw.focused, i.viewport().focused, i.viewport().occluded))
-            {
-                // A real return to the launcher needs one visible frame.
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
-            }
+            self.drm_root_return.publish(ctx, quiet, game_running);
         }
         // Single root poll, after drained events, input/actions and actual
         // game ownership update. Future recording/notification receipts
