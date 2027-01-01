@@ -74,12 +74,23 @@ struct Aggregate<'a> {
     name_root: &'a Path,
 }
 
+/// A same-root free-space receipt establishes an observed volume, not an
+/// unconditional claim that its recorded manifests still belong to it.
+/// As in the first-paint storage path, a known entirely free volume
+/// contradicts retained copy rows. Likewise, free > total cannot authorize
+/// a rank. No known total is not evidence of an empty volume.
+fn legacy_copy_observation_is_usable(entry: &StorageEntry) -> bool {
+    super::storage_details::entry_is_observed(entry)
+        && entry.breakdown.free_space_bytes.is_some_and(|available| {
+            let total = entry.mount_summary.total_bytes;
+            total == 0 || available < total
+        })
+}
+
 /// One copy identity per root/AppId. Repeated identical rows contribute only
 /// once; conflicting directories or byte observations withhold that AppId.
 fn distinct_copies(entry: &StorageEntry) -> Vec<&CachedCopy> {
-    // A cached app list is not a measurement from an unavailable volume.
-    // Do not reattach those sizes to a current library or global ranking.
-    if !super::storage_details::entry_is_observed(entry) {
+    if !legacy_copy_observation_is_usable(entry) {
         return Vec::new();
     }
     distinct_observed_copies(&entry.cached_copies)
@@ -118,7 +129,7 @@ pub(super) fn copy_by_app(entry: &StorageEntry) -> BTreeMap<AppId, &CachedCopy> 
 }
 
 pub(super) fn unambiguous_copy(entry: &StorageEntry, app_id: AppId) -> Option<&CachedCopy> {
-    if !super::storage_details::entry_is_observed(entry) {
+    if !legacy_copy_observation_is_usable(entry) {
         return None;
     }
     let mut rows = entry.cached_copies.iter().filter(|copy| copy.app_id == app_id);
@@ -528,6 +539,49 @@ mod tests {
         let rows = [stale, current];
         let apps = project(&rows);
         assert_eq!((apps[0].copy_count, apps[0].base_bytes), (2, 125));
+    }
+
+    #[test]
+    fn w53_m42n_storage_rank_retires_empty_same_root_without_reusing_rank() {
+        let a = copy(42, 4096, "Same name");
+        let b = copy(77, 2048, "Same name");
+        let mut selected = entry("/fixture/a/Steam", vec![a, b.clone()], [(42, aux(42, 8, 0, 0))]);
+        let sibling = entry("/fixture/b/Steam", vec![b], []);
+        selected.mount_summary.total_bytes = 16_384;
+        // Real zero free bytes means full, not empty. Exact AppID rank
+        // remains stable even when both names match and size ordering changes.
+        let (mut rows, omitted) = detail_games(&selected);
+        assert_eq!(omitted, 0);
+        sort_volume_games(&mut rows, RootOrder::Largest, &PlayedDates::new());
+        assert_eq!(rows.iter().map(|r| (r.app_id, r.bytes)).collect::<Vec<_>>(),
+            [(42, 4104), (77, 2048)]);
+        let old_key = row_key(rows[0].app_id);
+        sort_volume_games(&mut rows, RootOrder::Smallest, &PlayedDates::new());
+        assert_ne!(row_key(rows[0].app_id), old_key);
+        assert_eq!(row_key(rows[1].app_id), old_key);
+
+        // The previous scan's copies remain under the same path. Free
+        // matching or exceeding the new total cannot make them current.
+        for available in [None, Some(16_384), Some(16_385)] {
+            selected.breakdown.free_space_bytes = available;
+            assert!(first_volume_games(&selected).is_empty());
+            assert!(detail_games(&selected).0.is_empty());
+            assert!(copy_by_app(&selected).is_empty());
+            assert!(unambiguous_copy(&selected, 42).is_none());
+            let entries = [selected.clone(), sibling.clone()];
+            let ranking = project(&entries);
+            assert_eq!(ranking.len(), 1);
+            assert_eq!((ranking[0].app_id, ranking[0].measured_rank()), (77, 2048));
+            assert_ne!(row_key(ranking[0].app_id), old_key);
+        }
+
+        // Measured zero game bytes on this accounted root remains an
+        // explicit empty inventory, independently of its sibling's games.
+        assert_eq!(accounted_detail_games(&selected, true).unwrap().0.len(), 0);
+        // Unknown total doesn't contradict independently observed free space.
+        selected.mount_summary.total_bytes = 0;
+        selected.breakdown.free_space_bytes = Some(16_384);
+        assert!(unambiguous_copy(&selected, 42).is_some());
     }
 
     #[test]
