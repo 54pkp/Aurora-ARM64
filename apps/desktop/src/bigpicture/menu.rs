@@ -6394,7 +6394,9 @@ impl DrawerOpen {
             return closing.is_none().then_some((1.0, false));
         }
         let animating = (closing.is_some() || self.from < 1.0)
-            && now - closing.unwrap_or(self.at) < f64::from(duration);
+            // The curve already samples f32 elapsed time. Match that precision so
+            // the nominal terminal frame cannot hold an otherwise settled layer.
+            && ((now - closing.unwrap_or(self.at)) as f32) < duration;
         if closing.is_some() && !animating {
             return None;
         }
