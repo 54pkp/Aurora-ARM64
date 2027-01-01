@@ -562,14 +562,8 @@ fn paint_home_capsule_placeholder(p: &Painter, shown: Rect, title: &str, s: f32)
         );
         return;
     }
-    paint::line(
-        &p,
-        bounds.center(),
-        Align2::CENTER_CENTER,
-        title,
-        w::font_semibold(16.0 * s),
-        SpPalette::HIGH_EMPHASIS,
-        bounds.width(),
+    primitives::paint_missing_home_capsule_title(
+        &p, bounds, title, w::font_semibold(16.0 * s), SpPalette::HIGH_EMPHASIS,
     );
 }
 
@@ -926,5 +920,64 @@ mod home_recents_paint_tests {
             }
         }
         assert!(has_subtitle_tracking && has_tab_tracking && has_blue_dot && has_green_pill);
+    }
+}
+
+
+#[cfg(test)]
+mod w53_m43f_home_missing_title_tests {
+    use super::*;
+
+    #[test]
+    fn w53_m43f_home_missing_title_wraps_with_full_card_layout_before_clipping() {
+        let inputs = [
+            "UNBROKENMISSINGTITLE".repeat(5),
+            "合成游戏名称日本語韓国語한글".repeat(8),
+            "Long missing capsule title ".repeat(5),
+        ];
+        let ctx = egui::Context::default();
+        ui::theme::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 360.0));
+        for (scale, dpr) in [(1.0, 1.0), (1.0, 1.42), (1.5, 1.5)] {
+            ctx.set_pixels_per_point(dpr);
+            let box_rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(112.0, 132.0) * scale);
+            let bounds = box_rect.shrink(10.0 * scale);
+            for title in &inputs {
+                let mut first = None;
+                for clip in [view, Rect::from_min_max(bounds.left_top(), pos2(bounds.center().x, bounds.bottom()))] {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(view), ..Default::default() },
+                        |ui| paint_home_capsule_placeholder(
+                            &ui.painter().with_clip_rect(clip), box_rect, title, scale,
+                        ),
+                    );
+                    textures.with_frame(&mut output, |_, output| {
+                        let mut matches = output.shapes.iter().filter_map(|entry| match &entry.shape {
+                            egui::Shape::Text(shape) if shape.galley.text() == title.trim() => {
+                                Some((entry.clip_rect, shape))
+                            }
+                            _ => None,
+                        });
+                        let (ink_clip, shape) = matches.next().expect("missing title must paint");
+                        assert!(matches.next().is_none());
+                        assert_eq!(shape.galley.rows.len(), 2, "use the second readable row");
+                        assert!(shape.galley.rows.iter().all(|r| !r.glyphs.is_empty()));
+                        assert_eq!(ink_clip, clip.intersect(bounds));
+                        let ink_box = shape.galley.rect.translate(shape.pos.to_vec2());
+                        assert!(bounds.expand(0.001).contains_rect(ink_box));
+                        assert!(ctx.tessellate(output.shapes.clone(), output.pixels_per_point)
+                            .iter().any(|prim| prim.clip_rect == ink_clip
+                                && matches!(&prim.primitive, egui::epaint::Primitive::Mesh(m)
+                                    if !m.indices.is_empty())));
+                        if let Some(expected) = first {
+                            assert_eq!(ink_box, expected, "scroll scissor must not reflow text");
+                        } else {
+                            first = Some(ink_box);
+                        }
+                    });
+                }
+            }
+        }
     }
 }
