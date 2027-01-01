@@ -3899,6 +3899,12 @@ fn unseen_notification_previews<'a>(
     }).take(PREVIEW_LIMIT.saturating_sub(live))
 }
 
+// The ordinary/native notification can outlive this sample. Report only the
+// measured level here; the cancellable BatteryGuard banner owns the deadline.
+fn critical_battery_toast_reading(percent: Option<u8>) -> String {
+    percent.map(|pct| format!("{pct}%")).unwrap_or_default()
+}
+
 /// Feed the existing guard only a percentage with a known discharge direction.
 fn update_low_battery_guard(
     guard: &mut crate::bigpicture::system::display_ergonomics::BatteryGuard,
@@ -3911,6 +3917,27 @@ fn update_low_battery_guard(
         // Reuse evidence loss: retire an unconfirmed deadline without undoing
         // dismissed/triggered or already-shown alerts for the same discharge.
         None => guard.update(now, None, false),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn critical_toast_reports_only_the_reading_before_any_countdown_is_owned() {
+    use crate::bigpicture::system::display_ergonomics::{BatteryAlertAction, BatteryAlertLevel, BatteryGuard};
+    use std::time::{Duration, Instant};
+
+    let t = Instant::now();
+    for pct in [5, 2, 0] {
+        for lost in [(None, Some(true)), (Some(pct), Some(false)), (Some(pct), None)] {
+            let mut guard = BatteryGuard::default();
+            assert_eq!(update_low_battery_guard(&mut guard, t, Some(pct), Some(true)),
+                BatteryAlertAction::Toast(BatteryAlertLevel::Critical5));
+            assert_eq!(critical_battery_toast_reading(Some(pct)), format!("{pct}%"));
+            assert_eq!(guard.countdown_remaining_secs(t), None);
+            assert_eq!(update_low_battery_guard(&mut guard, t + Duration::from_secs(1), lost.0, lost.1),
+                BatteryAlertAction::None);
+            assert_eq!(guard.countdown_remaining_secs(t + Duration::from_secs(1)), None);
+        }
     }
 }
 
@@ -10501,7 +10528,7 @@ impl SteamApp {
         } else {
             (None, None)
         };
-        // Retain the legacy source for dim/keep-alive, not as a cold-probe witness.
+        // Keep-alive retains its legacy projection; on Odin it is not evidence for idle policy.
         let on_ac = trusted_source
             .unwrap_or(self.bigpicture.sys_status.battery_charging || battery_percent.is_none());
         let mut activity = None;
@@ -10645,7 +10672,14 @@ impl SteamApp {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let (cur_raw, max_raw) = (None, 0u32);
 
-        match self.idle_power_state.tick(now, idle_policy, on_ac, activity_inhibited, cur_raw, max_raw) {
+        // Odin must not select either idle profile until telemetry proves the source.
+        // Portable targets retain their existing hot-only fallback and cold-probe gate.
+        let idle_source = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            trusted_source
+        } else {
+            Some(on_ac)
+        };
+        match self.idle_power_state.tick(now, idle_policy, idle_source, activity_inhibited, cur_raw, max_raw) {
             IdlePowerAction::DimBacklight { target_raw }
             | IdlePowerAction::RestoreBacklight { target_raw } => {
                 self.spawn_zero_dpms_backlight(target_raw);
@@ -10673,7 +10707,7 @@ impl SteamApp {
                 self.toast(
                     now_f64,
                     i18n::t!("Critical battery"),
-                    i18n::t!("Battery at 5% — sleeping in 15 seconds"),
+                    critical_battery_toast_reading(battery_percent),
                 );
             }
             BatteryAlertAction::StartCriticalCountdown { secs_remaining } => {

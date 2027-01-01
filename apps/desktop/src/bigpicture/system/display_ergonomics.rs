@@ -1912,11 +1912,12 @@ impl IdlePowerState {
         &mut self,
         now: Instant,
         policy: PowerSleepPolicy,
-        on_ac: bool,
+        source: impl Into<Option<bool>>,
         activity_inhibited: bool,
         current_raw_brightness: Option<u32>,
         max_brightness: u32,
     ) -> IdlePowerAction {
+        let source = source.into();
         let policy = policy.sanitized();
         if activity_inhibited {
             self.on_user_activity(now);
@@ -1925,15 +1926,15 @@ impl IdlePowerState {
             return IdlePowerAction::None;
         }
         let idle_secs = self.idle_secs(now);
-        if let Some(window) = self.due_sleep_window(now, policy, Some(on_ac), activity_inhibited) {
+        if let Some(window) = self.due_sleep_window(now, policy, source, activity_inhibited) {
             self.sleep_triggered = Some(window);
             return IdlePowerAction::TriggerAutoSleep;
         }
 
-        let dim_mins = policy.dim_mins_for(on_ac);
-        let dim_due = !activity_inhibited
-            && dim_mins > 0
-            && idle_secs >= u64::from(dim_mins).saturating_mul(60);
+        let dim_due = source.map(|ac| {
+            let mins = policy.dim_mins_for(ac);
+            !activity_inhibited && mins > 0 && idle_secs >= u64::from(mins) * 60
+        });
 
         if let IdleDimState::Requested(mut round) = self.dim {
             if (max_brightness != 0 && max_brightness != round.max_raw)
@@ -1946,7 +1947,11 @@ impl IdlePowerState {
 
             match current_raw_brightness {
                 Some(raw) if max_brightness == round.max_raw && raw == round.target_raw => {
-                    if !dim_due {
+                    // Losing source evidence alone neither starts nor undoes a dim.
+                    // Real input after this request can still restore a matched level.
+                    if dim_due == Some(false)
+                        || (dim_due.is_none() && self.last_activity >= round.requested_at)
+                    {
                         // Consume before dispatch: repeated observations of the
                         // target may arrive while the restore is in flight.
                         self.dim = IdleDimState::Ready;
@@ -1972,7 +1977,7 @@ impl IdlePowerState {
             return IdlePowerAction::None;
         }
 
-        if dim_due && matches!(self.dim, IdleDimState::Ready) && max_brightness > 0 {
+        if dim_due == Some(true) && matches!(self.dim, IdleDimState::Ready) && max_brightness > 0 {
             let floor = safe_min_visible_floor(max_brightness);
             if let Some(cur) = current_raw_brightness
                 && cur > floor
@@ -2133,6 +2138,33 @@ impl BatteryGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_idle_source_waits_without_resetting_the_clock_or_undoing_a_dim() {
+        let t = Instant::now();
+        let due = t + Duration::from_secs(300);
+        for (ac_dim_mins, battery_dim_mins, active_source) in [(0, 5, false), (5, 0, true)] {
+            let policy = PowerSleepPolicy {
+                ac_dim_mins, battery_dim_mins, ac_sleep_mins: 0, battery_sleep_mins: 0,
+                ..PowerSleepPolicy::default()
+            };
+            let mut idle = IdlePowerState::new(t);
+            let none = IdlePowerAction::None;
+            assert_eq!(idle.tick(due, policy, None, false, Some(500), 1000), none);
+            assert_eq!(idle.idle_secs(due), 300);
+            assert_eq!(idle.tick(due, policy, !active_source, false, Some(500), 1000), none);
+            assert_eq!(idle.tick(due, policy, active_source, false, Some(500), 1000),
+                IdlePowerAction::DimBacklight { target_raw: 10 });
+            assert_eq!(idle.tick(due, policy, None, false, Some(10), 1000), none);
+            assert_eq!(idle.tick(due, policy, active_source, false, Some(10), 1000), none);
+            let input = due + Duration::from_secs(1);
+            assert_eq!(idle.on_user_activity(input), none);
+            assert_eq!(idle.tick(input, policy, None, false, None, 0), none);
+            assert_eq!(idle.tick(input, policy, None, false, Some(10), 1000),
+                IdlePowerAction::RestoreBacklight { target_raw: 500 });
+            assert_eq!(idle.tick(input, policy, None, false, Some(10), 1000), none);
+        }
+    }
 
     #[test]
     fn safe_floor_and_anti_blackout_odin3_curve() {
