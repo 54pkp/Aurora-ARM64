@@ -986,6 +986,33 @@ impl OutputMonitor {
     }
 }
 
+// Called only after the private peer proved a natural EOF and the source stamp
+// was rechecked. A preflight refusal left the old child installed, so this EOF
+// is terminal readback for that exact skip, even though no playing clock exists.
+fn arbitrate_natural_eof(
+    active: &mut Active, token: u64, grant: &Grant, generation: u64, now: ClockStamp,
+) -> (bool, Option<SettingChange>) {
+    if active.token != token || &active.grant != grant
+        || active.latest_generation != Some(generation)
+        || active.closed_generation == Some(generation)
+    {
+        return (false, None);
+    }
+    if let Some((ticket, rejected_at)) = active.rejected_skip
+        && ticket.generation == generation
+        && now.fresh_since(rejected_at)
+        && now.fresh_since(active.grant_seen_at)
+    {
+        // retire_ticket checks the exact pending press. This cannot settle a
+        // newer press or any startup failure after the child handoff.
+        active.retire_ticket(token, grant, ticket);
+    }
+    active.retire_started_for_eof(token, grant, generation);
+    let plan_change = active.take_unstarted_plan_change_for_eof(token, grant, generation, now);
+    let defer = active.defer_album_end_for_skip(token, grant, generation, now);
+    (defer, plan_change)
+}
+
 struct Playing {
     token: u64,
     grant: Grant,
@@ -1119,18 +1146,9 @@ impl Playing {
                 let now = ClockStamp::now();
                 let (defer, plan_change) = {
                     let mut slot = s.lock().map_err(|_| denied())?;
-                    if let Some(a) = slot.as_mut() {
-                        a.retire_started_for_eof(self.token, &self.grant, self.generation);
-                        let plan_change = a.take_unstarted_plan_change_for_eof(
-                            self.token, &self.grant, self.generation, now,
-                        );
-                        let defer = a.defer_album_end_for_skip(
-                            self.token, &self.grant, self.generation, now,
-                        );
-                        (defer, plan_change)
-                    } else {
-                        (false, None)
-                    }
+                    slot.as_mut().map_or((false, None), |active| {
+                        arbitrate_natural_eof(active, self.token, &self.grant, self.generation, now)
+                    })
                 };
                 if let Some(change) = plan_change {
                     apply_plan_setting(&mut self.plan, self.intent, self.idx, change);
@@ -2255,6 +2273,79 @@ mod tests {
 
         let sent = String::from_utf8_lossy(&ipc.get_ref().requests);
         assert_eq!(sent.matches("\"set_property\",\"pause\",true").count(), 1);
+    }
+
+    #[test]
+    fn m43d_natural_eof_recovers_only_exact_preflight_refusal() {
+        let grant = Grant {
+            owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None),
+        };
+        let clock = Instant::now();
+        let at = |ms| ClockStamp {
+            mono: clock + Duration::from_millis(ms),
+            boot: Some(Duration::from_millis(1000 + ms)),
+        };
+        let publish = |active: &mut Active, generation, seen| {
+            let snapshot = Snapshot {
+                app_id: 4, title: "silent fixture".into(), paused: false,
+                can_next: true, can_previous: true, generation,
+            };
+            assert!(active.worker_readback(5, &grant, Some(snapshot), seen));
+        };
+        let make = |action| {
+            let mut active = Active::new(grant.clone(), 5);
+            active.grant_seen_at = at(0);
+            publish(&mut active, 6, at(0));
+            let queued = PendingTransport {
+                generation: 6, action, queued_at: at(10), started_at: None,
+            };
+            active.pending = Some(queued);
+            (active, queued)
+        };
+
+        for (action, repeat, expected) in [
+            (Transport::Previous, RepeatMode::All, Some(0)),
+            (Transport::Previous, RepeatMode::One, Some(2)),
+            (Transport::Next, RepeatMode::All, Some(0)),
+            (Transport::Previous, RepeatMode::Off, None),
+        ] {
+            let (mut active, queued) = make(action);
+            let mut plan = PlaybackPlan::new(3);
+            plan.repeat = repeat;
+            assert_eq!(arbitrate_natural_eof(&mut active, 5, &grant, 6, at(20)),
+                (true, None), "an admitted manual press still gets first refusal");
+            let ticket = active.consume_pending(queued, at(30)).unwrap();
+            assert!(active.reject_skip_preflight(5, &grant, ticket, at(40)));
+            assert!(active.worker_readback(5, &grant, None, at(45)));
+            assert_eq!(active.pending, Some(ticket), "absent playback alone is not EOF");
+            assert_eq!(arbitrate_natural_eof(&mut active, 5, &grant, 6, at(50)), (false, None));
+            assert_eq!(active.pending, None, "terminal readback retires the refused press");
+            assert_eq!(plan.after(PlaybackIntent::Album, 2), expected);
+            if expected.is_some() {
+                assert!(active.claim_album_end(5, &grant, at(51)));
+            }
+            publish(&mut active, 7, at(60));
+            assert!(active.consume_pending(queued, at(61)).is_none());
+            assert_eq!(arbitrate_natural_eof(&mut active, 5, &grant, 6, at(62)), (false, None));
+            assert!(active.published_view_at(at(63)).is_some_and(|v| v.generation == 7));
+        }
+
+        let (mut active, queued) = make(Transport::Previous);
+        let ticket = active.consume_pending(queued, at(30)).unwrap();
+        assert!(active.reject_skip_preflight(5, &grant, ticket, at(40)));
+        let mut other_grant = grant.clone();
+        other_grant.app_id += 1;
+        assert_eq!(arbitrate_natural_eof(&mut active, 8, &grant, 6, at(50)), (false, None));
+        assert_eq!(arbitrate_natural_eof(&mut active, 5, &other_grant, 6, at(50)), (false, None));
+        assert_eq!(arbitrate_natural_eof(&mut active, 5, &grant, 7, at(50)), (false, None));
+        assert_eq!(active.pending, Some(ticket));
+
+        let (mut handed_off, queued) = make(Transport::Next);
+        let started = handed_off.consume_pending(queued, at(30)).unwrap();
+        assert!(handed_off.close_readback(6));
+        assert_eq!(arbitrate_natural_eof(&mut handed_off, 5, &grant, 6, at(50)), (false, None));
+        assert_eq!(handed_off.pending, Some(started), "handoff can never replay the old player");
     }
 
     #[test]
