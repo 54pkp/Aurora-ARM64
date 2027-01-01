@@ -53,6 +53,19 @@ pub(super) fn hotkey_card_value(app: &crate::app::SteamApp, key: &str) -> Option
     // paint/dispatch face must not advertise a visit that cannot open.
     hotkeys::card_value(app, key).map(|caption| EditAccess::current(app).card(caption))
 }
+// A saved shortcut is readback, not a promise that this visit can edit it.
+// Reuse the same scope as begin_row rather than granting a second UI route.
+pub(super) fn hotkey_card_in_visit(
+    bp: &BigPicture,
+    f: &Frame,
+    ctx: &egui::Context,
+    key: &str,
+) -> Option<(String, bool)> {
+    let (caption, available) = hotkey_card_value(f.app, key)?;
+    let recording = matches!(key, hotkeys::MANUAL | hotkeys::RECENT);
+    Some((caption, available && (!recording || Visit::current(bp, f, ctx).is_some())))
+}
+
 fn recording_hotkey_view(app: &crate::app::SteamApp, viewer: Option<u64>) -> Option<crate::app::MenuChordView> {
     if app.demo || app.exiting || app.recording_private_surface()
         || !crate::offline_ui::matches_session(&app.state, viewer)
@@ -783,13 +796,15 @@ mod tests {
         bp.focus.current = Some(manual_id);
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut observed = (false, false, false);
-        for cancel in [false, true] {
+        let mut live_faces = [false; 2];
+        for (phase, focused) in [(0, true), (1, true), (2, false), (3, true)] {
+            let cancel = phase == 1;
             let events = if cancel {
                 vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None,
                     pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]
             } else { Vec::new() };
             let mut out = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(view), focused: true, events, ..Default::default()
+                screen_rect: Some(view), focused, events, ..Default::default()
             }, |ui| {
                 let mut actions = Vec::new();
                 let mut frame = Frame {
@@ -798,7 +813,7 @@ mod tests {
                     x: false, y: false, lt: false, rt: false, lb: false, rb: false,
                     start: false, stick_scroll: 0.0,
                 };
-                if !cancel {
+                if phase == 0 {
                     let Some(visit) = Visit::current(&bp, &frame, ui.ctx()) else { return };
                     let mut draft = Draft::new(EditScope { owner: visit.owner, visit: visit.visit,
                         opened: visit.opened, viewport: visit.viewport },
@@ -806,15 +821,24 @@ mod tests {
                     draft.update(None);
                     menu_chords::store_draft(ui.ctx(), Some(draft));
                     observed.0 = menu_chords::draft(ui.ctx()).is_some();
-                } else {
+                } else if cancel {
                     hotkeys::row_groups(&mut bp, &mut frame, ui.ctx());
                     observed.1 = menu_chords::draft(ui.ctx()).is_none();
                     observed.2 = frame.actions.is_empty();
+                } else {
+                    live_faces[phase - 2] =
+                        hotkey_card_in_visit(&bp, &frame, ui.ctx(), hotkeys::MANUAL)
+                            .is_some_and(|v| v.0 == manual_caption && v.1 == focused)
+                        && hotkey_card_in_visit(&bp, &frame, ui.ctx(), hotkeys::RECENT)
+                            .is_some_and(|v| v.0 == recent_caption && v.1 == focused)
+                        && hotkey_card_in_visit(&bp, &frame, ui.ctx(), "w50-menu-chord-guide")
+                            .is_some_and(|v| v.1); // unrelated card keeps its existing rule
                 }
             });
             crate::test_textures::finish_frame(&ctx, &mut out);
         }
         assert_eq!(observed, (true, true, true));
+        assert_eq!(live_faces, [true, true], "only current edit visits enable the saved recording captions");
         assert_eq!(bp.focus.current, Some(manual_id));
         assert_readback(&app, &manual_caption, &recent_caption, true);
 
