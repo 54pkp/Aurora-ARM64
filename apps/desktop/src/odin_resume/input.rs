@@ -1171,6 +1171,68 @@ mod tests {
     }
 
     #[test]
+    fn w53_m48b_sleep_disconnect_cannot_reestablish_a_retired_release_or_repeat() {
+        use egui::{Event, Key, Modifiers};
+
+        let ctx = egui::Context::default();
+        let (input, publish) = Input::test_pair();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, input.clone()));
+        Input::install_output_gate(&ctx);
+        let gate = Input::output_gate(&ctx).unwrap();
+        let mut reader = Input::sample_track();
+        let awake = gate.capture(&input);
+        assert_eq!(reader.observe(awake, true), Some(true));
+
+        publish(Action::PrepareForSleep);
+        let asleep = input.stamp();
+        assert!(reader.transition(asleep));
+        let disconnected = gate.capture(&input);
+        assert_eq!(reader.observe(disconnected, false), Some(false),
+            "the real sleep-time disconnect only establishes inventory");
+
+        publish(Action::Resume);
+        let wake = input.stamp();
+        assert!(reader.transition(wake));
+        Input::output_cleanup(&ctx, wake);
+        let returning_held = gate.capture(&input);
+        Input::output_witness(&ctx, awake, true, false);
+        assert!(!gate.permits(wake), "an old display receipt cannot unblock input");
+        Input::output_witness(&ctx, wake, true, false);
+        assert!(gate.permits(wake));
+
+        // The held reconnect frame was captured before Ready even though the
+        // reader gets it after Ready. Only the existing per-pad release fence
+        // may use that baseline; it cannot dispatch a press or start a repeat.
+        assert_eq!(reader.observe(returning_held, true), Some(false));
+        let first_ready = gate.capture(&input);
+        assert_eq!(reader.observe(first_ready, true), Some(true));
+        assert_eq!(reader.observe(disconnected, true), None,
+            "a delayed sleep inventory with no button cannot release the returning pad");
+        assert_eq!(reader.observe(awake, true), None);
+        assert_eq!(input.if_current(awake, || panic!("old repeat queued after Ready")), None::<()>);
+        assert_eq!(input.if_current(returning_held, || panic!("baseline queued as a press")), None::<()>);
+
+        // A fresh keyboard edge in the first Ready viewport frame is not
+        // dependent on the disconnected pad's release. The old repeat still
+        // cannot escape through the actual raw-input filter.
+        let key = |key, repeat| Event::Key {
+            key, physical_key: Some(key), pressed: true, repeat, modifiers: Modifiers::NONE,
+        };
+        let fresh = key(Key::Escape, false);
+        let mut raw = egui::RawInput {
+            events: vec![key(Key::ArrowDown, true), fresh.clone()], ..Default::default()
+        };
+        Input::filter_wake_touches(&ctx, &mut raw, Input::output_blocked(&ctx));
+        assert_eq!(raw.events, vec![fresh]);
+
+        // Only a newly captured current raw frame can carry a physical
+        // release; fresh input may follow it in the same wake generation.
+        let released = gate.capture(&input);
+        assert_eq!(reader.observe(released, true), Some(true));
+        assert_eq!(input.if_current(gate.capture(&input), || ()), Some(()));
+    }
+
+    #[test]
     fn w52_m28o_clock_settle_and_monitor_gap_multi_cycle_pad_sample_continuity() {
         let at = std::time::Instant::now();
         let mut stamp = InputStamp::default();

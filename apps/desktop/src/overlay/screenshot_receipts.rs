@@ -797,6 +797,121 @@ impl ReceiptLog {
     }
 }
 
+#[cfg(test)]
+mod w53_screen_ack {
+    use super::*;
+    use super::super::shot_route::Identity;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn original_window_completion_is_admitted_only_by_its_ended_launch() {
+        let start = Instant::now();
+        let exit = start + Duration::from_secs(1);
+        let done = exit + POST_GAME_SHOT_GRACE;
+        let steam = 76_561_197_960_265_728_u64 + 8;
+        let original = Identity {
+            owner: steam, login: 2, app: 9, revision: 3,
+            login_generation: 4, game_instance: 5, include_ui: false,
+        };
+        let key = CaptureKey::for_game(9, 8, Some((9, start))).unwrap();
+        let next_window = Identity { revision: 6, game_instance: 7, ..original };
+        let reaches = |ticket: Identity, actual: Identity, current: bool, idle: bool| {
+            key.native_receipt_context(
+                ticket, actual.owner, actual.login, actual.login_generation, current, idle,
+                (!idle).then_some(actual.app), actual.revision, actual.game_instance,
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("inert-receipt-fixture");
+        std::fs::write(&artifact, b"synthetic receipt witness").unwrap();
+        let (mut worker, send) = CaptureWorker::new(key, start);
+        assert!(worker.poll_allowed(true, exit).is_none());
+        assert!(reaches(original, original, true, false));
+        assert!(!reaches(original, next_window, true, false));
+        assert!(!reaches(original, next_window, false, false));
+        assert!(reaches(next_window, next_window, true, false)); // fresh ticket is still accepted
+
+        let mut post = PostGameShots::default();
+        assert!(!post.stopped(key.game, key.owner, key.launch, true, true, exit));
+        send.send(Ok(artifact.clone())).unwrap();
+        let completion = worker.poll_allowed(true, done).unwrap().unwrap();
+        let proof = PersistedShot::observe(completion).unwrap();
+        assert_eq!(proof.path(), artifact.as_path());
+        assert_eq!(worker.key, key);
+        assert!(reaches(original, next_window, false, true)); // only a candidate
+        assert!(!post.accepts_ended(10, key.owner, key.launch, key.owner, true, done));
+        assert!(!post.accepts_ended(key.game, key.owner, Some(exit), key.owner, true, done));
+        assert!(post.accepts_ended(key.game, key.owner, key.launch, key.owner, true, done));
+        assert_eq!(post.managed_terminal(key, 4), ManagedTerminalOrder::Fresh);
+        assert_eq!(
+            post.late_saved_effects(key.game, key.owner, key.launch, key.owner, true, done),
+            LateSavedShot { notify: true, open_gallery: true }
+        );
+        assert_eq!(post.managed_terminal(key, 4), ManagedTerminalOrder::Replay);
+        assert_eq!(
+            post.late_saved_effects(key.game, key.owner, key.launch, key.owner, true, done),
+            LateSavedShot::default()
+        );
+        assert!(worker.poll_allowed(true, done).is_none());
+    }
+
+    #[test]
+    fn expired_or_missing_worker_artifact_cannot_become_a_success_receipt() {
+        let start = Instant::now();
+        let key = CaptureKey::for_game(9, 8, Some((9, start))).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent");
+        let empty = dir.path().join("empty");
+        let good = dir.path().join("inert-receipt-fixture");
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&good, b"synthetic receipt witness").unwrap();
+
+        // Transport completion alone does not establish a persisted artifact.
+        let mut log = ReceiptLog::default();
+        log.record_failed(key.game, key.owner, "existing synthetic failure");
+        let before = log.latest_for(key.game, key.owner).unwrap().clone();
+        for invalid in [absent, empty, dir.path().to_owned()] {
+            let (mut worker, send) = CaptureWorker::new(key, start);
+            send.send(Ok(invalid)).unwrap();
+            let named = worker.poll_allowed(true, start).unwrap().unwrap();
+            assert!(!log.record_saved(key.game, key.owner, Some(named)));
+            assert_eq!(log.latest_for(key.game, key.owner), Some(&before));
+        }
+        assert!(!log.record_saved(key.game, key.owner, None));
+
+        let (mut expired, send) = CaptureWorker::new(key, start);
+        send.send(Ok(good.clone())).unwrap();
+        assert!(expired.poll_allowed(true, start + WORKER_TIMEOUT).unwrap().is_err());
+        assert!(expired.poll_allowed(true, start + WORKER_TIMEOUT).is_none());
+        assert_eq!(log.latest_for(key.game, key.owner), Some(&before));
+
+        let mut post = PostGameShots::default();
+        assert!(!post.stopped(key.game, key.owner, key.launch, true, true, start));
+        let late = start + POST_GAME_SHOT_GRACE + Duration::from_nanos(1);
+        assert!(!post.accepts_ended(key.game, key.owner, key.launch, key.owner, true, late));
+        assert_eq!(
+            post.late_saved_effects(key.game, key.owner, key.launch, key.owner, true, late),
+            LateSavedShot::default()
+        );
+
+        // Before the deadline, the same real witness belongs to only the
+        // original game/account and replaying the named artifact is a no-op.
+        let (mut fresh, send) = CaptureWorker::new(key, start);
+        send.send(Ok(good.clone())).unwrap();
+        let proof = PersistedShot::observe(
+            fresh.poll_allowed(true, start + WORKER_TIMEOUT - Duration::from_nanos(1))
+                .unwrap().unwrap()
+        ).unwrap();
+        assert!(log.record_persisted(key.game, key.owner, &proof));
+        assert!(!log.record_persisted(key.game, key.owner, &proof));
+        let saved = log.latest_for(key.game, key.owner).unwrap();
+        assert_eq!(saved.outcome, ReceiptOutcome::Saved { path: Some(good) });
+        assert_eq!(saved.upload, UploadDisposition::LocalOnly);
+        assert!(log.latest_for(10, key.owner).is_none());
+        assert!(log.latest_for(key.game, 11).is_none());
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TargetError {
     PrivateQa,

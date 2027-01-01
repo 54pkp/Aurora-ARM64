@@ -1099,7 +1099,12 @@ fn history_rows(receipts: &Receipts, hold_reason: Option<&'static str>,
 ) -> [Row; 2] {
     let known_time = |stamp| crate::builtin::library::Library::cloud_time_is_known(stamp, wall_now);
     let last = if let Some(reason) = hold_reason { reason.to_owned() } else { receipts.last.map(|(id, stamp, result, turn)| {
-        if let Some(reason) = history_hold_reason(active.contains(&id), turn, current_attempts.get(&id).copied()) {
+        // The active count and per-game check rows already show this retry.
+        // Keep the previous paired failure visible until a new result settles;
+        // only a success or other non-error result can be held by newer activity.
+        if result != CloudRunResult::Failed
+            && let Some(reason) = history_hold_reason(active.contains(&id), turn, current_attempts.get(&id).copied())
+        {
             return format!("{reason} · {}", t!("App {id}", id = id));
         }
         let outcome = match result {
@@ -1712,9 +1717,26 @@ mod tests {
         assert_eq!(state.properties_quota_status(app,visit),Some(Ready(zero)));
         assert!(projection(&state,actor,&connection,&receipts).admits_report(state.cloud_readout_stamp(app).map(|s|s.turn)));
         state.apply(&Event::LoggedIn{steam_id:8,account:"fixture-B".into()});
-        state.apply(&Event::LaunchEpoch{owner:8,epoch:22}); state.apply(&Event::PropertiesQuotaResult {ticket:fresh,result:Some(zero)});
+        state.apply(&Event::LaunchEpoch{owner:8,epoch:22}); state.apply(&Event::PropertiesQuotaResult {ticket:fresh.clone(),result:Some(zero)});
         assert!(state.properties_quota_status(app,visit).is_none());
         assert!(!Display::current(&state,app).admits_report(Some(turn)));
+
+        // Reuse the visible app/visit identifiers after the account changes.
+        // The new pending read and a zero-used/unknown-limit result must never
+        // inherit account A's verified zero limit.
+        state.apply(&Event::Link(Link::Online));
+        state.apps = Some([(app, game())].into());
+        let account_b = Arc::new(());
+        let display = Display::from_source(state.link, Some(&account_b), None, false);
+        display.refresh_quota(&ctx, &mut state);
+        let ticket_b = state.begin_properties_quota(app, visit, false).unwrap();
+        state.apply(&Event::PropertiesQuotaResult { ticket: fresh, result: Some(zero) });
+        assert_eq!(state.properties_quota_status(app, visit), Some(client::cloud::PropertiesQuotaStatus::Pending));
+        let unknown_limit = Q { used: Some(0), limit: None };
+        state.apply(&Event::PropertiesQuotaResult { ticket: ticket_b, result: Some(unknown_limit) });
+        assert_eq!(state.properties_quota_status(app, visit), Some(Ready(unknown_limit)));
+        assert_eq!(unknown_limit.available(), None);
+        assert_eq!(zero.available(), Some(0));
     }
 
     #[test]
@@ -2103,9 +2125,94 @@ mod tests {
                 // Keep this inside the isolated preview process, but use a
                 // fresh renderer and matching texture consumer for the new view.
                 assert_cloud_policy_hold_in_native_rows(&mut app, factor);
+                assert_retry_keeps_error_and_browse_visible(&mut app, factor);
+                crate::builtin::with_language(i18n::Lang::French, || {
+                    assert_retry_keeps_error_and_browse_visible(&mut app, factor);
+                });
             }
         }
         println!("{DONE}");
+    }
+
+    // Reuse the offline preview fixture, but give the renderer a failure from
+    // the real paired State reducer and an already-active same-app retry.
+    fn assert_retry_keeps_error_and_browse_visible(app: &mut crate::app::SteamApp, factor: f32) {
+        use crate::bigpicture::{BigPicture, settings::{CLOUD_READOUT, SettingsRowPass, dropdowns}};
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
+        use egui::{Id, Rect, pos2, vec2};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let id = 41;
+        let mut state = online_state(7, 8);
+        let mut receipts = Receipts::default();
+        let issue = CloudIssue::PermissionChanged;
+        apply(&mut receipts, &mut state, Event::CloudSyncing { app_id: id });
+        apply(&mut receipts, &mut state, Event::CloudReport {
+            held_launch: None,
+            report: model::CloudReport { app_id: id, finished: 0,
+                errors: vec![("synthetic".into(), issue.interruption_reason().into())], ..Default::default() },
+        });
+        assert_eq!(receipts.last_issue, Some(issue));
+        apply(&mut receipts, &mut state, Event::CloudSyncing { app_id: id });
+        let active = receipts.active_games(true, [], |game| state.cloud_pending_readout_stamp(game).map(|s| s.turn));
+        assert!(active.contains(&id));
+        let reason = crate::bigpicture::cloud_conflict::issue_reason(issue);
+        let expected = format!("{reason} · {}", t!("App {id}", id = id));
+        let [last, _] = history_rows(&receipts, None, &active, &BTreeMap::new(), 200, |_, _| None);
+        let browse_label = t!("Cloud files and backups: App {id}", id = id);
+        let browse = game_row(true, true, id, GameAction::Browse, || act(|_, _, _| panic!("paint-only")));
+        let browse_key = format!("cloud-browse-{id}");
+        let browse_id = Id::unique(("bp-set-row", CLOUD_READOUT, browse_key.as_str()));
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 560.0));
+        let area = Rect::from_min_max(pos2(216.0, 24.0), pos2(700.0, 536.0));
+        let mode = if factor == 1.0 { View::Auto { restore: 1.25 } } else { View::Manual(factor) };
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.open_settings_at(CLOUD_READOUT, 1.0);
+        let mut rows = Some(vec![last, browse]);
+        let mut browse_rect = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+            time: Some(2.0), ..Default::default() }, |ui| {
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(ui.ctx(), 150);
+            let scale = bp.compute_scale(ui.ctx(), screen, mode.effective_multiplier());
+            let mut effects = Vec::new();
+            let mut f = Frame { app: &mut *app, actions: &mut effects, t: ui::Theme::default(),
+                s: scale, view: screen, pad: 12.0, now: 2.0, x: false, y: false, lt: false,
+                rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+            bp.focus.begin(ui, None, false);
+            let pass = SettingsRowPass { area, rows_top: area.top(), x: area.left(), width: area.width(),
+                header_scrolls: false, reduced_motion: true, steam_skin: true, steam_launcher: true,
+                launcher_page_scale: Some(scale), reference: None, gap_style: None, gap_group: None,
+                gap2: false, gap2_system: false, gap7_screen: false, gap8_downloads: false,
+                gap1b_cards: false, gap19_security: false, download_unit: None, controller_inventory: false,
+                visible_controller_cards: 0, gap18_inventory: false, gap18_advanced: false,
+                security_grouped: false, security_more_open: false, security_more_id: Id::NULL,
+                skin_overlay: false, dir: None };
+            let body = dropdowns::W21BodyInput { native: true, active: true, scrolling: false, direction: None,
+                clip: area.intersect(ui.clip_rect()), reveal: std::cell::Cell::new(None) };
+            let Some(rows) = rows.take() else { return; };
+            let painted = pass.render(&mut bp, ui, &mut f, rows, &body);
+            assert!(painted.picked.is_none() && painted.picked_step.is_none() && effects.is_empty());
+            let [(_, top, bottom)] = painted.rendered_rows.as_slice() else {
+                panic!("previous error is passive; Browse is the only control");
+            };
+            assert_eq!(painted.rendered_rows[0].0, browse_id);
+            browse_rect = Some(Rect::from_min_max(pos2(area.left(), area.top() + *top),
+                pos2(area.right(), area.top() + *bottom)));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        let browse_rect = browse_rect.expect("Browse focus target");
+        assert!(area.contains_rect(browse_rect));
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+            if text.galley.text() == expected && !text.galley.elided
+                && text.galley.rect.translate(text.pos.to_vec2()).bottom() <= browse_rect.top()
+                && shape.clip_rect.expand(1.0).contains_rect(text.galley.rect.translate(text.pos.to_vec2())))),
+            "the previous long error is readable and doesn't cover the following action");
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+            if text.galley.text() == browse_label && !text.galley.elided
+                && browse_rect.expand(1.0).contains(text.pos))),
+            "the live Browse action stays visible and independently focusable");
     }
 
     fn assert_cloud_policy_hold_in_native_rows(app: &mut crate::app::SteamApp, factor: f32) {
@@ -3039,9 +3146,26 @@ mod tests {
                 assert!(last.contains(failure));
                 assert_eq!(transfer, shown(t!("Not confirmed")));
                 assert_eq!(page.last_transfer, Some(old), "failure must not become a success");
-                // The newer same-app paired transfer supersedes the old attempt.
+                // A new attempt's progress must not erase the previous paired error
+                // while the attempt is enqueued or active. It still suppresses the old
+                // successful-transfer timestamp independently.
+                let failed_turn = page.last.unwrap().3;
+                let waiting_after_error = || BTreeMap::from([(a, (waiting, failed_turn))]);
+                assert_eq!(values(&page, BTreeSet::new(), waiting_after_error(), None),
+                    (last.clone(), shown(t!("Waiting for confirmation"))));
                 apply(&mut page, &mut state, begin(a));
+                let busy = page.active_games(true, [], |id| state.cloud_pending_readout_stamp(id).map(|s| s.turn));
+                assert_eq!(busy, BTreeSet::from([a]));
+                assert_eq!(values(&page, busy, waiting_after_error(), None),
+                    (last.clone(), shown(t!("Syncing…"))));
+                // Global link holds take priority over both historical rows.
+                let hold = t!("Reconnect to review");
+                assert_eq!(values(&page, BTreeSet::from([a]), waiting_after_error(), Some(hold)),
+                    (hold.to_owned(), hold.to_owned()));
+
+                // The newer same-app paired transfer supersedes the old attempt.
                 apply(&mut page, &mut state, finish(a, 103, 1, false));
+                assert!(!values(&page, BTreeSet::new(), waiting_after_error(), None).0.contains(failure));
                 assert!(page.last_transfer.unwrap().2 > old.2);
                 assert_eq!(values(&page, BTreeSet::new(), attempts(retry), None).1,
                     values(&page, BTreeSet::new(), BTreeMap::new(), None).1);

@@ -3380,6 +3380,11 @@ fn draw_inner(
         },
     );
     crate::shell::publish_library_shoulders(ui.ctx(), shoulders);
+    // Re-selecting the active tab deliberately is not the automatic handoff;
+    // it normally produces no SelectTab action, so retire before body drawing.
+    if clicked.is_some() && !ui.ctx().will_discard() {
+        retire_activated_rail_park(ui, bp.in_game());
+    }
     if let Some(clicked_idx) = clicked && let Some(&chosen) = visible_tabs.get(clicked_idx)
         && chosen != model.active_tab
         && action.is_none()
@@ -4906,6 +4911,9 @@ struct LibraryGridFocusObservation {
     manual_owner: Option<Id>,
     // A real empty frame may own focus without erasing the last exact card.
     empty: bool,
+    // Set only by the pending-install handoff to an already registered rail.
+    // The enclosing observation binds owner, login, visit, epoch and tab.
+    parked_tab: Option<Id>,
 }
 
 impl LibraryGridFocusObservation {
@@ -4939,6 +4947,10 @@ impl LibraryGridFocusObservation {
 
     fn after_empty(&self, current: Option<Id>, by_pointer: bool) -> Option<Id> {
         let id = self.focused?.0;
+        if let Some(tab) = self.parked_tab {
+            return (self.empty && self.scope.is_some() && !by_pointer && current == Some(tab))
+                .then_some(id);
+        }
         let empty_control = current == Some(Id::unique("bp-steam-lib-empty-clear-filters"))
             || self.collection.as_ref().is_some_and(|key| current == Some(collection_back_id(key, self.scope)));
         // Do not replace a tab, a search control, or a new card that the
@@ -4979,7 +4991,7 @@ fn retain_loading_local_identity(model: &LibraryModel, scope: Option<LibraryGrid
 /// Clear and Back must accept a fresh press once their paint is settled.
 fn observe_empty_grid(
     bp: &mut BigPicture, ui: &Ui, model: &LibraryModel, scope: Option<LibraryGridFocusScope>,
-    observation_key: Id, old: Option<LibraryGridFocusObservation>,
+    observation_key: Id, old: Option<LibraryGridFocusObservation>, allow_tab_park: bool,
 ) {
     let Some(mut old) = old.filter(|old| scope.is_some() && old.focused.is_some()
         && !model.offline_library_empty
@@ -4994,6 +5006,7 @@ fn observe_empty_grid(
             // Keep its own registered tab rather than jumping to another rail.
             .or_else(|| (model.game_install_wait().is_some()
                 && bp.focus.exists(model.active_tab.id())).then(|| model.active_tab.id()));
+        old.parked_tab = next.filter(|&id| allow_tab_park && id == model.active_tab.id());
         bp.focus.take_press();
         bp.focus.suppress_drawer_pointer();
         if let Some(id) = next {
@@ -5014,6 +5027,26 @@ fn observe_empty_grid(
 fn quiet_grid_refill(bp: &BigPicture, ui: &Ui, input: &LibraryDrawInput<'_>) -> bool {
     !bp.focus.moved && !ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released())
         && !input.x && !input.y && !input.lb && !input.rb && !input.lt && !input.rt
+}
+
+// A blocked cardinal move still has an actual source, even when moved=false.
+// A pointer move without a click can also replace the user's intended target.
+fn quiet_rail_refill(bp: &BigPicture, ui: &Ui, input: &LibraryDrawInput<'_>) -> bool {
+    !bp.focus.by_pointer && bp.focus.direction_source_id().is_none()
+        && input.stick_scroll == 0.0 && quiet_grid_refill(bp, ui, input)
+        && !ui.input(|i| i.is_scrolling() || i.raw.events.iter().any(|event| matches!(event,
+            egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_)
+            | egui::Event::PointerButton { .. } | egui::Event::PointerGone
+            | egui::Event::Touch { .. } | egui::Event::MouseWheel { .. })))
+}
+
+fn retire_activated_rail_park(ui: &Ui, in_game: bool) {
+    let key = Id::unique(("bp-steam-library-repacked-focus", in_game));
+    ui.ctx().data_mut(|d| {
+        if d.get_temp::<LibraryGridFocusObservation>(key).is_some_and(|old| old.parked_tab.is_some()) {
+            d.remove::<LibraryGridFocusObservation>(key);
+        }
+    });
 }
 
 fn grid_focus_interactive(ui: &Ui, model: &LibraryModel, clip: Rect) -> bool {
@@ -5205,6 +5238,11 @@ impl LibraryGridPlan {
         let original = old.after_empty(current, by_pointer)?;
         if let Some(index) = self.index_of(original) {
             return Some((original, index));
+        }
+        if old.parked_tab.is_some() {
+            // The passive rail owns only the exact prior card, never a fallback
+            // neighbour or an ordinal drawn from an unrelated new projection.
+            return None;
         }
         let replacement = old.anchor.as_ref()?.replacement(Some(original), self.ids.len(), |i| self.ids[i])?;
         self.index_of(replacement).map(|index| (replacement, index))
@@ -5550,7 +5588,17 @@ fn draw_capsule_grid(
     let observation_key = Id::unique(("bp-steam-library-repacked-focus", bp.in_game()));
     let interactive = bp.library_filter_drawer.is_none()
         && grid_focus_interactive(ui, model, clip.intersect(input.view));
-    let cached = ui.ctx().data(|d| d.get_temp::<LibraryGridFocusObservation>(observation_key));
+    let rail_quiet = quiet_rail_refill(bp, ui, input);
+    let mut cached = ui.ctx().data(|d| d.get_temp::<LibraryGridFocusObservation>(observation_key));
+    if cached.as_ref().is_some_and(|old| old.parked_tab.is_some()
+        && (!interactive || !rail_quiet || bp.focus.current != old.parked_tab
+            || !old.matches(scope, model.active_tab, collection)))
+    {
+        cached = None;
+        if !ui.ctx().will_discard() {
+            ui.ctx().data_mut(|d| d.remove::<LibraryGridFocusObservation>(observation_key));
+        }
+    }
     let returning = interactive && cached.as_ref().is_some_and(|old|
         old.is_detail_return(scope, model.active_tab, collection, bp.focus.current));
     let old = cached.filter(|old| returning || old.matches(scope, model.active_tab, collection));
@@ -5595,7 +5643,7 @@ fn draw_capsule_grid(
             data.remove::<FocusArtCache>(focus_art_slot);
         });
         if interactive {
-            observe_empty_grid(bp, ui, model, scope, observation_key, old);
+            observe_empty_grid(bp, ui, model, scope, observation_key, old, rail_quiet);
         }
         // A typed collection can still show shortcuts after losing its last
         // Steam game. Keep its original layout without dropping the game anchor.
@@ -6238,6 +6286,7 @@ fn draw_capsule_grid(
             revealing: recovering.filter(|id| Some(*id) == paint_focus),
             manual_owner: manual_owner.filter(|id| Some(*id) == paint_focus),
             empty: false,
+            parked_tab: None,
             opened_detail: action.is_some() && !input.x && !input.y && !input.lb && !input.rb,
         }));
     }
@@ -10007,7 +10056,7 @@ mod tests {
             revealing: None,
             opened_detail: false,
             manual_owner: Some(card),
-            empty: true,
+            empty: true, parked_tab: None,
         };
         assert!(old.matches(Some(scope), super::LibraryTab::Collections, Some(&key)));
         assert!(!old.matches(Some(super::LibraryGridFocusScope { login: 5, ..scope }),
@@ -10781,6 +10830,48 @@ mod tests {
     }
 
     #[test]
+    fn m48b_install_wait_rail_revisit_restores_only_an_uninterrupted_exact_card() {
+        use super::super::super::screens::library_search::LibraryInstallObservation;
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let state = w41_fixture_identity();
+        let (mut full, cols, _) = multirow_fixture(view);
+        full.active_tab = LibraryTab::Installed;
+        full.counts.installed = full.games.len();
+        let original = full.games[2 * cols + 1].focus_id;
+        let mut waiting = full.clone();
+        waiting.games.clear();
+        waiting.counts.installed = 0;
+        waiting.counts.installed_result_wait = Some(LibraryInstallObservation::Pending);
+
+        for case in ["quiet", "direction", "pointer", "same-tab-confirm", "withdrawn-card", "visit"] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(original);
+            let frame = |bp: &mut BigPicture, m: &LibraryModel, nav, press, events| {
+                cold_library_frame(&ctx, bp, view, 1.0, m, &state, nav, press, false, events)
+            };
+            assert_eq!(frame(&mut bp, &full, None, false, vec![]), (None, Some(original)));
+            let park = frame(&mut bp, &waiting, None, true, vec![]);
+            assert_eq!(park, (None, Some(LibraryTab::Installed.id())), "{case}: retired old A");
+            let mut refill = full.clone();
+            match case {
+                "direction" => { assert_eq!(frame(&mut bp, &waiting, Some(Dir::Up), false, vec![]).0, None); }
+                "pointer" => { assert_eq!(frame(&mut bp, &waiting, None, false,
+                    vec![egui::Event::PointerMoved(pos2(1279.0, 719.0))]).0, None); }
+                "same-tab-confirm" => { assert_eq!(frame(&mut bp, &waiting, None, true, vec![]).0, None); }
+                "withdrawn-card" => refill.games.retain(|row| row.focus_id != original),
+                "visit" => refill.filter_scope.as_mut().unwrap().visit += 1,
+                _ => {}
+            }
+            let (action, focused) = frame(&mut bp, &refill, None, false, vec![]);
+            assert_eq!(action, None, "{case}: a refill is never a launch");
+            assert_eq!(focused == Some(original), case == "quiet", "{case}");
+        }
+    }
+
+
+
+    #[test]
     fn w52_grid_empty_return_respects_pointer_owned_focus_and_toolbar_choices() {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let (mut model, cols, stride) = multirow_fixture(view);
@@ -10791,7 +10882,7 @@ mod tests {
             scope: Some(LibraryGridFocusScope { parent: model.filter_scope.unwrap(), login: 4 }),
             tab: model.active_tab, collection: None, focused: Some((original, 3.0 * stride)),
             geometry: None, reflow: None, anchor: super::super::super::screens::library_search::GridAnchor::at(at, ids.len(), |i| ids[i]),
-            revealing: None, opened_detail: false, manual_owner: None, empty: true,
+            revealing: None, opened_detail: false, manual_owner: None, empty: true, parked_tab: None,
         };
         model.games.remove(at);
         let plan = LibraryGridPlan::build(&model, cols, stride, None, false, None, None);
@@ -13589,7 +13680,7 @@ mod tests {
         model.active_filter_count=1;
         let old=LibraryGridFocusObservation {scope:Some(scope),tab:LibraryTab::Collections,
             collection:Some(key.clone()),focused:Some((id,0.0)),geometry:None,reflow:None,anchor:None,
-            revealing:None,opened_detail:false,manual_owner:None,empty:false};
+            revealing:None,opened_detail:false,manual_owner:None,empty:false,parked_tab:None};
         assert!(retain_loading_local_identity(&model,Some(scope),&old,Some(id)));
         assert!(EmptyClearSelection::from_model(&model).is_none(),"loading cannot dispatch stale clear");
         model.drilled_collection=Some((key.clone(),"renamed".into()));

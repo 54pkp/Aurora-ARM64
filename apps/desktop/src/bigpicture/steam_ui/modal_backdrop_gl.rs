@@ -274,6 +274,7 @@ fn same_draw_read_buffer(draw: u32, read: u32, qam: bool, embedded: bool) -> Opt
 #[derive(Default)]
 struct Cache {
     owner: usize,
+    submitted: Option<(u64, u64)>,
     resources: Option<Resources>,
     failed: bool,
 }
@@ -322,6 +323,9 @@ impl PowerBackdrop {
                 }
             }
         });
+        if state.is_some() {
+            install_scratch_retirement(ctx);
+        }
         Self(state)
     }
 
@@ -337,6 +341,40 @@ impl PowerBackdrop {
             unsafe { resources.destroy(gl) };
         }
     }
+}
+
+// A closed overlay submits no blur callback. Retire its full-surface images
+// on the first idle ROOT paint, not on the UI thread or a different GL owner.
+// Keep the shader and VAO warm. A newer pass/reopen invalidates delayed work.
+fn install_scratch_retirement(ctx: &Context) {
+    let hook = Id::unique("steam-glass-retire-idle-scratch");
+    if ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(hook), true)) {
+        return;
+    }
+    ctx.on_end_pass("steam-glass-retire-idle-scratch", Arc::new(|ui| {
+        let ctx = ui.ctx();
+        if ctx.viewport_id() != ViewportId::ROOT || ctx.will_discard() { return; }
+        let Some(state) = ctx.data(|d| d.get_temp::<State>(key(false))) else { return };
+        let pass = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
+        if !state.lock().is_ok_and(|cache| cache.idle_scratch(pass)) { return; }
+        let root = ctx.input(|i| i.viewport_rect());
+        let Some(expected) = RootCallbackStamp::new(pass.0, pass.1, root, ctx.pixels_per_point()) else { return };
+        let ctx = ctx.clone();
+        let consumed = AtomicBool::new(false);
+        ui.painter().add(egui::PaintCallback {
+            rect: root,
+            callback: Arc::new(CallbackFn::new(move |info, painter| {
+                if !expected.claim(&consumed, ctx.cumulative_frame_nr_for(ViewportId::ROOT),
+                    ctx.cumulative_pass_nr_for(ViewportId::ROOT), info.screen_size_px, info.pixels_per_point) { return; }
+                let gl = painter.gl().as_ref();
+                if let Ok(mut cache) = state.lock() {
+                    if cache.owner == gl as *const _ as usize && cache.idle_scratch(pass) {
+                        if let Some(r) = cache.resources.as_mut() { unsafe { r.release_targets(gl) }; }
+                    }
+                }
+            })),
+        });
+    }));
 }
 
 pub(crate) fn paint_power_backdrop(
@@ -918,6 +956,7 @@ fn same_frame_callback(
     if matches!(surface, Surface::BackgroundGlass) {
         record_test_glass_sigma(p.ctx(), blur.sigma_points());
     }
+    state.lock().ok()?.submitted = Some((expected.frame, expected.pass));
     let executed = AtomicBool::new(false);
     Some(Arc::new(CallbackFn::new(move |info, painter| {
         // Reject replayed work and stale mappings before claiming a diagnostic
@@ -1059,23 +1098,23 @@ impl Resources {
                 return None;
             }
             self.vao = Some(gl.create_vertex_array().ok()?);
-            self.fbo = Some(gl.create_framebuffer().ok()?);
-            self.source = Some(gl.create_texture().ok()?);
-            self.temp = Some(gl.create_texture().ok()?);
             Some(())
         }
     }
-    unsafe fn destroy(self, gl: &glow::Context) {
+    unsafe fn release_targets(&mut self, gl: &glow::Context) {
+        // Drop the private attachment first: GL can retain a deleted texture
+        // while a non-current FBO still refers to it.
         unsafe {
-            if let Some(t) = self.source {
-                gl.delete_texture(t);
-            }
-            if let Some(t) = self.temp {
-                gl.delete_texture(t);
-            }
-            if let Some(f) = self.fbo {
-                gl.delete_framebuffer(f);
-            }
+            if let Some(f) = self.fbo.take() { gl.delete_framebuffer(f); }
+            if let Some(t) = self.source.take() { gl.delete_texture(t); }
+            if let Some(t) = self.temp.take() { gl.delete_texture(t); }
+        }
+        self.size = [0, 0];
+        self.side_source = None;
+    }
+    unsafe fn destroy(mut self, gl: &glow::Context) {
+        unsafe {
+            self.release_targets(gl);
             if let Some(v) = self.vao {
                 gl.delete_vertex_array(v);
             }
@@ -1328,8 +1367,7 @@ impl Resources {
             let Some(strategy) = capture_strategy(qam, samples) else {
                 return Pass::Resolve;
             };
-            let (Some(source), Some(temp), Some(fbo), Some(program), Some(vao)) =
-                (self.source, self.temp, self.fbo, self.program, self.vao)
+            let (Some(program), Some(vao)) = (self.program, self.vao)
             else {
                 return Pass::Resources;
             };
@@ -1343,6 +1381,14 @@ impl Resources {
                 Err(()) => return Pass::SideSource,
             };
             if self.size != [w, h] {
+                self.release_targets(gl);
+                self.fbo = gl.create_framebuffer().ok();
+                self.source = gl.create_texture().ok();
+                self.temp = gl.create_texture().ok();
+                let (Some(_), Some(source), Some(temp)) = (self.fbo, self.source, self.temp) else {
+                    self.release_targets(gl);
+                    return Pass::Texture;
+                };
                 for texture in [source, temp] {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                     for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
@@ -1364,11 +1410,14 @@ impl Resources {
                     );
                 }
                 if gl.get_error() != glow::NO_ERROR {
-                    self.size = [0, 0];
+                    self.release_targets(gl);
                     return Pass::Texture;
                 }
                 self.size = [w, h];
             }
+            let (Some(source), Some(temp), Some(fbo)) = (self.source, self.temp, self.fbo) else {
+                return Pass::Texture;
+            };
             // The read FBO is the active, already-composited root; its
             // selector and all FBO bindings are restored before egui resumes.
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
@@ -1527,6 +1576,10 @@ impl Resources {
     }
 }
 impl Cache {
+    fn idle_scratch(&self, pass: (u64, u64)) -> bool {
+        !self.failed && self.submitted != Some(pass)
+            && self.resources.as_ref().is_some_and(|r| r.source.is_some() || r.temp.is_some())
+    }
     fn retire(&mut self) {
         self.failed = true;
         let _ = self.retire_side_source();
@@ -1576,8 +1629,22 @@ impl Cache {
             let unit = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
             gl.active_texture(glow::TEXTURE0);
             let bound_texture = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+            let program = gl.get_parameter_program(glow::CURRENT_PROGRAM);
+            let vao = gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING);
+            let (mut viewport, mut scissor) = ([0; 4], [0; 4]);
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+            gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor);
+            let blend_on = gl.is_enabled(glow::BLEND);
+            let scissor_on = gl.is_enabled(glow::SCISSOR_TEST);
             let pass = r.draw(gl, info, kernel, qam, source_role, saved_root, probe);
-            // Restore framebuffer, color mask and texture state on early failures as well.
+            // The last callback in a pass has the same restoration contract
+            // as one followed by an egui mesh, including a failed H/V pass.
+            gl.use_program(program);
+            gl.bind_vertex_array(vao);
+            gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+            gl.scissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+            if blend_on { gl.enable(glow::BLEND); } else { gl.disable(glow::BLEND); }
+            if scissor_on { gl.enable(glow::SCISSOR_TEST); } else { gl.disable(glow::SCISSOR_TEST); }
             gl.color_mask(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read);
@@ -2508,4 +2575,37 @@ mod tests {
         }).collect();
         assert_eq!(cb_rects, vec![footer, Rect::from_min_max(pos2(90.0, 20.0), pos2(320.0, 170.0))]);
     }
+}
+
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn m48b_last_glass_pass_keeps_scratch_and_next_closed_root_schedules_release() {
+    use crate::test_textures::FrameTextures;
+    use std::num::NonZeroU32;
+    let ctx = Context::default();
+    let _owner = PowerBackdrop::new(&ctx, true);
+    let state = ctx.data(|d| d.get_temp::<State>(key(false))).unwrap();
+    let mut textures = FrameTextures::default();
+    let root = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 180.));
+    let run = |open, textures: &mut FrameTextures| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
+            if open {
+                paint_dialog_backdrop(ui.painter(), root, 1.0, 1.0);
+            }
+        });
+        textures.finish(&mut out);
+        out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Callback(_))).count()
+    };
+    assert_eq!(run(false, &mut textures), 0, "never allocated: no GPU work");
+    // Only opaque synthetic object names; no renderer or hardware is invoked.
+    state.lock().unwrap().resources = Some(Resources {
+        source: Some(glow::NativeTexture(NonZeroU32::new(7).unwrap())),
+        temp: Some(glow::NativeTexture(NonZeroU32::new(8).unwrap())),
+        size: [320, 180], ..Default::default()
+    });
+    assert_eq!(run(true, &mut textures), 1, "only current-frame blur while still open");
+    assert_eq!(run(false, &mut textures), 1, "first closed root must retire scratch on its GL owner");
+    state.lock().unwrap().resources = None;
+    assert_eq!(run(false, &mut textures), 0, "already retired: no repeated callback");
 }

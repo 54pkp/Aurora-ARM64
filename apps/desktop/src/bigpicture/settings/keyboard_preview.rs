@@ -78,6 +78,23 @@ impl PreviewKeys {
             && prior.hits == current.hits
     }
 
+    fn reconcile_focus(&mut self, painted: &osk::ThemePreviewPaint, frame: u64, stable: bool) {
+        let current = self.focus.and_then(|id| painted.hits.iter().find(|hit| hit.id == id));
+        let keep = current.is_some_and(|current| self.surface.as_ref().is_none_or(|(seen, prior)| {
+            if prior.layout == painted.layout { return true; }
+            // A local layout switch can move the Globe without changing its
+            // identity or action. Match it against the new paint for focus
+            // only; same_surface still rejects edges from the old layout.
+            stable && seen.checked_add(1) == Some(frame)
+                && prior.hits.iter().any(|old| {
+                    let mut old = *old;
+                    old.rect = current.rect;
+                    old == *current
+                })
+        }));
+        if !keep { self.focus = painted.hits.first().map(|hit| hit.id); }
+    }
+
     fn actual_touch(
         &mut self, frame: u64, hit: Option<osk::ThemePreviewHit>,
         pressed: bool, down: bool, released: bool,
@@ -491,13 +508,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
             let exact = stable && keys.surface.as_ref().is_some_and(|(seen, previous)|
                 seen.checked_add(1) == Some(frame) && PreviewKeys::same_surface(previous, &painted));
             if !exact { keys.held = None; }
-            // Preserve focus through a simple composition update if the cap
-            // survives, but re-anchor when changing layout or losing its cap.
-            let same_layout = keys.surface.as_ref().is_none_or(|(_, previous)|
-                previous.layout == painted.layout);
-            if !same_layout || keys.focus.is_none_or(|id| !painted.hits.iter().any(|h| h.id == id)) {
-                keys.focus = painted.hits.first().map(|h| h.id);
-            }
+            keys.reconcile_focus(&painted, frame, stable);
             let chosen = keys.choose_painted_key(&ctx, &painted, frame, exact, contact, back);
             // The next paint can safely use the cap set just witnessed. In
             // particular, don't leave the first/reflowed frame permanently idle.
@@ -1704,6 +1715,42 @@ mod tests {
                     assert_eq!(h.sample(), format!("{expected}qqq5A"));
                     h.assert_local_return(&before);
                     eprintln!("[preview-locale] actual-pinyin-return:verified");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn m48b_preview_layout_switch_keeps_globe_focus_without_writing_prefs() {
+        use osk::ThemePreviewOp::Layout;
+        use OskInputLanguage::{EnUsQwerty, FrFrAzerty};
+        private_preview_fixture(|| {
+            for (locale, (scale, density, text_pct, size)) in preview_locale_cases([
+                (i18n::Lang::English, (1.0, 1.0, 100, vec2(640.0, 480.0))),
+                (i18n::Lang::SimplifiedChinese, (1.5, 1.42, 150, vec2(360.0, 600.0))),
+            ]) {
+                PreviewHarness::with_open(locale, EnUsQwerty, scale, |h| {
+                    h.screen = Rect::from_min_size(pos2(0.0, 0.0), size);
+                    h.density = Some(density);
+                    h.auto_geometry = true;
+                    h.bp.settings.accessibility_cfg.ui_text_scale_pct = text_pct;
+                    h.bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty, FrFrAzerty];
+                    let before = h.bp.settings.osk_prefs.clone();
+                    notifications::publish_osk_prefs(&h.ctx, &before);
+                    h.settle();
+                    h.confirm(Layout);
+                    assert_eq!(h.paint().layout, FrFrAzerty);
+                    assert_eq!(h.keys().focus, Some(h.hit(Layout).id),
+                        "a newly painted layout must keep the same visible Globe focused");
+                    let settled = h.frame(vec![], None, None);
+                    let back = settled.notices[1].expect("Back remains painted");
+                    assert!(h.screen.contains_rect(h.hit(Layout).rect) && !back.intersects(h.hit(Layout).rect));
+                    h.frame(vec![], Some(Press::A), None); // No navigation back to the Globe.
+                    h.settle();
+                    assert_eq!(h.paint().layout, EnUsQwerty);
+                    assert_eq!(h.keys().focus, Some(h.hit(Layout).id));
+                    assert!(h.sample().is_empty(), "repeated fresh A must not type the first key");
+                    h.assert_local_return(&before);
                 });
             }
         });

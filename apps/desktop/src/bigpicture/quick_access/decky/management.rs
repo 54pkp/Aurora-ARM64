@@ -3491,7 +3491,11 @@ impl Management {
             Some(id)
                 if id == qa_id("decky-manage")
                     || id == qa_id("decky-store")
-                    || id == qa_id("decky-refresh") =>
+                    || id == qa_id("decky-refresh")
+                    || id == qa_id("decky-empty-store")
+                    || id == qa_id("decky-empty-manage")
+                    || id == qa_id("decky-hidden-footer")
+                    || id == qa_id("decky-disabled-footer") =>
             {
                 id
             }
@@ -6588,6 +6592,53 @@ mod refresh_return_tests {
                 assert!(synced.runtime.is_ok() && synced.local.plugins.is_empty());
             }
             assert!(!page.sync_picker(&mut picker, &[]));
+        }
+    }
+
+    #[test]
+    fn m48b_qam_store_back_rechecks_current_shell() {
+        let cases: [(&str, bool, bool, &[&str], &str); 7] = [
+            ("decky-empty-store", false, true, &[], "decky-empty-store"),
+            ("decky-empty-store", false, true, &["New"], "decky-refresh"),
+            ("decky-empty-store", true, true, &["New"], "decky-store"),
+            ("decky-empty-store", true, true, &[], "decky-empty-store"),
+            ("decky-store", true, false, &[], "decky-refresh"),
+            ("decky-manage", false, true, &["Peer"], "decky-manage"),
+            ("decky-manage", true, false, &["Peer"], "decky-refresh"),
+        ];
+        for (opener, steam, can_manage, names, expected) in cases {
+            let mut page = Management::default();
+            let mut section = SectionState::default();
+            section.focus.current = Some(qa_id(opener));
+            section.focus.by_pointer = true;
+            section.steam_manual_row = Some(qa_id(opener));
+            section.scroll.pos = 43.0;
+            section.scroll.target = 92.0;
+            if opener.contains("store") {
+                page.open_store(&mut section);
+            } else {
+                page.open(&mut section);
+            }
+            if can_manage {
+                page.catalog = Some(catalog(names));
+            } else {
+                page.notice = Notice::Failed(Failure::Interrupted);
+            }
+            assert!(page.back(&mut section) && !page.is_open());
+            assert!(!section.focus.by_pointer && section.steam_manual_row.is_none());
+            assert_eq!((section.scroll.pos, section.scroll.target), (43.0, 43.0));
+
+            let mut picker = Some(super::super::Snapshot {
+                local: Inventory::default(),
+                runtime: Ok(()),
+            });
+            assert!(page.sync_picker(&mut picker, &[]));
+            assert!(!page.sync_picker(&mut picker, &[]));
+            let picker = picker.as_ref().unwrap();
+            let landing = super::super::picker_shell_return_target(
+                section.focus.current.unwrap(), &picker.local, steam, picker.runtime.is_ok(),
+            );
+            assert_eq!(landing, qa_id(expected), "{opener}, {steam}, {can_manage}, {names:?}");
         }
     }
 

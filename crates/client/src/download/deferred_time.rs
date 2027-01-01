@@ -184,4 +184,90 @@ mod tests {
         assert_eq!(Opening::next(0, (120, 180), fall).unwrap().unix, H);
         assert_eq!(Opening::next(H, (180, 240), fall).unwrap().unix, 3 * H);
     }
+
+    #[test]
+    fn midnight_fold_ends_the_first_reconnect_reservation_before_the_repeat() {
+        use crate::{HeldReconnectOutcome as Outcome, Link, ReconnectSweep};
+        use super::super::{HeldReopening, HeldReopeningPhase::*, reconnect_admission_at};
+        use super::super::super::{LocalClockTime, ScheduleWindow, ThrottlePolicy};
+
+        // The offset falls at local 00:00:30 to the previous date, 23:00:30.
+        // It closes [23:59, 00:01) at the actual jump, not at local 00:01.
+        const DAY: i64 = 24 * H;
+        let opening = DAY - H - 60;
+        let fold_at = DAY - H + 30;
+        let repeated_opening = DAY - 60;
+        let refused = opening - 1;
+        let fold = |unix| Some(if unix < fold_at { 3600 } else { 0 });
+        let revised_fold = |unix| Some(if unix < fold_at - 10 { 3600 } else { 0 });
+        let policy = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::new(
+                LocalClockTime::new(23, 59), LocalClockTime::new(0, 1),
+            )),
+            ..Default::default()
+        };
+        let revision = 4;
+        let Outcome::WindowNotCommitted(first) = reconnect_admission_at(
+            &policy, revision, None, Some(refused), fold,
+            || panic!("closed probe must not write"),
+        ).unwrap_err() else { panic!("expected the actual next window") };
+
+        let phase = |at| move |window: HeldReopening| window.phase(&policy, revision, at, fold);
+        assert_eq!(phase(refused)(first), Waiting);
+        assert_eq!(phase(opening)(first), Open);
+        assert_eq!(phase(fold_at - 1)(first), Open);
+        assert_eq!(phase(fold_at)(first), Expired, "cut off at the offset jump");
+        assert_eq!(phase(repeated_opening)(first), Expired, "cannot spend the first reservation in the repeat");
+        assert_eq!(first.phase(&policy, revision, opening, revised_fold), Expired,
+            "same opening with a different closing discontinuity is not the same interval");
+        let later = HeldReopening::next(&policy, revision, fold_at, fold).unwrap();
+        assert_eq!(phase(repeated_opening - 1)(later), Waiting);
+        assert_eq!(phase(repeated_opening)(later), Open);
+
+        let (owner, login, visit, generation) = (12, 4, 2, 9);
+        let mut sweep = ReconnectSweep::default();
+        sweep.link(owner, Link::Online, None, None, []);
+        sweep.link(owner, Link::Reconnecting { attempt: 1, retry_in: 1 }, None, None, []);
+        sweep.link(owner, Link::Online, None, Some(generation), [41, 42]);
+        sweep.logged_in(owner, Some(generation));
+        for ticket in [41, 42] {
+            let issue = sweep.issue(owner, login, visit, |_| true, phase(refused)).unwrap();
+            assert_eq!(issue.ticket, ticket);
+            sweep.receive(issue, Outcome::WindowNotCommitted(first));
+        }
+        assert!(sweep.issue(owner, login, visit, |key| key == 41, phase(refused)).is_none());
+        let issue = sweep.issue(owner, login, visit, |_| true, phase(opening)).unwrap();
+        assert_eq!(issue.ticket, 41, "cancelled sibling may not return");
+        assert!(sweep.issue(owner, login, visit, |_| true, phase(opening)).is_none());
+        let mut writes = 0;
+        assert_eq!(reconnect_admission_at(
+            &policy, revision, issue.reopening, Some(opening), fold, || writes += 1,
+        ), Ok(()));
+        sweep.receive(issue, Outcome::Settled);
+        assert!(sweep.issue(owner, login, visit, |_| true, phase(repeated_opening)).is_none());
+        assert_eq!(writes, 1);
+    }
+
+    #[test]
+    fn midnight_gap_landing_at_the_exclusive_end_waits_for_the_next_day() {
+        const DAY: i64 = 24 * H;
+        let jump_at = DAY - 1817;
+        let offset = |unix| Some(if unix < jump_at { -1800 } else { 1817 });
+        let next_day_opening = 2 * DAY - 60 - 1817;
+        let window = (23 * 60 + 59, 0);
+
+        // Local midnight itself is excluded: the jump skips the entire
+        // 23:59–00:00 window instead of granting admission on the wrong day.
+        let booked = Opening::next(jump_at - 1, window, offset).unwrap();
+        assert_eq!(booked.unix, next_day_opening);
+        assert!(booked.current(jump_at - 1, window, offset));
+        assert!(!booked.current(jump_at, window, offset));
+        let refreshed = Opening::next(jump_at, window, offset).unwrap();
+        assert_eq!(refreshed.unix, next_day_opening);
+        assert!(refreshed.current(next_day_opening - 1, window, offset));
+        assert!(!refreshed.current(next_day_opening, window, offset));
+        assert!(Opening::next(next_day_opening, window, offset).is_none());
+        assert!(Opening::next(jump_at - 1, window, |_| Some(86_400)).is_none());
+        assert!(Opening::next(i64::MAX - 60, window, |_| Some(0)).is_none());
+    }
 }
