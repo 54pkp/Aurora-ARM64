@@ -27358,7 +27358,7 @@ mod m33j_install_entry_tests {
     const DONE: &str = "M33J-INSTALL-FIXTURE-DONE";
 
     #[derive(Clone, Copy)]
-    enum InstallCase { Churn, Scrim }
+    enum InstallCase { Churn, Scrim, Resize }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(u8)]
@@ -27374,6 +27374,7 @@ mod m33j_install_entry_tests {
             match self {
                 Self::Churn => "M38J/install/churn:",
                 Self::Scrim => "M38J/install/scrim:",
+                Self::Resize => "M41Y/install/resize:",
             }
         }
 
@@ -27824,6 +27825,101 @@ mod m33j_install_entry_tests {
                 assert_eq!(h.dispatched(),1);
                 assert_eq!(h.bp.stack,vec![Page::Game(GAME)]);
                 assert!(launcher_fixture::take().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn w53_install_resize_rejects_old_location_click_then_allows_one_fresh_action() {
+        const CASE: InstallCase = InstallCase::Resize;
+        private_case(CASE, || {
+            for cancel in [true, false] {
+                CASE.mark(InstallPhase::Construct);
+                let mut h = Harness::new(1., i18n::Lang::English, false);
+                CASE.mark(InstallPhase::Constructed);
+                let a = PathBuf::from("/__aurora_m33j_mock__/A");
+                let b = PathBuf::from("/__aurora_m33j_mock__/B");
+                h.set_inventory(&[a.clone(), b.clone()]);
+                h.neutral();
+                let mut jobs = launcher_fixture::take();
+                assert_eq!(jobs.len(), 1);
+                assert!(jobs.pop().unwrap().publish(vec![
+                    (a.clone(), synthetic_probe(&a, 33, 64)),
+                    (b.clone(), synthetic_probe(&b, 34, 64)),
+                ]));
+                CASE.mark(InstallPhase::FindTarget);
+                h.neutral();
+                let key = |h: &Harness, path: &Path| {
+                    fixture_install_target_key(&h.ctx, OWNER, GAME, path).expect("published row")
+                };
+                let first = key(&h, &a);
+                let second = key(&h, &b);
+                assert_ne!(first, second);
+                h.frame(false, Some(first), vec![]);
+                h.frame(false, Some(first), vec![]);
+                assert!(h.picker().checked(&a).is_err());
+                h.frame(true, Some(first), vec![]);
+                h.neutral();
+                assert_eq!(h.chosen(), a);
+                assert!(h.ready());
+                let row = |h: &Harness| {
+                    assert_eq!(key(h, &b), second);
+                    let r = h.ctx.read_response(second).expect("second real location");
+                    assert!(r.enabled() && r.rect.is_positive() && h.view.contains_rect(r.rect));
+                    assert_eq!(r.interact_rect, r.rect);
+                    r.rect
+                };
+                CASE.mark(InstallPhase::TargetVisible);
+                // Park the pointer before the down so hovering cannot explain a focus change.
+                let at = row(&h).center();
+                h.frame(false, Some(first), vec![egui::Event::PointerMoved(at)]);
+                h.frame(false, Some(first), vec![]);
+                let before = row(&h);
+                assert!(before.contains(at));
+                h.frame(false, None, Harness::touch(at, true));
+                assert!(h.ctx.read_response(second).unwrap().is_pointer_button_down_on());
+                assert_eq!(h.bp.focus.current, Some(first));
+                assert_eq!(row(&h), before);
+
+                // Same visit, probe, ID and pointer. Only the centered card has moved.
+                let visit = h.bp.page_focus_epoch;
+                let batch = h.picker().rows.clone();
+                h.screen.max.x -= 64.;
+                h.view.max.x -= 64.;
+                h.frame(false, None, Harness::touch(at, false));
+                let shifted = row(&h);
+                assert_ne!(shifted, before);
+                assert!(shifted.contains(at));
+                assert!(Arc::ptr_eq(&batch, &h.picker().rows));
+                assert_eq!(h.bp.page_focus_epoch, visit);
+                assert_eq!(h.bp.focus.current, Some(first));
+                assert_eq!(h.chosen(), a);
+                assert!(h.picker().checked(&a).is_ok());
+                assert!(h.picker().checked(&b).is_err());
+                assert_eq!(h.dispatched(), 0);
+
+                // No idle frame or forced focus between the rejected up and the next down.
+                h.frame(false, None, Harness::touch(at, true));
+                assert_eq!(row(&h), shifted);
+                h.frame(false, None, Harness::touch(at, false));
+                assert_eq!(h.bp.focus.current, Some(second));
+                assert_eq!(h.chosen(), b);
+                assert!(h.picker().checked(&b).is_ok());
+                assert!(h.picker().checked(&a).is_err());
+                assert_eq!(h.dispatched(), 0);
+                let go = h.footer();
+                assert!(h.ready());
+                let action = if cancel { Id::unique(("bp-install-cancel", GAME)) } else { go };
+                let r = h.ctx.read_response(action).expect("real footer action");
+                assert!(r.enabled() && r.rect.is_positive() && r.interact_rect == r.rect);
+                CASE.mark(InstallPhase::FreshSubmit);
+                h.frame(true, Some(action), vec![]);
+                assert_eq!(h.bp.stack, vec![Page::Game(GAME)]);
+                assert_eq!(h.dispatched(), usize::from(!cancel));
+                h.frame(true, Some(go), vec![]);
+                assert_eq!(h.bp.stack, vec![Page::Game(GAME)]);
+                assert_eq!(h.dispatched(), usize::from(!cancel));
+                assert!(!close_install_visit(&mut h.bp, GAME, visit, 10.));
             }
         });
     }
