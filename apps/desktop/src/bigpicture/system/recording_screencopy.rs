@@ -4955,6 +4955,120 @@ cat >/dev/null
         assert_eq!((seq, state.next_seq, state.ended, state.error), (32, 32, true, None));
         Ok(())
     }
+    #[test]
+    fn w53_m43v_chunked_ring_receipts_keep_exact_segment_cut() -> Result<()> {
+        struct Chunks<F>(F);
+        impl<F: FnMut(&mut [u8]) -> Result<usize>> Read for Chunks<F> {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                (self.0)(buf)
+            }
+        }
+
+        const PREFIX: &str = "ring_1700000061_";
+        const ORIGIN: u64 = 1_000_000_000;
+        let dir = tempfile::tempdir()?;
+        let ledger = Arc::new(ReplayLedger::new(dir.path().to_owned(), PREFIX.into()));
+        for seq in 0..=16 {
+            // An existing file is not a closed/keyframe-validated segment.
+            std::fs::write(dir.path().join(format!("{PREFIX}{seq:06}.ts")), [0; 320])?;
+        }
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let (mut next, mut previous) = (0, None);
+        let mut feed = |end| -> Result<()> {
+            for ms in (next..=end).step_by(100) {
+                let pts = ORIGIN + ms * 1_000_000;
+                let actual = relative_pts(ORIGIN, pts, previous)?;
+                assert_eq!(actual, ms);
+                if previous.is_some() {
+                    // A distinct compositor tick in the same quantized packet
+                    // millisecond cannot enter the encoder or the ring ledger.
+                    assert!(relative_pts(ORIGIN, pts + 1, Some(actual)).is_err());
+                }
+                ledger.note_source_frame(at(ms), pts).map_err(io::Error::other)?;
+                previous = Some(actual);
+            }
+            next = end + 100;
+            Ok(())
+        };
+        let mut read_step = 0;
+        let mut pending = None;
+        let mut read = |buf: &mut [u8]| -> Result<usize> {
+            let step = read_step;
+            read_step += 1;
+            let chunk = match step {
+                0 => {
+                    feed(2_000)?;
+                    format!("{PREFIX}000000.ts,0.000,1.999")
+                }
+                1 => {
+                    assert!(!replay_ring_ready(&ledger)?);
+                    assert_eq!(ledger.state.lock().unwrap().next_seq, 0);
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                2 => {
+                    assert!(!replay_ring_ready(&ledger)?);
+                    "\r\n".into()
+                }
+                3..=17 => {
+                    let seq = step - 2;
+                    if seq == 1 {
+                        assert!(replay_ring_ready(&ledger)?);
+                        assert_eq!(super::super::proved_closed_replay_end(
+                            &ledger.state.lock().unwrap()), Some(2_000));
+                        let short = ledger.admit_at(30, at(2_000)).map_err(io::Error::other)?;
+                        let spans = short.wait_closed().map_err(io::Error::other)?;
+                        assert_eq!((short.begin, short.end, spans.len(), spans[0].seq),
+                            (0, 2_000, 1, 0));
+                        assert_eq!(super::super::replay_export_cut(
+                            short.coverage.as_ref().unwrap(), short.begin, short.end,
+                            spans[0].start_ms, false), Some((0, 2_000)));
+                    }
+                    feed(2_000 * (seq + 1))?;
+                    format!("{PREFIX}{seq:06}.ts,{start}.000,{last}.999\r\n",
+                        start = 2 * seq, last = 2 * seq + 1)
+                }
+                18 => {
+                    let full = ledger.admit_at(99, at(32_000)).map_err(io::Error::other)?;
+                    let spans = full.wait_closed().map_err(io::Error::other)?;
+                    let coverage = full.coverage.as_ref().unwrap();
+                    assert_eq!((full.begin, full.end), (2_000, 32_000));
+                    assert_eq!(spans.iter().map(|s| s.seq).collect::<Vec<_>>(),
+                        (1..=15).collect::<Vec<_>>());
+                    assert_eq!((coverage.pts_ms.first().copied(), coverage.pts_ms.last().copied()),
+                        (Some(2_000), Some(31_900)));
+                    assert_eq!(super::super::replay_export_cut(
+                        coverage, full.begin, full.end, spans[0].start_ms, false),
+                        Some((0, 30_000)));
+
+                    feed(32_100)?;
+                    let later = ledger.admit_at(30, at(32_100)).map_err(io::Error::other)?;
+                    assert_eq!((later.begin, later.end), (2_100, 32_100));
+                    pending = Some(later);
+                    // Without its line terminator, even a fully populated
+                    // row cannot make the new cut saveable.
+                    format!("{PREFIX}000016.ts,32.000,32.100")
+                }
+                19 => {
+                    let state = ledger.state.lock().unwrap();
+                    assert_eq!((state.next_seq, state.last_end), (16, Some(31_999)));
+                    return Ok(0);
+                }
+                _ => unreachable!(),
+            };
+            buf[..chunk.len()].copy_from_slice(chunk.as_bytes());
+            Ok(chunk.len())
+        };
+        read_segment_receipts(Chunks(&mut read), &ledger);
+        assert_eq!(read_step, 20);
+        assert_eq!(pending.unwrap().wait_closed().err(),
+            Some("Incomplete replay segment close receipt"));
+        assert!(replay_ring_ready(&ledger).is_err());
+        let state = ledger.state.lock().unwrap();
+        assert_eq!((state.ended, state.next_seq, state.last_end), (true, 16, Some(31_999)));
+        Ok(())
+    }
+
     // Software-only synthetic source; exercise the actual managed Ring route
     // (including EOF-independent CSV) without access to Iris or real content.
     #[test]
