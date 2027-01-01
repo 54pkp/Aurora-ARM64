@@ -230,28 +230,36 @@ fn close_focus_target(app: AppId, allow_gear: bool, endpoint_eligible: bool) -> 
         crate::bigpicture::steam_ui::controller::choose_layout_id(app)
     }
 }
-fn close_with_gear(bp:&mut BigPicture,restore:bool,allow_gear:bool)->bool{
-    let Some(active)=bp.settings.controller_device_menu.active.take() else{return false;};
+// The same final observation owns both the return target and whether the
+// witnessed edge can enter a child. A replaced endpoint must do neither.
+fn close_keeps_endpoint<T: PartialEq>(allow_gear: bool, opened: &T, selected: Option<&T>) -> bool {
+    allow_gear && selected == Some(opened)
+}
+fn close_with_gear(bp:&mut BigPicture,restore:bool,allow_gear:bool)->Option<bool>{
+    let active=bp.settings.controller_device_menu.active.take()?;
     let same=active.origin.same_page(bp);
-    if same && restore {
+    let retained = if same && restore {
         let app = active.origin.app();
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
-        let eligible = allow_gear
-            && super::controller_layout::overview_selected_endpoint(bp,&client::poll_controllers())
-                .as_ref() == Some(&active.origin.endpoint);
+        let selected = allow_gear.then(||
+            super::controller_layout::overview_selected_endpoint(bp,&client::poll_controllers())).flatten();
         #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
-        let eligible = false;
-        let target = close_focus_target(app, allow_gear, eligible);
+        let selected: Option<NativeEndpoint> = None;
+        let retained = close_keeps_endpoint(allow_gear, &active.origin.endpoint, selected.as_ref());
+        let target = close_focus_target(app, allow_gear, retained);
         restore_focus(bp,target,active.scroll);
-    }
+        retained
+    } else {
+        false
+    };
     let ctx=active.context;
     let frame=ctx.cumulative_frame_nr();
     bp.settings.controller_device_menu.closed=Some((ctx.clone(),frame,active.origin.app(),active.origin.page_epoch));
     ctx.request_repaint();
-    true
+    Some(retained)
 }
 fn close(bp:&mut BigPicture,restore:bool)->bool{
-    close_with_gear(bp,restore,true)
+    close_with_gear(bp,restore,true).is_some()
 }
 
 pub(in crate::bigpicture) fn handle_direct_back(bp:&mut BigPicture)->bool{
@@ -291,7 +299,7 @@ pub(in crate::bigpicture) fn capture(bp:&mut BigPicture,ctx:&Context,app:&SteamA
     let fg=foreground(bp);
     if !uncovered || !fg || !crate::bigpicture::handoff::focused(ctx) || !same {
         let (restore, allow_gear) = retire_restore_policy(uncovered, fg, same_page, same);
-        close_with_gear(bp, restore, allow_gear);
+        let _ = close_with_gear(bp, restore, allow_gear);
         bp.settings.controller_device_menu.observed.current=None;
         if uncovered && fg && same {presses.clear();return true;}
         // A higher modal or different actual page has its own owner/fence.
@@ -403,7 +411,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,game:AppId
     if current!=Some(&active.origin)||!active.origin.current(bp,&ctx,f.app)||!foreground(bp){
         if ctx.current_pass_index()==0 && !ctx.will_discard(){
             let (restore, allow_gear) = retire_restore_policy(true, foreground(bp), active.origin.same_page(bp), false);
-            close_with_gear(bp, restore, allow_gear);
+            let _ = close_with_gear(bp, restore, allow_gear);
             bp.settings.controller_device_menu.observed.current=None;
         }
         return Some(f.view.height());
@@ -452,9 +460,13 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,game:AppId
             && controller_view::live_origin(bp,ui,f,game).as_ref()==Some(&origin.view);
         #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
         let still_current=false;
-        if !still_current{close(bp,true);return Some(height);}
-        // Capture the actual return before invoking an established route.
-        close(bp,true);
+        if !still_current{
+            let _ = close_with_gear(bp,true,false);
+            return Some(height);
+        }
+        // A replacement observed while closing also retires this edge, even
+        // when the previous poll matched. Do not run a child after fall-back.
+        if close_with_gear(bp,true,true) != Some(true){return Some(height);}
         bp.focus.moved=false; // this is the already witnessed single menu edge
         bp.focus.take_press();
         match action{
@@ -672,6 +684,26 @@ fn w53_gear_preset_back_does_not_focus_replaced_endpoint() {
             }
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_device_gear_final_close_observation_fences_child_route() {
+    // Synthetic identities: same display name/slot would not matter. Compare
+    // the exact producer and hotplug generation, as the native caller does.
+    let external = ("usb-a", 7, "producer-one");
+    let reconnected = ("usb-a", 8, "producer-one");
+    let built_in = ("internal", 9, "producer-one");
+    let restarted_producer = ("usb-a", 7, "producer-two");
+    for changed in [None, Some(&reconnected), Some(&built_in), Some(&restarted_producer)] {
+        // The preceding action poll can still have seen external.
+        assert!(close_keeps_endpoint(true, &external, Some(&external)));
+        assert!(!close_keeps_endpoint(true, &external, changed));
+    }
+    // An earlier failed scope check cannot be resurrected by the close poll.
+    assert!(!close_keeps_endpoint(false, &external, Some(&external)));
+    // The explicit current built-in selection works with its own fresh edge.
+    assert!(close_keeps_endpoint(true, &built_in, Some(&built_in)));
 }
 
 #[cfg(test)]
