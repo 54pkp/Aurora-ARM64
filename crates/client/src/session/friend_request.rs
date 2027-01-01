@@ -166,6 +166,9 @@ impl FriendRequestAction {
 
 #[derive(Default)]
 pub(super) struct FriendRequestBook {
+    // A failed list can withdraw the roster without ending this login's
+    // already submitted decisions. A real scope change still retires both.
+    scope: Option<FriendRequestScope>,
     roster: Option<FriendRequestRoster>,
     attempts: HashMap<SteamId, FriendRequestReceipt>,
     next_revision: u64,
@@ -173,11 +176,27 @@ pub(super) struct FriendRequestBook {
 
 impl FriendRequestBook {
     pub(super) fn retire(&mut self) {
+        self.scope = None;
         self.roster = None;
         for receipt in self.attempts.drain().map(|(_, r)| r) {
             receipt.set(FriendRequestStatus::Submitted, FriendRequestStatus::Unconfirmed);
             receipt.set(FriendRequestStatus::Queued, FriendRequestStatus::Rejected);
         }
+    }
+
+    fn enter_scope(&mut self, scope: Option<FriendRequestScope>) {
+        if self.scope != scope {
+            self.retire();
+            self.scope = scope;
+        }
+    }
+
+    /// The legacy display map may have changed. Do not admit a new action
+    /// on that basis, but do not turn a transient read error into a result.
+    pub(super) fn withhold(&mut self, scope: Option<FriendRequestScope>, now: Instant) {
+        self.enter_scope(scope);
+        self.roster = None;
+        self.expire(now);
     }
 
     /// A full authenticated roster in exactly this login and transport is
@@ -208,12 +227,16 @@ impl FriendRequestBook {
         touched: &HashSet<SteamId>, friends: &HashMap<SteamId, Relationship>, now: Instant)
         -> Option<FriendRequestRoster>
     {
-        let Some(scope) = scope else { self.retire(); return None };
-        if self.roster.as_ref().map(|r| r.scope) != Some(scope) {
-            self.retire();
-            if !full { return None; }
-        }
+        self.enter_scope(scope);
+        let scope = scope?;
         self.expire(now);
+        if !full && self.roster.is_none() {
+            // A verified delta can settle a previously submitted decision for
+            // its own peer. It cannot reconstruct a full roster from the cache.
+            self.settle(false, touched, friends);
+            self.prune();
+            return None;
+        }
         let Some(revision) = self.next_revision.checked_add(1) else { self.retire(); return None };
         self.next_revision = revision;
         let mut roster = if full {
@@ -233,6 +256,13 @@ impl FriendRequestBook {
                 roster.witnesses.insert(target, FriendRequestWitness { scope, target, revision, direction });
             }
         }
+        self.settle(full, touched, friends);
+        self.roster = Some(roster.clone());
+        self.prune();
+        Some(roster)
+    }
+
+    fn settle(&self, full: bool, touched: &HashSet<SteamId>, friends: &HashMap<SteamId, Relationship>) {
         for (&target, receipt) in &self.attempts {
             if !(full || touched.contains(&target)) || receipt.observed() != FriendRequestStatus::Submitted { continue; }
             let relation = friends.get(&target).copied();
@@ -247,9 +277,6 @@ impl FriendRequestBook {
             receipt.set(FriendRequestStatus::Submitted,
                 if confirmed { FriendRequestStatus::Confirmed } else { FriendRequestStatus::Rejected });
         }
-        self.roster = Some(roster.clone());
-        self.prune();
-        Some(roster)
     }
 
     pub(super) fn admit(&mut self, action: &FriendRequestAction, scope: Option<FriendRequestScope>,
@@ -398,6 +425,28 @@ mod tests {
         assert!(book.observe(None, true, &HashSet::new(), &HashMap::new(), now).is_none());
         assert_eq!(receipt.observed(), FriendRequestStatus::Unconfirmed);
         assert!(book.observe(scope(12, 0), false, &HashSet::from([8]), &HashMap::new(), now).is_none());
+    }
+
+    #[test]
+    fn m40v_withdrawn_roster_does_not_extend_deadline_or_cross_logins() {
+        let now = Instant::now();
+        let touched = HashSet::from([8]);
+        let original_scope = scope(12, 0);
+        for (next_scope, when) in [(original_scope, now + DEADLINE), (scope(13, 0), now),
+            (scope(12, 1), now), (None, now)]
+        {
+            let mut book = FriendRequestBook::default();
+            let w = full(&mut book, Relationship::RequestInitiator, now);
+            let (cancel, receipt) = FriendRequestAction::new(w, FriendRequestDecision::Cancel, now);
+            assert!(book.admit(&cancel, original_scope, &map(Relationship::RequestInitiator), now));
+            cancel.submitted(true);
+            book.withhold(original_scope, now);
+            assert_eq!(receipt.observed(), FriendRequestStatus::Submitted);
+            assert!(book.observe(next_scope, false, &touched, &HashMap::new(), when).is_none());
+            assert_eq!(receipt.observed(), FriendRequestStatus::Unconfirmed);
+            book.observe(scope(13, 1), true, &touched, &HashMap::new(), when);
+            assert_eq!(receipt.observed(), FriendRequestStatus::Unconfirmed);
+        }
     }
 
     #[test]
