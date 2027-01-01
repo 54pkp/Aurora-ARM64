@@ -358,7 +358,21 @@ impl Session {
         remembered_before.into_iter().filter(|target| !saved.entries(scope.owner).contains(target)).collect()
     }
     fn known(&self, state: &State, scope: Scope, target: Target) -> bool {
-        self.current(state) == Some(scope) && match target {
+        if self.current(state) != Some(scope) { return false; }
+        // Room absence from the current, typed roster is definitive even
+        // while permission evidence for a present room is still incomplete.
+        // Never consult an old cached room list or a different membership.
+        if let Target::Group(group, room) = target
+            && self.groups == Some(scope)
+            && let Some(evidence) = self.members.get(&group)
+            && evidence.joined != 0
+            && state.chat_groups.get(&group).is_some_and(|g| g.time_joined == evidence.joined)
+            && let Some(rooms) = state.group_text_roster.get(&group)
+            && !rooms.contains(&room)
+        {
+            return true;
+        }
+        match target {
             Target::Friend(_) => state.friend_request_roster_ready(),
             Target::Group(group, _) => self.groups == Some(scope)
                 && self.members.get(&group).is_none_or(|evidence| evidence.grant.is_some()),
@@ -773,5 +787,64 @@ mod tests {
         step(&mut session,&mut state,&mut saved,Event::Link(Link::Offline));
         step(&mut session,&mut state,&mut saved,Event::Link(Link::Online));
         assert!(session.current(&state).is_none());
+    }
+
+    #[test]
+    fn m45g_removed_room_cannot_reappear_when_pending_permission_resolves() {
+        let (mut state, mut session, mut saved) = (State::default(), Session::default(), Saved::default());
+        enable(&mut saved, 11);
+        let scope = login(&mut session, &mut state, &mut saved, 11, 7);
+        let removed = Target::Group(50, 51);
+        let closed = Target::Group(50, 52);
+        let other = Target::Group(60, 51);
+        let mut same_name = group(12, &[51]);
+        same_name.id = 60;
+        step(&mut session, &mut state, &mut saved, Event::ChatGroups(vec![
+            group(9, &[51, 52]), same_name.clone(),
+        ]));
+        for target in [removed, closed, other] {
+            let revision = saved.revision();
+            assert!(session.record(&state, &mut saved, scope, revision, target));
+        }
+        session.remember_reader(&state, &saved, removed, Some(ReaderPosition {
+            pos: 20.0, anchors: [None; 4],
+        }));
+        let mut prior = View::request(&session, &state, &saved, scope, 1, 1).unwrap();
+        let items = prior.items(&session, &state, &saved, scope, 1);
+        let closed_item = *items.iter().find(|item| item.target == closed).unwrap();
+        let removed_item = *items.iter().find(|item| item.target == removed).unwrap();
+        let other_item = *items.iter().find(|item| item.target == other).unwrap();
+        assert!(prior.close(&session, &state, &mut saved, scope, 1, closed_item));
+        assert!(!prior.permits(&session, &state, &saved, scope, 2, other_item));
+        let mut waiting = group(9, &[52, 51]);
+        waiting.role_actions.clear();
+        step(&mut session, &mut state, &mut saved, Event::ChatGroups(vec![
+            same_name.clone(), waiting,
+        ]));
+        assert!(saved.entries(11).contains(&removed)); // unknown permission is not a denial
+        assert!(!prior.permits(&session, &state, &saved, scope, 1, removed_item));
+        assert!(session.has_dormant_reader(&state, &saved, removed));
+        assert!(session.reader_position(&state, &saved, removed).is_none());
+        let fresh_waiting = View::request(&session, &state, &saved, scope, 2, 2).unwrap();
+        assert_eq!(fresh_waiting.items(&session, &state, &saved, scope, 2).iter()
+            .map(|item| item.target).collect::<Vec<_>>(), vec![other]);
+
+        let change = Event::GroupRoomsChanged {
+            group_id: 50,
+            default_chat_id: 52,
+            rooms: group(9, &[52]).rooms,
+        };
+        state.apply(&change);
+        assert_eq!(session.observe(&state, &change, &mut saved), vec![removed]);
+        assert!(!session.has_dormant_reader(&state, &saved, removed));
+        step(&mut session, &mut state, &mut saved, Event::ChatGroups(vec![
+            group(9, &[52, 51]), same_name,
+        ]));
+        assert_eq!(saved.entries(11), &[other]); // neither removed nor closed comes back
+        assert!(!fresh_waiting.permits(&session, &state, &saved, scope, 2, other_item));
+        let fresh = View::request(&session, &state, &saved, scope, 2, 3).unwrap();
+        assert_eq!(fresh.items(&session, &state, &saved, scope, 2).iter()
+            .map(|item| item.target).collect::<Vec<_>>(), vec![other]);
+        assert!(state.group_messages.is_empty()); // snapshot never opened or loaded any chat
     }
 }
