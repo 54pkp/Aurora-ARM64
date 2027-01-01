@@ -141,9 +141,9 @@ struct NewsSession {
     online: bool,
     in_flight: Option<(SteamId, AppId)>,
     stale_wait: bool,
-    post_anchor: Option<(SteamId, AppId, u64, Option<u64>)>,
+    post_anchor: Option<(SteamId, AppId, u64, PostNeighbors)>,
     pending_return_focus: Option<(SteamId, u64, Id)>,
-    post_return: Option<(SteamId, AppId, u64, u64, Option<u64>)>,
+    post_return: Option<(SteamId, AppId, u64, u64, PostNeighbors)>,
     // Last explicitly opened headline, measured in the real viewport.
     // Keep no article text or ordinal; the surrounding session binds login,
     // book generation and language. Store float bits for exact Eq semantics.
@@ -507,26 +507,35 @@ fn sanitize_title(raw: &str) -> String {
     preview.chars().take(96).collect::<String>().trim_end().to_owned()
 }
 
-fn adjacent_gid(gids: &[u64], target: u64) -> Option<u64> {
-    let pos = gids.iter().position(|&g| g == target)?;
-    gids.get(pos + 1).copied().or_else(|| pos.checked_sub(1).and_then(|i| gids.get(i).copied()))
+type PostNeighbors = [Option<u64>; 2];
+
+fn adjacent_gids(gids: &[u64], target: u64) -> PostNeighbors {
+    let Some(pos) = gids.iter().position(|&g| g == target) else {
+        return [None, None];
+    };
+    [
+        gids.get(pos + 1).copied(),
+        pos.checked_sub(1).map(|i| gids[i]),
+    ]
 }
 
 fn resolve_post_focus(
     owner: SteamId,
     app: AppId,
     gids: &[u64],
-    anchor: Option<(SteamId, AppId, u64, Option<u64>)>,
+    anchor: Option<(SteamId, AppId, u64, PostNeighbors)>,
 ) -> Option<Id> {
-    let (a_owner, a_app, gid, neighbor) = anchor?;
+    let (a_owner, a_app, gid, neighbors) = anchor?;
     if a_owner != owner || a_app != app {
         return None;
     }
     if gids.contains(&gid) {
         return Some(post_row_id(owner, app, gid));
     }
-    neighbor
-        .filter(|n| gids.contains(n))
+    neighbors
+        .into_iter()
+        .flatten()
+        .find(|n| gids.contains(n))
         .or_else(|| gids.first().copied())
         .map(|id| post_row_id(owner, app, id))
 }
@@ -1982,7 +1991,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     let mut next: Option<(View, Option<AppId>, Option<u64>)> = None;
     let mut fetch = None;
     let mut go_back_for: Option<AppId> = None;
-    let mut focused_post: Option<(AppId, u64, Option<u64>)> = None;
+    let mut focused_post: Option<(AppId, u64, PostNeighbors)> = None;
     let mut row = |bp: &mut BigPicture, id, title: &str, value: &str, reveal_now: bool, return_gap:Option<f32>| {
         if y == first && bp.preferred.is_none() {
             bp.preferred = Some(id);
@@ -2168,10 +2177,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         let (focused, activated, viewport_gap) =
                             row(bp, row_id, title, &date, reveal_return,gap);
                         if focused {
-                            focused_post = Some((app, gid, adjacent_gid(&gids, gid)));
+                            focused_post = Some((app, gid, adjacent_gids(&gids, gid)));
                         }
                         if activated && !window_changed && !(online && f.y) {
-                            focused_post = Some((app, gid, adjacent_gid(&gids, gid)));
+                            focused_post = Some((app, gid, adjacent_gids(&gids, gid)));
                             session.remember_post_position(owner,app,gid,viewport_gap);
                             next = Some((View::article(app, gid, post, login, news_scope, language), Some(app), Some(gid)));
                             break;
@@ -2281,7 +2290,7 @@ mod tests {
     fn w53_community_news_empty_clip_preserves_both_return_receipts() {
         let (owner, app, gid, visit) = (7, 570, 31, 11);
         let id = post_row_id(owner, app, gid);
-        let mut session = NewsSession { post_anchor: Some((owner, app, gid, Some(32))),
+        let mut session = NewsSession { post_anchor: Some((owner, app, gid, [Some(32), None])),
             ..Default::default() };
         session.remember_post_position(owner, app, gid, 82.0);
         session.retain_post_return(owner, app, visit, Some(id), false, true);
@@ -2310,7 +2319,7 @@ mod tests {
         let mut cache = Cache::default();
         let read = |cache: &Cache| cache.news_read(owner, app, "english", NEWS_LIST, false);
         let mut session = NewsSession {
-            post_anchor: Some((owner, app, gid, Some(neighbor))),
+            post_anchor: Some((owner, app, gid, [Some(neighbor), None])),
             ..Default::default()
         };
         session.remember_post_position(owner, app, gid, 82.0);
@@ -2531,7 +2540,7 @@ mod tests {
         assert_eq!(HeadlineWindow::Week.next_boundary(now+1, now - 7*day),None);
         assert_eq!(HeadlineWindow::Week.next_boundary(now, now+4),Some(4));
 
-        let mut session = NewsSession { post_anchor: Some((owner,app,20,Some(50))),
+        let mut session = NewsSession { post_anchor: Some((owner,app,20,[Some(50), None])),
             headline_window: Some((app,HeadlineWindow::Week)), ..Default::default() };
         let opener = post_row_id(owner,app,20);
         session.remember_post_position(owner, app, 20, 82.0);
@@ -2669,7 +2678,7 @@ mod tests {
             assert_eq!(gids, [second, 31]);
             assert_eq!(back_rows[1].1.contents.as_str(), "The first readable article.");
 
-            let mut session = NewsSession { post_anchor: Some((owner, app, second, Some(31))), ..Default::default() };
+            let mut session = NewsSession { post_anchor: Some((owner, app, second, [Some(31), None])), ..Default::default() };
             session.remember_post_position(owner, app, second, 82.0);
             session.retain_post_return(owner, app, visit, bp.focus.current, false, true);
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 360.0));
@@ -2941,7 +2950,7 @@ mod tests {
         let mut session = NewsSession::default();
         let (owner, app, gid) = (7, 570, 31);
         let anchor = post_row_id(owner, app, gid);
-        session.post_anchor = Some((owner, app, gid, Some(32)));
+        session.post_anchor = Some((owner, app, gid, [Some(32), None]));
         session.retain_post_return(owner, app, 11, Some(anchor), false, true);
         assert_eq!(session.resolve_return(owner, app, 11, &[], false), None);
         assert!(session.post_return.is_some());
@@ -2964,7 +2973,7 @@ mod tests {
         let (owner, app, gid) = (7, 570, 31);
         let opener = post_row_id(owner, app, gid);
         let mut session = NewsSession::default();
-        session.post_anchor = Some((owner, app, gid, Some(32)));
+        session.post_anchor = Some((owner, app, gid, [Some(32), None]));
         session.remember_post_position(owner, app, gid, 82.0);
         // The first paint after B is not an admission: a cover/discard pass
         // has neither the original focus nor a valid manual scroll.
@@ -3032,7 +3041,7 @@ mod tests {
         let (owner, app, gid, visit) = (7, 570, 31, 11);
         let opener = post_row_id(owner, app, gid);
         let mut session = NewsSession::default();
-        session.post_anchor = Some((owner, app, gid, Some(32)));
+        session.post_anchor = Some((owner, app, gid, [Some(32), None]));
         session.remember_post_position(owner, app, gid, 82.0);
         session.retain_post_return(owner, app, visit, Some(opener), false, true);
 
@@ -3059,7 +3068,7 @@ mod tests {
         let (owner,app,gid)=(7,570,31);
         let anchor=post_row_id(owner,app,gid);
         let mut session=NewsSession::default();
-        session.post_anchor=Some((owner,app,gid,Some(32)));
+        session.post_anchor=Some((owner,app,gid,[Some(32), None]));
         session.remember_post_position(owner,app,gid,82.0);
         session.retain_post_return(owner,app,11,Some(anchor),false,true);
         assert_eq!(session.resolve_return(owner,app,11,&[],false),None);
@@ -3085,6 +3094,67 @@ mod tests {
         session.retain_post_return(owner,app,13,Some(anchor),false,true);
         session.retain_post_return(owner,app,13,Some(anchor),true,true);
         assert!(session.post_position.is_none());
+    }
+
+    #[test]
+    fn w53_article_back_keeps_surviving_predecessor_over_unrelated_insert() {
+        let (owner, app, original, visit) = (7, 42, 20, 12);
+        let opener = post_row_id(owner, app, original);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(440.0, 400.0));
+        let resized = Rect::from_min_size(pos2(0.0, 0.0), vec2(310.0, 270.0));
+        let mut session = NewsSession {
+            post_anchor: Some((owner, app, original, adjacent_gids(&[5, 10, 20, 30, 40], original))),
+            ..Default::default()
+        };
+        session.remember_post_position(owner, app, original, 84.0);
+        session.retain_post_return(owner, app, visit, Some(opener), false, true);
+        let saved = session;
+        let updated = [90, 5, 40, 10];
+
+        // Pending refresh, settled empty and a clipped resize cannot spend
+        // this return on an unrelated first row, Retry or a hidden card.
+        assert_eq!(session.take_visible_return(owner, app, visit, &updated, true, view), None);
+        assert_eq!(session.take_visible_return(owner, app, visit, &[], false, view), None);
+        assert_eq!(session.take_visible_return(owner, app, visit, &updated, false, Rect::NOTHING), None);
+        assert_eq!(session, saved);
+
+        // Same identity wins even after insertion/resize; its measured
+        // viewport gap belongs only to that exact article.
+        let mut exact = saved;
+        assert_eq!(exact.take_visible_return(owner, app, visit, &[90, 5, 40, 10, 20], false, resized),
+            Some((opener, Some(84.0))));
+        let mut next = saved;
+        assert_eq!(next.take_visible_return(owner, app, visit, &[90, 5, 40, 10, 30], false, resized),
+            Some((post_row_id(owner, app, 30), None)));
+
+        assert_eq!(session.take_visible_return(owner, app, visit, &updated, false, resized),
+            Some((post_row_id(owner, app, 10), None)));
+        assert_eq!(session.take_visible_return(owner, app, visit, &updated, false, resized), None);
+        let mut reentry = saved;
+        reentry.retain_post_return(owner, app, visit + 1, None, false, true);
+        assert_eq!(reentry.take_visible_return(owner, app, visit + 1, &updated, false, resized), None);
+    }
+
+    #[test]
+    fn w53_article_back_touch_does_not_follow_a_replacement_at_the_same_rect() {
+        let scope = Id::new("news-return");
+        let old = post_row_id(7, 42, 20);
+        let replacement = post_row_id(7, 42, 10);
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(300.0, 42.0));
+        let mut painted = ReaderRowsPaint::new(scope, 1);
+        painted.record(None, old, rect, None, false, false);
+        let mut pressed = ReaderRowsPaint::new(scope, 2);
+        assert_eq!(pressed.record(Some(&painted), old, rect, Some(rect.center()), true, false),
+            (true, false));
+        let mut returned = ReaderRowsPaint::new(scope, 3);
+        assert_eq!(returned.record(Some(&pressed), replacement, rect, None, false, true),
+            (false, false));
+        let mut fresh = ReaderRowsPaint::new(scope, 4);
+        assert_eq!(fresh.record(Some(&returned), replacement, rect, Some(rect.center()), true, false),
+            (true, false));
+        let mut released = ReaderRowsPaint::new(scope, 5);
+        assert_eq!(released.record(Some(&fresh), replacement, rect, None, false, true),
+            (true, true));
     }
 
     #[test]
@@ -3738,9 +3808,9 @@ mod tests {
 
         // Post neighbor resolution across reorder and removal.
         let gids = [10u64, 20, 30];
-        assert_eq!(adjacent_gid(&gids, 20), Some(30));
-        assert_eq!(adjacent_gid(&gids, 30), Some(20));
-        let anchor = Some((7u64, 15u32, 20u64, Some(30u64)));
+        assert_eq!(adjacent_gids(&gids, 20), [Some(30), Some(10)]);
+        assert_eq!(adjacent_gids(&gids, 30), [None, Some(20)]);
+        let anchor = Some((7, 15, 20, adjacent_gids(&gids, 20)));
         assert_eq!(resolve_post_focus(7, 15, &[30, 10, 20], anchor), Some(post_row_id(7, 15, 20)));
         assert_eq!(resolve_post_focus(7, 15, &[10, 30], anchor), Some(post_row_id(7, 15, 30)));
         assert_eq!(resolve_post_focus(7, 15, &[10], anchor), Some(post_row_id(7, 15, 10)));
@@ -3807,7 +3877,7 @@ mod tests {
         let settled = cache.news_read(owner, app, language, NEWS_LIST, false);
         assert!(settled.wait.is_none());
         let gids: Vec<_> = headline_rows(&settled).into_iter().map(|(gid, _)| gid).collect();
-        assert_eq!(resolve_post_focus(owner, app, &gids, Some((owner, app, 20, Some(30)))),
+        assert_eq!(resolve_post_focus(owner, app, &gids, Some((owner, app, 20, [Some(30), None]))),
             Some(post_row_id(owner, app, 30)));
         cache.retire_news();
         assert!(headline_rows(&cache.news_read(owner, app, language, NEWS_LIST, false)).is_empty());
@@ -3828,7 +3898,7 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 220.0));
         let mut bp = BigPicture::default();
         let gone = post_row_id(7, 42, 20);
-        let target = resolve_post_focus(7, 42, &[30, 10], Some((7, 42, 20, Some(30)))).unwrap();
+        let target = resolve_post_focus(7, 42, &[30, 10], Some((7, 42, 20, [Some(30), None]))).unwrap();
         let row = Rect::from_min_size(pos2(16.0, 30.0), vec2(288.0, 52.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             bp.focus.current = Some(gone);
