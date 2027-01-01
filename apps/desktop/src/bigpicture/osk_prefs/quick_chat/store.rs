@@ -447,6 +447,8 @@ mod native {
     #[cfg(test)]
     #[test]
     fn m46t_visual_blank_eighth_native_publish_and_reload() {
+        use std::os::unix::fs::PermissionsExt;
+
         let temp = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir().unwrap();
