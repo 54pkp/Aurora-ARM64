@@ -333,7 +333,7 @@ fn paint_trackpad_glyph(
 
 /// The read-only Deck overlay measures and clips its own rows; draw only
 /// the authored input glyph without adding a card, caption or hit target.
-pub(in crate::bigpicture) fn paint_read_only_deck_icon(
+pub(crate) fn paint_read_only_deck_icon(
     p: &Painter, rect: Rect, icon: ConfiguratorIcon, s: f32,
 ) {
     paint_configurator_icon(p, rect, icon, paint::GlyphFamily::SteamDeck, false, s);

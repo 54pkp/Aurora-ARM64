@@ -453,7 +453,7 @@ mod tests {
     #[test]
     fn w52_local_mic_handoff_revokes_actor_and_needs_fresh_gesture_after_occupancy() {
         let session=VoiceSessionScope {account:7,epoch:9};
-        let mut r=Registry::new();
+        let mut r = Registry::<Monitor>::new();
         r.bind(session);
         let w=witness_fixture(session);
         r.publish(session,Some(w.clone()));

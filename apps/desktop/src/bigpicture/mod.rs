@@ -5383,7 +5383,7 @@ impl BigPicture {
     /// Poll background clock sync completion. Only an actual measured step
     /// wakes Steam CM; an aligned HTTP Date never invents a delta.
     pub(crate) fn poll_clock_sync(&mut self, ctx: &egui::Context) {
-        self.poll_clock_sync_at_epoch(ctx, crate::odin_resume::recovery::global_wake_epoch());
+        self.poll_clock_sync_at_epoch(ctx, clock_wake_epoch());
     }
 
     fn poll_clock_sync_at_epoch(&mut self, ctx: &egui::Context, wake: u64) {
@@ -5402,9 +5402,8 @@ impl BigPicture {
     /// Spawn a non-blocking background clock recovery attempt (NTP ladder + plain-HTTP Date probe).
     pub(crate) fn trigger_clock_sync(&mut self, ctx: &egui::Context) {
         use system::clock_recovery::{self, ClockSyncAttempt, ClockSyncEvidence, ClockSyncFailure as Failure};
-        use crate::odin_resume::recovery::global_wake_epoch;
         if self.clock_sync_attempt.is_some() { return; }
-        let wake_epoch = global_wake_epoch();
+        let wake_epoch = clock_wake_epoch();
         let anchor = self.clock_recovery_anchor();
         let previous_status = self.clock_recovery_status;
         let (tx, rx) = mpsc::channel();
@@ -5414,16 +5413,15 @@ impl BigPicture {
         let wake_ctx = ctx.clone();
         let _ = std::thread::Builder::new().name("bp-clock-sync".into()).spawn(move || {
             let outcome = (|| {
-                if global_wake_epoch() != wake_epoch { return Err(Failure::WakeChanged); }
-                let sample = || std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).ok_or(Failure::WorkerUnavailable);
+                if clock_wake_epoch() != wake_epoch { return Err(Failure::WakeChanged); }
+                let sample = || clock_sync_sample(std::time::SystemTime::now());
                 let started = std::time::Instant::now();
                 let before = sample()?;
                 #[cfg(target_os = "linux")]
                 let ntp_ok = {
                     let mut ok = false;
                     for cmd in clock_recovery::build_recovery_ladder_commands() {
-                        if global_wake_epoch() != wake_epoch { return Err(Failure::WakeChanged); }
+                        if clock_wake_epoch() != wake_epoch { return Err(Failure::WakeChanged); }
                         if std::process::Command::new(&cmd.program)
                             .args(&cmd.args)
                             .stdout(std::process::Stdio::null())
@@ -5438,7 +5436,7 @@ impl BigPicture {
                 };
                 #[cfg(not(target_os = "linux"))]
                 let ntp_ok = false;
-                if global_wake_epoch() != wake_epoch { return Err(Failure::WakeChanged); }
+                if clock_wake_epoch() != wake_epoch { return Err(Failure::WakeChanged); }
                 let after_ladder = sample()?;
                 let step = clock_recovery::measured_clock_step(before, after_ladder, started.elapsed().as_secs());
                 let http_utc = if step <= clock_recovery::DEFAULT_CLOCK_JUMP_THRESHOLD_SECS
@@ -5449,7 +5447,7 @@ impl BigPicture {
                 } else { None };
                 let after = sample()?;
                 let elapsed_secs = started.elapsed().as_secs();
-                let end_wake_epoch = global_wake_epoch();
+                let end_wake_epoch = clock_wake_epoch();
                 Ok(ClockSyncEvidence {
                     end_wake_epoch, before_utc: before, after_utc: after, elapsed_secs,
                     http_utc, ntp_command_ok: ntp_ok,
@@ -5539,7 +5537,7 @@ impl BigPicture {
     /// per second). Immediately wakes Steam CM reconnect after Odin 3 cold-boot
     /// `08:00` -> real network time `chronyd` step (`> 60s`).
     pub(crate) fn check_clock_jump(&mut self) -> Option<u64> {
-        let wake_epoch = crate::odin_resume::recovery::global_wake_epoch();
+        let wake_epoch = clock_wake_epoch();
         let now_mono = std::time::Instant::now();
         if self
             .clock_jump_last_check
@@ -5556,7 +5554,7 @@ impl BigPicture {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         // Do not attach a sample straddling epoch publication to either epoch.
-        if crate::odin_resume::recovery::global_wake_epoch() != wake_epoch { return None; }
+        if clock_wake_epoch() != wake_epoch { return None; }
         self.observe_clock_sample_in_epoch(wall_utc, mono_ms, wake_epoch)
     }
 
@@ -19619,6 +19617,27 @@ fn active_download_summary(downloads: &HashMap<AppId, model::DownloadStatus>) ->
     };
     let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
     Some((frac, format!("{pct}%")))
+}
+
+// Match the odin_resume module's availability in main.rs. Desktop builds
+// without that publisher stay in a single epoch, just like Settings.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use crate::odin_resume::recovery::global_wake_epoch as clock_wake_epoch;
+#[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+fn clock_wake_epoch() -> u64 { 0 }
+
+fn clock_sync_sample(now: std::time::SystemTime) -> Result<u64, system::clock_recovery::ClockSyncFailure> {
+    now.duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .map_err(|_| system::clock_recovery::ClockSyncFailure::WorkerUnavailable)
+}
+
+#[test]
+fn clock_sync_sample_rejects_pre_epoch_time_instead_of_inventing_a_step() {
+    use std::time::{Duration, UNIX_EPOCH};
+    assert_eq!(clock_sync_sample(UNIX_EPOCH - Duration::from_secs(1)),
+        Err(system::clock_recovery::ClockSyncFailure::WorkerUnavailable));
+    assert_eq!(clock_sync_sample(UNIX_EPOCH + Duration::from_millis(1_999)), Ok(1));
 }
 
 /// Perform a short, bounded plain-HTTP `HEAD` probe to read the `Date:` header when TLS is blocked by clock skew.
