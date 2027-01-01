@@ -132,7 +132,9 @@ impl LinkCopy {
     // successful network/page/submission result.
     pub(super) fn requested(&self) -> bool { self.visit.is_some() && self.requested }
     pub(super) fn record_queued_copy(&mut self, frame: u64) {
-        if self.visit.is_some() && self.issued_frame == Some(frame) { self.requested = true; }
+        if self.visit.is_some() && self.issued_frame == Some(frame) && self.visible_frame == Some(frame) {
+            self.requested = true;
+        }
     }
     pub(super) fn reset_action(&mut self) {
         *self = Self { visit: self.visit, ..Self::default() };
@@ -143,15 +145,18 @@ impl LinkCopy {
         activated: bool, neutral: bool,
     ) -> Option<&'static str> {
         if self.visit.is_none() { return None; }
-        if self.surface != Some(surface) {
+        // The reader can cover Report without changing Visit. A missed
+        // presentation retires both the old gesture and its copy prompt;
+        // an ordinary clipped row is still observed each frame.
+        let uninterrupted = self.observed_frame.is_none_or(|last|
+            last == frame || last.checked_add(1) == Some(frame));
+        if self.surface != Some(surface) || !uninterrupted {
             self.reset_action();
             self.surface = Some(surface);
         }
         let duplicate=self.observed_frame==Some(frame);
         self.observed_frame=Some(frame);
-        if !visible || self.visible_frame.is_some_and(|last|
-            last != frame && last.checked_add(1) != Some(frame))
-        {
+        if !visible {
             self.visible_frame = None;
             self.neutral_frame = None;
         }
@@ -288,5 +293,116 @@ mod tests {
         link.reset_action();
         assert!(!link.requested());
         assert_eq!(link.present(Surface::Entry,3,true,true,false), None);
+    }
+
+    #[test]
+    fn m45e_discussion_entry_logout_switch_network_and_back_require_fresh_neutral() {
+        let ctx = egui::Context::default();
+        let original = EntryScope {
+            visit: visit(), connection: 7, wake: 8, game: None,
+            playing_revision: 0, game_instance: 0,
+            language: client::hub::big_picture_topics::Language::from_steam("english").unwrap(),
+        };
+        let rect = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(300., 60.));
+        let paint = |scope: Option<EntryScope>, neutral, pointer, hit| {
+            let entry = scope.and_then(|scope| EntryPresentation::new(scope, true, neutral));
+            let mut accepted = false;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+                accepted = present_entry(
+                    &ctx, entry.and_then(EntryPresentation::scope_for_gesture),
+                    entry.map(|_| rect), true, pointer,
+                    entry.is_some_and(EntryPresentation::is_neutral), hit,
+                );
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            (entry.is_some(), accepted)
+        };
+
+        assert_eq!(paint(Some(original), true, false, false), (true, false));
+        let signed_out = EntryScope { visit: Visit { owner: None, ..original.visit }, ..original };
+        assert_eq!(paint(Some(signed_out), false, true, true), (false, false));
+        let switched = EntryScope {
+            visit: Visit { owner: Some((9, 10)), ..original.visit }, ..original
+        };
+        assert_eq!(paint(Some(switched), false, false, true), (true, false));
+        assert_eq!(paint(Some(switched), true, false, false), (true, false));
+        let offline = EntryScope { visit: Visit { online: false, ..switched.visit }, ..switched };
+        assert_eq!(paint(Some(offline), false, true, true), (true, false));
+        assert_eq!(paint(Some(offline), true, false, false), (true, false));
+        assert_eq!(paint(Some(offline), false, true, true), (true, true));
+        assert_eq!(paint(None, false, false, false), (false, false)); // Back/hidden
+        assert_eq!(paint(Some(offline), false, true, true), (true, false));
+        assert_eq!(paint(Some(offline), true, false, false), (true, false));
+        // Even without an offline paint, a new live connection cannot inherit proof.
+        let reconnected = EntryScope { connection: 11, ..switched };
+        assert_eq!(paint(Some(switched), false, false, true), (true, false));
+        assert_eq!(paint(Some(switched), true, false, false), (true, false));
+        assert_eq!(paint(Some(reconnected), false, false, true), (true, false));
+        assert_eq!(paint(Some(reconnected), true, false, false), (true, false));
+        assert_eq!(paint(Some(reconnected), false, false, true), (true, true));
+    }
+
+    #[test]
+    fn m45e_link_copy_reader_round_trip_retires_old_prompt_and_gesture() {
+        let mut link = LinkCopy::default();
+        let v = visit();
+        link.observe(Some(v));
+        assert_eq!(link.present(Surface::Entry, 1, true, false, true), None);
+        assert_eq!(link.present(Surface::Entry, 2, true, true, false), Some(URL));
+        link.record_queued_copy(2);
+        assert!(link.requested());
+
+        // The host still observes the same Report visit while drawing its
+        // local discussion reader instead of the underlying copy row.
+        link.observe(Some(v));
+        assert_eq!(link.present(Surface::Entry, 3, true, false, true), None);
+        assert!(link.requested(), "consecutive presentations keep the current prompt");
+        link.observe(Some(v)); // frame 4: reader, no Report row
+        link.observe(Some(v)); // frame 5: Back to the original Report row
+        assert!(link.available());
+        assert_eq!(link.present(Surface::Entry, 5, true, true, false), None);
+        assert!(!link.requested(), "the prior Report presentation must not supply the prompt");
+        link.record_queued_copy(2);
+        assert!(!link.requested());
+        assert_eq!(link.present(Surface::Entry, 6, true, false, true), None);
+        assert_eq!(link.present(Surface::Entry, 7, true, true, false), Some(URL));
+        link.record_queued_copy(7);
+        assert!(link.requested());
+
+        // A clipped row that is still presented has not left Report.
+        assert_eq!(link.present(Surface::Entry, 8, false, false, false), None);
+        assert!(link.requested());
+        assert_eq!(link.present(Surface::Entry, 9, true, true, false), None);
+    }
+
+    #[test]
+    fn m45e_link_copy_late_queue_cannot_publish_after_retirement() {
+        let mut link = LinkCopy::default();
+        let v = visit();
+        let signed_out = Visit { owner: None, ..v };
+        let switched = Visit { owner: Some((9, 10)), ..v };
+        let offline = Visit { online: false, ..switched };
+        for (from, to) in [(v, signed_out), (signed_out, switched), (switched, offline)] {
+            link.observe(None);
+            link.observe(Some(from));
+            assert_eq!(link.present(Surface::Entry, 1, true, false, true), None);
+            assert_eq!(link.present(Surface::Entry, 2, true, true, false), Some(URL));
+            link.record_queued_copy(2);
+            assert!(link.requested());
+            assert_eq!(link.present(Surface::Entry, 3, true, false, true), None);
+            link.observe(Some(to));
+            assert!(link.available() && !link.requested());
+            link.record_queued_copy(2);
+            assert!(!link.requested());
+            assert_eq!(link.present(Surface::Entry, 4, true, true, false), None);
+            assert_eq!(link.present(Surface::Entry, 5, true, false, true), None);
+            assert_eq!(link.present(Surface::Entry, 6, true, true, false), Some(URL));
+            assert_eq!(link.present(Surface::Entry, 7, true, false, true), None);
+            link.record_queued_copy(6);
+            assert!(!link.requested(), "only the frame that reserved the copy may report it queued");
+            assert_eq!(link.present(Surface::Entry, 8, true, true, false), Some(URL));
+            link.record_queued_copy(8);
+            assert!(link.requested());
+        }
     }
 }
