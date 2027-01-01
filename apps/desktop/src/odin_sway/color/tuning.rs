@@ -204,3 +204,96 @@ impl Tuning {
         delta.map(|v| (y + scale * v).clamp(0., 1.).powf(GAMMA.recip()))
     }
 }
+
+#[cfg(test)]
+mod tuning_return_tests {
+    use super::{Curve, GAMMA, Tuning};
+
+    #[test]
+    fn m44r_return_to_soft_uses_reviewed_words_not_the_nearest_custom_vector() {
+        // At this fitted knot the stored stock green value and the ideal
+        // floating-point value fall on opposite sides of an 8-bit boundary
+        // after Soft. Testing the preview against itself would miss it.
+        let knot = [16, 10, 2];
+        let steps = [6, 2, 4, 7];
+        let soft = Tuning::parse(Tuning::REVIEWED_SOFT_ID).unwrap();
+        let curve = Curve::new(100., 650.).unwrap();
+        let words = |t: Tuning| {
+            t.map_source(curve, knot.map(|n| f64::from(n) / 16.))
+                .map(|v| (v * 65535.).round() as u16)
+        };
+        let limits = [
+            (16, ["ev=-2", "ev=2"]),
+            (6, ["mid=.5", "mid=2"]),
+            (6, ["sat=0", "sat=1.5"]),
+            (20, ["shoulder=0", "shoulder=1"]),
+        ];
+        for (axis, (last, fields)) in limits.into_iter().enumerate() {
+            for (detour, field) in [0, last].into_iter().zip(fields) {
+                let mut draft = steps;
+                draft[axis] = detour;
+                let custom = Tuning::from_steps(draft).unwrap();
+                let token = format!("{}:{field}", Tuning::REVIEWED_SOFT_ID);
+                assert_eq!(custom, Tuning::parse(&token).unwrap(), "{field}");
+                // Exposure and midtone preserve peak white; an interior gray
+                // distinguishes those axes. Saturation/shoulder need chroma.
+                if axis < 2 {
+                    let gray = custom.swatch([8; 3]);
+                    assert_eq!(gray, [gray[0]; 3]);
+                    assert_ne!(gray, soft.swatch([8; 3]), "{field}");
+                    assert_eq!(custom.swatch([16; 3]), [255; 3]);
+                } else {
+                    assert_ne!(words(custom), words(soft), "{field}");
+                }
+                assert_eq!(custom.reviewed_builtin_id(), None);
+                draft[axis] = last + 1;
+                assert!(Tuning::from_steps(draft).is_none());
+                draft[axis] = steps[axis];
+                let returned = Tuning::from_steps(draft).unwrap();
+                assert_eq!(returned, soft);
+                assert_eq!(returned.reviewed_builtin_id(), Some(Tuning::REVIEWED_SOFT_ID));
+                assert_eq!(words(returned), [64151, 41505, 16949]);
+                assert_eq!(returned.swatch(knot), [250, 161, 66]);
+            }
+        }
+
+        // Equal numeric parameters reached through the other named preset
+        // select precisely the same math. A merely close custom token does
+        // not acquire the reviewed identity or its 16-bit stock input path.
+        let equal = Tuning::parse("g22-auto:neutral:sat=1,shoulder=.35,ev=-.5,mid=1").unwrap();
+        let near = Tuning::parse("g22-auto:soft-highlights:shoulder=.3500000001").unwrap();
+        assert_eq!(equal, soft);
+        assert_eq!(words(equal), words(soft));
+        assert_eq!(near.reviewed_builtin_id(), None);
+        assert_eq!(near.swatch(knot), [250, 162, 66]);
+    }
+
+    #[test]
+    fn m44r_inverse_brackets_both_rounded_plateaus_and_recovers_the_displayed_level() {
+        let curve = Curve::new(100., 650.).unwrap();
+        let source = |code: f64| {
+            ((curve.sdr_range.ln_1p() * code).exp_m1() / curve.sdr_range).powf(2.4 / GAMMA)
+        };
+        // BT.2446 A's rounded pieces leave tiny gaps in the compressed
+        // domain. A unique original inside either gap cannot be recovered;
+        // accept any equivalent source, not a spurious unique midpoint.
+        let middle = |y: f64| (-1.151 * y + 2.7811) * y - 0.6302;
+        for (lo, hi) in [(1.077 * 0.7399, middle(0.7399)), (middle(0.9909), 0.5 * (1. + 0.9909))] {
+            let width = hi - lo;
+            let a = source(lo + width * 0.25);
+            let b = source(lo + width * 0.75);
+            let out = curve.channel(a);
+            assert_eq!(out, curve.channel(b));
+            let recovered = curve.inverse(out);
+            assert!((source(lo) - 1e-12..=source(hi) + 1e-12).contains(&recovered));
+            let below = out - 1. / 65535.;
+            let above = out + 1. / 65535.;
+            assert!(curve.inverse(below) < a && curve.inverse(above) > b);
+            for y in [below, out, above] {
+                assert!((curve.channel(curve.inverse(y)) - y).abs() < 1e-12);
+            }
+        }
+        assert_eq!(curve.inverse(0.), 0.);
+        assert_eq!(curve.inverse(1.), 1.);
+    }
+}
