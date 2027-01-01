@@ -3136,8 +3136,8 @@ mod tests {
                 let (scrolled, _) = if mode == 4 || mode == 5 {
                     // Use a fresh discrete gamepad movement for the new
                     // prepend witness, avoiding residual smooth-wheel packets.
-                    assert!(bp.focus.exists(super::chat_history_id()));
-                    bp.focus.current = Some(super::chat_history_id());
+                    assert!(bp.focus.exists(super::super::chat_history_id()));
+                    bp.focus.current = Some(super::super::chat_history_id());
                     step(&mut bp, &mut app, false,
                         vec![Press::Move(super::super::super::Dir::Down)], vec![])
                 } else {

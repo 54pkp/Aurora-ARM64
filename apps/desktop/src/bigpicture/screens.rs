@@ -16228,7 +16228,7 @@ fn m39p_gear_update_touch_retires_move_accepted_cancelled_between_draws() {
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         paint::set_reduced_motion_ctx(&ctx, true);
         let mut textures = crate::test_textures::FrameTextures::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.,1080.));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.,1080.));
         let mut gear = GameGearMenuState::new(a.app_id, 0.0);
         gear.observe_login(state.steam_id, state.launch_epoch);
         let row = Id::unique(("sp-gear-row", a.app_id, GearMenuView::Root as u8, "host_update", 0usize));
