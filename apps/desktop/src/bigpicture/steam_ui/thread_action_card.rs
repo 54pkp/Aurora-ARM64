@@ -1221,18 +1221,30 @@ fn check_thread_reply_wayland_ime(missing_anchor: bool) {
                 let stale_anchor = Id::new(("fixture-reply-ime-popup", dock_top, detail));
                 let mut painted_anchor = None;
                 let mut previous_ime = None;
+                let mut pre_popup_ime = None;
 
                 // A new OSK Area measures invisibly in the first single pass. A
                 // cold open must not lend Wayland a predicted field/caret.
-                for step in -1_i32..=7 {
-                    let now = 1.0 + f64::from(step);
+                // The real B cancellation retires the extended layer before
+                // draw_panel (no actual keyboard receipt). Its requested
+                // repaint is exactly one new neutral frame, not a timed wait.
+                for step in -1_i32..=8 {
+                    let now = match step {
+                        7 => 7.0 + 1.0 / 60.0,
+                        8 => 8.0, // preserve the original final B timestamp
+                        _ => 1.0 + f64::from(step),
+                    };
+                    let scenario = format!(
+                        "step={step} scale={scale} top={dock_top} detail={detail} missing_anchor={missing_anchor} anchor={:?}",
+                        if missing_anchor { stale_anchor } else { key_a }
+                    );
                     let (clip, focused, events, button) = match step {
                         -1 => (bounds, true, vec![Event::Text("stale".into())], None),
-                        0 | 2 | 5 => (bounds, true, vec![], None),
+                        0 | 2 | 5 | 7 => (bounds, true, vec![], None),
                         1 => (tiny, true, vec![], None),
                         3 => (bounds, false, vec![Event::WindowFocused(false)], None),
                         4 => (bounds, true, vec![Event::WindowFocused(true)], None),
-                        6 | 7 => (bounds, true, vec![], Some(Press::B)),
+                        6 | 8 => (bounds, true, vec![], Some(Press::B)),
                         _ => unreachable!(),
                     };
                     let mut input = RawInput {
@@ -1249,14 +1261,24 @@ fn check_thread_reply_wayland_ime(missing_anchor: bool) {
                     let mut actual_keyboard = None;
                     let mut current_pass_ime = None;
                     let mut preexisting_ime = false;
+                    let mut preexisting_keyboard = None;
+                    let mut same_pass_anchor = None;
+                    let mut stale_anchor_registered = false;
+                    let mut popup_was_open = false;
                     // Explicitly give the retirement frame the last *real*
                     // published rectangle, as if an earlier same-pass painter
                     // had left it behind. A fresh egui run itself starts empty.
-                    let retiring = matches!(step, 1 | 3 | 7) || (step == 5 && !missing_anchor);
-                    let old_output = if retiring { previous_ime } else { None };
+                    let retiring = matches!(step, 1 | 3 | 6 | 8) || (step == 5 && !missing_anchor);
+                    let old_output = if step == 6 {
+                        // Step 5 correctly withheld IME under the real accent
+                        // popup. Seed the genuine step-4 output to also prove
+                        // that B's no-paint boundary clears a stale owner.
+                        pre_popup_ime
+                    } else if retiring { previous_ime } else { None };
                     let mut out = ctx.run_ui(input, |ui| {
                         ui.set_clip_rect(clip);
                         preexisting_ime = ctx.output(|o| o.ime.is_some());
+                        preexisting_keyboard = osk::painted_keyboard_rect(&ctx);
                         if let Some(old) = old_output {
                             ctx.output_mut(|o| o.ime = Some(old));
                         }
@@ -1267,7 +1289,7 @@ fn check_thread_reply_wayland_ime(missing_anchor: bool) {
                             ed.keyboard.restore_activity_cursor(draft, cursor);
                         }
                         if step == 3 {
-                            assert!(focus_only_blur(&ctx), "step={step} scale={scale} top={dock_top} detail={detail}");
+                            assert!(focus_only_blur(&ctx), "actual blur {scenario}");
                         }
                         if step == 5 {
                             let ed = reply.editor.as_mut().unwrap();
@@ -1275,88 +1297,137 @@ fn check_thread_reply_wayland_ime(missing_anchor: bool) {
                             // current visible caps. The open API alone does
                             // not establish an owner: an arbitrary ID is
                             // correctly retired by the real overlay.
-                            let rect = painted_anchor.expect("step 4 painted the real a cap");
+                            let rect = painted_anchor.unwrap_or_else(|| panic!("step 4 painted the real a cap {scenario}"));
                             let anchor = if missing_anchor { stale_anchor } else { key_a };
-                            assert!(ed.keyboard.open_extended_popup(anchor, rect, 'a'));
-                            assert!(ed.keyboard.has_extended_popup());
+                            assert!(ed.keyboard.open_extended_popup(anchor, rect, 'a'), "{scenario}");
+                            assert!(ed.keyboard.has_extended_popup(), "{scenario}");
+                        }
+                        if step == 6 {
+                            popup_was_open = reply.editor.as_ref()
+                                .is_some_and(|ed| ed.keyboard.has_extended_popup());
                         }
                         let mut presses: Vec<_> = button.into_iter().map(|p| (p, false)).collect();
                         reply.route_editor(&ctx, &mut presses);
-                        assert!(presses.is_empty());
+                        assert!(presses.is_empty(), "private editor consumed routed batch {scenario}");
                         reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, detail);
                         actual_keyboard = osk::painted_keyboard_rect(&ctx);
                         current_pass_ime = ctx.output(|o| o.ime);
+                        if step == 4 {
+                            // Take the anchor witness inside this very paint
+                            // pass, after the actual keyboard producer ran.
+                            same_pass_anchor = ctx.read_response(key_a).map(|cap| cap.rect);
+                            stale_anchor_registered = ctx.read_response(stale_anchor).is_some();
+                        }
                     });
                     textures.finish(&mut out);
-                    assert_eq!(out.platform_output.num_completed_passes, 1);
-                    assert!(!preexisting_ime, "old output must not cross egui runs step={step}");
+                    assert_eq!(out.platform_output.num_completed_passes, 1, "{scenario}");
+                    assert!(!preexisting_ime, "old output must not cross egui runs {scenario}");
+                    assert!(preexisting_keyboard.is_none(), "old keyboard receipt must not cross egui runs {scenario}");
                     if retiring {
-                        assert!(old_output.is_some(), "retirement must clear a real preceding rectangle step={step}");
+                        assert!(old_output.is_some(), "retirement must clear a real preceding rectangle {scenario}");
                     }
                     assert_eq!(
                         current_pass_ime.map(|ime| (ime.rect, ime.cursor_rect)),
                         out.platform_output.ime.map(|ime| (ime.rect, ime.cursor_rect)),
-                        "distinguish actual pass ownership from appended output step={step}",
+                        "distinguish actual pass ownership from appended output {scenario}",
                     );
                     previous_ime = out.platform_output.ime;
-                    assert_eq!(reply.draft, draft, "IME rectangle lifecycle must not edit the draft");
-                    assert!(reply.offer.is_none() && reply.pending.is_none() && !reply.sending);
+                    if step == 4 {
+                        pre_popup_ime = previous_ime;
+                    }
+                    assert_eq!(reply.draft, draft, "IME rectangle lifecycle must not edit the draft {scenario}");
+                    assert!(reply.offer.is_none() && reply.pending.is_none() && !reply.sending,
+                        "no review/send state or submission {scenario}");
 
-                    let expect_ime = matches!(step, 0 | 2 | 4 | 6) || (step == 5 && missing_anchor);
+                    // The original post-accent positive assertions belong to
+                    // the first *actual* restored paint (step 7), never the
+                    // consumed B layer-retirement pass (step 6).
+                    let expect_ime = matches!(step, 0 | 2 | 4 | 7) || (step == 5 && missing_anchor);
                     if expect_ime {
-                        let keyboard = actual_keyboard.expect("real keyboard paint");
-                        assert_eq!(keyboard.center().y < bounds.center().y, dock_top);
-                        let ime = out.platform_output.ime.expect("expected Wayland IME output when visible and focused");
-                        assert_eq!(ime.purpose, IMEPurpose::Normal);
-                        assert!(!ime.should_interrupt_composition);
+                        let keyboard = actual_keyboard.unwrap_or_else(|| panic!(
+                            "real keyboard paint {scenario}; actual IME={:?} editor={}",
+                            current_pass_ime.map(|ime| (ime.rect, ime.cursor_rect)), reply.editor.is_some()
+                        ));
+                        assert_eq!(keyboard.center().y < bounds.center().y, dock_top, "{scenario}");
+                        let ime = out.platform_output.ime.unwrap_or_else(|| panic!(
+                            "expected Wayland IME output when visible and focused {scenario}; keyboard={keyboard:?}"
+                        ));
+                        assert_eq!(ime.purpose, IMEPurpose::Normal, "{scenario}");
+                        assert!(!ime.should_interrupt_composition, "{scenario}");
                         assert!(ime.rect.is_finite() && ime.rect.is_positive(),
-                            "step={step} scale={scale} top={dock_top} detail={detail}");
+                            "{scenario}");
                         assert!(ime.cursor_rect.is_finite(),
-                            "step={step} scale={scale} top={dock_top} detail={detail}");
+                            "{scenario}");
                         assert!(bounds.contains_rect(ime.rect),
-                            "ime.rect={:?} outside bounds={:?} step={step} scale={scale} top={dock_top} detail={detail}",
+                            "ime.rect={:?} outside bounds={:?} {scenario}",
                             ime.rect, bounds);
                         assert!(ime.rect.contains_rect(ime.cursor_rect),
-                            "cursor_rect={:?} outside ime.rect={:?} step={step} scale={scale} top={dock_top} detail={detail}",
+                            "cursor_rect={:?} outside ime.rect={:?} {scenario}",
                             ime.cursor_rect, ime.rect);
                         assert!(!keyboard.intersect(ime.rect).is_positive(),
-                            "ime.rect={:?} overlaps keyboard={:?} step={step} scale={scale} top={dock_top} detail={detail}",
+                            "ime.rect={:?} overlaps keyboard={:?} {scenario}",
                             ime.rect, keyboard);
                         assert!(!keyboard.intersect(ime.cursor_rect).is_positive(),
-                            "cursor_rect={:?} overlaps keyboard={:?} step={step} scale={scale} top={dock_top} detail={detail}",
+                            "cursor_rect={:?} overlaps keyboard={:?} {scenario}",
                             ime.cursor_rect, keyboard);
                         if step == 4 {
-                            let cap = ctx.read_response(key_a).expect("a cap in the actual returned keyboard");
-                            assert!(cap.rect.is_positive() && keyboard.contains_rect(cap.rect),
-                                "a cap must be fully in the real keyboard scale={scale} top={dock_top} detail={detail}");
-                            assert!(ctx.read_response(stale_anchor).is_none(),
-                                "the deliberately absent anchor must not be a registered widget");
-                            painted_anchor = Some(cap.rect);
+                            let cap = same_pass_anchor.unwrap_or_else(|| panic!("a cap in the actual returned keyboard {scenario}"));
+                            assert!(cap.is_positive() && keyboard.contains_rect(cap),
+                                "a cap must be fully in the real keyboard {scenario}");
+                            assert!(!stale_anchor_registered,
+                                "the deliberately absent anchor must not be a registered widget {scenario}");
+                            painted_anchor = Some(cap);
+                            assert_eq!(reply.editor.as_ref().unwrap().keyboard.activity_cursor(
+                                reply.editor.as_ref().unwrap().target, draft), Some(cursor),
+                                "refocused field retains the original cursor before accent {scenario}");
                         }
                         if step == 5 && missing_anchor {
                             assert!(!reply.editor.as_ref().unwrap().keyboard.has_extended_popup(),
-                                "the absent cap must retire even though the current focused field remains valid");
+                                "the absent cap must retire even though the current focused field remains valid {scenario}");
                             break;
                         }
-                        if step == 6 {
-                            let ed = reply.editor.as_ref().expect("B on extended popup must keep editor open");
-                            assert!(!ed.keyboard.has_extended_popup());
+                        if step == 7 {
+                            let ed = reply.editor.as_ref().unwrap_or_else(|| panic!(
+                                "first neutral repaint must keep the editor open {scenario}"
+                            ));
+                            assert!(!ed.keyboard.has_extended_popup() && !ed.concealed && ed.blurred.is_none(),
+                                "actual visible editor restored on this one neutral frame {scenario}");
+                            assert_eq!(ed.keyboard.activity_cursor(ed.target, draft), Some(cursor),
+                                "neutral repaint must retain original cursor {scenario}");
                         }
                     } else {
                         assert!(out.platform_output.ime.is_none(),
-                            "IME must be cleared on step={step} scale={scale} top={dock_top} detail={detail}");
+                            "IME must be cleared {scenario}");
                         match step {
                             -1 => {
-                                assert!(actual_keyboard.is_none(), "sizing is not a keyboard paint");
-                                assert!(reply.editor.as_ref().unwrap().concealed);
-                                assert_eq!(reply.draft, draft, "cold input cannot edit an unpainted field");
+                                assert!(actual_keyboard.is_none(), "sizing is not a keyboard paint {scenario}");
+                                assert!(reply.editor.as_ref().unwrap().concealed, "{scenario}");
+                                assert_eq!(reply.draft, draft, "cold input cannot edit an unpainted field {scenario}");
                             }
-                            1 => assert!(reply.editor.as_ref().unwrap().concealed),
-                            3 => assert!(reply.editor.as_ref().unwrap().blurred.is_some()),
-                            5 => assert!(reply.editor.as_ref().unwrap().keyboard.has_extended_popup()),
-                            7 => {
-                                assert!(reply.editor.is_none());
-                                assert_eq!(bp.focus.current, Some(scope.with(("thread-action-card", "reply"))));
+                            1 => assert!(reply.editor.as_ref().unwrap().concealed, "{scenario}"),
+                            3 => assert!(reply.editor.as_ref().unwrap().blurred.is_some(), "{scenario}"),
+                            5 => {
+                                assert!(actual_keyboard.is_some(), "the actual covered keyboard must paint {scenario}");
+                                assert!(reply.editor.as_ref().unwrap().keyboard.has_extended_popup(),
+                                    "genuine accent owner must remain open {scenario}");
+                            }
+                            6 => {
+                                assert!(popup_was_open, "B must cancel a genuinely open accent {scenario}");
+                                assert!(actual_keyboard.is_none(),
+                                    "B cancels before draw_panel; no current keyboard receipt {scenario}");
+                                let ed = reply.editor.as_ref().unwrap_or_else(|| panic!(
+                                    "B on extended popup must keep editor open {scenario}"
+                                ));
+                                assert!(!ed.keyboard.has_extended_popup() && ed.concealed,
+                                    "accent retired; no field witness yet {scenario}");
+                                assert_eq!(ed.keyboard.activity_cursor(ed.target, draft), Some(cursor),
+                                    "B retirement must retain original cursor {scenario}");
+                            }
+                            8 => {
+                                assert!(actual_keyboard.is_none(), "second B must not lend a keyboard receipt {scenario}");
+                                assert!(reply.editor.is_none(), "second B closes the editor {scenario}");
+                                assert_eq!(bp.focus.current, Some(scope.with(("thread-action-card", "reply"))),
+                                    "return to actual reply control {scenario}");
                             }
                             _ => unreachable!(),
                         }
