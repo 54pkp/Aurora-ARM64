@@ -3158,9 +3158,20 @@ fn recover_list_focus(bp:&mut BigPicture,id:Id){
     bp.focus.moved=true;
     bp.preferred=Some(id);
 }
-fn reveal_list_bounds(bp:&mut BigPicture, f:&Frame, top:f32, bounds:Rect, clip:Rect){
-    let offset=(clip.top()-f.view.top()).max(0.0);
-    bp.scroller("page").reveal(bounds.top()-top-offset,bounds.bottom()-top-offset,clip.height(),12.0*f.s);
+fn reveal_list_bounds(bp: &mut BigPicture, f: &Frame, top: f32, bounds: Rect, clip: Rect) {
+    reveal_list_scroller(bp.scroller("page"), f.view.top(), f.s, top, bounds, clip);
+}
+
+fn reveal_list_scroller(
+    scroller: &mut super::super::focus::Scroller,
+    view_top: f32,
+    scale: f32,
+    top: f32,
+    bounds: Rect,
+    clip: Rect,
+) {
+    let offset = (clip.top() - view_top).max(0.0);
+    scroller.reveal(bounds.top() - top - offset, bounds.bottom() - top - offset, clip.height(), 12.0 * scale);
 }
 fn recover_reflowed_list_row(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, layout: ListGeometryWitness,
@@ -3219,6 +3230,40 @@ fn take_catalog_return(
     let page = settled_page?;
     *pending = None;
     (page == saved_page).then_some(anchor)
+}
+
+/// Reconcile focus against the currently accepted page, not the cached rows
+/// left on screen by a pending or failed refresh.
+fn reconcile_catalog_focus(
+    bp: &mut BigPicture,
+    scope: (WorkshopTab, SteamId, AppId),
+    ids: &[u64],
+    back: Id,
+    focus_pass: bool,
+) -> (bool, Option<u64>) {
+    let (tab, owner, app) = scope;
+    let (receipt, revision) = match tab {
+        WorkshopTab::Browse => (&bp.workshop.browse_receipt, bp.workshop.browse_revision),
+        WorkshopTab::Subscribed => (&bp.workshop.sub_receipt, bp.workshop.sub_revision),
+        WorkshopTab::History => return (false, None),
+    };
+    let settled_page = receipt.shown_page().filter(|_| !receipt.loading() && !receipt.failed());
+    let returned = take_catalog_return(
+        &mut bp.workshop.catalog_return, scope, settled_page, bp.focus.current, back, focus_pass,
+    );
+    // Visibility retirement can remove a preceding row without advancing the
+    // transport receipt. Recover on a live pass only.
+    let refreshed = settled_page.filter(|_| focus_pass).and_then(|page| {
+        bp.workshop.catalog_focus.filter(|saved| {
+            saved.needs_reveal(tab, page, owner, app, revision, ids, bp.focus.current)
+        })
+    });
+    let Some(anchor) = returned.or_else(|| refreshed.map(|saved| saved.anchor)) else {
+        return (false, None);
+    };
+    let row = catalog_return_target_with_fallback(anchor, bp.workshop.catalog_fallback_neighbor, ids);
+    recover_list_focus(bp, row.map_or(back, |id| catalog_row_id(owner, app, tab, id)));
+    (true, row)
 }
 
 fn catalog_return_target(anchor: ListAnchor, ids: &[u64]) -> Option<u64> {
@@ -4896,26 +4941,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 && !bp.pin_modal_open() && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
                 && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open() && !bp.is_lock_screen_active()
                 && bp.manage.launch.is_none() && bp.page()==Page::Workshop(owner,app,None);
-            let settled_page = shown_page.filter(|_| !loading);
-            let returned = take_catalog_return(
-                &mut bp.workshop.catalog_return, (tab, owner, app), settled_page,
-                bp.focus.current, back_id, focus_pass,
-            );
-            // Visibility retirement can remove a preceding row without
-            // advancing the transport receipt. Recover on a live pass only.
-            let refreshed = if focus_pass && settled_page.is_some() {
-                bp.workshop.catalog_focus.filter(|saved|
-                    saved.needs_reveal(tab,page_num,owner,app,revision,&ids,bp.focus.current))
-            } else {
-                None
-            };
-            let mut reveal=None;
-            let mut recovered=false;
-            if let Some(anchor)=returned.or_else(||refreshed.map(|a|a.anchor)) {
-                reveal=catalog_return_target_with_fallback(anchor,bp.workshop.catalog_fallback_neighbor,&ids);
-                recover_list_focus(bp,reveal.map_or(back_id,|id|catalog_row_id(owner,app,tab,id)));
-                recovered=true;
-            }
+            let (recovered, reveal) =
+                reconcile_catalog_focus(bp, (tab, owner, app), &ids, back_id, focus_pass);
             let list_active=active && !recovered && !filter_changed && !bp.focus.moved && !loading && shown_page.is_some()
                 && !ui.ctx().will_discard() && !bp.osk_open() && !bp.workshop.search_osk_open
                 && !bp.pin_modal_open() && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
@@ -9067,6 +9094,111 @@ mod tests {
         assert_eq!(bp.page(), list);
         assert_eq!(bp.focus.current, Some(catalog_row_id(41, 620, WorkshopTab::Subscribed, 20)));
         assert!(!bp.focus.by_pointer);
+    }
+
+    fn m42h_managed_subscriptions() -> BigPicture {
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(41);
+        bp.workshop.set_language("english");
+        bp.open(Page::GameManage(620), 1.0);
+        assert!(navigate_subscribed(&mut bp, 41, 620, management_row_id(41, 620), 2.0));
+        bp
+    }
+
+    fn m42h_results(request_id: u64, total: u64, ids: &[u64]) -> Event {
+        let items = ids.iter().map(|&id| {
+            let Event::WorkshopResults { mut items, .. } = search_test_result(request_id, id)
+                else { unreachable!() };
+            items.pop().unwrap()
+        }).collect();
+        Event::WorkshopResults { request_id, total, items }
+    }
+
+    fn m42h_reconcile(bp: &mut BigPicture, back: Id, live: bool) -> (bool, Option<u64>) {
+        let ids: Vec<_> = bp.workshop.sub_items.iter().map(|item| item.id).collect();
+        reconcile_catalog_focus(bp, (WorkshopTab::Subscribed, 41, 620), &ids, back, live)
+    }
+
+    #[test]
+    fn m42h_managed_return_waits_for_success_and_reveals_reordered_same_name_id() {
+        let mut bp = m42h_managed_subscriptions();
+        let tab = WorkshopTab::Subscribed;
+        let list = Page::Workshop(41, 620, None);
+        let back = Id::unique(("ws-back", 41u64, 620u32, None::<u64>));
+        let row = catalog_row_id(41, 620, tab, 74);
+        let twin = catalog_row_id(41, 620, tab, 75);
+        let initial = search_test_request(&mut bp.workshop, tab, true, false, 1, "");
+        bp.workshop.event(&m42h_results(initial, 3, &[80, 74, 75]));
+        let anchor = ListAnchor { owner: 41, app: 620, item: 74, neighbor: Some(75) };
+        bp.scroller("page").pos = 420.0;
+        bp.scroller("page").target = 440.0;
+        open_catalog_detail(&mut bp, tab, 1, anchor, 3.0);
+        let refresh = search_test_request(&mut bp.workshop, tab, true, true, 1, "");
+        workshop_toolbar_back(&mut bp, 41, 620, Some(74), 4.0);
+        assert_eq!(bp.page(), list);
+        assert_eq!(bp.focus.current, Some(row));
+        assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (420.0, 440.0));
+        assert_eq!(m42h_reconcile(&mut bp, back, true), (false, None));
+
+        bp.workshop.event(&Event::WorkshopQueryFailed { request_id: refresh, error: "offline fixture".into() });
+        assert_eq!(bp.workshop.sub_receipt.shown_page(), Some(1)); // Cache remains visible.
+        assert_eq!(m42h_reconcile(&mut bp, back, true), (false, None));
+        assert!(bp.workshop.catalog_return.is_some());
+
+        let retry = search_test_request(&mut bp.workshop, tab, true, true, 1, "");
+        bp.workshop.event(&m42h_results(refresh, 1, &[75])); // Superseded reply.
+        assert_eq!(m42h_reconcile(&mut bp, back, true), (false, None));
+        bp.workshop.event(&m42h_results(retry, 3, &[80, 75, 74]));
+        assert_eq!(bp.workshop.sub_items[1].title, bp.workshop.sub_items[2].title);
+        assert_ne!(row, twin);
+        assert_eq!(m42h_reconcile(&mut bp, back, false), (false, None)); // Covered/discarded.
+        assert!(bp.workshop.catalog_return.is_some());
+        assert_eq!(m42h_reconcile(&mut bp, back, true), (true, Some(74)));
+        assert_eq!(bp.focus.current, Some(row));
+        assert_eq!(bp.preferred, Some(row));
+        assert!(bp.focus.moved && !bp.focus.by_pointer);
+        let view = Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 240.0));
+        let clip = Rect::from_min_max(pos2(0.0, 40.0), pos2(600.0, 240.0));
+        let new_bounds = Rect::from_min_max(pos2(0.0, 300.0), pos2(600.0, 360.0));
+        reveal_list_scroller(bp.scroller("page"), view.top(), 1.0, -420.0, new_bounds, clip);
+        assert_eq!(bp.scroller("page").target, 552.0);
+        assert_eq!(m42h_reconcile(&mut bp, back, true), (false, None)); // One shot.
+    }
+
+    #[test]
+    fn m42h_managed_return_follows_unsubscribe_shrink_and_only_settles_real_empty_page() {
+        let mut bp = m42h_managed_subscriptions();
+        let tab = WorkshopTab::Subscribed;
+        let back = Id::unique(("ws-back", 41u64, 620u32, None::<u64>));
+        bp.workshop.sub_page = 2;
+        let initial = search_test_request(&mut bp.workshop, tab, true, false, 2, "");
+        bp.workshop.event(&m42h_results(initial, CATALOG_PAGE_SIZE + 2, &[74, 75]));
+        let anchor = ListAnchor { owner: 41, app: 620, item: 74, neighbor: Some(75) };
+        open_catalog_detail(&mut bp, tab, 2, anchor, 3.0);
+        let unsub = bp.workshop.fixture_attempt(620, 74, false);
+        workshop_toolbar_back(&mut bp, 41, 620, Some(74), 4.0);
+        bp.workshop.event(&Event::WorkshopMutationResult { ticket: unsub, result: Ok(()) });
+        assert_eq!(bp.workshop.sub_page, 2);
+        assert_eq!(m42h_reconcile(&mut bp, back, true), (false, None));
+
+        let obsolete = search_test_request(&mut bp.workshop, tab, true, false, 2, "");
+        bp.workshop.event(&m42h_results(obsolete, 2, &[]));
+        assert_eq!(bp.workshop.sub_page, 1);
+        assert_eq!(bp.workshop.sub_receipt.shown_page(), None);
+        assert_eq!(m42h_reconcile(&mut bp, back, true), (false, None));
+        assert!(matches!(bp.workshop.catalog_return, Some((WorkshopTab::Subscribed, 1, _))));
+        let surviving = search_test_request(&mut bp.workshop, tab, true, false, 1, "");
+        bp.workshop.event(&m42h_results(surviving, 2, &[81, 75]));
+        assert_eq!(m42h_reconcile(&mut bp, back, true), (true, Some(75)));
+        assert_eq!(bp.focus.current, Some(catalog_row_id(41, 620, tab, 75)));
+
+        open_catalog_detail(&mut bp, tab, 1, ListAnchor { item: 75, neighbor: Some(81), ..anchor }, 5.0);
+        let empty = search_test_request(&mut bp.workshop, tab, true, true, 1, "");
+        workshop_toolbar_back(&mut bp, 41, 620, Some(75), 6.0);
+        bp.workshop.event(&m42h_results(empty, 0, &[]));
+        assert_eq!(m42h_reconcile(&mut bp, back, true), (true, None));
+        assert_eq!(bp.focus.current, Some(back));
+        assert!(bp.workshop.catalog_return.is_none());
     }
 
     #[test]
