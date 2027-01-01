@@ -537,6 +537,75 @@ mod tests {
     }
 
     #[test]
+    fn m46v_reinvite_before_receipt_poll_does_not_relabel_either_decision() {
+        use FriendRequestDecision::{Accept, Ignore};
+        use FriendRequestStatus::{Confirmed, Rejected, Submitted};
+
+        let now = Instant::now();
+        let scope = scope(12, 0);
+        let touched = HashSet::from([8]);
+        let incoming = map(Relationship::RequestRecipient);
+        for (first_decision, second_decision) in [(Accept, Ignore), (Ignore, Accept)] {
+            for full_resolution in [false, true] {
+                let mut book = FriendRequestBook::default();
+                let first_witness = full(&mut book, Relationship::RequestRecipient, now);
+                let (first, first_receipt) = FriendRequestAction::new(first_witness, first_decision, now);
+                assert!(book.admit(&first, scope, &incoming, now));
+                first.submitted(true); // Same local send boundary used by the actor, no transport.
+                let first_relation = match first_decision {
+                    Accept => map(Relationship::Friend),
+                    Ignore => HashMap::new(),
+                    _ => unreachable!(),
+                };
+                let second_relation = match second_decision {
+                    Accept => map(Relationship::Friend),
+                    Ignore => HashMap::new(),
+                    _ => unreachable!(),
+                };
+
+                // Deliver the first authenticated relationship and its duplicate
+                // before anyone reads the shared command receipt.
+                for delay_ms in [1, 2] {
+                    let updated = book.observe(scope, full_resolution, &touched, &first_relation,
+                        now + Duration::from_millis(delay_ms)).unwrap();
+                    assert!(updated.witness(8).is_none());
+                }
+                let t = now + Duration::from_millis(3);
+                let current = book.observe(scope, false, &touched, &incoming, t)
+                    .unwrap().witness(8).unwrap();
+                assert_ne!(current, first_witness);
+                assert!(!book.admit(&first.clone(), scope, &incoming, t));
+                let (stale, stale_receipt) = FriendRequestAction::new(first_witness, first_decision, t);
+                assert!(!book.admit(&stale, scope, &incoming, t));
+                assert_eq!(stale_receipt.status(), Rejected);
+
+                let (second, second_receipt) = FriendRequestAction::new(current, second_decision, t);
+                assert!(book.admit(&second, scope, &incoming, t));
+                second.submitted(true);
+                let duplicate_witness = book.observe(scope, false, &touched, &incoming,
+                    now + Duration::from_millis(4)).unwrap().witness(8).unwrap();
+                let (repeat, repeat_receipt) = FriendRequestAction::new(duplicate_witness, second_decision, t);
+                assert!(!book.admit(&repeat, scope, &incoming, t));
+                assert_eq!(repeat_receipt.status(), Rejected);
+                assert_eq!(second_receipt.status(), Submitted);
+
+                // Resolve the second decision before polling the old one. Repeated
+                // verified frames cannot confirm twice or recreate either request.
+                for delay_ms in [5, 6] {
+                    let updated = book.observe(scope, !full_resolution, &touched, &second_relation,
+                        now + Duration::from_millis(delay_ms)).unwrap();
+                    assert!(updated.witness(8).is_none());
+                    assert!(!book.waiting());
+                    assert_eq!(first_receipt.status(), Confirmed);
+                    assert_eq!(first_receipt.decision(), first_decision);
+                    assert_eq!(second_receipt.status(), Confirmed);
+                    assert_eq!(second_receipt.decision(), second_decision);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn friend_request_decision_state_rejects_raw_cache_late_roster_and_same_owner_relogin() {
         use crate::{Event, Link, State};
         let now = Instant::now();

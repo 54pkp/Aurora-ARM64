@@ -1471,21 +1471,37 @@ fn finish_subscribed_catalog_result(
     incoming: &[WorkshopEntry],
     request_id: u64,
 ) -> bool {
-    // Every nonblank search page is sliced from a fresh, complete scan.
-    // A changed source order can move a matching ID across the boundary
-    // between two individually valid scans. Do not certify it on both pages.
     // Account, app, language and committed term changes reset this receipt.
     let Some(shown) = receipt.shown_page().filter(|shown| {
-        has_search && shown.abs_diff((*page).max(1)) == 1
+        shown.abs_diff((*page).max(1)) == 1
     }) else {
         return receipt.finish(request_id, true);
     };
-    if !incoming.iter().any(|row| shown_items.iter().any(|old| old.id == row.id)) {
+    let ambiguous = if has_search {
+        // Each search page is sliced from a fresh, complete scan. Changed
+        // source order can move an ID across an otherwise valid boundary.
+        incoming.iter().any(|row| shown_items.iter().any(|old| old.id == row.id))
+    } else if shown_items.len() == CATALOG_PAGE_SIZE as usize
+        && incoming.len() == CATALOG_PAGE_SIZE as usize
+    {
+        // Per-page native replies can carry the right offset and total but
+        // repeat the entire previous page. Only compare full distinct sets;
+        // legitimate partial overlap and proven empty tails remain valid.
+        let ids = |rows: &[WorkshopEntry]| {
+            rows.iter().filter_map(|row| (row.id != 0).then_some(row.id))
+                .collect::<BTreeSet<_>>()
+        };
+        let shown_ids = ids(shown_items);
+        shown_ids.len() == CATALOG_PAGE_SIZE as usize && shown_ids == ids(incoming)
+    } else {
+        false
+    };
+    if !ambiguous {
         return receipt.finish(request_id, true);
     }
 
     // A stale reply cannot fail or rewrite the current cursor. For the
-    // matched overlap, keep the last accepted page and let Refresh re-read
+    // matched ambiguous reply, keep the last accepted page and let Refresh re-read
     // that page in current source order before the user pages again.
     if receipt.finish(request_id, false) {
         *page = shown;
@@ -9640,6 +9656,57 @@ mod tests {
         assert!(h.browse_items.is_empty());
         assert!(h.sub_items.is_empty());
         assert!(h.submitted_search.is_empty());
+    }
+
+    #[test]
+    fn m46v_unsearched_subscribed_keeps_last_page_on_a_repeated_full_reply() {
+        let mut h = History::default();
+        h.bind(41);
+        h.set_language("english");
+        h.reset_catalog_for_app(620);
+        let tab = WorkshopTab::Subscribed;
+        h.active_tab = tab;
+        let first_ids = (1..=30).collect::<Vec<_>>();
+        let repeated = first_ids.iter().copied().rev().collect::<Vec<_>>();
+        let next_ids = (30..=59).collect::<Vec<_>>();
+        let reply = |request_id, total, ids: &[u64]| Event::WorkshopResults {
+            request_id,
+            total,
+            items: ids.iter().map(|&id| WorkshopEntry {
+                id, title: "Same title".into(), ..Default::default()
+            }).collect(),
+        };
+        let first = search_test_request(&mut h, tab, true, false, 1, "");
+        h.event(&reply(first, 60, &first_ids));
+        let anchor = ListAnchor { owner: 41, app: 620, item: 30, neighbor: Some(29) };
+        h.catalog_return = Some((tab, 1, anchor));
+
+        h.sub_page = 2;
+        let stale = search_test_request(&mut h, tab, true, true, 2, "");
+        h.event(&reply(stale, 90, &repeated));
+        assert!(h.sub_receipt.failed());
+        assert_eq!((h.sub_receipt.shown_page(), h.sub_page), (Some(1), 1));
+        assert_eq!((h.sub_revision, h.sub_total), (first, 60));
+        assert_eq!(h.sub_items.iter().map(|item| item.id).collect::<Vec<_>>(), first_ids);
+        assert_eq!(h.catalog_return, Some((tab, 1, anchor)));
+
+        let refresh = search_test_request(&mut h, tab, true, true, 1, "");
+        h.event(&reply(stale, 90, &repeated));
+        assert!(h.sub_receipt.loading());
+        h.event(&reply(refresh, 60, &first_ids));
+        assert_eq!(h.sub_revision, refresh);
+
+        h.sub_page = 2;
+        let next = search_test_request(&mut h, tab, true, true, 2, "");
+        h.event(&reply(next, 60, &next_ids));
+        assert_eq!((h.sub_receipt.shown_page(), h.sub_revision), (Some(2), next));
+        assert_eq!(h.sub_items.iter().map(|item| item.id).collect::<Vec<_>>(), next_ids);
+
+        h.sub_page = 1;
+        let back = search_test_request(&mut h, tab, true, true, 1, "");
+        h.event(&reply(back, 60, &first_ids));
+        assert_eq!((h.sub_receipt.shown_page(), h.sub_revision), (Some(1), back));
+        assert_eq!(h.sub_items.iter().map(|item| item.id).collect::<Vec<_>>(), first_ids);
     }
 
     #[test]

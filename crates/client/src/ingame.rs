@@ -2091,7 +2091,8 @@ mod tests {
         drop(owner);
         // The old UI handle is invalid even before the background task is scheduled.
         assert!(old.is_closed());
-        assert!(!old.send_encoded(vec![1]));
+        let open = ToGame::SetOpen(true).encode();
+        assert!(!old.send_encoded(open.clone()));
         tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
         assert!(matches!(old.from_game.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
         // A distinct token with a reused app id/pid is not closed with the old one.
@@ -2099,9 +2100,68 @@ mod tests {
         let next = Conn { app_id: app, pid: 73, size: (16, 16), from_game: std::sync::mpsc::channel().1,
             to_game: Outbound::new(), lifetime: next };
         assert!(!next.is_closed());
-        assert!(next.send_encoded(vec![2]));
+        assert!(next.send_encoded(open));
         drop(next_owner);
         assert!(next.is_closed());
+    }
+
+    #[tokio::test]
+    async fn retired_overlay_eof_preserves_a_pending_same_app_and_pid_successor() {
+        use std::future::{Future, poll_fn};
+        use std::pin::pin;
+        use std::task::Poll;
+        use tokio::io::AsyncWriteExt;
+
+        fn take_fixture(app: AppId, peer: &Arc<Outbound>) -> bool {
+            super::NEW.lock().unwrap().iter()
+                .any(|c| c.app_id == app && Arc::ptr_eq(&c.to_game, peer) && !c.is_closed())
+        }
+        let app = 4_000_046;
+        let pid = 73; // Deliberately identical in the two independent leases.
+        let hello = |token: &str| FromGame::Hello {
+            token: token.into(), pid, width: 16, height: 16,
+        }.encode();
+        let (old_owner, old_lease) = tokio::sync::watch::channel(());
+        let (mut old_client, old_server) = tokio::io::duplex(1024);
+        let mut old = pin!(serve(old_server, Arc::new(move |token| {
+            (token == "old-fixture").then(|| (app, old_lease.clone()))
+        })));
+        let old_hello = hello("old-fixture");
+        old_client.write_u32_le(old_hello.len() as u32).await.unwrap();
+        old_client.write_all(&old_hello).await.unwrap();
+        poll_fn(|cx| { assert!(old.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        let previous = take_for(app).pop().expect("old connection was admitted");
+        assert!(!previous.is_closed());
+
+        // Keep the old server future parked until the same title's successor
+        // is already queued. No timing, process or socket dependency.
+        drop(old_owner);
+        assert!(previous.is_closed());
+        let (next_owner, next_lease) = tokio::sync::watch::channel(());
+        let (mut next_client, next_server) = tokio::io::duplex(1024);
+        let mut next = pin!(serve(next_server, Arc::new(move |token| {
+            (token == "next-fixture").then(|| (app, next_lease.clone()))
+        })));
+        let next_hello = hello("next-fixture");
+        next_client.write_u32_le(next_hello.len() as u32).await.unwrap();
+        next_client.write_all(&next_hello).await.unwrap();
+        poll_fn(|cx| { assert!(next.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        let successor = super::NEW.lock().unwrap().iter()
+            .find(|c| c.app_id == app && c.pid == pid)
+            .map(|c| c.to_game.clone()).expect("successor queued before old cleanup");
+        assert!(!Arc::ptr_eq(&successor, &previous.to_game));
+        old.await;
+        assert!(take_fixture(app, &successor), "old EOF must not remove the live successor");
+        let live = take_for(app).pop().expect("successor still available");
+        assert!(!live.is_closed());
+        assert!(live.send_encoded(ToGame::SetOpen(true).encode()));
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(2), read_message(&mut next_client, MAX_FROM_GAME_BYTES)
+        ).await.unwrap().unwrap();
+        assert_eq!(ToGame::decode(&bytes).unwrap(), ToGame::SetOpen(true));
+        drop(next_owner);
+        next.await;
+        assert!(live.is_closed());
     }
 
     #[test]

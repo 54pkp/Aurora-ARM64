@@ -1423,6 +1423,152 @@ mod tests {
         }
     }
 
+    // Replay the actual progress decoder, observer, monitor, and settle
+    // path with a deterministic child boundary; never spawn a helper here.
+    struct ShaderFeedbackFixture {
+        stream: Option<&'static [u8]>,
+        readout: ReplayProgress,
+        child_ok: bool,
+        reap_ok: bool,
+        stops: usize,
+        reaps: usize,
+    }
+
+    impl ShaderFeedbackFixture {
+        fn new(stream: &'static [u8], child_ok: bool, reap_ok: bool) -> Self {
+            Self {
+                stream: Some(stream),
+                readout: ReplayProgress::default(),
+                child_ok,
+                reap_ok,
+                stops: 0,
+                reaps: 0,
+            }
+        }
+    }
+
+    impl Worker for ShaderFeedbackFixture {
+        fn progress(&mut self, event: &mut impl FnMut(CompileEvent)) {
+            let input = self.stream.take().expect("one live progress poll");
+            read_fossilize_progress(BufReader::with_capacity(3, input), |(done, total)| {
+                if let Some((done, total)) = self.readout.observe(done, total) {
+                    event(CompileEvent::Progress { done, total });
+                }
+            })
+            .unwrap();
+        }
+
+        fn poll(&mut self) -> io::Result<Option<bool>> {
+            Ok(self.stream.is_none().then_some(self.child_ok))
+        }
+
+        fn stop(&mut self) {
+            self.stops += 1;
+        }
+
+        fn reap(&mut self) -> io::Result<()> {
+            self.reaps += 1;
+            if self.reap_ok {
+                Ok(())
+            } else {
+                Err(io::Error::other("child exit not verified"))
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m46v_shader_cancel_while_draining_a_live_readout() {
+        use std::cell::Cell;
+        let bytes = b"Overall 2 / 8\rOverall 2 / 8\rOverall 1 / 8\rOverall 3 / 8\rOverall 8 / 8";
+        for reap_ok in [true, false] {
+            let mut worker = ShaderFeedbackFixture::new(bytes, true, reap_ok);
+            let cancelled = Cell::new(false);
+            let mut events = Vec::new();
+            let observed = monitor(&mut worker, || cancelled.get(), &mut |event| {
+                // User presses Skip after precisely the first visible sample.
+                if matches!(event, CompileEvent::Progress { .. }) {
+                    cancelled.set(true);
+                }
+                events.push(event);
+            })
+            .unwrap();
+            assert_eq!((worker.stops, worker.reaps), (1, 1));
+            assert_eq!(
+                events,
+                [
+                    CompileEvent::Progress { done: 2, total: 8 },
+                    CompileEvent::SkipRequested,
+                    CompileEvent::Reaping,
+                ]
+            );
+            let result = settle(
+                observed,
+                cancelled.get(),
+                &mut |_| panic!("duplicate skip notification"),
+                || panic!("cancelled or unconfirmed worker must not write a stamp"),
+            )
+            .unwrap();
+            assert_eq!(
+                result,
+                if reap_ok {
+                    CompileEnd::Cancelled
+                } else {
+                    CompileEnd::ReapFailed("child exit not verified".into())
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn w53_m46v_shader_empty_or_repeat_readout_retires_before_verification() {
+        let sample = CompileEvent::Progress { done: 2, total: 8 };
+        let empty = &b"\r\nOverall 0 / 0\rOffline diagnostic: no shader progress\n"[..];
+        let repeated = &b"Overall 2 / 8\rOverall 2 / 8\nOverall 1 / 8\rOverall 2 / 8"[..];
+        let offline_error = "fixture: inputs could not be read offline";
+        for (bytes, detail) in [(empty, None), (repeated, Some(sample))] {
+            for mode in 0..6 {
+                let mut worker = ShaderFeedbackFixture::new(bytes, mode != 0, true);
+                let mut events = Vec::new();
+                let observed = monitor(&mut worker, || false, &mut |e| events.push(e)).unwrap();
+                assert_eq!((worker.stops, worker.reaps), (0, 1));
+                assert_eq!(
+                    events,
+                    detail.into_iter().chain([CompileEvent::Reaping]).collect::<Vec<_>>()
+                );
+                let mut writes = 0;
+                let result = settle(observed, mode == 5, &mut |e| events.push(e), || {
+                    writes += 1;
+                    match mode {
+                        1 => Ok(()),
+                        2 => Err(inputs_changed()),
+                        3 => Err(io::Error::new(io::ErrorKind::PermissionDenied, offline_error)),
+                        4 => Err(write_error(io::Error::from(io::ErrorKind::StorageFull))),
+                        _ => panic!("failed or cancelled replay must not verify/persist"),
+                    }
+                });
+                let expected = match mode {
+                    0 => Ok(CompileEnd::Degraded),
+                    1 => Ok(CompileEnd::Compiled),
+                    2 => Ok(CompileEnd::InputsChanged),
+                    3 => Err(offline_error.to_string()),
+                    4 => Ok(CompileEnd::StorageFull),
+                    5 => Ok(CompileEnd::Cancelled),
+                    _ => unreachable!(),
+                };
+                assert_eq!(result, expected);
+                assert_eq!(writes, usize::from((1..=4).contains(&mode)));
+                assert_eq!(
+                    events.last(),
+                    Some(if mode == 5 {
+                        &CompileEvent::SkipRequested
+                    } else {
+                        &CompileEvent::Reaping
+                    })
+                );
+            }
+        }
+    }
+
     #[test]
     fn w39_shader_readout_is_exact_copy_and_current_worker() {
         use crate::{Event, LaunchOutcome, LaunchPhase, LaunchPreparationReceipt,

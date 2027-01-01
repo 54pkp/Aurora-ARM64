@@ -5527,8 +5527,12 @@ fn home_store_recommendations(
         if scope.is_none() {
             return HomeStoreRecommendations { unconfirmed: true, ..Default::default() };
         }
-        HomeStoreRecommendations { scope, cards, unconfirmed: unconfirmed || incomplete_window,
-            confirmed_empty: false }
+        let unconfirmed = unconfirmed || incomplete_window;
+        // An exhausted, successfully read current scope can be visibly empty
+        // even when the providers ranked only locally excluded games.
+        let confirmed_empty = tab == HomeTab::Recommended && cards.is_empty()
+            && !unconfirmed && cx.state.store_recs_failed(language) == 0;
+        HomeStoreRecommendations { scope, cards, unconfirmed, confirmed_empty }
     }).unwrap_or(HomeStoreRecommendations { unconfirmed: true, ..Default::default() })
 }
 
@@ -21635,7 +21639,9 @@ mod m30zp_screens_anchor_tests {
                         seed_recs_policy(app, &[]);
                         finish_recs(&mut app.state, &ranked, 0, &[HOME_MATURE, HOME_HIDDEN_TAG]);
                         let filtered = render(app, &mut bp, Some(queue), false, false);
-                        assert!(!filtered.has(empty) && !filtered.has(retry));
+                        assert!(filtered.contained(empty) && !filtered.has(partial) && !filtered.has(retry));
+                        assert!(bp.focus.exists(queue));
+                        assert!(queued().is_none());
                         assert!(!bp.focus.exists(recs_card_id(HOME_MATURE, false)));
                         assert!(!bp.focus.exists(recs_card_id(HOME_HIDDEN_TAG, false)));
                         let next_ranked = client::store_recs::StoreRecsTicket::new(OWNER, 12, lang_name);

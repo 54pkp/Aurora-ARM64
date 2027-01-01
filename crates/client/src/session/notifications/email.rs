@@ -812,6 +812,96 @@ pub(super) mod tests {
         gate
     }
 
+    #[tokio::test]
+    async fn m46v_email_failed_read_and_ambiguous_write_require_explicit_recovery() {
+        use prost::Message;
+        use std::sync::atomic::AtomicUsize;
+
+        let state = state();
+        let scope = Scope::new(7, 9, 2, true).unwrap();
+        let option = EmailOption::WishlistSales;
+        let failure = EmailOptionsError::WriteUnconfirmed;
+        let before = wire::fixture();
+        let desired = before.change(option, true).unwrap();
+        let mut bytes = desired.encode_to_vec();
+        bytes.extend_from_slice(&[0xa8, 1, 1]); // Independent self readback.
+        let applied = wire::decode(&bytes).unwrap();
+
+        for actually_applied in [false, true] {
+            let mut gate = Gate::default();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let open = |gate: &mut Gate, result: Result<wire::Readback, EmailOptionsError>| {
+                let (Intent::Watch(view), watch) = watch(&state).unwrap() else { unreachable!() };
+                let reads = reads.clone();
+                gate.submit_watch(PendingWatch {
+                    scope, view,
+                    read: Box::new(move |permit, view| Box::pin(async move {
+                        assert!(Flight::permit(&permit, &view, None));
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        result.map(|data| Observed { since: Instant::now(), data })
+                    })),
+                });
+                watch
+            };
+
+            let failed = open(&mut gate, Err(EmailOptionsError::ReadUnavailable));
+            assert!(matches!(failed.state(&state), EmailOptionsState::Loading));
+            let next = gate.next().await;
+            gate.complete(next, Some(scope));
+            assert!(matches!(failed.state(&state),
+                EmailOptionsState::Unavailable(EmailOptionsError::ReadUnavailable)));
+            assert!(gate.current.is_none() && gate.flight.is_none() && gate.pending_watch.is_none());
+            assert_eq!(reads.load(Ordering::Relaxed), 1);
+            drop(failed);
+
+            // Explicit read after the failed GET admits a new confirmation.
+            let watch = open(&mut gate, Ok(before.clone()));
+            assert!(matches!(watch.state(&state), EmailOptionsState::Loading));
+            let next = gate.next().await;
+            gate.complete(next, Some(scope));
+            let EmailOptionsState::Ready(prior) = watch.state(&state) else { panic!("fresh preference") };
+            assert_eq!(prior.opted_out(&state, option), Some(false));
+            let confirm = prior.confirm_change(&state, option, true).unwrap();
+            let (Intent::Set { confirmed, reply }, response) = set(confirm) else { unreachable!() };
+            let planned = match_preflight(&confirmed.snapshot.data, &before, confirmed.snapshot.observed,
+                Instant::now(), confirmed.option, confirmed.opted_out).unwrap();
+            assert!(applied.confirms(&planned) && !before.confirms(&planned));
+
+            // Replace only the I/O with an already-issued, unconfirmed result;
+            // continue through the production actor and receipt mailbox.
+            gate.current = None;
+            gate.view.as_ref().unwrap().publish(EmailOptionsState::Applying);
+            gate.flight = Some(Flight {
+                scope, job: Box::pin(std::future::ready(Err(failure))),
+                live: Arc::new(AtomicBool::new(true)), issued: Arc::new(AtomicBool::new(true)),
+                reply: Some(reply),
+            });
+            assert!(matches!(watch.state(&state), EmailOptionsState::Applying));
+            let next = gate.next().await;
+            gate.complete(next, Some(scope));
+            assert!(matches!(response.await, Ok(Err(error)) if error == failure));
+            assert!(matches!(watch.state(&state), EmailOptionsState::Unavailable(error) if error == failure));
+            assert!(prior.confirm_change(&state, option, true).is_none());
+            assert!(gate.current.is_none() && gate.flight.is_none() && gate.pending_watch.is_none());
+            assert_eq!(reads.load(Ordering::Relaxed), 2, "no automatic retry or implicit read");
+            drop(watch);
+
+            let recovered = open(&mut gate, Ok(if actually_applied { applied.clone() } else { before.clone() }));
+            assert!(matches!(recovered.state(&state), EmailOptionsState::Loading));
+            let next = gate.next().await;
+            gate.complete(next, Some(scope));
+            let EmailOptionsState::Ready(actual) = recovered.state(&state) else { panic!("explicit recovery") };
+            assert_eq!(actual.opted_out(&state, option), Some(actually_applied));
+            // A user can reconfirm the same intention only when it is still
+            // a change. Retry itself never creates that approval or a SET.
+            assert_eq!(actual.confirm_change(&state, option, true).is_some(), !actually_applied);
+            assert!(!gate.current_snapshot(&prior, scope, Instant::now()));
+            assert!(gate.flight.is_none() && gate.pending_watch.is_none());
+            assert_eq!(reads.load(Ordering::Relaxed), 3);
+        }
+    }
+
+
     #[test]
     fn w52_email_packet_rejects_wrong_sender_result_method_and_service() {
         use proto::CMsgProtoBufHeader;

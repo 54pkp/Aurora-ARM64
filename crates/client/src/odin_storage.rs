@@ -135,17 +135,15 @@ impl MoveTicket {
         incomplete: &[PathBuf],
         lookup: impl Fn(&Path) -> Result<LibraryId, StorageError>,
     ) -> MoveMountProofs {
+        // An incomplete scan under either name invalidates alias evidence.
         let proof = |id: &LibraryId| {
             roots.iter().any(|root| root == id.root())
-                && !incomplete.iter().any(|root| root == id.root())
+                && !incomplete.iter().any(|root| root == id.root() || root == id.canonical_root())
                 && library_matches_discovery(id, &lookup)
         };
         MoveMountProofs {
             source: self.source.library == self.selection.from.root() && proof(&self.selection.from),
-            // As in the existing dual-root scan gate, an incomplete
-            // canonical target also invalidates a requested target alias.
-            destination: !incomplete.iter().any(|root| root == self.selection.to.canonical_root())
-                && proof(&self.selection.to),
+            destination: proof(&self.selection.to),
         }
     }
 
@@ -624,6 +622,53 @@ mod move_stop_ticket_tests {
         assert_eq!(observe(&roots, &[], 11, Some(20)), MoveMountProofs { source: false, destination: true });
         assert_eq!(observe(&roots, &[from.into()], 10, Some(20)), MoveMountProofs { source: false, destination: true });
         assert!(ticket.matches_source(&source)); // The manifest is identical across these scans.
+    }
+
+    #[test]
+    fn move_mount_proof_rejects_incomplete_aliases_on_either_endpoint() {
+        // Absolute fixture paths on both hosts. No path here is probed.
+        let root = Path::new(if cfg!(windows) { "X:/" } else { "/" });
+        let card = root.join("run/media/fixture/Card");
+        let from = card.join("SourceAlias");
+        let canonical_from = card.join("Source");
+        let to = root.join("home/fixture/InternalAlias");
+        let canonical_to = root.join("home/fixture/Internal");
+        let id = |requested: &Path, canonical: &Path, mount_point: &Path, mount: u64| -> LibraryId {
+            serde_json::from_value(serde_json::json!({
+                "root": requested, "canonical": canonical, "boot": "fixture-boot",
+                "mount": mount, "unique_mount": mount, "mount_point": mount_point,
+                "device": mount, "root_inode": 1, "apps_inode": 2, "apps_device": mount
+            })).unwrap()
+        };
+        let source_volume = id(&from, &canonical_from, &card, 10);
+        let dest_volume = id(&to, &canonical_to, root, 20);
+        let source = model::InstalledGame {
+            app_id: 42, name: "Fixture".into(),
+            install_dir: from.join("steamapps/common/fixture"), library: from.clone(),
+            size_on_disk: 32, last_updated: Some(1), last_update_bytes: None,
+            last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        let selection = Selection::selected(source_volume.clone(), dest_volume.clone()).unwrap();
+        let ticket = MoveTicket::new(10, 3, 42, 9, selection, &source);
+        let roots = [from.clone(), canonical_from.clone(), to.clone(), canonical_to.clone()];
+        let observe = |incomplete: &[PathBuf], observed_source: Option<LibraryId>| {
+            ticket.observed_mounts_with(&roots, incomplete, |path| {
+                if path == from { observed_source.clone().ok_or(StorageError::Unavailable) }
+                else if path == to { Ok(dest_volume.clone()) }
+                else { Err(StorageError::Unavailable) }
+            })
+        };
+        let complete = MoveMountProofs { source: true, destination: true };
+        let source_unknown = MoveMountProofs { source: false, destination: true };
+        assert_eq!(observe(&[], Some(source_volume.clone())), complete);
+        assert_eq!(observe(&[from.clone()], Some(source_volume.clone())), source_unknown);
+        assert_eq!(observe(&[canonical_to.clone()], Some(source_volume.clone())),
+            MoveMountProofs { source: true, destination: false });
+        assert_eq!(observe(&[], None), source_unknown);
+        assert_eq!(observe(&[], Some(id(&from, &canonical_to, root, 20))), source_unknown);
+        assert_eq!(observe(&[], Some(id(&from, &canonical_from, &card, 11))), source_unknown);
+        assert_eq!(observe(&[canonical_from], Some(source_volume.clone())), source_unknown);
+        assert_eq!(observe(&[], Some(source_volume)), complete); // Later, complete coherent scan.
     }
 
     #[test]

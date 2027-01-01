@@ -78,6 +78,11 @@ impl<K: Clone + Eq + Hash, V, const LIMIT: usize> ReadCache<K, V, LIMIT> {
         Some(value)
     }
 
+    /// Inspect or maintain entry state without recording a cache hit.
+    pub(crate) fn get_mut_without_touch(&mut self, key: &K) -> Option<&mut V> {
+        self.entries.get_mut(key).map(|(value, _)| value)
+    }
+
     // Only a new key at capacity can evict. Below capacity the insertion
     // or entry lookup below is the only hash-table probe.
     fn make_room(&mut self, key: &K) {

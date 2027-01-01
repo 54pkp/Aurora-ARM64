@@ -459,7 +459,29 @@ pub fn render_message_text(
     if ui::steam_text::has_inline_media(&pieces) {
         let mut clicked = None;
         let inner = ui.scope(|ui| {
-            clicked = ui::steam_text::show_pieces(ui, t, &pieces, 14.0, text_color);
+            // The shared renderer reserves a rounded square: 2.6x for an
+            // emoticon/emoji-only row of up to three, 1.35x for mixed text.
+            // A vertical ScrollArea cannot expose pixels past its right edge.
+            use ui::steam_text::Piece;
+            let pictures = pieces.iter().filter(|piece| {
+                matches!(piece, Piece::Emoticon(..) | Piece::Emoji(..))
+            }).count();
+            let enlarged = (1..=3).contains(&pictures) && pieces.iter().all(|piece| {
+                match piece {
+                    Piece::Text(s, _) => s.trim().is_empty(),
+                    Piece::Emoticon(..) | Piece::Emoji(..) => true,
+                    _ => false,
+                }
+            });
+            let slot_scale = if enlarged { 2.6 } else { 1.35 };
+            let width = ui.available_width().floor().max(1.0);
+            let size = if (14.0_f32 * slot_scale).round() <= width {
+                14.0
+            } else {
+                // Leave one point for rounded fallback glyph/slot geometry.
+                (width - 1.0).max(1.0) / slot_scale
+            };
+            clicked = ui::steam_text::show_pieces(ui, t, &pieces, size, text_color);
         });
         if let Some(url) = clicked {
             if links::validate_http_url(&url).is_some() {
@@ -1536,6 +1558,59 @@ mod tests {
         });
         textures.finish(&mut out);
     }
+
+    #[test]
+    fn m46v_narrow_chat_scroll_keeps_inline_media_and_wrapped_text_inside() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let theme = Theme::default();
+        let url = format!("https://example.invalid/{}", "abcd".repeat(40));
+        let mixed = format!("first line\n:synthetic_smile: {url}\nlast line");
+        // Mimic a narrow chat column behind the direct/group avatar gutter.
+        // No loader is installed: all inline media enters its offline fallback.
+        for body_width in [24.0, 31.0, 48.0, 112.0, 16.0] {
+            for text in [":synthetic_smile:", "\u{1f3ae}\u{1f60a}", mixed.as_str()] {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(44.0 + body_width, 1600.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut bounds = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .show(ui, |ui| {
+                                egui::Frame::new().inner_margin(egui::Margin {
+                                    left: 44, ..egui::Margin::ZERO
+                                }).show(ui, |ui| {
+                                    let row = render_message_text(ui, &theme, text, &[], Color32::WHITE);
+                                    bounds = Some((row.rect, ui.clip_rect()));
+                                });
+                            });
+                    });
+                });
+                textures.finish(&mut out);
+                let (row, clip) = bounds.unwrap();
+                assert!(row.is_positive() && row.right() <= clip.right() + 0.5,
+                    "chat row overflow at {body_width} pt: row={row:?} clip={clip:?}");
+                if text == mixed {
+                    let painted = collect_shape_texts(&out.shapes);
+                    let first = painted.iter().find(|(s, _)| s == "first line").unwrap().1;
+                    let link = painted.iter().find(|(s, _)| s == &url).unwrap().1;
+                    let last = painted.iter().find(|(s, _)| s == "last line").unwrap().1;
+                    assert!(first.top() < link.top() && link.bottom() <= last.top());
+                    assert!(link.height() > first.height() && link.right() <= clip.right() + 0.5);
+                } else if body_width >= 72.0 || (body_width >= 48.0 && text.starts_with(':')) {
+                    assert!((row.height() - 36.0).abs() <= 0.5);
+                }
+            }
+        }
+    }
+
 
     #[test]
     fn compact_chat_preview_keeps_clipboard_and_invites_separate() {

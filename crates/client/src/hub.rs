@@ -751,9 +751,12 @@ impl NewsBook {
     }
     fn complete(&mut self, ticket: &NewsTicket, result: &Result<Vec<News>, NewsFailure>, now: std::time::Instant) {
         if ticket.scope != self.scope || !ticket.valid() { return; }
-        let Some(slot) = self.slots.get_mut(&ticket.key()) else { return; };
+        let key = ticket.key();
+        let Some(slot) = self.slots.get_mut_without_touch(&key) else { return; };
         slot.expire(now);
         if slot.pending.as_ref().is_none_or(|(sent,_)| sent != ticket) { return; }
+        // Only the currently pending, unexpired receipt may refresh recency.
+        let Some(slot) = self.slots.get_mut(&key) else { return; };
         slot.pending = None;
         slot.answer = Some(NewsAnswer::new(ticket.clone(), result.clone(), now));
     }
@@ -3805,6 +3808,98 @@ mod w17_scoped_news_tests {
         book.complete(&twenty, &Ok(vec![]), now); // terminal duplicate
         assert_eq!(book.read(&twenty.key(), NEWS_LIST, now).result.as_deref().unwrap().as_ref().unwrap().len(), 20);
         assert!(book.begin(11, 42, "english", NEWS_SUMMARY, false, now).is_none());
+    }
+
+
+    // Make the news slot oldest, then fill the real 128-entry book without
+    // reading it (a real read would refresh and conceal the eviction bug).
+    fn fill_news_book_after_first(book: &mut NewsBook, now: Instant) {
+        for app in 100..227 {
+            let ticket = book.begin(11, app, "english", NEWS_LIST, false, now).unwrap();
+            book.complete(&ticket, &Ok(vec![]), now);
+        }
+        assert_eq!(book.slots.len(), 128);
+    }
+
+    fn add_news_pressure(book: &mut NewsBook, now: Instant) {
+        let ticket = book.begin(11, 227, "english", NEWS_LIST, false, now).unwrap();
+        assert!(book.read(&ticket.key(), NEWS_LIST, now).wait.is_some());
+        assert_eq!(book.slots.len(), 128);
+    }
+
+    #[test]
+    fn retired_summary_and_duplicate_list_do_not_refresh_news_eviction_order() {
+        let now = Instant::now();
+        for duplicate_list in [false, true] {
+            let mut book = NewsBook::default();
+            let summary = book.begin(11, 42, "english", NEWS_SUMMARY, false, now).unwrap();
+            let list = book.begin(11, 42, "english", NEWS_LIST, false, now).unwrap();
+            book.complete(&list, &Ok(news_rows(NEWS_LIST)), now);
+            fill_news_book_after_first(&mut book, now);
+            let stale = if duplicate_list { &list } else { &summary };
+            book.complete(stale, &Ok(vec![]), now);
+            let kept = book.slots.iter().find(|(key, _)| **key == list.key()).unwrap().1;
+            assert_eq!(kept.answer.as_ref().unwrap().result.as_ref().as_ref().unwrap().len(), NEWS_LIST as usize);
+            add_news_pressure(&mut book, now);
+            assert!(!book.slots.contains_key(&list.key()), "stale receipt refreshed oldest slot");
+            assert!(book.slots.contains_key(&(11, 100, "english".into())));
+        }
+    }
+
+    #[test]
+    fn timed_out_matching_news_ticket_expires_without_refreshing_eviction_order() {
+        let now = Instant::now();
+        let mut book = NewsBook::default();
+        let summary = book.begin(11, 42, "english", NEWS_SUMMARY, false, now).unwrap();
+        fill_news_book_after_first(&mut book, now);
+        let expired = now + NEWS_TIMEOUT;
+        book.complete(&summary, &Ok(news_rows(NEWS_SUMMARY)), expired);
+        let stale = book.slots.iter().find(|(key, _)| **key == summary.key()).unwrap().1;
+        assert!(stale.pending.is_none());
+        assert!(stale.answer.as_ref().unwrap().result.is_err());
+        add_news_pressure(&mut book, expired);
+        assert!(!book.slots.contains_key(&summary.key()), "expired receipt refreshed oldest slot");
+        assert!(book.slots.contains_key(&(11, 100, "english".into())));
+    }
+
+    #[test]
+    fn accepted_news_list_receipt_refreshes_even_when_old_summary_does_not() {
+        let now = Instant::now();
+        let mut book = NewsBook::default();
+        let summary = book.begin(11, 42, "english", NEWS_SUMMARY, false, now).unwrap();
+        let list = book.begin(11, 42, "english", NEWS_LIST, false, now).unwrap();
+        fill_news_book_after_first(&mut book, now);
+        book.complete(&summary, &Ok(vec![]), now);
+        book.complete(&list, &Ok(news_rows(NEWS_LIST)), now);
+        add_news_pressure(&mut book, now);
+        assert!(!book.slots.contains_key(&(11, 100, "english".into())));
+        assert_eq!(book.read(&list.key(), NEWS_LIST, now).result.as_deref().unwrap().as_ref().unwrap().len(), NEWS_LIST as usize);
+    }
+
+    #[test]
+    fn previous_owner_and_scope_do_not_warm_occupied_news_key() {
+        let now = Instant::now();
+        let mut original = NewsBook::default();
+        let retired = original.begin(11, 42, "english", NEWS_LIST, false, now).unwrap();
+        for moved_scope in [false, true] {
+            let mut current = NewsBook::default();
+            let active = current.begin(12, 42, "english", NEWS_LIST, false, now).unwrap();
+            fill_news_book_after_first(&mut current, now);
+            let old = if moved_scope {
+                NewsTicket { owner: active.owner, ..retired.clone() }
+            } else {
+                // Keep the new scope and exact owner key but retain the old
+                // owner's attempt; key presence alone must not count as a hit.
+                NewsTicket { owner: active.owner, scope: active.scope, ..retired.clone() }
+            };
+            current.complete(&old, &Ok(vec![]), now);
+            let slot = current.slots.iter().find(|(key, _)| **key == active.key()).unwrap().1;
+            assert_eq!(slot.pending.as_ref().unwrap().0, active);
+            assert!(slot.answer.is_none());
+            add_news_pressure(&mut current, now);
+            assert!(!current.slots.contains_key(&active.key()), "prior owner/scope receipt warmed the current key");
+            assert!(current.slots.contains_key(&(11, 100, "english".into())));
+        }
     }
 
     #[test]

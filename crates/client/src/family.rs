@@ -162,11 +162,25 @@ impl FamilyLaunchSnapshot {
 /// a known borrowed or retired/ambiguous exact row must not turn Unknown
 /// into permission when an already queued launch reaches the actor/worker.
 fn known_family_play_block(state: &State, app_id: AppId) -> Option<&'static str> {
+    known_family_play_block_at(state, app_id, RunningReportStamp::now())
+}
+
+fn known_family_play_block_at(state: &State, app_id: AppId, now: RunningReportStamp) -> Option<&'static str> {
     let status = inspect(state, app_id);
-    match status.conflict() {
-        Some(LenderConflict::AllCopiesInUse { .. }) => return Some("All family copies in use"),
-        Some(LenderConflict::PreferredLenderBusy { .. }) => return Some("Preferred copy in use"),
-        None => {}
+    if let Some(conflict) = status.conflict() {
+        // A retained negative still blocks the worker after the display witness
+        // expires. It no longer says who is occupying a particular copy now.
+        let fresh = current_index(state).and_then(|index| app_running_report(state, index, app_id))
+            .is_some_and(|(_, witness)| witness.received.display_remaining(now).is_some());
+        return Some(match conflict {
+            _ if !fresh => "Game is unavailable",
+            LenderConflict::AllCopiesInUse { .. } => "All family copies in use",
+            LenderConflict::PreferredLenderBusy { lender, .. }
+                if status.is_owned_by_viewer() && *lender == state.steam_id => "Your copy is in use",
+            LenderConflict::PreferredLenderBusy { lender, .. }
+                if status.is_borrowed() && status.source == CopySource::Preferred(*lender) => "Preferred copy in use",
+            _ => "Game is unavailable",
+        });
     }
     let unresolved = matches!(&status.availability, Availability::Unknown)
         && match &status.ownership {
@@ -1697,7 +1711,7 @@ mod tests {
         assert!(copy_occupancy(&ui,42).is_none());
         assert!(FamilyRecheckOffer::current_availability(&ui,42).is_some());
         assert!(inspect(&ui,42).is_busy());
-        assert_eq!(known_family_play_block(&ui,42),Some("All family copies in use"));
+        assert_eq!(known_family_play_block(&ui,42),Some("Game is unavailable"));
         let prior=FamilyRecheckOffer::current_availability(&ui,42).unwrap();
         connect(&mut ui,7);
         assert!(!prior.matches(&ui),"retired connection can never reuse the old offer");
@@ -1975,7 +1989,7 @@ mod tests {
         assert_eq!(inspect(&ui, 612).conflict(), Some(&LenderConflict::PreferredLenderBusy {
             lender: 7, active_player: 8, free_copies: 1, total_copies: 2,
         }));
-        assert_eq!(actor.worker_block_reason(7, 11, 612), Some("Preferred copy in use"));
+        assert_eq!(actor.worker_block_reason(7, 11, 612), Some("Your copy is in use"));
         assert_eq!(inspect(&ui, 613).active_lender(), None);
         assert_eq!(actor.worker_block_reason(7, 11, 613), Some("Game is unavailable"));
         assert_eq!(actor.worker_block_reason(7, 11, 999), None);
@@ -2033,7 +2047,7 @@ mod tests {
         // old preference returns. Metadata does not waive the actual copy.
         state.apply(&report(own, 7));
         state.apply(&preference(own, 7));
-        assert_eq!(known_family_play_block(&state, own), Some("Preferred copy in use"));
+        assert_eq!(known_family_play_block(&state, own), Some("Your copy is in use"));
 
         assert_eq!(known_family_play_block(&state, borrowed), Some("Preferred copy in use"));
         state.apply(&preference(borrowed, 9));
@@ -2887,7 +2901,8 @@ mod tests {
         assert!(copy_occupancy_at(&state, app, RunningReportStamp { monotonic: midway.monotonic, ..expired }).is_none());
         assert!(copy_occupancy_at(&state, app, RunningReportStamp { wall: midway.wall, ..expired }).is_none());
         assert!(copy_occupancy_at(&state, app, start).is_none(), "clock rewind is not fresh evidence");
-        assert_eq!(known_family_play_block(&state, app), Some("Preferred copy in use"));
+        // The negative gate remains, but the expired report cannot name a current holder.
+        assert_eq!(known_family_play_block_at(&state, app, expired), Some("Game is unavailable"));
 
         // An omitted or cross-viewer reply cannot refresh this exact app.
         apply_running_report_at(&mut state, 7, 42, &[], expired);
@@ -3057,7 +3072,7 @@ mod tests {
         s.apply(&report(42, owned_app, vec![FamilyPlayingMember { member: 11, owner: 7 }]));
         assert!(matches!(inspect(&s, owned_app).conflict(),
             Some(LenderConflict::PreferredLenderBusy { lender: 7, active_player: 11, free_copies: 2, total_copies: 3 })));
-        assert_eq!(known_family_play_block(&s, owned_app), Some("Preferred copy in use"));
+        assert_eq!(known_family_play_block(&s, owned_app), Some("Your copy is in use"));
 
         s.apply(&report(42, owned_app, vec![FamilyPlayingMember { member: 11, owner: 0 }]));
         assert_eq!(inspect(&s, owned_app).availability, Availability::Unknown);
@@ -3345,5 +3360,60 @@ mod tests {
             steam_id: 7, family_id: 44, apps: vec![FamilyRunningApp { app_id: own_fenced, playing_members: vec![] }],
         });
         assert_eq!(actor.worker_block_reason(7, 19, own_fenced), None);
+    }
+    #[test]
+    fn w53_m46v_queued_owner_reason_tracks_the_required_copy_not_the_spare() {
+        let (me, group, epoch, app) = (7, 42, 33, 950);
+        let family = make_family(group, &[me, 8, 9, 10], vec![
+            SharedApp { app_id: app, owners: vec![me, 8], ..Default::default() },
+        ], vec![(app, 8)]);
+        let actor = FamilyLaunchSnapshot::connected(me, epoch);
+        actor.observe(&Event::Family { steam_id: me, result: Ok(family) });
+        let update = |members| Event::FamilyRunningApps { steam_id: me, family_id: group,
+            apps: vec![FamilyRunningApp { app_id: app, playing_members: members }] };
+        let own = FamilyPlayingMember { member: 9, owner: me };
+        let other = FamilyPlayingMember { member: 10, owner: 8 };
+        let assert_reason = |reason| {
+            assert_eq!(actor.block_reason(me, epoch, app), reason);
+            assert_eq!(actor.worker_block_reason(me, epoch, app), reason);
+        };
+        actor.observe(&update(vec![own, other]));
+        assert_reason(Some("All family copies in use"));
+        // The selected relative's copy is now spare; the personal copy is still required.
+        actor.observe(&update(vec![own]));
+        assert_reason(Some("Your copy is in use"));
+        actor.observe(&Event::FamilyRunningApps { steam_id: me, family_id: group, apps: vec![] });
+        assert_reason(Some("Your copy is in use")); // omission is not a release
+        actor.observe(&update(vec![other]));
+        assert_reason(None); // actual personal holder released; preference did not change
+        actor.observe(&update(vec![FamilyPlayingMember { member: 9, owner: 0 }]));
+        assert_reason(Some("Game is unavailable")); // anonymous holder cannot be assigned
+        actor.retire();
+        assert_eq!(actor.worker_block_reason(me, epoch, app), Some("Game is unavailable"));
+    }
+
+    #[test]
+    fn w53_m46v_stale_actor_copy_note_does_not_name_current_occupancy() {
+        let (me, group, epoch, app) = (7, 42, 33, 951);
+        let family = make_family(group, &[me, 8, 9, 10, 11], vec![
+            SharedApp { app_id: app, owners: vec![8, 9], ..Default::default() },
+        ], vec![(app, 8)]);
+        let actor = FamilyLaunchSnapshot::connected(me, epoch);
+        actor.observe(&Event::Family { steam_id: me, result: Ok(family) });
+        let first = FamilyPlayingMember { member: 10, owner: 8 };
+        let second = FamilyPlayingMember { member: 11, owner: 9 };
+        let now = RunningReportStamp::now();
+        let age = COPY_DISPLAY_AGE + Duration::from_secs(1);
+        let old = RunningReportStamp { monotonic: now.monotonic - age, wall: now.wall - age };
+        for (players, precise) in [(vec![first], "Preferred copy in use"),
+            (vec![first, second], "All family copies in use")] {
+            let row = FamilyRunningApp { app_id: app, playing_members: players };
+            apply_running_report_at(&mut actor.0.lock().unwrap().state, me, group,
+                std::slice::from_ref(&row), old);
+            assert_eq!(actor.block_reason(me, epoch, app), Some("Game is unavailable"));
+            assert_eq!(actor.worker_block_reason(me, epoch, app), Some("Game is unavailable"));
+            actor.observe(&Event::FamilyRunningApps { steam_id: me, family_id: group, apps: vec![row] });
+            assert_eq!(actor.worker_block_reason(me, epoch, app), Some(precise));
+        }
     }
 }
