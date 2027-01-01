@@ -349,6 +349,21 @@ fn article_route(owner: SteamId, app: AppId, gid: u64, login: u64, news_scope: u
     Id::new(("community-article-flow", owner, app, gid, login, news_scope, visit, viewport))
 }
 
+fn article_position_hold(
+    ctx: &egui::Context,
+    key: Id,
+    unavailable: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    ctx.data_mut(|data| {
+        if let Some(position) = unavailable {
+            return Some(*data.get_temp_mut_or_insert_with(key, || position));
+        }
+        let held = data.get_temp::<(f32, f32)>(key);
+        data.remove::<(f32, f32)>(key);
+        held
+    })
+}
+
 fn reader_action(
     ctx: &egui::Context, key: Id, scope: Id, id: Id, rect: Rect, visible: bool, hit: &Hit,
     moving: bool,
@@ -705,6 +720,16 @@ fn headline_rows_preferring(read:&client::hub::NewsRead,preferred:Option<u64>)->
         Some(Ok(rows)) if !read.region => items_preferring(rows,preferred).collect(),
         _ => Vec::new(),
     }
+}
+
+// The waiting/failure surface has no navigable headline. A gesture
+// aimed at Retry (or at reaching it by controller) is not a new row
+// choice and must not spend the previous opener's return receipt.
+fn headline_navigation_has_rows(read: &client::hub::NewsRead) -> bool {
+    !read.region && read.result.as_deref().is_some_and(|answer| match answer {
+        Ok(rows) => items(rows).next().is_some(),
+        Err(_) => false,
+    })
 }
 
 fn steam_row_colors(focused: bool) -> (Color32, Color32, Color32, Color32, Color32) {
@@ -1696,7 +1721,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(column));
         let route = article_route(owner, *app, *gid, login, news_scope,
             bp.page_focus_epoch, ui.ctx().viewport_id());
-        let pause_key = route.with("locale-read-position");
+        let pause_key = route.with("unavailable-read-position");
         let changing_language = opened_lang.as_ref() != language;
         let mut read = f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false);
         if changing_language && online && active
@@ -1769,9 +1794,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             // Status is pinned to the viewport; its short height must not
             // clamp a genuine position. Do not apply new gestures to hidden text.
             let scroll = bp.scroller("page");
-            if active && changing_language {
-                let held = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(pause_key,
-                    || (scroll.pos, scroll.target)));
+            if active
+                && let Some(held) = article_position_hold(
+                    ui.ctx(), pause_key, Some((scroll.pos, scroll.target)))
+            {
                 (scroll.pos, scroll.target) = held;
             }
             return f.view.height() + scroll.pos.max(scroll.target).max(0.0);
@@ -1781,11 +1807,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
         let article = localized.as_ref().unwrap_or(&view);
         if active {
-            if let Some(held) = ui.ctx().data_mut(|d| {
-                let held = d.get_temp::<(f32, f32)>(pause_key);
-                d.remove::<(f32, f32)>(pause_key);
-                held
-            }) {
+            if let Some(held) = article_position_hold(ui.ctx(), pause_key, None) {
                 let scroll = bp.scroller("page");
                 (scroll.pos, scroll.target) = held;
             }
@@ -1945,8 +1967,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     let prior=ui.ctx().data(|d|d.get_temp::<ReaderRowsPaint>(rows_key));
     let mut painted=ReaderRowsPaint::new(row_scope,ui.ctx().cumulative_frame_nr());
     let (pointer_down,held,release)=reader_pointer_edges(ui.ctx());
-    let abandon=active && (bp.focus.last_dir.is_some() || pointer_down.is_some()
-        || f.stick_scroll != 0.0 || ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO));
+    let abandon = active
+        && (bp.focus.last_dir.is_some() || pointer_down.is_some()
+            || f.stick_scroll != 0.0 || ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO))
+        && headline_read.as_ref().is_some_and(headline_navigation_has_rows);
     if let View::Headlines(app)=&view {
         session.retain_post_return(owner,*app,visit,bp.focus.current,abandon,active);
     } else if active {
@@ -2275,6 +2299,87 @@ mod tests {
         let row = Rect::from_min_size(pos2(10.0, 332.0), vec2(580.0, 62.0));
         assert_eq!(return_scroll(receipt.unwrap().1.unwrap(), row, view, 200.0), Some(350.0));
         assert_eq!((session.post_return, session.post_position), (None, None));
+    }
+
+    #[test]
+    fn w53_m42l_news_retry_keeps_the_exact_return_receipt_until_rows_arrive() {
+        use client::hub::{Cache, NewsFailure, Request, Response};
+
+        let (owner, app, gid, neighbor, visit) = (7, 42, 30, 31, 20);
+        let opener = post_row_id(owner, app, gid);
+        let mut cache = Cache::default();
+        let read = |cache: &Cache| cache.news_read(owner, app, "english", NEWS_LIST, false);
+        let mut session = NewsSession {
+            post_anchor: Some((owner, app, gid, Some(neighbor))),
+            ..Default::default()
+        };
+        session.remember_post_position(owner, app, gid, 82.0);
+        session.retain_post_return(owner, app, visit, Some(opener), false, true);
+        let saved = (session.post_return, session.post_position);
+        let Request::ScopedNews(first) =
+            cache.request_news(owner, app, "english", NEWS_LIST, false).unwrap()
+        else { panic!("expected initial scoped request") };
+        cache.apply(&Response::ScopedNews { ticket: first.clone(), result: Err(NewsFailure {
+            message: "synthetic retry".into(), retry_after: None, region: false,
+        }) });
+        let failed = read(&cache);
+        assert!(failed.can_retry());
+        let retry_focus = Id::new("retry-or-back");
+        // Pointer-down and controller movement use the same abandonment gate.
+        session.retain_post_return(owner, app, visit, Some(retry_focus),
+            headline_navigation_has_rows(&failed), true);
+        assert_eq!((session.post_return, session.post_position), saved);
+
+        let Request::ScopedNews(retry) =
+            cache.request_news(owner, app, "english", NEWS_LIST, true).unwrap()
+        else { panic!("expected retry of the scoped request") };
+        let news = |id: u64| News { id: id.to_string(), ..Default::default() };
+        cache.apply(&Response::ScopedNews {
+            ticket: first,
+            result: Ok(vec![news(neighbor)]),
+        });
+        let pending = read(&cache);
+        assert!(pending.wait.is_some());
+        assert!(!headline_navigation_has_rows(&pending));
+        let viewport = Rect::from_min_size(pos2(0.0, 100.0), vec2(560.0, 320.0));
+        assert_eq!(session.take_visible_return(owner, app, visit, &[], true, viewport), None);
+        assert_eq!((session.post_return, session.post_position), saved);
+
+        cache.apply(&Response::ScopedNews {
+            ticket: retry,
+            result: Ok(vec![news(neighbor), news(gid)]),
+        });
+        let ready = read(&cache);
+        assert!(headline_navigation_has_rows(&ready));
+        let gids = headline_rows(&ready).iter().map(|&(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(gids, [neighbor, gid]);
+        assert_eq!(session.take_visible_return(owner, app, visit, &gids, false, viewport),
+            Some((opener, Some(82.0))));
+        assert_eq!(session.take_visible_return(owner, app, visit, &gids, false, viewport), None);
+
+        // A real navigation over the recovered list still abandons the receipt.
+        session.remember_post_position(owner, app, gid, 82.0);
+        session.retain_post_return(owner, app, visit + 1, Some(opener), false, true);
+        session.retain_post_return(owner, app, visit + 1, Some(opener),
+            headline_navigation_has_rows(&ready), true);
+        assert_eq!((session.post_return, session.post_position), (None, None));
+    }
+
+    #[test]
+    fn w53_m42l_news_unavailable_reader_freezes_and_releases_only_its_route() {
+        let ctx = egui::Context::default();
+        let viewport = egui::ViewportId::ROOT;
+        let key = |owner, gid, visit| article_route(owner, 42, gid, 3, 4, visit, viewport)
+            .with("unavailable-read-position");
+        let original = key(7, 30, 20);
+        assert_eq!(article_position_hold(&ctx, original, Some((82.0, 96.0))), Some((82.0, 96.0)));
+        // Gestures on unavailable status, e.g. while retrying, cannot move text.
+        assert_eq!(article_position_hold(&ctx, original, Some((0.0, 210.0))), Some((82.0, 96.0)));
+        for other in [key(7, 31, 20), key(7, 30, 21), key(8, 30, 20)] {
+            assert_eq!(article_position_hold(&ctx, other, None), None);
+        }
+        assert_eq!(article_position_hold(&ctx, original, None), Some((82.0, 96.0)));
+        assert_eq!(article_position_hold(&ctx, original, None), None);
     }
 
     #[test]
