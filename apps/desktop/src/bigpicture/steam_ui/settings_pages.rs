@@ -13269,6 +13269,132 @@ mod columns {
         println!("{DONE}");
     }
 
+    #[test]
+    fn m42m_settings_row_pass_keyboard_tick_aperture_blocks_old_edges() {
+        use egui::{Event,Modifiers,PointerButton,TouchDeviceId,TouchId,TouchPhase};
+        use dropdowns::{WideSlider,WideSliderKind};
+        use dropdowns::keyboard_rails::{self,Kind};
+        m29zi_isolated_settings_fixture("m42m-keyboard-tick-aperture",||{
+            for (scale,lang,label,note) in [
+                (1.0,i18n::Lang::English,"Long keyboard control label","Long translated keyboard description. ".repeat(7)),
+                (1.42,i18n::Lang::SimplifiedChinese,"键盘控制设置的长标签","长说明文本需要完整换行。".repeat(12)),
+                (1.5,i18n::Lang::English,"Long keyboard trackpad sensitivity label","Long keyboard setting explanation. ".repeat(8)),
+            ] {
+                let ctx=egui::Context::default();
+                ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let cc=eframe::CreationContext::_new_kittest(ctx.clone());
+                let mut app=crate::app::SteamApp::new(&cc,None);
+                assert!(app.demo);
+                i18n::set_language(lang);
+                app.prefs.bigpicture_instant_menus=true;
+                let mut textures=crate::test_textures::FrameTextures::default();
+                let screen=Rect::from_min_size(pos2(0.,0.),vec2(1100.,1000.));
+                let rows_top=60.;
+                let x=70.;
+                let width=310.*scale;
+                let control_scale=steam_settings_control_scale(scale,true);
+                let normal=Rect::from_min_max(pos2(x,rows_top),pos2(x+width,screen.bottom()-40.));
+                let mut now=1.;
+                for kind in Kind::ALL {
+                    let mut bp=BigPicture::default();
+                    bp.open_settings_at(KEYBOARD,now);
+                    apply_live_skin_with_path(&ctx,&mut bp.settings,ActiveSkin::SteamGameMode,None);
+                    bp.sync_skin_with_ctx(&ctx);
+                    let id=Id::unique(("bp-set-row",KEYBOARD,kind.key()));
+                    let middle=kind.steps()[kind.steps().len()/2];
+                    let fraction=kind.fraction(middle);
+                    let slider=WideSlider{kind:WideSliderKind::Keyboard(kind),steps:kind.steps().len(),enabled:true};
+                    bp.focus.current=Some(id);
+                    let mut frame=|area:Rect,dir:Option<Dir>,confirm:bool,pending:Option<i32>,events:Vec<Event>,covered:bool|{
+                        now+=1./60.;
+                        bp.settings.pending_step=pending.map(|step|(id,step));
+                        let mut result=None;
+                        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,time:Some(now),
+                            events,..Default::default()},|ui|{
+                            let mut actions=Vec::new();
+                            let mut f=Frame{app:&mut app,actions:&mut actions,t:ui::Theme::default(),s:scale,view:screen,
+                                pad:24.,now,x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.};
+                            bp.focus.begin(ui,None,confirm);
+                            let pass=SettingsRowPass{area,rows_top,x,width,header_scrolls:false,reduced_motion:true,
+                                steam_skin:true,steam_launcher:true,launcher_page_scale:Some(scale),reference:None,
+                                gap_style:None,gap_group:None,gap2:false,gap2_system:false,gap7_screen:false,
+                                gap8_downloads:false,gap1b_cards:false,gap19_security:false,download_unit:None,
+                                controller_inventory:false,visible_controller_cards:0,gap18_inventory:false,
+                                gap18_advanced:false,security_grouped:false,security_more_open:false,security_more_id:Id::NULL,
+                                skin_overlay:covered,dir};
+                            let body=dropdowns::W21BodyInput{native:true,active:!covered,scrolling:false,direction:dir,
+                                clip:area.intersect(ui.clip_rect()),reveal:std::cell::Cell::new(None)};
+                            let row=Row::Choice{key:kind.key().into(),label:label.into(),note:note.clone(),value:kind.value(middle),
+                                at_start:false,at_end:false,slider_fraction:fraction,wide_slider:Some(slider),
+                                step:dropdowns::StepAct{menu:None,run:Box::new(|_,_,_,_|panic!("synthetic keyboard action must never dispatch"))}};
+                            let painted=pass.render(&mut bp,ui,&mut f,vec![row],&body);
+                            let actual_row=painted.rendered_rows.iter().find(|(target,_,_)|*target==id)
+                                .map(|&(_,a,b)|Rect::from_min_max(pos2(x,rows_top+a),pos2(x+width,rows_top+b)));
+                            let (delta,pick)=match painted.picked_step {
+                                Some((_,ChoiceChange::Step(n)))=>(Some(n),None),
+                                Some((_,ChoiceChange::Pick(n)))=>(None,Some(n)),
+                                None=>(None,None),
+                            };
+                            let footer=keyboard_rails::read(ui.ctx(),id,bp.page_focus_epoch,bp.page_since.to_bits());
+                            result=Some((actual_row,delta,pick,body.reveal.get(),footer,
+                                painted.picked.is_some(),!f.actions.is_empty()));
+                            bp.settings.pending_step=None;
+                            let rail=nav_id(KEYBOARD);
+                            bp.focus.end(&[rail],rail);
+                        });
+                        textures.finish(&mut out);
+                        let (row,delta,pick,reveal,footer,other,external)=result.expect("real row pass");
+                        assert!(!other&&!external,"no actual setting operation or other action");
+                        (row.expect("real registered native keyboard row"),delta,pick,reveal,footer)
+                    };
+                    let (row,delta,pick,_,footer)=frame(normal,None,false,None,vec![],false);
+                    assert_eq!((delta,pick),(None,None));
+                    let g=keyboard_rails::geometry(row,control_scale).expect("same actual shown geometry");
+                    let partial=Rect::from_min_max(pos2(x,g.field.top()-11.*control_scale),
+                        pos2(x+width,g.field.bottom()+10.25*control_scale));
+                    let full=Rect::from_min_max(partial.min,pos2(x+width,g.control.bottom()+1.*control_scale));
+                    assert!(full.height()<row.height());
+                    assert!(partial.contains_rect(g.field.expand2(vec2(0.,10.*control_scale))));
+                    assert!(!partial.contains_rect(g.control)&&full.contains_rect(g.control));
+                    let check=frame(partial,Some(Dir::Right),false,Some(1),vec![],false);
+                    assert_eq!((check.0,check.1,check.2,check.3),(row,None,None,Some((id,g.control))));
+                    assert_eq!(check.4,Some((false,false)));
+                    let confirm=frame(partial,None,true,None,vec![],false);
+                    assert_eq!((confirm.1,confirm.2,confirm.3),(None,None,Some((id,g.control))));
+                    let rail=primitives::compute_sp_slider_geometry(g.field,fraction.unwrap(),control_scale);
+                    let right=pos2(rail.track.right(),g.field.center().y);
+                    let edge=|p,n,down|{
+                        let t=Event::Touch{device_id:TouchDeviceId(8),id:TouchId(n),phase:if down{TouchPhase::Start}else{TouchPhase::End},pos:p,force:None};
+                        let b=Event::PointerButton{pos:p,pressed:down,button:PointerButton::Primary,modifiers:Modifiers::NONE};
+                        if down{vec![t,Event::PointerMoved(p),b]}else{vec![t,b,Event::PointerGone]}
+                    };
+                    for events in [vec![Event::PointerMoved(right)],edge(right,1,true),edge(right,1,false)] {
+                        assert_eq!(frame(partial,None,false,None,events,false).2,None);
+                    }
+                    assert_eq!(frame(full,None,false,None,vec![Event::PointerMoved(right)],false).4,Some((true,true)));
+                    assert_eq!(frame(full,None,false,None,edge(right,2,true),false).2,None);
+                    assert_eq!(frame(partial,None,false,None,vec![],false).2,None);
+                    assert_eq!(frame(full,None,false,None,edge(right,2,false),false).2,None);
+                    for (dir,n) in [(Dir::Left,-1),(Dir::Right,1)] {
+                        let step=frame(full,Some(dir),false,Some(n),vec![],false);
+                        assert_eq!((step.1,step.2),(Some(n),None));
+                        assert_eq!(step.4,Some((false,false)),"actual footer retires during pending edit");
+                    }
+                    for (p,index,n) in [(pos2(rail.track.left(),g.field.center().y),0,3),(right,slider.steps-1,4)] {
+                        assert_eq!(frame(full,None,false,None,vec![Event::PointerMoved(p)],false).2,None);
+                        assert_eq!(frame(full,None,false,None,edge(p,n,true),false).2,None);
+                        assert_eq!(frame(full,None,false,None,edge(p,n,false),false).2,Some(index));
+                        assert_eq!(frame(full,None,false,None,vec![],false).2,None);
+                    }
+                    let covered=frame(full,Some(Dir::Right),false,Some(1),vec![],true);
+                    assert_eq!((covered.1,covered.2),(None,None));
+                    let _=footer; // initial focus frame can be settling; all settled assertions above are exact
+                }
+            }
+        });
+    }
+
     #[cfg(test)]
     type FixtureViewMode = crate::bigpicture::system::display_ergonomics::ViewScalePreference;
 
