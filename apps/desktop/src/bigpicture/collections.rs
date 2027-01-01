@@ -3510,7 +3510,7 @@ pub(crate) fn resolve_collection_set(owner: SteamId, members: &BTreeSet<Member>,
 /// cannot re-evaluate. Sort controls the presentation, never membership.
 pub(crate) fn dynamic_rule(filter: &LibraryFilterState) -> Result<local::FacetRule,Error> {
     if filter.ready_only
-        || filter.genre_tag.as_deref().is_some_and(|tag| !tag.trim().is_empty())
+        || !filter.genre_tags.is_empty()
         || filter.extra.played.is_some() { return Err(Error::Stale); }
     let install = match filter.install_scope {
         LibraryInstallScope::All => BTreeSet::new(),
@@ -5374,7 +5374,7 @@ mod tests {
         // selection. Neither silently becomes a match-everything rule.
         let mut empty=LibraryFilterState::default();
         empty.extra.language=Some("   ".into());
-        empty.genre_tag=Some(" ".into());
+        empty.genre_tags=" ".into();
         assert!(dynamic_rule(&empty).is_err());
         empty.extra.categories=vec![2,3];
         let all=dynamic_rule(&empty).unwrap();
@@ -6356,7 +6356,7 @@ mod tests {
             active_tab: bp.steam_library_tab, counts: Default::default(), sort_mode: LibrarySortMode::Title,
             explicit_search_sort: None, active_filter_count: 0, search_open: false, search_query: String::new(),
             deck_filter: Default::default(), steamos_filter: SteamOsFilter::All, controller_full_only: false,
-            install_scope: LibraryInstallScope::All, selected_tag: None, gap16_facets: Default::default(),
+            install_scope: LibraryInstallScope::All, selected_tags: Default::default(), gap16_facets: Default::default(),
             gap16_languages: vec![], available_tags: vec![], drilled_collection: None, typed_members: Default::default(),
             games: vec![], collections: cards.clone(), shortcuts: vec![], can_manage_local_collections: true,
             remote_play_notice: None, loading_library: false, offline_library_empty: false,

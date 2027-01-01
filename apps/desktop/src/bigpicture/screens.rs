@@ -10439,10 +10439,10 @@ fn hash_steam_filter(filter: &library_search::LibraryFilterState, h: &mut impl s
     use std::hash::Hash;
     // Exhaustive destructuring makes new facets a compile error, not a stale hit.
     let library_search::LibraryFilterState { extra, deck_verified_only, deck_playable_or_verified,
-        steamos, controller_full, ready_only, install_scope, genre_tag, sort_mode } = filter;
+        steamos, controller_full, ready_only, install_scope, genre_tags, sort_mode } = filter;
     let library_search::Gap16Facets { categories, language, played } = extra;
     (categories, language, played, deck_verified_only, deck_playable_or_verified, steamos, controller_full, ready_only,
-        std::mem::discriminant(install_scope), genre_tag, std::mem::discriminant(sort_mode)).hash(h);
+        std::mem::discriminant(install_scope), genre_tags, std::mem::discriminant(sort_mode)).hash(h);
 }
 
 #[cfg(test)]
@@ -11248,16 +11248,20 @@ fn count_steam_library_genres(
     }
 }
 
-fn ranked_steam_library_genres(
+fn ranked_steam_library_genres<'a>(
     counts: std::collections::HashMap<&'static str, usize>,
-    selected: Option<&str>,
+    selected: impl IntoIterator<Item = &'a str>,
 ) -> Vec<String> {
     let mut ranked: Vec<_> = counts.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     let mut tags: Vec<_> = ranked.into_iter().take(16).map(|(label, _)| label.to_owned()).collect();
     // An applied filter stays removable even when the user changes scope
     // and the new member list has no matching games.
-    super::steam_ui::library::retain_selected_facet(&mut tags, selected);
+    for label in selected {
+        if !label.trim().is_empty() && !tags.iter().any(|v| super::search_rank::cmp_normalized(v, label).is_eq()) {
+            tags.push(label.to_owned());
+        }
+    }
     tags
 }
 
@@ -11914,7 +11918,7 @@ fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &
     }
     let games: Vec<LibraryCapsuleItem> = raw_games.into_iter().map(|r| r.item).collect();
 
-    let available_tags = ranked_steam_library_genres(genre_counts, steam_filter.genre_tag.as_deref());
+    let available_tags = ranked_steam_library_genres(genre_counts, steam_filter.genre_tags.iter());
     let mut available_languages: Vec<String> = languages.into_iter().map(str::to_owned).collect();
     super::steam_ui::library::retain_selected_facet(&mut available_languages, steam_filter.extra.language.as_deref());
 
@@ -11949,7 +11953,7 @@ fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &
         steamos_filter: steam_filter.steamos,
         controller_full_only: steam_filter.controller_full,
         install_scope: steam_filter.install_scope,
-        selected_tag: steam_filter.genre_tag,
+        selected_tags: steam_filter.genre_tags,
         gap16_facets: steam_filter.extra,
         gap16_languages: available_languages,
         available_tags,
@@ -12132,12 +12136,12 @@ mod dynamic_filter_editor {
         // Exhaustive intentionally: a future facet must be mapped or rejected,
         // not silently omitted when the user saves their current filter.
         let FilterDraft { ready_only, deck_filter, steamos_filter, controller_full_only,
-            install_scope, selected_tag, gap16_facets } = d;
+            install_scope, selected_tags, gap16_facets } = d;
         library_search::LibraryFilterState {
             extra: gap16_facets, deck_verified_only: deck_filter == DeckFilter::Verified,
             deck_playable_or_verified: deck_filter == DeckFilter::PlayableOrVerified,
             steamos: steamos_filter, controller_full: controller_full_only, ready_only,
-            install_scope, genre_tag: selected_tag, sort_mode: Default::default(),
+            install_scope, genre_tags: selected_tags, sort_mode: Default::default(),
         }
     }
 
@@ -12429,9 +12433,15 @@ mod dynamic_filter_editor {
             unsupported.ready_only=true;
             assert!(groups::dynamic_rule(&unsupported).is_err());
             unsupported.ready_only=false;
-            unsupported.genre_tag=Some("Action".into());
+            unsupported.genre_tags="Action".into();
             assert!(groups::dynamic_rule(&unsupported).is_err());
-            unsupported.genre_tag=None;
+            unsupported.genre_tags.toggle(Some("RPG".into()));
+            assert!(groups::dynamic_rule(&unsupported).is_err());
+            unsupported.genre_tags.toggle(Some(" ＡＣＴＩＯＮ ".into()));
+            assert_eq!(unsupported.genre_tags.len(),1);
+            assert!(groups::dynamic_rule(&unsupported).is_err(), "one remaining tag is still unsupported");
+            unsupported.genre_tags.toggle(None);
+            assert!(groups::dynamic_rule(&unsupported).is_ok());
             unsupported.extra.played=Some(true);
             assert!(groups::dynamic_rule(&unsupported).is_err());
             unsupported.extra.played=None;
@@ -12824,7 +12834,7 @@ pub(crate) fn apply_library_action(
             dirty_view = true;
         }
         LibraryAction::ToggleTag(tag) => {
-            view.steam_filter.genre_tag = tag;
+            view.steam_filter.genre_tags.toggle(tag);
             dirty_view = true;
         }
         LibraryAction::ApplyFilters(draft) => {
@@ -12836,7 +12846,7 @@ pub(crate) fn apply_library_action(
             view.steam_filter.controller_full = draft.controller_full_only;
             view.steam_filter.ready_only=draft.ready_only;
             view.steam_filter.install_scope = draft.install_scope;
-            view.steam_filter.genre_tag = draft.selected_tag;
+            view.steam_filter.genre_tags = draft.selected_tags;
             view.steam_filter.extra = draft.gap16_facets;
             dirty_view = true;
         }
@@ -43198,7 +43208,7 @@ mod steam_skin_screens_tests {
             controller_full: true,
             ready_only:false,
             install_scope: LibraryInstallScope::InstalledLocal,
-            genre_tag: None,
+            genre_tags: Default::default(),
             sort_mode: library_search::LibrarySortMode::ReleaseDate,
         };
         assert!(matches_steam_library_filter(&multi, false, Some(&verified), true, false));
