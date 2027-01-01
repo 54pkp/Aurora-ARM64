@@ -178,6 +178,7 @@ pub(crate) enum QuickSettingsSectionIntent {
     ToggleWifi(bool),
     ToggleBluetooth(bool),
     OpenBluetoothSettings(BluetoothSettingsEntry),
+    OpenInGamePadOrder(u64),
     ToggleNightMode,
     ToggleAdaptiveBrightness,
     ToggleAutoScaleUi,
@@ -521,6 +522,8 @@ pub(crate) struct QuickSettingsAvailability<'a> {
     // The host must separately prove the live, permitted Settings route;
     // a fixture or generic radio projection alone is not route authority.
     pub bluetooth_navigation_available: bool,
+    /// Opaque generation of the observed game, drawer visit and controller roster.
+    pub pad_order_token: Option<u64>,
     /// Actual host permits opening the existing Audio Settings visit; not gain permission.
     pub audio_navigation_available: bool,
     pub brightness_disabled: Option<&'static str>,
@@ -1158,14 +1161,111 @@ fn new_level_motion(events: &[egui::Event], contact: QamContact, previous: egui:
     })
 }
 
-const QUICK_ROWS: [&str; 11] = [
+const QUICK_ROWS: [&str; 12] = [
     "brightness", "volume", "microphone", "system-airplane", "system-wifi",
     "system-bluetooth", "night-mode", "auto-scale-ui",
-    "bluetooth-add-device", "bluetooth-options", "adaptive-brightness",
+    "bluetooth-add-device", "bluetooth-options", "adaptive-brightness", "reorder-controllers",
 ];
 // Keep the eight stable row indexes and put the conditional entries exactly
 // after the Bluetooth switch in real vertical paint/traversal order.
-const QUICK_ROW_ORDER: [usize; 11] = [0, 10, 1, 2, 3, 4, 5, 8, 9, 6, 7];
+const QUICK_ROW_ORDER: [usize; 12] = [0, 10, 1, 2, 3, 4, 5, 8, 9, 6, 11, 7];
+
+// A local navigation/action row never borrows another endpoint's press or a partially painted row.
+#[allow(clippy::too_many_arguments)]
+fn draw_scoped_action(ui: &Ui, focus: &mut Focus, row: Option<QuickRow>, key: Id,
+    label: &str, icon: &str, viewport: Rect, active: bool, allow_partial_bottom: bool,
+    place: Place, s: f32, drag_scope: Option<QuickSettingsDragScope>, manual_scroll: bool,
+    landing: Option<Id>) -> bool {
+    let ui_clip = ui.clip_rect();
+    let clip = viewport.intersect(ui_clip);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (pointer_pressed, pointer_released, pointer_down, pointer_pos) = ui.input(|i|
+        (i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.button_released(egui::PointerButton::Primary),
+         i.pointer.primary_down(), i.pointer.interact_pos()));
+    let previous = take_quick_toggle_press(ui.ctx(), key.with("press"));
+    let visible = row.and_then(|row| rail::visible_whole_row(row.rect, viewport, ui_clip, allow_partial_bottom));
+    // Logical focus registration is independent of transient input
+    // ownership. Scrolling or a window focus loss cannot make a still
+    // enabled, fully painted navigation row disappear from Focus::end.
+    let registered = active && row.zip(visible).is_some_and(|(row, visible)|
+        row.enabled && visible.contains_rect(row.rect) && clip.contains_rect(row.rect));
+    let target = row.zip(visible).filter(|_| registered
+        && ui.opacity() >= 0.99 && drag_scope.is_some() && !manual_scroll
+        && super::super::super::handoff::focused(ui.ctx()))
+        .map(|(row, _)| QuickToggleTarget { scope: drag_scope, face: row.rect, readback: true, night: None, adaptive: None });
+    let prior_target = observe_target(ui.ctx(), key.with("paint"), frame, target);
+    let Some((QuickRow { id, rect, .. }, visible)) = row.zip(visible) else { return false; };
+    let stable = target.is_some() && prior_target == Some(target);
+    let prior = previous.filter(|p| stable && p.scope == drag_scope && p.rect == rect
+        && p.readback && (p.frame == frame || p.frame.checked_add(1) == Some(frame)));
+    let contains = |pos| rect.contains(pos);
+    let (contact, release_matches) = ui.input(|i| {
+        let events = &i.raw.events;
+        if !stable || (pointer_pressed && pointer_released) || events.iter().any(|event| match event {
+            egui::Event::WindowFocused(false) => true,
+            egui::Event::Touch { phase: egui::TouchPhase::Move, pos, .. } => !contains(*pos),
+            _ => false,
+        }) { return (None, false); }
+        let contact = if pointer_pressed {
+            drag_contact(events, None, true, contains)
+        } else if pointer_released {
+            prior.map(|p| p.contact)
+        } else {
+            drag_contact(events, prior.map(|p| p.contact), false, contains)
+        };
+        let released = pointer_released && contact.is_some_and(|c| toggle_release_matches(events, c, rect));
+        (contact, released)
+    });
+    if registered && landing == Some(id) { focus.redirect_direction(id); }
+    if registered && !stable && focus.current == Some(id) {
+        // Focus::item registers even with an empty hit clip and can
+        // otherwise consume a controller A on that logical row.
+        let _ = focus.take_press();
+    }
+    let hit_clip = if !stable || (pointer_released && !release_matches) { Rect::NOTHING }
+        else { visible.intersect(clip) };
+    let hit = registered.then(|| focus.item(ui, id, rect, hit_clip, place));
+    if stable && pointer_down && pointer_pos.is_some_and(contains)
+        && let Some(contact) = contact
+        && (prior.is_some() && !pointer_pressed
+            || hit.as_ref().and_then(|h| h.response.as_ref())
+                .is_some_and(|r| r.is_pointer_button_down_on()))
+    {
+        ui.ctx().data_mut(|data| data.insert_temp(key.with("press"), QuickTogglePress {
+            scope: drag_scope, rect, readback: true, night: None, adaptive: None, night_focus: None, contact, frame,
+        }));
+    }
+    let focused = hit.as_ref().is_some_and(|h| h.focused);
+    if focused { focus.hide_ring(); }
+    let p = ui.painter().with_clip_rect(visible);
+    let font = w::font_medium(15.0 * s);
+    let palette = SteamSkinPalette::steam_deck_dark();
+    if compact_navigation(rect.width(), paint::text_width(&p, label, font.clone()),
+        paint::text_width(&p, icons::CARET_RIGHT, w::font_medium(14.0 * s)), s)
+    {
+        steam_skin_panels::paint_qam_field_surface(&p, rect, focused, s);
+        let inset = (8.0 * s).min(rect.width() * 0.1);
+        let cell = Rect::from_min_size(egui::pos2(rect.left() + inset, rect.top()),
+            egui::vec2((rect.width() - 2.0 * inset).max(1.0), rect.height()));
+        super::super::chrome::paint_cell_label(&p, cell, label, font, palette.text_primary);
+    } else {
+        steam_skin_panels::paint_qam_action_row(&p, rect, icon, label, icons::CARET_RIGHT,
+            focused, false, s, &palette);
+    }
+    // A controller A cannot borrow a held/starting pointer. A valid
+    // release is the sole pointer-owned activation in this batch.
+    let pointer_batch = pointer_pressed || pointer_down || pointer_released;
+    stable && (!pointer_batch || (!pointer_pressed && !pointer_down && release_matches))
+        && hit.is_some_and(|h| h.activated)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_pad_move(ui: &Ui, focus: &mut Focus, id: Id, label: &str, rect: Rect,
+    viewport: Rect, active: bool, place: Place, scale: f32, scope: QuickSettingsDragScope) -> bool {
+    draw_scoped_action(ui, focus, Some(QuickRow { id, rect, enabled: true }), ui.id().with(id),
+        label, icons::CONTROLLER, viewport, active && ui.is_enabled() && ui.is_visible(),
+        false, place, scale, Some(scope), false, None)
+}
 
 #[derive(Clone, Copy)]
 struct QuickRow {
@@ -1294,7 +1394,7 @@ fn place_quick_reason(
 
 struct QuickRowsLayout {
     headers: [Rect; 4],
-    rows: [Option<QuickRow>; 11],
+    rows: [Option<QuickRow>; 12],
     notes: Vec<(Rect, QuickReasonGalley)>,
     end: f32,
 }
@@ -1345,12 +1445,13 @@ impl QuickRowsLayout {
             expanded_bluetooth,
             expanded_bluetooth,
             availability.adaptive.is_some_and(|view| view.on.is_some() && view.disabled.is_none()),
+            availability.pad_order_token.is_some(),
         ];
         let mut headers = [Rect::NOTHING; 4];
-        let mut rows = [None; 11];
+        let mut rows = [None; 12];
         let mut notes = Vec::new();
         for (section, (range, group)) in [&QUICK_ROW_ORDER[..2], &QUICK_ROW_ORDER[2..4],
-            &QUICK_ROW_ORDER[4..10], &QUICK_ROW_ORDER[10..]]
+            &QUICK_ROW_ORDER[4..11], &QUICK_ROW_ORDER[11..]]
             .into_iter().zip(reason_notes).enumerate()
         {
             let header = Rect::from_min_max(
@@ -1361,10 +1462,10 @@ impl QuickRowsLayout {
             y = header.bottom() + panel_paint::SECTION_HEADER_GAP_CSS * s;
             for &index in range {
                 if index == 2 && model.microphone_pct.is_none() && !availability.microphone_placeholder { continue; }
-                if matches!(index, 8 | 9) && !enabled[index] { continue; }
+                if matches!(index, 8 | 9 | 11) && !enabled[index] { continue; }
                 if index == 10 && availability.adaptive.is_none() { continue; }
                 let height = if index < 3 { panel_paint::SLIDER_ROW_HEIGHT_CSS }
-                    else if matches!(index, 8 | 9) { panel_paint::QUICK_BT_NAV_ROW_HEIGHT_CSS }
+                    else if matches!(index, 8 | 9 | 11) { panel_paint::QUICK_BT_NAV_ROW_HEIGHT_CSS }
                     else { panel_paint::TOGGLE_ROW_HEIGHT_CSS };
                 let rect = Rect::from_min_max(
                     egui::pos2(pane.left(), y),
@@ -2210,90 +2311,6 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             && hit.is_some_and(|h| h.activated)).map(|on| !on)
     };
 
-    // Bluetooth navigation is intentionally not a toggle/step. Require the
-    // exact previously fully drawn action row in the current owner before
-    // either a fresh controller A or the same-contact click may navigate.
-    let draw_bluetooth_navigation = |index: usize, entry: BluetoothSettingsEntry, focus: &mut Focus| -> bool {
-        let key = ui.id().with(entry.id()).with("qam-bt-navigation");
-        let previous = take_quick_toggle_press(ui.ctx(), key.with("press"));
-        let row = layout.rows[index];
-        let visible = row.and_then(|row| rail::visible_whole_row(row.rect, viewport, ui_clip, allow_partial_bottom));
-        // Logical focus registration is independent of transient input
-        // ownership. Scrolling or a window focus loss cannot make a still
-        // enabled, fully painted navigation row disappear from Focus::end.
-        let registered = active && row.zip(visible).is_some_and(|(row, visible)|
-            row.enabled && visible.contains_rect(row.rect) && clip.contains_rect(row.rect));
-        let target = row.zip(visible).filter(|_| registered
-            && ui.opacity() >= 0.99 && drag_scope.is_some() && !manual_scroll
-            && super::super::super::handoff::focused(ui.ctx()))
-            .map(|(row, _)| QuickToggleTarget { scope: drag_scope, face: row.rect, readback: true, night: None, adaptive: None });
-        let prior_target = observe_target(ui.ctx(), key.with("paint"), frame, target);
-        let Some((QuickRow { id, rect, .. }, visible)) = row.zip(visible) else { return false; };
-        let stable = target.is_some() && prior_target == Some(target);
-        let prior = previous.filter(|p| stable && p.scope == drag_scope && p.rect == rect
-            && p.readback && (p.frame == frame || p.frame.checked_add(1) == Some(frame)));
-        let contains = |pos| rect.contains(pos);
-        let (contact, release_matches) = ui.input(|i| {
-            let events = &i.raw.events;
-            if !stable || (pointer_pressed && pointer_released) || events.iter().any(|event| match event {
-                egui::Event::WindowFocused(false) => true,
-                egui::Event::Touch { phase: egui::TouchPhase::Move, pos, .. } => !contains(*pos),
-                _ => false,
-            }) { return (None, false); }
-            let contact = if pointer_pressed {
-                drag_contact(events, None, true, contains)
-            } else if pointer_released {
-                prior.map(|p| p.contact)
-            } else {
-                drag_contact(events, prior.map(|p| p.contact), false, contains)
-            };
-            let released = pointer_released && contact.is_some_and(|c| toggle_release_matches(events, c, rect));
-            (contact, released)
-        });
-        if registered && landing == Some(id) { focus.redirect_direction(id); }
-        if registered && !stable && focus.current == Some(id) {
-            // Focus::item registers even with an empty hit clip and can
-            // otherwise consume a controller A on that logical row.
-            let _ = focus.take_press();
-        }
-        let hit_clip = if !stable || (pointer_released && !release_matches) { Rect::NOTHING }
-            else { visible.intersect(clip) };
-        let hit = registered.then(|| focus.item(ui, id, rect, hit_clip, place));
-        if stable && pointer_down && pointer_pos.is_some_and(contains)
-            && let Some(contact) = contact
-            && (prior.is_some() && !pointer_pressed
-                || hit.as_ref().and_then(|h| h.response.as_ref())
-                    .is_some_and(|r| r.is_pointer_button_down_on()))
-        {
-            ui.ctx().data_mut(|data| data.insert_temp(key.with("press"), QuickTogglePress {
-                scope: drag_scope, rect, readback: true, night: None, adaptive: None, night_focus: None, contact, frame,
-            }));
-        }
-        let focused = hit.as_ref().is_some_and(|h| h.focused);
-        if focused { focus.hide_ring(); }
-        let p = ui.painter().with_clip_rect(visible);
-        let font = w::font_medium(15.0 * s);
-        let palette = SteamSkinPalette::steam_deck_dark();
-        let label = entry.label();
-        if compact_navigation(rect.width(), paint::text_width(&p, label, font.clone()),
-            paint::text_width(&p, icons::CARET_RIGHT, w::font_medium(14.0 * s)), s)
-        {
-            steam_skin_panels::paint_qam_field_surface(&p, rect, focused, s);
-            let inset = (8.0 * s).min(rect.width() * 0.1);
-            let cell = Rect::from_min_size(egui::pos2(rect.left() + inset, rect.top()),
-                egui::vec2((rect.width() - 2.0 * inset).max(1.0), rect.height()));
-            super::super::chrome::paint_cell_label(&p, cell, label, font, palette.text_primary);
-        } else {
-            steam_skin_panels::paint_qam_action_row(&p, rect, entry.icon(), label, icons::CARET_RIGHT,
-                focused, false, s, &palette);
-        }
-        // A controller A cannot borrow a held/starting pointer. A valid
-        // release is the sole pointer-owned activation in this batch.
-        let pointer_batch = pointer_pressed || pointer_down || pointer_released;
-        stable && (!pointer_batch || (!pointer_pressed && !pointer_down && release_matches))
-            && hit.is_some_and(|h| h.activated)
-    };
-
     // 1. 亮度
     // Keep the stock section headings, even when a capability is unavailable.
     // Readback reasons are measured in the shared scroll body, not ellipsized
@@ -2399,7 +2416,9 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     // Paint both siblings even when a prior control owns this frame. Only
     // the first admitted intent can leave the drawer.
     for (index, entry) in [(8, BluetoothSettingsEntry::AddDevice), (9, BluetoothSettingsEntry::Options)] {
-        if draw_bluetooth_navigation(index, entry, focus) && intent.is_none() {
+        if draw_scoped_action(ui, focus, layout.rows[index], ui.id().with(entry.id()).with("qam-bt-navigation"),
+            entry.label(), entry.icon(), viewport, active, allow_partial_bottom, place, s,
+            drag_scope, manual_scroll, landing) && intent.is_none() {
             intent = Some(Intent::OpenBluetoothSettings(entry));
         }
     }
@@ -2415,6 +2434,15 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         && intent.is_none()
     {
         intent = Some(Intent::ToggleNightMode);
+    }
+
+    if let Some(token) = availability.pad_order_token.filter(|_| drag_scope.is_some_and(|scope|
+        scope.game.is_some_and(|game|game!=0) && scope.configure.is_some()
+            && scope.login!=0 && scope.launch_epoch!=0 && scope.launch_revision!=0))
+        && draw_scoped_action(ui, focus, layout.rows[11], ui.id().with(("qam-pad-order", token)),
+            t!("Reorder controllers"), icons::CONTROLLER, viewport, active, allow_partial_bottom,
+            place, s, drag_scope, manual_scroll, landing) && intent.is_none() {
+        intent = Some(Intent::OpenInGamePadOrder(token));
     }
 
     // 4. 内置屏幕 显示缩放 (自动缩放 UI)
@@ -5110,6 +5138,27 @@ mod tests {
                 assert_eq!(focus.exists(id), active);
                 assert_eq!(action, expect);
             }
+        }
+        // Actual native section, not the legacy draw_navigation shim above.
+        for width in [280.0,460.0] {
+            let mut h=RevealHarness::new(true,275.,width);
+            h.availability.pad_order_token=Some(17);
+            let pane=h.viewport;
+            let layout=QuickRowsLayout::new(pane,egui::Rangef::new(pane.left(),pane.right()),
+                pane.top(),h.scale,&h.model,h.availability);
+            let scroll=(layout.rows[11].unwrap().rect.center().y-pane.center().y).max(0.)/h.scale;
+            let id=row_id("reorder-controllers");
+            h.focus.current=Some(id);
+            assert_eq!(h.frame(scroll,None,false,false).2,None);
+            h.focus.current=Some(id);
+            assert_eq!(h.frame(scroll,None,true,false).2,Some(QuickSettingsSectionIntent::OpenInGamePadOrder(17)));
+            h.availability.pad_order_token=Some(18);
+            assert_eq!(h.frame(scroll,None,true,false).2,None); // old game or device release
+            h.game=None;
+            assert_eq!(h.frame(scroll,None,true,false).2,None);
+            h.availability.pad_order_token=None;
+            h.frame(scroll,None,false,false);
+            assert!(!h.focus.exists(id));
         }
     }
 }

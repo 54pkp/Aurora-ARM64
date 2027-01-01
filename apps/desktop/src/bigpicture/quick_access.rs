@@ -5392,6 +5392,175 @@ fn w53_m34v_adaptive_blocked_row_keeps_real_paint_without_touch_or_focus_transfe
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn ambient_qam_frame_key() -> Id { Id::unique("ambient-qam-settings-presented") }
 
+/// The controller provider owns endpoint validation and persistence. This UI only
+/// retains a presentation for a verified running game; it never owns a Settings route.
+pub(super) trait QamPadBackend {
+    type Snapshot: Clone + Eq;
+    fn observe() -> Option<Self::Snapshot>;
+    fn choices(snapshot: &Self::Snapshot) -> Vec<(usize, usize, String)>;
+    // None: the receipt no longer belongs to this move. Some(false): still pending.
+    fn readback(old: &Self::Snapshot, now: &Self::Snapshot, from: usize, to: usize) -> Option<bool>;
+    fn apply(snapshot: &Self::Snapshot, game: AppId, from: usize, to: usize) -> Option<std::io::Result<()>>;
+}
+pub(super) struct LocalQamPadOrder;
+type QamPadSnapshot = <LocalQamPadOrder as QamPadBackend>::Snapshot;
+
+#[derive(Clone, Copy, PartialEq)]
+struct QamPadOwner {
+    route: quick_settings::QuickSettingsDragScope,
+    game_instance: u64,
+    wake: u64,
+}
+
+fn qam_pad_owner(bp: &BigPicture, f: &Frame<'_>, ctx: &egui::Context, drawer: u64,
+    visit: u64, bounds: Rect) -> Option<QamPadOwner> {
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (bp, f, ctx, drawer, visit, bounds); None }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        if f.app.demo || f.app.exiting || !bp.active || !bp.in_game_normal_play() || !bp.is_steam_skin() || !native_qam_uncovered(bp,ctx)
+            || bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings)
+            || !super::handoff::focused(ctx) || f.app.state.launching.is_some() { return None; }
+        let session = ManagedHudSession::current(f.app, bp.playback)?;
+        if client::pads::active_game_app_id() != session.app { return None; }
+        let configure=super::qam_visible_configure_generation(ctx,true)?;
+        Some(QamPadOwner { route: quick_settings::QuickSettingsDragScope {
+            account:session.owner, login:session.login, launch_epoch:session.launch_epoch,
+            game:Some(session.app), launch_revision:session.playing_revision, drawer, visit,
+            page_visit:bp.page_focus_epoch, configure:Some(configure), viewport:ctx.viewport_id(),
+            pixels_per_point:ctx.pixels_per_point().to_bits(), bounds,
+        }, game_instance:session.game_instance, wake:session.wake })
+    }
+}
+
+#[derive(Default)]
+struct QamPadPanel {
+    root: Option<(QamPadOwner, QamPadSnapshot, u64)>,
+    serial: u64,
+    page: Option<QamPadPage>,
+    transition: Option<(f32, Option<Id>)>,
+}
+struct QamPadPage {
+    owner: QamPadOwner,
+    roster: QamPadSnapshot,
+    nonce: u64,
+    scroll: f32,
+    back: bool,
+    submitted: bool,
+    pending: Option<(usize, usize)>,
+    neutral: Option<u64>,
+}
+impl QamPadPage {
+    fn claim(&mut self, owner:Option<QamPadOwner>, roster:Option<&QamPadSnapshot>, frame:u64,
+        from:usize,to:usize) -> Option<AppId> {
+        if self.back || self.submitted || owner!=Some(self.owner) || roster!=Some(&self.roster)
+            || !self.neutral.is_some_and(|n| n<frame)
+            || !LocalQamPadOrder::choices(&self.roster).iter().any(|(a,b,_)| (*a,*b)==(from,to)) {
+            return None;
+        }
+        let game=self.owner.route.game?;
+        self.submitted=true;
+        Some(game)
+    }
+}
+#[cfg(test)]
+pub(super) fn replay_qam_pad_visit(roster:QamPadSnapshot, replaced:QamPadSnapshot) {
+    let owner=QamPadOwner {route:quick_settings::QuickSettingsDragScope {
+        account:1,login:2,launch_epoch:3,game:Some(42),launch_revision:4,drawer:5,visit:6,page_visit:7,
+        configure:Some(8),viewport:egui::ViewportId::ROOT,pixels_per_point:1f32.to_bits(),
+        bounds:Rect::from_min_size(pos2(0.,0.),vec2(320.,340.))},game_instance:1,wake:2};
+    let mut host=QamPadPanel::default();
+    let token=host.entry(Some(owner),Some(roster.clone()),4).unwrap();
+    assert!(host.open(token,Some(owner),Some(roster.clone()),86.));
+    assert!(!host.open(token,Some(owner),Some(roster.clone()),86.));
+    let page=host.page.as_mut().unwrap();
+    assert_eq!(page.scroll,86.);
+    page.neutral=Some(5);
+    assert_eq!(page.claim(Some(owner),Some(&roster),5,0,1),None);
+    assert_eq!(page.claim(None,Some(&roster),6,0,1),None); // game exited
+    assert_eq!(page.claim(Some(QamPadOwner{game_instance:3,..owner}),Some(&roster),6,0,1),None);
+    assert_eq!(page.claim(Some(owner),Some(&replaced),6,0,1),None);
+    page.back=true;
+    assert_eq!(page.claim(Some(owner),Some(&roster),6,0,1),None);
+    assert!(!page.submitted);
+    page.back=false;
+    assert_eq!(page.claim(Some(owner),Some(&roster),6,0,1),Some(42));
+    assert_eq!(page.claim(Some(owner),Some(&roster),6,0,1),None);
+}
+
+impl QamPadPanel {
+    fn entry(&mut self, owner: Option<QamPadOwner>, roster: Option<QamPadSnapshot>, frame: u64) -> Option<u64> {
+        let Some((owner,roster))=owner.zip(roster).filter(|(_,r)|!LocalQamPadOrder::choices(r).is_empty())
+            else { self.root=None; return None; };
+        let same=self.root.as_ref().is_some_and(|(o,r,n)| *o==owner && *r==roster
+            && (*n==frame || n.checked_add(1)==Some(frame)));
+        if !same { self.serial=self.serial.checked_add(1)?; }
+        self.root=Some((owner,roster,frame));
+        Some(self.serial)
+    }
+
+    fn open(&mut self, token:u64, owner:Option<QamPadOwner>, now:Option<QamPadSnapshot>, scroll:f32) -> bool {
+        if self.page.is_some() || token!=self.serial || !scroll.is_finite() {return false;}
+        let Some((o,r,_))=self.root.take() else {return false;};
+        if owner!=Some(o) || now.as_ref()!=Some(&r) {return false;}
+        self.page=Some(QamPadPage {owner:o,roster:r,nonce:token,scroll,back:false,submitted:false,pending:None,neutral:None});
+        self.transition=Some((0.,None));
+        true
+    }
+
+    fn show(&mut self, rows: &mut DrawerRows<'_>, bp:&BigPicture, f:&mut Frame<'_>,
+        owner:Option<QamPadOwner>, live:Option<QamPadSnapshot>, active:bool) {
+        let Some(page)=self.page.as_mut() else {return;};
+        let same_game=owner==Some(page.owner);
+        let keep = if let Some((from, to)) = page.pending {
+            // A saved order is not a game input receipt. Wait for the original endpoints
+            // to report their actual new player slots; never retry an unresolved move.
+            live.as_ref().and_then(|now| LocalQamPadOrder::readback(&page.roster, now, from, to)) == Some(false)
+        } else {
+            live.as_ref() == Some(&page.roster)
+        };
+        if page.back || !same_game || !keep {
+            let entry=same_game && live.as_ref().is_some_and(|r|!LocalQamPadOrder::choices(r).is_empty());
+            self.transition=Some((if entry {page.scroll} else {0.},
+                Some(if entry {qa_id("reorder-controllers")} else {SteamRailTab::Settings.tab_id()})));
+            self.page=None;
+            rows.focus.take_press();
+            rows.focus.suppress_drawer_pointer();
+            rows.ui.ctx().request_repaint();
+            return;
+        }
+        let ctx=rows.ui.ctx().clone();
+        let frame=ctx.cumulative_frame_nr();
+        rows.heading(t!("Reorder controllers"));
+        let neutral=active && rows.focus.last_dir.is_none() && !rows.focus.current.is_some_and(|id| rows.focus.controller_press_on(id))
+            && ctx.input(|i|i.keys_down.is_empty() && !i.pointer.any_down() && !i.pointer.any_released());
+        if neutral && page.neutral.is_none() {page.neutral=Some(frame);ctx.request_repaint();}
+        let ready=active && rows.active && !ctx.will_discard() && !page.submitted
+            && page.neutral.is_some_and(|n|n<frame);
+        let mut clicked=None;
+        for (from,to,label) in LocalQamPadOrder::choices(&page.roster) {
+            let id=Id::new(("qam-pad-slot-change",page.nonce,from,to));
+            let rect=steam_qam_field_rect(rows,48.);
+            if quick_settings::draw_pad_move(rows.ui,rows.focus,id,&label,rect,rows.clip,
+                ready,rows.place,rows.s,page.owner.route) { clicked=Some((from,to)); }
+        }
+        if let Some((from,to))=clicked
+            && let Some(game)=page.claim(qam_pad_owner(bp,f,&ctx,page.owner.route.drawer,page.owner.route.visit,
+                page.owner.route.bounds),live.as_ref(),frame,from,to) {
+            // The final provider revalidates the backend. Never repeat an uncertain result.
+            let result=LocalQamPadOrder::apply(&page.roster,game,from,to);
+            if matches!(result, Some(Ok(()))) {
+                page.pending=Some((from,to));
+            } else {
+                page.back=true;
+                f.actions.push(Action::Toast(t!("Unavailable").into()));
+            }
+            ctx.request_repaint();
+        }
+        if page.pending.is_some() { rows.note(t!("Pending")); }
+    }
+}
+
 pub struct QuickAccess {
     pub section: Section,
     tabs: &'static [Section],
@@ -5411,6 +5580,7 @@ pub struct QuickAccess {
     rail_presentation: rail::RailPresentation,
     stock_pan: super::focus::QamStockPan,
     game_audio_pan: super::focus::QamStockPan,
+    pad_order: QamPadPanel,
     body_input_gate: QamBodyInputGate,
     scoped_input: QamPresentedGate<QamInputScope>,
     pending_sound: Option<Cue>,
@@ -5567,6 +5737,7 @@ impl QuickAccess {
             rail_presentation: rail::RailPresentation::default(),
             stock_pan: Default::default(),
             game_audio_pan: Default::default(),
+            pad_order: QamPadPanel::default(),
             body_input_gate: QamBodyInputGate::default(),
             scoped_input: QamPresentedGate::default(),
             pending_sound: None,
@@ -5697,6 +5868,7 @@ impl QuickAccess {
     fn reverse_close(&mut self, now: f64) {
         let Some(closed_at) = self.closing.take() else { return };
         self.slide = self.slide.reverse_close(now, closed_at, OPEN_SECS);
+        self.pad_order=QamPadPanel::default();
         self.visit = self.visit.wrapping_add(1).max(1);
         self.pending = PendingInput { block_activate: true, ..Default::default() };
         self.pending_sound = Some(Cue::Confirm);
@@ -6303,6 +6475,7 @@ impl QuickAccess {
             friends.scroll=Scroller::default();
             friends.steam_manual_row=None;
         }
+        self.pad_order=QamPadPanel::default();
         self.visit = self.visit.wrapping_add(1).max(1);
         self.report.leave();
         self.stop.0 = None;
@@ -6893,6 +7066,15 @@ impl QuickAccess {
                 self.reverse_close(now);
             }
             return;
+        }
+        if let Some(page)=self.pad_order.page.as_mut() {
+            if page.back {return;}
+            if presses.iter().any(|(p,_)| *p==Press::B) {
+                page.back=true;
+                self.pending=PendingInput{block_activate:true,..Default::default()};
+                self.pending_sound=Some(Cue::Back);
+                return;
+            }
         }
         // Do not deliver an independent-looking suffix to the parent after
         // a pointer/confirm retired the modal but before the next fresh paint.
@@ -10298,7 +10480,8 @@ fn show_with_geometry(
         && !native_recalling && !settings_recalling && input.stick == 0.0 && !wheel_in_body)
         .then(|| Id::new((drawer.instance, drawer.visit, active_steam_tab.tab_id(), scope_login, scope_game_instance,
             preset_scope.owner, preset_scope.launch_epoch, preset_scope.playing, preset_scope.revision,
-            preset_scope.wake_epoch, preset_scope.page_epoch, s.to_bits())));
+            preset_scope.wake_epoch, preset_scope.page_epoch,
+            (s.to_bits(), drawer.pad_order.page.as_ref().map(|page| page.nonce)))));
     // The painted viewport and the final scroll clamp must use the same
     // aperture as the gesture. If the ancestor cuts its top, that content
     // prefix is already above the aperture; don't add a blank tail for it.
@@ -10341,7 +10524,7 @@ fn show_with_geometry(
     let mut close = header_close;
     let mut voice_origin = None;
     let mut soundtrack_opened = false;
-    if pinned {
+    if pinned && drawer.pad_order.page.is_none() {
         let bounds = Rect::from_min_max(pos2(content_pane.left(), banner_top), pos2(content_pane.right(), body_top));
         let clip = bounds.intersect(outer_clip);
         let banner_ui = clipped_child(ui, bounds, clip);
@@ -10435,7 +10618,7 @@ fn show_with_geometry(
     #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
     let game_audio_layer=false;
     if game_audio_layer {drawer.stop.0=None;}
-    if !pinned&&!game_audio_layer {
+    if !pinned&&!game_audio_layer && drawer.pad_order.page.is_none() {
         let destructive_ready = active && !animating && !body_input_blocked && bp.active && modal_clear
             && !f.app.exiting && drawer.closing.is_none() && !drawer.report.owns_input()
             && rows.ui.opacity() >= 0.99;
@@ -10459,7 +10642,7 @@ fn show_with_geometry(
     }
     // The group visit owns borrowed remote content. Never retain its
     // shapes in outgoing tab transitions after its permission is retired.
-    let motion_allowed = !drawer.group_visit.is_open()
+    let motion_allowed = !drawer.group_visit.is_open() && drawer.pad_order.page.is_none()
         && qam_motion_foreground && !close && body_ui.is_rect_visible(body_clip);
     let motion_layer = body_ui.layer_id();
     let motion_scope = motion_allowed.then_some(QamTabScope {
@@ -10721,7 +10904,7 @@ fn show_with_geometry(
                         &mut drawer.qam_radio,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         &mut drawer.adaptive_row_paint,
-                        drawer.instance, drawer.visit, login,
+                        drawer.instance, drawer.visit, login, &mut drawer.pad_order,
                         input_clear, native_recalling,
                         &mut system_action_admitted,
                         &mut pending_row_reveal,
@@ -10751,6 +10934,12 @@ fn show_with_geometry(
                         section.scroll=Scroller::default();
                         rows.focus.current=None;
                         section.steam_manual_row=None;
+                        rows.ui.ctx().request_repaint();
+                    }
+                    if let Some((pos,id))=drawer.pad_order.transition.take() {
+                        section.scroll.pos=pos; section.scroll.target=pos;
+                        rows.focus.current=id; rows.focus.by_pointer=false;
+                        section.steam_manual_row=None; drawer.reopening_input=true;
                         rows.ui.ctx().request_repaint();
                     }
                     navigate
@@ -17093,6 +17282,7 @@ fn steam_quick_settings_rows(
     drawer_instance: u64,
     drawer_visit: u64,
     login: u64,
+    pad_order: &mut QamPadPanel,
     input_clear: bool,
     navigation_only: bool,
     action_admitted: &mut bool,
@@ -17107,6 +17297,15 @@ fn steam_quick_settings_rows(
         QuickSettingsSectionIntent, QuickSettingsSectionsModel, observe_qam_endpoint};
 
     let ctx = rows.ui.ctx().clone();
+    let pad_owner=qam_pad_owner(bp,f,&ctx,drawer_instance,drawer_visit,viewport);
+    let pad_live=pad_owner.and_then(|_| LocalQamPadOrder::observe());
+    if pad_order.page.is_some() {
+        let accept=input_clear && rows.active && !navigation_only && !*action_admitted;
+        pad_order.show(rows,bp,f,pad_owner,pad_live,accept);
+        *action_admitted=true;
+        return false;
+    }
+    let pad_order_token=pad_order.entry(pad_owner,pad_live,ctx.cumulative_frame_nr());
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     if controls.game_audio_open(){
         *adaptive_row_paint = QamAdaptiveRowPaint::default();
@@ -17396,6 +17595,7 @@ fn steam_quick_settings_rows(
     };
     let availability = QuickSettingsAvailability {
         airplane_disabled, wifi_disabled, bluetooth_disabled, bluetooth_navigation_available,
+        pad_order_token,
         audio_navigation_available,
         brightness_disabled, brightness_pending, microphone_disabled, microphone_placeholder,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -17640,6 +17840,15 @@ fn steam_quick_settings_rows(
     };
     *action_admitted = !matches!(&action, QuickSettingsSectionIntent::SetMicrophone(_));
     match action {
+        QuickSettingsSectionIntent::OpenInGamePadOrder(token) => {
+            let now=qam_pad_owner(bp,f,&ctx,drawer_instance,drawer_visit,viewport);
+            if pad_owner.is_some() && pad_owner==now && !navigation_only
+                && rows.focus.current==Some(qa_id("reorder-controllers")) && rows.focus.exists(qa_id("reorder-controllers"))
+                && let Some(scroll)=quick_settings::current_navigation_scroll(&ctx)
+                && pad_order.open(token,now,LocalQamPadOrder::observe(),scroll) {
+                play_sound(&ctx,bp,f,Cue::Confirm); ctx.request_repaint();
+            }
+        }
         QuickSettingsSectionIntent::SetBrightness(pct) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if can_set_brightness && accepts_quick_writes
