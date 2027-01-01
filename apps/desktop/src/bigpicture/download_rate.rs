@@ -108,7 +108,24 @@ pub(crate) fn observed_wire_rate(
     show_bits: bool,
     regular: impl FnOnce(u64) -> String,
 ) -> String {
-    slow_wire_rate(bytes_per_sec, show_bits, i18n::language()).unwrap_or_else(|| regular(bytes_per_sec))
+    observed_wire_rate_in(bytes_per_sec, show_bits, i18n::language(), regular)
+}
+
+
+/// The bit path owns both the scale and the decimal separator. The caller
+/// only formats byte units (e.g. a throttle cap in whole KiB/s).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn observed_wire_rate_in(
+    bytes_per_sec: u64,
+    show_bits: bool,
+    lang: i18n::Lang,
+    regular: impl FnOnce(u64) -> String,
+) -> String {
+    if show_bits {
+        observed_rate_label_in(bytes_per_sec, true, lang)
+    } else {
+        regular(bytes_per_sec)
+    }
 }
 
 /// Retain admitted counters and the worker phase independently of the live
@@ -146,4 +163,172 @@ pub(crate) fn qualify_transfer_rates(
     } else { None };
     sample.eta_seconds = sample.eta_seconds.filter(|eta| Some(*eta) == consistent_eta);
     sample
+}
+
+#[cfg(test)]
+mod rate_boundary_tests {
+    use super::*;
+    use client::download::{TransferPause, transfer_readback};
+    use model::{DownloadPhase, DownloadStatus};
+
+    fn rates(sample: TransferReadback) -> (u64, u64, Option<u64>) {
+        (sample.network_bps, sample.disk_bps, sample.eta_seconds)
+    }
+
+    fn qualify(
+        sample: TransferReadback,
+        fresh: Option<(u64, u64)>,
+        expected: (u64, u64, Option<u64>),
+    ) -> TransferReadback {
+        let qualified = qualify_transfer_rates(sample, fresh);
+        assert_eq!(rates(qualified), expected);
+        assert_eq!(
+            (qualified.phase, qualified.network, qualified.disk, qualified.reused_bytes),
+            (sample.phase, sample.network, sample.disk, sample.reused_bytes),
+        );
+        qualified
+    }
+
+    #[test]
+    fn w53_rate_window_cannot_reappear_across_pause_resume_without_freshness() {
+        let mut worker = DownloadStatus {
+            phase: DownloadPhase::Downloading,
+            downloaded: 99,
+            download_total: 200,
+            disk_done: 17,
+            disk_total: 314,
+            reused: 5,
+            speed: 10,
+            disk_speed: 3,
+            ..Default::default()
+        };
+        let same_window = Some((10, 3));
+
+        let active = transfer_readback(&worker, true, None);
+        assert_eq!(active.phase, TransferActivity::Downloading);
+        qualify(active, same_window, (10, 3, Some(11)));
+
+        let paused = transfer_readback(&worker, true, Some(TransferPause::Storage));
+        assert_eq!(paused.phase, TransferActivity::Paused(TransferPause::Storage));
+        qualify(paused, same_window, (0, 0, None));
+
+        // The worker still shows the exact old tuple after resuming. Numeric
+        // equality on its own is not a newly admitted provider window.
+        let resumed = transfer_readback(&worker, true, None);
+        assert_eq!(resumed, active);
+        let retired = qualify(resumed, None, (0, 0, None));
+        qualify(retired, same_window, (0, 0, None));
+
+        // A truly admitted, identical-valued window can resume showing rates,
+        // but an unknown wire denominator must not resurrect the old ETA.
+        worker.download_total = 0;
+        let unknown = transfer_readback(&worker, true, None);
+        assert_eq!((unknown.network.done, unknown.network.total), (99, None));
+        assert_eq!((unknown.disk.done, unknown.disk.total), (17, Some(314)));
+        let mut inconsistent = unknown;
+        inconsistent.eta_seconds = active.eta_seconds;
+        qualify(inconsistent, same_window, (10, 3, None));
+        qualify(unknown, Some((10, 2)), (0, 0, None));
+    }
+
+    #[test]
+    fn w53_wire_completion_then_offline_verify_keeps_independent_disk_window() {
+        let mut worker = DownloadStatus {
+            phase: DownloadPhase::Downloading,
+            downloaded: u64::MAX - 1,
+            download_total: u64::MAX,
+            disk_done: 0,
+            disk_total: u64::MAX,
+            speed: u64::MAX,
+            disk_speed: 7,
+            ..Default::default()
+        };
+        let downloading = transfer_readback(&worker, true, None);
+        let live = qualify(downloading, Some((u64::MAX, 7)), (u64::MAX, 7, Some(1)));
+        assert_eq!(measured_transfer_progress(live.network.done, u64::MAX).unwrap().1, 99);
+        assert_eq!(measured_transfer_progress(live.disk.done, u64::MAX), Some((0.0, 0)));
+
+        worker.downloaded = u64::MAX;
+        let writing = transfer_readback(&worker, true, None);
+        assert_eq!(writing.phase, TransferActivity::DiskWrite);
+        assert_eq!(writing.network.remaining(), Some(0));
+        assert_eq!(writing.disk.remaining(), Some(u64::MAX));
+        let mut old_write = writing;
+        old_write.network_bps = u64::MAX;
+        old_write.eta_seconds = Some(1);
+        qualify(old_write, Some((0, 7)), (0, 0, None));
+        qualify(old_write, Some((u64::MAX, 7)), (0, 7, None));
+        qualify(writing, Some((0, 7)), (0, 7, None));
+
+        worker.phase = DownloadPhase::Verifying;
+        worker.paused = true;
+        worker.disk_done = 1;
+        let verifying = transfer_readback(&worker, false, Some(TransferPause::Storage));
+        assert_eq!(verifying.phase, TransferActivity::LocalVerify);
+        assert_eq!((verifying.network.done, verifying.network.total), (0, None));
+        assert_eq!((verifying.disk.done, verifying.disk.total), (1, Some(u64::MAX)));
+        qualify(verifying, None, (0, 0, None));
+        qualify(verifying, Some((0, 7)), (0, 7, None));
+
+        worker.disk_done = u64::MAX;
+        let mut settled = transfer_readback(&worker, false, None);
+        settled.disk_bps = 7;
+        qualify(settled, Some((0, 7)), (0, 0, None));
+    }
+
+    #[test]
+    fn w53_rate_qualifier_preserves_only_confirmed_wire_eta() {
+        let worker = DownloadStatus {
+            phase: DownloadPhase::Downloading,
+            download_total: u64::MAX,
+            speed: 1,
+            ..Default::default()
+        };
+        let mut sample = transfer_readback(&worker, true, None);
+        assert_eq!(rates(sample), (1, 0, Some(u64::MAX)));
+        qualify(sample, Some((1, 0)), (1, 0, Some(u64::MAX)));
+        for replaced_eta in [None, Some(0), Some(u64::MAX - 1)] {
+            sample.eta_seconds = replaced_eta;
+            qualify(sample, Some((1, 0)), (1, 0, None));
+        }
+
+        let zero = transfer_readback(&DownloadStatus { speed: 0, download_total: 0, ..worker }, true, None);
+        assert_eq!(zero.phase, TransferActivity::Waiting);
+        assert_eq!((zero.network.done, zero.network.total), (0, None));
+        qualify(zero, Some((0, 0)), (0, 0, None));
+    }
+
+    #[test]
+    fn w53_wire_and_throttle_share_bit_units_and_radix_without_changing_byte_units() {
+        use i18n::Lang::*;
+        let cases = [
+            (0, "0.0 Mbps"),
+            (1, "8 bps"),
+            (124, "992 bps"),
+            (125, "1.0 Kbps"),
+            (6_250, "50.0 Kbps"),
+            (6_251, "0.1 Mbps"),
+            (31_250, "0.3 Mbps"),
+            (125_000, "1.0 Mbps"),
+            (u64::MAX, "147573952589676.4 Mbps"),
+        ];
+        for lang in [English, SimplifiedChinese, French, Spanish, Russian] {
+            for (bytes, english) in cases {
+                let expected = if matches!(lang, French | Spanish | Russian) {
+                    english.replace('.', ",")
+                } else {
+                    english.to_owned()
+                };
+                let shown = observed_wire_rate_in(bytes, true, lang, |_| {
+                    panic!("bit units must not delegate their formatting to the byte caller")
+                });
+                assert_eq!(shown, expected, "{lang:?}: {bytes}");
+                assert_eq!(shown, observed_rate_label_in(bytes, true, lang));
+            }
+            assert_eq!(
+                observed_wire_rate_in(1024, false, lang, |bytes| format!("{} KiB/s", bytes / 1024)),
+                "1 KiB/s",
+            );
+        }
+    }
 }
