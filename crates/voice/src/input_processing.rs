@@ -73,6 +73,10 @@ const CLOSE_SAMPLES: u32 = SAMPLE_RATE * 35 / 1000;
 // addition/subtraction leaves the gate shy of its endpoint at 192/1680
 // samples; the exact level also survives a mid-ramp direction reversal.
 const GATE_FULL: u32 = OPEN_SAMPLES * CLOSE_SAMPLES;
+// Same pre-fader frame energy threshold and quiet interval as the noise
+// analyser (its orthonormal subband energy is also sum(sample^2)).
+const AGC_QUIET_ENERGY: f32 = 1e-9;
+const AGC_QUIET_RESET_FRAMES: u8 = 6; // 120 ms, not an ordinary syllable pause
 const FLOOR: f32 = 0.008; // never lift quiet input below about -42 dBFS RMS
 const TARGET_RMS: f32 = 0.12;
 const MIN_GAIN: f32 = 0.25;
@@ -85,6 +89,7 @@ pub(crate) struct InputProcessor {
     gate_level: u32,
     auto_gain: f32,
     trailing_agc_zeros: usize,
+    agc_quiet_frames: u8,
 }
 
 impl Default for InputProcessor {
@@ -96,6 +101,7 @@ impl Default for InputProcessor {
             gate_level: GATE_FULL,
             auto_gain: 1.0,
             trailing_agc_zeros: 0,
+            agc_quiet_frames: 0,
         }
     }
 }
@@ -110,6 +116,7 @@ impl InputProcessor {
         if self.config.auto_gain_control != config.auto_gain_control {
             self.auto_gain = 1.0;
             self.trailing_agc_zeros = 0;
+            self.agc_quiet_frames = 0;
         }
         self.config = config;
     }
@@ -121,6 +128,7 @@ impl InputProcessor {
         self.gate_level = if self.config.noise_gate == NoiseGateLevel::Off { GATE_FULL } else { 0 };
         self.auto_gain = 1.0;
         self.trailing_agc_zeros = 0;
+        self.agc_quiet_frames = 0;
     }
 
     /// In-place, no allocation or buffering. All authorized frames, including
@@ -160,6 +168,20 @@ impl InputProcessor {
             self.reset();
         }
         if self.config.auto_gain_control {
+            // A nonzero but sub-analysis gap can retire the old source's
+            // attenuation just like the upstream noise estimator. Small
+            // isolated pauses keep their gain; this changes neither PCM
+            // eligibility nor noise-gate hold, and does not buffer samples.
+            if sum <= AGC_QUIET_ENERGY {
+                self.agc_quiet_frames =
+                    self.agc_quiet_frames.saturating_add(1).min(AGC_QUIET_RESET_FRAMES);
+                if self.agc_quiet_frames == AGC_QUIET_RESET_FRAMES {
+                    self.auto_gain = 1.0;
+                }
+            } else {
+                self.agc_quiet_frames = 0;
+            }
+
             // A full 20 ms dropout may straddle two nonempty captures. Forget
             // the former source's gain regardless of packet alignment, while
             // leaving the gate's ordinary syllable hold/release untouched.
@@ -963,5 +985,74 @@ mod tests {
             let out = render(&mut p, transient, manual);
             assert!(out.iter().all(|x| x.abs() <= 0.960_001));
         }
+    }
+
+    #[test]
+    fn w53_m44r_sustained_subanalysis_gap_restarts_gain_without_inventing_samples() {
+        // A strong old source trains attenuation (rather than boost, which
+        // the preexisting floor cap already removes on a single quiet frame).
+        let strong = std::array::from_fn(|i| if i % 2 == 0 { 0.48 } else { -0.48 });
+        let quiet = std::array::from_fn(|i| if i % 2 == 0 { 1e-8 } else { -1e-8 });
+        let current = std::array::from_fn(|i| if i % 2 == 0 { 0.025 } else { -0.025 });
+        for gate in [NoiseGateLevel::Off, NoiseGateLevel::Low] {
+            for count in [5, 6, 20] {
+                let mut input = processor(gate, true);
+                for _ in 0..30 {
+                    render(&mut input, strong, 1.0);
+                }
+                assert!(input.auto_gain < 0.3);
+                let mut noise = DuplexFilters::default();
+                for i in 0..count {
+                    let mut gap = quiet;
+                    // Model switching optional upstream noise suppression and
+                    // manual fader without opening a device or changing AGC.
+                    if i % 2 == 0 {
+                        assert!(!noise.noise(&mut gap));
+                    }
+                    let out = render(&mut input, gap, if i % 2 == 0 { 0.5 } else { 2.0 });
+                    assert!(out.iter().zip(gap).all(|(&x, y)| x.abs() <= 2.0 * y.abs()));
+                }
+                let mut near = current;
+                assert!(!noise.noise(&mut near));
+                let actual = render(&mut input, near, 1.5);
+                let fresh = render(&mut processor(gate, true), near, 1.5);
+                if count == 5 {
+                    assert!(rms(&actual) < 0.8 * rms(&fresh), "short pause reset gain");
+                } else {
+                    assert!(actual == fresh, "old gain survived {count} sub-analysis frames: {} vs {}", rms(&actual), rms(&fresh));
+                }
+                assert!(actual.iter().all(|x| x.is_finite() && x.abs() <= 0.960_001));
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m44r_gap_counter_clears_on_observed_input_and_processing_reset() {
+        let mut input = processor(NoiseGateLevel::Off, true);
+        let voice = [0.48; FRAME];
+        let quiet = [1e-8; FRAME];
+        let fresh_voice = [0.025; FRAME];
+        let fresh = render(&mut processor(NoiseGateLevel::Off, true), fresh_voice, 1.0);
+        let cfg = input.config;
+        for _ in 0..30 {
+            render(&mut input, voice, 1.0);
+        }
+        for _ in 0..5 {
+            render(&mut input, quiet, 1.0);
+        }
+        // Above the analysis floor but below the AGC voice floor; this is
+        // non-silent input and must break the *consecutive* quiet run.
+        render(&mut input, [2e-6; FRAME], 1.0);
+        render(&mut input, quiet, 1.0);
+        assert!(rms(&render(&mut input, fresh_voice, 1.0)) < 0.85 * rms(&fresh));
+        for _ in 0..5 {
+            render(&mut input, quiet, 1.0);
+        }
+        assert_eq!(render(&mut input, fresh_voice, 0.0), [0.0; FRAME]);
+        assert_eq!(render(&mut input, fresh_voice, 1.0), fresh);
+        input.configure(InputProcessingConfig::default());
+        assert_eq!(render(&mut input, fresh_voice, 1.0), fresh_voice);
+        input.configure(cfg);
+        assert_eq!(render(&mut input, fresh_voice, 1.0), fresh);
     }
 }
