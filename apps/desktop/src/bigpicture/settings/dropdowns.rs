@@ -1556,7 +1556,7 @@ fn notification_game_anchor(
 fn w53_notify_multi_remap_retains_key_and_search_cancel_has_no_write() {
     use super::notifications::{notification_game_options, NotificationGameOption::{Entry, Search}};
     let ctx = egui::Context::default();
-    let origin = |entries: Vec<(String, String)>, selected| ListedChoiceOrigin {
+    let origin = |entries: Vec<(String, String)>, selected: usize| ListedChoiceOrigin {
         section: NOTIFICATIONS, row: Id::unique(("bp-set-row", NOTIFICATIONS, "notif-game")),
         title: "fixture".into(), value: entries[selected].1.clone(),
         options: ChoiceOptions { entries, selected: Some(selected), denied: None },
@@ -1576,7 +1576,7 @@ fn w53_notify_multi_remap_retains_key_and_search_cancel_has_no_write() {
     assert_eq!(no_match[0].0, Search);
     let mut list = ListedDropdown::default();
     let mut textures = crate::test_textures::FrameTextures::default();
-    let screen = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 640.0));
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(760.0, 640.0));
     let mut turn = |origin: &ListedChoiceOrigin, open: bool, inspect: bool, list: &mut ListedDropdown| {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused:true,
             ..Default::default() }, |ui| {

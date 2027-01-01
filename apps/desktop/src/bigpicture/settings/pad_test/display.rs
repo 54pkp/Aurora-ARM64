@@ -2119,7 +2119,7 @@ mod tests {
             ..View::default()
         };
         let now = Instant::now();
-        let at = |frame| now + Duration::from_millis(frame * 16);
+        let at = |frame: u64| now + Duration::from_millis(frame * 16);
         let mut view = fixture_view(41);
         let ingest = |view: &mut View, pad, tick| {
             view.ingest_pads_with_generation(&chosen, std::slice::from_ref(pad), false, at(tick),
