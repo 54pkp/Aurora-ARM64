@@ -152,9 +152,15 @@ struct ScopeCaptions {
 impl ScopeCaptions {
     fn read(doc: &LayoutDocument) -> Option<Self> {
         let bases = doc.editable_action_sets().ok()?.into_iter()
-            .map(|(key, name)| (key, inline_caption(&name))).collect();
+            .map(|(key, name)| {
+                let visible = visible_scope_name(&key, &name);
+                (key, visible)
+            }).collect();
         let layers = doc.editable_action_layers().ok()?.into_iter()
-            .map(|(key, name, parent)| (key, inline_caption(&name), parent)).collect();
+            .map(|(key, name, parent)| {
+                let visible = visible_scope_name(&key, &name);
+                (key, visible, parent)
+            }).collect();
         Some(Self { bases, layers })
     }
 
@@ -175,14 +181,21 @@ impl ScopeCaptions {
 }
 
 pub(super) fn base_set_caption(rows:&[(String,String)], key:&str, title:&str)->String {
-    let title=inline_caption(title);
-    named_caption(key,&title,rows.iter().filter(|(_,name)|inline_caption(name)==title).count()>1)
+    let title = visible_scope_name(key, title);
+    let duplicate = rows.iter().filter(|(id, name)| visible_scope_name(id, name) == title)
+        .take(2).count() > 1;
+    named_caption(key, &title, duplicate)
+}
+
+fn visible_scope_name(key: &str, title: &str) -> String {
+    let name = inline_caption(title);
+    // A verified imported layout can specify a blank title. Its fallback is
+    // already visible as a name, so it must participate in collision checks.
+    if name.is_empty() { inline_caption(key) } else { name }
 }
 
 fn named_caption(key: &str, name: &str, duplicate: bool) -> String {
-    let key = inline_caption(key);
-    if name.is_empty() { key }
-    else if duplicate { format!("[{key}] {name}") }
+    if duplicate { format!("[{}] {name}", inline_caption(key)) }
     else { name.to_owned() }
 }
 
@@ -469,6 +482,54 @@ mod tests{
         }}"#)).unwrap()
     }
 
+
+    #[test]
+    fn m42d_action_set_display_collision_includes_blank_title_fallback() {
+        let doc = LayoutDocument::parse(r#""controller_mappings" {
+            "aurora_layer_serial" "2"
+            "actions" { "Walk" { "title" "   " } "Drive" { "title" "Walk" } }
+            "action_layers" {
+                "AuroraLayer_1" { "title" "   " "aurora_parent_set_key" "Walk" "aurora_layer_author_version" "1" }
+                "AuroraLayer_2" { "title" "AuroraLayer_1" "aurora_parent_set_key" "Walk" "aurora_layer_author_version" "1" }
+            }
+            "preset" { "id" "1" "name" "Walk" }
+            "preset" { "id" "2" "name" "Drive" }
+            "preset" { "id" "3" "name" "AuroraLayer_1" }
+            "preset" { "id" "4" "name" "AuroraLayer_2" }
+        }"#).unwrap();
+        let bases = doc.editable_action_sets().unwrap();
+        assert_eq!(base_set_caption(&bases, "Walk", "   "), "[Walk] Walk");
+        assert_eq!(base_set_caption(&bases, "Drive", "Walk"), "[Drive] Walk");
+        assert_eq!(base_rename_target_caption(&doc, "Walk", "Scope").as_deref(), Some("Scope: [Walk] Walk"));
+        assert_eq!(base_rename_target_caption(&doc, "Drive", "Scope").as_deref(), Some("Scope: [Drive] Walk"));
+        let scope = ScopeCaptions::read(&doc).unwrap();
+        assert_eq!(scope.parent("Walk"), "[Walk] Walk");
+        assert_eq!(scope.parent("Drive"), "[Drive] Walk");
+        assert_eq!(scope.layer("Walk", "AuroraLayer_1"), "[AuroraLayer_1] AuroraLayer_1");
+        assert_eq!(scope.layer("Walk", "AuroraLayer_2"), "[AuroraLayer_2] AuroraLayer_1");
+    }
+
+    #[test]
+    fn m42d_action_set_last_layer_return_is_focus_only_and_same_parent_after_reorder() {
+        let mut doc = duplicate_title_document();
+        let removed = Operation::DeleteLayer { parent: "Walk".into(), key: "AuroraLayer_1".into() };
+        let own_add = Operation::AddLayer { parent: "Walk".into() };
+        let foreign = Operation::RenameLayer { parent: "Drive".into(), key: "AuroraLayer_2".into() };
+        let return_op = removed.after_saved(&doc);
+        assert_eq!(return_op, own_add);
+        removed.edit(&mut doc, "").unwrap();
+        let mut rows = document_rows(&doc);
+        rows.reverse(); // Row order, current ordinal and repeated display text are not identity.
+        let own_index = rows.iter().position(|(op, _, _)| op == &own_add).unwrap();
+        assert!(rows.iter().any(|(op, _, enabled)| op == &foreign && *enabled));
+        let saved = doc.write();
+        assert_eq!(return_op.return_target(&rows), Some(own_add.clone()));
+        rows[own_index].2 = false;
+        assert_eq!(return_op.return_target(&rows), None);
+        rows.remove(own_index);
+        assert_eq!(return_op.return_target(&rows), None);
+        assert_eq!(doc.write(), saved);
+    }
     #[test]
     fn w52_author_scope_follows_keys_after_parent_rename_and_empty_group() {
         let mut doc = duplicate_title_document();
