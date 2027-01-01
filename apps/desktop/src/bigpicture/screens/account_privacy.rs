@@ -166,7 +166,7 @@ struct Review {
     mode: ReviewMode,
     readback: PrivateAppReadback,
     opener: Id,
-    dlc: usize,
+    shown: Status,
 }
 
 #[cfg(test)]
@@ -175,7 +175,7 @@ struct SyntheticReview {
     gate: ReviewGate,
     mode: ReviewMode,
     opener: Id,
-    dlc: usize,
+    shown: Status,
 }
 
 /// The actor sends the result before publishing the watch's live proof.
@@ -347,7 +347,7 @@ impl Panel {
             if saved_scope == scope {
                 if self.synthetic_review.is_some_and(|r|
                     r.gate.scope != scope
-                        || review_mode_for_status(saved_status, r.gate.desired) != Some(r.mode))
+                        || saved_status != r.shown)
                 {
                     self.fail(Status::Expired);
                     return Status::Expired;
@@ -369,8 +369,8 @@ impl Panel {
             Some(PrivateAppViewState::Ready(read)) => {
                 if let Some(status) = readback_status(&read, scope, state) {
                     if self.review.as_ref().is_some_and(|r|
-                        readback_status(&r.readback, scope, state).is_none_or(|live|
-                            review_mode_for_status(live, r.gate.desired) != Some(r.mode)))
+                        status != r.shown
+                            || readback_status(&r.readback, scope, state) != Some(r.shown))
                     {
                         self.fail(Status::Expired);
                         return Status::Expired;
@@ -387,9 +387,15 @@ impl Panel {
     pub(in crate::bigpicture) fn review_details(&self) -> Option<(bool, usize, Id, ReviewMode)> {
         #[cfg(test)]
         if let Some(r) = self.synthetic_review {
-            return Some((r.gate.desired, r.dlc, r.opener, r.mode));
+            let Status::Ready { dlc, .. } = r.shown else { return None };
+            return Some((r.gate.desired, dlc, r.opener, r.mode));
         }
-        self.review.as_ref().map(|r| (r.gate.desired, r.dlc, r.opener, r.mode))
+        let r = self.review.as_ref()?;
+        // The actor can revoke the proof after this frame sampled status.
+        // Do not display the old desired offer when its lease disappeared.
+        if r.readback.app_ids().is_none() { return None; }
+        let Status::Ready { dlc, .. } = r.shown else { return None };
+        Some((r.gate.desired, dlc, r.opener, r.mode))
     }
 
     pub(in crate::bigpicture) fn begin_review(&mut self, scope: Scope, state: &State,
@@ -403,21 +409,20 @@ impl Panel {
                 return false;
             }
             let Some(mode) = review_mode_for_status(saved_status, desired) else { return false };
-            let Status::Ready { dlc, .. } = saved_status else { return false };
             self.bump();
             self.synthetic_review = Some(SyntheticReview {
                 gate: ReviewGate { scope, shown_at: frame, revision: self.revision, desired },
-                mode, opener, dlc,
+                mode, opener, shown: saved_status,
             });
             return true;
         }
         let Some(readback) = self.readback(scope, state) else { return false };
-        let Some(status @ Status::Ready { dlc, .. }) = readback_status(&readback, scope, state) else { return false };
+        let Some(status) = readback_status(&readback, scope, state) else { return false };
         let Some(mode) = review_mode_for_status(status, desired) else { return false };
         self.bump();
         self.review = Some(Review {
             gate: ReviewGate { scope, shown_at: frame, revision: self.revision, desired },
-            mode, readback, opener, dlc,
+            mode, readback, opener, shown: status,
         });
         true
     }
@@ -492,7 +497,7 @@ impl Panel {
             if self.scope != scope
                 || !review.gate.admits(scope, frame, revision)
                 || !review.gate.scope.current(state)
-                || valid_status.is_none_or(|s| review_mode_for_status(s, review.gate.desired) != Some(review.mode))
+                || valid_status != Some(review.shown)
             {
                 self.fail(Status::Expired);
                 return false;
@@ -514,7 +519,10 @@ impl Panel {
             self.fail(Status::Expired);
             return false;
         };
-        if review_mode_for_status(observed, review.gate.desired) != Some(review.mode) {
+        if observed != review.shown
+            || self.readback(review.gate.scope, state)
+                .and_then(|read| readback_status(&read, review.gate.scope, state)) != Some(review.shown)
+        {
             self.fail(Status::Expired);
             return false;
         }
@@ -908,6 +916,65 @@ mod tests {
         assert!(!panel.confirm(Some(live), &state, &client, 8, rev_before_switch));
         assert!(panel.take_test_confirm_writes().is_empty());
         assert_eq!(panel.status(&state), Status::Unavailable);
+    }
+
+
+    #[test]
+    fn m43q_privacy_review_retires_before_paint_when_exact_summary_changes() {
+        use client::{Event, Link};
+
+        let live = scope(7, 9, 42, 1);
+        let opener = Id::new("m43q-privacy-review-opener");
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "synthetic".into() });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Apps(vec![
+            model::OwnedApp { app_id: 42, kind: "game".into(), ..Default::default() },
+            model::OwnedApp { app_id: 100, kind: "dlc".into(), parent: Some(42), ..Default::default() },
+            model::OwnedApp { app_id: 101, kind: "dlc".into(), parent: Some(42), ..Default::default() },
+        ]));
+        publish_license(&mut state, live, &[42, 100, 101]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        let shown = Status::Ready { private: true, dlc: 2, mixed: true };
+        // The painter calls status before reading/rendering review_details.
+        // In particular, the restricted-DLC row can still offer Invert for
+        // desired=false; comparing only the mode would keep the old count.
+        for next in [
+            Status::Ready { private: true, dlc: 1, mixed: true },
+            Status::Ready { private: true, dlc: 2, mixed: false },
+            Status::Ready { private: false, dlc: 2, mixed: true },
+            Status::MissingProof,
+        ] {
+            let mut panel = Panel::default();
+            panel.enter(Some(live), 10);
+            panel.inject_test_status(live, shown);
+            assert!(panel.begin_review(live, &state, 10, opener, false));
+            assert_eq!(panel.review_details(), Some((false, 2, opener, ReviewMode::Invert)));
+            let prior_revision = panel.revision();
+            panel.enter(Some(live), 11);
+            assert_eq!(panel.status(&state), shown);
+            assert!(panel.reviewing(), "unchanged current proof keeps the review cancellable");
+            panel.inject_test_status(live, next);
+            assert_eq!(panel.status(&state), Status::Expired, "new readback={next:?}");
+            assert!(panel.review_details().is_none(), "never paint the prior more-public offer");
+            assert!(panel.take_review_return(Some(live)));
+            assert!(!panel.take_review_return(Some(live)));
+            assert!(panel.cancel_review().is_none());
+            assert!(!panel.confirm(Some(live), &state, &client, 11, prior_revision));
+            assert!(panel.take_test_confirm_writes().is_empty());
+            assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+
+            // A new current, independent preview can open and cancel without a write.
+            let fresh = Status::Ready { private: false, dlc: 1, mixed: false };
+            panel.enter(Some(live), 12);
+            panel.inject_test_status(live, fresh);
+            assert!(panel.begin_review(live, &state, 12, opener, true));
+            assert_eq!(panel.review_details(), Some((true, 1, opener, ReviewMode::Invert)));
+            assert_eq!(panel.cancel_review(), Some(opener));
+            assert!(panel.take_test_confirm_writes().is_empty());
+        }
     }
 
     #[test]
