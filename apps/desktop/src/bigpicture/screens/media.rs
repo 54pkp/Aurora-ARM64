@@ -18531,6 +18531,156 @@ mod tests {
         assert!(!view.shows_source(&Page::Media(42), 3, Some(&key.source), key));
     }
 
+
+    #[test]
+    fn m43d_trim_terminal_cannot_rebind_a_new_range_or_clip() {
+        const CHILD: &str = "AURORA_TEST_M43D_TRIM_TERMINAL_CHILD";
+        const DONE: &str = "m43d_trim_terminal_ok";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let selector = format!("{module}::m43d_trim_terminal_cannot_rebind_a_new_range_or_clip");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &selector, "--nocapture", "--",
+                "--demo", "--no-local", "--no-auto-login"])
+                .env(CHILD, "1")
+                .env_remove("AURORA_ODIN_SESSION")
+                .env_remove("AURORA_SWAY_PID")
+                .env_remove("SWAYSOCK");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT", "TMP", "TEMP", "TMPDIR"] {
+                child.env(key, home.path());
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{output:?}");
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let mut fixture = Box::pin(async {
+            let ctx = egui::Context::default();
+            let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+            std::future::ready(()).await;
+            assert!(app.demo, "must not construct a real client");
+            let (commands, mut observed) = tokio::sync::mpsc::unbounded_channel();
+            app.client = client::Client::from_sender(commands);
+            app.demo = false;
+            m43d_replay_trim_terminals(&mut app, &ctx);
+            assert!(observed.try_recv().is_err(), "fixture must not send a client command");
+        });
+        assert!(fixture.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+        println!("{DONE}");
+    }
+
+    #[inline(never)]
+    fn m43d_replay_trim_terminals(app: &mut SteamApp, ctx: &egui::Context) {
+        let dir = tempfile::tempdir().unwrap();
+        let second = dir.path().join("aurora_clip_42_101.mp4");
+        std::fs::write(&second, synthetic_movie(10)).unwrap();
+        let second_stamp = recording::TrimSourceStamp::read(&second).unwrap();
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.steam_id = 7;
+        app.state.launch_epoch = 99;
+        app.state.link = client::Link::Online;
+        app.local.steam_root = dir.path().to_owned();
+        app.bigpicture.active = true;
+        app.bigpicture.open(Page::Media(42), 0.0);
+
+        for (case, edited, switched) in [(0, false, false), (1, true, false), (2, true, true)] {
+            let (mut jobs, tx) = w18_trim_fixture(dir.path());
+            let pending = jobs.pending.as_mut().unwrap();
+            pending.job.job_id = 17 + case;
+            pending.origin.page_epoch = app.bigpicture.page_focus_epoch;
+            let job_id = pending.job.job_id;
+            let original = pending.job.key.clone();
+            let stale_name = dir.path().join("aurora_clip_42_200.mp4");
+            let mut draft = pending.draft.clone();
+            let scope = recording::RecordingScope {
+                account: 7, app_id: 42, session: 6, output: "synthetic".into(),
+            };
+
+            {
+                let bp = &mut app.bigpicture;
+                bp.media = Gallery {
+                    scope: Some((7, 42, dir.path().to_owned())),
+                    scope_login_epoch: 99,
+                    tab: MediaTab::Clips,
+                    album: Some(Album {
+                        dir: None, path: PathBuf::new(), game_shots: vec![],
+                        incomplete_game_shots: false, recording_read: RecordingRead::Complete,
+                        recordings_dir: Some(Arc::new(File::open(dir.path()).unwrap())),
+                        recordings_path: Some(dir.path().to_owned()),
+                        names: vec![original.source.file_name().unwrap().to_owned(),
+                                    second.file_name().unwrap().to_owned()],
+                        thumb_stamps: vec![None; 2], modified: vec![SystemTime::UNIX_EPOCH; 2],
+                        display_times: vec![], sizes: vec![], durations: vec![],
+                        sources: vec![EntrySource::Recordings; 2], at: 0, label: String::new(),
+                        inspected: None, selected_id: None,
+                    }),
+                    ..Default::default()
+                };
+                bp.media.begin_trim(&mut bp.focus, draft.clone());
+                bp.media.finish_trim_submission(&mut bp.focus, job_id);
+                if switched {
+                    bp.media.retire_trim_navigation();
+                    bp.media.album.as_mut().unwrap().at = 1;
+                    draft.source_path = second.clone();
+                    draft.source_stamp = Some(second_stamp);
+                }
+                if edited {
+                    assert!(draft.step_start(9_999), "collapse to the final millisecond of the old span");
+                    assert_eq!(draft.range.duration_ms(), 1);
+                    bp.media.begin_trim(&mut bp.focus, draft.clone());
+                }
+            }
+            let current = draft.review_key().unwrap();
+            let focus = app.bigpicture.focus.current;
+            let pending_focus = app.bigpicture.media.pending_focus;
+            let before = app.toasts.len();
+            if switched {
+                pending.job.trace.scope.set(scope.clone()).unwrap();
+                // The fake sender stands at the verified worker boundary; no render or write.
+                assert!(tx.send(TrimTerminal::Saved(VerifiedTrimCompletion {
+                    key: original.clone(), duration_ms: original.range.duration_ms(),
+                    path: stale_name, published: original.stamp, scope, job_id, tagged_app: 42,
+                })).is_ok());
+            } else {
+                assert!(tx.send(TrimTerminal::Failed("synthetic trim failure")).is_ok());
+            }
+            app.recording_trim = jobs;
+            // A completed but not yet consumed receiver still owns the single lane.
+            assert!(matches!(start_recording_trim(app, ctx, 42, 0, draft, current.clone()),
+                Err(message) if message == t!("Recording is busy")));
+            poll_recording_trim(app, case as f64 + 1.0);
+            assert!(!app.recording_trim.is_pending());
+            assert!(app.bigpicture.media.pending_focus_clip.is_none(),
+                "late output must not queue its filename for the new clip");
+            assert!(app.bigpicture.media.pending_trim_stamp.is_none());
+            assert!(app.bigpicture.media.trim_focus_job.is_none());
+            let reopened = app.bigpicture.media.trim.as_ref().unwrap();
+            assert_eq!(reopened.review_key(), Some(current.clone()));
+            assert!(!reopened.reviewed);
+            if edited {
+                assert_eq!(app.bigpicture.focus.current, focus);
+                assert_eq!(app.bigpicture.media.pending_focus, pending_focus);
+                assert!(app.bigpicture.media.trim_review.is_none(),
+                    "old failure cannot become Retry for the current range");
+            } else {
+                assert!(matches!(app.bigpicture.media.trim_review.as_ref(),
+                    Some(TrimReview::Failed { key, .. }) if key == &original));
+                assert!(!exact_review_ready(app.bigpicture.media.trim_review.as_ref(), &current),
+                    "retry requires fresh endpoint review of this exact range");
+                assert_eq!(app.toasts.len(), before);
+            }
+            let after = app.toasts.len();
+            poll_recording_trim(app, case as f64 + 2.0);
+            assert_eq!(app.toasts.len(), after, "the terminal was consumed once");
+        }
+    }
+
     #[test]
     fn w18_trim_late_verified_terminal_does_not_target_another_visit() {
         let dir = tempfile::tempdir().unwrap();
