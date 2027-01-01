@@ -313,7 +313,11 @@ impl EntryGate {
     fn confirmed_wake(&mut self) {
         if let Some(scope) = self.last_safe.take().or(self.covered_safe.take()) { self.wake = Some(scope); }
     }
-    fn take_wake(&mut self, scope: Scope) -> bool { self.wake.take() == Some(scope) }
+    fn take_wake(&mut self, scope: Scope, interacted: bool) -> bool {
+        // Consume even when a fresh action wins. The deferred wake cover
+        // must not steal that action or open on the following idle frame.
+        self.wake.take() == Some(scope) && !interacted
+    }
     fn cover(&mut self, scope: Scope) {
         self.covered_safe = self.last_safe.take().or(self.covered_safe).filter(|old| *old == scope);
         self.wake = self.wake.filter(|old| *old == scope);
@@ -631,7 +635,7 @@ impl Runtime {
         self.gate.covered_safe=None;
         self.gate.last_safe=Some(scope);
         let preview=take_preview(ctx,scope,last,preview_visit);
-        let wake=self.gate.take_wake(scope);
+        let wake=self.gate.take_wake(scope, interacted);
         let preview_origin = self.preview_origin();
         if self.owns_existing_frame(scope, prefs, preview_visit) {
             if let Some((owner, visit)) = preview_origin
@@ -1453,20 +1457,47 @@ mod tests {
         let mut gate = EntryGate::default();
         gate.cover(a);
         gate.confirmed_wake();
-        assert!(!gate.take_wake(a), "a power menu cannot mint a safe witness");
+        assert!(!gate.take_wake(a, false), "a power menu cannot mint a safe witness");
         gate.last_safe = Some(a);
         gate.cover(a); gate.cover(a);
         assert!(gate.last_safe.is_none(), "a preview may not inherit the covered surface");
-        assert!(!gate.take_wake(a), "open/cancel is not a system wake");
+        assert!(!gate.take_wake(a, false), "open/cancel is not a system wake");
         gate.confirmed_wake(); gate.confirmed_wake();
         gate.cover(a); // QAM/Guide still covers ROOT for the first wake frame.
-        assert!(gate.take_wake(a)); assert!(!gate.take_wake(a));
+        assert!(gate.take_wake(a, false)); assert!(!gate.take_wake(a, false));
         for other in [b, next] {
             gate.last_safe = Some(a); gate.cover(a); gate.cover(other);
-            gate.confirmed_wake(); assert!(!gate.take_wake(other)); assert!(!gate.take_wake(a));
+            gate.confirmed_wake(); assert!(!gate.take_wake(other, false)); assert!(!gate.take_wake(a, false));
         }
         gate.last_safe = Some(a); gate.cover(a); gate.retire(); // logout/game/PIN path
-        gate.confirmed_wake(); assert!(!gate.take_wake(a));
+        gate.confirmed_wake(); assert!(!gate.take_wake(a, false));
+    }
+
+    #[test]
+    fn m43f_wake_yields_to_first_live_root_input_without_replaying() {
+        let now = Instant::now();
+        let ctx = Context::default();
+        let mut rt = synthetic_launch(now, false);
+        let scope = rt.active.as_ref().unwrap().scope;
+        let (old_player, old_probe) = playback::Movie::pending_fixture();
+        rt.active.as_mut().unwrap().player = Some(old_player);
+        rt.gate.last_safe = Some(scope);
+
+        rt.confirmed_wake();
+        assert!(rt.active.is_none(), "no old decoder may survive suspend");
+        assert!(old_probe.try_send(true).is_err());
+        // The safety menu can delay admission. On return to the same live
+        // interactive target, an already supplied fresh action takes priority.
+        rt.cover_same_login(&ctx, scope);
+        assert!(!rt.gate.take_wake(scope, true));
+        assert!(!rt.gate.take_wake(scope, false), "the next idle frame must not restart it");
+        assert!(!rt.legacy_intro());
+
+        // A distinct genuine wake with no input still admits exactly once.
+        rt.gate.last_safe = Some(scope);
+        rt.confirmed_wake();
+        assert!(rt.gate.take_wake(scope, false));
+        assert!(!rt.gate.take_wake(scope, false));
     }
 
     #[test]
@@ -1483,13 +1514,13 @@ mod tests {
         rt.cover_same_login(&ctx, a);
         assert!(rt.active.is_none(), "confirmed wake never paints over the power menu");
         // Resolving a safe ROOT frame consumes the same gate as prepare().
-        assert!(rt.gate.take_wake(a));
-        assert!(!rt.gate.take_wake(a));
+        assert!(rt.gate.take_wake(a, false));
+        assert!(!rt.gate.take_wake(a, false));
         rt.gate.last_safe = Some(a); rt.cover_same_login(&ctx, a);
         rt.check_login(&ctx, a.owner, a.epoch + 1); rt.confirmed_wake();
-        assert!(!rt.gate.take_wake(a));
+        assert!(!rt.gate.take_wake(a, false));
         rt.gate.last_safe = Some(a); rt.cover_same_login(&ctx, a);
-        rt.retire(&ctx); rt.confirmed_wake(); assert!(!rt.gate.take_wake(a));
+        rt.retire(&ctx); rt.confirmed_wake(); assert!(!rt.gate.take_wake(a, false));
     }
 
     #[test]
@@ -1504,10 +1535,10 @@ mod tests {
         gate.arm();
         assert!(!gate.admit_launch(Some(old.owner), Some(old), true, false, now));
         gate.last_safe=Some(old);gate.confirmed_wake();
-        assert!(!gate.take_wake(new));assert!(!gate.take_wake(old));
+        assert!(!gate.take_wake(new, false));assert!(!gate.take_wake(old, false));
         gate.last_safe=Some(new);gate.confirmed_wake();gate.confirmed_wake();
-        assert!(gate.take_wake(new));assert!(!gate.take_wake(new));
-        gate.last_safe=Some(new);gate.retire();gate.confirmed_wake();assert!(!gate.take_wake(new));
+        assert!(gate.take_wake(new, false));assert!(!gate.take_wake(new, false));
+        gate.last_safe=Some(new);gate.retire();gate.confirmed_wake();assert!(!gate.take_wake(new, false));
     }
 
     #[test]
@@ -1925,6 +1956,6 @@ mod tests {
         assert!(hide_probe_tx.try_send(true).is_err());
         assert!(hidden.failed_sources.is_empty());
         assert!(hidden.legacy_intro());
-        assert!(hidden.gate.take_wake(scope));
+        assert!(hidden.gate.take_wake(scope, false));
     }
 }
