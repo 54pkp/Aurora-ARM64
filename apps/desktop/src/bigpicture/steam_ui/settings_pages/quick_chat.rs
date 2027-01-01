@@ -468,4 +468,125 @@ mod tests {
         fence.observe(6,false);
         assert!(!fence.blocked(6));
     }
+
+    #[test]
+    fn m49b_quick_chat_adjacent_fields_adapt_and_keep_painted_values_separate() {
+        // Official keyboard bottom tree: 64 CSS-px rows, 40px input height,
+        // 250px input width, 12px inset and six-pixel row separation.
+        for factor in [1.0, 1.5] {
+            let scale = 1.42 * factor;
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+            let normal = row_height(scale, 20.0 * scale);
+            let wrapped = row_height(scale, 70.0 * scale);
+            assert!((normal - 64.0 * scale).abs() < 0.01);
+            assert!((wrapped - 94.0 * scale).abs() < 0.01);
+            let first = Rect::from_min_size(pos2(438.0, 207.0), vec2(1429.0, wrapped));
+            let second = Rect::from_min_size(
+                pos2(first.left(), first.bottom() + 6.0 * scale),
+                vec2(first.width(), normal),
+            );
+            let one = field_geometry(first, scale).unwrap();
+            let two = field_geometry(second, scale).unwrap();
+            assert!(first.contains_rect(one.field) && second.contains_rect(two.field));
+            assert!(one.field.bottom() < two.field.top());
+            assert!(!one.field.contains(two.field.center()));
+            assert!(!two.field.contains(one.field.center()));
+            assert!((one.field.width() - 250.0 * scale).abs() < 0.01);
+            assert!((one.field.height() - 40.0 * scale).abs() < 0.01);
+            assert!((first.right() - one.field.right() - 12.0 * scale).abs() < 0.01);
+
+            // The top field is partially hidden by the current scroll clip.
+            // Different synthetic values must stay in their own clipped
+            // painters even with long strings and the adjacent focused row.
+            let clip = Rect::from_min_max(pos2(first.left(), one.field.center().y), screen.max);
+            let values = ["Synthetic A ".repeat(40), "Synthetic B ".repeat(40)];
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    paint_field(ui.painter(), one, clip, "Option 1", Some(&values[0]),
+                        false, scale, FontId::proportional(16.0 * scale));
+                    paint_field(ui.painter(), two, clip, "Option 2", Some(&values[1]),
+                        true, scale, FontId::proportional(16.0 * scale));
+                },
+            );
+            textures.with_frame(&mut output, |_, output| {
+                for (geometry, value) in [(one, &values[0]), (two, &values[1])] {
+                    let matches: Vec<_> = output.shapes.iter().filter_map(|item| match &item.shape {
+                        egui::Shape::Text(text) if &text.galley.job.text == value => Some((item.clip_rect, text)),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(matches.len(), 1);
+                    let (actual_clip, text) = matches[0];
+                    assert!(actual_clip.is_positive());
+                    assert!(geometry.field.contains_rect(actual_clip));
+                    assert!(clip.contains_rect(actual_clip));
+                    assert!(text.galley.elided && text.galley.rows.len() == 1);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn m49b_quick_chat_retired_ime_and_scroll_do_not_replay_into_neighbor() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut guard = RootFence::default();
+        guard.observe(1, true);
+        assert!(!guard.accept_local(1, true));
+        assert!(guard.accept_local(2, false));
+        guard.nav = Some((2, 2, osk::OskInput { confirm: true, ..Default::default() }));
+        guard.observe_preedit_back(2);
+        assert!(guard.nav.is_none() && guard.preedit_back_wait);
+        guard.observe(2, false);
+        assert!(guard.draining && guard.blocked(2));
+
+        let stale = vec![
+            egui::Event::Text("old text".into()),
+            egui::Event::Paste("old paste".into()),
+            egui::Event::Ime(egui::ImeEvent::Commit("old composition".into())),
+            egui::Event::Copy,
+            egui::Event::Cut,
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -48.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerMoved(pos2(30.0, 40.0)),
+        ];
+        let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            ctx.input_mut(|i| {
+                i.events = stale.clone();
+                i.raw.events = stale.clone();
+                i.smooth_scroll_delta = vec2(0.0, -48.0);
+            });
+            // A held confirm or old release frame cannot open the adjacent field.
+            assert!(!guard.accept_local(3, false));
+            discard_private_events(ctx);
+            discard_retired_scroll(ctx);
+            ctx.input(|i| {
+                for events in [&i.events, &i.raw.events] {
+                    assert_eq!(events.len(), 1);
+                    assert!(matches!(events[0], egui::Event::PointerMoved(_)));
+                }
+                assert_eq!(i.smooth_scroll_delta, egui::Vec2::ZERO);
+            });
+            assert!(guard.blocked(3) && guard.nav.is_none());
+        });
+        textures.finish(&mut output);
+        guard.observe(4, false);
+        assert!(!guard.accept_local(4, true) && guard.blocked(4));
+        guard.observe(5, false);
+        assert!(!guard.blocked(5));
+        // Fresh ownership still needs its own opening neutral frame.
+        guard.observe(5, true);
+        assert!(!guard.accept_local(5, false));
+        assert!(!guard.accept_local(6, true));
+        assert!(guard.accept_local(7, false));
+    }
 }

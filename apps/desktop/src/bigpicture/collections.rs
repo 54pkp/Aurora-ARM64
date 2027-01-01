@@ -354,7 +354,7 @@ pub(super) struct Local {
     revision: u64,
     reveal_group: Option<GroupReturn>,
     edit_visit: Option<MembershipVisit>,
-    recovered_group_frame: Option<(u64, Id)>,
+    recovered_group_frame: Option<(u64, GroupReturn)>,
     shelf: Option<Shelf>,
     membership_input: MembershipInput,
     modal_scroll: Option<(Id, super::focus::Scroller)>,
@@ -394,7 +394,9 @@ impl Local {
     }
 
     pub(super) fn deleting(&self) -> bool { matches!(self.mode, Mode::Delete(_)) }
-    pub(super) fn typed_keyboard_allowed(&self)->bool { matches!(self.mode,Mode::Rename(_)|Mode::Rules(_)) }
+    pub(super) fn typed_keyboard_allowed(&self)->bool {
+        matches!(self.mode,Mode::Rules(_)) || matches!(self.mode,Mode::Rename(_)) && !self.rename_pending()
+    }
 
     pub(crate) fn group_generation(&self, owner: SteamId, key: u64) -> Option<u64> {
         if owner == 0 || self.owner != owner { return None; }
@@ -432,6 +434,45 @@ impl Local {
             return None;
         }
         Some(self.reveal_group.take()?.resolve(keys))
+    }
+
+    // The compact caller has no groups projection when the shelf read
+    // failed. Missing data is not an observed empty list.
+    fn take_compact_group_return(&mut self, ready: bool) -> Option<Option<u64>> {
+        let shelf = self.shelf.as_ref()?;
+        let keys: Vec<_> = (0..shelf.groups().len()).map(|i| shelf.id(i)).collect();
+        self.take_group_return(ready, keys)
+    }
+
+    // Repeated layout passes must resolve against the current ordered keys,
+    // not reuse a pixel/focus Id from an earlier projection of this frame.
+    // Preserve the original observed order, never adopt newly inserted keys.
+    fn recover_group_frame(
+        &mut self,
+        frame: u64,
+        ready: bool,
+        keys: impl IntoIterator<Item = u64>,
+    ) -> Option<Option<u64>> {
+        let target = if let Some((_, target)) = self.recovered_group_frame.as_ref()
+            .filter(|(seen, _)| *seen == frame)
+        {
+            target.clone()
+        } else {
+            if !ready { return None; }
+            let target = self.reveal_group.take()?;
+            self.recovered_group_frame = Some((frame, target.clone()));
+            target
+        };
+        Some(target.resolve(keys))
+    }
+
+    // A later pass may have lost its shelf altogether. Preserve the return
+    // for a real retry, rather than consuming it against unavailable data.
+    fn repark_group_frame(&mut self, frame: u64) {
+        if self.recovered_group_frame.as_ref().is_some_and(|(seen, _)| *seen == frame) {
+            let (_, target) = self.recovered_group_frame.take().expect("same frame");
+            self.reveal_group = Some(target);
+        }
     }
 
     fn retry(&mut self) {
@@ -1676,6 +1717,12 @@ fn collection_editor_field_hit(clip: Rect, field: Rect) -> bool {
         && field.width() >= super::paint::MIN_HIT_TARGET_PX
 }
 
+fn collection_editor_field_interactive(clip: Rect, field: Rect, keyboard: bool, rename_pending: bool) -> bool {
+    // A written-but-unconfirmed receipt offers Refresh/Close only. Its
+    // draft remains visible, but no focusable text field with a dead A.
+    !keyboard && !rename_pending && collection_editor_field_hit(clip, field)
+}
+
 fn collection_editor_field_ink(field: Rect, s: f32) -> (Rect, f32) {
     // Keep the same horizontally scrolling single-line painter even in the
     // short keyboard-only presentation. Never invert its text/caret clip.
@@ -1785,9 +1832,7 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
     if !steam_skin && preview_ui_active(ui) {
         // Same durable-key fallback as the Steam grid, including the last
         // group deleted while the previous editor was open.
-        let keys: Vec<_> = bp.local_groups.shelf.as_ref().map(|shelf|
-            (0..shelf.groups().len()).map(|i| shelf.id(i)).collect()).unwrap_or_default();
-        if let Some(target) = bp.local_groups.take_group_return(true, keys) {
+        if let Some(target) = bp.local_groups.take_compact_group_return(true) {
             bp.focus.pause_frame();
             bp.focus.current = None;
             bp.focus.by_pointer = false;
@@ -1839,7 +1884,7 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
         let first_draw = bp.local_groups.membership_input.begin(frame);
         let browse = preview_ui_active(ui) && !modal_open && !back_key && !scope_changed;
         let restoring = bp.local_groups.reveal_group.is_some()
-            || bp.local_groups.recovered_group_frame.is_some_and(|(seen, _)| seen == frame);
+            || bp.local_groups.recovered_group_frame.as_ref().is_some_and(|(seen, _)| *seen == frame);
         // OSK, options and a pending return get first refusal before tabs/tiles can consume A.
         if browse && (f.y || options_key || restoring) {
             bp.focus.take_press();
@@ -1856,6 +1901,7 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
         y = tab_bottom + 28.0 * vs;
 
         if error {
+            bp.local_groups.repark_group_frame(frame);
             let card_w = super::steam_ui::modals::confirm_card_width(f.view, vs);
             let card_h = (220.0 * vs + 80.0 * (text_s - vs)).min(f.view.height());
             let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
@@ -1942,17 +1988,8 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
             && !options_key && !f.y && !f.lb && !f.rb && card_clip.is_positive()
             && membership_surface(bp, ui, f, visit);
         let recovered = if browse {
-            if let Some((seen, id)) = bp.local_groups.recovered_group_frame.filter(|(seen, _)| *seen == frame) {
-                debug_assert_eq!(seen, frame);
-                Some(id)
-            } else {
-                let id = bp.local_groups.take_group_return(restore_ready, groups.iter().map(|g| g.0))
-                    .map(|key| key.map_or_else(|| item(1, 0), |key| item(4, key)));
-                if let Some(id) = id {
-                    bp.local_groups.recovered_group_frame = Some((frame, id));
-                }
-                id
-            }
+            bp.local_groups.recover_group_frame(frame, restore_ready, groups.iter().map(|g| g.0))
+                .map(|key| key.map_or_else(|| item(1, 0), |key| item(4, key)))
         } else {
             None
         };
@@ -2393,7 +2430,7 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
             if bp.library_search_open {
                 bp.osk.field_rect = visible_field.then_some(field_rect);
             }
-            let hit = (!bp.library_search_open && collection_editor_field_hit(clip, field_rect))
+            let hit = collection_editor_field_interactive(clip, field_rect, bp.library_search_open, rename_pending)
                 .then(|| bp.focus.item(ui, item(1, 0), field_rect, clip, super::focus::Place::Page));
             let field_focused = hit.as_ref().is_some_and(|h| h.focused);
             if field_focused { bp.focus.hide_ring(); }
@@ -2611,6 +2648,25 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
         let row_h = (72.0 * s).max(44.0);
         let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, row_h));
         y += row_h + (10.0 * s).max(6.0);
+        if code == 1 && bp.local_groups.rename_pending() {
+            // Preserve the compact row's existing geometry and copy, but
+            // paint it as the receipt description only: no focus or click.
+            let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+            let cy = rect.center().y;
+            let text_x = rect.left() + 49.0 * s;
+            let value_w = if hint.is_empty() { 0.0 } else { rect.width() * 0.30 };
+            p.rect_filled(rect, super::paint::radius(10.0 * s), f.t.surface);
+            p.text(pos2(rect.left() + 23.0 * s, cy), Align2::CENTER_CENTER, icon,
+                ui::widgets::font(21.0 * s), f.t.accent);
+            super::paint::line(&p, pos2(text_x, cy), Align2::LEFT_CENTER, label,
+                ui::widgets::font_semibold(21.0 * s), f.t.text,
+                (rect.right() - text_x - value_w - 16.0 * s).max(1.0));
+            if !hint.is_empty() {
+                super::paint::line(&p, pos2(rect.right() - 16.0 * s, cy), Align2::RIGHT_CENTER,
+                    hint, ui::widgets::font_medium(18.0 * s), f.t.text_dim, value_w);
+            }
+            return false;
+        }
         if code == 1 && bp.library_search_open { bp.osk.field_rect = Some(rect); }
         let typing = code == 1 && bp.library_search_open;
         let hit = collection_row(bp, ui, f, id, rect, icon, if typing { "" } else { label }, if typing { "" } else { hint });
@@ -6996,6 +7052,100 @@ mod tests {
             assert!(!bp.focus.exists(old_inline));
         });
         textures.finish(&mut out);
+    }
+
+
+    #[test]
+    fn m49c_rename_cancel_refresh_does_not_lose_the_observed_return() {
+        let before: Shelf = serde_json::from_str(
+            r#"{"owner":41,"generation":4,"ids":[11,73,14],"groups":[{"name":"Left","games":[]},{"name":"Original","games":[]},{"name":"Right","games":[]}]}"#
+        ).unwrap();
+        let mut local = Local { owner: 41, shelf: Some(before.clone()), ..Default::default() };
+        let visit = MembershipVisit { owner: 41, login: 5, subject: EditSubject::Steam(7), visit: 8 };
+        assert!(!local.bind_edit_visit(visit));
+        assert!(local.begin_rename(41, visit.visit, 73, "Original"));
+        local.draft = "Duplicate".into();
+        // Simulate actual Back: no live Shelf mutation or original edit ticket.
+        assert!(local.cancel());
+        assert_eq!(local.shelf.as_ref(), Some(&before));
+        assert!(local.draft.is_empty() && local.rename_editor.is_none());
+        assert!(matches!(local.submit_rename(41, visit.visit, 73, "Duplicate"), RenameStep::Rejected(Error::Stale)));
+        let return_to = GroupReturn::Around(73, vec![11, 73, 14]);
+        assert_eq!(local.reveal_group, Some(return_to.clone()));
+        local.shelf = None; // failed async read, not an empty result
+        assert_eq!(local.take_compact_group_return(true), None);
+        assert_eq!(local.reveal_group, Some(return_to.clone()));
+        assert_eq!(local.recover_group_frame(10, false, []), None);
+
+        let after: Shelf = serde_json::from_str(
+            r#"{"owner":41,"generation":5,"ids":[91,14,73,11],"groups":[{"name":"Duplicate","games":[]},{"name":"Right","games":[]},{"name":"Ｄｕｐｌｉｃａｔｅ","games":[]},{"name":"Left","games":[]}]}"#
+        ).unwrap();
+        local.shelf = Some(after.clone());
+        assert_eq!(local.take_compact_group_return(false), None);
+        assert_eq!(local.recover_group_frame(11, true, [91,14,73,11]), Some(Some(73)));
+        // Same cumulative frame re-layout after an asynchronous replacement:
+        // follow the observed neighbor, not the new occupant or name.
+        assert_eq!(local.recover_group_frame(11, false, [91,14,11]), Some(Some(14)));
+        assert_eq!(local.recover_group_frame(11, false, [91,11]), Some(Some(11)));
+        assert_eq!(local.recover_group_frame(11, false, [91]), Some(None));
+        local.repark_group_frame(11);
+        assert_eq!(local.reveal_group, Some(return_to));
+        local.shelf = None;
+        assert_eq!(local.take_compact_group_return(true), None);
+        local.shelf = Some(after.clone());
+        assert_eq!(local.take_compact_group_return(true), Some(Some(73)));
+        assert_eq!(local.take_compact_group_return(true), None);
+        assert_eq!(local.recover_group_frame(12, true, [91,14,73,11]), None);
+        assert_eq!(local.shelf.as_ref(), Some(&after));
+
+        // A genuine empty Shelf differs from a failed read, so fallback is
+        // consumed exactly once when a verified empty projection arrives.
+        local.reveal_group = Some(GroupReturn::Group(73));
+        local.shelf = Some(serde_json::from_str(r#"{"owner":41,"generation":6,"ids":[],"groups":[]}"#).unwrap());
+        assert_eq!(local.take_compact_group_return(true), Some(None));
+        assert_eq!(local.take_compact_group_return(true), None);
+
+        // Duplicate display names are not a stable identity. This checks the
+        // actual read-only local normalizer and refuses ambiguous name lookup.
+        let same: Shelf = serde_json::from_str(
+            r#"{"owner":41,"generation":7,"ids":[73,91],"groups":[{"name":"Duplicate Name","games":[]},{"name":"duplicate  name","games":[]}]}"#
+        ).unwrap();
+        assert_eq!(matching_shelf(&same,"　DUPLICATE name　"), Err(Error::Duplicate));
+        assert_eq!(GroupReturn::Group(73).resolve([91,73]), Some(73));
+
+        for scale in [1.0, 1.42, 1.5] {
+            let clip=Rect::from_min_max(pos2(0.0, 100.0),pos2(800.0, 500.0));
+            let mut scroll=super::super::focus::Scroller::default();
+            scroll.pos=730.0; scroll.target=730.0;
+            let tile=Rect::from_min_size(pos2(20.0,100.0),vec2(185.0*scale,185.0*scale));
+            reveal_returned_tile(&mut scroll,tile,clip);
+            assert_eq!(scroll.target,730.0); // unchanged visible return
+            let clipped=tile.translate(vec2(0.0, clip.bottom()-tile.bottom()+35.0));
+            reveal_returned_tile(&mut scroll,clipped,clip);
+            assert_eq!(scroll.target,765.0); // follow only the currently resolved tile
+        }
+    }
+
+    #[test]
+    fn m49c_uncertain_rename_receipt_name_field_is_not_an_empty_action() {
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(600.0,350.0));
+        let field=Rect::from_min_size(pos2(20.0,30.0),vec2(500.0,60.0));
+        let id=Id::new("receipt-field");
+        for (pending, keyboard, expected) in [(false,false,true),(true,false,false),
+            (false,true,false),(true,true,false)] {
+            let mut focus=super::super::focus::Focus::default();
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                let hit=collection_editor_field_interactive(screen,field,keyboard,pending)
+                    .then(||focus.item(ui,id,field,screen,super::super::focus::Place::Page));
+                assert_eq!(hit.is_some(),expected);
+                assert_eq!(focus.exists(id),expected);
+            });
+            textures.finish(&mut out);
+        }
+        assert!(!collection_editor_field_interactive(screen,field.translate(vec2(0.0,400.0)),false,false));
     }
 
     #[test]

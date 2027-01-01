@@ -919,4 +919,67 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m49b_network_privacy_fail_retry_cancel_requires_fresh_input() {
+        let v = visit(7, 8);
+        let live = NetworkShareView { mode: NEVER, published: true, ..Default::default() };
+        let saving = NetworkShareView { pending: Some(3), ..live };
+        let failed = NetworkShareView { failed: Some(3), ..live };
+        let mut gate = Gate::default();
+        gate.present(Some(v), 1, live, false, false, true, false);
+        let picker = gate.present(Some(v), 2, live, false, false, true, false).unwrap();
+        assert!(gate.accept(picker, live, true) && gate.stage(picker, 3));
+        let neutral = gate.present(Some(v), 3, live, false, false, true, false).unwrap();
+        assert_eq!(gate.take_confirmed(neutral, gate.confirmation.unwrap()), None);
+        let confirm = gate.present(Some(v), 4, live, true, true, true, false).unwrap();
+        let first_review = gate.confirmation.unwrap();
+        assert!(gate.accept(confirm, live, true));
+        assert_eq!(gate.take_confirmed(confirm, first_review), Some(3));
+        assert!(!gate.accept(confirm, live, true));
+
+        let pending = gate.present(Some(v), 5, saving, true, false, true, false).unwrap();
+        assert_eq!(selected_mode(pending.view), Some(usize::from(NEVER)));
+        assert!(pending_picker_cancel(Some(confirm), Some(pending)));
+        assert_eq!(pending_action(pending.view), Some(CANCEL));
+        assert!(!gate.accept(pending, saving, true));
+        let failure = gate.present(Some(v), 6, failed, false, true, true, false).unwrap();
+        assert_eq!(retired_pending_action(Some(pending), Some(failure)), Some(CANCEL));
+        assert_eq!(selected_mode(failure.view), Some(usize::from(NEVER)));
+        assert_eq!(pending_action(failure.view), Some(RETRY));
+        assert!(!gate.accept(pending, failed, true));
+        assert!(!gate.accept(failure, failed, true));
+
+        gate.present(Some(v), 7, failed, false, false, true, false);
+        let fresh = gate.present(Some(v), 8, failed, true, true, true, false).unwrap();
+        let retry = retry_target(fresh.view).unwrap();
+        assert_eq!(retry, 3);
+        assert!(gate.accept(fresh, failed, true) && gate.stage(fresh, retry));
+        assert!(!gate.accept(fresh, failed, true));
+        assert_eq!(gate.take_confirmed(fresh, first_review), None);
+        let review = gate.confirmation.unwrap();
+        assert_eq!(gate.take_confirmed(fresh, review), None);
+        gate.present(Some(v), 9, failed, false, true, true, false);
+        gate.present(Some(v), 10, failed, false, false, true, false);
+        let cancel = gate.present(Some(v), 11, failed, true, true, true, false).unwrap();
+        let current = gate.confirmation.unwrap();
+        assert!(!gate.cancel(review));
+        assert!(gate.accept(cancel, failed, true) && gate.cancel(current));
+        assert_eq!(gate.take_confirmed(cancel, current), None);
+        assert!(!gate.accept(cancel, failed, true));
+        assert_eq!(selected_mode(cancel.view), Some(usize::from(NEVER)));
+
+        // Reopening with the same labels and account is not the same visit.
+        assert!(gate.present(None, 12, failed, true, false, false, false).is_none());
+        let reopened = Visit { visit: v.visit + 1, ..v };
+        let release = gate.present(Some(reopened), 13, failed, false, true, true, false).unwrap();
+        assert!(!gate.accept(release, failed, true));
+        assert!(!gate.accept(cancel, failed, true));
+        assert!(gate.confirmation.is_none());
+        gate.present(Some(reopened), 14, failed, false, false, true, false);
+        let independent = gate.present(Some(reopened), 15, failed, true, true, true, false).unwrap();
+        assert!(gate.accept(independent, failed, true));
+        assert!(gate.stage(independent, retry_target(independent.view).unwrap()));
+        assert_ne!(gate.confirmation.unwrap().visit.visit, current.visit.visit);
+    }
 }
