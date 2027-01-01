@@ -377,3 +377,91 @@ fn w53_activity_mixed_day_boundary_drops_blanks_without_collapsing_unlinked_even
     assert_eq!(older.posts.len(), 1);
     assert_eq!(older.posts[0].activity_record_identity(), current.posts[4].activity_record_identity());
 }
+
+#[test]
+fn w53_news_mixed_cards_reject_cancelled_and_duplicate_loads_after_relogin() {
+    use crate::hub::{Cache, Request, Response};
+    use std::time::{Duration, Instant};
+    use super::PostKind;
+
+    let make = |blocks: &str, start: u64| {
+        parse_activity(&serde_json::json!({
+            "success": true,
+            "blotter_html": w52_news_fixture_day("2 janv.", blocks),
+            "next_request": format!("?timestart=99&amp;start={start}"),
+            "future_metadata": {"next_request": "?start=1", "items": [17, null]},
+        }).to_string()).unwrap()
+    };
+
+    let removed = w52_news_fixture_status(Some(301), "a-first-visit-only", 3);
+    let other_account = w52_news_fixture_status(Some(401), "b-only", 5);
+    let current = w52_news_fixture_status(
+        Some(302), "<p>\u{65c5}\u{1f642} <em>caf\u{e9}</em> &amp; fin</p>", 0,
+    );
+    let duplicate_card = w52_news_fixture_status(Some(302), "duplicate-payload", 99);
+    let purchase = r#"<div data-appid="91" class="blotter_block"><div class="blotter_gamepurchase">
+        <div class="blotter_author_block"><a data-miniprofile="22">Buyer</a> bought a game</div>
+        <div class="blotter_gamepurchase_content"><div class="blotter_gamepurchase_text">Game &amp; add-on</div></div>
+        </div></div>"#;
+    let instant = Instant::now();
+    let mut cache = Cache::default();
+
+    cache.activate_home_activity(41, 3, true);
+    let Some(Request::ScopedHomeActivity(first)) = cache.begin_home_activity_fixture_at(
+        41, 3, "french", instant.checked_sub(Duration::from_secs(6)).unwrap(),
+    ) else { panic!("initial A request") };
+    cache.apply(&Response::ScopedHomeActivity { ticket: first, result: Ok(make(&removed, 93)) });
+    assert!(cache.home_activity(41, "french").unwrap().as_ref().unwrap()
+        .posts[0].url.ends_with("/status/301"));
+    let Some(Request::ScopedHomeActivity(cancelled_a)) =
+        cache.begin_home_activity_fixture_at(41, 3, "french", instant)
+    else { panic!("explicit A refresh") };
+    assert!(cache.begin_home_activity_fixture_at(41, 3, "french", instant).is_none());
+    assert!(cache.begin_home_activity(41, 3, "french", false).is_none());
+    cache.invalidate_home_activity();
+    assert!(cache.home_activity(41, "french").is_none());
+
+    cache.activate_home_activity(42, 4, true);
+    let Some(Request::ScopedHomeActivity(old_b)) = cache.begin_home_activity(42, 4, "french", false)
+    else { panic!("B request") };
+    cache.apply(&Response::ScopedHomeActivity {
+        ticket: cancelled_a.clone(), result: Ok(make(&removed, 80)),
+    });
+    assert!(cache.home_activity(42, "french").is_none(), "late A cannot answer B");
+    cache.apply(&Response::ScopedHomeActivity {
+        ticket: old_b.clone(), result: Ok(make(&other_account, 79)),
+    });
+    assert_eq!(cache.home_activity(42, "french").unwrap().as_ref().unwrap()
+        .posts[0].text, "b-only");
+    assert!(cache.home_activity(41, "french").is_none());
+
+    cache.activate_home_activity(41, 5, true);
+    assert!(cache.home_activity(41, "french").is_none(), "same owner must not replay prior login");
+    assert!(cache.begin_home_activity(41, 3, "french", false).is_none());
+    let Some(Request::ScopedHomeActivity(new_a)) = cache.begin_home_activity(41, 5, "french", false)
+    else { panic!("A re-login request") };
+    cache.apply(&Response::ScopedHomeActivity {
+        ticket: new_a.clone(), result: Ok(make(&format!("{purchase}{current}{duplicate_card}"), 67)),
+    });
+    // The accepted stream no longer contains A's old row. Neither stale login
+    // nor a duplicate completion may restore it or replace this mixed page.
+    cache.apply(&Response::ScopedHomeActivity {
+        ticket: old_b, result: Ok(make(&other_account, 78)),
+    });
+    cache.apply(&Response::ScopedHomeActivity {
+        ticket: cancelled_a, result: Ok(make(&removed, 77)),
+    });
+    cache.apply(&Response::ScopedHomeActivity {
+        ticket: new_a, result: Ok(make(&removed, 76)),
+    });
+    let feed = cache.home_activity(41, "french").unwrap().as_ref().unwrap();
+    assert_eq!(feed.next, 67);
+    assert_eq!(feed.posts.len(), 2);
+    let [purchase, status] = feed.posts.as_slice() else { unreachable!() };
+    assert_eq!((purchase.kind, purchase.app_id, purchase.text.as_str()),
+        (PostKind::Purchase, 91, "Game & add-on"));
+    assert_eq!((status.kind, status.app_id, status.text.as_str(), status.comment_count()),
+        (PostKind::Status, 42, "\u{65c5}\u{1f642} caf\u{e9} & fin", Some(0)));
+    assert!(status.url.ends_with("/status/302"));
+    assert!(cache.home_activity(42, "french").is_none());
+}

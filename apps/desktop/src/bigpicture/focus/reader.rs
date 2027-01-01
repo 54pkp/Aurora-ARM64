@@ -899,16 +899,16 @@ mod tests {
 
 
     // Isolate the process-global UI locale from the other parallel tests.
-    fn m48v_detail_locale_fixture(mode: &str) -> bool {
-        const CHILD: &str = "AURORA_M48V_DETAIL_LOCALE_TEST";
-        if std::env::var(CHILD).as_deref() == Ok(mode) {
+    fn reader_locale_fixture(test: &str) -> bool {
+        const CHILD: &str = "AURORA_READER_LOCALE_TEST";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
             return true;
         }
         let module = module_path!().split_once("::").unwrap().1;
-        let name = format!("{module}::w53_m48v_detail_{mode}");
+        let name = format!("{module}::{test}");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--nocapture"])
-            .env(CHILD, mode)
+            .env(CHILD, test)
             .output()
             .unwrap();
         assert!(
@@ -955,7 +955,7 @@ mod tests {
 
     #[test]
     fn w53_m48v_detail_stable_tab_locale_retires_ticket() {
-        if !m48v_detail_locale_fixture("stable_tab_locale_retires_ticket") {
+        if !reader_locale_fixture("w53_m48v_detail_stable_tab_locale_retires_ticket") {
             return;
         }
         use DetailPresentation::Painted;
@@ -981,7 +981,7 @@ mod tests {
 
     #[test]
     fn w53_m48v_detail_switching_locale_cannot_replay() {
-        if !m48v_detail_locale_fixture("switching_locale_cannot_replay") {
+        if !reader_locale_fixture("w53_m48v_detail_switching_locale_cannot_replay") {
             return;
         }
         use DetailPresentation::{Painted, Switching};
@@ -1003,6 +1003,123 @@ mod tests {
         );
         assert_eq!(frame(Painted(T::GameInfo), None), Effect::None, "first verified new-locale paint seeds silently");
         assert_eq!(frame(Painted(T::Activity), None), Effect::Speak(T::Activity.label()));
+    }
+
+    #[test]
+    fn w53_m49w_settings_reader_checks_retained_locale_and_closed_sheet() {
+        // Use the same child isolation as the Detail tests: changing the
+        // application locale must not race the rest of the test binary.
+        if !reader_locale_fixture("w53_m49w_settings_reader_checks_retained_locale_and_closed_sheet") {
+            return;
+        }
+        use crate::bigpicture::system::accessibility::ReaderLanguage as Language;
+        use i18n::Lang::{English, French};
+
+        #[derive(Clone, Copy)]
+        enum Frame<'a> {
+            Page(&'a str),
+            Sheet { discard_first: bool, change_locale: bool },
+            CloseSheet,
+        }
+
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let mut textures = FrameTextures::default();
+        let page = scope(Layer::Page);
+        let sheet = Scope { visit: page.visit + 1, ..page };
+        // Deliberately reuse a raw ID across both owners: it cannot turn a
+        // dismissed sheet into an authorized offer for the underlying page.
+        let row = Id::new("m49w-reader-settings-automatic");
+        let transient_row = row.with("transient");
+        let auto_en = "Automatic (English)";
+        let auto_fr = "Automatique (Français)";
+        let page_off = "Public reader toggle: off";
+        let page_on = "Public reader toggle: on";
+        i18n::set_language(English);
+        let mut frame = |event: Frame<'_>| {
+            let mut passes = 0;
+            let mut effects = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                passes += 1;
+                let ctx = ui.ctx().clone();
+                let first = ctx.current_pass_index() == 0;
+                begin(&ctx, true);
+                begin_layer(&ctx, Some(page));
+                let (_, rect) = ui.allocate_space(egui::vec2(220.0, 30.0));
+                let paint = |id, label: &str| {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                    let response = ui.interact(rect, id, egui::Sense::click());
+                    ui.painter().text(
+                        rect.left_center(), egui::Align2::LEFT_CENTER, label,
+                        egui::FontId::proportional(14.0), egui::Color32::WHITE,
+                    );
+                    response.has_focus() && ui.clip_rect().contains_rect(response.rect)
+                };
+                let select = match event {
+                    Frame::Page(label) => {
+                        let visible = paint(row, label);
+                        offer_reader_label(&ctx, row, visible, label);
+                        select_public(&ctx, Some(page), Some(row), visible.then_some(row))
+                    }
+                    Frame::Sheet { discard_first, .. } => {
+                        let discard = first && discard_first;
+                        let (id, language) = if discard { (transient_row, Language::Spanish) }
+                                             else { (row, Language::Auto) };
+                        let visible = paint(id, &language.settings_caption_for_reader(i18n::language()));
+                        if discard {
+                            ctx.request_discard("replace provisional reader-language focus");
+                        }
+                        select_settings_choice(&ctx, sheet, Some(id),
+                            visible.then_some((id, SettingsChoice::Language(language))))
+                    }
+                    Frame::CloseSheet => {
+                        // Both the underlay and the departing sheet can
+                        // prove visible focus during the first layout pass.
+                        let visible = paint(row, page_off);
+                        offer_reader_label(&ctx, row, visible, page_off);
+                        if first {
+                            let visible = paint(row, auto_fr);
+                            let offer = visible.then_some((row, SettingsChoice::Language(Language::Auto)));
+                            let intermediate = select_settings_choice(&ctx, sheet, Some(row), offer);
+                            if intermediate != Effect::None { effects.push(intermediate); }
+                            ctx.request_discard("sheet closed before retained ROOT paint");
+                        }
+                        // The final owner is the underlay, not the sheet.
+                        select_public(&ctx, Some(page), Some(row), visible.then_some(row))
+                    }
+                };
+                if select != Effect::None { effects.push(select); }
+                if matches!(event, Frame::Sheet { change_locale: true, .. }) {
+                    // Model the host observing a locale change after paint:
+                    // retire existing and newly selected old-language text.
+                    i18n::set_language(French);
+                    let retire = retire(&ctx);
+                    if retire != Effect::None { effects.push(retire); }
+                }
+                let retained = end(&ctx, true);
+                if retained != Effect::None { effects.push(retained); }
+            });
+            textures.finish(&mut out);
+            assert_eq!(passes, if matches!(event, Frame::Sheet { discard_first: true, .. }
+                                                 | Frame::CloseSheet) { 2 } else { 1 });
+            effects
+        };
+        let stable = Frame::Sheet { discard_first: false, change_locale: false };
+        assert_eq!(frame(Frame::Page(page_off)), [Effect::Speak(page_off.into())]);
+        assert_eq!(frame(Frame::Sheet { discard_first: true, change_locale: false }),
+            [Effect::Speak(auto_en.into())], "only the final, painted language row can speak");
+        assert!(frame(stable).is_empty(), "stable typed row must not repeat");
+        assert_eq!(frame(Frame::Sheet { discard_first: false, change_locale: true }),
+            [Effect::Cancel], "retire old pending text, not replay it in the new locale");
+        assert_eq!(frame(stable), [Effect::Speak(auto_fr.into())], "same row, freshly painted French text");
+        assert!(frame(stable).is_empty(), "stable localized caption must not repeat");
+        assert_eq!(frame(Frame::CloseSheet), [Effect::Cancel],
+            "neither the closed sheet nor the underlay may speak in the revoked frame");
+        assert_eq!(frame(Frame::Page(page_off)), [Effect::Speak(page_off.into())],
+            "fresh underlay paint can speak again");
+        assert_eq!(frame(Frame::Page(page_on)), [Effect::Speak(page_on.into())],
+            "changed public text must replace a prior utterance even with the same focus ID");
+        assert!(frame(Frame::Page(page_on)).is_empty());
     }
 
     fn ui_frame(

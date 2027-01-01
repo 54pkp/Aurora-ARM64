@@ -397,4 +397,95 @@ mod tests {
         assert_eq!(monitor.take(), None);
         assert!(monitor.state.is_awake());
     }
+
+    #[test]
+    fn w53_reconnect_requires_current_wake_and_rejects_delayed_pad_samples() {
+        let now = Instant::now();
+        let mut monitor = OfflineMonitor::awake();
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, monitor.input.clone()));
+        Input::install_output_gate(&ctx);
+        let gate = Input::output_gate(&ctx).unwrap();
+        let mut reader = Input::sample_track();
+
+        let initial = gate.capture(&monitor.input);
+        assert_eq!(reader.observe(initial, true), Some(true));
+        assert_eq!(monitor.signal(true, now), DelayEdge::None);
+        assert_eq!(monitor.take().unwrap().action, PrepareForSleep);
+        reader.transition(monitor.input.stamp());
+        let first_false = now + Duration::from_millis(1);
+        assert_eq!(monitor.signal(false, first_false), DelayEdge::Rearm);
+        let first_due = first_false + WAKE_DEBOUNCE;
+        assert_eq!(monitor.settle(first_due), Some(Resume));
+        assert_eq!(monitor.take().unwrap().action, Resume);
+        let first_wake = monitor.input.stamp();
+        reader.transition(first_wake);
+        Input::output_cleanup(&ctx, first_wake);
+        Input::output_witness(&ctx, first_wake, true, false);
+        let old_edge = gate.capture(&monitor.input);
+        assert_eq!(reader.observe(old_edge, true), Some(true));
+
+        let gap = first_due + Duration::from_millis(1);
+        let lost = monitor.state.disconnected().unwrap();
+        assert_eq!(monitor.debounce.on_action(lost, gap), Some(MonitorLost));
+        (monitor.publish)(lost);
+        assert_eq!(monitor.take().unwrap().action, MonitorLost);
+        reader.transition(monitor.input.stamp());
+        let local = gate.capture(&monitor.input);
+        assert_eq!(reader.observe(local, true), Some(true), "keep fresh local exit");
+        assert!(Input::queued_native_edge_current(&ctx, Some(local)));
+        assert_eq!(reader.observe(old_edge, true), None);
+
+        let connected = monitor.state.snapshot(false).unwrap();
+        assert_eq!(monitor.debounce.on_action(connected, gap), Some(Reconnected));
+        (monitor.publish)(connected);
+        assert_eq!(monitor.take().unwrap().action, Reconnected);
+        let reconnect = monitor.input.stamp();
+        assert!(!reader.transition(reconnect), "an observation gap retires the old pad inventory");
+        assert_eq!(reader.observe(local, false), None);
+        Input::output_cleanup(&ctx, reconnect);
+        Input::output_witness(&ctx, reconnect, false, true);
+        Input::output_witness(&ctx, first_wake, true, false);
+        assert!(Input::output_blocked(&ctx));
+        assert_eq!(monitor.signal(false, gap), DelayEdge::None);
+        assert_eq!(monitor.take(), None);
+        let reconnect_sample = gate.capture(&monitor.input);
+        assert_eq!(reader.observe(reconnect_sample, false), Some(false));
+
+        let prepare = gap + Duration::from_millis(1);
+        assert_eq!(monitor.signal(true, prepare), DelayEdge::None);
+        assert_eq!(monitor.take().unwrap().action, PrepareForSleep);
+        reader.transition(monitor.input.stamp());
+        let second_false = prepare + Duration::from_millis(1);
+        assert_eq!(monitor.signal(false, second_false), DelayEdge::Rearm);
+        let second_due = second_false + WAKE_DEBOUNCE;
+        assert_eq!(monitor.signal(false, second_due - Duration::from_millis(1)), DelayEdge::None);
+        assert_eq!(monitor.settle(second_due - Duration::from_millis(1)), None);
+        assert_eq!(monitor.settle(second_due), Some(Resume));
+        assert_eq!(monitor.take().unwrap().action, Resume);
+        let second_wake = monitor.input.stamp();
+        reader.transition(second_wake);
+        Input::output_cleanup(&ctx, second_wake);
+        Input::output_witness(&ctx, second_wake, false, true);
+        let captured_while_blocked = gate.capture(&monitor.input);
+
+        Input::output_witness(&ctx, reconnect, true, false);
+        assert!(Input::output_blocked(&ctx), "reconnect witness is not second-wake readiness");
+        Input::output_witness(&ctx, second_wake, true, false);
+        assert!(!Input::output_blocked(&ctx));
+        assert_eq!(reader.observe(captured_while_blocked, true), Some(false));
+        for retired in [old_edge, local, reconnect_sample] {
+            assert_eq!(reader.observe(retired, true), None);
+            assert!(!Input::queued_native_edge_current(&ctx, Some(retired)));
+        }
+        assert!(!Input::queued_native_edge_current(&ctx, Some(captured_while_blocked)));
+
+        let fresh = gate.capture(&monitor.input);
+        assert_eq!(reader.observe(fresh, true), Some(true));
+        assert!(Input::queued_native_edge_current(&ctx, Some(fresh)));
+        assert_eq!(monitor.signal(false, second_due), DelayEdge::None);
+        assert_eq!(monitor.settle(second_due + WAKE_DEBOUNCE), None);
+        assert_eq!(monitor.take(), None);
+        assert_eq!(monitor.input.stamp(), second_wake);
+    }
 }

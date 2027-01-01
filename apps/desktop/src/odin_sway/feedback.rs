@@ -213,13 +213,15 @@ fn joined_missing_nominal_mode(before: &Value, after: &Value,
 
 /// Displayed physical axis order for the Properties resolution readout only.
 /// Keep CurrentOutputMode in native KMS order for every other consumer.
+#[cfg(test)]
 fn property_display_size(data: &Value) -> Option<(u32, u32)> {
-    let raw = current_output_mode(data)?;
-    // current_output_mode already verifies a single, unique powered physical
-    // connector with valid native dimensions and refresh; read its transform
-    // from the same GET_OUTPUTS reply, never the scaled logical rect.
-    let selected = data.as_array()?.iter()
-        .find(|output| output["name"].as_str() == Some(raw.connector.as_str()))?;
+    let selected = unique_powered_physical_output(data)?;
+    property_axes(&physical_output_mode(selected)?, selected)
+}
+
+fn property_axes(raw: &CurrentOutputMode, selected: &Value) -> Option<(u32, u32)> {
+    // Only a verified physical mode and the transform from that same output
+    // describe its displayed axis order; never use the scaled logical rect.
     match selected.get("transform")?.as_str()? {
         "normal" | "180" | "flipped" | "flipped-180" => Some((raw.width_px, raw.height_px)),
         "90" | "270" | "flipped-90" | "flipped-270" => Some((raw.height_px, raw.width_px)),
@@ -471,6 +473,9 @@ fn live_time_left(live: LivePresentation, floor_ns: u64, observed_ns: u64) -> Op
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DisplayObservation {
     target: DisplayTarget,
+    // Derived from the very same bracketed output as the accepted nominal
+    // mode; a later independent GET_OUTPUTS cannot transfer its axis order.
+    property_size: Option<(u32, u32)>,
     hdr: Option<bool>,
     direct_scanout: Option<bool>,
     output_flip: Option<DrmOutputFlip>,
@@ -497,6 +502,7 @@ fn observe_physical_output(out: &Value) -> Option<DisplayObservation> {
     let dsi_contract_seen = mode.connector == "DSI-1" && out.get("aurora_drm_output_flip")
         .and_then(|flip| flip.get("dsi_color")).is_some();
     Some(DisplayObservation {
+        property_size: property_axes(&mode, out),
         target: DisplayTarget { mode, node_id: out.get("id").and_then(Value::as_u64) },
         hdr: out.get("hdr").and_then(Value::as_bool),
         direct_scanout: None,
@@ -1244,6 +1250,14 @@ impl FeedbackCache {
         })
     }
 
+    fn current_property_size_with_watch<P>(&self, scope: &DisplayScope, now: std::time::Instant,
+        watch: Option<&DisplayWatch<P>>) -> Option<(u32, u32)> {
+        // Use the identical freshness/connection/scope gate as the nominal
+        // mode. Snapshot the axis order under the same cache lock.
+        self.current_mode_with_watch(scope, now, watch)?;
+        self.accepted.as_ref()?.receipt.observation.property_size
+    }
+
     fn nominal_status(&self, scope: &DisplayScope, after: std::time::Instant,
         now: std::time::Instant) -> NominalOutputReadback {
         use NominalOutputReadback::*;
@@ -1984,7 +1998,11 @@ impl Request {
     /// Properties can describe the orientation of the active physical display,
     /// not the game's render buffer or an applied resolution override.
     pub(crate) async fn read_property_display_size(self) -> Option<(u32, u32)> {
-        property_display_size(&self.verified_mode_outputs().await?)
+        if self.demo { return None; }
+        let scope = display_scope(crate::odin_resume::recovery::global_wake_epoch())?;
+        if scope.connection.as_ref() != Some(&self.display_connection()) { return None; }
+        let cache = DISPLAY_FEEDBACK.try_lock().ok()?;
+        cache.current_property_size_with_watch(&scope, std::time::Instant::now(), cache.watch.as_ref())
     }
 
     async fn verified_mode_outputs(&self) -> Option<Value> {
@@ -2392,6 +2410,87 @@ mod tests {
         assert!(series.fresh_ring(17, 23, switch + 1, now).is_none());
         let ring = series.fresh_ring(17, 23, switch, now).unwrap();
         assert_eq!((ring.len(), ring.latest()), (1, Some(20.0)));
+    }
+
+    #[test]
+    fn m49x_property_axes_are_from_accepted_bracket_not_unrelated_later_reply() {
+        let now = std::time::Instant::now();
+        let scope = fixture_scope(19, 42);
+        let socket = SocketInstance { dev: 1, inode: 55, ctime: 2, ctime_ns: 3 };
+        let (watch, _rx) = DisplayWatch::acknowledged(1u32, socket.clone(), 10);
+        let mut panel = fixture_output("DSI-1", Some(false), 1080, 120_000);
+        panel[0]["current_mode"]["height"] = json!(1920);
+        panel[0]["transform"] = json!("90");
+        panel[0]["scale"] = json!(1.42);
+        panel[0]["rect"] = json!({"width":1352,"height":760});
+        let mut late = panel.clone();
+        late[0]["name"] = json!("DP-1");
+        late[0]["id"] = json!(99);
+        late[0]["transform"] = json!("normal");
+        late[0]["scale"] = json!(1.5);
+        // The old independent reply admitted this width/height because the
+        // UI's native-or-transposed extent check alone cannot join identity.
+        assert_eq!(property_display_size(&late), Some((1080,1920)));
+        assert!(joined_display_observation(&panel, &late).is_none());
+        let mut cache = FeedbackCache { scope: Some(scope.clone()), seq: 1,
+            observed_generation: 1, ..Default::default() };
+        let observation = joined_display_observation(&panel, &panel).unwrap();
+        cache.accepted = Some(AcceptedDisplay { scope: scope.clone(), request: 1,
+            observed_generation: 1, began: now, received: now,
+            receipt: ScopedDisplayReceipt { connection: socket.clone(), observation,
+                direct_expires: None, density: None } });
+        assert_eq!(cache.current_property_size_with_watch(&scope, now, Some(&watch)), Some((1920,1080)));
+        // The projection is retired by exactly the existing nominal gate:
+        // an old scope, missing/retired watch, wrong socket or an expired
+        // receipt cannot carry either dimensions or direction into a new view.
+        assert_eq!(cache.current_property_size_with_watch(&fixture_scope(20,42), now, Some(&watch)), None);
+        assert_eq!(cache.current_property_size_with_watch::<u32>(&scope, now, None), None);
+        assert_eq!(cache.current_property_size_with_watch(&scope, now + DISPLAY_TTL, Some(&watch)), None);
+        let (other, _rx) = DisplayWatch::acknowledged(1u32,
+            SocketInstance { inode: 56, ..socket.clone() }, 10);
+        assert_eq!(cache.current_property_size_with_watch(&scope, now, Some(&other)), None);
+        watch.retired.send_replace(true);
+        assert_eq!(cache.current_property_size_with_watch(&scope, now, Some(&watch)), None);
+        let (fresh, _rx) = DisplayWatch::acknowledged(1u32, socket.clone(), 11);
+        let second = joined_display_observation(&late, &late).unwrap();
+        cache.seq = 2;
+        cache.observed_generation = 2;
+        cache.accepted = Some(AcceptedDisplay { scope: scope.clone(), request: 2,
+            observed_generation: 2, began: now, received: now,
+            receipt: ScopedDisplayReceipt { connection: socket, observation: second,
+                direct_expires: None, density: None } });
+        assert_eq!(cache.current_property_size_with_watch(&scope, now, Some(&fresh)), Some((1080,1920)));
+    }
+
+    #[test]
+    fn m49x_fractional_layout_axes_preserve_native_mode_and_missing_transform_is_unknown() {
+        let mut panel = fixture_output("DSI-1", Some(false),1080,120_000);
+        panel[0]["current_mode"]["height"] = json!(1920);
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for (transform, expected) in [("normal",(1080,1920)),("90",(1920,1080)),
+                ("180",(1080,1920)),("270",(1920,1080)),("flipped-90",(1920,1080))] {
+                panel[0]["scale"] = json!(scale);
+                panel[0]["transform"] = json!(transform);
+                panel[0]["rect"] = json!({"width":777,"height":333});
+                let joined = joined_display_observation(&panel, &panel).unwrap();
+                assert_eq!(joined.property_size, Some(expected));
+                assert_eq!((joined.target.mode.width_px, joined.target.mode.height_px), (1080,1920));
+            }
+        }
+        for bad in [json!(null), json!(45), json!("unknown")] {
+            panel[0]["transform"] = bad;
+            let joined = joined_display_observation(&panel, &panel).unwrap();
+            assert_eq!(joined.property_size, None);
+            assert_eq!(joined.target.mode.refresh_mhz, 120000);
+        }
+        panel[0].as_object_mut().unwrap().remove("transform");
+        assert_eq!(joined_display_observation(&panel, &panel).unwrap().property_size, None);
+        let mut rotated = panel.clone();
+        rotated[0]["transform"] = json!("90");
+        assert!(joined_display_observation(&panel, &rotated).is_none());
+        let mut resized = rotated.clone();
+        resized[0]["scale"] = json!(1.42);
+        assert!(joined_display_observation(&rotated, &resized).is_none());
     }
 
     #[test]
@@ -3575,6 +3674,7 @@ mod tests {
         let sock = SocketInstance { dev: 1, inode: 2, ctime: 3, ctime_ns: 4 };
         let (watch, _rx) = DisplayWatch::acknowledged(41u32, sock.clone(), 100);
         let make_obs = |connector: &str, hdr: Option<bool>, dsi: Option<DsiAppliedMode>| DisplayObservation {
+            property_size: None,
             target: DisplayTarget {
                 mode: CurrentOutputMode {
                     connector: connector.to_owned(),

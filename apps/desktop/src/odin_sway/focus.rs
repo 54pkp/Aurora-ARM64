@@ -2349,6 +2349,32 @@ fn single_seat_focus(seats: &Value) -> Option<(&str, u64)> {
     Some((name, focus))
 }
 
+// A nonzero seat id alone is not a foreground proof: the seat and tree
+// replies are independent snapshots. Require its exact visible focused leaf.
+fn focus_at_seat(tree: &Value, focus: u64) -> Option<View> {
+    let mut stack = vec![tree];
+    let mut found = None;
+    while let Some(node) = stack.pop() {
+        if node["id"].as_u64() == Some(focus) {
+            if found.is_some()
+                || node["focused"] != true || node["visible"] == false
+                || !matches!(node["type"].as_str(), Some("con" | "floating_con"))
+                || !matches!(node["shell"].as_str(), Some("xdg_shell" | "xwayland"))
+                || is_transient_or_placeholder_focus(node)
+                || node["sticky"] == true
+                || node["scratchpad_state"].as_str().is_some_and(|s| s != "none")
+            {
+                return None;
+            }
+            found = Some(View::from(node)?);
+        }
+        for key in ["nodes", "floating_nodes"] {
+            stack.extend(node[key].as_array().into_iter().flatten());
+        }
+    }
+    found
+}
+
 fn has_focused_foreign_or_secondary(
     root: &Value,
     launcher_pid: u32,
@@ -2491,19 +2517,41 @@ fn restore_game_focus_with_token_checked(
             }
         }
     } else if check_seat {
-        if has_focused_foreign_or_secondary(&tree, launcher_pid, view, &process.scope, &mut identify) {
+        // XWayland was using only the first tree/seat and carried no process
+        // birth to the writable boundary. A newer game, OSK or seat can take
+        // over while the independent event listener is still draining.
+        let Some((seat, focus)) = initial_seat.as_ref() else { return false };
+        let Some(origin) = focus_at_seat(&tree, *focus) else { return false };
+        if process.started == 0
+            || has_focused_foreign_or_secondary(&tree, launcher_pid, view, &process.scope, &mut identify)
+        {
             return false;
         }
-        if let Some((_, focus)) = initial_seat.as_ref() {
-            if *focus == 0 {
-                return false;
-            }
-            if *focus == view.id && node["focused"] == true && node["visible"] != false {
-                return gate.consume(token);
-            }
+        if origin == view {
+            if identify(view.pid).as_ref() != Some(&process) { return false; }
+            return gate.consume(token);
+        }
+        if !gate.is_current(token) { return false; }
+        let Some(next) = request(FOCUS_GET_TREE, &[], None) else { return false; };
+        if !gate.is_current(token) { return false; }
+        let Some((current, current_node, current_process, _)) =
+            find_game_focus_candidate(&next, launcher_pid, app_id, &mut identify)
+        else { return false; };
+        if current != view || current_node["shell"] != "xwayland" || current_process != process
+            || has_focused_foreign_or_secondary(&next, launcher_pid, view, &process.scope, &mut identify)
+        {
+            return false;
+        }
+        let Some(seats) = request(FOCUS_GET_SEATS, &[], None) else { return false; };
+        let Some((name, focus)) = single_seat_focus(&seats) else { return false; };
+        let Some(current_focus) = focus_at_seat(&next, focus) else { return false; };
+        if name != seat || (current_focus != origin && current_focus != view) { return false; }
+        if current_focus == view {
+            if identify(view.pid).as_ref() != Some(&process) { return false; }
+            return gate.consume(token);
         }
     }
-    let native_proof = native.then(|| NativeFocusProof { view, process });
+    let native_proof = (native || check_seat).then(|| NativeFocusProof { view, process });
     // The final seat query can outlive a process generation even when its
     // focus ID still refers to Home. Do not authorize a command from that
     // stale tree. The asynchronous caller also rechecks at publication.
@@ -3667,4 +3715,118 @@ mod m48a_wayland_guide_tests {
         assert!(observe(&returned, MenuPhase::Returned, Some(&original)).is_none(),
             "structural global fullscreen anywhere in the snapshot blocks restoration");
     }
+}
+
+#[cfg(test)]
+mod m49x_overlay_focus_tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::Cell;
+    const LAUNCHER: u32 = 57;
+    const PID: u32 = 8123;
+    const APP: u32 = 42;
+    const HOME: u64 = 11;
+    const GAME: u64 = 201;
+    fn tree(focus:u64, replacement:bool) -> Value {
+        let game = json!({"id":GAME,"pid":PID,"type":"con","shell":"xwayland",
+            "window_properties":{"class":"steam_app_42","window_type":"normal"},
+            "visible":true,"focused":focus==GAME,"fullscreen_mode":1,
+            "rect":{"width":1920,"height":1080}});
+        let home = json!({"id":HOME,"pid":LAUNCHER,"type":"con","shell":"xdg_shell",
+            "app_id":"SteamInRust","visible":true,"focused":focus==HOME});
+        let other = json!({"id":301,"pid":9001,"type":"con","shell":"xdg_shell",
+            "app_id":"steam_app_99","visible":true,"focused":focus==301,"fullscreen_mode":0,
+            "rect":{"width":1920,"height":1080}});
+        let mut nodes=vec![home,other];
+        if !replacement { nodes.push(game); }
+        json!({"type":"root","nodes":[{"id":10,"type":"workspace","visible":true,
+            "nodes":nodes}]})
+    }
+    fn replay(scenario:&str, expected:bool, send_count:usize) {
+        let common=FocusTokenGate::new();
+        let visits=FocusTokenGate::new();
+        let now=Instant::now();
+        let mut queued=None;
+        // Left menu close queues A; QAM opening, then OSK opening invalidate A.
+        submit_overlay_return(&common,&visits,APP,now,|job| queued=Some(job));
+        let first=queued.take().unwrap();
+        common.revoke(); visits.revoke();
+        let mut qam=None;
+        submit_overlay_return(&common,&visits,APP,now,|job| qam=Some(job));
+        let middle=qam.unwrap();
+        common.revoke(); visits.revoke();
+        // Last cover retires. A queued return from either earlier visit
+        // cannot be published even after the newest token is consumed.
+        submit_overlay_return(&common,&visits,APP,now,|job| queued=Some(job));
+        let job=queued.take().unwrap();
+        assert!(!common.is_current(first.token) && !common.is_current(middle.token));
+        let birth=Cell::new(Some(17u64));
+        let identify=|pid| match pid {
+            PID=>birth.get().map(|n|Process::test_game("app.slice/app-aurora-game42-57.scope",n)),
+            9001=>Some(Process::test_game("app.slice/app-aurora-game99-57.scope",29)),
+            _=>None,
+        };
+        let mut gets=0;
+        let mut seats=0;
+        let mut published=Vec::new();
+        let ok=restore_game_focus_with_token_checked(&common,job.token,LAUNCHER,Some(APP),true,identify,
+            |kind,payload,proof| match kind {
+                FOCUS_GET_SEATS=>{
+                    seats+=1;
+                    let focus=match scenario {
+                        "initial_seat_other"=>301,
+                        "already"=>GAME,
+                        "natural_return" if seats==2=>GAME,
+                        "final_seat_other" if seats==2=>301,
+                        "final_osk" if seats==2=>0,
+                        _=>HOME,
+                    };
+                    if scenario=="final_gone" && seats==2 { birth.set(None); }
+                    Some(json!([{"name":if scenario=="final_other_seat"&&seats==2 {"seat1"}else{"seat0"},
+                        "focus":focus}]))
+                }
+                FOCUS_GET_TREE=>{
+                    gets+=1;
+                    let focused=match scenario {
+                        "already"=>GAME,
+                        "natural_return" if gets==2=>GAME,
+                        "other_game" if gets==2=>301,
+                        _=>HOME,
+                    };
+                    Some(tree(focused,scenario=="retired_view"&&gets==2))
+                }
+                FOCUS_RUN_COMMAND=>{
+                    if scenario=="writable_gone" { birth.set(None); }
+                    if scenario=="writable_recycled" { birth.set(Some(18)); }
+                    if scenario=="new_cover" { visits.revoke(); }
+                    // Real publisher rechecks actual ownership, visit and common token
+                    // at the nonblocking send boundary.
+                    job.publish_for(&common,&visits,proof,identify,||now,||{
+                        published.push(String::from_utf8(payload.to_vec()).unwrap());
+                        Some(json!([{"success":true}]))
+                    })
+                }
+                _=>panic!("unexpected IPC {kind}"),
+            });
+        assert_eq!((ok,published.len()),(expected,send_count),"{scenario}");
+        if send_count==1 { assert_eq!(published,["[con_id=201 pid=8123] focus"]); }
+        assert!(first.publish(&common,&visits,||now,||Some(())).is_none());
+        assert!(middle.publish(&common,&visits,||now,||Some(())).is_none());
+        if ok && send_count==1 {
+            assert!(job.publish(&common,&visits,||now,||Some(())).is_none());
+        }
+    }
+    #[test] fn last_cover_returns_live_game_once(){ replay("stable",true,1); }
+    #[test] fn already_game_not_refocused(){ replay("already",true,0); }
+    #[test] fn natural_return_after_snapshot(){ replay("natural_return",true,0); }
+    #[test] fn delayed_event_other_game(){ replay("other_game",false,0); }
+    #[test] fn retired_view_no_fallback(){ replay("retired_view",false,0); }
+    #[test] fn stale_first_seat(){ replay("initial_seat_other",false,0); }
+    #[test] fn final_seat_other_game(){ replay("final_seat_other",false,0); }
+    #[test] fn final_seat_osk(){ replay("final_osk",false,0); }
+    #[test] fn final_seat_replaced(){ replay("final_other_seat",false,0); }
+    #[test] fn dead_after_final_seat(){ replay("final_gone",false,0); }
+    #[test] fn dead_at_writable(){ replay("writable_gone",false,0); }
+    #[test] fn recycled_pid_at_writable(){ replay("writable_recycled",false,0); }
+    #[test] fn next_cover_retires_publish(){ replay("new_cover",false,0); }
 }

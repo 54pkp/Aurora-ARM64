@@ -178,7 +178,17 @@ impl LocalCursor{
         let Some(d)=self.demand.as_ref() else{return};
         if active==Some(d.route.activation) &&
             (d.route.owner,d.route.login,d.route.app,d.route.pid)==
-            (sample.scope.0,sample.scope.1,sample.scope.2,sample.peer.0) && (sample.read)().is_some(){
+            (sample.scope.0,sample.scope.1,sample.scope.2,sample.peer.0) &&
+            let Some((side, _)) = (sample.read)() {
+            // Publications occur independently of the guest's next exchange.
+            // A valid changed observation retires the delivered offer even if
+            // the old side/identity returns before that exchange (ABA).
+            if self.offer.as_ref().is_some_and(|o|
+                o.route == d.route && (o.scope != sample.scope || o.peer != sample.peer ||
+                    o.target != sample.target || !Arc::ptr_eq(&o.lifetime, &sample.lifetime) ||
+                    o.side != side)) {
+                self.offer = None;
+            }
             self.sample=Some(sample);
         }
         // A late/expired producer has no right to clear its successor. Every use
@@ -507,6 +517,62 @@ mod w52_cursor_scope_tests {
         book.answer(&route, Some(resumed.serial), now + Duration::from_millis(5)).unwrap();
         assert!(book.offer.as_ref().unwrap().delivered);
         assert_eq!(book.demand.as_ref().unwrap().options, options);
+    }
+
+
+    #[test]
+    fn m49v_accepted_sample_aba_between_exchanges_never_reuses_old_delivery() {
+        let now = Instant::now();
+        let (route, mut book) = route_fixture(now);
+        book.demand.as_mut().unwrap().options = CursorActionSets {
+            visible: Some("same-preset".into()), hidden: Some("same-preset".into()),
+        };
+        let scope = book.sample.as_ref().unwrap().scope;
+        let peer = book.sample.as_ref().unwrap().peer;
+        let target = book.sample.as_ref().unwrap().target;
+        let lifetime = book.sample.as_ref().unwrap().lifetime.clone();
+        let sample = |side, target, lifetime| Sample {
+            scope, peer, target, lifetime,
+            read: Arc::new(move || Some((side, Duration::from_millis(45)))),
+        };
+        book.publish(sample(true, target, lifetime.clone()), Some(route.activation));
+        let first = book.answer(&route, None, now).unwrap();
+        book.answer(&route, Some(first.serial), now).unwrap();
+        assert!(book.offer.as_ref().unwrap().delivered);
+        // Ordinary same-side, same-identity sampling is not a new map.
+        book.publish(sample(true, target, lifetime.clone()), Some(route.activation));
+        assert_eq!(book.answer(&route, None, now).unwrap().serial, first.serial);
+        assert!(book.offer.as_ref().unwrap().delivered);
+
+        // A different admitted observation can arrive, then return to the
+        // same side and same key before the guest's next exchange.
+        book.publish(sample(false, target, lifetime.clone()), Some(route.activation));
+        book.publish(sample(true, target, lifetime.clone()), Some(route.activation));
+        let resumed = book.answer(&route, Some(first.serial), now + Duration::from_millis(31)).unwrap();
+        assert!(resumed.serial > first.serial);
+        assert!(!book.offer.as_ref().unwrap().delivered);
+        assert_eq!((resumed.visible, resumed.key.as_str()), (true, "same-preset"));
+        book.answer(&route, Some(resumed.serial), now + Duration::from_millis(32)).unwrap();
+        assert!(book.offer.as_ref().unwrap().delivered);
+
+        // Even a same-key target replacement and return may not inherit
+        // the previous delivery. A fresh receipt works on the exact route.
+        book.publish(sample(true, (target.0, target.1, target.2 + 1), lifetime.clone()), Some(route.activation));
+        book.publish(sample(true, target, lifetime.clone()), Some(route.activation));
+        let next = book.answer(&route, Some(resumed.serial), now + Duration::from_millis(33)).unwrap();
+        assert!(next.serial > resumed.serial);
+        assert!(!book.offer.as_ref().unwrap().delivered);
+        book.answer(&route, Some(next.serial), now + Duration::from_millis(34)).unwrap();
+        assert!(book.offer.as_ref().unwrap().delivered);
+
+        // Cover/menu retirement expires the policy, not the saved choices.
+        book.clear_sample();
+        assert!(book.answer(&route, Some(next.serial), now + Duration::from_millis(35)).is_none());
+        assert_eq!(book.demand.as_ref().unwrap().options.visible.as_deref(), Some("same-preset"));
+        book.publish(sample(true, target, lifetime), Some(route.activation));
+        let fresh = book.answer(&route, Some(next.serial), now + Duration::from_millis(36)).unwrap();
+        assert!(fresh.serial > next.serial);
+        assert!(!book.offer.as_ref().unwrap().delivered);
     }
 
     struct Memory {

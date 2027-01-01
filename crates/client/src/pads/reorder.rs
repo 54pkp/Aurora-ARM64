@@ -427,6 +427,9 @@ pub struct ControllerSlotManager {
     // Bounded identity affinity, never a reservation: only live winners occupy slots.
     hotplug_order: Vec<PhysicalDeviceKey>,
     slots: Vec<SlotAssignment>,
+    // Full observed endpoint, including public connection generation. A stable
+    // physical key and compact stream index are not a live connection proof.
+    slot_paths: HashMap<u32, Option<String>>,
     suppressed_stream_ids: BTreeSet<u32>,
     active_samples: HashMap<u32, LauncherPadSample>,
     // A polled frame may detect loss before inventory does. Release each generation once.
@@ -454,6 +457,7 @@ impl ControllerSlotManager {
             preferred_order: Vec::new(),
             hotplug_order: Vec::new(),
             slots: Vec::new(),
+            slot_paths: HashMap::new(),
             suppressed_stream_ids: BTreeSet::new(),
             active_samples: HashMap::new(),
             released_before_inventory: BTreeSet::new(),
@@ -605,6 +609,8 @@ impl ControllerSlotManager {
             winners = fixed.into_iter().filter_map(|seat| seat.or_else(|| loose.next())).collect();
         }
 
+        let new_paths: HashMap<u32, Option<String>> = winners
+            .iter().map(|d| (d.stream_id, d.device_path.clone())).collect();
         let new_slots: Vec<SlotAssignment> = winners
             .into_iter()
             .enumerate()
@@ -658,7 +664,8 @@ impl ControllerSlotManager {
             if !next_keys.contains(&old.physical_key) {
                 disconnected_keys.push(old.physical_key.clone());
             }
-            if !new_slots.iter().any(|s| s.physical_key == old.physical_key && s.stream_id == old.stream_id && s.source == old.source) {
+            if !new_slots.iter().any(|s| s.physical_key == old.physical_key && s.stream_id == old.stream_id && s.source == old.source
+                && new_paths.get(&s.stream_id) == self.slot_paths.get(&old.stream_id)) {
                 self.active_samples.remove(&old.stream_id);
                 self.reconnect_suppression.remove(&old.stream_id);
                 self.awaiting_clean_reconnect.remove(&old.stream_id);
@@ -688,17 +695,19 @@ impl ControllerSlotManager {
         self.released_before_inventory.retain(|id| next_stream_ids.contains(id));
         self.awaiting_clean_reconnect.retain(|id| next_stream_ids.contains(id));
         for s in &new_slots {
-            if prev_by_key.get(&s.physical_key) != Some(&(s.stream_id, s.source)) {
+            if prev_by_key.get(&s.physical_key) != Some(&(s.stream_id, s.source))
+                || new_paths.get(&s.stream_id) != self.slot_paths.get(&s.stream_id) {
                 self.awaiting_clean_reconnect.insert(s.stream_id);
             }
         }
         // Include the ordered source streams, not just the persistent keys:
         // reconnecting the same pad can leave the entire key order unchanged.
-        if self.slots != new_slots {
+        if self.slots != new_slots || self.slot_paths != new_paths {
             self.invalidate_reorder_confirmations();
         }
         self.has_inventory = true;
         self.slots = new_slots.clone();
+        self.slot_paths = new_paths;
         self.suppressed_stream_ids = suppressed.clone();
 
         ReconcileResult {
@@ -891,6 +900,7 @@ impl ControllerSlotManager {
         self.reconnect_suppression.clear();
         self.awaiting_clean_reconnect.clear();
         self.slots.clear();
+        self.slot_paths.clear();
         self.hotplug_order.clear();
         self.has_inventory = false;
         self.suppressed_stream_ids.clear();
@@ -2077,4 +2087,65 @@ mod tests {
             [(0, 21), (1, 30)]);
         assert_eq!(m.preferred_order(), [first.physical_key, saved[0].clone()]);
     }
+
+    #[test]
+    fn m49v_same_numeric_slot_new_connection_retires_ticket_without_losing_physical_order() {
+        let [builtin, first, second] = w52_reorder_fixture();
+        let mut m = ControllerSlotManager::default();
+        m.reconcile(&[builtin.clone(), first.clone(), second.clone()]);
+        assert!(m.confirm_reorder(m.capture_reorder(2, 0).unwrap()));
+        let saved = m.preferred_order().to_vec();
+        let stale_from = m.capture_reorder(0, 1).unwrap();
+        let stale_to = m.capture_reorder(1, 0).unwrap();
+        let replacement = dev(30, 42, 2, Some("sdl-30-2#hw=62"), "Twin",
+            TransportKind::Usb, InputSourceKind::Sdl3);
+        assert_eq!(second.physical_key, replacement.physical_key);
+        assert_ne!(second.device_path, replacement.device_path);
+        let unchanged_display_slots = m.slots().to_vec();
+        m.reconcile(&[first.clone(), replacement.clone(), builtin.clone()]);
+        assert_eq!(m.slots(), unchanged_display_slots);
+        assert!(!m.confirm_reorder(stale_from), "retired source generation moved P1");
+        assert!(!m.confirm_reorder(stale_to), "retired destination generation accepted a move");
+        assert_eq!(m.preferred_order(), saved);
+        let fresh = m.capture_reorder(0, 2).unwrap();
+        // Enumeration order alone is not a connection change.
+        m.reconcile(&[builtin.clone(), replacement, first.clone()]);
+        assert!(m.confirm_reorder(fresh));
+        assert_eq!(m.slots().iter().map(|s| s.stream_id).collect::<Vec<_>>(), [10,20,30]);
+
+        let vanished_destination = m.capture_reorder(0, 2).unwrap();
+        let surviving = m.reconcile(&[first, builtin]);
+        assert_eq!(surviving.slots.iter().map(|s| (s.slot,s.stream_id)).collect::<Vec<_>>(),
+                   [(0,10),(1,20)]);
+        assert!(!m.confirm_reorder(vanished_destination));
+        assert!(m.capture_reorder(0,2).is_none());
+        assert!(m.capture_reorder(0,usize::MAX).is_none());
+    }
+
+    #[test]
+    fn m49v_same_stream_new_public_generation_releases_and_rearms_held_controls() {
+        let [builtin, first, second] = w52_reorder_fixture();
+        let mut m = ControllerSlotManager::default();
+        m.reconcile(&[builtin.clone(), first.clone(), second.clone()]);
+        let mut frame = LauncherPadFrame { connected: 3, pads: vec![pad(10,0),pad(20,0),pad(30,0)] };
+        m.filter_frame(&mut frame);
+        frame.pads[2].buttons = 0x1000;
+        frame.pads[2].lx = 0.8;
+        m.filter_frame(&mut frame);
+        assert_eq!(frame.pads[2].buttons,0x1000);
+        let replugged = dev(30,42,2,Some("sdl-30-2#hw=62"),"Twin",TransportKind::Usb,InputSourceKind::Sdl3);
+        let changes = m.reconcile(&[builtin.clone(), first.clone(), replugged.clone()]);
+        assert_eq!(changes.disconnect_releases, [neutral_sample(30)]);
+        assert!(changes.connected_keys.is_empty() && changes.disconnected_keys.is_empty(),
+            "physical identity did not change");
+        m.filter_frame(&mut frame);
+        assert_eq!(frame.pads[2],neutral_sample(30));
+        frame.pads[2] = pad(30,0);
+        m.filter_frame(&mut frame);
+        frame.pads[2].buttons=0x1000;
+        m.filter_frame(&mut frame);
+        assert_eq!(frame.pads[2].buttons,0x1000);
+        assert!(m.reconcile(&[replugged,builtin,first]).disconnect_releases.is_empty());
+    }
+
 }

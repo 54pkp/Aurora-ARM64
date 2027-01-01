@@ -139,7 +139,12 @@ mod tests {
             assert_eq!(state.downloads[&7].phase, phase);
             state.apply(&Event::DownloadQueue(vec![7]));
             state.apply(&Event::DownloadQueue(vec![]));
+            // Odin retires terminal rows at requeue; other platforms
+            // replace them on the next actual progress event instead.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             assert!(!state.downloads.contains_key(&7));
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            assert_eq!(state.downloads[&7].phase, phase);
         }
         for phase in [DownloadPhase::Verifying, DownloadPhase::Finishing, DownloadPhase::Downloading] {
             let mut state = State::default();
@@ -315,4 +320,120 @@ mod tests {
         assert_eq!((done.downloaded, done.reused, done.disk_done), (4, 19, 23));
         assert!(done.error.is_none());
     }
+
+    #[test]
+    fn m49w_failed_publish_then_verify_and_other_library_retry_remain_distinct() {
+        use std::{fs, path::Path};
+
+        fn manifest(library: &Path, name: &str) {
+            let steamapps = library.join("steamapps");
+            fs::create_dir_all(steamapps.join("common").join(name)).unwrap();
+            fs::write(
+                steamapps.join("appmanifest_7.acf"),
+                format!(
+                    "\"AppState\" {{ \"appid\" \"7\" \"name\" \"Synthetic Game\" \
+                     \"installdir\" \"{name}\" \"StateFlags\" \"4\" \"SizeOnDisk\" \"23\" }}"
+                ),
+            )
+            .unwrap();
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("offline-first-library");
+        let sibling = temp.path().join("healthy-other-library");
+        manifest(&sibling, "existing-sibling");
+        let absent = local::scan_library_with_runtimes(&missing);
+        assert!(!absent.2 && absent.0.is_empty());
+        let before = local::scan_library_with_runtimes(&sibling);
+        assert!(before.2);
+        assert_eq!(before.0.len(), 1);
+        let sibling_install = sibling.join("steamapps").join("common").join("existing-sibling");
+        assert_eq!(before.0[0].app_id, 7);
+        assert_eq!(before.0[0].library, sibling);
+        assert_eq!(before.0[0].install_dir, sibling_install);
+
+        let mut state = State::default();
+        let mut first = sample(DownloadPhase::Done);
+        let failed_install = missing.join("steamapps").join("common").join("offline-copy");
+        first.install_dir = Some(failed_install.clone());
+        state.apply(&Event::Download(last(first, 0)));
+        assert_eq!(state.downloads[&7].phase, DownloadPhase::Finishing);
+        state.apply(&Event::DownloadFinished {
+            app_id: 7,
+            result: Err("synthetic destination unavailable".into()),
+        });
+        assert_eq!(state.downloads[&7].phase, DownloadPhase::Failed);
+        assert_eq!(state.downloads[&7].install_dir.as_ref(), Some(&failed_install));
+        assert!(local::scan_library_with_runtimes(&missing).0.is_empty());
+
+        let mut verify = sample(DownloadPhase::Verifying);
+        verify.install_dir = Some(sibling_install.clone());
+        state.apply(&Event::Download(verify.clone()));
+        state.apply(&Event::VerifyFinished {
+            app_id: 7,
+            result: Err("synthetic check interrupted".into()),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            qa_request: None,
+        });
+        assert!(!state.downloads.contains_key(&7), "a failed check must release its own row for retry");
+        state.apply(&Event::Download(verify));
+        state.apply(&Event::VerifyFinished {
+            app_id: 7,
+            result: Ok(local::manage::VerifyReport::default()),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            qa_request: None,
+        });
+        assert!(!state.downloads.contains_key(&7), "a check result is not a completed install");
+
+        let mut retry = sample(DownloadPhase::Done);
+        retry.install_dir = Some(sibling_install.clone());
+        retry.downloaded = 0;
+        retry.download_total = 0;
+        state.apply(&Event::Download(last(retry, 23)));
+        let finishing = &state.downloads[&7];
+        assert_eq!(finishing.phase, DownloadPhase::Finishing);
+        assert!(finishing.error.is_none());
+        assert_eq!(finishing.install_dir.as_ref(), Some(&sibling_install));
+        // The sibling was already present. Its manifest cannot make the new
+        // operation finish before that operation's own publication result.
+        let during = local::scan_library_with_runtimes(&sibling);
+        assert!(during.2 && during.0.len() == 1);
+        assert_eq!(during.0[0].install_dir, sibling_install);
+        assert_eq!(state.downloads[&7].phase, DownloadPhase::Finishing);
+
+        state.apply(&Event::DownloadFinished { app_id: 7, result: Ok(String::new()) });
+        let published = &state.downloads[&7];
+        assert_eq!(published.phase, DownloadPhase::Done);
+        assert_eq!(published.install_dir.as_ref(), Some(&sibling_install));
+        assert_eq!((published.downloaded, published.reused, published.disk_done), (0, 23, 23));
+        assert!(published.error.is_none());
+        // A temporarily interrupted inventory read is distinct from the
+        // download's receipt. Park only the fixture directory, then rescan.
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let parent = fs::canonicalize(&sibling).unwrap();
+        assert!(parent.starts_with(&root) && parent != root);
+        let visible = parent.join("steamapps");
+        let parked = parent.join("fixture-parked");
+        assert_eq!(fs::canonicalize(&visible).unwrap(), visible);
+        assert!(!parked.exists());
+        fs::rename(&visible, &parked).unwrap();
+        let interrupted_scan = local::scan_library_with_runtimes(&sibling);
+        assert!(!interrupted_scan.2 && interrupted_scan.0.is_empty());
+        assert_eq!(state.downloads[&7].phase, DownloadPhase::Done);
+        assert_eq!(fs::canonicalize(&parked).unwrap(), parked);
+        fs::rename(&parked, &visible).unwrap();
+        let fresh_sibling = local::scan_library_with_runtimes(&sibling);
+        assert!(fresh_sibling.2 && fresh_sibling.0.len() == 1);
+        assert_eq!(fresh_sibling.0[0].library, sibling);
+        assert_eq!(fresh_sibling.0[0].install_dir, sibling_install);
+
+        // A later successful scan of the first library is not attributable to
+        // the second library's download, despite sharing the same AppID.
+        manifest(&missing, "offline-copy");
+        let recovered = local::scan_library_with_runtimes(&missing);
+        assert!(recovered.2 && recovered.0.len() == 1);
+        assert_eq!(recovered.0[0].install_dir, failed_install);
+        assert_eq!(state.downloads[&7].install_dir.as_ref(), Some(&sibling_install));
+    }
+
 }

@@ -642,4 +642,68 @@ mod m42m_feed_tests {
             (2, None, Some((0.75, 1.0)))
         );
     }
+    #[test]
+    fn m49v_reselected_pad_reads_its_actual_saved_or_inherited_deadzone_and_raw_edges() {
+        let at = Instant::now();
+        let key_a = client::pads::device_calibration_key(1, 2, "Synthetic pad");
+        let key_b = client::pads::device_calibration_key(1, 3, "Synthetic pad");
+        assert_ne!(key_a, key_b);
+        let mut settings = client::ControllerSettings::default();
+        settings.calibration.left_deadzone = 0.50;
+        settings.calibration.right_deadzone = 0.0;
+        settings.device_calibrations.insert(key_a.clone(), client::PadCalibration {
+            left_deadzone: 0.15, right_deadzone: 0.25, ..Default::default()
+        });
+        let lo = 4915.0f32 / 32767.0;
+        let hi = 4916.0f32 / 32767.0;
+        let mut old = report("slot", [lo, -hi, -1.0, 1.0]);
+        // Deliberately different from raw: paint is not calibrated game input.
+        old.controllers[0].live.lx = 0.0;
+        old.controllers[0].live.ly = 0.0;
+        old.controllers[0].live.rx = -0.5;
+        old.controllers[0].live.ry = 0.5;
+        let a = |id: &str| (id == "slot").then_some(7);
+        let b = |id: &str| (id == "slot").then_some(8);
+        let proof = |pad: &client::DetectedController| match pad.product_id {
+            2 => Some(21), 3 => Some(22), _ => None,
+        };
+        let lookup = |key: Option<&str>| Some(selected_stick_calibration(key, || settings.clone()));
+        let mut feed = ReadOnlyStickFeed::new(at,
+            Some(ReadOnlyStickTarget::synthetic("slot", 7, 21)));
+        feed.ingest(&old, at, a, proof);
+        let sample = feed.read_with_calibration(at, a, proof, lookup).unwrap();
+        assert_eq!((sample.left, sample.right), (Some((lo, hi)), Some((-1.0, -1.0))));
+        assert_eq!(sample.calibration, Some(SelectedStickCalibration::SavedDeviceKey([0.15, 0.25])));
+
+        // Old model calibration and axes are inaccessible on the next
+        // generation, even before its own source beat arrives.
+        let next = at + Duration::from_millis(1);
+        assert!(feed.read_with_calibration(next, b, proof, |_| panic!("old visit")).is_none());
+        assert!(feed.retired);
+        feed.ingest(&old, next, a, proof);
+        assert!(feed.read_with_calibration(next, a, proof, |_| panic!("old beat")).is_none());
+
+        let mut reopened = ReadOnlyStickFeed::new(next,
+            Some(ReadOnlyStickTarget::synthetic("slot", 8, 22)));
+        assert!(reopened.read_with_calibration(next, b, proof, |_| panic!("no fresh axes")).is_none());
+        let mut replaced = report("slot", [-hi, lo, 1.0, -1.0]);
+        replaced.controllers[0].product_id = 3;
+        reopened.ingest(&replaced, next, b, proof);
+        let actual = reopened.read_with_calibration(next, b, proof, lookup).unwrap();
+        assert_eq!((actual.instance, actual.observation, actual.left, actual.right),
+            (8, 1, Some((-hi, -lo)), Some((1.0, 1.0))));
+        assert_eq!(actual.calibration, Some(SelectedStickCalibration::InheritedGlobal([0.50, 0.0])));
+        // The same saved settings' actual clamping applies to the new key.
+        settings.device_calibrations.insert(key_b, client::PadCalibration {
+            left_deadzone: 0.75, right_deadzone: -0.25, ..Default::default()
+        });
+        let fresh = next + Duration::from_millis(1);
+        replaced.controllers[0].live.pad_test.axes[2] = Some(false);
+        reopened.ingest(&replaced, fresh, b, proof);
+        let sample = reopened.read_with_calibration(fresh, b, proof,
+            |key| Some(selected_stick_calibration(key, || settings.clone()))).unwrap();
+        assert_eq!((sample.observation, sample.left, sample.right),
+            (2, Some((-hi, -lo)), None));
+        assert_eq!(sample.calibration, Some(SelectedStickCalibration::SavedDeviceKey([0.50, 0.0])));
+    }
 }

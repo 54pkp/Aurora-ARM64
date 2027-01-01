@@ -2353,6 +2353,89 @@ mod tests {
     }
 
     #[test]
+    fn m49w_pad_back_retires_partial_recording_chord_across_owner_handoff() {
+        use crate::{app::ScreenshotUiScope, test_textures::finish_frame};
+        use egui::{Context, Event, Key, Modifiers, RawInput, ViewportId};
+        let mods = Modifiers { ctrl: true, shift: true, command: true, ..Modifiers::NONE };
+        let key = |key, pressed, modifiers| Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers,
+        };
+        for which in [Which::Manual, Which::Recent] {
+            for return_immediately in [false, true] {
+                let ctx = Context::default();
+                let draw = |events, f: &mut dyn FnMut(&Context)| {
+                    let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                        if ui.ctx().current_pass_index() == 0 { f(ui.ctx()); }
+                    });
+                    finish_frame(&ctx, &mut out);
+                };
+                let old_owner = ScreenshotUiScope::synthetic(1001, 2, Some(3));
+                let new_owner = ScreenshotUiScope::synthetic(1001, 5, Some(6));
+                let scope = EditScope { owner: old_owner, visit: 7, opened: 8, viewport: ViewportId::ROOT };
+                let defaults = menu_chords::MenuChords::default();
+                let mut saved = defaults.clone();
+                let mut setup = Draft::new(scope, Which::Manual, defaults.clone(), 0);
+                draw(vec![], &mut |ctx| setup.frame = ctx.cumulative_frame_nr());
+                draw(vec![Event::ModifiersChanged(mods), key(Key::R, true, mods)], &mut |ctx| {
+                    assert_eq!(capture_edge(ctx, &mut setup).1, DraftEdge::None);
+                    saved = setup.replacement().unwrap();
+                });
+                assert_eq!(saved.get(Which::Manual).unwrap().recording_symbol(), Some('r'));
+                assert!(saved.get(Which::Recent).is_none());
+                draw(vec![key(Key::R, false, mods), Event::ModifiersChanged(Modifiers::NONE)], &mut |ctx| {
+                    let active = Draft::new(scope, which, saved.clone(), ctx.cumulative_frame_nr());
+                    menu_chords::store_draft(ctx, Some(active));
+                });
+                draw(vec![Event::ModifiersChanged(mods), key(Key::K, true, mods)], &mut |ctx| {
+                    assert!(menu_chords::retain_draft(ctx, Some(scope)));
+                    assert!(menu_chords::take_scoped_press(ctx, None).is_none());
+                    let mut active = menu_chords::draft(ctx).unwrap();
+                    assert_eq!(capture_edge(ctx, &mut active).1, DraftEdge::None);
+                    assert_eq!(active.value.as_ref().unwrap().recording_symbol(), Some('k'));
+                    menu_chords::store_draft(ctx, Some(active));
+                });
+                draw(vec![key(Key::K, false, mods), key(Key::R, true, mods)], &mut |ctx| {
+                    assert!(menu_chords::take_scoped_press(ctx, None).is_none());
+                    menu_chords::queue_draft_pad(ctx, DraftEdge::Cancel);
+                    let mut active = menu_chords::draft(ctx).unwrap();
+                    assert_eq!(capture_edge(ctx, &mut active).1, DraftEdge::Cancel);
+                    assert_eq!(active.value.as_ref().unwrap().recording_symbol(), Some('k'));
+                    assert_eq!(active.initial, saved);
+                    menu_chords::store_draft(ctx, None); // close_capture's real draft retirement
+                    assert!(menu_chords::modal_fenced(ctx) && menu_chords::draft(ctx).is_none());
+                });
+                if !return_immediately {
+                    draw(vec![key(Key::R, true, mods)], &mut |ctx| {
+                        assert!(menu_chords::take_scoped_press(ctx, None).is_none());
+                    });
+                }
+                draw(vec![key(Key::R, true, mods)], &mut |ctx| {
+                    assert!(menu_chords::take_scoped_press(ctx, Some((new_owner, &saved))).is_none());
+                    assert!(ctx.input(|i| !i.events.iter().any(|e| matches!(e,
+                        Event::Key { key: Key::R, pressed: true, .. }))));
+                });
+                // Releasing only the base is not neutral. A fresh configured
+                // menu key with the old held modifiers must still be drained.
+                draw(vec![key(Key::R, false, mods), key(Key::Tab, true, mods)], &mut |ctx| {
+                    assert!(menu_chords::take_scoped_press(ctx, Some((new_owner, &saved))).is_none());
+                });
+                draw(vec![key(Key::Tab, false, mods), Event::ModifiersChanged(Modifiers::NONE)], &mut |ctx| {
+                    assert!(menu_chords::take_scoped_press(ctx, Some((new_owner, &saved))).is_none());
+                });
+                draw(vec![], &mut |ctx| {
+                    assert!(menu_chords::take_scoped_press(ctx, Some((new_owner, &saved))).is_none());
+                });
+                draw(vec![Event::ModifiersChanged(mods), key(Key::Tab, true, mods)], &mut |ctx| {
+                    assert_eq!(menu_chords::take_scoped_press(ctx, Some((new_owner, &saved))),
+                        Some(crate::bigpicture::input::Press::QuickAccess));
+                });
+                assert_eq!(saved.get(Which::Manual).unwrap().recording_symbol(), Some('r'));
+                assert!(saved.get(Which::Recent).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn m43m_reset_uses_a_real_quiet_keyboard_before_another_binding() {
         use egui::{Context, Event, Key, Modifiers, RawInput};
         let mods = Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE };

@@ -1046,4 +1046,99 @@ mod tests {
         assert_eq!(after_readback.err(), Some(PrivateAppChangeError::ReadbackUnconfirmed(PrivateAppError::WrongOwner)));
         assert_eq!((toggle_calls.get(), read_calls.get()), (2, 1));
     }
+
+    #[tokio::test]
+    async fn m49w_private_dlc_cancel_failure_then_fresh_edit_projects_unique_rows() {
+        let selection = scope();
+        let original = snapshot(selection.clone(), payload(&[101, 42, 101, 666, 666])).unwrap();
+        let project = |snapshot: &PrivateAppSnapshot| {
+            assert_eq!(snapshot.scope().app_ids(), &[42, 100, 101]);
+            assert_eq!(snapshot.is_private(666), None);
+            [42, 100, 101].map(|id| snapshot.is_private(id).unwrap())
+        };
+        assert_eq!(project(&original), [true, false, true]);
+
+        let intent = original.clone().confirm_dlc_change(101, false).unwrap();
+        let (writes, reads) = (Cell::new(0), Cell::new(0));
+        let cancelled = change_once(
+            &intent.scope,
+            intent.private,
+            intent.dlc.as_ref(),
+            || Err(PrivateAppError::ScopeChanged),
+            |_| {
+                writes.set(writes.get() + 1);
+                ready(Ok(ToggleAppPrivacyResponse {}))
+            },
+            || {
+                reads.set(reads.get() + 1);
+                ready(Ok(payload(&[42])))
+            },
+        )
+        .await;
+        assert_eq!(
+            cancelled.err(),
+            Some(PrivateAppChangeError::NotIssued(
+                PrivateAppError::ScopeChanged
+            ))
+        );
+        assert_eq!((writes.get(), reads.get()), (0, 0));
+        assert_eq!(project(&original), [true, false, true]);
+
+        // A new explicit edit changes 100 only. Duplicate list entries
+        // cannot compensate for losing the previously marked sibling 101.
+        let intent = original.clone().confirm_dlc_change(100, true).unwrap();
+        let failed = change_once(
+            &intent.scope,
+            intent.private,
+            intent.dlc.as_ref(),
+            || Ok(()),
+            |request| {
+                writes.set(writes.get() + 1);
+                assert_eq!((request.app_ids, request.private), (vec![100], Some(true)));
+                ready(Ok(ToggleAppPrivacyResponse {}))
+            },
+            || {
+                reads.set(reads.get() + 1);
+                ready(Ok(payload(&[42, 100, 100, 666])))
+            },
+        )
+        .await;
+        assert_eq!(failed.err(), Some(PrivateAppChangeError::ReadbackMismatch));
+        assert_eq!(
+            (writes.get(), reads.get()),
+            (1, 1),
+            "no automatic retry or rollback"
+        );
+        assert_eq!(
+            project(&original),
+            [true, false, true],
+            "the last observation was not edited"
+        );
+
+        // An independent fresh list, not the failed reply or prior intent,
+        // is the basis for a subsequent explicit change.
+        let fresh = snapshot(selection, payload(&[101, 100, 42, 100, 666])).unwrap();
+        assert_eq!(project(&fresh), [true, true, true]);
+        assert!(fresh.clone().confirm_dlc_change(100, true).is_none());
+        let intent = fresh.confirm_dlc_change(101, false).unwrap();
+        let recovered = change_once(
+            &intent.scope,
+            intent.private,
+            intent.dlc.as_ref(),
+            || Ok(()),
+            |request| {
+                writes.set(writes.get() + 1);
+                assert_eq!((request.app_ids, request.private), (vec![101], Some(false)));
+                ready(Ok(ToggleAppPrivacyResponse {}))
+            },
+            || {
+                reads.set(reads.get() + 1);
+                ready(Ok(payload(&[666, 100, 42, 100])))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((writes.get(), reads.get()), (2, 2));
+        assert_eq!(project(&recovered), [true, true, false]);
+    }
 }

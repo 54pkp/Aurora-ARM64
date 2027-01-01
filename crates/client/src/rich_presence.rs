@@ -650,6 +650,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn switched_game_uses_plain_fallback_until_its_own_locale_recovers() {
+        let cache = RichPresenceCache::default();
+        let now = Instant::now();
+        let previous_key = cache_key(42, "fr-CA").unwrap();
+        let current_key = cache_key(43, "fr-CA").unwrap();
+        let response = |appid, language: &str, text: &str| LocalizationResponse {
+            appid,
+            token_lists: vec![LanguageTokens {
+                language: language.into(),
+                tokens: vec![WireToken {
+                    name: "#status".into(),
+                    value: text.into(),
+                }],
+            }],
+        };
+        let render = |raw: &str, room: &str, tokens: &Tokens| {
+            resolve_rich_presence(raw, &HashMap::from([("room".into(), room.into())]), tokens)
+        };
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let old = cache.fetch_with(previous_key, FETCH_BUDGET, || now, || async {
+            started_tx.send(()).unwrap();
+            finish_rx.await.unwrap();
+            select_dictionary(response(42, "french", "Previous: %room%"), 42, "fr-CA")
+        });
+        let missing_current_locale = async {
+            started_rx.await.unwrap();
+            let wrong_locale = cache
+                .fetch_with(current_key.clone(), FETCH_BUDGET, || now, || async {
+                    select_dictionary(response(43, "english", "Wrong locale: %room%"), 43, "fr-CA")
+                })
+                .await;
+            assert!(wrong_locale.is_none(), "missing locale falls back to the ordinary game label");
+            finish_tx.send(()).unwrap();
+        };
+        let (old, ()) = tokio::join!(old, missing_current_locale);
+        assert_eq!(
+            render("#status", "old room", &old.unwrap()).as_deref(),
+            Some("Previous: old room")
+        );
+        assert!(
+            cache.fetch_with(current_key.clone(), FETCH_BUDGET, || now,
+                || unexpected_load("late prior-game success must not end current locale cooldown"))
+                .await.is_none()
+        );
+
+        let current = cache
+            .fetch_with(current_key, FETCH_BUDGET, || now + RETRY_BACKOFF, || async {
+                select_dictionary(response(43, "fr-FR", "%room%"), 43, "fr-CA")
+            })
+            .await
+            .unwrap();
+        assert_eq!(render("#status", "Salle A", &current).as_deref(), Some("Salle A"));
+        assert_eq!(render("  ", "Salle A", &current), None);
+        assert_eq!(render("#status", "  ", &current), None);
+        assert_eq!(render("#status", "Salle B", &current).as_deref(), Some("Salle B"));
+    }
+
+    #[tokio::test]
     async fn concurrent_failed_key_coalesces_and_cools_down_without_blocking_another_game() {
         let cache = RichPresenceCache::default();
         let key = cache_key(42, "english").unwrap();

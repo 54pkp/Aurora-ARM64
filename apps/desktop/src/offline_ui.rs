@@ -1887,6 +1887,88 @@ fn notice(ui: &mut Ui, t: &Theme, text: &str) {
     ui.add_space(8.0);
 }
 
+#[cfg(test)]
+#[test]
+fn m49v_wifi_reachability_and_steam_banner_retire_independently_across_wake() {
+    use crate::bigpicture::system::net_diag::{
+        ScopedWifiReadback, WifiReachability as R, bracketed_wifi_dns_fixture, default_network_details as diag,
+    };
+    use diag::Wifi;
+    use std::time::Instant;
+    use SteamSurfaceStatus as S;
+
+    fn contains_text(shape: &egui::Shape, expected: &str) -> bool {
+        match shape {
+            egui::Shape::Text(text) => text.galley.job.text == expected && !text.galley.elided,
+            egui::Shape::Vec(parts) => parts.iter().any(|part| contains_text(part, expected)),
+            _ => false,
+        }
+    }
+    let make_route = |connectivity| {
+        let dns = "IP4.DNS[1]:192.0.2.53\n";
+        bracketed_wifi_dns_fixture(dns, dns, connectivity).expect("coherent synthetic route")
+    };
+    let start = Instant::now();
+    let ms = |time| start + Duration::from_millis(time);
+    let old = (make_route(1), ms(1));
+    let portal = (make_route(2), ms(3));
+    let full = (make_route(4), ms(4));
+    let wifi_label = |expected| diag::wifi_reachability_label(expected);
+
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let theme = Theme::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let login = LoginForm::default();
+    let mut state = client::State::default();
+    let mut frame = 0;
+    let mut check = |state: &client::State, sample: &(ScopedWifiReadback, Instant), visit: Instant,
+        unsettled, expected_wifi, expected_steam| {
+        frame += 1;
+        let group = ScopedWifiReadback::for_visit(Some(sample), visit);
+        let (route, admitted) = diag::project_bound(Wifi::Connected, unsettled, group);
+        let steam = SteamSurfaceStatus::from_state(state, &login, false);
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 240.0))),
+            time: Some(f64::from(frame) / 60.0),
+            ..Default::default()
+        }, |ui| {
+            // This is the production Downloads banner renderer and the same
+            // status projection used by the desktop bottom bar. No actions.
+            if let Some(caption) = steam.download_notice() {
+                notice(ui, &theme, caption);
+            }
+            ui.label(wifi_label(route.reachability));
+        });
+        textures.finish(&mut out);
+
+        assert_eq!(steam, expected_steam, "link evidence is independent at frame {frame}");
+        assert_eq!(route.reachability, expected_wifi, "route evidence is independent at frame {frame}");
+        assert_eq!(admitted.is_some(), expected_wifi != R::Unknown);
+        assert_eq!(route.dns.as_slice(), if expected_wifi == R::Unknown { &[][..] } else { &["192.0.2.53"][..] });
+        let painted = |expected: &str| out.shapes.iter().any(|shape| contains_text(&shape.shape, expected));
+        assert!(painted(wifi_label(expected_wifi)));
+        for caption in [S::OfflineMode.label(), S::Reconnecting.label(), S::Connecting.label()] {
+            let expected = expected_steam.download_notice() == Some(caption);
+            assert_eq!(painted(&format!("{}  {caption}", icons::PLUGS)), expected);
+        }
+    };
+
+    state.apply(&Event::LoggedIn { steam_id: 42, account: "m49v-fixture".into() });
+    state.apply(&Event::Link(Link::Online));
+    check(&state, &old, start, false, R::NoInternet, S::Online); // Steam can have a different route.
+    state.apply(&Event::Link(Link::Offline));
+    check(&state, &old, ms(1), false, R::Unknown, S::OfflineMode); // exact wake boundary
+    check(&state, &portal, ms(2), false, R::Portal, S::OfflineMode);
+    check(&state, &full, ms(2), false, R::Full, S::OfflineMode); // Internet recovered, Steam has not.
+    state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 2 }));
+    check(&state, &full, ms(2), true, R::Unknown, S::Reconnecting);
+    state.apply(&Event::Link(Link::Online));
+    check(&state, &(make_route(2), ms(5)), ms(2), false, R::Portal, S::Online);
+    state.apply(&Event::LoggedOut { reason: "synthetic".into() });
+    check(&state, &(make_route(4), ms(6)), ms(2), false, R::Full, S::NotConnected);
+}
+
 /// Friends while offline: their status is unknown.
 pub fn friends_notice(app: &SteamApp, ui: &mut Ui, t: &Theme) {
     let status = SteamSurfaceStatus::from_app(app);

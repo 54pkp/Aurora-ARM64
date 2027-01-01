@@ -1420,6 +1420,60 @@ mod tests {
     }
 
     #[test]
+    fn m49x_reaper_handoff_requires_the_last_same_app_process_to_leave() {
+        let app = b"AppId=42";
+        let first = b"/steam/reaper\0SteamLaunch\0AppId=42\0--\0launcher\0";
+        let sibling = b"/steam/reaper\0SteamLaunch\0AppId=42\0--\0game\0";
+        let foreign = b"/steam/reaper\0SteamLaunch\0AppId=420\0--\0game\0";
+        let gone = std::io::ErrorKind::NotFound;
+        let unreadable = std::io::ErrorKind::PermissionDenied;
+        let at = |millis| Duration::from_millis(millis);
+        let start = Instant::now();
+        // As in observe(), stop scanning only once a same-App reaper is found.
+        let sample = |entries: [std::io::Result<Launch>; 3]| {
+            let mut result = Some(Launch::Other);
+            for entry in entries {
+                result = merge(result, entry);
+                if result == Some(Launch::Game) { break; }
+            }
+            result
+        };
+        for reversed in [false, true] {
+            let play = |first_entry, sibling_entry| {
+                let mut entries = [first_entry, sibling_entry, Ok(classify(foreign, app))];
+                if reversed { entries.reverse(); }
+                sample(entries)
+            };
+            let mut watch = Watch::default();
+            let both = play(Ok(classify(first, app)), Ok(classify(sibling, app)));
+            assert_eq!(watch.sample(start, both), Action::Started);
+            // Lost cached launcher and an unrelated reaper do not retire the
+            // accepted game. Another same-App wrapper keeps it alive.
+            for time in [100, 2100, 8000] {
+                let remaining = play(Err(gone.into()), Ok(classify(sibling, app)));
+                assert_eq!(watch.sample(start + at(time), remaining), Action::Wait);
+            }
+
+            let idle = || play(Err(gone.into()), Err(gone.into()));
+            assert_eq!(watch.sample(start + at(8100), idle()), Action::Wait);
+            assert_eq!(watch.sample(start + at(10099), idle()), Action::Wait);
+            assert_eq!(watch.sample(start + at(10100), idle()), Action::Finished);
+            let unknown = play(Err(unreadable.into()), Err(gone.into()));
+            assert!(!watch.confirm_finished(start + at(10101), None, unknown));
+
+            assert_eq!(watch.sample(start + at(10200), idle()), Action::Wait);
+            assert_eq!(watch.sample(start + at(12200), idle()), Action::Finished);
+            let replacement = (303, 101);
+            assert!(!watch.confirm_finished(start + at(12201), Some(ReviewScan::Game(replacement)), idle()));
+            assert_eq!(watch.sample(start + at(12300), idle()), Action::Wait);
+            assert_eq!(watch.sample(start + at(14299), idle()), Action::Wait);
+            assert_eq!(watch.sample(start + at(14300), idle()), Action::Finished);
+            assert!(watch.confirm_finished(start + at(14301), Some(ReviewScan::Empty), idle()));
+        }
+    }
+
+
+    #[test]
     fn m49g_repeated_exit_candidates_without_fresh_confirmation_do_not_finish() {
         let start = Instant::now();
         let t = |ms| start + Duration::from_millis(ms);

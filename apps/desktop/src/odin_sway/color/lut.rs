@@ -555,3 +555,137 @@ mod tests {
         }
     }
 }
+
+
+// Cover the fitted, quantized LUT rather than only the analytic transfer.
+// These are CPU model checks; they do not admit custom tables at runtime.
+#[cfg(test)]
+mod m49x_transfer_tests {
+    use super::*;
+
+    #[test]
+    fn adjusted_tables_keep_gray_on_the_diagonal_and_continuous_across_knots() {
+        let variants = [
+            [8, 2, 4, 0], // reviewed stock
+            [6, 2, 4, 7], // reviewed Soft, quantized stock input
+            [0, 0, 6, 20],
+            [16, 6, 0, 0],
+            [14, 5, 1, 16],
+            [14, 5, 6, 0], // identical EV/mid, very different chroma
+        ];
+        let mut same_tone = None;
+        for steps in variants {
+            let tuning = tuning::Tuning::from_steps(steps).unwrap();
+            let table = Tables::build_inner(100., 650., Method::Uniform, Some(tuning)).unwrap();
+            let mut gray_words = Vec::new();
+            for i in 0..EDGE {
+                let diagonal = i * (1 + EDGE + EDGE * EDGE);
+                let word = table.cube[diagonal];
+                assert_eq!(word, [word[0], word[0], word[0], 0], "{steps:?} knot {i}");
+                gray_words.push(word[0]);
+            }
+            assert_eq!(gray_words[0], 0);
+            assert_eq!(gray_words[EDGE - 1], u32::MAX);
+            assert!(gray_words.windows(2).all(|w| w[0] <= w[1]));
+            let mut last = 0.;
+            for i in 0..=4096 {
+                let code = i as f64 / 4096.;
+                let actual = table.evaluate([code; 3]);
+                assert_eq!(actual, [actual[0]; 3], "{steps:?} input {code}");
+                assert!(actual[0].is_finite() && actual[0] + 1e-12 >= last);
+                assert!((0.0..=1.0).contains(&actual[0]));
+                // Independently interpolate the two diagonal cube words
+                // via the serialized identity shaper's quantized endpoints.
+                let shaper_at = code * 256.;
+                let low = (shaper_at.floor() as usize).min(255);
+                let a = quantized(table.shaper[low][0], 12);
+                let b = quantized(table.shaper[low + 1][0], 12);
+                let at = 16. * (a + (shaper_at - low as f64) * (b - a));
+                let j = (at.floor() as usize).min(15);
+                let left = quantized(gray_words[j], 10);
+                let right = quantized(gray_words[j + 1], 10);
+                let expected = left + (at - j as f64) * (right - left);
+                assert!((actual[0] - expected).abs() <= 1e-12, "{steps:?} {code}");
+                last = actual[0];
+
+                // At every shaper knot, the immediate neighbors must meet
+                // the same interpolated value, including black and white.
+                if i % 16 == 0 {
+                    for near in [code.next_down().max(0.), code.next_up().min(1.)] {
+                        let next = table.evaluate([near; 3]);
+                        assert_eq!(next, [next[0]; 3]);
+                        assert!((next[0] - actual[0]).abs() <= 1e-12);
+                    }
+                }
+            }
+            assert_eq!(table.evaluate([0.; 3]), [0.; 3]);
+            assert_eq!(table.evaluate([1.; 3]), [1.; 3]);
+
+            // Chroma parameters must not change a nontrivial gray transfer,
+            // but must change the actual serialized non-neutral cube words.
+            if steps == [14, 5, 1, 16] {
+                same_tone = Some((gray_words, table.bytes()));
+            } else if steps == [14, 5, 6, 0] {
+                let (gray, bytes) = same_tone.take().unwrap();
+                assert_eq!(gray_words, gray);
+                assert_ne!(table.bytes(), bytes);
+            }
+        }
+        assert!(same_tone.is_none());
+    }
+
+    #[test]
+    fn repeated_preset_restore_rebuilds_exact_complete_payload_and_rejects_bad_tokens() {
+        let stock = tuning::Tuning::parse("g22-auto:neutral").unwrap();
+        let soft = tuning::Tuning::parse("g22-auto:soft-highlights").unwrap();
+        let differently_named_stock =
+            tuning::Tuning::parse("g22-auto:soft-highlights:ev=0,mid=1,sat=1,shoulder=0").unwrap();
+        let differently_named_soft =
+            tuning::Tuning::parse("g22-auto:neutral:ev=-.5,mid=1,sat=1,shoulder=.35").unwrap();
+        assert_eq!(stock, differently_named_stock);
+        assert_eq!(soft, differently_named_soft);
+        let draft_a = tuning::Tuning::from_steps([1, 0, 6, 20]).unwrap();
+        let draft_b = tuning::Tuning::from_steps([14, 5, 1, 16]).unwrap();
+        let near_soft = tuning::Tuning::parse("g22-auto:soft-highlights:shoulder=.3500000001").unwrap();
+        assert_eq!(near_soft.reviewed_builtin_id(), None);
+        let stock_bytes = Tables::build(100., 650., Method::Uniform).unwrap().bytes();
+        let soft_bytes = Tables::tuned_bytes(soft).unwrap();
+        let a_bytes = Tables::tuned_bytes(draft_a).unwrap();
+        let b_bytes = Tables::tuned_bytes(draft_b).unwrap();
+        for (x, y) in [(&stock_bytes, &soft_bytes), (&a_bytes, &b_bytes),
+                       (&a_bytes, &stock_bytes), (&b_bytes, &soft_bytes)] {
+            assert_ne!(x, y);
+        }
+        let knot = (IGC + 16 + EDGE * 10 + EDGE * EDGE * 2) * 16;
+        let reviewed_word = |v: u16| (u32::from(v) * 0x10001).to_le_bytes();
+        let expected: Vec<u8> = [64151, 41505, 16949, 0].into_iter().flat_map(reviewed_word).collect();
+        assert_eq!(&soft_bytes[knot..knot + 16], expected.as_slice());
+        for _ in 0..3 {
+            for (tune, bytes, reviewed) in [
+                (draft_a, &a_bytes, None),
+                (differently_named_soft, &soft_bytes, Some(tuning::Tuning::REVIEWED_SOFT_ID)),
+                (draft_b, &b_bytes, None),
+                (differently_named_stock, &stock_bytes, Some(tuning::Tuning::REVIEWED_STOCK_ID)),
+                (soft, &soft_bytes, Some(tuning::Tuning::REVIEWED_SOFT_ID)),
+                (stock, &stock_bytes, Some(tuning::Tuning::REVIEWED_STOCK_ID)),
+            ] {
+                assert_eq!(tune.reviewed_builtin_id(), reviewed);
+                for malformed in [
+                    "g22-auto:neutral:ev=+",
+                    "g22-auto:soft-highlights:mid=.5,mid=2",
+                    "g22-auto:neutral:sat=1.5000000001",
+                    "g22-auto:soft-highlights:shoulder=-.000000001",
+                    "g22-auto:neutral:ev=-2e0",
+                    "g22-auto:soft-highlights:shoulder=.35,",
+                ] {
+                    assert!(tuning::Tuning::parse(malformed).is_err(), "{malformed}");
+                }
+                let table = Tables::build_inner(100., 650., Method::Uniform, Some(tune)).unwrap();
+                assert_eq!(table.bytes().as_slice(), bytes.as_slice());
+                assert_eq!(table.bytes()[..IGC * 16], stock_bytes[..IGC * 16]);
+                // Retain the untuned-only PQ export gate.
+                assert!(table.dsi650_pq_payloads().is_none());
+            }
+        }
+    }
+}

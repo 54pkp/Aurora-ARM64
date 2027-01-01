@@ -440,6 +440,8 @@ pub(crate) enum GameReconciliation {
     GameSurvived { app_id: Option<AppId> },
     /// A fresh awake snapshot after an observation gap, not evidence of a pre-sleep game.
     GameActiveAfterGap { app_id: Option<AppId> },
+    /// The previous thaw window ended; an unpaired resume cannot replay its exit.
+    GameReconcileExpired { app_id: Option<AppId> },
     GameReplaced { app_id: Option<AppId> },
     GameExitedRestoreBigPicture { app_id: Option<AppId> },
     GameExitedRestoreDesktop { app_id: Option<AppId> },
@@ -1991,6 +1993,9 @@ pub(crate) struct Recovery {
     last_awake: Option<PreSleepSnapshot>,
     pre_sleep: Option<PreSleepSnapshot>,
     pending_reconcile: Option<PendingReconcile>,
+    // Keep the expired game identity even after its timer is removed. A
+    // later unpaired Resume can otherwise open a new window for it.
+    expired_reconcile: Option<PreSleepSnapshot>,
     // Once per hidden interval unless there is a new prepare edge.
     hidden_focus_restore_issued: bool,
     reconnect: Option<ReconnectGrace>,
@@ -2010,6 +2015,7 @@ impl Recovery {
     /// the UI thread across a `PrepareForSleep(true)` -> `PrepareForSleep(false)`
     /// pair, wake reconciliation still knows whether a game was running.
     pub(crate) fn observe_awake(&mut self, snapshot: PreSleepSnapshot) {
+        self.forget_expired_reconcile(snapshot);
         if self.phase != Phase::Sleeping && !snapshot.launcher_hidden {
             self.hidden_focus_restore_issued = false;
         }
@@ -2081,6 +2087,7 @@ impl Recovery {
         self.phase = Phase::Sleeping;
         self.pre_sleep = Some(current);
         self.last_awake = Some(current);
+        self.expired_reconcile = None;
         self.pending_reconcile = None;
         self.reconnect = None;
         self.deferred_connection_error = None;
@@ -2167,6 +2174,16 @@ impl Recovery {
         }
     }
 
+    fn forget_expired_reconcile(&mut self, live: PreSleepSnapshot) {
+        if self.expired_reconcile.is_some_and(|old| {
+            old.superseded_by(live)
+                || (!matches!(live.activity, PreSleepActivity::GameRunning { .. })
+                    && !live.launcher_hidden)
+        }) {
+            self.expired_reconcile = None;
+        }
+    }
+
     fn finish_wake(
         &mut self,
         now: Instant,
@@ -2187,6 +2204,17 @@ impl Recovery {
         } else {
             self.pending_reconcile
         };
+        let live = current.as_snapshot();
+        if had_prepare || overtook_prepare {
+            self.expired_reconcile = None;
+        } else {
+            self.forget_expired_reconcile(live);
+            if let Some(pending) = carried_reconcile.filter(|pending| {
+                now > pending.deadline && !pending.snapshot.superseded_by(live)
+            }) {
+                self.expired_reconcile = Some(pending.snapshot);
+            }
+        }
         let route_owned = carried_reconcile
             .is_none_or(|pending| pending.restore_bigpicture_focus && now <= pending.deadline);
         let may_restore_focus = route_owned && !self.hidden_focus_restore_issued;
@@ -2207,8 +2235,16 @@ impl Recovery {
         let game_running_now = current.game_running();
 
         let (reconciliation, pad_refresh, restore_bigpicture_focus) = match snapshot.activity {
+            _ if self.expired_reconcile.is_some() => {
+                // Still perform the ordinary wake boundary/neutral flush, but
+                // do not queue another exit cleanup, focus, or full rescan.
+                let app_id = self.expired_reconcile.and_then(|old| old.activity.app_id());
+                self.pending_reconcile = None;
+                (GameReconciliation::GameReconcileExpired { app_id },
+                    if current.demo { PadRefreshAction::None } else { PadRefreshAction::LiveResyncOnly },
+                    false)
+            }
             PreSleepActivity::GameRunning { app_id, .. } => {
-                let live = current.as_snapshot();
                 if snapshot.superseded_by(live) {
                     // Another instance ran (possibly already stopped). Never replay the old exit.
                     self.pending_reconcile = None;
@@ -2375,6 +2411,7 @@ impl Recovery {
         let current_game_running = current.game_running();
         if now > pending.deadline {
             self.pending_reconcile = None;
+            self.expired_reconcile = Some(pending.snapshot);
             if !current_game_running {
                 self.retire_exited_game_last_awake(pending, current.playing_revision);
             }
@@ -2401,6 +2438,7 @@ impl Recovery {
         }
         if now >= pending.deadline {
             self.pending_reconcile = None;
+            self.expired_reconcile = Some(pending.snapshot);
         }
         None
     }
@@ -3207,6 +3245,84 @@ mod tests {
             "duplicate resume extended the old route deadline");
         assert!(recovery.next_reconcile_wait(ended_at).is_none());
         assert_eq!(recovery.dpms_toggles(), 0);
+    }
+
+
+    #[test]
+    fn m49x_expired_running_reconcile_cannot_rearm_after_clock_resume() {
+        let t = Instant::now();
+        let game = CurrentState { playing_revision: 41, ..big_picture_state(Some(620), true) };
+        let stopped = CurrentState {
+            playing_revision: 42, launcher_hidden: true, ..big_picture_state(None, true)
+        };
+        let mut recovery = Recovery::default();
+        recovery.on_prepare_for_sleep(game.as_snapshot());
+        recovery.on_monitor_lost();
+        let awake = recovery.on_reconnected(t, game);
+        assert_eq!(awake.reconciliation, GameReconciliation::GameSurvived { app_id: Some(620) });
+        assert_eq!(awake.pad_refresh, PadRefreshAction::LiveResyncOnly);
+
+        let deadline = t + GAME_RECONCILE_WINDOW;
+        recovery.observe_awake(game.as_snapshot());
+        assert!(recovery.tick_game_reconciliation(deadline, game).is_none());
+        assert!(recovery.next_reconcile_wait(deadline).is_none());
+        let duplicate_at = deadline + Duration::from_millis(1);
+        let repeated = recovery.on_wake(duplicate_at, game, false);
+        assert!(!repeated.restore_bigpicture_focus);
+        assert_eq!(repeated.pad_refresh, PadRefreshAction::LiveResyncOnly);
+        assert!(repeated.needs_neutral_pad_flush);
+        assert!(recovery.next_reconcile_wait(duplicate_at).is_none(),
+            "an unpaired late Resume reopened the retired game's wait window");
+        recovery.observe_awake(stopped.as_snapshot());
+        assert!(recovery.tick_game_reconciliation(duplicate_at, stopped).is_none());
+        assert!(!recovery.on_wake(duplicate_at, stopped, false).restore_bigpicture_focus);
+
+        // A new real Prepare authorizes this app ID's new game instance.
+        let new_game = CurrentState { playing_revision: 43, ..game };
+        let new_stop = CurrentState { playing_revision: 44, ..stopped };
+        recovery.on_prepare_for_sleep(new_game.as_snapshot());
+        let awake = recovery.on_wake(duplicate_at, new_game, false);
+        assert_eq!(awake.reconciliation, GameReconciliation::GameSurvived { app_id: Some(620) });
+        let exit = recovery.tick_game_reconciliation(duplicate_at, new_stop).unwrap();
+        assert!(exit.restore_bigpicture_focus);
+        assert_eq!(exit.pad_refresh, PadRefreshAction::FullRescan);
+        assert!(recovery.tick_game_reconciliation(duplicate_at, new_stop).is_none());
+        assert_eq!(recovery.dpms_toggles(), 0);
+    }
+
+    #[test]
+    fn m49x_late_stop_cannot_reopen_reconcile_or_take_hidden_launcher() {
+        let t = Instant::now();
+        let game = big_picture_state(Some(620), true);
+        let stopped = CurrentState { launcher_hidden: true, ..big_picture_state(None, true) };
+        for timer_first in [false, true] {
+            let mut recovery = Recovery::default();
+            recovery.on_prepare_for_sleep(game.as_snapshot());
+            recovery.on_wake(t, game, false);
+            let late = t + GAME_RECONCILE_WINDOW + Duration::from_millis(1);
+            if timer_first {
+                recovery.observe_awake(stopped.as_snapshot());
+                assert!(recovery.tick_game_reconciliation(late, stopped).is_none());
+            }
+            let resume = recovery.on_wake(late, stopped, false);
+            assert!(!resume.restore_bigpicture_focus,
+                "the expired game reacquired foreground through the idle-launcher path");
+            assert!(!matches!(resume.reconciliation,
+                GameReconciliation::GameExitedRestoreBigPicture { .. }
+                | GameReconciliation::GameExitedRestoreDesktop { .. }),
+                "the same expired game must not enqueue another exit cleanup");
+            assert_ne!(resume.pad_refresh, PadRefreshAction::FullRescan,
+                "a retired exit cannot enqueue a broad controller rescan");
+            assert!(recovery.next_reconcile_wait(late).is_none());
+            assert!(recovery.tick_game_reconciliation(late, stopped).is_none());
+            assert!(!resume.display.allow_dpms_toggle);
+
+            // A separately witnessed overtaken Prepare still has its normal path.
+            recovery.observe_awake(stopped.as_snapshot());
+            let fresh = recovery.on_wake(late + Duration::from_secs(1), stopped, true);
+            assert!(fresh.restore_bigpicture_focus);
+            assert_eq!(fresh.pad_refresh, PadRefreshAction::FullRescan);
+        }
     }
 
     #[test]
