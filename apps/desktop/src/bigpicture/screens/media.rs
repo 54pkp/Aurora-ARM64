@@ -7329,6 +7329,36 @@ impl Gallery {
             && self.scope.as_ref().is_some_and(|(o, g, r)| *o == owner && *g == game && r == root)
     }
 
+    /// Select the private *list*, never an individual clip. Reconfirming the
+    /// exact visible list must leave its workers, scroll anchor and focus alone.
+    pub(in crate::bigpicture) fn select_running_saved_clips(
+        &mut self, focus: &mut super::super::focus::Focus, owner: u64, game: AppId,
+        root: &Path, login: u64, visit: u64, revision: u64,
+    ) -> bool {
+        if self.matches_login(owner, game, root, login) && self.preview_visit == Some(visit)
+            && self.tab == MediaTab::Clips && !self.shared && !self.fullscreen
+            && !self.media_modal_open() && self.storage_visit.is_none()
+            && self.explicit_replay.is_none() && self.explicit_replay_native.is_none()
+            && !self.replay_destination_failed
+        {
+            return false;
+        }
+        self.reset_for_scope_change(focus);
+        let local_player = self.local_player.take(); // cancelled, keep it until its workers join
+        let clip_receipt = self.clip_receipt.take()
+            .filter(|r| r.session(owner, login, root, Instant::now()));
+        *self = Self {
+            scope: Some((owner, game, root.to_owned())), scope_login_epoch: login,
+            preview_visit: Some(visit), tab: MediaTab::Clips, shared: false,
+            recording_revision: revision, refresh: true, local_player, clip_receipt,
+            ..Default::default()
+        };
+        focus.current = None;
+        focus.by_pointer = false;
+        focus.take_press();
+        true
+    }
+
     fn matches_login(&self, owner: u64, game: AppId, root: &Path, login_epoch: u64) -> bool {
         self.scope_login_epoch == login_epoch && self.matches(owner, game, root)
     }
@@ -13634,6 +13664,35 @@ mod tests {
         assert!(entry.initial_gallery(Some(owner),&root,&stack,15,ViewportId::ROOT,23).is_none());
         assert_eq!(gallery.tab,MediaTab::Screenshots);
         assert_eq!(Gallery::default().tab,MediaTab::All,"ordinary fresh media path is unchanged");
+    }
+
+    #[test]
+    fn m45j_saved_album_private_reentry_preserves_focus_and_scroll_only_for_exact_visit() {
+        use super::{Gallery, MediaTab};
+        use crate::bigpicture::focus::Focus;
+        let root = std::path::Path::new("synthetic-m45j-root");
+        let mut focus = Focus::default();
+        let mut gallery = Gallery::default();
+        assert!(gallery.select_running_saved_clips(&mut focus, 101, 42, root, 9, 37, 5));
+        assert!(gallery.matches_login(101, 42, root, 9));
+        assert_eq!(gallery.preview_visit, Some(37));
+        assert_eq!(gallery.tab, MediaTab::Clips);
+        assert!(!gallery.shared && gallery.refresh && gallery.explicit_replay.is_none());
+        let row = egui::Id::new("synthetic-reviewed-clip");
+        focus.current = Some(row);
+        gallery.steam_grid_offset = 123.0;
+        gallery.refresh = false;
+        assert!(!gallery.select_running_saved_clips(&mut focus, 101, 42, root, 9, 37, 5));
+        assert_eq!((focus.current, gallery.steam_grid_offset, gallery.refresh), (Some(row), 123.0, false));
+        for (tab, shared) in [(MediaTab::Screenshots, false), (MediaTab::Clips, true)] {
+            gallery.tab = tab;
+            gallery.shared = shared;
+            assert!(gallery.select_running_saved_clips(&mut focus, 101, 42, root, 9, 37, 6));
+            assert_eq!((gallery.tab, gallery.shared, gallery.recording_revision), (MediaTab::Clips, false, 6));
+            assert_eq!((focus.current, gallery.steam_grid_offset), (None, 0.0));
+        }
+        assert!(gallery.select_running_saved_clips(&mut focus, 101, 42, root, 9, 38, 6));
+        assert_eq!(gallery.preview_visit, Some(38));
     }
 
     #[test]

@@ -3715,6 +3715,12 @@ impl RunningDrawerReturn {
         self.child_current(bp)
     }
 
+    fn live_running_row(&self, rows: &[steam_ui::main_menu::MainMenuRow]) -> Option<Id> {
+        rows.iter().find(|row| row.id == self.row)
+            .or_else(|| rows.iter().find(|row| row.id == menu_id("running-recording")))
+            .or_else(|| rows.first()).map(|row| row.id)
+    }
+
     fn make_menu(&self, row: Id, now: f64) -> Menu {
         let mut menu = Menu::restored_running_card(now, self.scope, row, self.parent_focus);
         if self.child.source_view(self.scope.app) == View::Main {
@@ -3747,6 +3753,18 @@ fn close_reconfirmed_running_page(
     false
 }
 
+// Re-read the receipt at dispatch. A painted Saved row is neither a durable
+// capability nor permission to follow a replacement account, game or launch.
+#[cfg(target_os = "linux")]
+fn running_saved_receipt_current(
+    shown: crate::app::client_lifecycle::RecordingIdentity,
+    live: Option<crate::app::client_lifecycle::RecordingIdentity>,
+    recent: Option<crate::app::client_lifecycle::RecentRecordingState>,
+) -> bool {
+    live == Some(shown)
+        && matches!(recent, Some(crate::app::client_lifecycle::RecentRecordingState::Saved { .. }))
+}
+
 // True means navigation already detached the taken Menu from its surface.
 fn open_running_drawer_child(
     menu: &mut Menu, bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, child: RunningDrawerChild,
@@ -3769,6 +3787,24 @@ fn open_running_drawer_child(
     {
         return false;
     }
+    // Saved is a list destination, not a generic Media push or a replay ticket.
+    // Decide only after the displayed right-hand card and its input are live.
+    #[cfg(target_os = "linux")]
+    let select_clips = |bp: &mut BigPicture| bp.media.select_running_saved_clips(
+        &mut bp.focus, scope.owner, app, &f.app.local.steam_root, scope.login,
+        bp.page_focus_epoch, f.app.recording_ui.media_revision(scope.owner, app),
+    );
+    #[cfg(target_os = "linux")]
+    if matches!(child, RunningDrawerChild::RecordingMedia) && bp.page() == Page::Media(app) {
+        if select_clips(bp) {
+            // A different filter has no right to restore a row in the previous album.
+            menu.parent_focus = None;
+            bp.recording_fresh_a = false;
+        }
+        menu.closing = Some(f.now);
+        ui.ctx().request_repaint();
+        return false;
+    }
     if close_reconfirmed_running_page(menu, &bp.page(), app, child, f.now) {
         // Do not erase an existing return bookmark or begin a fresh visit.
         return false;
@@ -3788,6 +3824,11 @@ fn open_running_drawer_child(
     };
     if !opened {
         return false;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(child, RunningDrawerChild::RecordingMedia) {
+        select_clips(bp);
+        bp.recording_fresh_a = false;
     }
     if origin.signed_scope_current(&f.app.state) {
         ui.ctx().data_mut(|data| data.insert_temp(key, origin));
@@ -3832,11 +3873,8 @@ fn sync_running_drawer_child_return(bp: &mut BigPicture, app: &super::SteamApp, 
         origin.row
     } else {
         let rows = steam_ui::main_menu::build_running_game_rows(game);
-        let restore = rows.iter().find(|row| row.id == origin.row)
-            .or_else(|| rows.iter().find(|row| row.id == menu_id("running-recording")))
-            .or_else(|| rows.first());
-        let Some(row) = restore else { return false; };
-        row.id
+        let Some(row) = origin.live_running_row(&rows) else { return false; };
+        row
     };
     let menu = origin.make_menu(row, now);
     bp.surface = origin.surface;
@@ -5582,11 +5620,10 @@ pub(super) fn show_with_picture_scale(
         }
         #[cfg(target_os = "linux")]
         Some(MenuAction::OpenRunningRecordingMedia(launch)) => {
-            use crate::app::client_lifecycle::{RecentRecordingState, RecordingSurface};
-            if super::recording_identity(f.app) == Some(launch)
-                && menu.running_controls_card(&f.app.state, launch.1).is_some() && !bp.recording_drawer_blocked()
-                && matches!(super::recording_controls(f.app, RecordingSurface::RunningMenu).recent,
-                    Some(RecentRecordingState::Saved { .. }))
+            use crate::app::client_lifecycle::RecordingSurface;
+            if menu.running_controls_card(&f.app.state, launch.1).is_some() && !bp.recording_drawer_blocked()
+                && running_saved_receipt_current(launch, super::recording_identity(f.app),
+                    super::recording_controls(f.app, RecordingSurface::RunningMenu).recent)
             {
                 if open_running_drawer_child(&mut menu, bp, ui, f, launch.1, RunningDrawerChild::RecordingMedia) {
                     return;
@@ -11408,6 +11445,120 @@ mod power_tests {
                 assert_eq!(bp.page(), parent);
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m45j_saved_running_row_requires_stable_pad_or_primary_touch_and_live_receipt() {
+        use crate::app::client_lifecycle::{RecentRecordingState as Recent, RecordingSaveFailure};
+        use steam_ui::main_menu::{build_running_game_rows, MainMenuScope, MainMenuTarget, RunningRecording};
+        let launch = (101, 42, 7);
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = launch.0;
+        state.launch_epoch = 9;
+        state.playing = Some(launch.1);
+        state.playing_revision = launch.2;
+        let signed = RunningCardScope::signed(&state, launch.1).unwrap();
+        let saved = Some(Recent::Saved { duration_ms: 3000 });
+        let mut model = w26_menu_model(Some(launch.1));
+        let game = model.running_game.as_mut().unwrap();
+        game.recording_available = true;
+        game.recording = Some(RunningRecording { launch, sealed_ticket: None, savable_ms: None, recent: saved });
+        let target = MainMenuTarget::RecordingMedia(launch);
+        for denied in [None, Some(Recent::Saving), Some(Recent::Failed { reason: RecordingSaveFailure::Unknown })] {
+            game.recording.as_mut().unwrap().recent = denied;
+            assert!(!build_running_game_rows(game).iter().any(|row| row.target == target));
+            assert!(!running_saved_receipt_current(launch, Some(launch), denied));
+        }
+        game.recording.as_mut().unwrap().recent = saved;
+        for replaced in [None, Some((102, 42, 7)), Some((101, 19, 7)), Some((101, 42, 8))] {
+            assert!(!running_saved_receipt_current(launch, replaced, saved));
+        }
+        let scope = MainMenuScope { owner: signed.owner, login: signed.login, page: 3,
+            playing_revision: signed.revision, account: Some((signed.owner, signed.login)) };
+        let row = RunningDrawerChild::RecordingMedia.row(signed);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0));
+        // Each gesture has its own Context, physical contact and persistent texture consumer.
+        for gesture in 0..3 {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let mut menu = Menu::new(0.0);
+            menu.nav_sounds = false;
+            menu.set_view(View::RunningGame(launch.1));
+            menu.running_origin = Some(signed);
+            let mut draw = |m: &mut Menu, model: &steam_ui::main_menu::MainMenuModel, presses: &[(Press, bool)], events| {
+                w26_menu_frame(&ctx, &mut textures, m, model, scope, screen, 1.0, 1.0, presses, events)
+            };
+            assert_eq!(draw(&mut menu, &model, &[], vec![]), None);
+            menu.focus.current = Some(row);
+            assert_eq!(draw(&mut menu, &model, &[], vec![]), None);
+            assert_eq!(menu.focus.current, Some(row));
+            let picked = if gesture == 0 {
+                draw(&mut menu, &model, &[(Press::A, false)], vec![])
+            } else {
+                let pos = menu.focus.focused().unwrap().0.center();
+                let touch = |phase| egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None,
+                };
+                let button = |pressed| egui::Event::PointerButton { pos,
+                    button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+                assert_eq!(draw(&mut menu, &model, &[], vec![touch(egui::TouchPhase::Start),
+                    egui::Event::PointerMoved(pos), button(true)]), None);
+                if gesture == 2 {
+                    // The old physical contact cannot follow the disappearing Saved row.
+                    let mut expired = model.clone();
+                    expired.running_game.as_mut().unwrap().recording.as_mut().unwrap().recent = None;
+                    assert_eq!(draw(&mut menu, &expired, &[], vec![button(false),
+                        touch(egui::TouchPhase::End), egui::Event::PointerGone]), None);
+                    continue;
+                }
+                draw(&mut menu, &model, &[], vec![button(false),
+                    touch(egui::TouchPhase::End), egui::Event::PointerGone])
+            };
+            assert_eq!(picked, Some(target));
+            assert!(matches!(map_main_menu_target(picked.unwrap(), &state),
+                MenuAction::OpenRunningRecordingMedia(presented)
+                    if running_saved_receipt_current(presented, Some(launch), saved)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m45j_saved_media_direct_back_returns_only_to_a_live_source_row() {
+        use crate::app::client_lifecycle::RecentRecordingState as Recent;
+        use steam_ui::main_menu::{build_running_game_rows, RunningRecording};
+        let scope = RunningCardScope { owner: 101, login: 9, app: 42, revision: 7 };
+        let child = RunningDrawerChild::RecordingMedia;
+        let row = child.row(scope);
+        let parent_focus = Some(Id::new("synthetic-covered-page-row"));
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.surface = super::super::PictureSurface::Launcher;
+        bp.open(Page::Game(19), 1.0);
+        let origin = RunningDrawerReturn { scope, epochs: (1, 2), surface: bp.surface, tab: bp.tab,
+            stack: bp.stack.clone(), visit: bp.page_focus_epoch, child, row,
+            parent_focus, scroll: (83.0, 91.0) };
+        bp.open(child.page(scope.app), 2.0);
+        assert!(origin.child_current(&bp));
+        bp.back(3.0);
+        assert!(origin.returned_to_source(&bp));
+        assert_eq!(bp.page(), Page::Game(19));
+        let mut model = w26_menu_model(Some(scope.app));
+        let game = model.running_game.as_mut().unwrap();
+        game.recording_available = true;
+        game.recording = Some(RunningRecording { launch: (101, 42, 7), sealed_ticket: None,
+            savable_ms: None, recent: Some(Recent::Saved { duration_ms: 3000 }) });
+        assert_eq!(origin.live_running_row(&build_running_game_rows(game)), Some(row));
+        let restored = origin.make_menu(row, 3.0);
+        assert_eq!(restored.focus.current, Some(row));
+        assert_eq!(restored.parent_focus, parent_focus);
+        assert_eq!((restored.scroll.pos, restored.scroll.target), (83.0, 91.0));
+        game.recording.as_mut().unwrap().recent = None;
+        assert_eq!(origin.live_running_row(&build_running_game_rows(game)), Some(menu_id("running-recording")));
+        bp.open(Page::Game(99), 4.0);
+        bp.back(5.0);
+        assert!(!origin.returned_to_source(&bp), "a later pop must not reuse the old opener");
     }
 
     fn w26_menu_model(running: Option<AppId>) -> steam_ui::main_menu::MainMenuModel {
