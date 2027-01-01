@@ -84,6 +84,7 @@ fn observe_root_generation(
     *current = next;
     *connection = Arc::new(());
     receipts.working.clear();
+    receipts.report_turns.clear();
     receipts.conflicts.clear();
     receipts.last = None;
     receipts.last_issue = None;
@@ -157,6 +158,8 @@ struct Receipts {
     pending: CloudPendingReadout,
     pending_retry: Option<(CloudPendingKey, u64, bool)>,
     working: BTreeMap<AppId, u64>,
+    // Completed, paired per-app display turns for this connection/root only.
+    report_turns: BTreeMap<AppId, u64>,
     // A conflict can count without granting Settings a manual review turn.
     conflicts: BTreeMap<AppId, Option<u64>>,
     last: Option<(AppId, u64, CloudRunResult, u64)>,
@@ -247,6 +250,7 @@ impl Receipts {
                 let Some(applied) = state.cloud.get(&id).filter(|r|
                     crate::builtin::library::Library::cloud_reports_match(r,report)) else { return };
                 self.working.remove(&id);
+                self.report_turns.insert(id, turn);
                 let result = if !applied.errors.is_empty() {
                     CloudRunResult::Failed
                 } else if applied.review_changed {
@@ -369,6 +373,11 @@ pub(super) fn observe_after_apply(state: &State, event: &Event) {
 /// Revalidate the actor's live view at the actual paint boundary. Keep the
 /// retirement in the source slot and retire action tokens before cloning rows.
 fn current_overview(state: &State) -> Option<(Visit, Receipts, client::cloud::CloudRuntimeSummary)> {
+    with_current_overview(state, |visit, receipts, summary| (visit.clone(), receipts.clone(), summary))
+}
+
+fn with_current_overview<R>(state: &State,
+    read: impl FnOnce(&Visit, &Receipts, client::cloud::CloudRuntimeSummary) -> R) -> Option<R> {
     let live = crate::offline_ui::cloud_view();
     OVERVIEW.with_borrow_mut(|slot| {
         let summary = slot.as_ref().and_then(|(visit, _)| {
@@ -383,8 +392,33 @@ fn current_overview(state: &State) -> Option<(Visit, Receipts, client::cloud::Cl
         let (visit, receipts) = slot.as_mut()?;
         visit.observe_root(summary.root_generation, receipts);
         visit.observe_actor(summary.online, receipts);
-        Some((visit.clone(), receipts.clone(), summary))
+        Some(read(visit, receipts, summary))
     })
+}
+
+impl crate::bigpicture::steam_ui::game_menus::PropertiesCloudReadout {
+    pub(in crate::bigpicture) fn current(state: &State, app: AppId) -> Self {
+        let pending = state.cloud_pending.contains(&app);
+        with_current_overview(state, |visit, receipts, _| Self::from_source(visit.link,
+            visit.transport.current_actor_online().then_some(&visit.connection),
+            receipts.report_turns.get(&app).copied(), pending))
+            .unwrap_or_else(|| Self::from_source(state.link, None, None, pending))
+    }
+
+    pub(in crate::bigpicture) fn from_source(link: Link, source: Option<&Arc<()>>,
+        report_turn: Option<u64>, pending: bool) -> Self {
+        let connection = CloudConnection::from_links(link, source.is_some());
+        if connection == CloudConnection::Online {
+            Self { connection: source.cloned(), report_turn, hold: None }
+        } else {
+            let reason = match connection {
+                CloudConnection::Offline if pending => t!("Saves pending. Reconnect to check them."),
+                CloudConnection::Offline => t!("Cloud files are unavailable offline."),
+                _ => connection.label(),
+            };
+            Self { connection: None, report_turn: None, hold: Some(reason) }
+        }
+    }
 }
 
 fn unbound_activity(state: &State, demo: bool) -> &'static str {
@@ -1605,6 +1639,83 @@ mod tests {
     }
 
     #[test]
+    fn m45s_properties_actor_loss_retires_quota_and_scoped_report_together() {
+        use crate::bigpicture::steam_ui::game_menus::PropertiesCloudReadout as Display;
+        use client::cloud::{PropertiesQuota as Q, PropertiesQuotaStatus::Ready};
+        let mut state = online_state(7, 20);
+        let app = 42;
+        let game = || model::OwnedApp { app_id: app, cloud: Some(model::CloudConfig {
+            quota: 999, ..Default::default()
+        }), ..Default::default() };
+        state.apps = Some([(app, game())].into());
+        let visit = (8, 91);
+        let ctx = egui::Context::default();
+        let mut actor = TransportObservation::new(true);
+        let mut connection = Arc::new(());
+        let mut receipts = Receipts::default();
+        let projection = |state: &State, transport: TransportObservation, c: &Arc<()>, r: &Receipts| {
+            Display::from_source(state.link, transport.current_actor_online().then_some(c),
+                r.report_turns.get(&app).copied(), false)
+        };
+        let fixture=tempfile::tempdir().unwrap();
+        let copy=fixture.path().join("steamapps/common/synthetic-copy-A");
+        std::fs::create_dir_all(&copy).unwrap();
+        let apply_report = |state: &mut State, receipts: &mut Receipts, transport: TransportObservation, when| {
+            let source = client::CloudReportSource::capture(state.steam_id, state.launch_epoch, app,&copy).unwrap();
+            let report=model::CloudReport { app_id: app, finished: when, up_to_date: 1, ..Default::default() };
+            for event in [Event::CloudSyncing { app_id: app },
+                Event::CloudQuotaReadStarted { owner: state.steam_id, epoch: state.launch_epoch, app_id: app, read: when },
+                Event::CloudReport { report:report.clone(), held_launch:None },
+                Event::CloudQuotaReadFinished { owner: state.steam_id, epoch: state.launch_epoch, app_id: app, read: when, limit: None },
+                Event::CloudSourceRead { source:source.clone(), read:when, request:None, report }] {
+                state.apply(&event); receipts.observe_current(state, &event, transport);
+            }
+            assert_eq!(state.cloud_report_for(&source,when).map(|r|r.finished),Some(when));
+        };
+        let size = Q { used: Some(17), limit: Some(95) };
+        let first = projection(&state, actor, &connection, &receipts);
+        first.refresh_quota(&ctx,&mut state);
+        let ticket = state.begin_properties_quota(app,visit,false).unwrap();
+        state.apply(&Event::PropertiesQuotaResult {ticket:ticket.clone(),result:Some(size)});
+        apply_report(&mut state,&mut receipts,actor,81);
+        let turn=state.cloud_readout_stamp(app).unwrap().turn;
+        assert!(projection(&state,actor,&connection,&receipts).admits_report(Some(turn)));
+        assert_eq!(state.properties_quota_status(app,visit),Some(Ready(size)));
+        actor.observe(Link::Online,false,&mut connection,&mut receipts);
+        for (link,online,label) in [
+            (Link::Online,false,t!("Not yet verified")),
+            (Link::Online,true,t!("Not yet verified")),
+            (Link::Reconnecting {attempt:1,retry_in:1},true,t!("Reconnecting…")),
+            (Link::Offline,false,t!("Cloud files are unavailable offline.")),
+        ] {
+            if state.link != link { state.apply(&Event::Link(link)); }
+            actor.observe(link,online,&mut connection,&mut receipts);
+            let display=projection(&state,actor,&connection,&receipts);
+            display.refresh_quota(&ctx,&mut state);
+            assert_eq!(display.hold,Some(label));
+            assert!(!display.admits_report(Some(turn)));
+            state.apply(&Event::PropertiesQuotaResult {ticket:ticket.clone(),result:Some(size)});
+            assert!(state.properties_quota_status(app,visit).is_none());
+            let (why,rows)=receipts.clone().for_display(link,actor.current_actor_online());
+            assert!(rows.active_games(why==CloudConnection::Online,[app],|_|Some(turn)).is_empty());
+        }
+        state.apply(&Event::Link(Link::Online)); state.apply(&Event::LaunchEpoch{owner:7,epoch:21});
+        actor=TransportObservation::new(true); connection=Arc::new(());
+        let new=projection(&state,actor,&connection,&receipts);
+        new.refresh_quota(&ctx,&mut state); assert!(!new.admits_report(Some(turn)));
+        let zero=Q{used:Some(0),limit:Some(0)};
+        let fresh=state.begin_properties_quota(app,visit,false).unwrap();
+        state.apply(&Event::PropertiesQuotaResult {ticket:fresh.clone(), result:Some(zero)});
+        apply_report(&mut state,&mut receipts,actor,82);
+        assert_eq!(state.properties_quota_status(app,visit),Some(Ready(zero)));
+        assert!(projection(&state,actor,&connection,&receipts).admits_report(state.cloud_readout_stamp(app).map(|s|s.turn)));
+        state.apply(&Event::LoggedIn{steam_id:8,account:"fixture-B".into()});
+        state.apply(&Event::LaunchEpoch{owner:8,epoch:22}); state.apply(&Event::PropertiesQuotaResult {ticket:fresh,result:Some(zero)});
+        assert!(state.properties_quota_status(app,visit).is_none());
+        assert!(!Display::current(&state,app).admits_report(Some(turn)));
+    }
+
+    #[test]
     fn w51_cloud_disconnect_before_link_hides_old_receipts_and_pending_buttons() {
         let key = CloudPendingKey { owner: 7, login_epoch: 8, connection: 3, read: 1 };
         let page = Receipts {
@@ -1615,6 +1726,7 @@ mod tests {
             last_issue: Some(CloudIssue::PermissionChanged),
             last_transfer: Some((45, 90, 1)),
             pending_retry: None,
+            report_turns: BTreeMap::new(),
         };
         let reconnect = Link::Reconnecting { attempt: 1, retry_in: 3 };
         for (ui, actor, expected) in [
@@ -1655,6 +1767,7 @@ mod tests {
             last_issue: Some(CloudIssue::PermissionChanged),
             last_transfer: Some((45, 90, 1)),
             pending_retry: None,
+            report_turns: BTreeMap::new(),
         };
         let mut transport = TransportObservation::new(true);
         let mut connection = Arc::new(());
@@ -3492,6 +3605,7 @@ mod tests {
         let mut receipts = Receipts {
             pending: CloudPendingReadout::Ready { key, apps: [41].into_iter().collect() },
             pending_retry: None,
+            report_turns: BTreeMap::new(),
             working: [(41, 1)].into_iter().collect(),
             conflicts: [(42, Some(2))].into_iter().collect(),
             last: Some((43, 100, CloudRunResult::Failed, 3)),

@@ -11019,6 +11019,35 @@ fn properties_quota_caption_galley(p: &egui::Painter, mut job: egui::text::Layou
     p.layout_job(job)
 }
 
+/// Passive proof for this frame, shared with Settings. No command or action is carried.
+#[derive(Clone)]
+pub(in crate::bigpicture) struct PropertiesCloudReadout {
+    pub(in crate::bigpicture) connection: Option<std::sync::Arc<()>>,
+    pub(in crate::bigpicture) report_turn: Option<u64>,
+    pub(in crate::bigpicture) hold: Option<&'static str>,
+}
+
+impl PropertiesCloudReadout {
+    pub(in crate::bigpicture) fn refresh_quota(&self, ctx: &egui::Context, state: &mut client::State) {
+        let key = Id::unique("properties-cloud-display-connection");
+        let same = ctx.data_mut(|d| {
+            let old = d.get_temp::<std::sync::Arc<()>>(key);
+            let same = old.as_ref().zip(self.connection.as_ref())
+                .is_some_and(|(old, now)| std::sync::Arc::ptr_eq(old, now));
+            if !same {
+                if let Some(now) = &self.connection { d.insert_temp(key, now.clone()); }
+                else { d.remove::<std::sync::Arc<()>>(key); }
+            }
+            same
+        });
+        if !same { state.retire_properties_quota(); }
+    }
+
+    pub(in crate::bigpicture) fn admits_report(&self, turn: Option<u64>) -> bool {
+        self.connection.is_some() && self.report_turn.is_some() && self.report_turn == turn
+    }
+}
+
 fn properties_cloud_status_text(state: Option<&str>, policy: Option<&str>, not_installed: bool) -> String {
     let state = state.or_else(|| policy.is_none().then(|| t!("Not verified")));
     let mut caption = String::new();
@@ -11228,10 +11257,12 @@ fn paint_property_language_face(
         (well.left() - rect.left() - 2.0 * pad).max(1.0),
     );
     let at = pos2(well.right() - inner - glyph, well.center().y);
-    p.add(egui::Shape::convex_polygon(vec![
-        at + vec2(-glyph, -glyph * 0.45), at + vec2(glyph, -glyph * 0.45),
-        at + vec2(0.0, glyph * 0.55),
-    ], well_ink, Stroke::NONE));
+    if reason.is_none() {
+        p.add(egui::Shape::convex_polygon(vec![
+            at + vec2(-glyph, -glyph * 0.45), at + vec2(glyph, -glyph * 0.45),
+            at + vec2(0.0, glyph * 0.55),
+        ], well_ink, Stroke::NONE));
+    }
     let text_y = well.center().y - value_galley.size().y * 0.5;
     p.with_clip_rect(well.intersect(clip))
         .galley(pos2(well.left() + inner, text_y), value_galley, well_ink);
@@ -11257,10 +11288,20 @@ fn paint_property_language_entry(
                 PropertyLanguageAccess::Deferred(hold) => hold.notice(),
                 _ => detail.unwrap_or_else(|| t!("Read-only")),
             };
+            if focus.current == Some(id) { focus.take_press(); focus.current = None; }
+            let visible = rect.intersect(clip).intersect(ui.clip_rect());
+            if visible.is_positive() && ui.is_visible() && !ui.ctx().will_discard() {
+                ui.interact(visible, id.with("readout"), egui::Sense::hover())
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true,
+                        format!("{}: {value} · {reason}", t!("Language"))));
+            }
             paint_property_language_face(ui, rect, clip, value, s, false, Some(reason));
             false
         }
-        PropertyLanguageAccess::Hidden => false,
+        PropertyLanguageAccess::Hidden => {
+            if focus.current == Some(id) { focus.take_press(); focus.current = None; }
+            false
+        }
     }
 }
 
@@ -12863,8 +12904,15 @@ pub(crate) fn draw_properties(
     top: f32,
     id: AppId,
 ) -> f32 {
+    let proof = (bp.is_steam_skin() && !bp.in_game() && !f.app.demo)
+        .then(|| PropertiesCloudReadout::current(&f.app.state, id));
+    draw_properties_with_cloud(bp, ui, f, top, id, proof)
+}
+
+fn draw_properties_with_cloud(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>,
+    top: f32, id: AppId, cloud: Option<PropertiesCloudReadout>) -> f32 {
     let mut drawn = PropertiesDrawn::default();
-    let height = draw_properties_inner(bp, ui, f, top, id, &mut drawn);
+    let height = draw_properties_inner(bp, ui, f, top, id, &mut drawn, cloud.as_ref());
     // Every return, including soundtrack and modal early exits, must retire
     // old readouts/entrances that this draw did not actually paint.
     let same_page = bp.page() == Page::GameManage(id);
@@ -12916,8 +12964,9 @@ struct PropertiesDrawn {
 
 fn draw_properties_inner(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, top: f32, id: AppId,
-    drawn: &mut PropertiesDrawn,
+    drawn: &mut PropertiesDrawn, cloud: Option<&PropertiesCloudReadout>,
 ) -> f32 {
+    if let Some(proof) = cloud { proof.refresh_quota(ui.ctx(), &mut f.app.state); }
     let frame_s = primitives::sanitize_scale(f.s);
     let screen = ui.ctx().content_rect();
     let ppp = ui.ctx().pixels_per_point();
@@ -14980,7 +15029,7 @@ fn draw_properties_inner(
                 // A later visit/switch/retry cannot consume an earlier completion.
                 // Sync preferences gate file work, not this path-free
                 // metadata read. The official disabled switch still has quota.
-                let quota_allowed = verified && !f.app.demo && live
+                let quota_allowed = verified && !f.app.demo && live && cloud.is_some_and(|c| c.connection.is_some())
                     && !cloud_hit && !pending && !syncing && !launch_pending && !op_busy && !running
                     && !activity.locks_actions() && f.app.state.launching != Some(id)
                     && f.app.state.restoring.is_none() && property_view_clear(bp, ui, id, has_inline_confirm);
@@ -15030,7 +15079,8 @@ fn draw_properties_inner(
                 let wall_now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
                 let displayed=crate::builtin::library::Library::current_cloud_property_report(
-                    &f.app.state,id,report.as_ref());
+                    &f.app.state,id,report.as_ref()).filter(|_| cloud.is_none_or(|c|
+                        c.admits_report(f.app.state.cloud_readout_stamp(id).map(|s| s.turn))));
                 let notice = crate::builtin::library::Library::cloud_property_notice(
                     live,checking || syncing,pending,displayed,wall_now)
                     .or_else(|| activity.message().map(str::to_owned));
@@ -15041,7 +15091,9 @@ fn draw_properties_inner(
                 } else {
                     None
                 };
-                let state = if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
+                let state = if let Some(reason) = cloud.and_then(|c| c.hold) {
+                    Some(reason.to_owned())
+                } else if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
                     Some(reason.to_owned())
                 } else if live && file_controls && installed.is_some() && scoped_copy && bp.manage.cloud_selection.source().is_none() {
                     Some(t!("The selected game installation is unavailable.").to_string())
@@ -19184,7 +19236,8 @@ mod tests {
                 !installed && case != PropertiesFixture::RuntimeEntry,
                 "font atlas must stay resident across reused-Context PropertiesFrames runs"
             );
-            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
+            let synthetic_actor = cloud_only.then(|| (app.state.steam_id, std::sync::Arc::new(()), true));
+            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, synthetic_actor, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
 
             if case == PropertiesFixture::CopyEvidence {
                 crate::builtin::with_language(i18n::Lang::English, || {
@@ -20806,6 +20859,9 @@ mod tests {
     }
 
     struct PropertiesFrames<'a> {
+        // The synthetic command-channel client has no Engine actor. Supply its separately
+        // controlled transport, never infer it from a UI link or enable it in production.
+        synthetic_actor: Option<(model::SteamId, std::sync::Arc<()>, bool)>,
         ctx: &'a egui::Context,
         app: &'a mut crate::app::SteamApp,
         bp: BigPicture,
@@ -20843,8 +20899,14 @@ mod tests {
                     s: 1.8, view, pad: 32.0, now, x: false, y: false, lt: false, rt: false,
                     lb: shoulder < 0, rb: shoulder > 0, start: false, stick_scroll: 0.0,
                 };
-                let height = draw_properties(&mut self.bp, &mut content, &mut f,
-                    view.top() - self.scroll.pos, self.id);
+                let top = view.top() - self.scroll.pos;
+                let height = if let Some((owner, conn, online)) = &self.synthetic_actor {
+                    let state = &f.app.state;
+                    let source = (*owner == state.steam_id && *online).then_some(conn);
+                    let proof = PropertiesCloudReadout::from_source(state.link, source,
+                        state.cloud_readout_stamp(self.id).map(|s| s.turn), state.cloud_pending.contains(&self.id));
+                    draw_properties_with_cloud(&mut self.bp, &mut content, &mut f, top, self.id, Some(proof))
+                } else { draw_properties(&mut self.bp, &mut content, &mut f, top, self.id) };
                 let margin = general_reveal_margin(self.ctx, &Page::GameManage(self.id));
                 compact = margin.is_some();
                 // Real global header Search ID, registered after Properties
@@ -21363,6 +21425,22 @@ mod tests {
             let off_label=format!("{used} / {available}");
             self.w44_reveal_from_general_rail(Id::unique(("bp-manage-cloud-toggle", id)));
             assert!(self.visible_labels.iter().any(|text| text==&off_label));
+            // Keep the real UI link and account/visit unchanged. Only the synthetic actor
+            // loses transport; both card sizes must immediately drop the paired quota.
+            self.synthetic_actor.as_mut().unwrap().2=false;
+            for size in [vec2(1920.0,1080.0),vec2(960.0,720.0)] {
+                self.frame_on(None,false,0,size);
+                assert_eq!(self.app.state.link,client::Link::Online);
+                assert!(self.app.state.properties_quota_status(id,off_visit).is_none());
+                assert!(!self.last_labels.iter().any(|v|v==&off_label));
+                assert!(self.last_labels.iter().any(|v|v.contains(t!("Not yet verified"))));
+                assert!(!self.last_labels.iter().any(|v|v.contains(t!("Cloud files are unavailable offline."))));
+                assert!(!self.app.prefs.cloud);
+                assert!(request(rx).is_none());
+            }
+            self.app.state.apply(&client::Event::Link(client::Link::Reconnecting{attempt:1,retry_in:1}));
+            self.frame(None,false,0);
+            assert!(self.last_labels.iter().any(|v|v.contains(t!("Reconnecting…"))));
             self.app.state.apply(&client::Event::Link(client::Link::Offline));
             // A later old reply after revocation cannot restore those values.
             self.app.state.apply(&client::Event::PropertiesQuotaResult {ticket:off,result:Some(value)});
@@ -28679,6 +28757,7 @@ mod tests {
         let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 850.0));
+        ctx.enable_accesskit();
         let row_id = Id::new("m26u-language-well");
         let one = [String::from("schinese")];
         let two = [String::from("schinese"), String::from("english")];
@@ -28707,6 +28786,11 @@ mod tests {
                     let (first_set_empty, first_free_empty) =
                         (out.textures_delta.set.is_empty(), out.textures_delta.free.is_empty());
                     textures.finish(&mut out);
+                    let tree = out.platform_output.accesskit_update.as_ref().expect("language semantics");
+                    let row = if access == PropertyLanguageAccess::Select { row_id } else { row_id.with("readout") };
+                    assert_eq!(tree.nodes.iter().filter(|(id, _)| *id == row.accesskit_id()).count(), 1);
+                    assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(p)
+                        if p.closed && p.points.len() == 3)), access == PropertyLanguageAccess::Select);
                     if first_frame {
                         assert!(!first_set_empty, "first headless pass owns the font atlas upload");
                         assert!(first_free_empty);
@@ -28725,7 +28809,7 @@ mod tests {
     }
 
     #[test]
-    fn m26b_disabled_language_has_dropdown_face_and_reason_but_no_target() {
+    fn m26b_disabled_language_has_value_well_and_reason_but_no_disclosure_or_target() {
         let size = 1.5;
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
@@ -28753,8 +28837,71 @@ mod tests {
             assert!(collect_text_strings(&out.shapes).iter().any(|text| text == reason));
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
                 if rect.fill == Color32::from_rgb(0x44, 0x46, 0x4d))));
-            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
-                if path.closed && path.points.len() == 3)));
+            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
+                if path.closed && path.points.len() == 3)), "passive value, not a dropdown");
+        }
+    }
+
+    #[test]
+    fn m45s_language_accesskit_tracks_the_current_visible_value_only() {
+        use egui::accesskit::Action;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(680.0, 330.0));
+        let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(600.0, 110.0));
+        let id = Id::new("m45s-language");
+        let mut focus = Focus::default();
+        let mut previous = String::new();
+        use PropertyLanguageAccess::{Deferred, Hidden, ReadOnly, Select};
+        for (access, value, reason, clipped) in [
+            (ReadOnly, "English", "Only one supported language is available.", false),
+            (Deferred(game_language::LanguageHold::Playing), "French", "", false),
+            (Deferred(game_language::LanguageHold::QueuedOrPaused), "German", "", false),
+            (ReadOnly, "Spanish", "Read-only", true),
+            (Hidden, "old copy", "old reason", false),
+            (Select, "Italian", "Italian", false),
+        ] {
+            let reason = match access { Deferred(hold) => hold.notice(), _ => reason };
+            let caption = format!("{}: {value} · {reason}", t!("Language"));
+            let clip = if clipped { Rect::from_min_size(pos2(0.0,250.0),vec2(600.0,60.0)) } else {screen};
+            for press in [None, Some(true), Some(false)] {
+                let events: Vec<_> = press.into_iter().flat_map(|pressed| [
+                    egui::Event::PointerMoved(rect.center()),
+                    egui::Event::PointerButton { pos: rect.center(), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                    egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() },
+                ]).collect();
+                if access != Select { focus.current = Some(id); }
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    focus.begin(ui, None, press == Some(true));
+                    let opened = paint_property_language_entry(ui, &mut focus, id, rect, clip, value, Some(reason), 1.0, access, true);
+                    if access != Select {
+                        assert!(!opened && !focus.exists(id));
+                        assert_ne!(focus.current,Some(id));
+                    }
+                });
+                textures.finish(&mut out);
+                let tree = out.platform_output.accesskit_update.as_ref().expect("AccessKit tree");
+                let passive = !clipped && matches!(access, ReadOnly | Deferred(_));
+                let labels: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.value() == Some(caption.as_str())).collect();
+                assert_eq!(labels.len(), usize::from(passive));
+                if let Some((node_id, n)) = labels.first().copied() {
+                    assert_eq!(*node_id, id.with("readout").accesskit_id());
+                    assert_eq!(n.role(), egui::Role::Label);
+                    assert_ne!(tree.focus, *node_id);
+                    assert!(!n.supports_action(Action::Click) && !n.supports_action(Action::Focus));
+                }
+                let buttons: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.role() == egui::Role::Button).collect();
+                assert_eq!(buttons.len(),usize::from(access==Select));
+                if let Some((node_id, n))=buttons.first().copied() {
+                    assert_eq!(*node_id,id.accesskit_id()); assert!(n.supports_action(Action::Click));
+                }
+                assert!(previous.is_empty() || tree.nodes.iter().all(|(_, n)| n.value()!=Some(previous.as_str())));
+                assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(path)
+                    if path.closed && path.points.len()==3)), access == Select);
+            }
+            previous = caption;
         }
     }
 
@@ -28773,6 +28920,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
         let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(480.0, 64.0));
         let row = Id::unique(("bp-manage-language", 42_u32));
+        ctx.enable_accesskit();
         for (app, snapshot, saved, installed, expected) in [
             (None, true, "english", true, Hidden), // no verified owner
             (Some(&unsupported), true, "", false, Hidden),
@@ -28790,15 +28938,20 @@ mod tests {
             assert!(!tabs.contains(&GamePropertiesTab::Feedback));
             let mut focus = Focus::default();
             focus.current = Some(row); // stale remembered focus after capability loss
-            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, true);
                 let action = paint_property_language_entry(ui, &mut focus, row, rect, screen,
                     "fixture", None, 1.0, access, true);
                 assert_eq!(focus.exists(row), expected == Select);
                 if expected != Select {
                     assert!(!action, "an unavailable or read-only row cannot open the native selector");
+                    assert_ne!(focus.current, Some(row));
                 }
-            }));
+            });
+            textures.finish(&mut out);
+            let tree = out.platform_output.accesskit_update.as_ref().expect("language semantics");
+            assert_eq!(tree.nodes.iter().any(|(id,_)| *id==row.accesskit_id()), expected==Select);
+            assert_eq!(tree.nodes.iter().any(|(id,_)| *id==row.with("readout").accesskit_id()), expected==ReadOnly);
         }
     }
 
