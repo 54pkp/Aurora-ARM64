@@ -26,6 +26,8 @@ struct View{
     editor:Option<Editor>,
     cache:dlc_filter::ProjectionCache,
     painted_order: Option<PaintedOrder>,
+    // Display-only controller waypoint while a verified list is momentarily empty.
+    empty_return: Option<PaintedOrder>,
 }
 
 struct PaintedOrder {
@@ -254,6 +256,7 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
     if !v.drawn_frame.is_some_and(|last| frame.checked_sub(last).is_some_and(|gap| gap <= 1)) {
         v.focused_child = None;
         v.suspended_child = None;
+        v.empty_return = None;
     }
     v.drawn_frame = Some(frame);
     let mut blocked=private_beta_input_fenced(&ctx);
@@ -268,6 +271,49 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
     let clear_id=field.with("clear");
     let sort_id=field.with("sort");
     let fallback=if controls_visible{field}else{GamePropertiesTab::Dlc.id()};
+    // A validated zero-item refresh may leave only the rail. Park an exact
+    // last painted child, not its index or any part of the old pointer/press.
+    // A true catalog read failure, different visit, cover or new input does
+    // not carry this waypoint forward.
+    if stable && (rows.is_empty() || v.empty_return.is_some()) {
+        let rail = GamePropertiesTab::Dlc.id();
+        let current = bp.focus.current;
+        let contact_or_navigation = ui.input(|i| {
+            i.pointer.any_down() || i.pointer.any_released()
+                || i.smooth_scroll_delta != Vec2::ZERO
+                || i.raw.events.iter().any(|event| matches!(event,
+                    egui::Event::Touch { .. } | egui::Event::Key { .. }
+                    | egui::Event::MouseWheel { .. } | egui::Event::PointerButton { .. }))
+        }) || bp.focus.by_pointer || bp.focus.last_dir.is_some()
+            || current.is_some_and(|id| bp.focus.controller_press_on(id));
+        let exposed = property_view_clear(bp, ui, app, false)
+            && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+            && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open() && bp.active;
+        if !loaded || !rows_actionable || review || blocked || !exposed
+            || v.editor.is_some() || contact_or_navigation {
+            v.empty_return = None;
+        } else if rows.is_empty() {
+            if let Some(receipt) = v.painted_order.take().filter(|receipt| {
+                receipt.frame.checked_add(1) == Some(frame)
+                    && (current == Some(rail) || current == Some(dlc_payload_row_id(app, receipt.child)))
+            }) {
+                v.empty_return = Some(receipt);
+            }
+            if v.empty_return.is_some() && current != Some(rail) {
+                // Only the original focused child can enter this fallback.
+                // Don't steal focus if another rail/control now owns it.
+                if v.empty_return.as_ref().is_some_and(|receipt|
+                    current == Some(dlc_payload_row_id(app, receipt.child))) {
+                    restore_focus(bp, &ctx, rail);
+                    blocked = true;
+                } else {
+                    v.empty_return = None;
+                }
+            }
+        } else if !clear || current != Some(rail) {
+            v.empty_return = None;
+        }
+    }
     if v.editor_closed_frame.take().is_some_and(|closed|closed==frame){
         let _=take_enter(&ctx);
         restore_focus(bp,&ctx,fallback);
@@ -499,7 +545,12 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
 
 
 // Take the immediately preceding, fully visible controller row only once.
-pub(super) struct PassiveReflow { target: Id, rank_changed: bool, geometry: RowGeometry }
+pub(super) struct PassiveReflow {
+    target: Id,
+    rank_changed: bool,
+    geometry: RowGeometry,
+    return_from_empty: bool,
+}
 
 pub(super) fn take_passive_reflow(
     ctx: &egui::Context, bp: &BigPicture, app: AppId, copy: Option<Id>,
@@ -509,13 +560,33 @@ pub(super) fn take_passive_reflow(
     if ctx.current_pass_index() != 0 || ctx.will_discard() { return None; }
     let h = handle(ctx);
     let mut v = h.lock().unwrap_or_else(|e| e.into_inner());
+    if rows.is_empty() { return None; }
+    if let Some(previous) = v.empty_return.take() {
+        // The draw caller independently withholds the verified copy on
+        // manual scroll, a contact, or a non-interactive presentation.
+        if copy == Some(previous.copy) && previous.sort == v.sort && previous.query == v.query
+            && !bp.focus.by_pointer && !bp.focus.moved && bp.focus.last_dir.is_none()
+            && bp.focus.current == Some(GamePropertiesTab::Dlc.id())
+            && unique_child_rank(rows, indices, previous.child).is_some()
+        {
+            return Some(PassiveReflow {
+                target: dlc_payload_row_id(app, previous.child),
+                rank_changed: false,
+                geometry: previous.geometry,
+                return_from_empty: true,
+            });
+        }
+    }
     let previous = v.painted_order.take()?;
     if !previous.remains_current(copy, frame, v.sort, &v.query) || v.editor.is_some()
         || bp.focus.by_pointer || bp.focus.moved || bp.focus.last_dir.is_some() { return None; }
     let target = dlc_payload_row_id(app, previous.child);
     if bp.focus.current != Some(target) { return None; }
     let rank = unique_child_rank(rows, indices, previous.child)?;
-    Some(PassiveReflow { target, rank_changed: rank != previous.index, geometry: previous.geometry })
+    Some(PassiveReflow {
+        target, rank_changed: rank != previous.index, geometry: previous.geometry,
+        return_from_empty: false,
+    })
 }
 
 impl PassiveReflow {
@@ -523,8 +594,20 @@ impl PassiveReflow {
     // or the toggle. Never scroll an already visible row or select by rank.
     pub(super) fn protect(&self, ctx: &egui::Context, bp: &mut BigPicture, target: Id,
         row: Rect, clip: Rect, page_top: f32) -> bool {
-        if target != self.target || bp.focus.current != Some(target) || bp.focus.by_pointer
+        let from = if self.return_from_empty { GamePropertiesTab::Dlc.id() } else { target };
+        if target != self.target || bp.focus.current != Some(from) || bp.focus.by_pointer
             || bp.focus.moved || bp.focus.last_dir.is_some() { return false; }
+        if self.return_from_empty {
+            if !row.is_finite() || !clip.is_finite() || !row.is_positive() || !clip.is_positive()
+                || row.height() > clip.height() || row.left() < clip.left() || row.right() > clip.right()
+            {
+                return false;
+            }
+            restore_focus(bp, ctx, target);
+            // Request root scroll only if this exact fitting row needs it.
+            bp.focus.moved = !complete_row_clip(row, clip);
+            return true;
+        }
         if self.geometry.needs_reveal(self.rank_changed, row, clip, page_top) {
             restore_focus(bp, ctx, target);
             return true;
@@ -952,6 +1035,118 @@ mod tests{
                 assert!(state.editor.is_none()&&!bp.osk_open());
                 assert_eq!(bp.focus.current,Some(sort_id));
                 assert!(bp.manage.dlc_draft.is_none()&&bp.manage.dlc_plan.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m42d_dlc_loaded_empty_returns_to_exact_current_copy_child_only() {
+        let parent = 120;
+        let child = 121;
+        let sibling = 122;
+        let rail = GamePropertiesTab::Dlc.id();
+        let target = dlc_payload_row_id(parent, child);
+        let copy = Id::new("m42d-copy");
+        for scale in [1.0, 1.5] {
+            // The last three sequences must leave rail focus in place.
+            for (loaded, returned_copy, stale_release, expected) in [
+                (true, copy, false, true),
+                (false, copy, false, false),
+                (true, copy.with("changed"), false, false),
+                (true, copy, true, false),
+            ] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+                let clip = Rect::from_min_max(pos2(72.0, 32.0), pos2(1200.0, 550.0));
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.open(Page::GameManage(parent), 0.0);
+                bp.manage.property_tab = GamePropertiesTab::Dlc;
+                bp.focus.current = Some(target);
+                let initial = [(child, "Alpha".to_owned()), (sibling, "Beta".to_owned())];
+                let refreshed = [(sibling, "Alpha".to_owned()), (child, "Gamma".to_owned())];
+                let mut previous_seen = false;
+                let mut retired_press = false;
+                let mut activated = false;
+                for frame in 0..4 {
+                    let rows: &[(AppId, String)] = match frame {
+                        0 => &initial,
+                        1 | 2 => &[],
+                        _ => &refreshed,
+                    };
+                    let pos = pos2(300.0, 220.0);
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(screen), time: Some(frame as f64 / 60.0),
+                        focused: true, ..Default::default()
+                    };
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+                    if frame >= 2 && stale_release {
+                        let down = frame == 2;
+                        raw.events.push(egui::Event::Touch {
+                            device_id: egui::TouchDeviceId(1), id: egui::TouchId(9),
+                            phase: if down { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                            pos, force: None,
+                        });
+                        raw.events.push(egui::Event::PointerButton {
+                            pos, button: egui::PointerButton::Primary, pressed: down,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        bp.focus.begin(ui, None, false);
+                        let mut y = 50.0;
+                        let projection = draw_inner(&mut bp, ui, 2, &ui::Theme::default(),
+                            frame as f64 / 60.0, i18n::Lang::English, parent, Some(7),
+                            !rows.is_empty() || loaded, rows, &[], false, true,
+                            !rows.is_empty() || loaded, false, clip, 80.0, &mut y, 820.0, scale);
+                        let witness = if frame == 0 { copy } else { returned_copy };
+                        let reflow = take_passive_reflow(ui.ctx(), &bp, parent,
+                            Some(witness), rows, &projection.indices);
+                        for (rank, &index) in projection.indices.iter().enumerate() {
+                            let id = dlc_payload_row_id(parent, rows[index].0);
+                            let top = if frame == 3 && rank == 1 { clip.bottom() + 15.0 }
+                                else { 210.0 + rank as f32 * 76.0 * scale };
+                            let rect = Rect::from_min_size(pos2(80.0,top), vec2(820.0,48.0 * scale));
+                            retired_press |= reflow.as_ref().is_some_and(|a|
+                                a.protect(ui.ctx(), &mut bp, id, rect, clip, 32.0));
+                            if clip.intersects(rect) {
+                                activated |= guarded_complete_property_row(ui, &mut bp.focus, id,
+                                    rect, clip, (!projection.blocked && !retired_press)
+                                        .then_some(projection.identity.with(id)),
+                                    |ui, focus| focus.item(ui, id, rect, clip, Place::Page).activated);
+                            } else {
+                                bp.focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
+                            }
+                        }
+                        if frame == 0 {
+                            remember_painted_child(ui.ctx(), &bp, parent, Some(7), 2,
+                                rows, &projection.indices, false, Some(copy), clip, 32.0);
+                            previous_seen = handle(ui.ctx()).lock().is_ok_and(|v| v.painted_order.is_some());
+                        }
+                        if frame == 1 || frame == 2 {
+                            // Real empty-pane fallback: no body selection is drawn.
+                            bp.focus.item(ui, rail, Rect::from_min_size(pos2(2.0, 70.0), vec2(50.0, 48.0)),
+                                screen, Place::Page);
+                        }
+                    });
+                    textures.finish(&mut out);
+                    if frame == 0 {
+                        assert!(previous_seen, "requires the visible original, not an injected witness");
+                    }
+                    if frame == 1 || frame == 2 {
+                        // The production page also falls back to the rail when an
+                        // unavailable copy has no active body.
+                        if !loaded { bp.focus.current = Some(rail); }
+                        assert_eq!(bp.focus.current, Some(rail));
+                        assert!(!bp.focus.exists(target));
+                    }
+                }
+                assert!(!activated, "no old contact or restored position may activate a row");
+                assert_eq!(retired_press, expected);
+                assert_eq!(bp.focus.current, Some(if expected { target } else { rail }));
+                assert_eq!(bp.focus.moved, expected, "only the offscreen exact child requests scrolling");
             }
         }
     }
