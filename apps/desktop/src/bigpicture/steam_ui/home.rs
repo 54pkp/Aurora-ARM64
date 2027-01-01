@@ -703,6 +703,150 @@ fn verified_news_gid<'a>(live: &'a HomeNewsLive, card: &HomeNewsCard) -> Option<
     (matching.next().is_none() && gid == &card.gid).then_some(gid.as_str())
 }
 
+// Only a current publication can seed a source. Focus and ordering are not read receipts.
+#[derive(Clone, Default)]
+struct NewsUnreadLedger {
+    scope: Option<Id>,
+    // Replacing a source slot starts a fresh baseline, even for the same app.
+    seen: std::collections::HashMap<AppId, (Option<u64>, std::collections::HashSet<String>)>,
+    unread: Vec<(AppId, String)>,
+    frame: Option<u64>,
+    view: Option<Rect>,
+}
+
+#[derive(Clone, Default)]
+struct NewsUnreadPaint {
+    stamp: Option<(u64, Id)>,
+    stories: Vec<(AppId, Option<u64>, String)>,
+}
+
+fn news_unread_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-home-news-unread", ctx.viewport_id()))
+}
+
+fn install_news_unread_finish(ctx: &egui::Context) {
+    let hook = Id::unique("bp-home-news-unread-finish-installed");
+    let installed = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(hook), true));
+    if installed { return; }
+    // A later widget can discard a pass after the last story was painted.
+    // The next begin-pass distinguishes the next frame from a replay of this one,
+    // including when Home itself isn't drawn again.
+    ctx.on_begin_pass("bp-home-news-unread-finish", std::sync::Arc::new(|ui| {
+        let ctx = ui.ctx();
+        let key = news_unread_key(ctx);
+        let frame = ctx.cumulative_frame_nr();
+        let first = ctx.current_pass_index() == 0;
+        ctx.data_mut(|d| {
+            let Some(receipt) = d.remove_temp::<NewsUnreadPaint>(key) else { return; };
+            let Some((paint_frame, scope)) = receipt.stamp else { return; };
+            if !first || paint_frame.checked_add(1) != Some(frame) { return; }
+            let book = d.get_temp_mut_or_default::<NewsUnreadLedger>(key);
+            if book.scope != Some(scope) { return; }
+            for (app, slot, gid) in receipt.stories {
+                if let Some((current_slot, seen)) = book.seen.get_mut(&app)
+                    && *current_slot == slot { seen.insert(gid); }
+            }
+        });
+    }));
+}
+
+fn home_news_unread_dot(ctx: &egui::Context, view: Rect, enabled: bool, cards: &[HomeNewsCard]) -> bool {
+    let key = news_unread_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let live = home_news_live(ctx);
+    let source_key = tail_read_key(ctx);
+    let read = ctx.data(|d| d.get_temp::<NewsTailRead>(source_key));
+    let Some((live, read)) = live.as_ref().filter(|v| enabled && v.online
+        && v.scope_valid && v.owner != 0 && v.login_epoch != 0)
+        .zip(read.as_ref().filter(|r| r.frame == frame)) else {
+        cancel_news_unread_paint(ctx);
+        return false;
+    };
+    install_news_unread_finish(ctx);
+    let scope = Id::unique((read.scope, live.owner, live.login_epoch, &live.country, live.language));
+    // Tail evidence is all-or-nothing across peers. A failed/contended peer may
+    // suppress it even though library readback still verified this app's exact
+    // current GIDs. Never invent a slot or seed from the projected model alone.
+    let mut sources: std::collections::HashMap<AppId, (Option<u64>, std::collections::HashSet<&str>)> =
+        std::collections::HashMap::new();
+    for source in &read.sources {
+        if let Some(gids) = source.gids.as_deref().filter(|_| source.publication.is_ok() && source.app != 0) {
+            sources.insert(source.app, (Some(source.slot), gids.iter().map(String::as_str).collect()));
+        }
+    }
+    if read.sources.is_empty() {
+        for &(app, _, ref gid) in &live.articles {
+            if app != 0 && !gid.trim().is_empty() { sources.entry(app).or_default().1.insert(gid); }
+        }
+    }
+    ctx.data_mut(|d| {
+        d.remove::<NewsUnreadPaint>(key);
+        let book = d.get_temp_mut_or_default::<NewsUnreadLedger>(key);
+        if book.scope != Some(scope) {
+            *book = NewsUnreadLedger { scope: Some(scope), ..Default::default() };
+        }
+        book.frame = Some(frame);
+        book.view = Some(view);
+        book.unread.clear();
+        for (app, (slot, gids)) in sources {
+            let seed = || gids.iter().map(|g| (*g).to_owned()).collect();
+            let (known_slot, seen) = book.seen.entry(app).or_insert_with(|| (slot, seed()));
+            if slot.is_some() {
+                if known_slot.is_some() && *known_slot != slot { *seen = seed(); }
+                *known_slot = slot;
+            }
+            for card in cards.iter().filter(|c| c.app_id == app) {
+                if let Some(gid) = verified_news_gid(live, card)
+                    && gids.contains(gid) && !seen.contains(gid)
+                    && !book.unread.iter().any(|(a, g)| *a == app && g == gid) {
+                    book.unread.push((app, gid.to_owned()));
+                }
+            }
+        }
+        !book.unread.is_empty()
+    })
+}
+
+fn stage_news_unread_paint(ctx: &egui::Context, card: &HomeNewsCard, bounds: Rect, clip: Rect) {
+    if ctx.current_pass_index() != 0 || ctx.will_discard() || !bounds.is_finite()
+        || !bounds.is_positive() || !clip.is_finite() { return; }
+    let frame = ctx.cumulative_frame_nr();
+    let key = news_unread_key(ctx);
+    let staged = ctx.data_mut(|d| {
+        let book = d.get_temp_mut_or_default::<NewsUnreadLedger>(key);
+        if book.frame != Some(frame) || !book.view.is_some_and(|v| v.intersect(clip).contains_rect(bounds)) {
+            return false;
+        }
+        let Some(scope) = book.scope else { return false; };
+        if !book.unread.iter().any(|(app, gid)| *app == card.app_id && gid == &card.gid) { return false; }
+        let Some((slot, _)) = book.seen.get(&card.app_id) else { return false; };
+        let slot = *slot;
+        let receipt = d.get_temp_mut_or_default::<NewsUnreadPaint>(key);
+        receipt.stamp = Some((frame, scope));
+        if !receipt.stories.iter().any(|(app, _, gid)| *app == card.app_id && gid == &card.gid) {
+            receipt.stories.push((card.app_id, slot, card.gid.clone()));
+            return true;
+        }
+        false
+    });
+    if staged { ctx.request_repaint(); }
+}
+
+fn cancel_news_unread_paint(ctx: &egui::Context) {
+    let key = news_unread_key(ctx);
+    ctx.data_mut(|d| {
+        d.remove::<NewsUnreadPaint>(key);
+        d.get_temp_mut_or_default::<NewsUnreadLedger>(key).frame = None;
+    });
+}
+
+fn paint_odin_news_dot(p: &egui::Painter, left: f32, cy: f32, diameter: f32, news: bool) {
+    p.circle_filled(
+        egui::pos2(left + diameter * 0.5, cy), diameter * 0.5,
+        if news { egui::Color32::from_rgb(26, 159, 255) } else { egui::Color32::from_rgb(22, 124, 198) },
+    );
+}
+
 // This is presentation evidence only. It is captured from the actual
 // focused, visible card with a current exact source observation. It never
 // participates in news_card_id, open intent, or gesture authorization.
@@ -4235,10 +4379,7 @@ fn draw_odin_home_tab_row_with_motion(
         if tab.unread_dot {
             right += ink_addon.gap;
             let d = ink_addon.dot_diameter;
-            p.circle_filled(
-                pos2(right + d * 0.5, cy), d * 0.5,
-                if news { Color32::from_rgb(26, 159, 255) } else { Color32::from_rgb(22, 124, 198) },
-            );
+            paint_odin_news_dot(&p, right, cy, d, news);
             right += d;
         }
         if let Some(count) = run.count {
@@ -4371,11 +4512,7 @@ fn draw_lower_tabs(
     let tab_bar_rect =
         Rect::from_min_size(pos2(content_left, effective_tab_top), vec2(content_w, tab_bar_h));
 
-    // This describes what's being viewed, not the calibrated strip's geometry
-    // or a durable read receipt. Other tabs still use the projected feed.
-    let browsing_news = model.active_tab == HomeTab::WhatsNew && (scrolled_to_lower
-        || bp.focus.current.is_some_and(|id| model.news_feed_focus(id) || observed_news_focus(ui.ctx(), model, id)));
-    let show_news_dot = model.show_whats_new && !model.news.is_empty() && !browsing_news;
+    let show_news_dot = home_news_unread_dot(ui.ctx(), view, model.show_whats_new, &model.news);
     let tab_labels = HomeTab::ALL.map(HomeTab::label);
     let tab_items: [SpTabItem<'_>; 3] = std::array::from_fn(|i| {
         let tab = HomeTab::ALL[i];
@@ -4683,6 +4820,11 @@ fn draw_lower_tabs(
     let explicit = other_pad_input || input.start || bp.focus.last_dir.is_some()
         || ((input.lb || input.rb) && fresh_confirm)
         || (!selecting && (fresh_confirm || super::content_transition::pointer_or_key(ui.ctx())));
+    // An action/menu or translated body can supersede the painted cards later in this pass.
+    if pane_animated || action.is_some() || input.lb || input.rb || news_menu::blocking(ui.ctx())
+        || !home_art_interaction_allowed(bp, ui) {
+        cancel_news_unread_paint(ui.ctx());
+    }
     home_pane_finish_body(bp,ui,model,body_rect,panel_s,total_height,view,input.now,
         action,input.lb || input.rb || selecting,explicit,pane_animated);
     (total_height, action.filter(|_| ui.is_enabled()))
@@ -6004,6 +6146,14 @@ fn draw_whats_new_cards(
                 paint::line(p, meta_pos, Align2::LEFT_TOP, &meta,
                     w::font(SpTypography::ACTIVITY_META * s), SpPalette::LABEL_SUBTEXT, max_text_w);
             }
+        }
+        let painted_bounds = whole_story.union(shown);
+        if !returning && !input.manual && !input.moving && home_art_interaction_allowed(bp, ui)
+            && ui.is_visible() && !news_menu::blocking(ui.ctx())
+            && !footer.is_some_and(|bar| bar.intersects(painted_bounds))
+            && live.as_ref().and_then(|v| verified_news_gid(v, item)).is_some() {
+            let shelf_clip = Rect::from_min_max(pos2(left, clip.top()), pos2(left + width, clip.bottom()));
+            stage_news_unread_paint(ui.ctx(), item, painted_bounds, shelf_clip.intersect(clip).intersect(ui.clip_rect()));
         }
         record_presented_home_news_source(bp, ui, live.as_ref(), item,
             hit.focused, shown, input.clip);
@@ -8551,6 +8701,183 @@ mod tests {
         sync_home_backdrop(&ctx, &mut current, None);
         assert!(current.is_none());
         assert!(ctx.data(|d| d.get_temp::<HomeBackdropLru>(id)).is_none());
+    }
+
+    // Each synthetic frame publishes the same exact per-app identities as the production
+    // readback. These tests use egui's real begin-pass/discard lifecycle, not a manual clock.
+    fn m42s_news_frame(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        scope: (SteamId, u64, &str, &'static str, u64), published: &[&str], cards: &[(usize, &str)],
+        paint: &str, ready: bool,
+    ) -> (bool, usize) {
+        let (owner, login_epoch, country, language, slot) = scope;
+        let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 240.0));
+        let bounds = Rect::from_min_size(egui::pos2(40.0, 35.0), egui::vec2(130.0, 90.0));
+        let cards: Vec<_> = cards.iter().map(|&(index, gid)| HomeNewsCard { app_id: 42, post_index: index,
+            gid: gid.into(), title: gid.into(), summary: String::new(), date_label: String::new(),
+            source_label: String::new(), image_urls: Vec::new() }).collect();
+        let mut passes = 0;
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(view), ..Default::default() }, |ui| {
+            passes += 1;
+            let live = HomeNewsLive { scope_valid: true, online: true, owner, login_epoch,
+                country: country.into(), language, pending: !ready, failed: false, exhausted: false,
+                articles: published.iter().enumerate().map(|(i,g)| (42, i, (*g).to_owned())).collect(),
+                missing_return_origin: None };
+            let gids = published.iter().map(|g| (*g).to_owned()).collect::<Vec<_>>();
+            let source = if ready { (42, slot, Ok(1), Some(gids.into())) } else { (42, slot, Err(None), None) };
+            let sources = if paint == "failed_peer" { vec![] } else { vec![source] };
+            publish_news_tail(ctx, Id::unique("m42s-selector"), sources);
+            ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live));
+            if home_news_unread_dot(ctx, view, true, &cards) {
+                paint_odin_news_dot(ui.painter(), 12.0, 16.0, 8.0, true);
+            }
+            if let Some(first) = cards.first().filter(|_| paint != "none") {
+                let clip = if paint == "partial" { bounds.shrink(1.0) } else { view };
+                ui.painter().with_clip_rect(clip).rect_filled(bounds, 0, egui::Color32::BLUE);
+                stage_news_unread_paint(ctx, first, bounds, clip);
+                if paint == "cover" { cancel_news_unread_paint(ctx); }
+                if paint == "discard" && ctx.current_pass_index() == 0 {
+                    ctx.request_discard("late test discard after the card painted");
+                }
+            }
+        });
+        textures.finish(&mut out);
+        let blue = egui::Color32::from_rgb(26, 159, 255);
+        let dot = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c)
+            if c.fill == blue && c.center == egui::pos2(16.0, 16.0) && c.radius == 4.0
+                && s.clip_rect.contains(c.center)));
+        (dot, passes)
+    }
+
+    #[test]
+    fn m42s_unread_uses_committed_visible_gids_not_focus_or_positions() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut frame = |p: &[&str], c: &[(usize,&str)], mode, ready|
+            m42s_news_frame(&ctx, &mut textures, (12, 1, "us", "english", 51), p, c, mode, ready);
+        assert!(!frame(&["cold"], &[(0,"cold")], "none", true).0, "seed, not new");
+        assert!(!frame(&["cold"], &[(0,"guess")], "full", true).0, "not the verified GID");
+        assert!(!frame(&["fresh"], &[(0,"fresh")], "full", false).0, "no current publication");
+        for mode in ["partial", "cover", "discard"] {
+            let (dot, passes) = frame(&["fresh"], &[(0,"fresh")], mode, true);
+            assert!(dot, "{mode} was not a receipt");
+            if mode == "discard" { assert!(passes > 1, "must actually replay the frame"); }
+            assert!(frame(&["fresh"], &[(0,"fresh")], "none", true).0);
+        }
+        assert!(frame(&["fresh", "peer"], &[(0,"fresh"),(1,"peer")], "full", true).0);
+        assert!(frame(&["fresh", "peer"], &[(0,"fresh"),(1,"peer")], "none", true).0,
+            "the unpainted peer must remain unread");
+        assert!(frame(&["peer", "fresh"], &[(0,"peer"),(1,"fresh")], "full", true).0);
+        assert!(!frame(&["fresh", "peer"], &[(1,"peer"),(0,"fresh"),(0,"fresh")], "none", true).0);
+        assert!(frame(&["newer"], &[(0,"newer")], "failed_peer", true).0,
+            "a peer failure does not mask this app's independently verified new publication");
+        assert!(!frame(&["newer"], &[(0,"newer")], "none", true).0);
+        assert!(frame(&["latest"], &[(0,"latest")], "none", true).0);
+    }
+
+    #[test]
+    fn m42s_unread_seeds_only_authorized_scopes_and_current_source_slots() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for scope in [(12,1,"us","english",51), (12,2,"us","english",51),
+            (13,2,"us","english",51), (13,2,"gb","english",51),
+            (13,2,"gb","german",51), (13,2,"gb","german",52)] {
+            assert!(!m42s_news_frame(&ctx, &mut textures, scope, &["cold"], &[(0,"cold")], "none", true).0);
+            assert!(m42s_news_frame(&ctx, &mut textures, scope, &["next"], &[(0,"next")], "full", true).0);
+        }
+        // An identified, successfully empty publication does establish a baseline.
+        let scope = (13,2,"gb","german",61);
+        assert!(!m42s_news_frame(&ctx, &mut textures, scope, &[], &[], "none", true).0);
+        assert!(m42s_news_frame(&ctx, &mut textures, scope, &["first"], &[(0,"first")], "full", true).0);
+        assert!(!m42s_news_frame(&ctx, &mut textures, (0,0,"gb","german",61),
+            &["other"], &[(0,"other")], "full", true).0);
+    }
+
+    #[test]
+    fn m42s_same_gid_in_two_apps_and_stale_reads_are_independent() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 240.0));
+        let mut render = |gid: &str, apps: &[AppId], paint: Option<AppId>, publish: bool| {
+            let cards: Vec<_> = apps.iter().map(|&app| HomeNewsCard { app_id: app, post_index: 0,
+                gid: gid.into(), title: gid.into(), summary: String::new(), source_label: String::new(),
+                date_label: String::new(), image_urls: Vec::new() }).collect();
+            let mut dot = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                if publish {
+                    let live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
+                        exhausted: false, owner: 12, login_epoch: 1, country: "us".into(), language: "english",
+                        articles: apps.iter().map(|&app| (app,0,gid.into())).collect(), missing_return_origin: None };
+                    let rows = apps.iter().map(|&app| (app, u64::from(app), Ok(1), Some(vec![gid.into()].into()))).collect();
+                    publish_news_tail(&ctx, Id::unique("m42s-two-apps"), rows);
+                    ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live));
+                }
+                dot = home_news_unread_dot(&ctx, view, true, &cards);
+                if let Some(card) = cards.iter().find(|card| Some(card.app_id) == paint) {
+                    let r = view.shrink(8.0);
+                    ui.painter().rect_filled(r, 0, egui::Color32::BLUE);
+                    stage_news_unread_paint(&ctx, card, r, view);
+                }
+            });
+            textures.finish(&mut out);
+            dot
+        };
+        assert!(!render("seed", &[10,20], None, true));
+        assert!(render("shared", &[10,20], Some(10), true));
+        assert!(!render("shared", &[10], None, true));
+        assert!(!render("shared", &[20], Some(20), false), "previous-frame data is not authority");
+        assert!(render("shared", &[20], Some(20), true), "app 10 did not read the copy in app 20");
+        assert!(!render("shared", &[10,20], None, true));
+    }
+
+    #[test]
+    fn m42s_home_draw_inner_news_dot_stays_off_after_return_and_tab_switch() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 1100.0));
+        let mut model = sample_home_model(HomeTab::Friends);
+        // Avoid art loaders for recents; this is the real independent lower-tabs path.
+        model.carousel.clear();
+        let mut bp = BigPicture::default();
+        bp.tab = crate::bigpicture::Tab::Home;
+        let mut time = 0.0;
+        let mut render = |tab: HomeTab, gid: &str, top: f32, covered: bool, focus: Option<Id>| {
+            time += 0.1;
+            model.active_tab = tab;
+            bp.steam_home_tab = tab;
+            model.news[0].gid = gid.into();
+            let live = w25_news_fixture(&mut model);
+            let source = (model.news[0].app_id, 12, Ok(1), Some(vec![gid.to_string()].into()));
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), time: Some(time), focused: true, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                if covered { ui.disable(); }
+                publish_news_tail(&ctx, Id::unique("m42s-full-home-selector"), vec![source.clone()]);
+                ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
+                bp.focus.current = focus;
+                bp.focus.begin(ui, None, false);
+                (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
+                    view, top, scale: 1.0, now: time, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::Keyboard, reduced_motion: true, odin_recents: false,
+                }, &model);
+            });
+            textures.finish(&mut out);
+            assert_eq!(action, None, "passive observation must never issue an open, retry or tab action");
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            (shapes.iter().any(|s| matches!(s, Shape::Circle(c) if c.fill == SpPalette::BLUE_8)),
+                shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.job.text == model.news[0].title)))
+        };
+        assert!(!render(HomeTab::Friends, "old", 0.0, false, None).0);
+        assert!(render(HomeTab::Friends, "fresh", 0.0, false, None).0);
+        render(HomeTab::WhatsNew, "fresh", -80.0, true, Some(HomeTab::WhatsNew.id()));
+        assert!(render(HomeTab::Friends, "fresh", 0.0, false, None).0, "covered News was not read");
+        assert!(render(HomeTab::WhatsNew, "fresh", -80.0, false, Some(HomeTab::WhatsNew.id())).1,
+            "the genuine full story is painted, not just the active tab");
+        assert!(!render(HomeTab::WhatsNew, "fresh", 0.0, false, None).0, "focus/scroll returned to the top");
+        assert!(!render(HomeTab::Friends, "fresh", 0.0, false, None).0);
+        assert!(render(HomeTab::Friends, "later", 0.0, false, None).0);
     }
 
     fn w25_news_fixture(model: &mut HomeModel) -> HomeNewsLive {
