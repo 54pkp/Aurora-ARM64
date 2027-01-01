@@ -1248,6 +1248,7 @@ impl HomeRailInput {
 enum HomeOpenTarget {
     Recent(AppId),
     LibraryTail,
+    EmptyLibrary,
     NewsStory,
     NewsRetry,
     StoreRecsRetry(HomeRecsRetry),
@@ -5629,9 +5630,14 @@ fn paint_empty_state(
     let btn_rect = Rect::from_center_size(pos2(cx, y + 148.0 * s), vec2(btn_w, btn_h));
     let btn_id = empty_go_to_library_id();
     bp.preferred = Some(btn_id);
-    let hit = bp
-        .focus
-        .item(ui, btn_id, btn_rect, ui.clip_rect(), Place::Page);
+    // Register logical focus even when vertically scrolled away. The same
+    // Home open gate as the carousel consumes a clipped A to reveal in the
+    // page scroller; only a new A on a fully presented, stable row opens.
+    let checked = home_open_item(
+        bp, ui, btn_id, HomeOpenTarget::EmptyLibrary, btn_rect, view,
+        false, false, false, false,
+    );
+    let hit = checked.hit;
     let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
     let (bg, fg) = if hit.focused {
         bp.focus.hide_ring();
@@ -5649,7 +5655,7 @@ fn paint_empty_state(
         fg,
         (btn_rect.width() - 20.0 * s).max(1.0),
     );
-    hit.activated.then_some(HomeAction::OpenLibrary)
+    checked.open.then_some(HomeAction::OpenLibrary)
 }
 
 fn paint_lower_empty_notice(p: &Painter, left: f32, top: f32, width: f32, text: &str, s: f32) -> f32 {
@@ -11529,6 +11535,90 @@ mod tests {
             assert!((actual.left() - expected.left()).abs() < 0.005, "{actual:?}, {expected:?}");
             assert_eq!(actual.y_range(), expected.y_range());
         }
+    }
+
+    #[test]
+    fn m43g_empty_library_confirm_reveals_then_requires_a_fresh_stable_press() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(960.0, 380.0));
+        let mut bp = BigPicture::default();
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        model.carousel.clear();
+        model.installed_ready = true;
+        model.updates = model.recommended.clone();
+        model.popular = model.recommended.clone();
+        let id = empty_go_to_library_id();
+        let mut now = 1.0;
+        let mut frame = |bp: &mut BigPicture, model: &HomeModel, edge, stick, instant, events| {
+            now += 1.0 / 60.0;
+            paint::set_reduced_motion_ctx(&ctx, instant);
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                bp.preferred = None;
+                bp.focus.begin(ui, None, edge);
+                let top = view.top() - bp.scroller("page").pos;
+                let (height, result) = draw_inner_with_open_scope(bp, ui, HomeDrawInput {
+                    view, top, scale: 1.0, now, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::Xbox, reduced_motion: instant, odin_recents: true,
+                }, model, HomeBackdropStyle::Off, None, None, None, &[], stick != 0.0,
+                    Some((42, 3)), edge, false, None, FavoriteRailView::default(), false,
+                    HomeRecsNotice::default());
+                action = result;
+                let preferred: Vec<_> = bp.preferred.into_iter().collect();
+                bp.focus.end(&preferred, go_to_library_id());
+                // Same stick admission and clamp/step ordering as ROOT.
+                let page = bp.scroller("page");
+                page.target += stick;
+                page.clamp(height, view.height());
+                page.step(ui);
+            });
+            textures.finish(&mut out);
+            action
+        };
+
+        assert_eq!(frame(&mut bp, &model, false, 0.0, true, vec![]), None);
+        assert_eq!(bp.focus.current, Some(id));
+        let before = ctx.read_response(id).expect("actual empty-library button").rect;
+        assert!(view.contains_rect(before));
+        assert_eq!(frame(&mut bp, &model, false, 450.0, true, vec![]), None);
+        let away = bp.scroller("page").pos;
+        assert!(away > 0.0);
+        assert_eq!(frame(&mut bp, &model, false, 0.0, false, vec![]), None);
+        assert!(!view.intersects(before.translate(vec2(0.0, -away))));
+        assert_eq!(bp.focus.current, Some(id), "manual scroll preserves logical focus");
+
+        assert_eq!(frame(&mut bp, &model, true, 0.0, false, vec![]), None);
+        let target = bp.scroller("page").target;
+        assert!(target < away, "first A requests only the existing page reveal");
+        assert!(bp.scroller("page").pos > target, "ordinary motion is still in flight");
+        assert_eq!(frame(&mut bp, &model, true, 0.0, true, vec![]), None,
+            "another edge during reveal does not open");
+        assert_eq!(bp.scroller("page").pos, target);
+        assert_eq!(frame(&mut bp, &model, true, 0.0, true, vec![]), None,
+            "first completely presented settled frame does not reuse an edge");
+        assert_eq!(frame(&mut bp, &model, false, 0.0, true, vec![]), None);
+        let painted = ctx.read_response(id).expect("actual revealed button").rect;
+        assert!(view.expand(0.005).contains_rect(painted));
+        assert_eq!(frame(&mut bp, &model, true, 0.0, true, vec![]), Some(HomeAction::OpenLibrary));
+        assert_eq!(frame(&mut bp, &model, false, 0.0, true, vec![]), None);
+
+        let p = painted.center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(&mut bp, &model, false, 0.0, true,
+            vec![egui::Event::PointerMoved(p), click(true)]), None);
+        assert_eq!(frame(&mut bp, &model, false, 0.0, true,
+            vec![click(false)]), Some(HomeAction::OpenLibrary));
+        model.installed_ready = false;
+        assert_eq!(frame(&mut bp, &model, true, 0.0, true, vec![]), None);
+        assert_ne!(bp.preferred, Some(id), "unscanned is not an available action");
     }
 
     #[test]
