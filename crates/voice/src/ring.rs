@@ -60,8 +60,9 @@ fn fill_cue(out: &mut [f32], index: &mut u64, active: &AtomicBool) {
     }
 }
 
-/// A pending cue is silent until the worker can publish its exact
-/// stream's irreversible write-admission handle. Cancellation is one-way.
+/// A pending cue stays silent until the exact stream's route is confirmed.
+/// Publish the retirement handle before that check so cancellation can close
+/// write admission even while the worker is still confirming the route.
 #[derive(Default)]
 struct CueState {
     cancelled: AtomicBool,
@@ -69,13 +70,24 @@ struct CueState {
     retirement: Mutex<Option<OutputRetirement>>,
 }
 impl CueState {
-    fn activate(&self, handle: OutputRetirement) -> bool {
+    fn register_output(&self, handle: OutputRetirement) -> bool {
         let mut live = self.retirement.lock().unwrap_or_else(|p| p.into_inner());
         if self.cancelled.load(Ordering::Acquire) || live.is_some() || !handle.is_live() {
             handle.retire();
             return false;
         }
         *live = Some(handle);
+        true
+    }
+
+    fn activate(&self) -> bool {
+        let live = self.retirement.lock().unwrap_or_else(|p| p.into_inner());
+        if self.cancelled.load(Ordering::Acquire)
+            || self.active.load(Ordering::Acquire)
+            || !live.as_ref().is_some_and(OutputRetirement::is_live)
+        {
+            return false;
+        }
         self.active.store(true, Ordering::Release);
         true
     }
@@ -101,8 +113,9 @@ impl CueState {
 }
 
 /// Opens output only. Worker owns the stream; dropping the ringer fences
-/// both future callbacks and future backend writes, then signals teardown
-/// without blocking UI. Bytes already admitted to I/O may not be retractable.
+/// future cue samples and writes for the registered output, then signals
+/// teardown without blocking UI. A late candidate cannot activate. Bytes
+/// already admitted to I/O may not be retractable.
 pub struct Ringer {
     state: Arc<CueState>,
     stop: Option<mpsc::Sender<()>>,
@@ -136,6 +149,10 @@ impl Ringer {
                             worker.retire();
                             return;
                         };
+                        if !worker.register_output(handle) {
+                            worker.retire();
+                            return;
+                        }
                         // Readiness is a prior graph observation. The cue
                         // stays silent until the *same* output is rechecked,
                         // just as the Engine does before activating speakers.
@@ -148,12 +165,14 @@ impl Ringer {
                                 if let Err(error) = result {
                                     tracing::debug!("voice: can't confirm call cue output: {error}");
                                 }
-                                handle.retire();
                                 worker.retire();
                                 return;
                             }
                         };
-                        if !worker.activate(handle) { return; }
+                        if !worker.activate() {
+                            worker.retire();
+                            return;
+                        }
                         while !worker.cancelled.load(Ordering::Acquire) {
                             if let Some(err) = stream.failure() {
                                 tracing::debug!("voice: call cue output ended: {err}");
@@ -219,10 +238,16 @@ mod tests {
         assert!(out.iter().all(|&s| s == 0.0));
         assert_eq!(index, 0);
     }
+    struct ConfirmGate {
+        entered: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+
     struct MockStream {
         dropped: mpsc::Sender<()>,
         admitted: Arc<AtomicBool>,
         confirm: bool,
+        gate: Option<Arc<ConfirmGate>>,
     }
     impl Stream for MockStream {
         fn route(&self) -> Option<crate::audio::DeviceRoute> {
@@ -231,6 +256,16 @@ mod tests {
 
         fn confirm_output_route(&self, cancelled: &AtomicBool) -> Result<crate::audio::DeviceRoute, String> {
             crate::audio::output_cancelled(cancelled)?;
+            if let Some(gate) = &self.gate {
+                gate.entered.send(()).unwrap();
+                gate.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                // Return the prior positive observation even if it arrived late.
+                // The ringer owns the final cancellation check.
+            }
             if self.confirm {
                 Ok(self.route().unwrap())
             } else {
@@ -253,6 +288,7 @@ mod tests {
         dropped: mpsc::Sender<()>,
         admitted: Arc<AtomicBool>,
         confirm: bool,
+        gate: Option<Arc<ConfirmGate>>,
     }
     impl Backend for MockOutput {
         fn open_input(&self, _: Option<&str>, _: OnFrame) -> Result<Box<dyn Stream>, String> {
@@ -266,6 +302,7 @@ mod tests {
                 dropped: self.dropped.clone(),
                 admitted: self.admitted.clone(),
                 confirm: self.confirm,
+                gate: self.gate.clone(),
             }))
         }
     }
@@ -281,6 +318,7 @@ mod tests {
                 dropped: dtx,
                 admitted: admitted.clone(),
                 confirm: true,
+                gate: None,
             }),
         );
         let (device, mut callback) = orx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -294,13 +332,106 @@ mod tests {
         callback(&mut out);
         assert!(out.iter().any(|s| s.abs() > 0.01));
         assert!(admitted.load(Ordering::Acquire));
+        let mut tail = [1.0; 17];
+        callback(&mut tail);
+        assert_eq!(
+            tail,
+            std::array::from_fn(|i| noise_sample((crate::codec::FRAME + i) as u64))
+        );
         drop(ring);
         // The frame above may already have been returned by Pull, but no
         // new backend write permit may be admitted after Drop returns.
         assert!(!admitted.load(Ordering::Acquire));
         callback(&mut out);
         assert!(out.iter().all(|s| *s == 0.0));
+        callback(&mut tail);
+        assert_eq!(tail, [0.0; 17]);
         drx.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    fn m44b_ring_drop_during_route_confirmation_seals_only_old_stream() {
+        let (entered, confirming) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let (opened, callbacks) = mpsc::channel();
+        let (dropped, ended) = mpsc::channel();
+        let old_admitted = Arc::new(AtomicBool::new(true));
+        let old = Ringer::start_with(
+            Some("isolated-output".into()),
+            Box::new(MockOutput {
+                opened,
+                dropped,
+                admitted: old_admitted.clone(),
+                confirm: true,
+                gate: Some(Arc::new(ConfirmGate {
+                    entered,
+                    resume: Mutex::new(wait),
+                })),
+            }),
+        );
+        let (old_device, mut old_pull) = callbacks.recv_timeout(Duration::from_secs(3)).unwrap();
+        confirming.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let mut out = [1.0; 17];
+        old_pull(&mut out);
+        assert_eq!(out, [0.0; 17], "unconfirmed cue must not advance");
+        assert!(old_admitted.load(Ordering::Acquire));
+        drop(old);
+        // Capture the exact admission state before allowing the stale graph
+        // check to return. Report the assertion after releasing both workers.
+        let old_sealed_on_drop = !old_admitted.load(Ordering::Acquire);
+
+        let (opened, callbacks) = mpsc::channel();
+        let (dropped, next_ended) = mpsc::channel();
+        let next_admitted = Arc::new(AtomicBool::new(true));
+        let next = Ringer::start_with(
+            old_device.clone(),
+            Box::new(MockOutput {
+                opened,
+                dropped,
+                admitted: next_admitted.clone(),
+                confirm: true,
+                gate: None,
+            }),
+        );
+        let (next_device, mut next_pull) = callbacks.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(next_device, old_device);
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while !next.state.active.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < until,
+                "successor never activated"
+            );
+            std::thread::yield_now();
+        }
+        next_pull(&mut out);
+        assert_eq!(out, std::array::from_fn(|i| noise_sample(i as u64)));
+
+        resume.send(()).unwrap();
+        ended.recv_timeout(Duration::from_secs(3)).unwrap();
+        old_pull(&mut out);
+        assert_eq!(
+            out, [0.0; 17],
+            "late old callback must overwrite the complete buffer"
+        );
+        assert!(!old_admitted.load(Ordering::Acquire));
+        assert!(
+            next_admitted.load(Ordering::Acquire),
+            "old teardown must not seal successor"
+        );
+        next_pull(&mut out);
+        assert_eq!(
+            out,
+            std::array::from_fn(|i| noise_sample((out.len() + i) as u64))
+        );
+
+        drop(next);
+        assert!(!next_admitted.load(Ordering::Acquire));
+        next_ended.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            old_sealed_on_drop,
+            "Drop returned while old unconfirmed output still admitted writes"
+        );
     }
 
     #[test]
@@ -315,6 +446,7 @@ mod tests {
                 dropped: dtx,
                 admitted: admitted.clone(),
                 confirm: false,
+                gate: None,
             }),
         );
         let (_, mut callback) = orx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -341,7 +473,8 @@ mod tests {
             let old_admitted = old_admitted.clone();
             OutputRetirement::new(move || old_admitted.store(false, Ordering::Release))
         };
-        assert!(!old.activate(old_handle));
+        assert!(!old.register_output(old_handle));
+        assert!(!old.activate());
         assert!(!old_admitted.load(Ordering::Acquire));
         old.fill(&mut out, &mut index);
         assert_eq!(out, [0.0; crate::codec::FRAME]);
@@ -352,7 +485,8 @@ mod tests {
             let next_admitted = next_admitted.clone();
             OutputRetirement::new(move || next_admitted.store(false, Ordering::Release))
         };
-        assert!(next.activate(next_handle));
+        assert!(next.register_output(next_handle));
+        assert!(next.activate());
         old.retire(); // delayed worker cleanup cannot close successor
         assert!(next_admitted.load(Ordering::Acquire));
         next.retire();
@@ -361,7 +495,8 @@ mod tests {
     #[test]
     fn w39_ring_uneven_callbacks_equal_contiguous_samples_and_retired_tail_is_silent() {
         let cue = CueState::default();
-        assert!(cue.activate(OutputRetirement::new(|| {})));
+        assert!(cue.register_output(OutputRetirement::new(|| {})));
+        assert!(cue.activate());
         let mut cursor = 0;
         let mut chunked = Vec::new();
         // The cue is output-only; variable synthetic callback lengths are
