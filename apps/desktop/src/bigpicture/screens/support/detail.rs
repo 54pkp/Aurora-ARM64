@@ -183,18 +183,49 @@ pub(super) fn expanded(saved: Option<Panel>, live: Panel, active: bool) -> bool 
     active && saved == Some(live)
 }
 
-/// Presentation-only snapshot for the same continuously painted detail.
-#[derive(Clone, Copy)]
+/// Presentation-only snapshot for the same continuously painted visit.
+/// Navigation is bound to the visit, not to the continued presence of a
+/// diagnostic result. Once retired, that result cannot be presented again
+/// by this snapshot, even if a matching late receipt returns.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct OpenPanel {
-    pub(super) panel: Panel,
+    panel: Panel,
     pub(super) opener_fraction: Option<f32>,
-    pub(super) last_seen: u64,
+    last_seen: u64,
+    pub(super) returned: bool,
+    retired: bool,
 }
 
 impl OpenPanel {
-    pub(super) fn current(self, live: Panel, active: bool, frame: u64) -> bool {
-        expanded(Some(self.panel), live, active)
+    pub(super) fn open(panel: Panel, opener_fraction: Option<f32>, frame: u64) -> Self {
+        Self { panel, opener_fraction, last_seen: frame, returned: false, retired: false }
+    }
+
+    fn visit_current(self, live: Panel, active: bool, frame: u64) -> bool {
+        active
+            && self.panel.scope == live.scope
+            && self.panel.epoch == live.epoch
+            && self.panel.visit == live.visit
             && frame.checked_sub(self.last_seen).is_some_and(|age| age <= 1)
+    }
+
+    pub(super) fn current(self, live: Panel, active: bool, frame: u64) -> bool {
+        !self.retired && self.visit_current(live, active, frame) && expanded(Some(self.panel), live, active)
+    }
+
+    /// Separate a presentation receipt from the page/visit that owns Back.
+    /// The parent row stays registered after Back even if its old issue is gone.
+    pub(super) fn observe(
+        mut self, live: Panel, active: bool, frame: u64, back_latch: Option<bool>,
+    ) -> Option<(Self, bool)> {
+        if !self.visit_current(live, active, frame) || (!self.returned && back_latch.is_none()) {
+            return None;
+        }
+        self.retired |= !self.current(live, active, frame);
+        self.last_seen = frame;
+        let returning = !self.returned && back_latch == Some(true);
+        self.returned |= returning;
+        Some((self, returning))
     }
 }
 
@@ -212,11 +243,37 @@ pub(super) fn control(
     label: &str,
 ) -> (bool, Rect) {
     let top = *y;
-    let hit = super::support_row(bp, ui, f, id, y, icon, label, "");
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).max(1.0);
     let gap = (12.0 * f.s).max(8.0);
-    let row = Rect::from_min_max(pos2(left, top), pos2(left + width, *y - gap));
+    let (hit, row) = if f.is_steam_skin() {
+        let hit = super::support_row(bp, ui, f, id, y, icon, label, "");
+        let row = Rect::from_min_max(pos2(left, top), pos2(left + width, *y - gap));
+        (hit, row)
+    } else {
+        // The compact fallback's usual 62*s row can exceed a short page's
+        // whole aperture. Fit/wrap against the aperture, not the current
+        // clipped slice, so the row can actually be revealed and confirmed.
+        let layout = super::layout_support_row(ui.painter(), width, f.s, ui.clip_rect().height(), label, "");
+        let row = Rect::from_min_size(pos2(left, top), vec2(width, layout.height));
+        *y = row.bottom() + gap;
+        let hit = super::support_hit(&mut bp.focus, ui, id, row);
+        let visible = row.intersect(ui.clip_rect());
+        if visible.is_positive() {
+            let p = ui.painter().with_clip_rect(visible);
+            let radius = paint::radius(10.0 * f.s);
+            p.rect_filled(row, radius, w::mix(f.t.surface, f.t.surface_hover, hit.glow));
+            let icon_scale = layout.icon_scale;
+            p.text(pos2(left + 18.0 * icon_scale, row.center().y), Align2::CENTER_CENTER,
+                icon, w::font((19.0 * icon_scale).min(row.height() * 0.75)), f.t.accent);
+            let text = pos2(left + layout.label_x, row.center().y - layout.label.size().y * 0.5);
+            p.galley(text - layout.label.rect.min.to_vec2(), layout.label.clone(), f.t.text);
+            if hit.focused {
+                bp.focus.ring_around(row, 10.0 * f.s);
+            }
+        }
+        (hit, row)
+    };
     (
         hit.activated && row_reachable(row, ui.clip_rect(), ui.is_visible(), ui.is_sizing_pass(),
             ui.ctx().will_discard()),
@@ -378,18 +435,27 @@ mod tests {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         for scale in [1.0_f32, 1.22, 1.5] {
+            let aperture = Rect::from_min_size(pos2(0.0, 20.0), vec2(196.0, 55.0));
+            let mut geometry = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                let (x, y, width) = (16.0, 30.0, 250.0);
+                let (x, y, width) = (16.0, 30.0, 160.0);
                 let text = "未完整安装，先检查所选兼容工具。\nCheck Dependencies and Installed Files before launching again.";
                 let content = super::super::local_text(ui.painter(), pos2(x, y), width, scale, Color32::WHITE, text);
-                let target = Rect::from_min_size(pos2(x, content.bottom() + 14.0 * scale), vec2(width, 62.0 * scale));
-                assert!(content.bottom() > content.top() + 21.0 * scale);
-                assert!(target.top() > content.bottom());
-                assert!(!row_reachable(target, screen, true, false, true));
-                let reveal = (target.bottom() - screen.bottom()).max(0.0);
-                assert!(row_reachable(target.translate(vec2(0.0, -reveal)), screen, true, false, false));
+                let layout = super::super::layout_support_row(ui.painter(), width, scale, aperture.height(), "Fermer", "");
+                let target = Rect::from_min_size(pos2(x, content.bottom() + 14.0 * scale), vec2(width, layout.height));
+                geometry = Some((content, target));
             });
             textures.finish(&mut out);
+            let (content, target) = geometry.expect("real text and detail row painted");
+            assert!(content.bottom() > content.top() + 21.0 * scale);
+            assert!(target.top() > content.bottom());
+            assert!((paint::MIN_HIT_TARGET_PX..=aperture.height()).contains(&target.height()));
+            assert!(!row_reachable(target, aperture, true, false, false));
+            let reveal = (target.bottom() - aperture.bottom()).max(0.0);
+            let shown = target.translate(vec2(0.0, -reveal));
+            assert!(row_reachable(shown, aperture, true, false, false));
+            assert!(!row_reachable(shown, aperture, true, false, true));
+            assert!(!row_reachable(shown.translate(vec2(0.0, 1.0)), aperture, true, false, false));
         }
     }
 
@@ -417,7 +483,7 @@ mod tests {
         bp.open(Page::Support(scope.0, scope.1), 2.0);
         let visit = bp.page_focus_epoch;
         let panel = Panel { scope, epoch: 9, visit, install: Some(InstallIssue::Incomplete), failure: None };
-        let saved = OpenPanel { panel, opener_fraction: Some(0.5), last_seen: 100 };
+        let saved = OpenPanel::open(panel, Some(0.5), 100);
         for frame in [99, 100, 101, 102] {
             assert_eq!(saved.current(panel, true, frame), matches!(frame, 100 | 101));
         }
@@ -449,6 +515,38 @@ mod tests {
         bp.back(6.0);
         assert_eq!(bp.page(), Page::Game(42));
         assert!(bp.support_local_detail_back.is_none());
+    }
+
+    #[test]
+    fn m43c_local_diagnostic_back_keeps_exact_opener_without_reusing_expired_evidence() {
+        let panel = Panel { scope: (7, Some(42)), epoch: 9, visit: 12, install: Some(InstallIssue::Incomplete), failure: None };
+        let details = OpenPanel::open(panel, Some(0.25), 100);
+        let changed = Panel { install: None, ..panel };
+        let (still_open, returning) = details.observe(changed, true, 101, Some(false)).expect("same visit still has Back");
+        assert!(!returning && !still_open.returned);
+        assert!(!still_open.current(changed, true, 101));
+        assert!(!still_open.current(panel, true, 101), "a late original result cannot reauthorize");
+        let (parent, returning) = still_open.observe(panel, true, 102, Some(true)).expect("Back restores the exact opener");
+        assert!(returning && parent.returned);
+        assert_eq!(parent.opener_fraction, Some(0.25));
+        let (retained, returning) = parent.observe(changed, true, 103, None).expect("next frame still registers that row");
+        assert!(!returning && retained.returned);
+        assert!(!retained.current(changed, true, 103));
+        for other in [
+            Panel { scope: (8, Some(42)), ..panel },
+            Panel { scope: (7, Some(43)), ..panel },
+            Panel { epoch: 10, ..panel },
+            Panel { visit: 13, ..panel },
+        ] {
+            assert_eq!(still_open.observe(other, true, 102, Some(true)), None);
+        }
+        assert_eq!(still_open.observe(panel, true, 103, Some(true)), None);
+        assert_eq!(still_open.observe(panel, false, 102, Some(true)), None);
+        assert_eq!(still_open.observe(panel, true, 102, None), None);
+
+        let fresh = OpenPanel::open(changed, None, 105);
+        let (same, returning) = fresh.observe(changed, true, 106, Some(false)).unwrap();
+        assert!(!returning && same.current(changed, true, 106));
     }
 
     #[test]
