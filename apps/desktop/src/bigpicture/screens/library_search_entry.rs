@@ -243,6 +243,12 @@ impl SearchImeScope {
     }
 }
 
+fn search_field_owns_ime(osk_open: bool, keyboard_return: bool, focus: Option<Id>) -> bool {
+    // Root may still report the header as focused on the OSK close frame.
+    // It is a result return, not a grant to the previous platform candidate.
+    osk_open || (!keyboard_return && focus == Some(top_search_id()))
+}
+
 /// Keep no preedit text. An IME event belongs to the Search editor, not to
 /// the pill/card/shortcut the launcher happened to focus before this frame.
 #[derive(Clone, Default)]
@@ -362,7 +368,8 @@ impl SearchIme {
             && self.frame.and_then(|old| old.checked_add(1)) == Some(frame);
         let focused = owns_editor
             && !events.iter().any(|event| matches!(event, Event::WindowFocused(false)));
-        let current = focused && self.owned && self.scope == Some(scope);
+        let same_scope = self.scope == Some(scope);
+        let current = focused && self.owned && same_scope;
         // Search has no verified surrounding-text replacement context. Like
         // the activity editor, consume the entire replacement batch rather
         // than inserting its Commit while silently dropping its deletion.
@@ -379,9 +386,15 @@ impl SearchIme {
         }
         let mut fenced = self.preediting;
         if !current && self.preediting {
-            self.retired = true;
-            self.retired_boundary = false;
-            self.preediting = false;
+            if same_scope && !focused {
+                // The literal and edit epoch can be unchanged when focus
+                // leaves the field. A delayed terminal is still the old edit.
+                self.retire_candidate();
+            } else {
+                self.retired = true;
+                self.retired_boundary = false;
+                self.preediting = false;
+            }
         }
 
         let mut committed = String::new();
@@ -392,27 +405,34 @@ impl SearchIme {
             fenced = true;
             // Wayland zwp_text_input_v3 can coalesce the retired candidate's
             // terminal event and the next fresh Preedit into one frame batch.
-            let can_start_fresh = (self.retired_boundary || retire_boundary) && current;
+            // On refocus a real boundary and fresh preedit may arrive before
+            // a neutral editor frame. A terminal alone never grants ownership.
+            let can_start_fresh = (self.retired_boundary || retire_boundary) && focused && same_scope;
             match event {
                 ImeEvent::Preedit { text, .. } => {
                     if !text.is_empty() && !focused {
-                        self.retired = true;
-                        self.retired_boundary = false;
+                        if same_scope {
+                            self.retire_candidate();
+                        } else {
+                            self.retired = true;
+                            self.retired_boundary = false;
+                        }
+                        retire_boundary = false;
                     }
                     self.preediting = focused && !text.is_empty() && (!self.retired || can_start_fresh);
                     rearm_after_frame |= self.preediting && can_start_fresh;
-                    retire_boundary |= focused && text.is_empty();
+                    retire_boundary |= (focused || same_scope) && text.is_empty();
                 }
                 ImeEvent::Commit(text) => {
                     let renewed = can_start_fresh && self.preediting;
-                    if current && (!self.retired || renewed) {
+                    if (current && !self.retired) || renewed {
                         committed.extend(text.chars().filter(|ch| {
                             !ch.is_control() && !matches!(*ch, '\u{2028}' | '\u{2029}')
                         }));
                     }
                     self.preediting = false;
                     if self.needs_new_preedit {
-                        retire_boundary |= focused;
+                        retire_boundary |= focused || same_scope;
                     } else {
                         rearm_after_frame |= focused;
                     }
@@ -420,7 +440,7 @@ impl SearchIme {
                 ImeEvent::DeleteSurrounding { .. } => {}
                 _ => {
                     self.preediting = false;
-                    retire_boundary |= focused;
+                    retire_boundary |= focused || (same_scope && matches!(event, ImeEvent::Disabled));
                 }
             }
             false
@@ -3509,6 +3529,7 @@ impl BigPicture {
         &mut self, ctx: &egui::Context, app: &crate::app::SteamApp,
     ) -> bool {
         if self.page() != Page::Search || !self.active || self.in_game() || self.osk_open()
+            || !search_field_owns_ime(self.search_osk_open, false, self.focus.current)
             || self.guide_chord_sheet || self.launch_modal_owns_input() || self.is_lock_screen_active()
             || self.shortcut_picker.is_some() || ctx.viewport_id() != egui::ViewportId::ROOT
             || !crate::bigpicture::handoff::focused(ctx)
@@ -3525,7 +3546,9 @@ impl BigPicture {
             egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) if !text.is_empty())));
         let claimed = ctx.data_mut(|d| {
             let Some(mut ext) = d.get_temp::<SearchTabExt>(ext_key()) else { return false };
-            if !ext.ime.cancel_candidate_on_back(scope, frame, preedit) { return false }
+            if ext.keyboard_return_pending || !ext.ime.cancel_candidate_on_back(scope, frame, preedit) {
+                return false;
+            }
             d.insert_temp(ext_key(), ext);
             true
         });
@@ -3578,16 +3601,19 @@ impl Entry {
             // a late candidate from the previous field must not amend it.
             ext.ime.retire_explicit_replacement(frame);
         }
+        let field_owns_ime = search_field_owns_ime(
+            bp.search_osk_open, ext.keyboard_return_pending, bp.focus.current,
+        );
         let ((committed, ime_fenced), surrounding_rejected) = ctx.input_mut(|input| {
             let surrounding = input.events.iter().any(|event| matches!(
                 event, egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { .. })
             ));
-            (ext.ime.take(ime_scope, frame, owns_editor, &mut input.events), surrounding)
+            (ext.ime.take(ime_scope, frame, owns_editor && field_owns_ime, &mut input.events), surrounding)
         });
-        if surrounding_rejected {
+        if surrounding_rejected || !field_owns_ime {
             // The host saw DeleteSurrounding before Search retired the batch.
-            // Do not keep physical Backspace/Enter fenced indefinitely if
-            // the backend omits a subsequent Disabled or final Commit.
+            // Likewise, focus leaving the field must not leave the page's
+            // physical shortcuts fenced until a terminal event arrives.
             bp.editor_footer_ime.composing = false;
         }
         let ime_fenced = ime_fenced || replacement;
@@ -8186,6 +8212,41 @@ mod re5_search_geometry_tests {
     }
 
     #[test]
+    fn m42b_search_ime_result_focus_retires_terminal_and_same_literal_refocus_commits_once() {
+        use egui::{Event, ImeEvent};
+        let scope = SearchImeScope { visit: 23, account: 42, session: (3, 7),
+            language: "schinese", edit_epoch: 5 };
+        let editor = Some(top_search_id());
+        let result = Some(Id::new("library-result"));
+        let preedit = || Event::Ime(ImeEvent::Preedit { text: "shi".into(), active_range_chars: None });
+        let commit = |text: &str| Event::Ime(ImeEvent::Commit(text.into()));
+        let literal = format!("{}e\u{301}", "\u{661f}\u{6d77}".repeat(320));
+
+        assert!(search_field_owns_ime(true, false, result));
+        assert!(search_field_owns_ime(true, true, result));
+        assert!(!search_field_owns_ime(false, true, editor));
+        for terminal in [commit("retired"), Event::Ime(ImeEvent::Disabled)] {
+            let mut ime = SearchIme::default();
+            let take = |ime: &mut SearchIme, frame, focus, mut events| {
+                let result = ime.take(scope, frame, search_field_owns_ime(false, false, focus), &mut events);
+                assert!(events.is_empty());
+                result
+            };
+            assert_eq!(take(&mut ime, 1, editor, vec![]), (String::new(), false));
+            assert_eq!(take(&mut ime, 2, editor, vec![preedit()]), (String::new(), true));
+            assert_eq!(take(&mut ime, 3, result, vec![terminal]), (String::new(), true));
+            assert!(!ime.preediting);
+            assert!(!ime.cancel_candidate_on_back(scope, 3, false));
+            // A refocus carrying only an old terminal cannot write or rearm.
+            assert_eq!(take(&mut ime, 4, editor, vec![commit("old echo")]), (String::new(), true));
+            // Lose the same field once more. No query or epoch has changed.
+            take(&mut ime, 5, result, vec![]);
+            assert_eq!(take(&mut ime, 6, editor,
+                vec![preedit(), commit(&literal), commit(&literal)]), (literal.clone(), true));
+            assert_eq!(take(&mut ime, 6, editor, vec![commit("extra pass")]), (String::new(), true));
+        }
+    }
+    #[test]
     fn w53_search_ime_coalesced_boundary_and_fresh_preedit_commits_without_leaking_stale_terminal() {
         use egui::{Event, ImeEvent};
         let base = SearchImeScope {
@@ -8500,6 +8561,78 @@ mod w53_search_frames {
         });
     }
 
+    #[test]
+    fn m42b_search_keyboard_cancel_retires_preedit_and_restores_only_the_exact_row() {
+        use egui::{Event, ImeEvent};
+        isolated("m42b_search_keyboard_cancel_retires_preedit_and_restores_only_the_exact_row", |app| {
+            i18n::set_language(i18n::Lang::SimplifiedChinese);
+            w53_seed_collection(app, &[]);
+            let query = "\u{661f}\u{6d77}".repeat(24);
+            for (pct, replace) in [(100, false), (150, true)] {
+                let id = 41;
+                app.state.apps = Some([(id, owned(id, query.clone()))].into_iter().collect());
+                app.apps_rev += 1;
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.open(Page::Search, 1.0);
+                bp.search_osk_open = false;
+                bp.query = query.clone();
+                bp.query_changed = 1.0;
+
+                let mut frames = Frames::new(pct);
+                frames.width = 760.0;
+                let tab = SearchTab::Library;
+                frames.entry(app, &mut bp, false, tab, None);
+                let selected = FocusAnchor::Row(frames.visit().key(Source::Library, id));
+                bp.focus.current = Some(focus_id(selected));
+                frames.entry(app, &mut bp, false, tab, None);
+                assert_eq!(frames.visit().focus_anchor(), Some(selected));
+
+                bp.search_osk_open = true;
+                bp.focus.current = Some(top_search_id());
+                let paint_ime = |frames: &mut Frames, app: &mut crate::app::SteamApp,
+                                 bp: &mut BigPicture, event: Option<Event>| {
+                    frames.frame(app, bp, false, |bp, ui, f| {
+                        if let Some(event) = event.clone() {
+                            ui.ctx().input_mut(|i| i.events.push(event));
+                        }
+                        let e = Entry::prepare(bp, ui, f);
+                        let top = f.view.top() - bp.scroller("page").pos;
+                        let browse = !bp.search_osk_open;
+                        if browse {
+                            bp.focus.item(ui, top_search_id(),
+                                Rect::from_min_max(pos2(40.0, 8.0), pos2(240.0, 46.0)),
+                                ui.clip_rect(), Place::Bar);
+                        }
+                        e.draw(bp, ui, f, top, top + 10.0, browse, |_, _, _, _| None);
+                        if browse { bp.focus.end(&[tab_focus_id(tab)], top_search_id()); }
+                    });
+                };
+                paint_ime(&mut frames, app, &mut bp, Some(Event::Ime(ImeEvent::Preedit {
+                    text: "shi".into(), active_range_chars: None,
+                })));
+                assert!(frames.ctx.data(|d| d.get_temp::<SearchTabExt>(ext_key())).unwrap().ime.preediting);
+                if replace {
+                    app.state.apps = Some([(99, owned(99, query.clone()))].into_iter().collect());
+                    app.apps_rev += 1;
+                }
+                assert!(bp.close_osk());
+                let caret = bp.osk.caret;
+                paint_ime(&mut frames, app, &mut bp, Some(Event::Ime(ImeEvent::Commit("\u{65e7}".into()))));
+                assert_eq!(bp.query, query);
+                assert_eq!(bp.osk.caret, caret);
+                for _ in 0..3 { paint_ime(&mut frames, app, &mut bp, None); }
+                let expected = if replace { tab_focus_id(tab) } else { focus_id(selected) };
+                assert_eq!(bp.focus.current, Some(expected));
+                // The pending keyboard return is consumed once, not revived
+                // by subsequent paints, identical labels or late results.
+                assert!(!frames.ctx.data(|d| d.get_temp::<SearchTabExt>(ext_key()))
+                    .unwrap().keyboard_return_pending);
+                paint_ime(&mut frames, app, &mut bp, None);
+                assert_eq!(bp.focus.current, Some(expected));
+            }
+        });
+    }
     fn item(id: AppId) -> store::Item {
         store::Item { app_id: id, name: format!("Synthetic {id}"), header: String::new(),
             large: None, price: Default::default(), windows: false }
