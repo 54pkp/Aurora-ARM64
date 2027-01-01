@@ -312,10 +312,6 @@ fn state_key(s: &Readback, choice: ModeChoice) -> String {
     format!("internal:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{choice:?}:{:?}",
         s.generation,s.ticket,s.phase,s.current,s.rotation,s.choice,s.target_for(choice))
 }
-fn start(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
-    scope: Scope, source: &Readback, choice: ModeChoice) {
-    start_at(bp, f, ctx, scope, source, choice, MODE);
-}
 fn start_at(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     scope: Scope, source: &Readback, choice: ModeChoice, return_row: &'static str) {
     let live = Scope::current(bp,f,ctx,launcher_output_scope(ctx));
@@ -341,15 +337,9 @@ fn start_checked(f: &mut Frame, ctx: &egui::Context, scope: Scope, live: Option<
         f.actions.push(Action::Toast(t!("Could not save display settings.").into()));
     }
 }
-fn step(s: &Readback, scope: Scope, include_auto: bool) -> StepAct {
-    let return_row = if include_auto { MODE } else { AUTO };
-    step_with(s, scope, include_auto, move |bp,f,ctx,source,choice| {
-        start_at(bp, f, ctx, scope, source, choice, return_row);
-    })
-}
-
-fn step_with(s: &Readback, scope: Scope, include_auto: bool,
-    select: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, &Readback, ModeChoice) + 'static) -> StepAct {
+fn step_with(s: &Readback, scope: Scope, include_auto: bool, return_row: &'static str,
+    select: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, Scope, &Readback, ModeChoice, &'static str)
+        + 'static) -> StepAct {
     let items = choices(s,include_auto);
     let chosen = items.iter().position(|c| Some(*c)==s.choice);
     let labels: Vec<_> = items.iter().map(|&c| {
@@ -367,7 +357,7 @@ fn step_with(s: &Readback, scope: Scope, include_auto: bool,
     keyed_menu_step(labels,chosen,move |bp,f,ctx,change| {
         if let ChoiceChange::Pick(index)=change
             && let Some(&choice)=items.get(index) {
-            select(bp,f,ctx,&source,choice);
+            select(bp,f,ctx,scope,&source,choice,return_row);
         }
     })
 }
@@ -386,7 +376,7 @@ fn route_manual_picker(bp: &mut BigPicture, ctx: &egui::Context, s: &Readback,
 
 fn refresh_manual_picker(bp: &mut BigPicture, ctx: &egui::Context, scope: Scope,
     view: &GuardView, projected: &[Row]) {
-    refresh_manual_picker_with(bp,ctx,scope,view,projected,|s,scope|step(s,scope,false));
+    refresh_manual_picker_with(bp,ctx,scope,view,projected,|s,scope|step_with(s,scope,false,AUTO,start_at));
 }
 fn refresh_manual_picker_with(bp: &mut BigPicture, ctx: &egui::Context, scope: Scope,
     view: &GuardView, projected: &[Row], make: impl FnOnce(&Readback,Scope)->StepAct) {
@@ -450,6 +440,12 @@ fn guarded_rows(view: &GuardView, scope: Scope, passive: Option<PanelMode>) -> V
     locked_rows(unavailable_reason(view.access), mode)
 }
 fn idle_rows(s: &Readback, scope: Scope) -> Vec<Row> {
+    idle_rows_with(s, scope, start_at)
+}
+
+fn idle_rows_with(s: &Readback, scope: Scope,
+    select: impl Fn(&mut BigPicture, &mut Frame, &egui::Context, Scope, &Readback, ModeChoice, &'static str)
+        + Clone + 'static) -> Vec<Row> {
     if !s.ready() {
         return locked_rows(t!("Readback unavailable"), None);
     }
@@ -457,27 +453,29 @@ fn idle_rows(s: &Readback, scope: Scope) -> Vec<Row> {
     let auto = match s.choice {
         Some(ModeChoice::Auto) => {
             let source = s.clone();
+            let select = select.clone();
             toggle_enabled(AUTO,t!("Automatically Set Resolution"),note,true,
                 !choices(s,false).is_empty(),act(move |bp,f,ctx| {
                     if Scope::current(bp,f,ctx,launcher_output_scope(ctx))!=Some(scope)
                         || review(ctx).is_some() || backend::snapshot()!=source {return;}
-                    route_manual_picker(bp,ctx,&source,true,step(&source,scope,false));
+                    route_manual_picker(bp,ctx,&source,true,step_with(&source,scope,false,AUTO,select));
                 }))
         }
         Some(ModeChoice::Override(_)) => {
             let source=s.clone();
+            let select = select.clone();
             toggle_enabled(AUTO,t!("Automatically Set Resolution"),note,false,s.admits(ModeChoice::Auto),
-                act(move |bp,f,ctx| start(bp,f,ctx,scope,&source,ModeChoice::Auto)))
+                act(move |bp,f,ctx| select(bp,f,ctx,scope,&source,ModeChoice::Auto,AUTO)))
         }
         // The genuine owner has not observed an explicit policy yet. Do not
         // translate unknown into an Off switch. Offer explicit native choices.
         None => choice(AUTO,t!("Automatically Set Resolution"),note,t!("Not selected").into(),
-            false,false,step(s,scope,true)),
+            false,false,step_with(s,scope,true,AUTO,select.clone())),
     };
     let mode_note = PanelMode::guardian(s).map_or_else(|| note.to_owned(), |mode| mode.note(note));
     let locked = !choices(s,true).iter().any(|&candidate| Some(candidate) != s.choice);
     let resolution = choice(MODE,t!("Resolution"),&mode_note,current_label(s),
-        locked,locked,step(s,scope,true));
+        locked,locked,step_with(s,scope,true,MODE,select));
     vec![auto,resolution]
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -623,8 +621,16 @@ fn step_review_pass(
         let return_row=review_return(ctx,&r);
         remove_review(ctx);
         if scope == Some(r.scope) && !ctx.will_discard() {
-            focus_row(bp, return_row);
-            let notice = match terminal_review(s, &r, scope) {
+            let terminal = terminal_review(s, &r, scope);
+            // Confirmation advances generation, but a replacement panel or a
+            // stale terminal ticket may not redirect the current focus.
+            if s.connector == dock_profile::HANDHELD_CONNECTOR
+                && s.identity == Some(r.identity) && s.rotation == r.rotation
+                && (s.generation == r.generation || matches!(&terminal, Some(TerminalReview::Save(_))))
+            {
+                focus_row(bp, return_row);
+            }
+            let notice = match terminal {
                 // A verified live mode has its own receipt. The private
                 // preference write must not hold up painting the next frame.
                 Some(TerminalReview::Save(record)) => {
@@ -807,8 +813,8 @@ mod tests {
                         let make = |source: &Readback, scope: Scope| {
                             let count = capture_calls.clone();
                             let actual = capture_choice.clone();
-                            step_with(source,scope,false,move |_,f,ctx,source,choice| {
-                                start_checked(f,ctx,scope,Some(scope),source,choice,AUTO,|_,choice| {
+                            step_with(source,scope,false,AUTO,move |_,f,ctx,scope,source,choice,return_row| {
+                                start_checked(f,ctx,scope,Some(scope),source,choice,return_row,|_,choice| {
                                     count.set(count.get()+1);
                                     actual.set(Some(choice));
                                     Ok(55)
@@ -823,7 +829,7 @@ mod tests {
                         // Real normal Resolution row continues sending its distinct menu
                         // on every pass, just as SettingsRowPass::render does.
                         route_listed_setting_row(bp,ctx,row_id(MODE),t!("Resolution"),
-                            &current_label(s),true,open==Some(false),step(s,scope,true));
+                            &current_label(s),true,open==Some(false),step_with(s,scope,true,MODE,start_at));
                         let pick = resolve_listed_dropdown_choice(bp,ui,screen,scale,&captured,None);
                         if let Some((step,index)) = pick {
                             let mut actions = Vec::new();
@@ -941,9 +947,26 @@ mod tests {
                 });
                 textures.finish(&mut out);
                 assert_eq!(bp.focus.current,Some(row_id(AUTO)));
+                assert_eq!(bp.settings.last_focus,Some(row_id(AUTO)));
                 assert_eq!(writes.get(),0);
                 assert!(review(ctx).is_none());
                 assert!(ctx.data(|d|d.get_temp::<ReviewReturn>(review_return_key())).is_none());
+
+                // Once the exact return was consumed, a repeated terminal receipt
+                // must not move focus back after the user goes to Resolution.
+                focus_row(&mut bp,MODE);
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,
+                    time:Some(clock+0.75),..Default::default()},|ui| {
+                    let mut actions=Vec::new();
+                    let mut f=Frame{app:&mut *app,actions:&mut actions,t:ui::Theme::default(),
+                        s:scale,view:screen,pad:24.0,now:clock+0.75,x:false,y:false,lt:false,
+                        rt:false,lb:false,rb:false,start:false,stick_scroll:0.0};
+                    let _=step_review_pass(&mut bp,&mut f,ctx,Some(scope),ui.ctx().cumulative_frame_nr(),
+                        &preview,|_,_|{},|_,_|{},|_,_,_,_|{writes.set(writes.get()+1);Ok(())});
+                });
+                textures.finish(&mut out);
+                assert_eq!(bp.focus.current,Some(row_id(MODE)));
+                assert_eq!(writes.get(),0);
             }
         });
     }
@@ -1537,8 +1560,140 @@ mod tests {
         assert!(!pending.painted(3));
     }
 
+    // Exercise the actual idle row callbacks and review pass with a synthetic
+    // guardian. The callback substitutes only the begin boundary, never the
+    // origin selection, terminal interpretation or focus redirection.
+    fn replay_internal_row_focus() {
+        use std::{cell::Cell, rc::Rc};
+
+        super::super::super::tests::with_slim_settings_host(|ctx, app| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(800.0,540.0));
+            let scope=scope();
+            let ticket=55;
+            let original=fixture().current.unwrap();
+            let alternative=Mode{width:720,height:1280,..original};
+            for (entry, old_choice, pick, expected) in [
+                (AUTO,Some(ModeChoice::Override(original.into())),None,ModeChoice::Auto),
+                (AUTO,None,Some(2),ModeChoice::Override(alternative.into())),
+                (MODE,Some(ModeChoice::Auto),Some(2),ModeChoice::Override(alternative.into())),
+            ] {
+                for (phase, hotplug, leave_visit) in [
+                    (Phase::Confirmed,false,false),
+                    (Phase::Reverted,false,false),
+                    (Phase::Reverted,true,false),
+                    (Phase::Confirmed,false,true),
+                ] {
+                    let mut bp=BigPicture::default();
+                    bp.active=true;
+                    bp.open_settings_at(DISPLAY,1.0);
+                    bp.focus.current=Some(row_id(entry));
+                    let mut s=fixture();
+                    s.choice=old_choice;
+                    s.resolutions.push(alternative.into());
+                    let begins=Rc::new(Cell::new(0));
+                    let begin_count=begins.clone();
+                    let select=move |_: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+                        owner: Scope, source: &Readback, choice: ModeChoice, return_row: &'static str| {
+                        start_checked(f,ctx,owner,Some(scope),source,choice,return_row,|_,_| {
+                            begin_count.set(begin_count.get()+1);
+                            Ok(ticket)
+                        });
+                    };
+                    let invoke = || {
+                        let row=idle_rows_with(&s,scope,select.clone()).into_iter()
+                            .find(|row| matches!(row,Row::Toggle{key,..}|Row::Choice{key,..} if key==entry))
+                            .expect("actual source row");
+                        let action=match (row,pick) {
+                            (Row::Toggle{act,on:false,enabled:true,..},None) => act,
+                            (Row::Choice{step,..},Some(index)) => {
+                                assert_eq!(step.menu.as_ref().map(|m|m.entries.len()),Some(3));
+                                act(move |bp,f,ctx| (step.run)(bp,f,ctx,ChoiceChange::Pick(index)))
+                            },
+                            _ => panic!("source row should admit this transaction"),
+                        };
+                        let Act::Effect(run)=action else {panic!("actual source row effect")};
+                        run
+                    };
+                    let mut effects=Some((invoke(),invoke()));
+                    let mut actions=Vec::new();
+                    let mut f=Frame{app:&mut *app,actions:&mut actions,t:ui::Theme::default(),
+                        s:1.0,view:screen,pad:24.0,now:1.0,x:false,y:false,lt:false,
+                        rt:false,lb:false,rb:false,start:false,stick_scroll:0.0};
+                    let input=||egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()};
+                    let mut out=ctx.run_ui(input(),|ui| {
+                        if let Some((run,duplicate))=effects.take() {
+                            run(&mut bp,&mut f,ui.ctx());
+                            duplicate(&mut bp,&mut f,ui.ctx());
+                        }
+                    });
+                    textures.finish(&mut out);
+                    let r=review(ctx).expect("review opened once");
+                    assert_eq!((r.choice,r.ticket,review_return(ctx,&r)),(expected,ticket,entry));
+                    assert_eq!(begins.get(),1);
+                    let mut preview=s.clone();
+                    preview.current=Some(r.target);
+                    preview.phase=Phase::Preview;
+                    preview.ticket=Some(ticket);
+                    preview.remaining_ms=9000;
+                    let mut unexpected_cancel=0;
+                    let mut writes=0;
+                    let mut first=None;
+                    let mut out=ctx.run_ui(input(),|ui| {
+                        let frame=ui.ctx().cumulative_frame_nr();
+                        let rows=step_review_pass(&mut bp,&mut f,ui.ctx(),Some(scope),frame,&preview,
+                            |_,_|unexpected_cancel+=1,|_,_|{},|_,_,_,_|{writes+=1;Ok(())});
+                        first=rows.and_then(|rows| rows.into_iter().find_map(|row|
+                            if let Row::Button{key,..}=row {Some(key)} else {None}));
+                    });
+                    textures.finish(&mut out);
+                    assert_eq!(first.as_deref(),Some(CANCEL));
+                    let mut painted=review(ctx).expect("fresh preview");
+                    let frame=painted.preview_frame.expect("first preview frame");
+                    assert_eq!(bp.focus.current,Some(row_id(CANCEL)));
+                    assert!(!painted.deliberate(Some(scope),&preview,frame));
+                    assert!(painted.deliberate(Some(scope),&preview,frame+1));
+                    assert_eq!(writes,0);
+                    painted.decision=Some(phase==Phase::Confirmed);
+                    store_review(ctx,painted);
+                    preview.phase=phase;
+                    preview.remaining_ms=0;
+                    if phase==Phase::Confirmed {
+                        preview.generation+=1;
+                        preview.choice=Some(expected);
+                    } else {
+                        preview.current=Some(original);
+                        preview.detail="Internal mode cancelled".into();
+                    }
+                    if hotplug {
+                        preview.generation+=1;
+                        preview.identity=Some([4;32]);
+                    }
+                    let after=if leave_visit {Some(Scope{visit:scope.visit+1,..scope})} else {Some(scope)};
+                    let new_focus="disp-max-game-resolution";
+                    if leave_visit || hotplug {focus_row(&mut bp,new_focus);}
+                    for _ in 0..2 {
+                        let mut out=ctx.run_ui(input(),|ui| {
+                            let _=step_review_pass(&mut bp,&mut f,ui.ctx(),after,ui.ctx().cumulative_frame_nr(),
+                                &preview,|_,_|unexpected_cancel+=1,|_,_|{},|_,_,_,_|{writes+=1;Ok(())});
+                        });
+                        textures.finish(&mut out);
+                        assert_eq!(bp.focus.current,Some(row_id(if leave_visit || hotplug {new_focus} else {entry})));
+                        assert!(review(ctx).is_none());
+                        assert!(ctx.data(|d|d.get_temp::<ReviewReturn>(review_return_key())).is_none());
+                    }
+                    assert_eq!(unexpected_cancel,0);
+                    assert_eq!(begins.get(),1);
+                    assert_eq!(writes,usize::from(phase==Phase::Confirmed && !leave_visit && !hotplug));
+                }
+            }
+        });
+    }
+
     #[test]
     fn w52_internal_resolution_cancel_first_and_exact_later_frame() {
+        replay_internal_row_focus();
         let mut s=fixture();s.ticket=Some(11);s.phase=Phase::Preview;s.remaining_ms=9000;
         let r=ReviewUi{scope:scope(),generation:7,ticket:11,choice:ModeChoice::Auto,
             identity:[3;32],original:s.current.unwrap(),target:s.current.unwrap(),rotation:"90",
