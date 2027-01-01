@@ -1310,20 +1310,47 @@ fn toggle_reason<'a>(on: Option<bool>, disabled: Option<&'a str>) -> Option<&'a 
     disabled.or_else(|| on.is_none().then(|| t!("Unknown")))
 }
 
-// Shorten only the renderer's known SSH guard copy. Availability and the
-// authoritative readback are consumed unchanged by input and dispatch.
-fn radio_reason_for_display(reason: Option<&str>) -> Option<&str> {
-    reason.map(|why| if why == t!("Wi-Fi changes blocked while SSH is active") {
-        t!("SSH safety guard")
-    } else {
-        why
-    })
+// Only this exact provider reason moves out of the scroll flow. The
+// original reason still arrives at the toggle interlock unchanged.
+fn is_ssh_guard_reason(reason: &str) -> bool {
+    reason == t!("Wi-Fi changes blocked while SSH is active")
 }
 
-fn wireless_guard_reason(reason: &str) -> bool {
-    reason == t!("Wi-Fi changes blocked while SSH is active")
-        || reason == t!("Airplane mode")
-        || reason == t!("Permission denied")
+fn inline_wireless_guard_reason(reason: &str) -> bool {
+    reason == t!("Airplane mode") || reason == t!("Permission denied")
+}
+
+fn radio_ssh_help_id(row: Id) -> Id {
+    row.with("ssh-guard-explanation")
+}
+
+// Paint above the row where possible, otherwise below/within the active
+// body. This is late, paint-only ink, not a scroll node or pointer target.
+fn paint_radio_ssh_help(p: &egui::Painter, anchor: Rect, clip: Rect, span: egui::Rangef, s: f32, label: &str) {
+    let bounds = clip.intersect(Rect::from_x_y_ranges(span, clip.y_range()));
+    let padding = 8.0 * s;
+    if bounds.width() <= 2.0 * padding || bounds.height() <= 2.0 * padding { return; }
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = bounds.width() - 2.0 * padding;
+    job.wrap.break_anywhere = true;
+    job.append(&format!("{label}: {}", t!("Wi-Fi changes blocked while SSH is active")),
+        0.0, egui::text::TextFormat {
+            font_id: w::font(13.0 * s), color: panel_paint::QamPalette::WHITE,
+            ..Default::default()
+        });
+    let p = p.with_clip_rect(bounds);
+    let galley = p.layout_job(job);
+    let height = galley.size().y + 2.0 * padding;
+    if height > bounds.height() { return; }
+    let gap = 3.0 * s;
+    let above = anchor.top() - gap - height;
+    let below = anchor.bottom() + gap;
+    let y = if above >= bounds.top() { above } else { below.min(bounds.bottom() - height).max(bounds.top()) };
+    let tip = Rect::from_min_size(egui::pos2(bounds.left(), y),
+        egui::vec2((galley.size().x + 2.0 * padding).min(bounds.width()), height));
+    p.rect_filled(tip, 4, panel_paint::QamPalette::PANEL_BG);
+    p.rect_stroke(tip, 4, egui::Stroke::new(s, panel_paint::QamPalette::FIELD_SUBTEXT_INK), egui::StrokeKind::Inside);
+    p.galley(tip.min + egui::vec2(padding, padding), galley, panel_paint::QamPalette::WHITE);
 }
 
 fn quick_level_reasons(
@@ -1350,7 +1377,6 @@ fn quick_radio_reason_notes(
 ) -> [Option<String>; 2] {
     let air_label = t!("Airplane mode");
     let wifi_label = t!("Wi-Fi");
-    let (airplane, wifi) = (radio_reason_for_display(airplane), radio_reason_for_display(wifi));
     if let Some(reason) = airplane.filter(|reason| Some(*reason) == wifi) {
         return [None, Some(format!("{air_label} / {wifi_label}: {reason}"))];
     }
@@ -1374,9 +1400,9 @@ fn quick_reason_notes(
         grouped_toggle_reasons([(t!("Volume"), volume), (t!("Microphone"), microphone)]),
         grouped_toggle_reasons([
             (t!("Airplane mode"), toggle_reason(model.airplane_mode, availability.airplane_disabled)
-                .filter(|reason| !wireless_guard_reason(reason))),
+                .filter(|reason| !(is_ssh_guard_reason(reason) || inline_wireless_guard_reason(reason)))),
             (t!("Wi-Fi"), toggle_reason(model.wifi_enabled, availability.wifi_disabled)
-                .filter(|reason| !wireless_guard_reason(reason))),
+                .filter(|reason| !(is_ssh_guard_reason(reason) || inline_wireless_guard_reason(reason)))),
             (t!("Bluetooth"), toggle_reason(model.bluetooth_enabled, availability.bluetooth_disabled)),
             (t!("Night mode"), toggle_reason(model.night_mode, availability.night_mode_disabled)),
         ]),
@@ -1413,6 +1439,7 @@ struct QuickRowsLayout {
     headers: [Rect; 4],
     rows: [Option<QuickRow>; 12],
     notes: Vec<(Rect, QuickReasonGalley)>,
+    ssh_help: [bool; 2],
     end: f32,
 }
 
@@ -1425,8 +1452,8 @@ impl QuickRowsLayout {
         let reason_notes = quick_reason_notes(model, availability, levels).map(|group|
             group.iter().map(|text| quick_reason_galley(p, span, s, text)).collect());
         let radio_notes = quick_radio_reason_notes(
-            availability.airplane_disabled.filter(|reason| wireless_guard_reason(reason)),
-            availability.wifi_disabled.filter(|reason| wireless_guard_reason(reason)),
+            availability.airplane_disabled.filter(|reason| inline_wireless_guard_reason(reason)),
+            availability.wifi_disabled.filter(|reason| inline_wireless_guard_reason(reason)),
         ).map(|note| note.as_deref().map(|text| quick_reason_galley(p, span, s, text)));
         Self::with_notes(pane, span, y, s, model, availability, reason_notes, radio_notes)
     }
@@ -1513,7 +1540,9 @@ impl QuickRowsLayout {
                 y = y.max(next_section);
             }
         }
-        Self { headers, rows, notes, end: y }
+        let ssh_help = [availability.airplane_disabled, availability.wifi_disabled]
+            .map(|reason| reason.is_some_and(is_ssh_guard_reason));
+        Self { headers, rows, notes, ssh_help, end: y }
     }
 
     fn neighbor(&self, from: Id, dir: Dir, clip: Rect) -> Option<QuickRow> {
@@ -1523,7 +1552,14 @@ impl QuickRowsLayout {
         // The host registers this real first extension card even while
         // scrolling. Returning from it must resolve the stock neighbour
         // before the visible-list fallback, which omits a clipped Auto row.
-        let ordered = QUICK_ROW_ORDER.map(|index| self.rows[index]);
+        let ordered = QUICK_ROW_ORDER.map(|index| self.rows[index].map(|row| {
+            if matches!(index, 3 | 4) && self.ssh_help[index - 3] {
+                // A distinct read-only focus target. Never re-enable the switch.
+                QuickRow { id: radio_ssh_help_id(row.id), enabled: true, ..row }
+            } else {
+                row
+            }
+        }));
         if dir == Dir::Up && from == row_id("system-output") {
             return ordered.iter().rev().flatten().copied().find(|r| can_reveal(*r));
         }
@@ -1536,7 +1572,8 @@ impl QuickRowsLayout {
     }
 
     fn enabled_mask(&self) -> u16 {
-        self.rows.iter().enumerate().fold(0, |mask, (i, row)|
+        let help = (u16::from(self.ssh_help[0]) << 12) | (u16::from(self.ssh_help[1]) << 13);
+        self.rows.iter().enumerate().fold(help, |mask, (i, row)|
             mask | if row.is_some_and(|r| r.enabled) { 1 << i } else { 0 })
     }
 }
@@ -2279,8 +2316,19 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 night_focus: (index == 6).then_some(focus.current).flatten(), contact, frame,
             }));
         }
+        let ssh_help = matches!(index, 3 | 4) && layout.ssh_help[index - 3];
+        let help_id = radio_ssh_help_id(id);
+        let help_live = ssh_help && active && ui.opacity() >= 0.99 && !manual_scroll && !ui.ctx().will_discard()
+            && keep_backlight_focus && visible.contains_rect(rect) && clip.contains_rect(rect);
+        if help_live && landing == Some(help_id) { focus.redirect_direction(help_id); }
+        let help = help_live.then(|| focus.item(ui, help_id, rect, clip, place));
+        if let Some(response) = help.as_ref().and_then(|h| h.response.as_ref()) {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true,
+                format!("{label}: {}", t!("Wi-Fi changes blocked while SSH is active"))));
+        }
+        let help_focused = help.as_ref().is_some_and(|h| h.focused);
         let focused = hit.as_ref().is_some_and(|h| h.focused);
-        if focused {
+        if focused || help_focused {
             focus.hide_ring();
         }
         let border_clip = panel_paint::row_border_paint_clip(visible, viewport, ui_clip, s);
@@ -2316,6 +2364,20 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             panel_paint::paint_qam_toggle_row_unavailable(
                 &painter, rect, span, icon, title, true, s,
             );
+        }
+        if help_live {
+            let p = ui.painter().with_clip_rect(border_clip);
+            // A compact entry cue in the existing right margin; the readback
+            // pill still paints exactly the provider's On/Off/Unknown value.
+            if rect.right() - face.right() >= 14.0 * s {
+                p.text(egui::pos2((rect.right() + face.right()) * 0.5, rect.center().y),
+                    egui::Align2::CENTER_CENTER, "?", w::font_medium(13.0 * s),
+                    panel_paint::QamPalette::WHITE);
+            }
+            if help_focused {
+                p.rect_stroke(rect.shrink(s), 2, egui::Stroke::new(s, panel_paint::QamPalette::WHITE),
+                    egui::StrokeKind::Inside);
+            }
         }
         let pointer_batch = pointer_pressed || pointer_down || pointer_released;
         let night_input_live = index != 6 || (drag_scope.is_some()
@@ -2489,6 +2551,19 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         if visible.is_positive() {
             ui.painter().with_clip_rect(visible).galley(
                 rect.min, galley.clone(), panel_paint::QamPalette::FIELD_SUBTEXT_INK);
+        }
+    }
+
+    if active && ui.opacity() >= 0.99 && !manual_scroll && !ui.ctx().will_discard() && keep_backlight_focus {
+        for (slot, label) in [t!("Airplane mode"), t!("Wi-Fi")].into_iter().enumerate() {
+            if layout.ssh_help[slot]
+                && let Some(row) = layout.rows[slot + 3]
+                && focus.current == Some(radio_ssh_help_id(row.id))
+                && clip.contains_rect(row.rect)
+            {
+                paint_radio_ssh_help(ui.painter(), row.rect, clip, span, s, label);
+                break;
+            }
         }
     }
 
@@ -3697,52 +3772,78 @@ mod tests {
     }
 
     #[test]
-    fn w48_qam_ssh_short_reason_fits_stock_gap_keeps_writes_locked_and_wraps_if_needed() {
-        let long = t!("Wi-Fi changes blocked while SSH is active");
-        let short = t!("SSH safety guard");
-        assert_ne!(long, short);
-        assert_eq!(radio_reason_for_display(Some("Busy")), Some("Busy"));
-        assert_eq!(radio_reason_for_display(None), None);
-        let mut h = RevealHarness::new(true, 580.0, 420.0);
-        h.model.wifi_enabled = Some(true);
-        h.availability.airplane_disabled = Some(long);
-        h.availability.wifi_disabled = Some(long);
-        h.availability.bluetooth_disabled = None;
-        h.availability.auto_scale_disabled = None;
-        let [_, _, radio_notes, scale_notes] = quick_reason_notes(&h.model, h.availability, [None; 3]);
-        assert!(radio_notes.is_empty() && scale_notes.is_empty());
-        let [airplane_note, wifi_note] = quick_radio_reason_notes(Some(long), Some(long));
-        assert!(airplane_note.is_none());
-        let shared = wifi_note.unwrap();
-        assert_eq!(shared, format!("{} / {}: {short}", t!("Airplane mode"), t!("Wi-Fi")));
-        assert_eq!(quick_radio_reason_notes(Some("Busy"), Some("Read-only")), [
-            Some(format!("{}: Busy", t!("Airplane mode"))),
-            Some(format!("{}: Read-only", t!("Wi-Fi"))),
-        ]);
-
-        let ctx = h.ctx.clone();
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        ui::install_fonts(&ctx);
-        for (width_css, scale) in [(268.0, 1.42), (65.0, 1.42 * 1.30)] {
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                let pane = Rect::from_min_size(egui::pos2(300.0, 100.0),
-                    vec2((width_css + 32.0) * scale, 590.0 * scale));
-                let span = panel_paint::qam_content_span(pane, scale);
-                let stock = QuickRowsLayout::new(pane, span, pane.top(), scale, &h.model, h.availability);
-                let warned = QuickRowsLayout::measured(ui.painter(), pane, span, pane.top(), scale,
-                    &h.model, h.availability, [None; 3]);
-                assert_eq!(warned.notes.len(), 1);
-                assert_eq!(warned.notes[0].1.text(), shared);
-                assert!(!warned.rows[3].unwrap().enabled && !warned.rows[4].unwrap().enabled);
-                assert_eq!(warned.rows[4].unwrap().rect, stock.rows[4].unwrap().rect);
-                assert!(warned.notes[0].0.bottom() <= warned.rows[5].unwrap().rect.top());
-                assert!(warned.headers[3].top() > stock.headers[3].top());
+    fn m43p_qam_ssh_guard_preserves_stock_layout_and_paints_only_on_readonly_focus() {
+        for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(language, || {
+                let reason = t!("Wi-Fi changes blocked while SSH is active");
+                let wifi = row_id("system-wifi");
+                let help = radio_ssh_help_id(wifi);
+                let mut h = RevealHarness::new(true, 580.0, 420.0);
+                h.model.wifi_enabled = Some(true);
+                h.availability.airplane_disabled = Some(reason);
+                h.availability.wifi_disabled = Some(reason);
+                h.availability.bluetooth_disabled = None;
+                h.availability.auto_scale_disabled = None;
+                let ctx = h.ctx.clone();
+                ui::install_fonts(&ctx);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+                for (width, s) in [(380.0, 1.0), (300.0, 1.42), (165.0, 1.5)] {
+                    let pane = Rect::from_min_size(Pos2::new(300.0, 100.0), vec2(width, 850.0));
+                    for (current, active, guarded, expected) in [
+                        (Some(row_id("brightness")), true, true, false),
+                        (Some(help), true, true, true),
+                        (Some(help), false, true, false),
+                        (Some(help), true, false, false),
+                    ] {
+                        let stock = QuickSettingsAvailability {
+                            airplane_disabled: None, wifi_disabled: None, ..h.availability
+                        };
+                        let availability = if guarded { h.availability } else { stock };
+                        let mut focus = Focus::default();
+                        focus.current = current;
+                        let mut end = None;
+                        let mut geometries = None;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                            let span = panel_paint::qam_content_span(pane, s);
+                            let layout = |a| QuickRowsLayout::measured(ui.painter(), pane, span,
+                                pane.top(), s, &h.model, a, quick_level_reasons(&h.model, a));
+                            let reference = layout(stock);
+                            let actual = layout(availability);
+                            geometries = Some((
+                                actual.notes.is_empty(),
+                                [3, 4, 5, 6, 7].map(|i| actual.rows[i].map(|row| row.rect)),
+                                [3, 4, 5, 6, 7].map(|i| reference.rows[i].map(|row| row.rect)),
+                                [3, 4].map(|i| actual.rows[i].is_some_and(|row| row.enabled)),
+                            ));
+                            focus.begin(ui, None, true);
+                            end = Some(draw_quick_settings_sections_with_availability(ui, &mut focus, None, 0,
+                                pane, pane, pane.top(), s, active, false, Place::Page, &h.model, availability));
+                        });
+                        h.textures.finish(&mut out);
+                        let (notes_empty, rows, stock_rows, writable) = geometries.unwrap();
+                        assert!(notes_empty);
+                        assert_eq!(rows, stock_rows);
+                        assert_eq!(writable, [!guarded; 2]);
+                        assert_eq!(end.unwrap().1, None);
+                        assert_eq!(focus.exists(help), guarded && active);
+                        assert_eq!(focus.exists(wifi), !guarded && active);
+                        let descriptions: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.text().contains(reason) => Some((shape, text)),
+                            _ => None,
+                        }).collect();
+                        assert_eq!(descriptions.len(), usize::from(expected));
+                        if let Some((shape, text)) = descriptions.first() {
+                            assert_eq!(text.galley.text(), format!("{}: {reason}", t!("Wi-Fi")));
+                            assert!(!text.galley.elided);
+                            let ink = Rect::from_min_size(text.pos, text.galley.size());
+                            assert!(shape.clip_rect.expand(1.0).contains_rect(ink));
+                            assert!(pane.contains_rect(shape.clip_rect));
+                            if width == 165.0 { assert!(text.galley.rows.len() > 1); }
+                        }
+                    }
+                }
             });
-            h.textures.finish(&mut out);
         }
-        h.focus.current = Some(row_id("system-wifi"));
-        assert_eq!(h.frame(0.0, None, true, false).2, None);
-        assert!(!h.focus.exists(row_id("system-wifi")));
     }
 
     #[test]
@@ -3764,8 +3865,8 @@ mod tests {
                     let bt=row_id("system-bluetooth");
                     let view=h.viewport;
                     let span=panel_paint::qam_content_span(view,scale);
-                    let mut on_rows=[None;11];
-                    let mut off_rows=[None;11];
+                    let mut on_rows=[None;12];
+                    let mut off_rows=[None;12];
                     let mut out=h.ctx.run_ui(egui::RawInput::default(),|ui| {
                         let on=QuickRowsLayout::measured(ui.painter(),view,span,view.top(),scale,&h.model,
                             h.availability,quick_level_reasons(&h.model,h.availability));
@@ -3893,12 +3994,13 @@ mod tests {
                         assert!((r.rect.height() - panel_paint::QUICK_BT_NAV_ROW_HEIGHT_CSS * scale).abs() < 0.01);
                         assert_eq!(r.rect.width(), pane.width());
                     }
-                    assert_eq!(on.notes.len(), 1);
-                    let (note, galley) = &on.notes[0];
-                    assert_eq!(galley.text(), format!("{} / {}: {}", t!("Airplane mode"), t!("Wi-Fi"), t!("SSH safety guard")));
-                    assert!(!galley.elided && galley.size().x <= note.width() + 1.0);
-                    assert!(note.top() >= on.rows[4].unwrap().rect.bottom());
-                    assert!(note.bottom() <= on.rows[5].unwrap().rect.top());
+                    assert!(on.notes.is_empty() && off.notes.is_empty());
+                    assert_eq!(on.ssh_help, [true, true]);
+                    for index in [5, 6, 7] {
+                        assert_eq!(off.rows[index].unwrap().rect, stock.rows[index].unwrap().rect);
+                    }
+                    assert_eq!(off.end, stock.end);
+                    assert_eq!(on.neighbor(add.id(), Dir::Up, viewport).unwrap().id, row_id("system-bluetooth"));
                     assert!(!on.rows[3].unwrap().enabled && !on.rows[4].unwrap().enabled);
                     assert_eq!(on.neighbor(add.id(), Dir::Down, viewport).unwrap().id, options.id());
                     assert_eq!(on.neighbor(options.id(), Dir::Down, viewport).unwrap().id, night);
@@ -3970,17 +4072,19 @@ mod tests {
             measured.unwrap()
         };
         let guarded = measure(h.availability);
-        assert_eq!(guarded.notes.len(), 2);
-        for (index, (rect, galley)) in guarded.notes.iter().enumerate() {
-            assert!(rect.top() >= guarded.rows[index + 3].unwrap().rect.bottom());
-            assert!(rect.bottom() <= guarded.rows[index + 4].unwrap().rect.top());
-            assert!(!galley.elided && galley.size().x <= rect.width() + 1.0);
-        }
+        assert_eq!(guarded.ssh_help, [true, false]);
+        assert_eq!(guarded.notes.len(), 1);
+        let (rect, galley) = &guarded.notes[0];
+        assert_eq!(galley.text(), format!("{}: {}", t!("Wi-Fi"), t!("Airplane mode")));
+        assert!(rect.top() >= guarded.rows[4].unwrap().rect.bottom());
+        assert!(rect.bottom() <= guarded.rows[5].unwrap().rect.top());
+        assert!(!galley.elided && galley.size().x <= rect.width() + 1.0);
         let night = row_id("night-mode");
         let auto = row_id("auto-scale-ui");
         let wifi = row_id("system-wifi");
-        assert_eq!(guarded.neighbor(row_id("system-bluetooth"), Dir::Up, pane).unwrap().id,
-            row_id("microphone"));
+        let help = radio_ssh_help_id(row_id("system-airplane"));
+        assert_eq!(guarded.neighbor(row_id("system-bluetooth"), Dir::Up, pane).unwrap().id, help);
+        assert_eq!(guarded.neighbor(help, Dir::Up, pane).unwrap().id, row_id("microphone"));
         let y_for = |row: Rect| (row.top() - pane.top()) / s - 15.0;
         let radio_scroll = y_for(guarded.rows[4].unwrap().rect);
         h.focus.current = Some(wifi);
