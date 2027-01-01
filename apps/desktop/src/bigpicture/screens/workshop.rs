@@ -1402,6 +1402,36 @@ fn catalog_empty_message(
     }
 }
 
+fn finish_subscribed_catalog_result(
+    receipt: &mut CatalogReceipt,
+    page: &mut u32,
+    has_search: bool,
+    shown_items: &[WorkshopEntry],
+    incoming: &[WorkshopEntry],
+    request_id: u64,
+) -> bool {
+    // Every nonblank search page is sliced from a fresh, complete scan.
+    // A changed source order can move a matching ID across the boundary
+    // between two individually valid scans. Do not certify it on both pages.
+    // Account, app, language and committed term changes reset this receipt.
+    let Some(shown) = receipt.shown_page().filter(|shown| {
+        has_search && shown.abs_diff((*page).max(1)) == 1
+    }) else {
+        return receipt.finish(request_id, true);
+    };
+    if !incoming.iter().any(|row| shown_items.iter().any(|old| old.id == row.id)) {
+        return receipt.finish(request_id, true);
+    }
+
+    // A stale reply cannot fail or rewrite the current cursor. For the
+    // matched overlap, keep the last accepted page and let Refresh re-read
+    // that page in current source order before the user pages again.
+    if receipt.finish(request_id, false) {
+        *page = shown;
+    }
+    false
+}
+
 fn step_catalog_page(
     bp: &mut BigPicture,
     app: AppId,
@@ -2423,7 +2453,10 @@ impl History {
                             .filter(|row| row.id != 0 && seen.insert(row.id) && !self.blocked.contains_key(&(self.catalog_app, row.id)))
                             .cloned().collect();
                     }
-                } else if self.sub_receipt.finish(*request_id, true) {
+                } else if finish_subscribed_catalog_result(
+                    &mut self.sub_receipt, &mut self.sub_page, !self.submitted_search.is_empty(),
+                    &self.sub_items, items, *request_id,
+                ) {
                     let pages = catalog_page_count(*total);
                     self.sub_resume_page = self.sub_receipt.shown_page().map(|page| page.min(pages));
                     if self.sub_receipt.shown_page().is_some_and(|page| page > pages) {
@@ -8985,6 +9018,73 @@ mod tests {
         assert!(h.browse_items.is_empty());
         assert!(h.sub_items.is_empty());
         assert!(h.submitted_search.is_empty());
+    }
+
+    #[test]
+    fn m43h_workshop_retry_rebases_a_repeated_id_without_deduping_same_titles() {
+        let mut h = History::default();
+        h.bind(41);
+        h.set_language("english");
+        h.reset_catalog_for_app(620);
+        h.active_tab = WorkshopTab::Subscribed;
+        h.search_text = "portal".into();
+        h.apply_catalog_search(CatalogSearchAction::Submit);
+        let items = |ids: &[u64]| ids.iter().map(|&id| WorkshopEntry {
+            id, title: "Portal".into(), ..Default::default()
+        }).collect::<Vec<_>>();
+        let reply = |request_id, ids: &[u64]| Event::WorkshopResults {
+            request_id, total: 31, items: items(ids),
+        };
+
+        let first = search_test_request(&mut h, WorkshopTab::Subscribed, true, false, 1, "portal");
+        let first_ids = (1..=30).collect::<Vec<_>>();
+        h.event(&reply(first, &first_ids));
+        assert_eq!(h.sub_receipt.shown_page(), Some(1));
+
+        h.sub_page = 2;
+        let failed = search_test_request(&mut h, WorkshopTab::Subscribed, true, true, 2, "portal");
+        h.event(&Event::WorkshopQueryFailed { request_id: failed, error: "offline".into() });
+        let retry = search_test_request(&mut h, WorkshopTab::Subscribed, true, true, 2, "portal");
+        h.event(&reply(failed, &[30]));
+        h.event(&Event::WorkshopQueryFailed { request_id: failed, error: "late".into() });
+        assert!(h.sub_receipt.loading());
+        assert_eq!(h.sub_page, 2);
+
+        // A second independently valid scan can move id 30 to the next
+        // page. The received page is not authoritative alongside the first.
+        h.event(&reply(retry, &[30]));
+        assert!(h.sub_receipt.failed());
+        assert_eq!(h.sub_page, 1);
+        assert_eq!(h.sub_receipt.shown_page(), Some(1));
+        assert_eq!(h.sub_revision, first);
+        assert_eq!(h.sub_items.iter().map(|item| item.id).collect::<Vec<_>>(), first_ids);
+        assert_eq!(h.sub_total, 31);
+
+        let refresh = search_test_request(&mut h, WorkshopTab::Subscribed, true, true, 1, "portal");
+        let new_first = (1..=29).chain([31]).collect::<Vec<_>>();
+        h.event(&reply(refresh, &new_first));
+        assert_eq!(h.sub_items.iter().map(|item| item.id).collect::<Vec<_>>(), new_first);
+        h.sub_page = 2;
+        let next = search_test_request(&mut h, WorkshopTab::Subscribed, true, true, 2, "portal");
+        h.event(&reply(next, &[30]));
+        assert_eq!(h.sub_receipt.shown_page(), Some(2));
+        assert_eq!(h.sub_items.iter().map(|item| item.id).collect::<Vec<_>>(), [30]);
+
+        let superseded = search_test_request(&mut h, WorkshopTab::Subscribed, true, true, 2, "portal");
+        h.active_tab = WorkshopTab::Browse;
+        h.apply_catalog_search(CatalogSearchAction::Clear);
+        let browse = search_test_request(&mut h, WorkshopTab::Browse, true, false, 1, "");
+        h.active_tab = WorkshopTab::Subscribed;
+        let blank = search_test_request(&mut h, WorkshopTab::Subscribed, true, false, 1, "");
+        h.event(&Event::WorkshopQueryFailed { request_id: superseded, error: "old search".into() });
+        h.event(&reply(superseded, &[30]));
+        assert!(h.sub_receipt.loading());
+        assert!(h.browse_receipt.loading());
+        h.event(&reply(browse, &[30]));
+        assert_eq!(h.browse_revision, browse);
+        h.event(&reply(blank, &first_ids));
+        assert_eq!(h.sub_receipt.shown_page(), Some(1));
+        assert_eq!(h.sub_revision, blank);
     }
 
     #[test]
