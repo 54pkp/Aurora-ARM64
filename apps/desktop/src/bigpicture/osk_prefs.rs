@@ -601,17 +601,10 @@ impl OskPreferences {
     }
 
     /// Require the exact saved object, not a fallback projection.
+    #[cfg(test)]
     fn confirms_exact_readback(&self, raw: &str) -> bool {
         let Ok(expected) = serde_json::to_value(self.clone().sanitized()) else { return false; };
         serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|actual| actual == expected)
-    }
-
-    pub(super) fn save_confirmed_to_path(&self, path: &Path) -> io::Result<()> {
-        let _write = OSK_PREF_WRITE.lock().map_err(|_| io::ErrorKind::Other)?;
-        self.save_unlocked(path)?;
-        let raw = Self::read_layout_raw(path)?.ok_or(io::ErrorKind::NotFound)?;
-        if !self.confirms_exact_readback(&raw) { return Err(io::ErrorKind::InvalidData.into()); }
-        Ok(())
     }
 
     // Unlike load_or_default, a missing, malformed or replaced record never
@@ -649,9 +642,12 @@ impl OskPreferences {
                 || !languages.as_array().is_some_and(|entries| entries.iter().all(|v| v.is_string()))
             { return Err(invalid()); }
         }
-        if object.get("current_layout").is_some_and(|v| !v.is_null() && prefs.current_layout.is_none())
-            || prefs.current_layout.is_some_and(|v| !prefs.enabled_languages.contains(&v))
-        { return Err(invalid()); }
+        if object.get("current_layout").is_some_and(|v| !v.is_null() && prefs.current_layout.is_none()) {
+            return Err(invalid());
+        }
+        // A known saved layout can outlive its membership in a valid list.
+        // Use the same deterministic fallback as the runtime, without changing
+        // the raw record on read or letting unrelated writes rewrite that pair.
         Ok((record, prefs.sanitized()))
     }
 
@@ -733,18 +729,23 @@ impl OskPreferences {
         if next.enabled_languages.is_empty() || expected.sanitized()!=*next || next==before {
             return Err(invalid());
         }
-        let mut value=match raw {
-            Some(raw)=>{
-                if Self::try_from_json(raw).map_err(|_|invalid())?!=*before {return Err(stale());}
-                serde_json::from_str::<serde_json::Value>(raw).map_err(|_|invalid())?
+        let mut record = match raw {
+            Some(raw) => {
+                let (record, observed) = Self::current_layout_record(raw)?;
+                if &observed != before { return Err(stale()); }
+                record
             }
-            None if *before==Self::default()=>serde_json::json!({}),
-            None=>return Err(stale()),
+            None if before == &Self::default() => serde_json::json!({}),
+            None => return Err(stale()),
         };
-        let object=value.as_object_mut().ok_or_else(invalid)?;
-        object.insert("enabled_languages".into(),serde_json::to_value(&next.enabled_languages).map_err(|_|invalid())?);
-        object.insert("current_layout".into(),serde_json::to_value(next.current_layout).map_err(|_|invalid())?);
-        Ok(value)
+        if before.enabled_languages != next.enabled_languages {
+            record["enabled_languages"] = serde_json::to_value(&next.enabled_languages).map_err(|_| invalid())?;
+        }
+        // Commit the final current choice alongside the checklist. Even if
+        // its projected value is unchanged, membership edits can re-enable
+        // a stale raw selection that would otherwise become current again.
+        record["current_layout"] = serde_json::to_value(next.current_layout).map_err(|_| invalid())?;
+        Ok(record)
     }
 
     pub(super) fn save_layout_set_confirmed(before:&Self,next:&Self)->io::Result<()> {
@@ -757,25 +758,51 @@ impl OskPreferences {
         }
     }
 
-    fn save_layout_set_confirmed_at(path:&Path,before:&Self,next:&Self)->io::Result<()> {
-        let _write=OSK_PREF_WRITE.lock().map_err(|_|io::ErrorKind::Other)?;
-        let raw=Self::read_layout_raw(path)?;
-        let value=Self::layout_set_delta(raw.as_deref(),before,next)?;
-        let json=serde_json::to_string_pretty(&value).map_err(|_|io::ErrorKind::InvalidData)?;
-        if Self::read_layout_raw(path)?!=raw {return Err(io::ErrorKind::WouldBlock.into());}
-        match std::fs::symlink_metadata(path.with_extension("json.tmp")) {
-            Ok(meta) if !meta.file_type().is_file()=>return Err(io::ErrorKind::InvalidData.into()),
-            Err(error) if error.kind()!=io::ErrorKind::NotFound=>return Err(error),
-            _=>{}
-        }
-        Self::write_json_unlocked(path,&json)?;
-        let saved=Self::read_layout_raw(path)?.ok_or(io::ErrorKind::NotFound)?;
-        if serde_json::from_str::<serde_json::Value>(&saved).ok().as_ref()!=Some(&value)
-            || Self::try_from_json(&saved).ok().as_ref()!=Some(next)
-        {return Err(io::ErrorKind::InvalidData.into());}
-        Ok(())
+    fn save_layout_set_confirmed_at(path: &Path, before: &Self, next: &Self) -> io::Result<()> {
+        Self::save_reviewed_delta_at(path, before, next, Self::layout_set_delta)
     }
 
+    // The legacy boolean mirrors the explicit strength for older readers.
+    // Neither member grants ownership of layouts or any other preference.
+    fn haptic_strength_delta(raw: Option<&str>, before: &Self, next: &Self) -> io::Result<serde_json::Value> {
+        let strength = next.key_haptic_strength.ok_or(io::ErrorKind::InvalidInput)?;
+        let mut expected = before.clone();
+        if !expected.set_haptic_strength(strength) || &expected != next || next.clone().sanitized() != *next {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut record = match raw {
+            Some(raw) => {
+                let (record, observed) = Self::current_layout_record(raw)?;
+                if &observed != before { return Err(io::ErrorKind::WouldBlock.into()); }
+                // None can also mean a future explicit setting this build cannot edit.
+                if observed.key_haptic_strength.is_none()
+                    && record.get("key_haptic_strength").is_some_and(|v| !v.is_null())
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                record
+            }
+            None if before == &Self::default() => serde_json::json!({}),
+            None => return Err(io::ErrorKind::WouldBlock.into()),
+        };
+        record["key_haptic_strength"] = serde_json::to_value(strength).map_err(|_| io::ErrorKind::InvalidData)?;
+        record["key_hover_haptics"] = serde_json::Value::from(next.key_hover_haptics);
+        Ok(record)
+    }
+
+    pub(super) fn save_haptic_strength_confirmed(before: &Self, next: &Self) -> io::Result<()> {
+        #[cfg(test)]
+        { let _ = (before, next); Err(io::ErrorKind::PermissionDenied.into()) }
+        #[cfg(not(test))]
+        {
+            let path = Self::default_store_path().ok_or(io::ErrorKind::NotFound)?;
+            Self::save_haptic_strength_confirmed_at(&path, before, next)
+        }
+    }
+
+    pub(super) fn save_haptic_strength_confirmed_at(path: &Path, before: &Self, next: &Self) -> io::Result<()> {
+        Self::save_reviewed_delta_at(path, before, next, Self::haptic_strength_delta)
+    }
 
     // A native keyboard rail changes exactly one reviewed numeric preference.
     // Keep other JSON members (including future unknown members) and the same
@@ -816,7 +843,7 @@ impl OskPreferences {
         }
     }
 
-    fn save_keyboard_rail_confirmed_at(path:&Path,before:&Self,next:&Self)->io::Result<()> {
+    pub(super) fn save_keyboard_rail_confirmed_at(path:&Path,before:&Self,next:&Self)->io::Result<()> {
         Self::save_reviewed_delta_at(path, before, next, Self::keyboard_rail_delta)
     }
 
@@ -957,11 +984,6 @@ impl OskPreferences {
     fn confirms_reviewed_readback(raw: &str, record: &serde_json::Value, next: &Self) -> bool {
         serde_json::from_str::<serde_json::Value>(raw).ok().as_ref() == Some(record)
             && Self::try_from_json(raw).ok().as_ref() == Some(next)
-    }
-
-    pub(super) fn save_confirmed(&self) -> io::Result<()> {
-        let path = Self::default_store_path().ok_or(io::ErrorKind::NotFound)?;
-        self.save_confirmed_to_path(&path)
     }
 
     /// Load OSK preferences from [`Self::default_store_path()`], or return defaults.
@@ -1423,7 +1445,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
         for bytes in [b"{invalid".as_slice(), &[0xff], b"[]", b"{\"enabled_languages\":[]}",
             br#"{"enabled_languages":["future"]}"#,
-            br#"{"enabled_languages":["EnUsQwerty"],"current_layout":"RuRu"}"#] {
+            br#"{"enabled_languages":["EnUsQwerty"],"current_layout":"UnknownFuture"}"#] {
             std::fs::write(&path, bytes).unwrap();
             assert!(OskPreferences::load_for_settings_at(&path).is_err());
             assert!(OskPreferences::save_current_layout_confirmed_at(&path, &before, &next).is_err());
@@ -1437,6 +1459,82 @@ mod tests {
         assert!(OskPreferences::load_for_settings_at(&path).is_err());
         assert!(OskPreferences::save_current_layout_confirmed_at(&path, &before, &next).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), oversized);
+    }
+
+    #[test]
+    fn m43q_disabled_saved_layout_recovers_without_rewriting_unowned_fields() {
+        use OskInputLanguage::{EnUsQwerty as En, FrFrAzerty as Fr, RuRu as Ru};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OSK_PREFS_FILENAME);
+        let raw = r#"{"enabled_languages":["FutureEntry","FrFrAzerty","EnUsQwerty"],"current_layout":"RuRu","future":{"keep":true}}"#;
+        std::fs::write(&path, raw).unwrap();
+        let fallback = OskPreferences::load_for_settings_at(&path).unwrap();
+        assert_eq!(fallback, OskPreferences::load_from_path(&path));
+        assert_eq!(fallback.enabled_languages, [Fr, En]);
+        assert_eq!(fallback.current_layout, Some(Fr));
+        assert_eq!(fallback.settings_current_layout(i18n::Lang::English, Some(Ru)), Some(Fr));
+        assert_eq!(fallback.selected_layout_for_field(false), Some(Fr));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw, "a read is not a repair write");
+
+        let mut changed = fallback.clone();
+        changed.set_opacity_pct(83);
+        OskPreferences::save_keyboard_rail_confirmed_at(&path, &fallback, &changed).unwrap();
+        let mut expected: serde_json::Value = serde_json::from_str(raw).unwrap();
+        expected["opacity_pct"] = serde_json::json!(83);
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&disk).unwrap(), expected);
+        assert_eq!(OskPreferences::load_for_settings_at(&path).unwrap(), changed);
+
+        // A newly available old language must not reclaim the current layout.
+        let mut edited = changed.clone();
+        edited.enable_language(Ru);
+        OskPreferences::save_layout_set_confirmed_at(&path, &changed, &edited).unwrap();
+        let reopened = OskPreferences::load_for_settings_at(&path).unwrap();
+        assert_eq!(reopened.enabled_languages, [Fr, En, Ru]);
+        assert_eq!(reopened.current_layout, Some(Fr));
+        assert_eq!(OskPreferences::load_from_path(&path), reopened);
+        let selected = OskPreferences::save_globe_layout_confirmed_at(&path, &reopened, En).unwrap();
+        assert_eq!(selected.current_layout, Some(En));
+        assert_eq!(OskPreferences::load_for_settings_at(&path).unwrap(), selected);
+        assert_eq!(OskPreferences::load_from_path(&path), selected);
+    }
+
+    #[test]
+    fn m43q_haptic_update_preserves_newer_layouts_and_legacy_projection() {
+        use OskInputLanguage::{EnUsQwerty as En, FrFrAzerty as Fr, RuRu as Ru};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OSK_PREFS_FILENAME);
+        let raw = r#"{"enabled_languages":["FrFrAzerty","FutureEntry","EnUsQwerty"],"current_layout":"RuRu","key_hover_haptics":true,"future":{"keep":true}}"#;
+        std::fs::write(&path, raw).unwrap();
+        let before = OskPreferences::load_for_settings_at(&path).unwrap();
+        let mut pending = before.clone();
+        assert!(pending.set_haptic_strength(HapticUiStrength::Off));
+
+        let mut external: serde_json::Value = serde_json::from_str(raw).unwrap();
+        external["enabled_languages"] = serde_json::json!(["RuRu", "FutureEntry", "EnUsQwerty", "FrFrAzerty"]);
+        let disk = external.to_string();
+        std::fs::write(&path, &disk).unwrap();
+        assert_eq!(OskPreferences::save_haptic_strength_confirmed_at(&path, &before, &pending)
+            .unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), disk);
+        let current = OskPreferences::load_for_settings_at(&path).unwrap();
+        assert_eq!(current.enabled_languages, [Ru, En, Fr]);
+        assert_eq!(current.current_layout, Some(Ru));
+        let mut retry = current.clone();
+        assert!(retry.set_haptic_strength(HapticUiStrength::Off));
+        let mut forged = retry.clone();
+        assert!(forged.select_layout(En));
+        assert!(OskPreferences::save_haptic_strength_confirmed_at(&path, &current, &forged).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), disk);
+
+        OskPreferences::save_haptic_strength_confirmed_at(&path, &current, &retry).unwrap();
+        external["key_haptic_strength"] = serde_json::json!("off");
+        external["key_hover_haptics"] = serde_json::json!(false);
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&disk).unwrap(), external);
+        let reopened = OskPreferences::load_for_settings_at(&path).unwrap();
+        assert_eq!(reopened, retry);
+        assert_eq!(reopened.haptic_strength(), HapticUiStrength::Off);
     }
 
     #[cfg(windows)]
@@ -1733,7 +1831,7 @@ fn w52_nordic_layout_opt_in_exact_isolated_readback_and_globe_preserve_legacy() 
     assert!(next.select_layout(DaDkQwerty));
     OskPreferences::save_layout_set_confirmed_at(&path, &before, &next).unwrap();
     // This writer is a narrow exact JSON delta, not the full canonical
-    // save_confirmed_to_path serializer. Compute the expected object from
+    // preferences serializer. Compute the expected object from
     // the original legacy bytes independently of the production delta.
     let mut expected: serde_json::Value = serde_json::from_str(raw).unwrap();
     expected["enabled_languages"] = serde_json::to_value(&next.enabled_languages).unwrap();

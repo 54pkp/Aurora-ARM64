@@ -360,6 +360,7 @@ fn report_osk_save(result: std::io::Result<()>, emit: impl FnOnce(Action)) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn persist_osk_prefs_or_toast(prefs: &OskPreferences, emit: impl FnOnce(Action)) {
     report_osk_save(prefs.save_to_disk(), emit);
 }
@@ -3273,7 +3274,10 @@ fn publish_native_keyboard_choice(
         Err(error) => {
             // Retain the displayed/context snapshots on rejection, but do not
             // leave Settings permanently stuck comparing against a stale row.
-            if matches!(choice, NativeKeyboardChoice::Current(_) | NativeKeyboardChoice::OverlayPosition(_)) {
+            if matches!(choice, NativeKeyboardChoice::Current(_) | NativeKeyboardChoice::OverlayPosition(_))
+                || (matches!(choice, NativeKeyboardChoice::HapticStrength(_))
+                    && error.kind() == std::io::ErrorKind::WouldBlock)
+            {
                 settings.osk_prefs_loaded = false;
             }
             return Err(error);
@@ -3302,7 +3306,7 @@ fn apply_native_keyboard_choice(
     let result = publish_native_keyboard_choice(&mut bp.settings, ctx, before, choice, |next| match choice {
         NativeKeyboardChoice::Current(_) => OskPreferences::save_current_layout_confirmed(before, next),
         NativeKeyboardChoice::OverlayPosition(_) => OskPreferences::save_position_confirmed(before, next, OskPositionSurface::GameOverlay),
-        NativeKeyboardChoice::HapticStrength(_) => next.save_confirmed(),
+        NativeKeyboardChoice::HapticStrength(_) => OskPreferences::save_haptic_strength_confirmed(before, next),
     });
     if result.is_err() {
         f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into()));
@@ -3392,11 +3396,40 @@ fn commit_keyboard_rail(
     Ok(true)
 }
 
+// The legacy rail still applies an edit in-session if an ordinary write
+// fails. A conflict or unverified record is different: the old snapshot may
+// have stale layouts, so keep it unchanged and ask the owner to reload it.
+fn legacy_rail_requires_reload(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::InvalidData)
+}
+
+fn commit_legacy_keyboard_rail(
+    prefs: &mut OskPreferences,
+    kind: dropdowns::keyboard_rails::Kind,
+    delta: i32,
+    save: impl FnOnce(&OskPreferences, &OskPreferences) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    use dropdowns::keyboard_rails::Kind::*;
+    let current = rail_value(prefs, kind);
+    let value = match kind {
+        Scale => step_osk_scale_pct(current, delta),
+        Opacity => step_osk_opacity_pct(current, delta),
+        Sensitivity => step_osk_trackpad_sensitivity_pct(current, delta),
+    };
+    if current == value { return Ok(false); }
+    let mut next = prefs.clone();
+    set_rail_value(&mut next, kind, value);
+    let result = save(prefs, &next);
+    if !result.as_ref().is_err_and(legacy_rail_requires_reload) {
+        *prefs = next;
+    }
+    result.map(|()| true)
+}
+
  #[allow(clippy::too_many_arguments)]
 fn keyboard_rail_row(bp:&BigPicture,f:&Frame,ctx:&egui::Context,prefs:&OskPreferences,
     visit:osk_position_dropdown::KeyboardPrefsVisit,kind:dropdowns::keyboard_rails::Kind,label:&str,note:&str,
 )->Row {
-    use dropdowns::keyboard_rails::Kind::*;
     let current=rail_value(prefs,kind);
     let fraction=kind.fraction(current);
     let native=bp.is_steam_skin() && !bp.in_game();
@@ -3405,12 +3438,20 @@ fn keyboard_rail_row(bp:&BigPicture,f:&Frame,ctx:&egui::Context,prefs:&OskPrefer
         return slider_choice(kind.key(),label,note,format!("{current}%"),
             kind.target(current,ChoiceChange::Step(-1)).is_none(),kind.target(current,ChoiceChange::Step(1)).is_none(),
             fraction.unwrap_or(0.0),step_act(move |bp,f,ctx,delta|{
-                let current=rail_value(&bp.settings.osk_prefs,kind);
-                let next=match kind {Scale=>step_osk_scale_pct(current,delta),Opacity=>step_osk_opacity_pct(current,delta),
-                    Sensitivity=>step_osk_trackpad_sensitivity_pct(current,delta)};
-                set_rail_value(&mut bp.settings.osk_prefs,kind,next);
-                persist_osk_prefs_or_toast(&bp.settings.osk_prefs,|a|f.actions.push(a));
-                publish_osk_prefs(ctx,&bp.settings.osk_prefs);
+                match commit_legacy_keyboard_rail(
+                    &mut bp.settings.osk_prefs, kind, delta, OskPreferences::save_keyboard_rail_confirmed,
+                ) {
+                    Ok(true) => publish_osk_prefs(ctx, &bp.settings.osk_prefs),
+                    Ok(false) => {}
+                    Err(error) if legacy_rail_requires_reload(&error) => {
+                        bp.settings.osk_prefs_loaded = false;
+                        f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into()));
+                    }
+                    Err(error) => {
+                        report_osk_save(Err(error), |action| f.actions.push(action));
+                        publish_osk_prefs(ctx, &bp.settings.osk_prefs);
+                    }
+                }
             }));
     }
     let before=prefs.clone();
@@ -3983,6 +4024,80 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
     out
 }
 
+#[test]
+fn m43q_legacy_rail_stale_layout_requires_reload_but_io_failure_still_applies_in_session() {
+    use dropdowns::keyboard_rails::Kind::Scale;
+    use std::io::ErrorKind;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-keyboard.json");
+    std::fs::write(&path, r#"{"scale_pct":100,"current_layout":"EnUsQwerty"}"#).unwrap();
+    let mut displayed = OskPreferences::load_for_settings_at(&path).unwrap();
+    let before = displayed.clone();
+    let external = r#"{"scale_pct":100,"enabled_languages":["RuRu","FrFrAzerty","FutureEntry"],"current_layout":"RuRu","future":1}"#;
+    std::fs::write(&path, external).unwrap();
+    let mut save = |old: &OskPreferences, new: &OskPreferences|
+        OskPreferences::save_keyboard_rail_confirmed_at(&path, old, new);
+    let denied = commit_legacy_keyboard_rail(&mut displayed, Scale, 1, &mut save).unwrap_err();
+    assert_eq!(denied.kind(), ErrorKind::WouldBlock);
+    assert!(legacy_rail_requires_reload(&denied));
+    assert_eq!(displayed, before);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+
+    displayed = OskPreferences::load_for_settings_at(&path).unwrap();
+    assert!(commit_legacy_keyboard_rail(&mut displayed, Scale, 1, &mut save).unwrap());
+    let mut expected: serde_json::Value = serde_json::from_str(external).unwrap();
+    expected["scale_pct"] = serde_json::json!(105);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&saved).unwrap(), expected);
+    assert_eq!(OskPreferences::load_for_settings_at(&path).unwrap(), displayed);
+    let denied = commit_legacy_keyboard_rail(&mut displayed, Scale, 1, |_, _| Err(ErrorKind::PermissionDenied.into()))
+        .unwrap_err();
+    assert!(!legacy_rail_requires_reload(&denied));
+    assert_eq!(displayed.scale_pct, 110);
+    assert_eq!(displayed.current_layout, Some(OskInputLanguage::RuRu));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+}
+
+#[cfg(test)]
+#[test]
+fn m43q_native_haptics_stale_layout_is_not_published_and_fresh_choice_preserves_disk_pair() {
+    use std::io::ErrorKind;
+    let ctx = egui::Context::default();
+    let mut settings = SettingsState::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native-keyboard.json");
+    std::fs::write(&path, r#"{"current_layout":"EnUsQwerty"}"#).unwrap();
+    let before = OskPreferences::load_for_settings_at(&path).unwrap();
+    settings.osk_prefs_loaded = true;
+    settings.osk_prefs = before.clone();
+    publish_osk_prefs(&ctx, &before);
+    let external = r#"{"enabled_languages":["RuRu","FrFrAzerty","FutureEntry"],"current_layout":"EnUsQwerty","future":1}"#;
+    std::fs::write(&path, external).unwrap();
+    let choice = NativeKeyboardChoice::HapticStrength(HapticUiStrength::Low);
+    let denied = publish_native_keyboard_choice(&mut settings, &ctx, &before, choice,
+        |next| OskPreferences::save_haptic_strength_confirmed_at(&path, &before, next)).unwrap_err();
+    assert_eq!(denied.kind(), ErrorKind::WouldBlock);
+    assert!(!settings.osk_prefs_loaded);
+    assert_eq!(settings.osk_prefs, before);
+    assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(before));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+
+    let reread = OskPreferences::load_for_settings_at(&path).unwrap();
+    assert_eq!(reread.current_layout, Some(OskInputLanguage::RuRu));
+    settings.osk_prefs_loaded = true;
+    settings.osk_prefs = reread.clone();
+    publish_native_keyboard_choice(&mut settings, &ctx, &reread, choice,
+        |next| OskPreferences::save_haptic_strength_confirmed_at(&path, &reread, next)).unwrap();
+    assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),
+        Some(settings.osk_prefs.clone()));
+    assert_eq!(OskPreferences::load_from_path(&path), settings.osk_prefs);
+    let mut expected: serde_json::Value = serde_json::from_str(external).unwrap();
+    expected["key_haptic_strength"] = serde_json::json!("low");
+    expected["key_hover_haptics"] = serde_json::json!(true);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), expected);
+}
+
+#[cfg(test)]
 #[test]
 fn w52_keyboard_rails_commit_only_one_confirmed_field_and_explain_automatic_layout() {
     use dropdowns::keyboard_rails::Kind::*;
