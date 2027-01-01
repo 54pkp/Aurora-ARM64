@@ -1066,14 +1066,102 @@ fn apply_hdr_preview(bp: &mut BigPicture, painted: HdrDraft, action: HdrAction) 
     }
     let Some(next) = painted.next(action) else { return false; };
     bp.settings.hdr_preview_draft = Some(next);
-    if matches!(action, HdrAction::Toggle) { focus_night_action(bp, HDR_DISCLOSURE); }
+    match action {
+        HdrAction::Toggle => focus_night_action(bp, HDR_DISCLOSURE),
+        HdrAction::Preset(_) => focus_night_action(bp, "disp-hdr-preview-preset"),
+        HdrAction::Reset => focus_night_action(bp, "disp-hdr-preview-reset"),
+        HdrAction::Parameter(..) => {}
+    }
     true
 }
+// Row IDs stay stable for controller focus. A pointer release, however, must
+// belong to the draft that was shown when that contact began, not the new
+// callback rebuilt for an identically positioned arrow after a preset change.
+#[derive(Clone, Copy)]
+struct HdrPointerDraft { source: Option<(HdrDraft, Id, Option<HdrReadback>)>, frame: u64 }
+
+type HdrReadback = (Option<display_ergonomics::ManagedHdrMappingId>, Option<ManagedHdrReceipt>, bool);
+
+fn hdr_contact_readback(ctx: &egui::Context, shown: HdrDraft) -> Option<HdrReadback> {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    { managed_hdr_runtime::gesture_readback(ctx, shown) }
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    { let _ = (ctx, shown); None }
+}
+
+fn hdr_pointer_key(ctx: &egui::Context) -> Id {
+    Id::unique(("display-hdr-preview-contact", ctx.viewport_id()))
+}
+
+fn hdr_input_admitted(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+    bp.settings.display_color_readout_parent.is_none() && listed_dropdown_root(bp)
+        && !settings_dropdown_open(bp) && !settings_dropdown_closed_this_frame(bp, ctx)
+        && ctx.current_pass_index() == 0 && display_inputs_admitted(f.app.demo, f.app.exiting,
+            ctx.will_discard(), crate::bigpicture::handoff::focused(ctx))
+}
+
+fn observe_hdr_contact(ctx: &egui::Context, shown: HdrDraft, admitted: bool, scale: f32) {
+    let key = hdr_pointer_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let (press, held, release, cancel) = ctx.input(|i| (
+        i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(),
+        i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. })),
+    ));
+    if !(press || held || release || cancel) { return; }
+    let surface = Id::unique((scale.to_bits(), ctx.pixels_per_point().to_bits(),
+        crate::bigpicture::steam_ui::settings_paint::settings_text_scale_pct(ctx),
+        i18n::language().code()));
+    let current = Some((shown, surface, hdr_contact_readback(ctx, shown)));
+    ctx.data_mut(|d| {
+        let previous = d.get_temp::<HdrPointerDraft>(key);
+        let fresh = press && previous.is_none_or(|old| old.frame != frame);
+        let continuous = previous.is_some_and(|old| old.source == current
+            && (old.frame == frame || old.frame.checked_add(1) == Some(frame)));
+        // Keep a rejected contact rejected if layout runs again this frame.
+        let source = if admitted && !cancel && (fresh || continuous) { current } else { None };
+        d.insert_temp(key, HdrPointerDraft { source, frame });
+    });
+}
+
+fn hdr_release_belongs_to(ctx: &egui::Context, shown: HdrDraft) -> bool {
+    let (released, cancelled) = ctx.input(|i| (i.pointer.primary_released(),
+        i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }))));
+    if cancelled { return false; }
+    if !released { return true; }
+    let key = hdr_pointer_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let readback = hdr_contact_readback(ctx, shown);
+    ctx.data(|d| d.get_temp::<HdrPointerDraft>(key).is_some_and(|contact|
+        contact.frame == frame && contact.source.is_some_and(|(draft, _, prior)| draft == shown && prior == readback)))
+}
+
+fn hdr_detail_id(id: Id) -> bool {
+    ["disp-hdr-preview-preset", "disp-hdr-preview-ev", "disp-hdr-preview-mid",
+     "disp-hdr-preview-sat", "disp-hdr-preview-shoulder", "disp-hdr-preview-reset",
+     "disp-hdr-mapping-save", "disp-hdr-mapping-restore-stock"].into_iter()
+        .any(|key| id == Id::unique(("bp-set-row", DISPLAY, key)))
+}
+
+// A scope/wake change can collapse the details without going through Back.
+// Repair only their now-hidden destinations, never an unrelated row or modal.
+fn hdr_details_hidden(bp: &mut BigPicture) {
+    if bp.settings.pending_step.is_some_and(|(id, _)| hdr_detail_id(id)) {
+        bp.settings.pending_step = None;
+    }
+    if bp.focus.current.or(bp.settings.last_focus).is_some_and(hdr_detail_id)
+        && bp.settings.display_color_readout_parent.is_none()
+        && listed_dropdown_root(bp) && !settings_dropdown_open(bp)
+    {
+        focus_night_action(bp, HDR_DISCLOSURE);
+    } else if bp.settings.last_focus.is_some_and(hdr_detail_id) {
+        bp.settings.last_focus = Some(Id::unique(("bp-set-row", DISPLAY, HDR_DISCLOSURE)));
+        bp.settings.last_row_index = None;
+    }
+}
+
 fn hdr_change(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, painted: HdrDraft, action: HdrAction) {
     if Some(painted.visit) != scope(bp, f, ctx) || current_wake_epoch() != painted.wake
-        || !listed_dropdown_root(bp) || settings_dropdown_open(bp)
-        || settings_dropdown_closed_this_frame(bp, ctx) || ctx.current_pass_index() != 0
-        || !display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx))
+        || !hdr_input_admitted(bp, f, ctx) || !hdr_release_belongs_to(ctx, painted)
         || hdr_draft(&mut bp.settings, painted.visit, painted.wake) != painted { return; }
     if apply_hdr_preview(bp, painted, action) { ctx.request_repaint(); }
 }
@@ -1091,7 +1179,9 @@ fn hdr_bar(label: &str, note: &str, tuning: hdr_math::Tuning) -> Row {
 pub(super) fn add_hdr_preview(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) {
     let Some(visit) = scope(bp, f, ctx) else { return; };
     let wake = current_wake_epoch();
+    let was_open = bp.settings.hdr_preview_draft.is_some_and(|d| d.open);
     let shown = hdr_draft(&mut bp.settings, visit, wake);
+    if was_open && !shown.open { hdr_details_hidden(bp); }
     let controls_enabled = !f.app.demo && !f.app.exiting && shown.generation != u64::MAX;
     let start = rows.len();
     hdr_rows(rows, shown, controls_enabled);
@@ -1099,6 +1189,8 @@ pub(super) fn add_hdr_preview(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &Fram
     managed_hdr_runtime::decorate_rows(rows, start, bp, f, ctx, visit, wake, shown, controls_enabled);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let _ = start;
+    observe_hdr_contact(ctx, shown, controls_enabled && bp.settings.hdr_preview_draft == Some(shown)
+        && hdr_input_admitted(bp, f, ctx), f.s);
 }
 
 /// Output capability gate for Phase-1 managed native G22 HDR mapping.
@@ -1695,6 +1787,12 @@ mod managed_hdr_runtime {
         })
     }
 
+    pub(super) fn gesture_readback(ctx: &egui::Context, shown: HdrDraft) -> Option<HdrReadback> {
+        let slot = view(ctx, slot_id(ctx), shown.visit, shown.wake, shown.generation, Instant::now())?;
+        // Poll jobs and timestamps alone must not cancel a valid drag.
+        Some((slot.reconciler.saved, slot.reconciler.live, slot.scope_readback_ready && !slot.reconciler.saved_error))
+    }
+
     fn take_save(ctx: &egui::Context, id: Id, visit: Visit, wake: u64, generation: u64,
         painted_scope: Option<ManagedHdrScopeTuple>, painted: ManagedHdrMappingId, desired: ManagedHdrMappingId, now: Instant)
         -> Option<(HdrOutputIdentity, Arc<()>)>
@@ -1922,6 +2020,7 @@ mod managed_hdr_runtime {
             old_eligible != eligible || old_scope.zip(observed_scope).is_some_and(|(a,b)| a != b));
         if changed {
             bp.settings.retire_hdr_preview();
+            if shown.open { hdr_details_hidden(bp); }
             ctx.data_mut(|d| d.remove::<Slot>(id));
             let fresh = hdr_draft(&mut bp.settings, visit, wake);
             bp.settings.hdr_preview_output = Some((eligible, observed_scope));
@@ -1945,6 +2044,7 @@ mod managed_hdr_runtime {
             .and_then(|(_,old)| old).zip(slot.observed_scope).is_some_and(|(a,b)|a!=b);
         if latest_changed {
             bp.settings.retire_hdr_preview();
+            if shown.open { hdr_details_hidden(bp); }
             ctx.data_mut(|d| d.remove::<Slot>(id));
             let fresh = hdr_draft(&mut bp.settings, visit, wake);
             bp.settings.hdr_preview_output = Some((eligible, slot.observed_scope));
@@ -1972,16 +2072,7 @@ mod managed_hdr_runtime {
                         || bp.settings.hdr_preview_draft != Some(shown)
                         || bp.settings.hdr_preview_generation != shown.generation
                         || current_wake_epoch() != wake
-                        || !listed_dropdown_root(bp)
-                        || settings_dropdown_open(bp)
-                        || settings_dropdown_closed_this_frame(bp, ctx)
-                        || ctx.current_pass_index() != 0
-                        || !display_inputs_admitted(
-                            f.app.demo,
-                            f.app.exiting,
-                            ctx.will_discard(),
-                            crate::bigpicture::handoff::focused(ctx),
-                        )
+                        || !hdr_input_admitted(bp, f, ctx) || !hdr_release_belongs_to(ctx, shown)
                     {
                         return;
                     }
@@ -1993,6 +2084,7 @@ mod managed_hdr_runtime {
                         // A fresh loss observed at the real action boundary
                         // is also retirement, not only a skipped click.
                         bp.settings.retire_hdr_preview();
+                        hdr_details_hidden(bp);
                         ctx.data_mut(|d| d.remove::<Slot>(id));
                         ctx.request_repaint();
                         return;
@@ -2067,6 +2159,36 @@ mod managed_hdr_runtime {
                     retired=Some((visit,shown.generation,token));
                 });
                 let (old_visit,old_generation,token)=retired.take().unwrap();
+                // A newer independent GET on the *same* output leaves the
+                // editable draft intact, but cannot inherit an earlier touch.
+                let draft = bp.settings.hdr_preview_draft.unwrap();
+                let point = pos2(220.0, 130.0);
+                let button = |pressed| egui::Event::PointerButton { pos: point,
+                    button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+                color_fixture_frame(ctx, &mut textures, app, bp, vec![egui::Event::PointerMoved(point), button(true)],
+                    |bp, ui, f| { add_hdr_preview(&mut Vec::new(), bp, f, ui.ctx()); });
+                color_fixture_frame(ctx, &mut textures, app, bp, vec![], |bp, ui, f| {
+                    let ctx = ui.ctx();
+                    let id = slot_id(ctx);
+                    let mut slot = ctx.data(|d| d.get_temp::<Slot>(id)).unwrap();
+                    let newer = ManagedHdrReceipt { revision: 14, selected: ManagedHdrMappingId::SoftHighlights,
+                        applied: None, confirmed: None, ..receipt(7) };
+                    assert!(!observe_slot_scope(&mut slot, Some(newer)));
+                    slot.reconciler.observe_get(wake, Some(newer));
+                    assert_eq!(slot.reconciler.live, Some(newer));
+                    slot.last_receipt_at = Some(Instant::now());
+                    ctx.data_mut(|d| d.insert_temp(id, slot));
+                    add_hdr_preview(&mut Vec::new(), bp, f, ctx);
+                });
+                color_fixture_frame(ctx, &mut textures, app, bp, vec![button(false)], |bp, ui, f| {
+                    let mut rows = Vec::new();
+                    add_hdr_preview(&mut rows, bp, f, ui.ctx());
+                    let detail = rows.into_iter().find_map(|r| match r {
+                        Row::Choice { key, step, .. } if key == "disp-hdr-preview-ev" => Some(step), _ => None,
+                    }).unwrap();
+                    (detail.run)(bp, f, ui.ctx(), ChoiceChange::Pick(12));
+                    assert_eq!(bp.settings.hdr_preview_draft, Some(draft));
+                });
                 let calls=poll_count.get();
                 color_fixture_frame(ctx,&mut textures,app,bp,vec![], |bp,ui,f| {
                     let ctx=ui.ctx();let visit=scope(bp,f,ctx).unwrap();
@@ -2075,10 +2197,19 @@ mod managed_hdr_runtime {
                     let feedback=if loss==LauncherOutputScope::InternalOnly {RuntimeOutputFeedback{hdr:Some(true),mapping:color_pass::OutputColorMapping::StandardPq,..internal}} else {internal};
                     ctx.data_mut(|d|d.insert_temp(obs,feedback));
                     let shown=hdr_draft(&mut bp.settings,visit,wake);
+                    let detail = Id::unique(("bp-set-row", DISPLAY, "disp-hdr-preview-ev"));
+                    bp.focus.current = Some(detail);
+                    bp.settings.last_focus = Some(detail);
+                    bp.settings.pending_step = Some((detail, 1));
                     let mut rows=vec![];hdr_rows(&mut rows,shown,true);
                     decorate_with(&mut rows,0,bp,f,ctx,visit,wake,shown,true,cap,fake_poll,fake_save.clone());
                     assert!(!applied(&rows) && !save(&rows));
-                    assert!(ctx.data(|d|d.get_temp::<Slot>(slot_id(ctx))).is_none());
+                    let opener = Some(Id::unique(("bp-set-row", DISPLAY, HDR_DISCLOSURE)));
+                    assert_eq!(bp.focus.current, opener);
+                    assert_eq!(bp.settings.last_focus, opener);
+                    assert!(bp.settings.pending_step.is_none());
+                    let retired_slot = slot_id(ctx);
+                    assert!(ctx.data(|d|d.get_temp::<Slot>(retired_slot)).is_none());
                     assert!(!job_current(ctx,slot_id(ctx),old_visit,wake,old_generation,&token));
                     let fresh=bp.settings.hdr_preview_draft.unwrap();
                     assert!(fresh.generation>old_generation && !fresh.open && fresh.steps==HDR_STD);
@@ -2130,6 +2261,10 @@ mod managed_hdr_runtime {
                     decorate_with(&mut rows,0,bp,f,ctx,visit,wake,shown,true,cap,fake_poll,fake_save.clone());
                     assert!(applied(&rows) && save(&rows),"fresh independent GET supplies presentation");
                     assert!(!job_current(ctx,id,old_visit,wake,old_generation,&token));
+                    assert_eq!(bp.settings.hdr_preview_draft, Some(shown), "same-scope GET preserves draft");
+                    let outside = Some(Id::unique(("bp-set-row", DISPLAY, "disp-brightness")));
+                    bp.focus.current = outside;
+                    bp.settings.last_focus = outside;
                     let mut changed_slot=ctx.data(|d|d.get_temp::<Slot>(id)).unwrap();
                     assert!(observe_slot_scope(&mut changed_slot,Some(receipt(99))));
                     changed_slot.reconciler.observe_get(wake,Some(receipt(99)));
@@ -2139,6 +2274,7 @@ mod managed_hdr_runtime {
                     decorate_with(&mut rows,0,bp,f,ctx,visit,wake,shown,true,cap,fake_poll,fake_save.clone());
                     assert!(!applied(&rows) && !save(&rows),"different authenticated receipt scope retires even though route still InternalOnly");
                     assert!(!bp.settings.hdr_preview_draft.unwrap().open);
+                    assert_eq!(bp.focus.current, outside, "background retirement must not steal unrelated focus");
                 });
                 assert_eq!(save_count.get(),0);
             }
@@ -2236,12 +2372,17 @@ fn hdr_rows(rows: &mut Vec<Row>, shown: HdrDraft, controls_enabled: bool) {
             _ => format!("{}%", v*5),
         };
         let note = if index == 3 { t!("Compresses near-gamut highlights; neutral white is unchanged.") } else { "" };
-        rows.push(choice(key, title, note, label, !controls_enabled || v == 0,
+        let row = choice(key, title, note, label, !controls_enabled || v == 0,
             !controls_enabled || v + 1 == count, StepAct { menu: None, run: Box::new(move |bp,f,ctx,change| {
                 if change == ChoiceChange::Step(0) { return; }
                 let next = change.index(count, v);
                 hdr_change(bp, f, ctx, shown, HdrAction::Parameter(index,next));
-            }) }));
+            }) });
+        rows.push(use_wide_slider(row, WideSlider {
+            kind: WideSliderKind::HdrPreview { generation: shown.generation,
+                revision: shown.revision, wake: shown.wake },
+            steps: count, enabled: controls_enabled,
+        }, v as f32 / (count - 1) as f32));
     }
 
     let Some(model) = hdr_math::Tuning::from_steps(shown.steps) else { return; };
@@ -2362,6 +2503,17 @@ mod hdr_preview_tests {
         for d in [opened, manual, manual.next(HdrAction::Reset).unwrap()] {
             let rows = draw(d);
             assert_eq!(rows.iter().filter(|r| matches!(r, Row::Choice {..})).count(), 5);
+            let rails = rows.iter().filter_map(|r| match r {
+                Row::Choice { wide_slider: Some(rail), slider_fraction: Some(value), .. } => Some((rail, *value)),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(rails.len(), HDR_COUNTS.len());
+            for (i, (rail, value)) in rails.into_iter().enumerate() {
+                assert_eq!(rail.kind, WideSliderKind::HdrPreview { generation: d.generation,
+                    revision: d.revision, wake: d.wake });
+                assert_eq!(rail.steps, HDR_COUNTS[i]);
+                assert_eq!(value, d.steps[i] as f32 / (rail.steps - 1) as f32);
+            }
             let actions: Vec<_> = rows.iter().filter_map(|r| match r {
                 Row::Button {key,..} => Some(key.as_str()), _ => None,
             }).collect();
@@ -2426,6 +2578,121 @@ mod hdr_preview_tests {
             assert_ne!(returned.generation, a.generation);
             assert!(!apply_hdr_preview(&mut bp, a, HdrAction::Reset));
         }
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w53_hdr_parameter_contact_cannot_edit_a_replacement_preset() {
+        isolated_color_fixture(module_path!(), "w53_hdr_parameter_contact_cannot_edit_a_replacement_preset",
+            |ctx, app, bp| {
+            const KEY: &str = "disp-hdr-preview-ev";
+            fn paint(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, scale: f32) -> egui::Pos2 {
+                f.s = scale;
+                let mut rows = Vec::new();
+                add_hdr_preview(&mut rows, bp, f, ui.ctx());
+                let row = rows.into_iter().find(|r| matches!(r, Row::Choice { key, .. } if key == KEY)).unwrap();
+                let Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } = row
+                    else { unreachable!() };
+                let clip = ui.clip_rect();
+                let font = w::font(16.0 * scale);
+                let body = W21BodyInput { native: true, active: !bp.launch_dialog, scrolling: false,
+                    direction: None, clip, reveal: std::cell::Cell::new(None) };
+                let face = ChoicePresentation { reference: None, gap_style: None, gap2_system: false,
+                    skin_overlay: bp.launch_dialog, steam_skin: true, steam_launcher: true, section: DISPLAY,
+                    x: 48.0, width: 416.0, control_scale: scale, row_gap: 5.0, row_clip: clip, s: scale,
+                    dir: None, field_label_font: &font, field_note_font: &font };
+                let entry = ChoiceEntry { key, label: format!("{label} / Exposure / Belichtung / Exposition"),
+                    note, value, at_start, at_end, slider_fraction, wide_slider, step };
+                let id = Id::unique(("bp-set-row", DISPLAY, KEY));
+                let slider = entry.wide_slider.expect("HDR parameter is a real rail");
+                let mut field = Rect::NOTHING;
+                let (_, picked) = draw_choice(bp, f, ui, 70.0, face, entry,
+                    |label, note, _| (label + note + 24.0 * scale).max(70.0 * scale), &body,
+                    |bp, _, rect| {
+                        field = settings_wide_slider_track(rect, slider.kind, scale).0;
+                        (id, body.focus_item(&mut bp.focus, ui, id, rect, clip), rect)
+                    });
+                if let Some((step, change)) = picked { (step.run)(bp, f, ui.ctx(), change); }
+                assert!(field.is_positive() && clip.contains_rect(field));
+                let travel = primitives::compute_sp_slider_geometry(field, 0.0, scale).track;
+                pos2(travel.left() + 0.75 * travel.width(), travel.center().y)
+            }
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let confirmed = bp.settings.color_edit_witness();
+            color_fixture_frame(ctx, &mut textures, app, bp, vec![], |bp, ui, f| {
+                let visit = scope(bp, f, ui.ctx()).unwrap();
+                let closed = hdr_draft(&mut bp.settings, visit, current_wake_epoch());
+                hdr_change(bp, f, ui.ctx(), closed, HdrAction::Toggle);
+            });
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            for (edge, scale) in [("preset", 1.0), ("cover", 1.42), ("reflow", 1.0),
+                ("cancel", 1.42), ("reopen", 1.0), ("fresh", 1.42)] {
+                let mut target = pos2(0.0, 0.0);
+                color_fixture_frame(ctx, &mut textures, app, bp, vec![], |bp, ui, f| {
+                    let shown = bp.settings.hdr_preview_draft.unwrap();
+                    hdr_change(bp, f, ui.ctx(), shown, HdrAction::Reset);
+                    target = paint(bp, ui, f, scale);
+                });
+                let start = target - vec2(22.0 * scale, 0.0);
+                color_fixture_frame(ctx, &mut textures, app, bp, vec![egui::Event::PointerMoved(start),
+                    button(start, true)], |bp, ui, f| {
+                    paint(bp, ui, f, scale);
+                    if edge == "preset" {
+                        let mut rows = Vec::new();
+                        add_hdr_preview(&mut rows, bp, f, ui.ctx());
+                        let preset = rows.into_iter().find_map(|r| match r {
+                            Row::Choice { key, step, .. } if key == "disp-hdr-preview-preset" => Some(step),
+                            _ => None,
+                        }).unwrap();
+                        (preset.run)(bp, f, ui.ctx(), ChoiceChange::Step(1));
+                        assert_eq!(bp.settings.hdr_preview_draft.unwrap().steps, HDR_SOFT);
+                    }
+                });
+                let mut move_events = vec![egui::Event::PointerMoved(target)];
+                if edge == "cancel" {
+                    move_events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                        phase: egui::TouchPhase::Cancel, pos: target, force: None });
+                }
+                color_fixture_frame(ctx, &mut textures, app, bp, move_events, |bp, ui, f| {
+                    bp.launch_dialog = edge == "cover";
+                    if edge == "reopen" {
+                        bp.settings.root_rendered = true;
+                        assert!(consume_active_settings_back(bp));
+                        let opener = Some(Id::unique(("bp-set-row", DISPLAY, HDR_DISCLOSURE)));
+                        assert_eq!(bp.focus.current, opener);
+                        let visit = scope(bp, f, ui.ctx()).unwrap();
+                        let closed = hdr_draft(&mut bp.settings, visit, current_wake_epoch());
+                        hdr_change(bp, f, ui.ctx(), closed, HdrAction::Toggle);
+                        assert_eq!(bp.settings.hdr_preview_draft.unwrap().steps, HDR_STD);
+                        assert_eq!(bp.focus.current, opener);
+                    }
+                    paint(bp, ui, f, if edge == "reflow" { 1.42 } else { scale });
+                    bp.launch_dialog = false;
+                });
+                let prior = bp.settings.hdr_preview_draft.unwrap();
+                color_fixture_frame(ctx, &mut textures, app, bp, vec![button(target, false)], |bp, ui, f| {
+                    paint(bp, ui, f, scale);
+                });
+                let expected = if edge == "fresh" {
+                    prior.next(HdrAction::Parameter(0, 12)).unwrap()
+                } else { prior };
+                assert_eq!(bp.settings.hdr_preview_draft, Some(expected), "{edge}");
+            }
+            // The same visible rail retains its original controller ID and detents.
+            let prior = bp.settings.hdr_preview_draft.unwrap();
+            color_fixture_frame(ctx, &mut textures, app, bp, vec![], |bp, ui, f| {
+                let id = Id::unique(("bp-set-row", DISPLAY, KEY));
+                bp.focus.redirect_direction(id);
+                bp.settings.pending_step = Some((id, -1));
+                paint(bp, ui, f, 1.42);
+                assert_eq!(bp.focus.current, Some(id));
+                bp.settings.pending_step = None;
+            });
+            assert_eq!(bp.settings.hdr_preview_draft, prior.next(HdrAction::Parameter(0, prior.steps[0] - 1)));
+            assert_eq!(bp.settings.color_edit_witness(), confirmed, "preview never writes confirmed settings");
+        });
     }
 
     #[test]
