@@ -4602,14 +4602,30 @@ mod tests {
             assert_eq!(held.0, poster.0);
             assert!(!held.1.contains(&bid), "static poster should not be reuploaded");
         }
-        let _ = draw(100.10, 2, Some(1), true, true, &cards);
-        drain();
-        let resumed = draw(100.11, 2, Some(1), true, true, &cards);
+        // The first moving paint, not the next worker-drained paint, owns the
+        // exact poster pose. The GIF keeps its first texel for 100 ms, but
+        // the independent 25 s push advances on every fresh visible sample.
+        let resumed = draw(100.10, 2, Some(1), true, true, &cards);
         assert_eq!(resumed.0, poster.0, "animation resumes from the new poster");
+        drain();
+        let stepping = draw(100.11, 2, Some(1), true, true, &cards);
+        let expected_pose = |elapsed| {
+            let size = screen.size() * zoom(elapsed);
+            let pushed = Rect::from_min_size(screen.left_bottom() - vec2(0.0, size.y), size);
+            let art = Rect::from_center_size(pushed.center(), pushed.size());
+            home_scene_paint::big_art_mesh(bid, vec2(64.0, 32.0), art, screen, screen)
+                .expect("settled B covers the stage").vertices
+        };
+        let at_10ms = expected_pose(100.11 - 100.10);
+        assert_ne!(at_10ms, poster.0[0].3, "a fresh pan sample must move the poster UVs");
+        assert_eq!(stepping.0, [(bid, 255, poster.0[0].2, at_10ms)],
+                   "decoder completion must not reset the push or advance the first GIF texel");
         let advanced = draw(100.26, 2, Some(1), true, true, &cards);
         assert_eq!(advanced.0[0].0, bid);
         assert!(w53_pixel_matches(advanced.0[0].2, b_next));
         assert!(advanced.1.contains(&bid), "advanced sample must update the real texture");
+        assert_eq!(advanced.0[0].3, expected_pose(100.26 - 100.10),
+                   "the next GIF frame must keep the same continuous push");
 
         // The new visit has its own transition and new A handle. Once A is
         // ready the first B->A sample still draws the outgoing B alone.
