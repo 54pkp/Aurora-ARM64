@@ -731,6 +731,67 @@ fn headline_rows_preferring(read:&client::hub::NewsRead,preferred:Option<u64>)->
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn paint_headline_wait(painter: &egui::Painter, origin: Pos2, width: f32, scale: f32, color: Color32) -> f32 {
+    let text = paint::wrapped(painter, origin, t!("Loading…"), w::font(19.0 * scale), color, width, 2);
+    // A cold or empty refresh paints status only: no preferred row, hit,
+    // or paint witness that can lend a pending gesture to a real headline.
+    text.bottom().max(origin.y + (62.0 * scale).max(44.0)) + (10.0 * scale).max(6.0)
+}
+#[cfg(test)]
+#[test]
+fn w53_m44a_headlines_cold_wait_does_not_lend_an_input_witness() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 240.0));
+    let bounds = Rect::from_min_size(pos2(20.0, 50.0), vec2(300.0, 62.0));
+    let scope = Id::new(("news-list", 7, 42, "english"));
+    let id = scope.with(31);
+    let mut prior = None;
+    // First contact starts before the read settles; the fresh one begins
+    // on a row already painted in this exact read scope.
+    for (n, (waiting, edge)) in [(true, None), (true, Some(true)), (false, Some(false)),
+        (false, None), (false, Some(true)), (false, Some(false))]
+        .into_iter().enumerate()
+    {
+        let events = edge.map(|pressed| vec![
+            egui::Event::PointerMoved(bounds.center()),
+            egui::Event::PointerButton {
+                pos: bounds.center(), button: egui::PointerButton::Primary,
+                pressed, modifiers: egui::Modifiers::NONE,
+            },
+        ]).unwrap_or_default();
+        let mut observed = None;
+        let mut current = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard() {
+                return;
+            }
+            let mut rows = ReaderRowsPaint::new(scope, ui.ctx().cumulative_frame_nr());
+            if waiting {
+                let bottom = paint_headline_wait(ui.painter(), bounds.min, bounds.width(), 1.0, Color32::WHITE);
+                observed = Some((bottom >= bounds.bottom(), false));
+            } else {
+                let hit = ui.interact(bounds, id, egui::Sense::click());
+                let (down, held, released) = reader_pointer_edges(ui.ctx());
+                let (stable, pointer) = rows.record(prior.as_ref(), id, bounds, down, held, released);
+                observed = Some((stable, hit.clicked() && pointer));
+            }
+            current = Some(rows);
+        });
+        textures.finish(&mut out);
+        if waiting {
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text == t!("Loading…"))));
+        }
+        let rows = current.unwrap();
+        assert_eq!(rows.rows.len(), usize::from(!waiting));
+        assert_eq!(observed, Some((waiting || n >= 3, n == 5)));
+        prior = Some(rows);
+    }
+}
+
+
 // The waiting/failure surface has no navigable headline. A gesture
 // aimed at Retry (or at reaching it by controller) is not a new row
 // choice and must not spend the previous opener's return receipt.
@@ -2143,10 +2204,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             }
             let has_valid = !posts.is_empty();
             let filtered_empty = has_source && !has_valid;
-            if !has_valid && wait.is_some() {
-                let loading_id = Id::unique(("pending-news", owner, app));
-                bp.preferred = Some(loading_id);
-                row(bp, loading_id, t!("Loading…"), "", false,None);
+            if !has_valid && !filtered_empty && wait.is_some() {
+                y = paint_headline_wait(ui.painter(), pos2(left, first), width, s, c_dim);
             } else {
                 if has_valid {
                     let gids: Vec<u64> = posts.iter().map(|&(gid, _)| gid).collect();
