@@ -1037,6 +1037,94 @@ mod tests {
     }
 
     #[test]
+    fn m43j_shot_route_competing_edges_do_not_cross_menu_or_swallow_a_fresh_press() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+
+        for include_ui in [false, true] {
+            let id = Identity { include_ui, ..identity() };
+            for pad_first in [false, true] {
+                let mut route = Route::default();
+                route.publish_witnessed(Some((id, start)), at(0));
+                let hold = route.guard_hold(at(1)).unwrap();
+                let pad = route.stamp_guard_hold(hold, at(2)).unwrap();
+                assert!(route.pending(at(2)).is_none(), "enqueue is not admission");
+
+                // request is the immediate producer path used by F12/Sway.
+                // A queued pad edge and a competing system request must not
+                // create parallel work, in either order at ROOT.
+                if pad_first {
+                    assert!(route.admit(pad, at(3)));
+                    assert!(!route.request(at(3)));
+                } else {
+                    assert!(route.request(at(3)));
+                    assert!(!route.admit(pad, at(3)));
+                }
+                let first = route.pending(at(3)).unwrap();
+                assert_eq!(first.identity, id);
+                assert_eq!(first.requested, at(if pad_first { 2 } else { 3 }));
+                assert_eq!(first.request_id() == pad.0.request_id(), pad_first);
+                if include_ui {
+                    assert!(!route.begin(first, scope(), at(3)));
+                    assert!(route.begin_public(first, scope(), proof(), at(3)));
+                } else {
+                    assert!(route.begin(first, scope(), at(3)));
+                }
+
+                // A pad edge produced during active capture cannot become
+                // eligible just because ROOT drains it after the worker.
+                let busy_pad = route.stamp(at(4)).unwrap();
+                assert!(!route.request(at(4)));
+                assert!(!route.admit(pad, at(4)));
+                if include_ui {
+                    assert!(route.accept_public(first, &scope(), proof(), at(5)));
+                    assert!(route.consume_public_receipt(first, proof(), at(5)));
+                    assert!(!route.consume_public_receipt(first, proof(), at(5)));
+                } else {
+                    assert!(route.allowed(first, &scope(), at(5)));
+                    route.finish(first);
+                }
+                assert!(!route.admit(busy_pad, at(5)));
+                assert!(!route.admit(pad, at(5)));
+                assert!(route.pending(at(5)).is_none());
+
+                // A genuinely new explicit action may follow immediately;
+                // elapsed time alone must not serve as a dedupe key.
+                assert!(route.request(at(5)));
+                let next = route.pending(at(5)).unwrap();
+                assert!(next.request_id() > busy_pad.0.request_id());
+                route.finish(first);
+                assert_eq!(route.pending(at(5)), Some(next));
+                route.finish(next);
+
+                // The menu removes ROOT authority; closing it restores the
+                // same game/launch, but cannot restore an old hold or stamp.
+                let crossing = route.guard_hold(at(6)).unwrap();
+                let late = route.stamp(at(7)).unwrap();
+                route.publish_witnessed(None, at(8));
+                assert!(!route.request(at(8)));
+                assert!(route.stamp_guard_hold(crossing, at(8)).is_none());
+                route.publish_witnessed(Some((id, start)), at(9));
+                assert!(route.stamp_guard_hold(crossing, at(9)).is_none());
+                assert!(!route.admit(late, at(9)));
+
+                // Model the guard's released/repressed edge by taking a
+                // fresh hold. Both paths keep the new game's exact ticket.
+                let repressed = route.guard_hold(at(10)).unwrap();
+                let fresh = route.stamp_guard_hold(repressed, at(11)).unwrap();
+                assert!(route.admit(fresh, at(11)));
+                let current = route.pending(at(11)).unwrap();
+                assert_eq!(current.identity, id);
+                assert_eq!(current.launch, start);
+                assert!(current.request_id() > next.request_id());
+                route.finish(current);
+                assert!(!route.admit(fresh, at(11)));
+                assert!(route.pending(at(11)).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn w53_shot_route_guard_hold_never_retargets_or_extends_ttl() {
         let t = Instant::now();
         let game_a = identity();
