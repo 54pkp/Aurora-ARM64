@@ -1797,6 +1797,83 @@ mod tests {
     }
 
     #[test]
+    fn m43h_stream_replacement_mute_ramp_and_expiry_preserve_the_peer() {
+        let at = Instant::now();
+        let mut out = [0.0; FRAME];
+        for (replacement, sign) in [(7, 1.0), (70, -1.0)] {
+            let mut m = Mixer::new(1.0);
+            m.set_gain(7, 1.5);
+            m.set_gain(8, 1.0);
+            let old_lease = m.bind_member_controls(7);
+            let peer_lease = m.bind_member_controls(8);
+            // Only the decoder output is synthetic. Keep production mix,
+            // roster retirement, personal controls and expiry in the loop.
+            let feed = |m: &mut Mixer, id, sample| {
+                let speaker = m.packet_speaker(id).unwrap();
+                assert!(speaker.decoded.is_empty());
+                speaker.decoded.extend([sample; FRAME]);
+            };
+            feed(&mut m, 7, sign * 0.45);
+            feed(&mut m, 8, sign * 0.25);
+            m.pull_at(&mut out, at);
+            assert!(out.iter().all(|x| (0.8..=1.0).contains(&(sign * x))));
+
+            // The roster owner has proved this is a replacement. Its old
+            // unplayed tail and lease must go, unlike the retained peer.
+            m.speakers.get_mut(&7).unwrap().decoded.extend([sign * 0.375; FRAME / 2]);
+            m.speakers.get_mut(&7).unwrap().played_through = Some(90);
+            m.retain(&[8]);
+            assert!(!m.speakers.contains_key(&7));
+            assert!(old_lease.upgrade().is_none());
+            assert_eq!(m.owns_member_controls(8, &peer_lease), Some(true));
+            assert!(m.member_controls(replacement).is_none());
+
+            // The replacement's own controls arrive while the peer changes
+            // gain. Its discarded packet is never revived by the unmute.
+            m.set_gain(replacement, 0.5);
+            m.set_muted(replacement, true);
+            m.discard_received_packet(replacement, 1, &[1]);
+            m.set_gain(8, 2.0);
+            feed(&mut m, 8, sign * 0.25);
+            m.pull_at(&mut out, at + Duration::from_millis(20));
+            for (i, &x) in out.iter().enumerate() {
+                assert_eq!(x, sign * 0.25 * frame_gain(1.0, 2.0, i), "peer ramp at {i}");
+            }
+            assert_eq!(m.speakers[&replacement].played_through, Some(1));
+            m.set_muted(replacement, false);
+            m.push_or_discard(replacement, 1, &[1], Some(at));
+            assert!(m.speakers[&replacement].queue.is_empty());
+
+            // The first accepted replacement PCM ramps from zero. Invalid
+            // samples add nothing, and the output still limits the live sum.
+            let accepted_at = at + Duration::from_millis(40);
+            feed(&mut m, replacement, sign * 0.75);
+            let new = m.speakers.get_mut(&replacement).unwrap();
+            new.decoded[0] = f32::NAN;
+            new.decoded[1] = f32::INFINITY;
+            new.source_arrived = Some(accepted_at);
+            feed(&mut m, 8, sign * 0.4);
+            m.pull_at(&mut out, accepted_at);
+            assert_eq!(&out[..2], &[sign * 0.8; 2]);
+            assert!(out.iter().all(|x| (0.8..=1.0).contains(&(sign * x))));
+            assert!(sign * out[FRAME - 1] > sign * out[FRAME / 2]);
+
+            let deadline = accepted_at + MAX_PLAYOUT_AGE;
+            feed(&mut m, replacement, sign * 0.75);
+            feed(&mut m, 8, sign * 0.25);
+            m.pull_at(&mut out, deadline - Duration::from_millis(1));
+            assert!(out.iter().all(|x| sign * x > 0.8), "tail is live before its deadline");
+            feed(&mut m, replacement, sign * 0.75);
+            feed(&mut m, 8, sign * 0.25);
+            m.pull_at(&mut out, deadline);
+            assert_eq!(out, [sign * 0.5; FRAME], "expiry must affect only its own stream");
+            assert!(m.speakers[&replacement].decoded.is_empty());
+            assert_eq!(m.member_controls(replacement), Some((0.5, false)));
+            assert_eq!(m.speakers[&replacement].played_through, Some(1));
+        }
+    }
+
+    #[test]
     fn w36_gain_ramps_one_frame_but_zero_is_immediate() {
         let mut m = Mixer::new(1.0);
         m.speakers.insert(7, Speaker::new(1.0));
