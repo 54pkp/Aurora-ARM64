@@ -443,6 +443,20 @@ impl UpdateState {
         }
     }
 
+    fn observe_rows_visit(&mut self, visit: Option<CacheVisit>, frame: u64) {
+        let changed_page = self.cache_visit.zip(visit)
+            .is_some_and(|(previous, next)| previous.page != next.page);
+        if changed_page || visit.is_none()
+            || self.last_frame.is_some_and(|previous| frame.saturating_sub(previous) > 1)
+        {
+            // A different Settings visit can reach rows without a missing
+            // frame. Retire managed tickets and dialog state before polling.
+            self.suspend_managed();
+        }
+        self.last_frame = Some(frame);
+        self.observe_cache_visit(visit);
+    }
+
     fn observe_cache_visit(&mut self, visit: Option<CacheVisit>) {
         if self.cache_visit == visit { return; }
         self.cache_visit = visit;
@@ -1164,11 +1178,8 @@ pub(super) fn rows(ctx: &egui::Context, page_epoch: u64) -> UpdateRows {
         let frame = ctx.cumulative_frame_nr();
         let focused = ctx.viewport_id() == egui::ViewportId::ROOT
             && crate::bigpicture::handoff::focused(ctx);
-        if value.last_frame.is_some_and(|previous| frame.saturating_sub(previous) > 1) || !focused {
-            value.suspend_managed();
-        }
-        value.last_frame = Some(frame);
-        value.observe_cache_visit(focused.then(|| CacheVisit { page: page_epoch, wake: current_wake_epoch() }));
+        let visit = focused.then(|| CacheVisit { page: page_epoch, wake: current_wake_epoch() });
+        value.observe_rows_visit(visit, frame);
         value.poll_cache(now);
         if focused { value.refresh_managed(now); }
         (
@@ -2261,6 +2272,102 @@ mod tests {
             assert!(pump_ticks >= 7, "bounded read pump stopped under modal ownership");
         }
         println!("{DONE}");
+    }
+
+    #[test]
+    fn m43n_adjacent_system_visits_retire_old_os_channel_receipts_and_reviews() {
+        use managed::{Contact, ReadPort, Readback, Ticket};
+
+        #[derive(Default)]
+        struct Port {
+            read: Option<Ticket>,
+            reply: Option<Readback>,
+        }
+        impl ReadPort for Port {
+            fn contact(&self, target: Target) -> Contact {
+                match target {
+                    Target::Os => Contact::Bound(managed::fake_peer(target, 1)),
+                    Target::Client => Contact::Unavailable(Lookup::ManualArchive),
+                }
+            }
+            fn begin_read(&mut self, ticket: Ticket) -> Result<(), Lookup> {
+                self.read = Some(ticket);
+                Ok(())
+            }
+            fn take_readback(&mut self, target: Target) -> Option<Readback> {
+                if target == Target::Os { self.reply.take() } else { None }
+            }
+        }
+        fn snapshot(ticket: Ticket, observed: Instant, revision: u64, channel: Channel) -> Readback {
+            let mut receipt = status(Target::Os, observed);
+            receipt.expires = ticket.issued + CACHE_MAX_AGE;
+            receipt.revision = revision;
+            receipt.current.value = Some(channel);
+            receipt.source = Some(if channel == Channel::Beta { "old-source" } else { "new-source" }.into());
+            Readback::Snapshot { ticket, status: receipt }
+        }
+
+        for frame_delta in [0, 1] {
+            let mut state = UpdateState::default();
+            let mut port = Port::default();
+            let before = CacheVisit { page: 10, wake: 2 };
+            let after = CacheVisit { page: 11, wake: 2 };
+            let start = Instant::now();
+            state.observe_rows_visit(Some(before), 40);
+            state.managed.drive_fixture(&mut port, start);
+            port.reply = Some(snapshot(port.read.take().unwrap(), start, 1, Channel::Beta));
+            state.managed.drive_fixture(&mut port, start);
+            state.sync_catalogs();
+            let old_catalog = state.catalog_epoch(Target::Os);
+
+            let next = start + Duration::from_secs(20);
+            let reviewed = state.status(Target::Os).unwrap().clone();
+            state.preview(Target::Os, &reviewed, Operation::Switch(Channel::Preview), next);
+            let old_review = state.preview.as_ref().unwrap().request;
+            state.observe_rows_visit(Some(before), 41);
+            assert_eq!(state.preview.as_ref().unwrap().request, old_review, "same visit keeps review");
+            state.managed.drive_fixture(&mut port, next);
+            let old_read = port.read.take().expect("old visit refresh");
+            state.os_check = OsCheckFeedback::Checking(OsCheckAttempt {
+                page_epoch: before.page, wake_epoch: before.wake, issued: next,
+            });
+
+            state.observe_rows_visit(Some(after), 41 + frame_delta);
+            assert!(state.preview.is_none() && state.resolution.is_none(), "retired review must not publish a notice into the new visit");
+            assert_eq!(state.os_check, OsCheckFeedback::Idle);
+            assert_ne!(state.catalog_epoch(Target::Os), old_catalog);
+            let now = next + Duration::from_millis(100);
+            state.managed.drive_fixture(&mut port, now);
+            let fresh_read = port.read.take().expect("new visit gets a new read");
+            assert_ne!(fresh_read, old_read);
+
+            port.reply = Some(Readback::Denied { ticket: old_read.clone() });
+            state.managed.drive_fixture(&mut port, now);
+            assert_eq!(state.managed.lookup(Target::Os), Lookup::Checking, "old failure does not become the new visit verdict");
+            port.reply = Some(snapshot(old_read.clone(), now, 99, Channel::Beta));
+            state.managed.drive_fixture(&mut port, now);
+            assert!(state.status(Target::Os).is_none(), "old success cannot replace the new visit's pending read");
+
+            port.reply = Some(snapshot(fresh_read, now, 2, Channel::Preview));
+            state.managed.drive_fixture(&mut port, now);
+            let selected = state.status(Target::Os).unwrap().clone();
+            assert_eq!(selected.current(now), Some(Channel::Preview));
+            assert_eq!(selected.source.as_deref(), Some("new-source"));
+            state.preview(Target::Os, &selected, Operation::Switch(Channel::Beta), now);
+            let cancelled = state.preview.as_ref().unwrap().request;
+            assert!(state.cancel(cancelled));
+            state.preview(Target::Os, &selected, Operation::Apply("0.8.1-rc1".into()), now);
+            let reopened = state.preview.as_ref().unwrap().request;
+            assert!(reopened > cancelled && cancelled > old_review);
+            port.reply = Some(Readback::Denied { ticket: old_read });
+            state.managed.drive_fixture(&mut port, now);
+            state.poll(now);
+            state.confirm(old_review, now, |_| panic!("retired review executed"));
+            assert!(!state.cancel(cancelled));
+            assert_eq!(state.preview.as_ref().unwrap().request, reopened);
+            assert!(state.resolution.is_none());
+            assert_eq!(state.status(Target::Os).unwrap().current(now), Some(Channel::Preview));
+        }
     }
 
     #[test]
