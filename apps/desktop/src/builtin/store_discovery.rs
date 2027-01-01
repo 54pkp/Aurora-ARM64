@@ -1187,3 +1187,126 @@ fn native_discovery_previous_discards_ready_step_without_losing_card_focus() {
     assert!(store.bp_discovery_card(2).is_none());
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn m49u_discovery_filter_retires_staged_next_and_preserves_exact_return() {
+    fn with_ctx<R>(
+        state: &client::State,
+        tx: &tokio::sync::mpsc::UnboundedSender<client::Command>,
+        run: impl FnOnce(&mut Ctx<'_>) -> R,
+    ) -> R {
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let client = client::Client::from_sender(tx.clone());
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        run(&mut Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions))
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut store = Store::new(rt.handle().clone(), egui::Context::default());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&client::Event::Link(client::Link::Online));
+    state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
+    state.country = "us".into();
+    state.connection_attempt = Some(1);
+    store.bp_discovery_enter_visit(91);
+    let read_queue = |command| match command {
+        client::Command::LoadDiscoveryQueueScoped { country, rebuild: false,
+            owner: 7, launch_epoch: 11, request,
+        } if country == "us" => request,
+        _ => panic!("expected exact passive queue request"),
+    };
+    let take_next = |command, id| match command {
+        client::Command::SkipDiscoveryQueueItem { app_id, owner: 7, request } if app_id == id => {
+            request.upgrade().expect("current step")
+        }
+        _ => panic!("expected current card's next request"),
+    };
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_state(cx)), None);
+    let request = read_queue(rx.try_recv().unwrap());
+    assert!(with_ctx(&state, &tx, |cx| store.finish_queue_read(
+        cx, 7, 11, &request, &Ok(vec![0, 91, 92, 91, 93]),
+    )));
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_state(cx)), Some(Ok(vec![91, 92, 93])));
+    let first = store.bp_discovery_card(0).unwrap();
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_advance(cx, first)), None);
+    let step = take_next(rx.try_recv().unwrap(), 91);
+    assert!(with_ctx(&state, &tx, |cx| store.finish_skip(cx, &step, true)));
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_poll_advance(cx, first)), Some(1));
+    store.bp_discovery_enter_visit(92);
+    let second = store.bp_discovery_card(1).unwrap();
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_advance(cx, second)), None);
+    let old = take_next(rx.try_recv().unwrap(), 92);
+    assert!(with_ctx(&state, &tx, |cx| store.finish_skip(cx, &old, true)));
+    assert!(store.bp_discovery_advancing());
+
+    // A new filter with missing classification must not publish a prefix or
+    // let the second click's already-confirmed step advance a changed queue.
+    store.recommendation_preference = super::RecommendationPreference::Known(std::sync::Arc::from([7u32]));
+    store.recommendation_item_tags.lock().unwrap().extend([(91, vec![7]), (92, vec![8])]);
+    // Supply classification in memory; do not start the background worker.
+    *store.ratings_busy.lock().unwrap() = true;
+    store.invalidate_discovery_projection();
+    assert!(!store.bp_discovery_advancing());
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_state(cx)), None);
+    assert!(store.bp_discovery_card(0).is_none());
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_poll_advance(cx, second)), None);
+    assert!(!with_ctx(&state, &tx, |cx| store.finish_queue_read(
+        cx, 7, 11, &request, &Ok(vec![91, 92, 93]),
+    )));
+    assert!(!with_ctx(&state, &tx, |cx| store.finish_skip(cx, &old, true)));
+    assert!(rx.try_recv().is_err());
+
+    store.recommendation_item_tags.lock().unwrap().insert(93, vec![8]);
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_state(cx)), Some(Ok(vec![92, 93])));
+    store.bp_discovery_enter_visit(93); // host starts the replacement projection at its first card
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_state(cx)), Some(Ok(vec![92, 93])));
+    let replacement = store.bp_discovery_card(0).unwrap();
+    assert_eq!(store.discovery_published_app(0), Some(92));
+    assert_ne!(replacement.focus_id("bp-dq-next"), second.focus_id("bp-dq-next"));
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_advance(cx, second)), None);
+    assert!(rx.try_recv().is_err());
+
+    for (visit, card, app, next_pos) in [(94, replacement, 92, 1), (95, store.bp_discovery_card(1).unwrap(), 93, 2)] {
+        let current = store.bp_discovery_card(next_pos - 1).unwrap();
+        assert_eq!(current.focus_id("bp-dq-next"), card.focus_id("bp-dq-next"));
+        assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_advance(cx, current)), None);
+        let step = take_next(rx.try_recv().unwrap(), app);
+        assert!(with_ctx(&state, &tx, |cx| store.finish_skip(cx, &step, true)));
+        assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_poll_advance(cx, current)), Some(next_pos));
+        assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_poll_advance(cx, current)), None);
+        store.bp_discovery_enter_visit(visit);
+    }
+    assert!(store.bp_discovery_card(2).is_none());
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_state(cx)), Some(Ok(vec![92, 93])));
+    // Returning from exhausted index 2 to last index 1 preserves its card and label.
+    store.bp_discovery_enter_visit(96);
+    let last = store.bp_discovery_card(1).unwrap();
+    assert_eq!(store.discovery_published_app(1), Some(93));
+    assert_eq!(Store::discovery_next_label(1, 2), t!("Finish queue"));
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_poll_advance(cx, last)), None);
+
+    store.recommendation_preference = super::RecommendationPreference::Known(std::sync::Arc::from([7u32, 8]));
+    store.invalidate_discovery_projection();
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_state(cx)), Some(Ok(vec![])));
+    assert!(store.bp_discovery_card(0).is_none());
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_advance(cx, last)), None);
+    assert!(rx.try_recv().is_err());
+
+    // A late duplicate from the first list must not displace the next
+    // passive read, even with identical owner, region, and connection.
+    with_ctx(&state, &tx, |cx| store.bp_discovery_ask(cx, false));
+    let fresh = read_queue(rx.try_recv().unwrap());
+    assert!(!with_ctx(&state, &tx, |cx| store.finish_queue_read(
+        cx, 7, 11, &request, &Ok(vec![94]),
+    )));
+    assert!(with_ctx(&state, &tx, |cx| store.finish_queue_read(
+        cx, 7, 11, &fresh, &Ok(vec![]),
+    )));
+    assert_eq!(with_ctx(&state, &tx, |cx| store.bp_discovery_state(cx)), Some(Ok(vec![])));
+    assert!(store.bp_discovery_card(0).is_none());
+    assert!(rx.try_recv().is_err());
+}

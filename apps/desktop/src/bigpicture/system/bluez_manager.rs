@@ -673,6 +673,90 @@ mod w52_bound_device_state_tests {
             || ready(Ok(after.clone()))).await, Ok(after));
     }
 
+
+    #[tokio::test]
+    async fn m49u_connect_readback_after_cancel_does_not_settle_same_name_peer() {
+        use BtNativeFailure::{Cancelled, TargetChanged, Unconfirmed};
+        let selected = witness(false);
+        let mut peer = selected.clone();
+        peer.mac = "02:00:00:00:00:03".into();
+        peer.path = "/org/bluez/hci0/dev_02_00_00_00_00_03".into();
+        let mut linked_selected = selected.clone();
+        linked_selected.connected = true;
+        let mut linked_peer = peer.clone();
+        linked_peer.connected = true;
+
+        let writer = tokio::sync::Mutex::new(());
+        let original = BtPairSession::new(selected.mac.clone(), "Twin".into());
+        assert!(original.finish_pair());
+        let reads = Cell::new(0);
+        let wait = async {
+            let _writer = writer.try_lock().unwrap();
+            // The actual connection readback returns a positive observation in
+            // the same poll as Cancel, not merely an abstract successful RPC.
+            while_bt_device_scope(std::future::pending(), while_live_pair(Some(&original),
+                confirm_bound_device_state(&selected, BtDeviceReadback::Connection(true), || {
+                    reads.set(reads.get() + 1);
+                    original.cancel();
+                    ready(selected.select_current(
+                        vec![peer.clone(), linked_selected.clone()], false,
+                    ).ok_or(TargetChanged))
+                })
+            )).await.unwrap()
+        };
+        assert_eq!(wait.await, Err(Cancelled));
+        assert_eq!(reads.get(), 1);
+        assert_eq!(original.failure(), Some(Cancelled));
+        assert!(writer.try_lock().is_ok());
+
+        // Independently exercise the ordinary Connect path: loss of the exact
+        // object beats a late successful full readback on the same identity.
+        let old_reads = Cell::new(0);
+        let (events, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        events.send(BtDeviceScopeEvent::Removed {
+            path: &selected.path, adapter: false, device: true,
+        }).unwrap();
+        let retired = while_bt_device_scope(async {
+            while let Some(event) = incoming.recv().await {
+                if ends_bt_device_scope(&selected, "/org/bluez/hci0", event) { return; }
+            }
+        }, confirm_bound_device_state(&selected, BtDeviceReadback::Connection(true), || {
+            old_reads.set(old_reads.get() + 1);
+            ready(Ok(linked_selected.clone()))
+        })).await;
+        assert_eq!(retired, None);
+        assert_eq!(old_reads.get(), 0);
+
+        // A fresh operation on B now owns the writer. Repeated late success
+        // for A, even with the same display name, cannot confirm B's link.
+        let _next_writer = writer.try_lock().unwrap();
+        let reads = Cell::new(0);
+        let result = while_bt_device_scope(std::future::pending(), while_live_pair(None,
+            confirm_bound_device_state(&peer, BtDeviceReadback::Connection(true), || {
+                reads.set(reads.get() + 1);
+                // Reverse enumeration order across refreshes; identity, not
+                // row index, must decide the result.
+                let inventory = if reads.get() % 2 == 0 {
+                    vec![peer.clone(), linked_selected.clone()]
+                } else {
+                    vec![linked_selected.clone(), peer.clone()]
+                };
+                ready(peer.select_current(inventory, false).ok_or(TargetChanged))
+            })
+        )).await.unwrap();
+        assert_eq!(result, Err(Unconfirmed));
+        assert_eq!(reads.get(), 4);
+        assert_eq!(original.accept_live_sample(Some(true), Instant::now()), Err(Cancelled));
+
+        // A later explicitly selected B really connected: this is the
+        // positive control, not a reusable success receipt from A.
+        let verified = confirm_bound_device_state(&peer, BtDeviceReadback::Connection(true), || {
+            ready(peer.select_current(vec![linked_selected.clone(), linked_peer.clone()], false)
+                .ok_or(TargetChanged))
+        }).await;
+        assert_eq!(verified, Ok(linked_peer));
+    }
+
     #[tokio::test]
     async fn waits_for_the_selected_device_not_its_neighbor() {
         for connected in [true, false] {

@@ -97,8 +97,14 @@ impl Record {
         // two distinct rows changes two; an equal-value swap changes none.
         // Keep legacy bytes and intentional permutations unchanged. Only
         // a valid, newly edited all-blank value can use the default reset.
-        let single_edit = before.slots.iter().zip(&after.slots)
-            .filter(|(old, new)| old != new).take(2).count() == 1;
+        let mut changes = (0..SLOT_COUNT).filter(|&i| before.slots[i] != after.slots[i]);
+        let (first, second) = (changes.next(), changes.next());
+        let single_edit = first.is_some() && second.is_none();
+        let swapped = match (first, second) {
+            (Some(a), Some(b)) if changes.next().is_none()
+                && before.slots[a] == after.slots[b] && before.slots[b] == after.slots[a] => Some((a,b)),
+            _ => None,
+        };
         let default = defaults(before.stamp.language);
         let mut next = self.clone();
         for i in 0..SLOT_COUNT {
@@ -106,7 +112,13 @@ impl Record {
                 let text = &after.slots[i];
                 let visual_blank = single_edit && text.contains('\u{200B}')
                     && text.chars().all(|c| c.is_whitespace() || c == '\u{200B}');
-                next.raw[i] = if visual_blank || text.trim().is_empty() || *text == default[i] {
+                // An exact permutation can move a saved literal onto a row
+                // with identical localized default text. Retain the literal:
+                // collapsing it would silently change it on the next locale.
+                let moved_literal = swapped.is_some_and(|(a,b)|
+                    (i == a && self.raw[b] == *text) || (i == b && self.raw[a] == *text));
+                next.raw[i] = if visual_blank || text.trim().is_empty()
+                    || (*text == default[i] && !moved_literal) {
                     String::new()
                 } else { after.slots[i].clone() };
             }
@@ -826,4 +838,76 @@ mod tests {
         edit.slots[7] = "\u{200B}".into();
         assert!(defaults.edited(&before, &edit).unwrap().is_none(), "already-default reset must not write");
     }
+
+    #[test]
+    fn m49u_swap_keeps_literal_matching_last_default_across_locale() {
+        let owner = 17;
+        let en = i18n::Lang::English;
+        let zh = i18n::Lang::SimplifiedChinese;
+        let last = SLOT_COUNT - 1;
+        let original = Record::blank(owner);
+        let mut cache = Cache::default();
+        cache.select(owner);
+        let epoch = cache.epoch;
+        let blank = original.snapshot(epoch, en);
+        let literal = default_for(last, en);
+        assert_ne!(literal, default_for(last, zh));
+        assert_ne!(literal, default_for(0, en));
+        let unit = "\u{5408}\u{6210}\u{1f469}\u{200d}\u{1f4bb}e\u{301}\u{6587}";
+        let long = unit.repeat(MAX_SLOT_SCALARS / unit.chars().count());
+        assert_eq!(long.chars().count(), MAX_SLOT_SCALARS);
+        let mut add = blank.clone();
+        add.slots[0] = literal.clone();
+        add.slots[last] = long.clone();
+        let initial = original.edited(&blank, &add).unwrap().unwrap();
+        let initial_bytes = initial.bytes().unwrap();
+        cache.phase = Phase::Ready(initial.clone());
+        let before = cache.ready(en).unwrap();
+
+        let mut cancelled = before.clone();
+        cancelled.slots.swap(0, last);
+        assert_ne!(cancelled, before);
+        drop(cancelled);
+        assert_eq!(cache.ready(en).unwrap(), before);
+        assert_eq!(initial.bytes().unwrap(), initial_bytes);
+        assert!(cache.pending.is_none(), "dropping a preview queues no operation");
+
+        let mut swapped = before.clone();
+        swapped.slots.swap(0, last);
+        let (unchanged, desired, admitted_epoch) =
+            cache.prepare_save(owner, &before, &swapped, en).unwrap();
+        let desired = desired.unwrap();
+        assert!(unchanged == initial);
+        assert_eq!(admitted_epoch, epoch);
+        let persisted = desired.bytes().unwrap();
+        let observed = Record::decode(owner, &persisted).unwrap();
+        let Publication::Verified(confirmed) = finish_published(&desired, || Ok(()), || Ok(observed)) else {
+            panic!("exact readback must verify");
+        };
+        cache.phase = Phase::Ready(confirmed.clone());
+        let reopened = cache.ready(zh).unwrap();
+        assert_eq!(reopened.slots[0], long);
+        assert_eq!(reopened.slots[last], literal, "a moved literal must not become a translatable default");
+        assert_eq!(reopened.slots[1..last], defaults(zh)[1..last]);
+        assert!(matches!(cache.prepare_save(owner, &before, &swapped, en),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+
+        // Explicitly clear the remaining two custom rows, one edit at a time.
+        let mut clear_last = reopened.clone();
+        clear_last.slots[last].clear();
+        let cleared_last = confirmed.edited(&reopened, &clear_last).unwrap().unwrap();
+        let after_last = cleared_last.snapshot(epoch, zh);
+        assert_eq!(after_last.slots[last], default_for(last, zh));
+        let mut clear_first = after_last.clone();
+        clear_first.slots[0].clear();
+        let defaults_again = cleared_last.edited(&after_last, &clear_first).unwrap().unwrap();
+        let blank = defaults_again.snapshot(epoch, zh);
+        assert_eq!(blank.slots, defaults(zh));
+        let mut readd = blank.clone();
+        readd.slots[last] = "new synthetic phrase".into();
+        let new = defaults_again.edited(&blank, &readd).unwrap().unwrap();
+        assert_eq!(Record::decode(owner, &new.bytes().unwrap()).unwrap().snapshot(epoch, en).slots[last],
+            "new synthetic phrase");
+    }
+
 }

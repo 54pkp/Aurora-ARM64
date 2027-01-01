@@ -1798,6 +1798,59 @@ use crate::test_textures::FrameTextures;
             system_muted: false, volume_percent: Some(60) }
     }
 
+
+    #[test]
+    fn m49u_retained_feedback_after_touch_release_and_held_pad_boundary() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let ctx = egui::Context::default();
+        let point = egui::pos2(40.0, 40.0);
+        let touch = |phase| Event::Touch {
+            device_id: TouchDeviceId(2),
+            id: TouchId(1),
+            phase,
+            pos: point,
+            force: None,
+        };
+        let pointer = |pressed| Event::PointerButton {
+            pos: point,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let (_, cues) = record_test_cues(|| {
+            for (events, direction, before, after, confirm) in [
+                (vec![], true, 1, 2, false),
+                (vec![touch(TouchPhase::Start), Event::PointerMoved(point), pointer(true)], false, 2, 4, false),
+                (vec![touch(TouchPhase::End), pointer(false), Event::PointerGone], true, 4, 5, true),
+                (vec![], true, 5, 5, false),
+                (vec![], true, 5, 3, false),
+            ] {
+                let mut observed = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    events, focused: true, ..Default::default()
+                }, |ui| {
+                    let ctx = ui.ctx();
+                    begin_reader_feedback(ctx);
+                    let (first, repeated, generic, explicit) = {
+                        let _frame = input_frame(ctx);
+                        let policy = set_input_policy(ctx, audible());
+                        let tick = || verified_focus_move(direction, true, Some(before), Some(after))
+                            && play_with_policy(Cue::FocusMove, policy);
+                        (tick(), tick(),
+                            confirm && play_generic_focus_confirm(ctx),
+                            confirm && play_input_cue(ctx, Cue::Confirm, true))
+                    };
+                    finish_reader_feedback(ctx, true, false);
+                    finish_reader_feedback(ctx, true, false);
+                    observed = Some((first, repeated, generic, explicit));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                assert_eq!(observed, Some((direction && before != after, false, confirm, confirm)));
+            }
+        });
+        assert_eq!(cues, [Cue::FocusMove, Cue::Confirm, Cue::FocusMove]);
+    }
+
     #[test]
     fn m48v_departed_worker_failure_cannot_debounce_a_fresh_confirm_after_unmute() {
         let mailbox = Mailbox::new();

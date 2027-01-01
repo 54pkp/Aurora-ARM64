@@ -1943,6 +1943,127 @@ mod tests {
         frame(&mut textures, vec![touch(TouchPhase::End), pointer(false)], false, true);
     }
 
+
+    #[test]
+    fn w53_m49s_cache_change_and_missing_frame_do_not_survive_pad_wake() {
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        use egui::{Color32, ColorImage, Pos2, RawInput, Rect, TextureId, TextureOptions, vec2};
+        use std::{collections::HashMap, sync::{Arc, Mutex}};
+
+        #[derive(Default)]
+        struct Cache(Mutex<HashMap<String, TexturePoll>>);
+        impl TextureLoader for Cache {
+            fn id(&self) -> &str { "w53-m49s-offline-saver-cache" }
+            fn load(&self, _: &Context, uri: &str, _: TextureOptions, _: SizeHint) -> TextureLoadResult {
+                self.0.lock().unwrap().get(uri).copied()
+                    .ok_or_else(|| LoadError::Loading("synthetic cache miss".into()))
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let ctx = Context::default();
+        let cache = Arc::new(Cache::default());
+        ctx.add_texture_loader(cache.clone());
+        let now = Instant::now();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+        let choice = |app, source, side| slideshow::candidate(app, source, vec2(side, side)).unwrap();
+        let a = choice(1, "https://fixture.invalid/a.png", 384.0);
+        let b = choice(2, "https://fixture.invalid/b.png", 384.0);
+        let c = choice(3, "https://fixture.invalid/c.png", 384.0);
+        let c_hd = choice(3, "https://fixture.invalid/c.png", 768.0);
+        let load = |choice: &slideshow::Candidate, color| {
+            let handle = ctx.load_texture(
+                &choice.uri, ColorImage::filled([2, 2], color), TextureOptions::LINEAR,
+            );
+            cache.0.lock().unwrap().insert(choice.uri.clone(),
+                TexturePoll::Ready { texture: SizedTexture::from_handle(&handle) });
+            handle
+        };
+        let red = load(&a, Color32::RED);
+        let blue = load(&b, Color32::BLUE);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.data_mut(|data| data.insert_temp(state_id(), Saver {
+            slides: Some(slideshow::Slideshow::new(vec![a.clone(), b.clone()], now)),
+            ..Saver::default()
+        }));
+
+        // Replay the real slideshow and ROOT wake boundaries; the unavailable
+        // source is supplied by an in-memory visibility/cache fixture.
+        let mut frame = |elapsed: Duration, next: &[slideshow::Candidate], pad_wake,
+                         expected: &[(TextureId, Color32)]| {
+            let at = now + elapsed;
+            let mut pad_taken = false;
+            let mut output = ctx.run_ui(RawInput {
+                screen_rect: Some(screen), time: Some(elapsed.as_secs_f64()), ..Default::default()
+            }, |ui| {
+                if pad_wake {
+                    pad_taken = consume_pad_wake(&ctx, Press::A);
+                }
+                let mut saver = ctx.data(|data| data.get_temp::<Saver>(state_id())).unwrap();
+                if saver.started.is_some() && saver.wake {
+                    let interaction = saver.wake;
+                    saver.retire_cover_for_wake(ctx.cumulative_frame_nr(), at, interaction);
+                } else if !saver.fence.active {
+                    if let Some(slides) = saver.slides.as_mut() {
+                        slides.reconcile_sources(next.to_vec(), at, true);
+                        slides.tick(&ctx, at, false, true);
+                        if slides.paint(ui, screen, at, false) {
+                            saver.retain_draw(ctx.cumulative_frame_nr(), at, Kind::Automatic, true, false);
+                        } else {
+                            // Mirror the retained no-cover branch in intercept_native.
+                            saver.started = None;
+                            saver.settled_draw_frame = None;
+                        }
+                    }
+                }
+                ctx.data_mut(|data| data.insert_temp(state_id(), saver));
+            });
+            let owns_cover = ctx.data(|data| data.get_temp::<Saver>(state_id()).unwrap().started.is_some());
+            textures.with_frame(&mut output, |resident, output| {
+                let drawn: Vec<_> = ctx.tessellate(output.shapes.clone(), output.pixels_per_point)
+                    .into_iter()
+                    .filter_map(|p| match p.primitive {
+                        egui::epaint::Primitive::Mesh(mesh) if !mesh.indices.is_empty() => Some(mesh.texture_id),
+                        _ => None,
+                    }).collect();
+                assert_eq!(drawn, expected.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+                assert_eq!(pad_taken, pad_wake);
+                assert_eq!(owns_cover, !expected.is_empty());
+                for &(id, color) in expected {
+                    assert_eq!(resident.image(id).unwrap().pixels, vec![color; 4]);
+                }
+            });
+        };
+
+        const STEP: Duration = Duration::from_millis(400);
+        let rotation = slideshow::HOLD;
+        frame(Duration::ZERO, &[a.clone(), b.clone()], false, &[(red.id(), Color32::RED)]);
+        frame(rotation, &[a.clone(), b.clone()], false,
+            &[(red.id(), Color32::RED), (blue.id(), Color32::BLUE)]);
+        cache.0.lock().unwrap().remove(&b.uri);
+        // Both prior textures still have handles; neither source is still
+        // authorized by the current snapshot. A pending C does not draw.
+        cache.0.lock().unwrap().insert(c.uri.clone(), TexturePoll::Pending { size: None });
+        frame(rotation + STEP / 4, std::slice::from_ref(&c), false, &[]);
+        let green = load(&c, Color32::GREEN);
+        frame(rotation + STEP + STEP / 4, std::slice::from_ref(&c), false,
+            &[(green.id(), Color32::GREEN)]);
+
+        // A cache bucket update may retain C briefly, then must use the new
+        // pixels, without resurrecting B or crossfading to the same artwork.
+        let resize = rotation + STEP * 2;
+        cache.0.lock().unwrap().insert(c_hd.uri.clone(), TexturePoll::Pending { size: None });
+        frame(resize, std::slice::from_ref(&c_hd), false, &[(green.id(), Color32::GREEN)]);
+        let yellow = load(&c_hd, Color32::YELLOW);
+        frame(resize + STEP, std::slice::from_ref(&c_hd), false, &[(yellow.id(), Color32::YELLOW)]);
+        frame(resize + STEP + Duration::from_millis(1), std::slice::from_ref(&c_hd), true, &[]);
+        let retired = ctx.data(|data| data.get_temp::<Saver>(state_id())).unwrap();
+        assert!(retired.slides.is_none() && retired.started.is_none() && retired.fence.active);
+        frame(resize + STEP + Duration::from_millis(17), std::slice::from_ref(&c_hd), false, &[]);
+    }
+
     #[test]
     fn m49c_saver_wake_mixed_repeat_restarts_neutral_and_returns_fresh_input() {
         use egui::{Key, Modifiers, PointerButton, TouchPhase};

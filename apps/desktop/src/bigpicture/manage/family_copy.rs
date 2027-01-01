@@ -1421,7 +1421,10 @@ impl BlockWitness {
     }
 
     fn current(state: &State, key: Key) -> Option<(Self, Instant)> {
+        // A same-viewer personal receipt can arrive before Family catches up.
+        // Retire just this borrowed presentation, not the existing launch gate.
         if identity::viewer(state) != Some(key.0) || !state.online()
+            || state.has_current_catalog_license(key.1)
             || !family::family_guard_scope(state).is_some_and(|scope| scope.has_connection_identity())
         {
             return None;
@@ -1448,6 +1451,7 @@ impl BlockWitness {
     fn same_copy_context(&self, state: &State, key: Key) -> bool {
         self.epoch == state.launch_epoch && self.authority.get(state).is_some()
             && identity::viewer(state) == Some(key.0)
+            && !state.has_current_catalog_license(key.1)
             && matches!(
                 family::inspect(state, key.1).ownership,
                 family::Ownership::Borrowed { owners, lender, preferred_selected }
@@ -3452,6 +3456,95 @@ mod tests {
         assert_eq!(chooser_actions(&released), vec![10]);
         assert_eq!(released.preferred, PreferredCopyState::Owner(8));
         assert!(Catalog::read(&state, sibling).unwrap().occupancy == other.occupancy);
+    }
+
+
+    #[test]
+    fn m49r_borrowed_block_retires_on_exact_conflicting_personal_receipt() {
+        use crate::builtin::library::{FamilyLaunchBlock, family_launch_block};
+
+        let key = (7, 91);
+        let epoch = 41;
+        let (mut state, group) = w47_copy_fixture(&[8, 9]);
+        state.apply(&Event::Link(client::Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: key.0, epoch });
+        state.apply(&Event::InventoryAccess { owner: key.0, key: std::sync::Arc::new(()) });
+        w47_copy_catalogue(&mut state, &group);
+        state.apply(&Event::Apps([key.1, 92].into_iter().map(|app_id| model::OwnedApp {
+            app_id, ..Default::default()
+        }).collect()));
+        state.personas.insert(8, model::Persona {
+            steam_id: 8, name: "Old copy fixture".into(), ..Default::default()
+        });
+        let publish = |state: &mut State, turn, app: Option<AppId>| {
+            for apps in [None, Some(std::sync::Arc::new(app.into_iter().collect()))] {
+                state.apply(&Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+                    owner: key.0, epoch, turn, apps,
+                }));
+            }
+        };
+        let a = model::FamilyPlayingMember { member: 9, owner: 8 };
+        let b = model::FamilyPlayingMember { member: 8, owner: 9 };
+        w47_copy_running(&mut state, key.1, vec![a, b]);
+        let mut sheet = BlockSheet::open(&state, key, 1, 10).expect("occupied borrowed copies");
+        let (title, details, review) = sheet.presentation(&state);
+        assert_eq!(title, t!("All family copies in use"));
+        assert!(!review && details.iter().any(|line| line.contains("Old copy fixture")));
+
+        publish(&mut state, 1, Some(92));
+        assert!(state.has_current_catalog_license(92));
+        assert!(!state.has_current_catalog_license(key.1));
+        w47_copy_running(&mut state, key.1, vec![a]);
+        assert!(sheet.observe(&state).is_some(), "the other title must not retire this sheet");
+        let (title, _, review) = sheet.presentation(&state);
+        assert_eq!(title, t!("Preferred copy in use"));
+        assert_eq!(sheet.secondary_action(&state, review), Some(BlockAction::Review));
+        let close = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 48.0));
+        sheet.last_buttons = Some(BlockButtons {
+            frame: 11, scale_bits: 1.0_f32.to_bits(), viewport: egui::ViewportId::ROOT,
+            wake: None, close, review: Some(close.translate(egui::vec2(0.0, 50.0))),
+            held: Some(BlockAction::Review), scroll_only: false,
+        });
+        sheet.last_secondary = Some(BlockAction::Review);
+        sheet.offset = 24.0;
+
+        publish(&mut state, 2, Some(key.1));
+        assert!(state.has_current_catalog_license(key.1));
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::PreferredLenderBusy),
+            "presentation does not change the existing launch check");
+        assert!(sheet.observe(&state).is_none());
+        let (title, details, review) = sheet.presentation(&state);
+        assert_eq!(title, t!("Copy availability unknown"));
+        assert!(details.iter().all(|line| !line.contains("Old copy fixture")));
+        assert!(!review && sheet.secondary_action(&state, review).is_none());
+        assert!(sheet.last_buttons.is_none() && sheet.last_secondary.is_none());
+        assert_eq!(sheet.offset, 0.0);
+        w47_copy_running(&mut state, key.1, vec![a, b]);
+        assert!(BlockSheet::open(&state, key, 1, 12).is_none(), "do not reopen obsolete borrowed details");
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+
+        // Loss of the contradictory receipt cannot revive the old sheet or press.
+        publish(&mut state, 3, None);
+        assert!(!state.has_current_catalog_license(key.1));
+        assert!(sheet.observe(&state).is_none());
+        assert!(sheet.witness.is_none());
+        assert!(BlockSheet::open(&state, key, 1, 13).is_some(), "fresh entry may use current evidence");
+
+        // Same-title ownership replacement on a fresh open does not revive
+        // old borrowed UI, even when an exact report for the new pool arrives first.
+        let mut sheet = BlockSheet::open(&state, key, 1, 14).unwrap();
+        let mut group = group;
+        group.members.push(model::FamilyMember {
+            steam_id: 10, role: model::FamilyRole::Adult, ..Default::default()
+        });
+        group.shared[0].owners = vec![9, 10];
+        group.preferred = vec![(key.1, 9)];
+        w47_copy_catalogue(&mut state, &group);
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 10, owner: 9 }]);
+        assert!(sheet.observe(&state).is_none());
+        let (_, details, review) = sheet.presentation(&state);
+        assert!(details.iter().all(|line| !line.contains("Old copy fixture")));
+        assert!(!review && sheet.secondary_action(&state, review).is_none());
     }
 
     fn chooser_fixture() -> (State, Family) {

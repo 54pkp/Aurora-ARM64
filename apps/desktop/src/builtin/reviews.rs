@@ -2137,6 +2137,139 @@ mod review_editor_tests {
     }
 
     #[test]
+    fn w53_m49s_review_cross_game_cancel_reopen_retires_old_draft() {
+        for deleted in [false, true] {
+            let egui = egui::Context::default();
+            ui::install_fonts(&egui);
+            let theme = Theme::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1440.0, 1000.0));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let client = client::Client::from_sender(tx);
+            let me = 76561198000000017;
+            let mut state = client::State::default();
+            state.apply(&client::Event::LoggedIn { steam_id: me, account: "fixture".into() });
+            state.apply(&client::Event::LaunchEpoch { owner: me, epoch: 1 });
+            state.apply(&client::Event::Link(client::Link::Online));
+            let local = local::LocalState::default();
+            let mut registry = extensions::Registry::default();
+            let mut actions = Vec::new();
+            let mut frames = crate::test_textures::FrameTextures::default();
+            let mut show = |window: &mut ReviewWindow, events: Vec<egui::Event>,
+                        registry: &mut extensions::Registry, actions: &mut Vec<extensions::Action>| {
+                let mut open = false;
+                let cancel_label = t!("Cancel").to_string();
+                let mut output = egui.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                    |ui| {
+                        let mut ctx = extensions::Ctx::new(
+                            &state, &local, &theme, 1.0, &client, registry, actions,
+                        );
+                        open = window.show(ui, &theme, &mut ctx);
+                    },
+                );
+                frames.with_frame(&mut output, |_, output| {
+                    let cancel = output.shapes.iter().find_map(|clip| match &clip.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == cancel_label => {
+                            let pos = text.pos + text.galley.rect.center().to_vec2();
+                            clip.clip_rect.contains(pos).then_some(pos)
+                        }
+                        _ => None,
+                    });
+                    (open, cancel)
+                })
+            };
+            let deliver = |window: &mut ReviewWindow, event: client::Event,
+                           registry: &mut extensions::Registry, actions: &mut Vec<extensions::Action>| {
+                let mut ctx = extensions::Ctx::new(
+                    &state, &local, &theme, 1.0, &client, registry, actions,
+                );
+                window.on_event(&event, &mut ctx);
+            };
+            let own = |app_id, ticket: Arc<()>, text: &str| client::Event::MyReview {
+                app_id,
+                ticket,
+                result: Ok(Some(model::UserReview { app_id, text: text.into(), ..Default::default() })),
+            };
+
+            let mut old = ReviewWindow::new(17, "Old", true, true);
+            assert!(show(&mut old, vec![], &mut registry, &mut actions).0);
+            assert_eq!(reopen_review_commands(&mut rx, 17).0, 1);
+            let old_ticket = Arc::new(());
+            deliver(&mut old, own(17, old_ticket.clone(), "old confirmed review"),
+                &mut registry, &mut actions);
+            old.text = "old submitted draft".into();
+            old.recommended = Some(true);
+            old.public = Some(true);
+            old.allow_comments = Some(false);
+            old.confirm_delete = deleted;
+            // Do not send a write. Only allocate the real editor's synthetic request identity.
+            let (used_ticket, old_request) = old.begin(deleted).unwrap();
+            assert!(Arc::ptr_eq(&used_ticket, &old_ticket));
+            old.confirm_delete = false;
+            drop(old);
+
+            let mut other = ReviewWindow::new(18, "Other", true, true);
+            assert!(show(&mut other, vec![], &mut registry, &mut actions).0);
+            assert_eq!(reopen_review_commands(&mut rx, 18).0, 1);
+            let other_ticket = Arc::new(());
+            deliver(&mut other, own(18, other_ticket.clone(), "other saved review"),
+                &mut registry, &mut actions);
+            other.text = "other unsaved edit".into();
+            other.recommended = Some(false);
+            other.public = Some(false);
+            other.allow_comments = Some(true);
+            assert!(show(&mut other, vec![], &mut registry, &mut actions).0);
+            let other_editor = other.editor_id;
+            let old_success = || client::Event::ReviewSaved {
+                app_id: 17, request: old_request.clone(), deleted, result: Ok(()),
+            };
+            deliver(&mut other, old_success(), &mut registry, &mut actions);
+            deliver(&mut other, own(17, Arc::new(()), "stale different-game result"),
+                &mut registry, &mut actions);
+            assert_eq!(other.text, "other unsaved edit");
+            assert_eq!(other.editor_id, other_editor, "old game must not retire the current editor");
+            assert_eq!(other.posting_options(), Some((false, false, true)));
+            assert!(other.ticket.as_ref().is_some_and(|ticket| Arc::ptr_eq(ticket, &other_ticket)));
+            assert!(!other.draft_needs_resume && !other.waiting);
+
+            // Click the actual painted Cancel button, with its visible position
+            // derived from the same output the texture guard consumed.
+            let (open, cancel) = show(&mut other, vec![], &mut registry, &mut actions);
+            assert!(open);
+            let cancel = cancel.expect("current draft must have a visible Cancel button");
+            assert!(show(&mut other, review_click(cancel, true), &mut registry, &mut actions).0);
+            assert!(show(&mut other, review_click(cancel, false), &mut registry, &mut actions).0);
+            assert!(!other.editing && other.text.is_empty() && other.posting_options().is_none());
+            assert!(matches!(other.own_read.as_ref(), Some(Ok(Some(r))) if r.text == "other saved review"));
+            assert_ne!(other.editor_id, other_editor);
+            assert_eq!(reopen_review_commands(&mut rx, 18).0, 0);
+            drop(other);
+
+            let mut reopened = ReviewWindow::new(17, "Old", true, true);
+            assert!(show(&mut reopened, vec![], &mut registry, &mut actions).0);
+            assert_eq!(reopen_review_commands(&mut rx, 17).0, 1);
+            // The previous terminal can precede the deferred read in this visit.
+            deliver(&mut reopened, old_success(), &mut registry, &mut actions);
+            assert!(reopened.waiting && reopened.ticket.is_none() && reopened.text.is_empty());
+            let fresh_ticket = Arc::new(());
+            deliver(&mut reopened, own(17, fresh_ticket.clone(), "fresh old-game review"),
+                &mut registry, &mut actions);
+            assert_eq!(reopened.text, "fresh old-game review");
+            assert!(reopened.ticket.as_ref().is_some_and(|ticket| Arc::ptr_eq(ticket, &fresh_ticket)));
+            let retained_editor = reopened.editor_id;
+            reopened.text = "fresh unsaved edit after reopen".into();
+            deliver(&mut reopened, own(18, Arc::new(()), "stale cancelled-game result"),
+                &mut registry, &mut actions);
+            deliver(&mut reopened, client::Event::ReviewSaved {
+                app_id: 17, request: old_request, deleted, result: Err("retired request failure".into()),
+            }, &mut registry, &mut actions);
+            assert!(show(&mut reopened, vec![], &mut registry, &mut actions).0);
+            assert_eq!(reopened.editor_id, retained_editor);
+            assert_eq!(reopened.text, "fresh unsaved edit after reopen");
+            assert_eq!(reopen_review_commands(&mut rx, 17).0, 0);
+        }
+    }
+    #[test]
     fn w53_review_narrow_rows_and_delete_stay_inside_content_at_scaled_widths() {
         let theme = Theme::default();
         let row = model::AppReview {

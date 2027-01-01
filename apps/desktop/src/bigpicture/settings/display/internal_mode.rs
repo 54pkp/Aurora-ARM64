@@ -1744,6 +1744,169 @@ mod tests {
     }
 
     #[test]
+    fn m49u_internal_preview_rollback_does_not_reuse_a_shrunk_or_wrong_rate_choice() {
+        use std::{cell::{Cell, RefCell}, rc::Rc};
+
+        fn frame<R>(textures: &mut crate::test_textures::FrameTextures, ctx: &egui::Context,
+            input: egui::RawInput, mut body: impl FnMut(&mut egui::Ui) -> R) -> R {
+            let mut result = None;
+            let mut out = ctx.run_ui(input, |ui| { result = Some(body(ui)); });
+            textures.finish(&mut out);
+            result.unwrap()
+        }
+
+        super::super::super::tests::with_slim_settings_host(|ctx, app| {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(850.0, 500.0));
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let input = || egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
+            let scope = scope();
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.open_settings_at(DISPLAY, 1.0);
+            bp.focus.current = Some(row_id(MODE));
+            let mut initial = fixture();
+            let original = initial.current.unwrap();
+            let alternative = Mode { width: 720, height: 1280, ..original };
+            initial.choice = Some(ModeChoice::Override(original.into()));
+            initial.resolutions = vec![original.into(), alternative.into()];
+            let mut narrow = initial.clone();
+            narrow.resolutions = vec![original.into()];
+            let observed = Rc::new(RefCell::new(initial.clone()));
+            let attempts = Rc::new(Cell::new(0));
+            let accepted = Rc::new(Cell::new(0));
+            let select = {
+                let (observed, attempts, accepted) = (observed.clone(), attempts.clone(), accepted.clone());
+                move |_: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+                      owner: Scope, source: &Readback, choice: ModeChoice, return_row| {
+                    start_checked(f, ctx, owner, Some(scope), source, choice, return_row, |source, choice| {
+                        attempts.set(attempts.get() + 1);
+                        // The injected observer applies the native guardian's exact-source
+                        // rule; it has no display backend or writable preference.
+                        if *source != *observed.borrow() {
+                            return Err("Synthetic candidate roster changed".into());
+                        }
+                        let number = accepted.get() + 1;
+                        accepted.set(number);
+                        assert_eq!(choice, ModeChoice::Override(alternative.into()));
+                        Ok(70 + number)
+                    });
+                }
+            };
+            let projection = |s: &Readback| {
+                let rows = idle_rows_with(s, scope, select.clone());
+                let row = rows.into_iter().find(|r| matches!(r, Row::Choice { key, .. } if key == MODE)).unwrap();
+                let Row::Choice { value, step, .. } = row else { unreachable!() };
+                (value, step)
+            };
+            let (initial_label, painted) = projection(&initial);
+            assert_eq!(initial_label, "1920 × 1080 @ 120.000 Hz");
+            let menu = painted.menu.as_ref().unwrap();
+            let old_keys = menu.entries.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+            assert_eq!(menu.selected, Some(1));
+            assert_eq!(menu.entries[2].1, "1280 × 720 @ 120.000 Hz");
+
+            // The same generation can expose a smaller catalogue before the old
+            // painted effect runs. A failed begin is not an active review.
+            *observed.borrow_mut() = narrow.clone();
+            let mut run = Some(painted.run);
+            let actions = frame(&mut textures, ctx, input(), |ui| {
+                let mut actions = Vec::new();
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.0, view: screen, pad: 24.0, now: 1.0, x: false, y: false, lt: false,
+                    rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                if let Some(run) = run.take() { run(&mut bp, &mut f, ui.ctx(), ChoiceChange::Pick(2)); }
+                actions
+            });
+            assert!(matches!(&actions[..], [Action::Toast(note)] if note == t!("Could not save display settings.")));
+            assert!(review(ctx).is_none());
+            assert_eq!((attempts.get(), accepted.get()), (1, 0));
+            assert_eq!(bp.focus.current, Some(row_id(MODE)));
+            let (label, rebuilt) = projection(&narrow);
+            assert_eq!(label, initial_label);
+            let rebuilt = rebuilt.menu.unwrap();
+            assert_eq!(rebuilt.selected, Some(1));
+            assert_eq!(rebuilt.entries.len(), 2);
+            assert!(rebuilt.entries.iter().all(|(key, _)| !old_keys.contains(key)));
+
+            for (phase, exact) in [(Phase::Failed, true), (Phase::Reverted, true), (Phase::Reverted, false)] {
+                // A fresh selection may start once a matching catalogue returns.
+                *observed.borrow_mut() = initial.clone();
+                let mut run = Some(projection(&initial).1.run);
+                let actions = frame(&mut textures, ctx, input(), |ui| {
+                    let mut actions = Vec::new();
+                    let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                        s: 1.0, view: screen, pad: 24.0, now: 1.0, x: false, y: false, lt: false,
+                        rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                    if let Some(run) = run.take() { run(&mut bp, &mut f, ui.ctx(), ChoiceChange::Pick(2)); }
+                    actions
+                });
+                assert!(actions.is_empty());
+                let r = review(ctx).unwrap();
+                assert_eq!(r.target, alternative);
+                assert_eq!(review_return(ctx, &r), MODE);
+                let mut cancels = 0;
+                let mut writes = 0;
+                let mut stage = |source: &Readback, bp: &mut BigPicture| {
+                    frame(&mut textures, ctx, input(), |ui| {
+                        let mut actions = Vec::new();
+                        let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                            s: 1.0, view: screen, pad: 24.0, now: 1.0, x: false, y: false, lt: false,
+                            rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                        let rows = step_review_pass(bp, &mut f, ui.ctx(), Some(scope), ui.ctx().cumulative_frame_nr(),
+                            source, |_, _| cancels += 1, |_, _| {}, |_, _, _, _| { writes += 1; Ok(()) });
+                        (rows, actions)
+                    })
+                };
+
+                let applying = Readback { phase: Phase::Applying, ticket: Some(r.ticket), remaining_ms: 8_000,
+                    ..initial.clone() };
+                let (rows, actions) = stage(&applying, &mut bp);
+                assert!(actions.is_empty());
+                assert!(matches!(&rows.unwrap()[..], [Row::Choice { key, .. }] if key == MODE));
+                let preview = Readback { phase: Phase::Preview, current: Some(alternative), ..applying };
+                if phase == Phase::Reverted {
+                    let (rows, actions) = stage(&preview, &mut bp);
+                    assert!(matches!(&rows.unwrap()[..], [Row::Choice { .. }, Row::Button { key, .. }, Row::Button { .. }] if key == CANCEL));
+                    assert!(actions.is_empty());
+                    assert_eq!(bp.focus.current, Some(row_id(CANCEL)));
+                    let mut pending = review(ctx).unwrap();
+                    assert!(pending.deliberate(Some(scope), &preview, ctx.cumulative_frame_nr()));
+                    // Inject the received Cancel acknowledgement, not a device command.
+                    pending.decision = Some(false);
+                    store_review(ctx, pending);
+                }
+                let mut terminal = Readback { phase, ticket: Some(r.ticket), detail: "Internal mode cancelled".into(),
+                    ..narrow.clone() };
+                if !exact { terminal.current.as_mut().unwrap().mhz = 60_000; }
+                let (rows, actions) = stage(&terminal, &mut bp);
+                assert!(rows.is_none());
+                assert_eq!(bp.focus.current, Some(row_id(MODE)));
+                assert!(review(ctx).is_none());
+                assert!(ctx.data(|d| d.get_temp::<ReviewReturn>(review_return_key())).is_none());
+                assert!(matches!(&actions[..], [Action::Toast(note)] if match (phase, exact) {
+                    (Phase::Failed, _) => note == t!("Display mode preview failed. Current output is not confirmed."),
+                    (Phase::Reverted, true) => note.contains(t!("Previous display mode restored."))
+                        && note.ends_with("1920 × 1080 @ 120.000 Hz"),
+                    (Phase::Reverted, false) => note == t!("Output guardian receipt unavailable; restoration is not confirmed."),
+                    _ => false,
+                }));
+                let (rows, actions) = stage(&terminal, &mut bp);
+                assert!(rows.is_none() && actions.is_empty(), "late duplicate must not spend a receipt");
+                assert_eq!((writes, cancels), (0, 0));
+
+                let (label, fresh) = projection(&terminal);
+                let fresh = fresh.menu.unwrap();
+                let hz = if exact { "120.000 Hz" } else { "60.000 Hz" };
+                assert!(label.ends_with(hz));
+                assert_eq!(fresh.selected, Some(1));
+                assert_eq!(fresh.entries.len(), 2);
+                assert!(fresh.entries.iter().all(|(key, label)| !old_keys.contains(key) && label.ends_with(hz)));
+            }
+            assert_eq!((attempts.get(), accepted.get()), (4, 3));
+        });
+    }
+
+    #[test]
     fn internal_receipt_io_does_not_block_frames() {
         use std::sync::mpsc;
         use std::time::Duration;

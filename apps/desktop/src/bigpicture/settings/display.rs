@@ -3547,6 +3547,108 @@ mod w09_st04_scale_tests {
     }
 
     #[test]
+    fn m49u_auto_manual_cancel_repaints_saved_view_without_changing_text() {
+        use crate::bigpicture::picture_scale;
+        use crate::bigpicture::steam_ui::settings_paint as paint;
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let label = "Display";
+        for (ppi, expected_auto) in [(None, 1.0), (Some(180.0), 1.0 + 0.38 * (55.0 / 90.0))] {
+            for saved_text in [100, 150] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let saved = ViewScalePreference::Manual(1.37).request_auto(true).unwrap();
+                let scope = w52_display_anchor_scope(7);
+                paint::publish_native_text_scale(&ctx, saved_text);
+
+                let mut manual_review = None;
+                let mut text_review = None;
+                for (pass, wanted_view, wanted_text) in [
+                    (0, expected_auto, saved_text),
+                    (1, 1.0, saved_text),
+                    (2, 1.5, saved_text),
+                    (3, expected_auto, saved_text),
+                    (4, expected_auto, 250 - saved_text),
+                    (5, expected_auto, saved_text),
+                ] {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    }, |ui| {
+                        let ctx = ui.ctx();
+                        let section = if pass >= 4 { ACCESSIBILITY } else { DISPLAY };
+                        if (1..=2).contains(&pass) {
+                            let owner = if pass == 1 { ScaleFocusOwner::Auto } else { ScaleFocusOwner::ManualView };
+                            let next = if pass == 1 { 1.0 } else { 1.5 };
+                            let prior = scale_preview(ctx, DISPLAY);
+                            let existing = display_scale_anchor(ctx);
+                            let review = sc_scale_01_seed_preview(ctx, DISPLAY, owner,
+                                ScaleEdit::View { expected: saved, next: ViewScalePreference::Manual(next) });
+                            let scroll = if pass == 1 { (77.0, 81.0) } else { (333.0, 352.0) };
+                            let anchor = DisplayScaleAnchor::advance(prior, existing, Some(scope), scroll, review).unwrap();
+                            let anchor_id = display_scale_anchor_id(ctx);
+                            ctx.data_mut(|d| d.insert_temp(anchor_id, anchor));
+                            manual_review = Some(review);
+                        }
+                        if pass == 3 {
+                            let shown = manual_review.unwrap();
+                            assert!(take_cancelled_scale_preview(ctx, DISPLAY, 8, shown, Some(scope), Some(saved)).is_none());
+                            let (_, anchor) = take_cancelled_scale_preview(ctx, DISPLAY, 7, shown, Some(scope), Some(saved)).unwrap();
+                            let anchor = anchor.unwrap();
+                            assert_eq!(anchor.first_owner, ScaleFocusOwner::Auto);
+                            assert_eq!(anchor.scroll, (77.0, 81.0));
+                            assert!(take_cancelled_scale_preview(ctx, DISPLAY, 7, shown, Some(scope), Some(saved)).is_none());
+                        }
+                        if pass == 4 {
+                            text_review = Some(SettingsScalePreview { section, frame: ctx.cumulative_frame_nr(), visit: 8,
+                                owner: ScaleFocusOwner::Text,
+                                edit: ScaleEdit::Text { expected: saved_text, next: 250 - saved_text }, deadline: None });
+                            let id = scale_preview_id(ctx);
+                            ctx.data_mut(|d| d.insert_temp(id, text_review.unwrap()));
+                        }
+                        if pass == 5 {
+                            let (_, anchor) = take_cancelled_scale_preview(ctx, section, 8, text_review.unwrap(), None, Some(saved)).unwrap();
+                            assert!(anchor.is_none(), "a text draft must not acquire a view-scale anchor");
+                        }
+                        let visit = if section == ACCESSIBILITY { 8 } else { 7 };
+                        let draft = refresh_scale_preview(ctx, section, visit, true)
+                            .filter(|p| p.matches_saved(saved_text, Some(saved)));
+                        let view = draft.and_then(SettingsScalePreview::view).map_or(saved, |(_, next)| next);
+                        let prospective_text = current_accessibility_text_value(draft, visit, saved_text);
+                        paint::publish_settings_text_preview(ctx, (prospective_text != saved_text).then_some(prospective_text));
+                        let scale = picture_scale(screen, 1.0, 1.0, if view.is_auto() { ppi } else { None },
+                            view.effective_multiplier(), true);
+                        record_settings_page_scale(ctx, Some((scale, Some(scale))));
+                        assert!((rendered_settings_scale(ctx).unwrap() - wanted_view).abs() < 0.001);
+                        assert_eq!(paint::native_text_scale_pct(ctx), saved_text);
+                        assert_eq!(paint::settings_text_scale_pct(ctx), wanted_text);
+                        assert_eq!(saved.manual_restore_value().to_bits(), 1.37_f32.to_bits());
+                        let bounds = Rect::from_min_size(pos2(12.0, 20.0), vec2(340.0, 80.0));
+                        let painter = ui.painter().with_clip_rect(bounds);
+                        let galley = paint::launcher_category_galley(&painter, label,
+                            egui::FontId::proportional(16.0), egui::Color32::WHITE, bounds.width(), scale);
+                        painter.galley(bounds.min, galley, egui::Color32::WHITE);
+                        paint::publish_settings_scale_readback(ctx, Some((paint::settings_text_scale_pct(ctx), scale, scale, draft.is_some())));
+                        let sample = paint::settings_scale_readback(ctx).unwrap();
+                        assert_eq!(sample.0, wanted_text);
+                        assert_eq!(sample.3, matches!(pass, 1 | 2 | 4));
+                    });
+                    textures.finish(&mut out);
+                    let fonts: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == label =>
+                            Some(text.galley.job.sections[0].format.font_id.size),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(fonts.len(), 1);
+                    let wanted_font = 16.0 * wanted_view * (f32::from(wanted_text) / 100.0);
+                    assert!((fonts[0] - wanted_font).abs() < 0.01, "frame {pass}: {fonts:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sc_scale_01_save_and_cancel_consume_the_initiating_row_once() {
         let ctx = egui::Context::default();
         let manual = ViewScalePreference::Manual(1.25);

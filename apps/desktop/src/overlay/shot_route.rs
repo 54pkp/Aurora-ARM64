@@ -1279,6 +1279,95 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m49s_competing_native_edges_then_public_other_game_late_error() {
+        use crate::overlay::{claim_admitted_shot, drain_shot_workers, ShotClaim, ShotOrigin};
+        use crate::overlay::screenshot_receipts::{CaptureGate, CaptureKey, CaptureWorker,
+            PostGameShots, ManagedTerminalOrder};
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let old = identity();
+        let new = Identity { app: old.app + 1, revision: old.revision + 1,
+            game_instance: old.game_instance + 1, include_ui: true, ..old };
+        let owner = model::account_id(old.owner);
+        let old_key = CaptureKey::for_game(old.app, owner, Some((old.app, start))).unwrap();
+        let new_launch = at(40);
+        let new_key = CaptureKey::for_game(new.app, owner, Some((new.app, new_launch))).unwrap();
+        let new_scope = RecordingScope { app_id: new.app, session: new.revision, ..scope() };
+        let new_proof = PublicProof { scope: ManagedRenderScope { app_id: new.app,
+            playing_revision: new.revision, ..proof().scope }, ..proof() };
+        for pad_first in [false, true] {
+            for error_before_public_receipt in [false, true] {
+                let mut route = Route::default();
+                let mut gate = CaptureGate::default();
+                let mut feedback = PostGameShots::default();
+                let mut jobs = Vec::new();
+                let ctx = egui::Context::default();
+
+                // Pad and menu/system request arrive on the same native game.
+                route.publish_witnessed(Some((old, start)), start);
+                let pad = route.stamp(at(1)).unwrap();
+                if pad_first {
+                    assert!(route.admit(pad, at(2)));
+                    assert!(!route.request(at(2)));
+                } else {
+                    assert!(route.request(at(2)));
+                    assert!(!route.admit(pad, at(2)));
+                }
+                let a = route.pending(at(2)).unwrap();
+                assert_eq!(claim_admitted_shot(&mut gate, &jobs, a, old_key, at(2)), ShotClaim::Ready);
+                assert!(route.begin(a, scope(), at(2)));
+                let (worker, tx) = CaptureWorker::new(old_key, at(2));
+                let origin = ShotOrigin::NativeGameFrame { ticket: a };
+                jobs.push((worker, origin));
+                let delayed = route.stamp(at(3)).unwrap();
+                assert!(!route.request(at(4)));
+
+                // Switch games, now to a public-renderer offer. The old native
+                // worker is still pending, but only the new exact key can claim.
+                route.publish_witnessed(Some((new, new_launch)), new_launch);
+                assert!(!route.admit(delayed, at(41)));
+                assert!(!native_commit_proven(&route, a, &scope(), at(41), true, false));
+                assert!(route.request(at(42)));
+                let b = route.pending(at(42)).unwrap();
+                assert!(b.request_id() > a.request_id());
+                assert_eq!(claim_admitted_shot(&mut gate, &jobs, b, new_key, at(42)), ShotClaim::Ready);
+                assert!(!route.begin(b, new_scope.clone(), at(42)));
+                assert!(route.begin_public(b, new_scope.clone(), new_proof, at(42)));
+                assert!(!route.request(at(43)));
+                assert!(route.accept_public(b, &new_scope, new_proof, at(43)));
+
+                let accept_b = |route: &mut Route, feedback: &mut PostGameShots, now| {
+                    assert!(route.consume_public_receipt(b, new_proof, now));
+                    assert_eq!(feedback.managed_terminal(new_key, b.request_id()), ManagedTerminalOrder::Fresh);
+                    assert!(!route.consume_public_receipt(b, new_proof, now));
+                };
+                if !error_before_public_receipt { accept_b(&mut route, &mut feedback, at(44)); }
+                let late = Err("synthetic-old-window-failure".to_owned());
+                tx.send(late.clone()).unwrap();
+                assert_eq!(drain_shot_workers(&mut jobs, &ctx, false, at(45), |ticket| route.finish(ticket)),
+                    vec![(old_key, origin, late)]);
+                assert!(jobs.is_empty());
+                assert!(drain_shot_workers(&mut jobs, &ctx, false, at(45), |ticket| route.finish(ticket)).is_empty());
+                assert!(!old_key.native_receipt_context(old, new.owner, new.login, new.login_generation,
+                    old_key.is_current(owner, Some((new.app, new_launch))), false,
+                    Some(new.app), new.revision, new.game_instance));
+                if error_before_public_receipt {
+                    assert!(public_commit_proven(&route, b, new_proof, at(45), true, false));
+                    accept_b(&mut route, &mut feedback, at(46));
+                }
+                // The current admitted public terminal is unchanged; neither
+                // a stale native producer nor a second public receipt can arm.
+                assert_eq!(feedback.managed_terminal(new_key, b.request_id()), ManagedTerminalOrder::Replay);
+                assert!(!route.consume_public_receipt(b, new_proof, at(47)));
+                assert!(!route.admit(delayed, at(47)));
+                assert!(route.pending(at(47)).is_none());
+                assert!(route.active.is_none());
+            }
+        }
+    }
     #[test]
     fn w53_shot_route_guard_hold_never_retargets_or_extends_ttl() {
         let t = Instant::now();

@@ -611,6 +611,65 @@ fn w52_post_game_same_app_relaunch_retires_an_unreported_save() {
         LateSavedShot::default());
 }
 
+
+#[cfg(test)]
+#[test]
+fn m49s_newer_saved_window_feedback_rejects_late_error_and_duplicate_terminal() {
+    use super::shot_route::Identity;
+    use ManagedTerminalOrder::{Fresh, Replay, Superseded};
+    use std::time::{Duration, Instant};
+
+    // The same path label and launch are not the window witness. In-memory
+    // receipt metadata is fabricated explicitly; no file is opened or written.
+    let start = Instant::now();
+    let done = start + Duration::from_millis(100);
+    let steam = 76_561_197_960_265_728_u64 + 8;
+    let old = Identity { owner: steam, login: 2, app: 9, revision: 3,
+        login_generation: 4, game_instance: 5, include_ui: false };
+    let current = Identity { revision: 6, game_instance: 7, ..old };
+    let key = CaptureKey::for_game(current.app, 8, Some((current.app, start))).unwrap();
+    assert!(key.is_current(8, Some((current.app, start))));
+    let admit = |id| key.native_receipt_context(id, current.owner, current.login,
+        current.login_generation, true, false, Some(current.app), current.revision, current.game_instance);
+    let mut log = ReceiptLog::default();
+    let mut post = PostGameShots::default();
+    let saved = ScreenshotReceipt { app_id: key.game, account_id: key.owner,
+        outcome: ReceiptOutcome::Saved { path: Some(PathBuf::from("synthetic-persisted-receipt.png")) },
+        upload: UploadDisposition::LocalOnly };
+    let (mut old_job, old_tx) = CaptureWorker::new(key, start);
+    let (mut new_job, new_tx) = CaptureWorker::new(key, start);
+    new_tx.send(Ok(PathBuf::from("synthetic-persisted-receipt.png"))).unwrap();
+    assert!(new_job.poll_allowed(true, done).unwrap().is_ok());
+    assert!(admit(current));
+    assert_eq!(post.managed_terminal(key, 11), Fresh);
+    assert!(log.push_fixture_saved(saved.clone()));
+    assert!(!log.push_fixture_saved(saved.clone()));
+    assert!(new_job.poll_allowed(true, done).is_none());
+    assert_eq!(post.managed_terminal(key, 11), Replay);
+
+    // The old renderer can still report its synthetic error. Same launch
+    // alone is insufficient; even an admitted older serial from the same
+    // window would be feedback-only Superseded, never overwrite the save.
+    old_tx.send(Err("synthetic-retired-window-failure".into())).unwrap();
+    let error = old_job.poll_allowed(true, done).unwrap().unwrap_err();
+    assert_eq!(error, "synthetic-retired-window-failure");
+    assert!(!admit(old));
+    assert_eq!(post.managed_terminal(key, 10), Superseded);
+    assert!(old_job.poll_allowed(true, done).is_none());
+    assert_eq!(log.entries.len(), 1);
+    assert_eq!(log.entries.back(), Some(&saved));
+
+    // A different, positively current newer terminal can report failure.
+    // Reject replay of the earlier success rather than treating it as latest.
+    assert_eq!(post.managed_terminal(key, 12), Fresh);
+    let newer = ScreenshotReceipt { app_id: key.game, account_id: key.owner,
+        outcome: ReceiptOutcome::Failed { reason: "synthetic-current-window-failure".into() }, upload: UploadDisposition::LocalOnly };
+    assert!(log.push_allowed(true, newer.clone()));
+    assert_eq!(post.managed_terminal(key, 11), Superseded);
+    assert_eq!(log.entries.len(), 2);
+    assert_eq!(log.entries.back(), Some(&newer));
+}
+
 /// Capture receipts stay strictly local unless the user explicitly initiates an
 /// upload elsewhere. Capture never auto-uploads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

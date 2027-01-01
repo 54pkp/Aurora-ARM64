@@ -2188,6 +2188,114 @@ mod tests {
     }
 
     #[test]
+    fn m49s_exit_preserves_surviving_root_focus_and_requires_fresh_input() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let screen = Rect::from_min_size(pos2(31.0, 17.0), vec2(660.0, 530.0));
+        let host = Rect::from_min_max(screen.min + vec2(9.0, 8.0), screen.max - vec2(7.0, 127.0));
+        let idle = sample_idle_model(MainMenuRoute::Library);
+        let title = "Synthetic long running game title ".repeat(18);
+        let running = MainMenuModel {
+            running_game: Some(MainMenuRunningGame {
+                app_id: 42, name: title.clone(), icon_uri: None,
+                in_game: true, can_resume: true, closing: false, controls_available: true,
+                guides: Ok(None), achievement_notice: None, notes_available: true,
+                recording_available: false, recording: None, can_switch_windows: false,
+            }),
+            ..sample_idle_model(MainMenuRoute::Library)
+        };
+        let before = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4, account: None };
+        let after = MainMenuScope { playing_revision: 4, ..before };
+        let restarted = MainMenuScope { playing_revision: 5, ..before };
+        let opener = running_game_item_id();
+        let library = main_menu_item_id("library");
+        let store = main_menu_item_id("store");
+        let click = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+
+        for scale in [1.0, 1.42, 1.50] {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut focus = Focus::default();
+            // Store is a selected permanent row, but Library owns the marker.
+            focus.current = Some(store);
+            let mut scroll = Scroller::default();
+            let mut selection = MainMenuSelection::default();
+            let mut now = 0.0;
+            let mut frame = |model: &MainMenuModel, scope, pressed, events| {
+                now += 1.0 / 30.0;
+                let mut result = (None, false);
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), events, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(host);
+                    focus.begin_drawer(ui, None, pressed, |_| false, true);
+                    result = draw(&mut focus, &mut scroll, &mut selection, scope, ui,
+                        screen, scale, 1.0, 0.0, false, true, true, false, model, None);
+                });
+                textures.finish(&mut output);
+                let title_paint = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == title =>
+                        Some((text.galley.elided, text.galley.rows.len(), shape.clip_rect)),
+                    _ => None,
+                });
+                let rect = |id| selection.previous.iter().find(|row| row.id == id).map(|row| row.rect);
+                (
+                    result, focus.current, rect(opener), rect(store), rect(library), title_paint,
+                    selection.native_footer_row_available(opener),
+                )
+            };
+
+            frame(&running, before, false, vec![]);
+            let first = frame(&running, before, false, vec![]);
+            assert_eq!(first.1, Some(store));
+            let game = first.2.expect("running entry must be registered");
+            let old_store = first.3.expect("visible running-era Store");
+            let (elided, rows, clip) = first.5.expect("actual long title paint");
+            assert!(elided && rows == 1 && game.contains_rect(clip) && host.contains_rect(clip));
+            assert!(first.6, "visible game row is initially available to the native footer");
+            let down = old_store.center();
+            let pressed = frame(&running, before, false, vec![Event::PointerMoved(down), click(down, true)]);
+            assert_eq!(pressed.0, (None, false));
+
+            // Teardown between down and up moves the permanent rows: the
+            // retained Store focus is not replaced by the active Library.
+            let gone = frame(&idle, after, true, vec![]);
+            assert_eq!(gone.0, (None, false), "old A must not pick the changed presentation");
+            assert_eq!(gone.1, Some(store), "active Library must not steal live Store");
+            assert!(gone.2.is_none() && gone.5.is_none() && !gone.6);
+            let released = frame(&idle, after, false, vec![click(down, false)]);
+            assert_eq!(released.0, (None, false), "old click must not select a shifted row");
+            assert_eq!(released.1, Some(store));
+            let settled = frame(&idle, after, false, vec![]);
+            let new_store = settled.3.expect("permanent Store is again selectable");
+            assert_ne!(new_store, old_store, "the fixture must actually reflow");
+            assert!(host.contains_rect(new_store) && settled.4.is_some());
+            assert_eq!(frame(&idle, after, true, vec![]).0,
+                (Some(MainMenuTarget::Tab(Tab::Store)), false));
+
+            let fresh = new_store.center();
+            assert_eq!(frame(&idle, after, false,
+                vec![Event::PointerMoved(fresh), click(fresh, true)]).0, (None, false));
+            assert_eq!(frame(&idle, after, false, vec![click(fresh, false)]).0,
+                (Some(MainMenuTarget::Tab(Tab::Store)), false),
+                "a distinct new click still selects the exact Store");
+            assert_eq!(frame(&idle, after, false, vec![]).0, (None, false));
+
+            // Same AppID/title comes back under a new launch. A belongs to
+            // neither the departed card nor the old permanent-row geometry.
+            let return_frame = frame(&running, restarted, true, vec![]);
+            assert_eq!(return_frame.0, (None, false));
+            assert_eq!(return_frame.1, Some(store));
+            frame(&running, restarted, false, vec![]);
+            assert_eq!(frame(&running, restarted, true, vec![]).0,
+                (Some(MainMenuTarget::Tab(Tab::Store)), false));
+        }
+    }
+
+    #[test]
     fn w52_game_exit_keeps_the_clipped_aperture_and_requires_new_bottom_input() {
         use egui::{Event, Modifiers, PointerButton};
 
