@@ -13815,24 +13815,38 @@ fn draw_cached_network_details_with_ipv6(
     let owns_body = ui.is_enabled() && network_details_open(bp);
     let manual = bp.settings.network_details.scroll_body(ui, body, owns_body, stick_scroll);
     let active = manual.interactive;
-    if active && manual.block_actions {
-        // Only the leaf's drag/scroll is actionable for this frame, not a
-        // pointer release over a newly placed Back row or held confirm.
-        bp.focus.take_press();
-        bp.focus.retire_drawer_pointer_for_repaint();
-    }
-    bp.preferred = Some(network_details::back_id());
-    let pos = bp.scroller("network-details").pos;
-    let origin = body.top() - pos;
     // Global route evidence is independent of the selected Wi-Fi readout.
     let (wifi_rate_kbps, wifi_directional_rates) = route_readouts.as_ref()
         .map(|(legacy, directions, _)| (*legacy, *directions)).unwrap_or_default();
     let default_routes = route_readouts.as_ref()
         .map(|(_, _, routes)| routes.each_ref().map(|(interface, absent)| (interface.as_deref(), *absent)));
-    let body_result = network_details::draw_with_default_routes_and_scroll(ui, &mut bp.focus, body,
-        egui::Rangef::new(body.left(), body.right()), origin, s, active, Place::Page,
-        snapshot, ipv6, ethernet, wifi_rate_kbps, wifi_directional_rates, default_routes,
-        no_wifi_dns_reported, manual.manual);
+    let layout = network_details::prepare_network_details(
+        ui, body, body.x_range(), s, snapshot, ipv6, ethernet, wifi_rate_kbps,
+        wifi_directional_rates, default_routes, no_wifi_dns_reported,
+    );
+    let (pos, rebased) = {
+        let scroller = bp.scroller("network-details");
+        let previous = scroller.pos;
+        if active {
+            scroller.clamp(layout.content_height, body.height());
+        }
+        (scroller.pos, active && scroller.pos != previous)
+    };
+    if rebased {
+        bp.settings.network_details.retire_rebased_scroll_contact(ui);
+    }
+    if active && (manual.block_actions || rebased) {
+        // The former row positions cannot lend this frame a captured action.
+        // Still register the new hit rectangles for the next independent down.
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
+    bp.preferred = Some(network_details::back_id());
+    let origin = body.top() - pos;
+    let body_result = network_details::draw_prepared_network_details(
+        ui, &mut bp.focus, origin, active, Place::Page, &layout, ipv6.is_some(),
+        ethernet, default_routes.is_some(), manual.manual || rebased,
+    );
     if body_result.action == Some(network_details::DetailsAction::Back) {
         if close_network_details(bp) {
             ui.ctx().request_repaint();
@@ -13845,22 +13859,119 @@ fn draw_cached_network_details_with_ipv6(
     let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
         .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
     let scroller = bp.scroller("network-details");
-    if let Some(drag) = manual.drag {
-        // A direct gesture uses the actual displayed pose, not a pending
-        // smooth target. Retire any older automatic reveal attraction.
-        scroller.pos -= drag;
-        scroller.target = scroller.pos;
-        ui.ctx().request_repaint();
-    } else if manual.manual {
-        scroller.target += manual.delta;
-    } else if let Some(offset) = body_result.readout_scroll {
-        // Paging a tall readout never changes focus, routes, or the B action.
-        scroller.target = offset;
-    } else if let Some((start, end)) = reveal {
-        scroller.reveal(start, end, body.height(), 16.0 * s);
+    // A manual sample taken at the retired pose must not rebound the page.
+    if !rebased {
+        if let Some(drag) = manual.drag {
+            // A direct gesture uses the actual displayed pose, not a pending
+            // smooth target. Retire any older automatic reveal attraction.
+            scroller.pos -= drag;
+            scroller.target = scroller.pos;
+            ui.ctx().request_repaint();
+        } else if manual.manual {
+            scroller.target += manual.delta;
+        } else if let Some(offset) = body_result.readout_scroll {
+            // Paging a tall readout never changes focus, routes, or the B action.
+            scroller.target = offset;
+        } else if let Some((start, end)) = reveal {
+            scroller.reveal(start, end, body.height(), 16.0 * s);
+        }
     }
-    scroller.clamp(body_result.next_y - origin, body.height());
+    scroller.clamp(layout.content_height, body.height());
     scroller.step(ui);
+    if rebased || scroller.pos != pos {
+        ui.ctx().request_repaint();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m43r_network_shrink_paints_and_registers_tail_before_next_input() {
+    use egui::{Pos2, Shape, vec2};
+    use network_details::{CachedAddresses, CachedNetwork, Link};
+
+    let view = Rect::from_min_size(Pos2::ZERO, vec2(350.0, 400.0));
+    let clock_id = Id::unique(("bp-settings-network-details", "clock"));
+    let long_dns = (1..=8)
+        .map(|i| format!("2001:db8:abcd:ffff:eeee:dddd:cccc:{i:x}"))
+        .collect::<Vec<_>>();
+    let short_dns = ["192.0.2.53".to_owned()];
+    fn snapshot(dns: &[String]) -> CachedNetwork<'_> {
+        CachedNetwork {
+            link: Link::Connected,
+            status_label: None,
+            observed_ssid: Some("M43R-Synthetic-Network"),
+            cache_active_ssid: Some("M43R-Synthetic-Network"),
+            cache_unsettled: false,
+            address_receipt_current: true,
+            addresses: Some(CachedAddresses { ipv4: "192.0.2.27/24", gateway: "192.0.2.1", dns }),
+            clock_status: Some("M43R clock tail"),
+        }
+    }
+    let (long, short) = (snapshot(&long_dns), snapshot(&short_dns));
+    for scale in [1.0_f32, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        ::ui::install_fonts(&ctx);
+        super::paint::set_reduced_motion_ctx(&ctx, true);
+        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.open(Page::Settings, 1.0);
+        bp.settings.section = INTERNET;
+        bp.scroller("rows").pos = 24.0;
+        bp.scroller("rows").target = 38.0;
+        assert!(enter_network_details(&mut bp));
+        let mut frame = |bp: &mut BigPicture, snapshot: &CachedNetwork<'_>, stick,
+                         press| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, press);
+                apply_network_transition_focus(bp);
+                draw_cached_network_details_with_ipv6(
+                    bp, ui, view, 12.0, scale, snapshot, None, None, None, false, stick,
+                );
+            });
+            textures.finish(&mut out);
+            let shown = out.shapes.iter().find_map(|item| match &item.shape {
+                Shape::Text(text) if text.galley.job.text == "M43R clock tail" => {
+                    let glyphs = text.galley.rect.translate(text.pos.to_vec2());
+                    item.clip_rect.contains_rect(glyphs).then_some(item.clip_rect)
+                }
+                _ => None,
+            });
+            (shown, crate::test_textures::last_pass_widget(&ctx, clock_id))
+        };
+
+        frame(&mut bp, &long, 0.0, false);
+        frame(&mut bp, &long, 10_000.0, false);
+        assert!(frame(&mut bp, &long, 0.0, false).0.is_some());
+        let old = bp.scroller("network-details").pos;
+
+        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 100);
+        let (painted, hit) = frame(&mut bp, &short, 0.0, true);
+        let settled = bp.scroller("network-details").pos;
+        assert!(settled > 60.0 && old > settled + 40.0, "{scale}: {old} -> {settled}");
+        let shown = painted.expect("first shortened frame paints the full current tail");
+        let hit = hit.expect("the current tail is registered in that same frame");
+        assert_eq!(hit.interact_rect, shown);
+        assert!(network_details_open(&bp));
+
+        // A fresh controller scroll must take effect, and two fresh
+        // confirms reveal Back and then activate it, not use a retired hit.
+        frame(&mut bp, &short, -48.0, false);
+        assert_eq!(bp.scroller("network-details").pos, settled - 48.0);
+        bp.focus.current = Some(network_details::back_id());
+        frame(&mut bp, &short, 0.0, true);
+        assert!(network_details_open(&bp));
+        assert_eq!(bp.scroller("network-details").pos, 0.0);
+        frame(&mut bp, &short, 0.0, true);
+        assert!(!network_details_open(&bp));
+        apply_network_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current, Some(network_details::entry_id()));
+        let parent = bp.scroller("rows");
+        assert_eq!((parent.pos, parent.target), (24.0, 38.0));
+    }
 }
 
 pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame) {

@@ -269,6 +269,18 @@ impl Navigation {
         self.scroll.aggregate_detached = false;
     }
 
+    /// Retire the sampled contact when an in-place reflow clamps the old
+    /// pose. Keep the new frame's body witness for the next independent down.
+    pub(super) fn retire_rebased_scroll_contact(&mut self, ui: &Ui) {
+        self.scroll.retired_contact |= ui.input(|i| i.pointer.primary_down());
+        self.scroll.contact = None;
+        self.scroll.lost_contact = false;
+        self.scroll.aggregate_detached = false;
+        self.scroll.dragging = false;
+        self.scroll.manual_frame = true;
+        self.scroll.block_frame = true;
+    }
+
     pub(super) fn scroll_body(
         &mut self, ui: &Ui, body: Rect, active: bool, stick: f32,
     ) -> LeafScrollSample {
@@ -1017,6 +1029,18 @@ pub(super) fn draw_cached_back(
     place: Place,
     title: &str,
 ) -> (Rect, bool) {
+    let layout = measure_cached_back(ui, clip, span, s, title);
+    paint_cached_back(ui, focus, id, clip, span, top, s, active, place, &layout)
+}
+
+struct CachedBackLayout {
+    label: Option<Arc<Galley>>,
+    caret: Option<Arc<Galley>>,
+    pad: f32,
+    height: f32,
+}
+
+fn measure_cached_back(ui: &Ui, clip: Rect, span: Rangef, s: f32, title: &str) -> CachedBackLayout {
     let p = ui.painter().with_clip_rect(clip);
     let width = (span.max - span.min).max(0.0);
     let pad = (14.0 * s).min(width * 0.16);
@@ -1062,7 +1086,24 @@ pub(super) fn draw_cached_back(
     } else {
         (Some(expanded), caret, nominal)
     };
-    let rect = Rect::from_min_max(pos2(span.min, top), pos2(span.max.max(span.min), top + height));
+    CachedBackLayout { label, caret, pad, height }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_cached_back(
+    ui: &Ui,
+    focus: &mut Focus,
+    id: Id,
+    clip: Rect,
+    span: Rangef,
+    top: f32,
+    s: f32,
+    active: bool,
+    place: Place,
+    layout: &CachedBackLayout,
+) -> (Rect, bool) {
+    let p = ui.painter().with_clip_rect(clip);
+    let rect = Rect::from_min_max(pos2(span.min, top), pos2(span.max.max(span.min), top + layout.height));
     let shown = rect.is_positive() && clip.contains_rect(rect);
     let hit = focus.item(ui, id, rect, if active && shown { clip } else { Rect::NOTHING }, place);
     if let Some(response) = hit.response {
@@ -1100,11 +1141,11 @@ pub(super) fn draw_cached_back(
             let point = pos2(x, rect.center().y);
             p.galley(align.anchor_size(point, g.size()).min, g, color);
         };
-        if let Some(g) = label {
-            draw(g, rect.left() + pad, Align2::LEFT_CENTER);
+        if let Some(g) = &layout.label {
+            draw(Arc::clone(g), rect.left() + layout.pad, Align2::LEFT_CENTER);
         }
-        if let Some(g) = caret {
-            draw(g, rect.right() - pad, Align2::RIGHT_CENTER);
+        if let Some(g) = &layout.caret {
+            draw(Arc::clone(g), rect.right() - layout.pad, Align2::RIGHT_CENTER);
         }
     }
     (rect, active && shown && hit.activated)
@@ -1350,31 +1391,47 @@ pub(super) fn draw_with_default_routes_and_scroll(
     no_wifi_dns_reported: bool,
     manual_scroll: bool,
 ) -> BodyResult {
+    let layout = prepare_network_details(
+        ui, clip, span, scale, snapshot, ipv6, ethernet, wifi_rate_kbps,
+        wifi_directional_rates, default_routes, no_wifi_dns_reported,
+    );
+    draw_prepared_network_details(
+        ui, focus, start_y, active, place, &layout, ipv6.is_some(), ethernet,
+        default_routes.is_some(), manual_scroll,
+    )
+}
+
+pub(super) struct NetworkDetailsLayout {
+    clip: Rect,
+    span: Rangef,
+    s: f32,
+    back: CachedBackLayout,
+    rows: Vec<(Readout, ReadoutLayout, Rect)>,
+    pub(super) content_height: f32,
+}
+
+/// Measure and paint the same row sequence, including wrapped values and the
+/// compact Back variant, without registering preliminary hit rectangles.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_network_details(
+    ui: &Ui,
+    clip: Rect,
+    span: Rangef,
+    scale: f32,
+    snapshot: &CachedNetwork<'_>,
+    ipv6: Option<CachedIpv6>,
+    ethernet: Option<&EthernetReadback>,
+    wifi_rate_kbps: Option<u64>,
+    wifi_directional_rates: Option<WifiLinkRates>,
+    default_routes: Option<DefaultRouteDetails<&str>>,
+    no_wifi_dns_reported: bool,
+) -> NetworkDetailsLayout {
     let s = primitives::sanitize_scale(scale);
     let clip = clip.intersect(ui.clip_rect());
-    let active = active && ui.is_enabled();
-    // clip gates pointer input only; a covered page must not consume controller A.
-    let mut passive = Focus::default();
-    let focus = if active { focus } else { &mut passive };
-    if active && let Some(target)=retired_route_focus(focus.current,ipv6.is_some(),ethernet,default_routes.is_some()){
-        // Drop the press aimed at a vanished readout; the safe fallback is
-        // navigation only and does not activate Back or any network operation.
-        focus.take_press();
-        focus.redirect_direction(target);
-    }
-    let hit_clip = if active { clip } else { Rect::NOTHING };
     let p = ui.painter().with_clip_rect(clip);
-    let high_contrast = ui.ctx().data(|data| {
-        data.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
-    });
-    let row = |y, height| super::settings_detail_row(span, y, height, s);
-    let (first, back) = draw_cached_back(
-        ui, focus, back_id(), clip, span, start_y, s, active, place, t!("Cached network details"),
-    );
-    let action = back.then_some(DetailsAction::Back);
-    let mut y = first.bottom();
-    let mut focused_readout = None;
-    let mut readout_scroll = None;
+    let back = measure_cached_back(ui, clip, span, s, t!("Cached network details"));
+    let mut y = back.height;
+    let mut rows = Vec::new();
     let [status, ssid, ipv4, gateway, dns, clock] = project_with_dns_report(
         snapshot, ipv6.and_then(|sample| sample.device), ipv6, no_wifi_dns_reported,
     );
@@ -1396,8 +1453,51 @@ pub(super) fn draw_with_default_routes_and_scroll(
         let visible_label = visual_readout_label(&readout, owner);
         let layout = ReadoutLayout::new(&p, span, s, visible_label.as_ref(), &readout.value);
         let min_h = if matches!(readout.key, "dns" | "clock" | "wired-dns") { 76.0 } else { 60.0 };
-        let rect = row(y, layout.row_height(min_h, s));
+        let rect = super::settings_detail_row(span, y, layout.row_height(min_h, s), s);
         y = rect.bottom();
+        rows.push((readout, layout, rect));
+    }
+    NetworkDetailsLayout { clip, span, s, back, rows, content_height: y }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_prepared_network_details(
+    ui: &Ui,
+    focus: &mut Focus,
+    start_y: f32,
+    active: bool,
+    place: Place,
+    layout: &NetworkDetailsLayout,
+    ipv6_present: bool,
+    ethernet: Option<&EthernetReadback>,
+    defaults_present: bool,
+    manual_scroll: bool,
+) -> BodyResult {
+    let NetworkDetailsLayout { clip, span, s, back, rows, content_height } = layout;
+    let (clip, span, s) = (*clip, *span, *s);
+    let active = active && ui.is_enabled();
+    // clip gates pointer input only; a covered page must not consume controller A.
+    let mut passive = Focus::default();
+    let focus = if active { focus } else { &mut passive };
+    if active && let Some(target)=retired_route_focus(focus.current,ipv6_present,ethernet,defaults_present){
+        // Drop the press aimed at a vanished readout; the safe fallback is
+        // navigation only and does not activate Back or any network operation.
+        focus.take_press();
+        focus.redirect_direction(target);
+    }
+    let hit_clip = if active { clip } else { Rect::NOTHING };
+    let p = ui.painter().with_clip_rect(clip);
+    let high_contrast = ui.ctx().data(|data| {
+        data.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
+    let (_, back) = paint_cached_back(
+        ui, focus, back_id(), clip, span, start_y, s, active, place, back,
+    );
+    let action = back.then_some(DetailsAction::Back);
+    let mut focused_readout = None;
+    let mut readout_scroll = None;
+    for (readout, layout, rect) in rows {
+        let rect = rect.translate(egui::vec2(0.0, start_y));
         let id = info_id(readout.key);
         let hit = focus.item(ui, id, rect, hit_clip, place);
         if active && hit.focused {
@@ -1449,7 +1549,7 @@ pub(super) fn draw_with_default_routes_and_scroll(
         // route completely out of view. Keep the same read-only row reachable.
         reveal_reflow_inner(ui, focus, back_id(), clip, start_y, focused_readout, true, manual_scroll);
     }
-    BodyResult { next_y: y, action, readout_scroll }
+    BodyResult { next_y: start_y + *content_height, action, readout_scroll }
 }
 
 #[cfg(test)]
