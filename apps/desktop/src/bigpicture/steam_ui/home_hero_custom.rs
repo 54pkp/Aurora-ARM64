@@ -373,7 +373,13 @@ fn frame_with_staged_decoder(
 
 // URI + file-byte digest + whether this exact version needs a playback upgrade.
 type Version = (String, [u8; 32], bool);
-enum Load { New(Asset), Unchanged }
+enum Load {
+    New(Asset),
+    Unchanged,
+    // The already presented same-path file is temporarily unreadable.
+    // Do not treat this as evidence that the custom source was removed.
+    Deferred,
+}
 
 #[cfg(test)]
 fn frame_with_refresh(
@@ -536,7 +542,7 @@ fn frame_with_refresh_sample(
             let mut published = false;
             if live() {
                 let change = match load(&key, animate, &live, &poster, prior_version.as_ref()) {
-                    Some(Load::Unchanged) => None,
+                    Some(Load::Unchanged | Load::Deferred) => None,
                     Some(Load::New(asset)) => Some(Some(asset)),
                     None => Some(None),
                 };
@@ -656,7 +662,8 @@ fn read(
     live: &dyn Fn() -> bool, poster: &dyn Fn(Asset),
 ) -> Option<Asset> {
     match read_version(root, uid, app, animated, live, poster, None)? {
-        Load::New(a) => Some(a), Load::Unchanged => None,
+        Load::New(a) => Some(a),
+        Load::Unchanged | Load::Deferred => None,
     }
 }
 
@@ -684,37 +691,13 @@ fn read_version(
             return None;
         }
         let path = grid.join(format!("{app}_hero.{ext}"));
-        let Ok(meta) = path.symlink_metadata() else {
-            continue;
-        };
-        if !meta.is_file() || local::is_symlink_or_reparse(&meta) || meta.len() > MAX_SOURCE {
-            continue;
-        }
-        let mut o = fs::OpenOptions::new();
-        o.read(true);
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            o.custom_flags(0x0020_0000);
-        }
-        let Ok(file) = o.open(&path) else { continue };
-        if !file.metadata().ok().is_some_and(|m| {
-            m.is_file() && !local::is_symlink_or_reparse(&m) && m.len() <= MAX_SOURCE
-        }) {
-            continue;
-        }
-        if !live() {
-            return None;
-        }
-        let Some(bytes) = read_source(file, live) else {
-            continue;
-        };
         let uri = reqwest::Url::from_file_path(&path).ok()?.to_string();
+        let same_path = prior.is_some_and(|(name, _, _)| name == &uri);
+        let bytes = match read_hero_source(&path, same_path, live) {
+            HeroRead::Bytes(bytes) => bytes,
+            HeroRead::Deferred => return Some(Load::Deferred),
+            HeroRead::Skip => continue,
+        };
         let digest = std::cell::OnceCell::<[u8; 32]>::new();
         let source_digest = || *digest.get_or_init(|| Sha256::digest(&bytes).into());
         let same_version = prior.is_some_and(|(name, digest, _)| name == &uri && digest == &source_digest());
@@ -748,19 +731,86 @@ fn read_version(
     None
 }
 
-fn read_source(reader: impl Read, live: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+enum HeroRead {
+    Bytes(Vec<u8>),
+    Deferred,
+    Skip,
+}
+
+fn read_hero_source(path: &Path, same_path: bool, live: &dyn Fn() -> bool) -> HeroRead {
+    let on_error = |error: std::io::Error| {
+        if same_path && live() && transient_source_error(&error) {
+            HeroRead::Deferred
+        } else {
+            HeroRead::Skip
+        }
+    };
+    if !live() {
+        return HeroRead::Skip;
+    }
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) => return on_error(error),
+    };
+    if !meta.is_file() || local::is_symlink_or_reparse(&meta) || meta.len() > MAX_SOURCE {
+        return HeroRead::Skip;
+    }
+    let mut o = fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.custom_flags(0x0020_0000);
+    }
+    let file = match o.open(path) {
+        Ok(file) => file,
+        Err(error) => return on_error(error),
+    };
+    let opened = match file.metadata() {
+        Ok(opened) => opened,
+        Err(error) => return on_error(error),
+    };
+    if !opened.is_file() || local::is_symlink_or_reparse(&opened)
+        || opened.len() > MAX_SOURCE
+    {
+        return HeroRead::Skip;
+    }
+    match read_source(file, live) {
+        Ok(Some(bytes)) if bytes.len() as u64 == opened.len() => HeroRead::Bytes(bytes),
+        // A file changing size during the read is not a complete decode
+        // candidate. Retain only this key's previously admitted source.
+        Ok(Some(_)) if same_path => HeroRead::Deferred,
+        Err(error) => on_error(error),
+        _ => HeroRead::Skip,
+    }
+}
+
+fn transient_source_error(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    matches!(error.kind(), TimedOut | WouldBlock)
+        // Windows sharing/lock contention is not a policy AccessDenied (5).
+        || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)))
+}
+
+fn read_source(reader: impl Read, live: &dyn Fn() -> bool) -> std::io::Result<Option<Vec<u8>>> {
     let mut input = reader.take(MAX_SOURCE + 1);
     let mut buf = [0u8; 32 * 1024];
     let mut bytes = Vec::new();
     while live() {
         match input.read(&mut buf) {
-            Ok(0) => return live().then_some(bytes),
+            Ok(0) => return Ok(live().then_some(bytes)),
             Ok(n) if (bytes.len() + n) as u64 <= MAX_SOURCE => bytes.extend_from_slice(&buf[..n]),
+            Ok(_) => return Ok(None),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            _ => return None,
+            Err(error) => return Err(error),
         }
     }
-    None
+    Ok(None)
 }
 
 // Use image's existing APNG/WebP animation decoders and keep one decoder
@@ -1440,6 +1490,78 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn w53_m42l_hero_same_key_survives_sharing_race_then_retires_removed_source() {
+        use std::{cell::RefCell, os::windows::fs::OpenOptionsExt};
+
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let root = tempfile::tempdir().unwrap();
+        let grid = root.path().join("userdata/7/config/grid");
+        std::fs::create_dir_all(&grid).unwrap();
+        let path = grid.join("42_hero.gif");
+        std::fs::write(&path, GIF_ZERO).unwrap();
+        let key = (root.path().to_owned(), 7, 42);
+        let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let jobs = RefCell::new(VecDeque::<Box<dyn FnOnce() + Send>>::new());
+
+        let poll = |textures: &mut crate::test_textures::FrameTextures, app| {
+            let mut shown = Err(());
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                shown = frame_with_refresh_sample(
+                    ui.ctx(), (key.0.clone(), key.1, app), Paint::Still,
+                    [Some(42), None], &POOL, |job| jobs.borrow_mut().push_back(job),
+                    |k, play, live, post, prior| read_version(&k.0, k.1, k.2, play, live, post, prior),
+                );
+            });
+            textures.finish(&mut out);
+            shown
+        };
+        let finish_job = || jobs.borrow_mut().pop_front().unwrap()();
+        let expire = || {
+            let c = ctx.data(|d| d.get_temp::<CacheCell>(cache_id())).unwrap();
+            c.lock().unwrap().entries.iter_mut().find(|e| e.key == key).unwrap().stamp =
+                Some(Instant::now() - VISIBLE_RECHECK - Duration::from_secs(1));
+        };
+
+        assert!(poll(&mut textures, 42).is_err());
+        finish_job();
+        let original = poll(&mut textures, 42).unwrap().unwrap();
+        let id = original.handle.id();
+        let first_pixel = textures.image(id).unwrap().pixels[0];
+
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        expire();
+        assert_eq!(poll(&mut textures, 42).unwrap().unwrap().handle.id(), id);
+        finish_job();
+        assert_eq!(poll(&mut textures, 42).unwrap().unwrap().handle.id(), id);
+        assert_eq!(textures.image(id).unwrap().pixels[0], first_pixel);
+
+        // Another foreground key cannot adopt the original app's poster.
+        assert!(poll(&mut textures, 43).is_err());
+        finish_job();
+        assert!(poll(&mut textures, 43).unwrap().is_none());
+        drop(held);
+
+        let mut replacement = GIF_ZERO.to_vec();
+        replacement[13..16].copy_from_slice(&[0, 255, 0]);
+        std::fs::write(&path, replacement).unwrap();
+        expire();
+        assert_eq!(poll(&mut textures, 42).unwrap().unwrap().handle.id(), id);
+        finish_job();
+        let next = poll(&mut textures, 42).unwrap().unwrap();
+        assert_ne!(next.handle.id(), id);
+        assert_eq!(textures.image(next.handle.id()).unwrap().pixels[0], egui::Color32::GREEN);
+
+        std::fs::remove_file(&path).unwrap();
+        expire();
+        let _ = poll(&mut textures, 42);
+        finish_job();
+        assert!(poll(&mut textures, 42).unwrap().is_none());
+        assert!(!is_current_frame(&ctx, 42, &next.uri, next.handle.id()));
+    }
+
     #[test]
     fn w52_hero_valid_first_frame_survives_a_bad_tail_without_reupload() {
         use std::cell::RefCell;
@@ -2117,7 +2239,7 @@ mod tests {
             }
         }
         let calls = Cell::new(0);
-        assert!(read_source(StopAfterChunk(&calls), &|| calls.get() == 0).is_none());
+        assert!(read_source(StopAfterChunk(&calls), &|| calls.get() == 0).unwrap().is_none());
         assert_eq!(calls.get(), 1);
     }
 
