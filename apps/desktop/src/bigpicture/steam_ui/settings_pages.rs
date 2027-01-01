@@ -7742,6 +7742,14 @@ mod row_renderer {
             let calibrated = steam_skin && launcher_page_scale.is_some();
             let s = launcher_page_scale.or_else(|| display::recorded_settings_page_scale(ui.ctx())).unwrap_or(f.s);
             let section = bp.settings.section;
+            if section == FAMILY_READOUT && gap_style.is_some() && !gap1b_cards
+                && bp.settings.family_readout.retired_member_focus(&list_rows, bp.focus.current)
+            {
+                // A vanished member is not a licence to reuse its old
+                // ordinal (or the generic body fallback's old index).
+                bp.focus.take_press();
+                SettingsPageLayout::focus_current_section_rail(bp);
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let internet_launcher = steam_skin && steam_launcher && section == INTERNET;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8710,8 +8718,11 @@ mod row_renderer {
                         }
                         if let Some(style) = gap_style.filter(|_| !gap1b_cards || gap8_downloads) {
                             // Retain existing semantic IDs for Cloud/Store/Compatibility readouts.
-                            // Read-only focus for controller traversal, never an account or streaming action.
-                            let id = Id::unique(("bp-gap1a-readout", section, index, label.as_str()));
+                            // Family members use an exact private incarnation, not a display slot.
+                            // Other readouts keep their existing read-only focus keys.
+                            let id = (section == FAMILY_READOUT)
+                                .then(|| bp.settings.family_readout.member_focus_key(&label, &value)).flatten()
+                                .unwrap_or_else(|| Id::unique(("bp-gap1a-readout", section, index, label.as_str())));
                             let local_disclosure = security_grouped && index == 0;
                             let r = if local_disclosure {
                                 w201_security_summary(&q, pos2(x, y), width, style.unit, &value,

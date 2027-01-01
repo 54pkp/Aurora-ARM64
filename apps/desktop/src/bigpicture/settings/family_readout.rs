@@ -69,6 +69,8 @@ pub(super) struct FamilyReadout {
     scoped_mode: bool,
     scoped_read: Option<client::FamilySettingsRead>,
     enqueue_rejected: bool,
+    focus_generation: u64,
+    rendered_member_focus: Vec<egui::Id>,
 }
 
 #[derive(Clone, Copy)]
@@ -172,6 +174,7 @@ fn remaining(received: FamilyReceiptStamp, now: FamilyReceiptStamp) -> Option<Du
 
 impl FamilyReadout {
     pub(super) fn revoke(&mut self) {
+        self.focus_generation = self.focus_generation.wrapping_add(1);
         self.scope = None;
         self.receipt = None;
         self.failure = None;
@@ -428,6 +431,33 @@ impl FamilyReadout {
         vec![info(t!("Family data"), status)]
     }
 
+    // Only call for the verified Info rows just returned by rows(). The
+    // occurrence number and alias are presentation, never the focus owner.
+    pub(super) fn member_focus_key(&self, label: &str, value: &str) -> Option<egui::Id> {
+        if !is_role_row(label, value) { return None; }
+        let receipt = self.receipt.as_ref()?;
+        let Snapshot::Family { id, roles, .. } = &receipt.snapshot else { return None; };
+        let ord = if label == t!("You") { 0 } else {
+            label.strip_prefix(t!("Member"))?.trim_start().parse::<usize>().ok()?.checked_sub(1)?
+        };
+        let &(member, role, joined) = roles.get(ord)?;
+        Some(family_member_focus_id(self.focus_generation, receipt.owner, receipt.epoch,
+            *id, member, role, joined))
+    }
+
+    // Keep only opaque keys from the previous rendered list. This must also
+    // see the loading/empty projection so an old position is never restored
+    // by the generic body fallback while the receipt is unavailable.
+    pub(super) fn retired_member_focus(&mut self, rows: &[Row], current: Option<egui::Id>) -> bool {
+        let keys = rows.iter().filter_map(|row| match row {
+            Row::Info { label, value } => self.member_focus_key(label, value),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let retired = current.is_some_and(|id| self.rendered_member_focus.contains(&id) && !keys.contains(&id));
+        self.rendered_member_focus = keys;
+        retired
+    }
+
     fn current(&mut self, state: &State, now: FamilyReceiptStamp) -> Option<(&Snapshot, Duration)> {
         let active = active_account(state);
         if self.expired_receipt.is_some_and(|(owner, epoch)| {
@@ -487,6 +517,14 @@ pub(super) fn family_unavailable_reason(state: &State) -> &'static str {
 
 fn active_account(state: &State) -> Option<SteamId> {
     viewer(state).filter(|_| state.online())
+}
+
+// UI-local widget identity only. Never reuse a joined incarnation or emit
+// these components as a label, action payload, or log value.
+fn family_member_focus_id(generation: u64, viewer: SteamId, epoch: u64, group: u64,
+    member: SteamId, role: FamilyRole, joined: u64) -> egui::Id {
+    egui::Id::unique(("bp-family-member-readout", generation, viewer, epoch, group,
+        member, role as u8, joined))
 }
 
 /// Only these two status forms are emitted by verified roster rows. A lookalike
@@ -1485,7 +1523,8 @@ mod tests {
                     let card_b = value(t!("Adult"), t!("Offline"), "Fixture B");
 
                     let mut frame_time = 1.0;
-                    let mut render = |bp: &mut BigPicture, rows: Vec<Row>, focused, expected_a: &str| {
+                    let mut render = |bp: &mut BigPicture, page: &mut FamilyReadout, rows: Vec<Row>,
+                        focused, retires, expected_a: &str| {
                         let index = |n| {
                             rows.iter().enumerate().find_map(|(i, row)| match row {
                                 Row::Info { label: l, value: v } if l.as_str() == label(n) => {
@@ -1495,16 +1534,19 @@ mod tests {
                                 _ => None,
                             }).expect("readonly member row")
                         };
-                        let (index_a, index_b) = (index(2), index(3));
+                        index(2);
+                        index(3);
                         assert!(rows.iter().any(|row| matches!(row,
                             Row::Info { label, value } if label == t!("You") && value == t!("Adult"))));
                         let a_label = label(2);
                         let b_label = label(3);
-                        let a_key = egui::Id::unique(("bp-gap1a-readout", FAMILY_READOUT, index_a, a_label.as_str()));
-                        let b_key = egui::Id::unique(("bp-gap1a-readout", FAMILY_READOUT, index_b, b_label.as_str()));
+                        let a_key = page.member_focus_key(&a_label, expected_a).unwrap();
+                        let b_key = page.member_focus_key(&b_label, &card_b).unwrap();
                         if focused { bp.focus.current = Some(a_key); }
+                        let expected_focus = if retires { super::super::nav_id(FAMILY_READOUT) } else { a_key };
                         frame_time += 1.0 / 60.0;
                         let mut result = None;
+                        std::mem::swap(&mut bp.settings.family_readout, page);
                         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
                             time: Some(frame_time), focused: true, ..Default::default() }, |ui| {
                             let gutter = area.left() + 12.0;
@@ -1534,15 +1576,17 @@ mod tests {
                             let painted = pass.render(bp, ui, &mut f, pass_rows, &body);
                             let read_only = painted.picked.is_none() && painted.picked_step.is_none() && f.actions.is_empty();
                             let reveal = painted.reveal.map(|(id, _, _)| id);
-                            bp.focus.end(&[a_key], a_key);
-                            result = Some((painted.rendered_rows, reveal, bp.focus.current, read_only,
+                            let focus = bp.focus.current;
+                            bp.focus.end(&[expected_focus], expected_focus);
+                            result = Some((painted.rendered_rows, reveal, focus, read_only,
                                 rows_top - 850.0 * scale));
                         });
                         crate::test_textures::finish_frame(&ctx, &mut out);
+                        std::mem::swap(&mut bp.settings.family_readout, page);
                         let (painted, reveal, focus, read_only, origin) = result.expect("rendered settings rows");
                         assert!(read_only);
-                        assert_eq!(focus, Some(a_key));
-                        assert_eq!(reveal, Some(a_key));
+                        assert_eq!(focus, Some(expected_focus));
+                        assert_eq!(reveal, (!retires).then_some(a_key));
                         for (key, expected) in [(a_key, expected_a), (b_key, card_b.as_str())] {
                             let (_, top, bottom) = painted.iter().find(|(id, _, _)| *id == key).unwrap();
                             assert!(out.shapes.iter().any(|clipped| matches!(&clipped.shape,
@@ -1572,7 +1616,8 @@ mod tests {
                         persona(9, "Fixture A", PersonaState::Away),
                         persona(12, "Fixture B", PersonaState::Offline),
                     ]), None, first);
-                    let key = render(&mut bp, page.rows(&ctx, &state, first), true, &card_a(t!("Away")));
+                    let rows = page.rows(&ctx, &state, first);
+                    let key = render(&mut bp, &mut page, rows, true, false, &card_a(t!("Away")));
 
                     let second = read(&mut page, &mut state, reordered.clone(), advance(first, MANUAL_RETRY));
                     let unbound = page.rows(&ctx, &state, second);
@@ -1584,7 +1629,8 @@ mod tests {
                         persona(12, "Fixture B", PersonaState::Offline),
                         persona(9, "Fixture A", PersonaState::Online),
                     ]), None, second);
-                    assert_eq!(render(&mut bp, page.rows(&ctx, &state, second), false, &card_a(t!("Online"))), key);
+                    let rows = page.rows(&ctx, &state, second);
+                    assert_eq!(render(&mut bp, &mut page, rows, false, false, &card_a(t!("Online"))), key);
 
                     // Same group and connection are insufficient when membership changes.
                     let mut check_at = second;
@@ -1604,6 +1650,21 @@ mod tests {
                             assert!(page.current(&state, check_at).is_some());
                         }
                     }
+
+                    // The renderer sees a replacement at the same ordinal with
+                    // identical visible role/alias, but never painted a gap.
+                    let mut replacement = reordered.clone();
+                    let family = replacement.family.as_mut().unwrap();
+                    family.members.iter_mut().find(|m| m.steam_id == 9).unwrap().steam_id = 10;
+                    family.shared[0].owners[1] = 10;
+                    let after = read(&mut page, &mut state, replacement, advance(check_at, MANUAL_RETRY));
+                    apply(&mut page, &mut state, Event::Personas(vec![
+                        persona(10, "Fixture A", PersonaState::Online),
+                        persona(12, "Fixture B", PersonaState::Offline),
+                    ]), None, after);
+                    let rows = page.rows(&ctx, &state, after);
+                    assert_eq!(bp.focus.current, Some(key));
+                    assert_ne!(render(&mut bp, &mut page, rows, false, true, &card_a(t!("Online"))), key);
                 }
             });
         }
@@ -2199,6 +2260,138 @@ mod tests {
         let rows = english(|| page.rows(&ctx, &state, now));
         let game = rows.iter().find_map(|(l, v)| (l == "Shared fixture").then_some(v.as_str())).unwrap();
         assert_eq!(game, "2 copies · Copy use not verified");
+    }
+
+
+    #[test]
+    fn m43n_family_member_focus_keys_use_private_incarnations() {
+        let focus = |generation, viewer, epoch, group, member, role, joined| {
+            family_member_focus_id(generation, viewer, epoch, group, member, role, joined)
+        };
+        let old = focus(1, 7, 19, 41, 9, FamilyRole::Child, 5);
+        assert_eq!(old, focus(1, 7, 19, 41, 9, FamilyRole::Child, 5));
+        for changed in [
+            focus(2, 7, 19, 41, 9, FamilyRole::Child, 5),
+            focus(1, 8, 19, 41, 9, FamilyRole::Child, 5),
+            focus(1, 7, 20, 41, 9, FamilyRole::Child, 5),
+            focus(1, 7, 19, 42, 9, FamilyRole::Child, 5),
+            focus(1, 7, 19, 41, 11, FamilyRole::Child, 5),
+            focus(1, 7, 19, 41, 9, FamilyRole::Adult, 5),
+            focus(1, 7, 19, 41, 9, FamilyRole::Child, 6),
+        ] {
+            assert_ne!(old, changed);
+        }
+    }
+
+    #[test]
+    fn m43n_same_alias_replacement_retires_old_roster_and_copy_use() {
+        let ctx = egui::Context::default();
+        let at = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        apply(&mut page, &mut state, login(7), None, at);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, at);
+        apply(&mut page, &mut state, Event::LaunchEpoch { owner: 7, epoch: 19 }, None, at);
+        apply(&mut page, &mut state, Event::InventoryAccess {
+            owner: 7, key: std::sync::Arc::new(()),
+        }, None, at);
+
+        let mut first = fixture("Same title", 7);
+        let family = first.family.as_mut().unwrap();
+        family.members[1].joined = 5;
+        family.members.push(FamilyMember {
+            steam_id: 10, role: FamilyRole::Adult, joined: 10, ..Default::default()
+        });
+        family.shared[0].owners = vec![7, 9, 10];
+        let mut second = first.clone();
+        let family = second.family.as_mut().unwrap();
+        family.members[1].steam_id = 11;
+        family.shared[0].owners = vec![11, 10, 7];
+        let persona = |steam_id, state| model::Persona {
+            steam_id, name: "Same alias".into(), state, ..Default::default()
+        };
+        let passive = |status: FamilyStatus| Event::Family { steam_id: 7, result: Ok(status) };
+        let report = |playing_members| Event::FamilyRunningApps {
+            steam_id: 7, family_id: 41,
+            apps: vec![model::FamilyRunningApp { app_id: 71, playing_members }],
+        };
+        let has = |rows: &[(String, String)], label: &str, value: &str| {
+            assert_eq!(rows.iter().filter(|(l, _)| l == label).count(), 1, "{rows:?}");
+            assert!(rows.iter().any(|(l, v)| l == label && v == value), "{rows:?}");
+        };
+        let request = |page: &mut FamilyReadout, state: &State, requested| {
+            let mut request = None;
+            assert!(page.submit_refresh(state, requested, true, |r| { request = Some(r); true }));
+            request.unwrap()
+        };
+
+        let req_a = request(&mut page, &state, at);
+        let a = advance(at, Duration::from_secs(1));
+        apply(&mut page, &mut state, passive(first.clone()), Some(a), a);
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback {
+            request: req_a.clone(), result: Ok(first),
+        }, Some(a), a);
+        apply(&mut page, &mut state, Event::Personas(vec![
+            persona(9, PersonaState::Away), persona(10, PersonaState::Offline),
+        ]), None, a);
+        let occupied_by_old = model::FamilyPlayingMember { member: 9, owner: 7 };
+        apply(&mut page, &mut state, report(vec![occupied_by_old]), None, a);
+        let rows = english(|| page.rows(&ctx, &state, a));
+        has(&rows, "You", "Adult");
+        has(&rows, "Member 2", "Child · Away\nSame alias");
+        has(&rows, "Member 3", "Adult · Offline\nSame alias");
+        has(&rows, "Same title", "3 copies · 1 in use by other family members\nCopies not in use by other family members: 2 of 3\nYour copy is in use");
+        let (old_focus, surviving_focus) = crate::builtin::with_language(i18n::Lang::English, || {
+            let rows = page.rows(&ctx, &state, a);
+            assert!(!page.retired_member_focus(&rows, None));
+            (page.member_focus_key("Member 2", "Child · Away\nSame alias").unwrap(),
+                page.member_focus_key("Member 3", "Adult · Offline\nSame alias").unwrap())
+        });
+
+        let requested = advance(a, MANUAL_RETRY);
+        let req_b = request(&mut page, &state, requested);
+        let b = advance(requested, Duration::from_secs(1));
+        apply(&mut page, &mut state, passive(second.clone()), Some(b), b);
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback {
+            request: req_a, result: Ok(second.clone()),
+        }, Some(b), b);
+        assert_eq!(english(|| page.rows(&ctx, &state, b)),
+            vec![("Family data".into(), "Loading".into())]);
+
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback {
+            request: req_b, result: Ok(second),
+        }, Some(b), b);
+        // An old persona or report cannot turn the replacement into the old player,
+        // even though display alias, role, row position and copy count coincide.
+        apply(&mut page, &mut state, Event::Personas(vec![
+            persona(9, PersonaState::Away), persona(10, PersonaState::Offline),
+            persona(11, PersonaState::Online),
+        ]), None, b);
+        apply(&mut page, &mut state, report(vec![occupied_by_old]), None, b);
+        let rows = english(|| page.rows(&ctx, &state, b));
+        has(&rows, "Family members", "3");
+        has(&rows, "Adult members", "2");
+        has(&rows, "Child members", "1");
+        has(&rows, "You", "Adult");
+        has(&rows, "Member 2", "Child · Online\nSame alias");
+        has(&rows, "Member 3", "Adult · Offline\nSame alias");
+        has(&rows, "Same title", "3 copies · Copy use not verified");
+        assert!(!rows.iter().any(|(_, v)| v.contains("Away") || v.contains("Your copy is in use")));
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let rows = page.rows(&ctx, &state, b);
+            assert_ne!(page.member_focus_key("Member 2", "Child · Online\nSame alias"), Some(old_focus));
+            assert_eq!(page.member_focus_key("Member 3", "Adult · Offline\nSame alias"), Some(surviving_focus));
+            // The renderer did not register a Loading frame between receipts.
+            assert!(page.retired_member_focus(&rows, Some(old_focus)));
+            assert!(!page.retired_member_focus(&rows, Some(surviving_focus)));
+        });
+
+        let occupied = model::FamilyPlayingMember { member: 11, owner: 11 };
+        apply(&mut page, &mut state, report(vec![occupied, occupied]), None, b);
+        has(&english(|| page.rows(&ctx, &state, b)), "Same title", "3 copies · Copy use not verified");
+        apply(&mut page, &mut state, report(vec![occupied]), None, b);
+        has(&english(|| page.rows(&ctx, &state, b)), "Same title",
+            "3 copies · 1 in use by other family members\nCopies not in use by other family members: 2 of 3");
     }
 
     #[test]
