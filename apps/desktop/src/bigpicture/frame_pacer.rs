@@ -294,7 +294,10 @@ fn remember_root_backdrop_start(ctx: &egui::Context, owner: RootScrollOwner, sta
     // data lock. Never access the Context from inside this callback.
     ctx.data_mut(|data| {
         let anchor = data.get_temp_mut_or_insert_with(key, || RootBackdropAnchor { owner, started });
-        if anchor.owner != owner {
+        // A backwards clock between sizing and retained paints can put the
+        // stored start in the future even though the ROOT owner is unchanged.
+        // Use the new epoch once; subsequent passes keep that shared start.
+        if anchor.owner != owner || started < anchor.started {
             *anchor = RootBackdropAnchor { owner, started };
         }
     });
@@ -854,6 +857,58 @@ mod tests {
         frames.finish(&mut out);
         assert!(root_backdrop_remaining_at(&ctx, next).is_none());
         assert_eq!(FRAME_CAP_WAIT.get(), None);
+    }
+
+    #[test]
+    fn w53_m43d_root_backdrop_clock_rollback_reanchors_without_rearming_parked_root() {
+        let ctx = egui::Context::default();
+        let mut frames = crate::test_textures::FrameTextures::default();
+        let new_epoch = Instant::now() + Duration::from_secs(1);
+        let stale_start = new_epoch + Duration::from_secs(90);
+        let paint = Duration::from_millis(5);
+        let cap = Some(CAP_60FPS_INTERVAL);
+        let mut wake = RootReturnWake::default();
+        let mut pacer = FramePacerState::new();
+
+        // An independent drawer may unpark callbacks while ROOT is covered.
+        assert!(!wake.observe(true, true, true, false, None, Some(true)));
+        assert!(!wake.observe(true, false, true, false, None, Some(true)));
+        assert!(wake.observe(true, false, true, false, Some(true), Some(false)));
+        assert!(!wake.observe(true, false, true, true, Some(true), Some(false)));
+
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            {
+                let _sizing = enter_frame_cap_wait_at(Some(ctx), cap, stale_start);
+                // Entering a discarded sizing pass does not publish a wake.
+                assert_eq!(pacer.plan_repaint_for(&[], 0), RepaintPlan::WaitForEvent);
+            }
+            {
+                let _first = enter_frame_cap_wait_at(Some(ctx), cap, new_epoch);
+                let due = root_backdrop_remaining_at(ctx, new_epoch + paint);
+                assert_eq!(due, Some(CAP_60FPS_INTERVAL - paint));
+
+                // Same-frame real input still uses its own current pass budget.
+                assert_eq!(
+                    pacer.plan_repaint_for(&[RepaintReason::UserInput], 1)
+                        .effective_delay(FRAME_CAP_WAIT.get().unwrap().remaining_at(new_epoch + paint)),
+                    due,
+                );
+            }
+            {
+                let _retained = enter_frame_cap_wait_at(Some(ctx), cap, new_epoch + paint);
+                assert_eq!(
+                    root_backdrop_remaining_at(ctx, new_epoch + paint * 2),
+                    Some(CAP_60FPS_INTERVAL - paint * 2),
+                );
+                // A forward jump misses the old slot; it never appends a
+                // new full interval or turns an idle frame into a request.
+                let due = root_backdrop_remaining_at(ctx, stale_start);
+                assert_eq!(due, None);
+                assert_eq!(pacer.plan_repaint_for(&[], 2).effective_delay(due), None);
+            }
+        });
+        frames.finish(&mut out);
     }
 
     #[test]
