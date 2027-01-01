@@ -8101,6 +8101,8 @@ fn exit_failure_displayable(
     // expired authority, or an opaque/ambiguous publication as that proof.
     receipt.result.is_err() && receipt.duration_ms.is_none()
         && matches!(reason, Failure::StorageLimit | Failure::DestinationFull | Failure::FilesystemQuota
+            | Failure::DestinationReadOnly | Failure::DestinationMissing
+            | Failure::DestinationPermissionDenied | Failure::DestinationIoError
             | Failure::Writeback | Failure::UnverifiedOutput | Failure::EncoderUnavailable | Failure::Export)
 }
 
@@ -9730,6 +9732,10 @@ fn w52_replay_exit_failure_allowlist_and_success_proof_remain_disjoint() {
         ("Recording storage limit reached", Some(Failure::StorageLimit)),
         ("Recording destination volume is full", Some(Failure::DestinationFull)),
         ("Recording destination filesystem quota exceeded", Some(Failure::FilesystemQuota)),
+        ("Recording destination is read-only", Some(Failure::DestinationReadOnly)),
+        ("Recording destination is missing or unmounted", Some(Failure::DestinationMissing)),
+        ("Recording destination permission denied", Some(Failure::DestinationPermissionDenied)),
+        ("Recording destination I/O error", Some(Failure::DestinationIoError)),
         ("Replay writeback failed", Some(Failure::Writeback)),
         ("Replay output could not be decoded", Some(Failure::UnverifiedOutput)),
         ("Recording encoder unavailable on this device", Some(Failure::EncoderUnavailable)),
@@ -9740,6 +9746,9 @@ fn w52_replay_exit_failure_allowlist_and_success_proof_remain_disjoint() {
         ("Recording asset index could not be committed; decoded file retained", None),
         ("Recording publication authorization or staged file changed", None),
         ("private fixture path and unclassified error", None),
+        ("Recording destination is read-only: /fixture/private", None),
+        ("Recording destination I/O error (os error 5)", None),
+        (system::recording::SAVE_JOB_CANCELLED, None),
     ] {
         let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
         receipt.result = Err(error);
@@ -9753,6 +9762,29 @@ fn w52_replay_exit_failure_allowlist_and_success_proof_remain_disjoint() {
         }
         assert!(slot.is_none());
         assert_eq!(ui.media_revision(11, 7), 0);
+        assert!(reduce_recording_terminal(&mut ui, &mut slot, Some(11), None, 44, false,
+            &receipt, now, |_| -> Option<(u64, ())> { panic!("duplicate failure cannot verify an asset") }).is_none());
+    }
+    // Each newly classified failure must still have the original exact stop,
+    // privacy and worker Err shape, not a changed owner or reported duration.
+    for error in ["Recording destination is read-only", "Recording destination is missing or unmounted",
+        "Recording destination permission denied", "Recording destination I/O error"] {
+        for boundary in 0..4 {
+            let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
+            let mut slot = exit_terminal_stop(&mut ui, &mut state, &scope);
+            receipt.result = Err(error);
+            let mut private = false;
+            let mut owner = Some(11);
+            match boundary {
+                0 => receipt.duration_ms = Some(30_000),
+                1 => private = true,
+                2 => { owner = Some(12); ui.bind_session(owner, 44, None); },
+                _ => receipt.job_id += 1,
+            }
+            assert!(reduce_recording_terminal(&mut ui, &mut slot, owner, None, 44, private,
+                &receipt, now, |_| -> Option<(u64, ())> { panic!("failed receipt must not verify an asset") }).is_none());
+            assert_eq!(ui.media_revision(11, 7), 0);
+        }
     }
     // Malformed failure whose duration contradicts the real worker Err shape.
     let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
