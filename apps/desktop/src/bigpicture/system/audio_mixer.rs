@@ -2811,8 +2811,8 @@ pub(in crate::bigpicture) struct SettingsAudioRequest {
     pub(in crate::bigpicture) edit: SettingsAudioEdit,
 }
 
-// One device write owns one continuous observation interval. A matching sample
-// cannot revive a receipt after contrary route, target or output mute evidence.
+// Each write owns one continuous observation interval. A matching sample
+// cannot revive a receipt after contrary route, target or mute evidence.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 pub(in crate::bigpicture) struct SettingsDeviceReceiptFence {
@@ -2832,9 +2832,13 @@ impl SettingsDeviceReceiptFence {
         let compatible = match (request.target.kind, &request.edit) {
             (SettingsAudioKind::Input, Gain { .. } | Mute { .. }) =>
                 after.matching(&request.target).is_some() && after.matches_level_target(&request.target),
-            (SettingsAudioKind::Output, Gain { muted, .. }) => after.matching(&request.target).is_some_and(|row|
+            (SettingsAudioKind::Output | SettingsAudioKind::Stream, Gain { muted, .. }) => after.matching(&request.target).is_some_and(|row|
                 after.matches_level_target(&request.target) && row.volume.is_some()
                     && row.mute == Some(*muted)),
+            // A recycled sink-input index is not a continuation of the old
+            // gesture, even if a later sample happens to match its levels.
+            (SettingsAudioKind::Stream, Mute { .. }) => after.matching(&request.target).is_some_and(|row|
+                after.matches_level_target(&request.target) && row.mute.is_some()),
             (SettingsAudioKind::Output, Route { previous } | Pin { previous, .. }) => {
                 let same_mute = before.matching(&request.target).and_then(|row| row.mute)
                     .is_some_and(|mute| after.matching(&request.target)
@@ -3644,6 +3648,99 @@ mod w52_device_volume_grace_tests {
         let restarted = snapshot(&[a], SettingsAudioServer { socket_inode: 3, ..SERVER });
         assert!(mute.command_if_fresh(&restarted).is_none());
         assert!(gain.command_if_fresh(&restarted).is_none());
+    }
+
+    #[test]
+    fn m45e_stream_level_readback_cannot_revive_after_identity_gap() {
+        let a = stream(40, 74, 9, 31, 19);
+        let b = stream(40, 75, 9, 31, 19); // same index, app label, client and sink
+        let sibling = stream(41, 76, 9, 31, 19);
+        let drawn = snapshot(&[a.clone(), sibling.clone()], SERVER);
+        let reordered = snapshot(&[sibling.clone(), a.clone()], SERVER);
+        let replacement = snapshot(&[b.clone(), sibling.clone()], SERVER);
+        let mut handoff = a.clone();
+        handoff["properties"]["steam.app_id"] = json!(123);
+        let mut louder = a.clone();
+        louder["volume"]["mono"]["value_percent"] = json!("60%");
+        let mut muted = a.clone();
+        muted["mute"] = json!(true);
+
+        for (edit, result, args) in [
+            (SettingsAudioEdit::Gain { was: 50, to: 60, muted: false }, louder,
+                ["set-sink-input-volume", "40", "60%"]),
+            (SettingsAudioEdit::Mute { was: false, to: true }, muted,
+                ["set-sink-input-mute", "40", "1"]),
+        ] {
+            let request = SettingsAudioRequest { target: drawn.nodes[0].target.clone(), edit };
+            let returned = snapshot(&[result.clone(), sibling.clone()], SERVER);
+            assert_eq!(request.command_if_fresh(&drawn).unwrap(), args);
+            assert!(!request.confirmed(&reordered));
+            assert!(request.confirmed(&returned), "the late value alone looks like success");
+
+            for gap in [
+                snapshot(std::slice::from_ref(&sibling), SERVER),
+                replacement.clone(),
+                snapshot(std::slice::from_ref(&handoff), SERVER),
+                snapshot(&[a.clone(), b.clone()], SERVER),
+            ] {
+                let mut fence = SettingsDeviceReceiptFence::default();
+                assert!(fence.observe(&request, &drawn, &reordered, true));
+                assert!(request.command_if_fresh(&gap).is_none() && !request.confirmed(&gap));
+                assert!(!fence.observe(&request, &drawn, &gap, true),
+                    "loss or replacement of the gesture's exact track must retire its receipt");
+                assert!(!fence.observe(&request, &drawn, &returned, true));
+            }
+
+            // The replacement's own displayed values and a new, explicitly
+            // selected request remain usable; retirement is per gesture.
+            let row = &replacement.nodes[0];
+            assert_ne!(row.target.menu_key(), request.target.menu_key());
+            assert_eq!((row.volume, row.mute), (Some(50), Some(false)));
+            let selected = SettingsAudioRequest { target: row.target.clone(), edit: request.edit.clone() };
+            assert_eq!(selected.command_if_fresh(&replacement).unwrap(), args);
+            let mut acknowledged = b.clone();
+            acknowledged["volume"] = result["volume"].clone();
+            acknowledged["mute"] = result["mute"].clone();
+            let after = snapshot(&[sibling.clone(), acknowledged], SERVER);
+            let mut fresh = SettingsDeviceReceiptFence::default();
+            assert!(fresh.observe(&selected, &replacement, &replacement, true));
+            assert!(!selected.confirmed(&replacement));
+            assert!(fresh.observe(&selected, &replacement, &after, true));
+            assert!(selected.confirmed(&after));
+            assert!(!request.confirmed(&after));
+        }
+    }
+
+    #[test]
+    fn m45e_stream_readback_requires_evidence_for_the_requested_control() {
+        let a = stream(40, 74, 9, 31, 19);
+        let before = snapshot(std::slice::from_ref(&a), SERVER);
+        let target = before.nodes[0].target.clone();
+        let gain = SettingsAudioRequest { target: target.clone(),
+            edit: SettingsAudioEdit::Gain { was: 50, to: 60, muted: false } };
+        let mute = SettingsAudioRequest { target,
+            edit: SettingsAudioEdit::Mute { was: false, to: true } };
+        let mut converging = a.clone();
+        converging["volume"]["mono"]["value_percent"] = json!("55%");
+        let mut no_gain = a.clone();
+        no_gain.as_object_mut().unwrap().remove("volume");
+        let mut no_mute = a.clone();
+        no_mute.as_object_mut().unwrap().remove("mute");
+        let mut changed_mute = a;
+        changed_mute["mute"] = json!(true);
+
+        for (row, gain_live, mute_live) in [
+            (converging, true, true), (no_gain, false, true),
+            (no_mute, false, false), (changed_mute, false, true),
+        ] {
+            let current = snapshot(&[row], SERVER);
+            for (request, live) in [(&gain, gain_live), (&mute, mute_live)] {
+                let mut fence = SettingsDeviceReceiptFence::default();
+                assert!(fence.observe(request, &before, &before, true));
+                assert_eq!(fence.observe(request, &before, &current, true), live);
+                assert_eq!(fence.observe(request, &before, &before, true), live);
+            }
+        }
     }
 
     #[test]
