@@ -546,6 +546,77 @@ mod tests {
     }
 
     #[test]
+    fn m44r_drawer_back_and_focus_cut_keep_only_fresh_source_edges() {
+        let mut held = Held::new();
+        let call = PadCall { owner: 7, epoch: 8, generation: 9, target: PadTarget::Friend(42) };
+        let key = "V";
+        let pad = "PadR3";
+
+
+        // A narrow root focus cut and the all-input drawer cut are distinct.
+        // Interleave the two authorized publishers at this state-machine
+        // boundary; the application still chooses a single capture binding.
+        let root_lease = held.replace_root_binding(held.root_generation, Some(key)).unwrap();
+        let pad_lease = held.pad_generation;
+        assert!(held.publish_root(root_lease, key, true));
+        assert!(held.publish_pad(pad_lease, call, pad, true));
+        let root_edge = held.state(key).epoch;
+        let pad_edge = held.state(pad).epoch;
+        let old_pad_frames = [(pad_edge, 2)];
+
+        held.retire_root();
+        assert!(!held.activity_is_current(key, call, root_edge));
+        assert!(!held.publish_root(root_lease, key, true));
+        assert!(held.activity_is_current(pad, call, pad_edge));
+        assert_eq!(held.pad_generation, pad_lease);
+
+        let before_drawer = held.replace_root_binding(held.root_generation, Some(key)).unwrap();
+        assert!(held.publish_root(before_drawer, key, true));
+        let before_drawer_edge = held.state(key).epoch;
+        let old_root_frames = [(root_edge, 1), (before_drawer_edge, 3)];
+
+        // Opening a drawer and backing out both retire rather than grant.
+        // Neither old-generation downs nor releases are new physical edges.
+        for retired_root in [before_drawer, before_drawer + 1] {
+            let retired_pad = held.pad_generation;
+            held.reset();
+            assert!(!held.publish_root(retired_root, key, true));
+            assert!(!held.publish_root(retired_root, key, false));
+            assert!(!held.publish_pad(retired_pad, call, pad, true));
+            assert!(!held.publish_pad(retired_pad, call, pad, false));
+            assert!(released_markers(&held, key, false, &old_root_frames).is_empty());
+            assert!(released_markers(&held, pad, false, &old_pad_frames).is_empty());
+        }
+
+        let root = held.replace_root_binding(held.root_generation, Some(key)).unwrap();
+        let live_pad = held.pad_generation;
+        assert!(held.publish_root(root, key, false)); // fresh observed release
+        assert!(held.publish_pad(live_pad, call, pad, false)); // fresh observed neutral
+        assert!(held.publish_pad(live_pad, call, pad, true));
+        assert!(held.publish_root(root, key, true));
+        let fresh_root = held.state(key);
+        let fresh_pad = held.state(pad);
+        assert!(held.activity_is_current(key, call, fresh_root.epoch));
+        assert!(held.activity_is_current(pad, call, fresh_pad.epoch));
+        assert!(released_markers(&held, key, false, &old_root_frames).is_empty());
+        assert!(released_markers(&held, pad, false, &old_pad_frames).is_empty());
+
+        assert!(held.publish_root(root, key, true));
+        assert!(held.publish_pad(live_pad, call, pad, true));
+        assert!(!held.publish_root(before_drawer, key, false));
+        assert!(!held.publish_pad(pad_lease, call, pad, false));
+        assert_eq!(held.state(key), fresh_root);
+        assert_eq!(held.state(pad), fresh_pad);
+        assert_eq!(released_markers(&held, key, false, &[(fresh_root.epoch, 4)]), vec![4]);
+        assert_eq!(released_markers(&held, pad, false, &[(fresh_pad.epoch, 5)]), vec![5]);
+        assert!(held.publish_root(root, key, false));
+        assert!(!held.activity_is_current(key, call, fresh_root.epoch));
+        assert!(held.activity_is_current(pad, call, fresh_pad.epoch));
+        assert!(held.publish_pad(live_pad, call, pad, false));
+        assert!(!held.activity_is_current(pad, call, fresh_pad.epoch));
+    }
+
+    #[test]
     fn w52_talk_release_exhausted_key_cannot_reissue_an_old_epoch() {
         let mut held = Held::new();
         let root_key = "Mouse4";
