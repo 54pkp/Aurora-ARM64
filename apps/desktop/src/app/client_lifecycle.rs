@@ -443,7 +443,8 @@ mod tests {
 mod recording_ui {
 //! Process-lifetime UI state for recording; independent of a page or layer.
 use crate::bigpicture::system::recording::{RecordingMode, RecordingScope, SAVE_JOB_CANCELLED,
-    MANUAL_PCM_OUTPUT_CHANGED, MANUAL_PCM_MUTED, MANUAL_PCM_FAILED};
+    MANUAL_PCM_OUTPUT_CHANGED, MANUAL_PCM_MUTED, MANUAL_PCM_FAILED,
+    MANUAL_SOURCE_SHORT, MANUAL_TRACK_MISMATCH, REPLAY_PRESENTATION_MISMATCH};
 use std::{
     collections::{BTreeSet, VecDeque},
     time::{Duration, Instant},
@@ -521,6 +522,9 @@ pub(crate) enum RecordingSaveFailure {
     Writeback,
     Authorization,
     UnverifiedOutput,
+    ManualSourceTruncated,
+    ManualTrackMismatch,
+    ReplayPresentationMismatch,
     PublicationUnconfirmed,
     EncoderUnavailable,
     GameOutputChanged,
@@ -538,6 +542,9 @@ impl RecordingSaveFailure {
             MANUAL_PCM_OUTPUT_CHANGED => Self::GameOutputChanged,
             MANUAL_PCM_MUTED => Self::GameMuted,
             MANUAL_PCM_FAILED => Self::GameAudio,
+            MANUAL_SOURCE_SHORT => Self::ManualSourceTruncated,
+            MANUAL_TRACK_MISMATCH => Self::ManualTrackMismatch,
+            REPLAY_PRESENTATION_MISMATCH => Self::ReplayPresentationMismatch,
             "Recording storage limit reached" | "No recording within the current quota" => Self::StorageLimit,
             "Recording destination volume is full" => Self::DestinationFull,
             "Recording destination filesystem quota exceeded" => Self::FilesystemQuota,
@@ -578,6 +585,9 @@ impl RecordingSaveFailure {
             Self::Writeback => t!("Recording writeback failed"),
             Self::Authorization => t!("Recording authorization cancelled or expired"),
             Self::UnverifiedOutput => t!("Recorded clip could not be verified"),
+            Self::ManualSourceTruncated => t!("Recording was not saved: captured video frames are missing."),
+            Self::ManualTrackMismatch => t!("Recording was not saved: the audio tracks do not match the approved recording."),
+            Self::ReplayPresentationMismatch => t!("Replay was not saved: the MP4 duration does not match the decoded video."),
             Self::PublicationUnconfirmed => t!("Clip save not confirmed"),
             Self::EncoderUnavailable => t!("Recording encoder unavailable"),
             Self::GameOutputChanged => t!("Game audio output changed. Restore it and review recording again, or choose video only."),

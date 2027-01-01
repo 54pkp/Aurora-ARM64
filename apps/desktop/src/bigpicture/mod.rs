@@ -8456,7 +8456,8 @@ fn exit_failure_displayable(
         && matches!(reason, Failure::StorageLimit | Failure::DestinationFull | Failure::FilesystemQuota
             | Failure::DestinationReadOnly | Failure::DestinationMissing
             | Failure::DestinationPermissionDenied | Failure::DestinationIoError
-            | Failure::Writeback | Failure::UnverifiedOutput | Failure::EncoderUnavailable | Failure::Export)
+            | Failure::Writeback | Failure::UnverifiedOutput | Failure::EncoderUnavailable | Failure::Export
+            | Failure::ManualSourceTruncated | Failure::ManualTrackMismatch | Failure::ReplayPresentationMismatch)
 }
 
 /// Consume the admission and project at most one terminal notification.
@@ -10097,6 +10098,37 @@ fn w52_replay_exit_failure_requires_identity_and_immediate_real_stop() {
 
 #[cfg(test)]
 #[test]
+fn m44j_recording_source_failures_are_scoped_one_shot_and_never_publish() {
+    use crate::app::client_lifecycle::RecordingSaveFailure as Failure;
+    use system::recording::{MANUAL_SOURCE_SHORT, MANUAL_TRACK_MISMATCH, REPLAY_PRESENTATION_MISMATCH};
+    let now = Instant::now();
+    for (reason, category) in [(MANUAL_SOURCE_SHORT, Failure::ManualSourceTruncated),
+        (MANUAL_TRACK_MISMATCH, Failure::ManualTrackMismatch),
+        (REPLAY_PRESENTATION_MISMATCH, Failure::ReplayPresentationMismatch)] {
+        assert_eq!(recording_terminal_outcome(&Err(reason), None), Err(category));
+        for exit_first in [false, true] {
+            let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
+            let mut launch = Some(recording_scope_identity(&scope));
+            let mut exit = None;
+            if exit_first {
+                exit = exit_terminal_stop(&mut ui, &mut state, &scope);
+                assert!(exit.is_some());
+                launch = None;
+            }
+            receipt.result = Err(reason);
+            for first in [true, false] {
+                let notice = reduce_recording_terminal(&mut ui, &mut exit, Some(11), launch, 44, false,
+                    &receipt, now, |_| -> Option<(u64, ())> { panic!("failed terminal opened an asset") });
+                if first { assert!(matches!(notice, Some(RecordingTerminalNotice::Failed(c)) if c == category)); }
+                else { assert!(notice.is_none()); }
+                assert_eq!(ui.media_revision(11, 7), 0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w52_replay_exit_failure_allowlist_and_success_proof_remain_disjoint() {
     use crate::app::client_lifecycle::RecordingSaveFailure as Failure;
     let now = Instant::now();
@@ -10120,6 +10152,10 @@ fn w52_replay_exit_failure_allowlist_and_success_proof_remain_disjoint() {
         ("private fixture path and unclassified error", None),
         ("Recording destination is read-only: /fixture/private", None),
         ("Recording destination I/O error (os error 5)", None),
+        ("Recording did not contain the approved audio layout: private/fixture", None),
+        ("Recording source could not be decoded completely", None),
+        ("Recording audio layout could not be verified", None),
+        ("Replay MP4 video presentation bound unavailable", None),
         (system::recording::SAVE_JOB_CANCELLED, None),
     ] {
         let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
@@ -10140,20 +10176,24 @@ fn w52_replay_exit_failure_allowlist_and_success_proof_remain_disjoint() {
     // Each newly classified failure must still have the original exact stop,
     // privacy and worker Err shape, not a changed owner or reported duration.
     for error in ["Recording destination is read-only", "Recording destination is missing or unmounted",
-        "Recording destination permission denied", "Recording destination I/O error"] {
-        for boundary in 0..4 {
+        "Recording destination permission denied", "Recording destination I/O error",
+        system::recording::MANUAL_SOURCE_SHORT, system::recording::MANUAL_TRACK_MISMATCH,
+        system::recording::REPLAY_PRESENTATION_MISMATCH] {
+        for boundary in 0..5 {
             let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
             let mut slot = exit_terminal_stop(&mut ui, &mut state, &scope);
             receipt.result = Err(error);
             let mut private = false;
             let mut owner = Some(11);
+            let mut launch = None;
             match boundary {
                 0 => receipt.duration_ms = Some(30_000),
                 1 => private = true,
                 2 => { owner = Some(12); ui.bind_session(owner, 44, None); },
-                _ => receipt.job_id += 1,
+                3 => receipt.job_id += 1,
+                _ => { launch = Some((11, 8, 14)); ui.bind_session(owner, 44, launch); },
             }
-            assert!(reduce_recording_terminal(&mut ui, &mut slot, owner, None, 44, private,
+            assert!(reduce_recording_terminal(&mut ui, &mut slot, owner, launch, 44, private,
                 &receipt, now, |_| -> Option<(u64, ())> { panic!("failed receipt must not verify an asset") }).is_none());
             assert_eq!(ui.media_revision(11, 7), 0);
         }
