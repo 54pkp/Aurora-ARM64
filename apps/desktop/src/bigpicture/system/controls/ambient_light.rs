@@ -390,6 +390,183 @@ mod tests {
         Fixture { lists: lists.into(), text, reads: 0 }
     }
 
+    // Recreate the adapter's fixed attribute inventory in memory, but use
+    // the real selector, calibration, double observation, and cache paths.
+    #[derive(Clone, Copy)]
+    struct RawInventory {
+        name: &'static str,
+        source: Source,
+        scale: Option<&'static str>,
+        offset: Option<&'static str>,
+    }
+
+    const RAW_BEFORE_SLEEP: RawInventory = RawInventory {
+        name: "iio:device4",
+        source: A,
+        scale: Some("0.25\n"),
+        offset: Some("-4\n"),
+    };
+    const RAW_AFTER_SLEEP: RawInventory = RawInventory {
+        name: "iio:device17",
+        source: Source { directory: (3, 11), attribute: (3, 12), calibration: None },
+        scale: Some("0.5\n"),
+        offset: None,
+    };
+
+    struct RawFixture {
+        scans: VecDeque<RawInventory>,
+        raw: &'static str,
+        reads: usize,
+    }
+
+    impl Iio for RawFixture {
+        type OpenDevice = Source;
+
+        fn candidates(
+            &mut self,
+            valid: &dyn Fn() -> bool,
+        ) -> Result<Vec<(Source, Source)>, AmbientIssue> {
+            let inv = self.scans.pop_front().expect("only expected scans");
+            if !is_iio_device(inv.name) {
+                return Ok(Vec::new());
+            }
+            let channel = select_channel(|name| {
+                if !valid() {
+                    return Err(AmbientIssue::Stale);
+                }
+                Ok(match name {
+                    RAW => true,
+                    SCALE => inv.scale.is_some(),
+                    OFFSET => inv.offset.is_some(),
+                    _ => false,
+                })
+            })?;
+            let Some(Channel::Calibrated { raw: RAW, scale: SCALE, offset }) = channel else {
+                panic!("synthetic inventory selects only its calibrated illuminance channel");
+            };
+            let calibration = Calibration::new(
+                ((inv.source.directory.0, inv.source.attribute.1 + 1), inv.scale.unwrap()),
+                offset.map(|_| {
+                    ((inv.source.directory.0, inv.source.attribute.1 + 2), inv.offset.unwrap())
+                }),
+            )?;
+            let source = Source { calibration: Some(calibration), ..inv.source };
+            Ok(vec![(source, source)])
+        }
+
+        fn input(&mut self, _: &mut Source) -> Result<String, AmbientIssue> {
+            self.reads += 1;
+            Ok(self.raw.to_owned())
+        }
+    }
+
+    fn observe_raw(
+        scans: impl IntoIterator<Item = RawInventory>,
+        raw: &'static str,
+        expected_reads: usize,
+    ) -> Result<Sample, AmbientIssue> {
+        let mut fixture = RawFixture { scans: scans.into_iter().collect(), raw, reads: 0 };
+        let result = observe(&mut fixture, &|| true);
+        assert!(fixture.scans.is_empty());
+        assert_eq!(fixture.reads, expected_reads);
+        result
+    }
+
+    #[test]
+    fn w53_m42m_ambient_resume_requires_calibrated_replacement_and_own_sample_window() {
+        let mut c = Cache::default();
+        let t = Instant::now();
+        let before = observe_raw([RAW_BEFORE_SLEEP; 2], "484\n", 1).unwrap();
+        // Offset and scale are both applied in lux, not guessed from counts.
+        assert_eq!(before.lux, 120.0);
+        for at in [t, t + PERIOD] {
+            let ticket = c.request(at).unwrap();
+            c.complete(ticket, at, at, Ok(before));
+        }
+        let (_, steady, true) = c.adaptive_sample(t + PERIOD).unwrap() else {
+            panic!("the old calibrated source must settle before sleep");
+        };
+        assert_eq!(steady.suggested_percent, Some(44));
+
+        let before_suspend = t + PERIOD * 2;
+        let retired_ticket = c.request(before_suspend).unwrap();
+        c.invalidate();
+        let wake = before_suspend + Duration::from_millis(100);
+        let unknown_ticket = c.request(wake).unwrap();
+        c.complete(retired_ticket, before_suspend, wake, Ok(before));
+        assert!(c.pending_matches(unknown_ticket));
+        assert_eq!(c.view(wake), AmbientLightView::Pending);
+        assert!(c.adaptive_sample(wake).is_none());
+
+        let missing_scale = RawInventory { scale: None, ..RAW_AFTER_SLEEP };
+        let unknown = observe_raw([missing_scale], "1000\n", 0);
+        assert_eq!(unknown, Err(AmbientIssue::ReadFailed));
+        c.complete(unknown_ticket, wake, wake, unknown);
+        assert_eq!(c.view(wake), AmbientLightView::Unavailable(AmbientIssue::ReadFailed));
+        assert!(c.adaptive_sample(wake).is_none());
+        assert_eq!(c.request(wake + BACKOFF - Duration::from_millis(1)), None);
+
+        let retry = wake + BACKOFF;
+        let fresh_ticket = c.request(retry).unwrap();
+        c.complete(unknown_ticket, wake, retry, Ok(before));
+        assert!(c.pending_matches(fresh_ticket));
+        let fresh = observe_raw([RAW_AFTER_SLEEP; 2], "1000\n", 1).unwrap();
+        assert_ne!(fresh.source.directory, before.source.directory);
+        assert_eq!(fresh.lux, 500.0);
+        c.complete(fresh_ticket, retry, retry, Ok(fresh));
+        let (source, first, false) = c.adaptive_sample(retry).unwrap() else {
+            panic!("a replacement must earn its own stable suggestion");
+        };
+        assert_eq!(source, fresh.source);
+        assert!(first.source_generation > steady.source_generation);
+        assert_eq!(first.suggested_percent, None);
+
+        let next = retry + PERIOD;
+        let slow = observe_raw([RAW_AFTER_SLEEP; 2], "1008\n", 1).unwrap();
+        assert_eq!(slow.lux, 504.0);
+        let next_ticket = c.request(next).unwrap();
+        c.complete(next_ticket, next, next, Ok(slow));
+        let (source, settled, true) = c.adaptive_sample(next).unwrap() else {
+            panic!("legal slow changes within the new source must settle");
+        };
+        assert_eq!(source, fresh.source);
+        assert_eq!(settled.source_generation, first.source_generation);
+        assert_eq!(settled.suggested_percent, Some(62));
+        assert!(c.adaptive_sample(next + VALID - Duration::from_millis(1)).is_some());
+        assert!(c.adaptive_sample(next + VALID).is_none());
+    }
+
+    #[test]
+    fn w53_m42m_ambient_recheck_fences_replacement_and_calibration_loss() {
+        let missing_scale = RawInventory { scale: None, ..RAW_AFTER_SLEEP };
+        assert_eq!(
+            observe_raw([RAW_BEFORE_SLEEP, RAW_AFTER_SLEEP], "484\n", 1),
+            Err(AmbientIssue::Stale),
+        );
+        let failed = observe_raw([RAW_AFTER_SLEEP, missing_scale], "1000\n", 1);
+        assert_eq!(failed, Err(AmbientIssue::ReadFailed));
+
+        let t = Instant::now();
+        let mut c = Cache::default();
+        let sample = observe_raw([RAW_AFTER_SLEEP; 2], "1000\n", 1).unwrap();
+        let id = c.request(t).unwrap();
+        let within = t + PROBE_BUDGET - Duration::from_millis(1);
+        c.complete(id, t, within, Ok(sample));
+        assert!(matches!(c.adaptive_sample(within), Some((_, _, false))));
+        let retry = t + PERIOD;
+        let id = c.request(retry).unwrap();
+        c.complete(id, retry, retry, failed);
+        assert_eq!(c.view(retry), AmbientLightView::Unavailable(AmbientIssue::ReadFailed));
+        assert!(c.adaptive_sample(retry).is_none());
+
+        let at = retry + BACKOFF;
+        let id = c.request(at).unwrap();
+        c.complete(id, at, at + PROBE_BUDGET, Ok(sample));
+        let end = at + PROBE_BUDGET;
+        assert_eq!(c.view(end), AmbientLightView::Unavailable(AmbientIssue::Stale));
+        assert!(c.adaptive_sample(end).is_none());
+    }
+
     #[test]
     fn w52_ambient_zero_and_fraction_are_real_lux_no_other_unit() {
         for (text, lux) in [("0\n", 0.0), ("12.375\n", 12.375)] {
