@@ -2599,7 +2599,20 @@ mod tests {
         }
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
-        let mut app = Box::new(crate::app::SteamApp::new(
+        // Box::new in the replay function still permits a wide stack temporary
+        // in an unoptimized native test. Finish each constructor before
+        // entering the next one or painting the page on the original thread.
+        #[inline(never)]
+        fn picker_box<T>(make: impl FnOnce() -> T) -> Box<T> {
+            Box::new(make())
+        }
+
+        #[inline(never)]
+        fn picker_reset<T: Default>(place: &mut T) {
+            *place = T::default();
+        }
+
+        let mut app = picker_box(|| crate::app::SteamApp::new(
             &eframe::CreationContext::_new_kittest(egui::Context::default()), None));
         assert!(app.demo);
         app.demo = false;
@@ -2617,7 +2630,7 @@ mod tests {
             // Geometry search over fixed short actual viewports, not timing or
             // warm-up retries. Both kinds must have a real omitted parent paint.
             for height in [440.0, 470.0, 500.0, 530.0, 560.0, 590.0] {
-                app.state = client::State::default();
+                picker_reset(&mut app.state);
                 app.state.steam_id = owner;
                 app.state.launch_epoch = 17;
                 app.state.phase = client::state::Phase::LoggedIn;
@@ -2648,7 +2661,7 @@ mod tests {
                 ctx.data_mut(|d| d.insert_temp(super::super::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
                 ui::install_fonts_with(&ctx, false);
                 let mut textures = crate::test_textures::FrameTextures::default();
-                let mut bp = Box::new(BigPicture::default());
+                let mut bp = picker_box(BigPicture::default);
                 bp.active = true;
                 bp.open(Page::Chat(target), 0.0);
                 bp.chat_for = Some(target);
