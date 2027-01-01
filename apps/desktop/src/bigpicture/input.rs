@@ -112,28 +112,86 @@ pub(super) fn voice_focus_guard(raw: &egui::RawInput) {
 /// One physical owner at a time; keyboard/mouse are never inferred here. A
 /// membership change (including equal-count reorder) is not a release+press.
 #[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
-#[derive(Default)]
-struct PadVoiceEdges {
-    ids: Vec<u32>, owner: Option<u32>, neutral: bool, initialized: bool,
+#[derive(Clone, Copy)]
+struct PadVoiceSource<Stamp = client::pads::FallbackQuickTestStamp> {
+    id: u32,
+    fallback: Option<Stamp>,
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+impl<Stamp: Copy> PadVoiceSource<Stamp> {
+    fn same_source(self, other: Self, same_incarnation: impl Fn(Stamp, Stamp) -> bool) -> bool {
+        self.id == other.id && match (self.fallback, other.fallback) {
+            (Some(a), Some(b)) => same_incarnation(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+impl PadVoiceSource {
+    fn sample(pad: &client::LauncherPadSample) -> Self {
+        Self { id: pad.id, fallback: pad.fallback_quicktest }
+    }
+
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    fn same_launcher_source(self, other: Self) -> bool {
+        self.same_source(other, client::pads::FallbackQuickTestStamp::same_source)
+    }
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+struct PadVoiceEdges<Stamp = client::pads::FallbackQuickTestStamp> {
+    sources: Vec<PadVoiceSource<Stamp>>, owner: Option<PadVoiceSource<Stamp>>, neutral: bool, initialized: bool,
 }
 #[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+impl<Stamp> Default for PadVoiceEdges<Stamp> {
+    fn default() -> Self {
+        Self { sources: Vec::new(), owner: None, neutral: false, initialized: false }
+    }
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
 impl PadVoiceEdges {
-    fn update(&mut self, pads:&[client::LauncherPadSample], connected:usize, bit:u16)->bool {
+    fn update(&mut self, pads: &[client::LauncherPadSample], connected: usize, bit: u16) -> bool {
+        self.update_observed(pads, connected, bit, PadVoiceSource::sample, client::pads::FallbackQuickTestStamp::same_source)
+    }
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+impl<Stamp: Copy> PadVoiceEdges<Stamp> {
+    fn update_observed(&mut self, pads: &[client::LauncherPadSample], connected: usize, bit: u16,
+        source: impl Fn(&client::LauncherPadSample) -> PadVoiceSource<Stamp>,
+        same_incarnation: impl Fn(Stamp, Stamp) -> bool,
+    ) -> bool {
         // A synthetic zero release after disconnect cannot authorize a new press.
         let valid=connected!=0 && connected==pads.len() && pads.iter().enumerate()
             .all(|(i,p)| !pads[..i].iter().any(|other| other.id==p.id));
         if !valid { *self=Self::default(); return false; }
-        let changed=!self.initialized || !self.ids.iter().copied().eq(pads.iter().map(|p|p.id));
-        if changed { self.ids.clear(); self.ids.extend(pads.iter().map(|p|p.id)); self.owner=None; self.neutral=false; self.initialized=true; }
+        // The native fallback can reuse a numeric launcher ID. A new
+        // physical source must not keep an old PTT hold or its neutral proof.
+        let changed = !self.initialized || self.sources.len() != pads.len()
+            || !self.sources.iter().copied().zip(pads.iter().map(&source))
+                .all(|(previous, current)| previous.same_source(current, &same_incarnation));
+        if changed {
+            self.sources.clear();
+            self.sources.extend(pads.iter().map(&source));
+            self.owner = None;
+            self.neutral = false;
+            self.initialized = true;
+        }
         let mut down=pads.iter().filter(|p|p.buttons & bit !=0);
         let first=down.next();
         if first.is_none() { self.neutral=true; self.owner=None; return false; }
         if down.next().is_some() || pads.iter().any(|p|p.misc || p.buttons & (BTN_GUIDE|BTN_START|BTN_BACK|BTN_A|BTN_B|BTN_X|BTN_Y|BTN_LB|BTN_RB|BTN_DPAD_UP|BTN_DPAD_DOWN|BTN_DPAD_LEFT|BTN_DPAD_RIGHT)!=0) {
             self.neutral=false; self.owner=None; return false;
         }
-        let id=first.unwrap().id;
-        if self.owner==Some(id) { return true; }
-        self.owner=if self.neutral{Some(id)}else{None}; self.neutral=false; self.owner==Some(id)
+        let source = source(first.unwrap());
+        if self.owner.is_some_and(|owner| owner.same_source(source, &same_incarnation)) { return true; }
+        self.owner = self.neutral.then_some(source);
+        self.neutral = false;
+        self.owner.is_some()
     }
 }
 
@@ -157,7 +215,7 @@ mod pad_voice {
         Some(Scope(ptt::PadCall{owner:s.account,epoch:s.epoch,generation:c.generation,target},key,bit,grant.capture_revision))
     }
     #[derive(Default)]
-    struct Route { scope:Option<Scope>, drained:Option<u64>, edges:PadVoiceEdges, consumed:Vec<(u32,u16)> }
+    struct Route { scope:Option<Scope>, drained:Option<u64>, edges:PadVoiceEdges, consumed:Vec<(PadVoiceSource,u16)> }
     static ROUTE:std::sync::LazyLock<std::sync::Mutex<Route>>=std::sync::LazyLock::new(Default::default);
     static NEEDS_LEVELS:AtomicBool=AtomicBool::new(false);
     pub(super) fn observing()->bool {NEEDS_LEVELS.load(Ordering::Acquire)}
@@ -190,14 +248,20 @@ mod pad_voice {
             && let Some(epoch)=r.drained.filter(|e|*e==ptt::pad_generation()) {
             let down=r.edges.update(&frame.pads,frame.connected,bit);
             if ptt::publish_pad(epoch,call,key,down) && down && let Some(owner)=r.edges.owner {
-                if !r.consumed.contains(&(owner,bit)){ r.consumed.push((owner,bit)); }
+                if !r.consumed.iter().any(|&(source, consumed)| consumed == bit && source.same_launcher_source(owner)) {
+                    r.consumed.push((owner, bit));
+                }
             }
         }
-        // Do not synthesize an L3/R3 navigation press while a captured hold
-        // spans a rebind, owner change or modal transition.
-        r.consumed.retain(|&(id,bit)|frame.pads.iter().any(|p|p.id==id && p.buttons&bit!=0));
-        for &(id,bit) in &r.consumed {
-            if let Some(pad)=frame.pads.iter_mut().find(|p|p.id==id){pad.buttons &= !bit;}
+        // Keep masked holds through a rebind or modal transition. An
+        // unproven sample cannot return a held button to navigation, but a
+        // proven replacement is rebaselined by the reader and owns no mask.
+        r.consumed.retain(|&(source, bit)| frame.pads.iter().any(|pad| {
+            source.id == pad.id && pad.buttons & bit != 0
+                && (pad.fallback_quicktest.is_none() || source.same_launcher_source(PadVoiceSource::sample(pad)))
+        }));
+        for &(source, bit) in &r.consumed {
+            if let Some(pad) = frame.pads.iter_mut().find(|pad| pad.id == source.id) { pad.buttons &= !bit; }
         }
         NEEDS_LEVELS.store(r.scope.is_some() || !r.consumed.is_empty(),Ordering::Release);
     }
@@ -6935,6 +6999,28 @@ mod w12_pad_voice_tests {
         assert!(new_edges.update(&[p(7,bit)],1,bit));
         state.voice.call.as_mut().unwrap().muted = true;
         assert!(live_ptt_call(&state).is_none());
+    }
+
+    #[test]
+    fn m43t_fallback_same_launcher_id_replacement_requires_neutral() {
+        let bit = BTN_LSTICK;
+        let mut edges = PadVoiceEdges::default();
+        let mut observe = |incarnation, observation, buttons| {
+            edges.update_observed(&[p(7, buttons)], 1, bit,
+                |pad| PadVoiceSource { id: pad.id, fallback: Some((incarnation, observation)) },
+                |(a, _), (b, _)| a == b)
+        };
+        assert!(!observe(1, 1, 0));
+        assert!(observe(1, 2, bit));
+        assert!(observe(1, 3, bit), "a new sample from the same source keeps its hold");
+        assert!(!observe(2, 4, bit), "a new physical owner cannot inherit the hold");
+        assert!(!observe(2, 5, bit));
+        assert!(!observe(2, 6, 0));
+        assert!(!observe(2, 7, bit | BTN_GUIDE), "the Guide chord still wins");
+        assert!(!observe(2, 8, bit), "dropping only the modifier cannot reopen PTT");
+        assert!(!observe(2, 9, 0));
+        assert!(observe(2, 10, bit));
+        assert!(!observe(2, 11, 0));
     }
 
     #[test] fn w12_ptt_requires_neutral_before_each_owner_epoch(){
