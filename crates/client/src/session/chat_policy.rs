@@ -1,6 +1,6 @@
 //! Exact authenticated Get/SetCommunityPreferences scoped CM requests.
 //! Decode just two user-facing fields. Keep other nested wire fields opaque
-//! for one explicit edit; never load words/descriptors, log or persist payloads.
+//! for one explicit edit; never implicitly load words, log or persist payloads.
 use crate::chat_policy::{Admission, ChatFilterSetting, ChatPolicyEdit, ChatPolicyField, ChatPolicyFailure,
     ChatPolicyRequest, ChatPolicyStatus, ChatPolicyValues, Clock, ConfirmedEdit, Lane};
 use model::SteamId;
@@ -326,6 +326,269 @@ pub(super) fn changed_hint(packet: &Packet, owner: SteamId) -> bool {
         && matches!(packet.header.target_job_name(),
             "PlayerClient.NotifyCommunityPreferencesChanged#1" | "PlayerClient.NotifyCommunityPreferencesChanged")
         && packet.header.steamid.is_none_or(|id| id == 0 || id == owner)
+}
+
+
+const READ_WORDS: &str = "Player.GetTextFilterWords#1";
+const MAX_WORD_COUNT: usize = 4096;
+
+/// The GET response and notification both wrap CPlayer_TextFilterWords in
+/// optional tag 1. Validate UTF-8, field presence, bounds and the single
+/// revision, without copying private strings on a notification.
+fn decode_word_envelope(body: &[u8], keep: bool) -> crate::chat_policy::WordsResult {
+    let Some(mut nested) = preferences_body(body)? else { return Ok(None); };
+    let mut out = crate::chat_policy::TextFilterWords { banned: Vec::new(), clean: Vec::new(), revision: None };
+    let mut count = 0;
+    while !nested.is_empty() {
+        let (tag, ty) = encoding::decode_key(&mut nested).map_err(|_| invalid())?;
+        match tag {
+            1 | 2 => {
+                let entry = std::str::from_utf8(take_message(&mut nested, ty)?).map_err(|_| invalid())?;
+                count += 1;
+                if count > MAX_WORD_COUNT { return Err(invalid()); }
+                if keep { (if tag == 1 { &mut out.banned } else { &mut out.clean }).push(entry.to_owned()); }
+            }
+            3 => {
+                if ty != WireType::Varint || out.revision.is_some() { return Err(invalid()); }
+                out.revision = Some(u32::try_from(encoding::decode_varint(&mut nested).map_err(|_| invalid())?)
+                    .map_err(|_| invalid())?);
+            }
+            _ => encoding::skip_field(ty, tag, &mut nested, DecodeContext::default()).map_err(|_| invalid())?,
+        }
+    }
+    Ok(Some(out))
+}
+
+fn words_reply(packet: &Packet, owner: SteamId, expected: Option<u32>) -> crate::chat_policy::WordsResult {
+    if owner == 0 || packet.header.steamid.is_some_and(|id| id != 0 && id != owner) {
+        return Err(ChatPolicyStatus::SessionChanged);
+    }
+    if packet.emsg != emsg::SERVICE_METHOD_RESPONSE || !matches!(packet.header.target_job_name(), "" | READ_WORDS) { return Err(invalid()); }
+    let code = packet.header.eresult.ok_or_else(invalid)?;
+    if code != eresult::OK { return Err(classify_code(code)); }
+    let result = decode_word_envelope(&packet.body, true)?;
+    if expected.is_some() && result.as_ref().and_then(|w| w.revision) != expected { return Err(changed()); }
+    Ok(result)
+}
+
+/// Identity comes from the authenticated actor, never from the words or
+/// revision in a packet. Replacement connections cannot inherit old hints.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct WordsSource {
+    pub owner: SteamId,
+    pub login_epoch: u64,
+    pub generation: u64,
+}
+impl WordsSource {
+    fn valid(self) -> bool { self.owner != 0 && self.login_epoch != 0 }
+    fn matches(self, request: &crate::chat_policy::TextFilterWordsRequest) -> bool {
+        self.valid() && request.ticket.scope.owner == self.owner &&
+        request.ticket.scope.login_epoch == self.login_epoch
+    }
+}
+
+/// Words never enter the separate, editable community-preferences lane.
+#[derive(Default)]
+pub(super) struct WordsLane {
+    reads: Lane,
+    source: Option<WordsSource>,
+    next_expected_revision: Option<u32>,
+}
+impl WordsLane {
+    pub(super) fn retire(&mut self) {
+        self.reads.retire(); self.source = None; self.next_expected_revision = None;
+    }
+    /// Called only with a currently authenticated, permitted source.
+    pub(super) fn notice(&mut self, packet: &Packet, source: WordsSource) -> bool {
+        if !source.valid() || self.source.is_some_and(|bound| bound != source)
+            || packet.emsg != emsg::SERVICE_METHOD
+            || packet.header.steamid.is_some_and(|id| id != 0 && id != source.owner)
+            || !matches!(packet.header.target_job_name(), "PlayerClient.NotifyTextFilterWordsChanged#1"
+                | "PlayerClient.NotifyTextFilterWordsChanged") { return false; }
+        self.source = Some(source);
+        // A hint only invalidates; never copy its strings or requery.
+        // Malformed authenticated hints also retire old words.
+        self.next_expected_revision = decode_word_envelope(&packet.body, false)
+            .ok().flatten().and_then(|w| w.revision);
+        self.reads.changed();
+        true
+    }
+    /// Single-use sink for an explicit read. Does not open any transport.
+    pub(super) fn open_receipt(&mut self, request: crate::chat_policy::TextFilterWordsRequest,
+        source: WordsSource, online: bool, allowed: bool) -> Option<WordsReceipt> {
+        let tx = request.claim()?;
+        let reason = if !source.matches(&request) { Some(ChatPolicyStatus::SessionChanged) }
+        else if !allowed { Some(ChatPolicyStatus::Restricted) }
+        else if !online { Some(ChatPolicyStatus::Offline) }
+        else if !request.current(Clock::now()) || tx.is_closed() { Some(ChatPolicyStatus::Expired) }
+        else { None };
+        if let Some(s) = reason { request.finish(tx, Err(s), None); return None; }
+        if self.source.is_some_and(|old| old != source) { self.retire(); }
+        self.source = Some(source);
+        let Some(permit) = self.reads.admit(&request.wake) else {
+            request.finish(tx, Err(ChatPolicyStatus::Busy), None); return None;
+        };
+        Some(WordsReceipt { request, tx, permit, source, expected: self.next_expected_revision })
+    }
+}
+/// The caller must supply the packet returned by this read's own waiter.
+pub(super) struct WordsReceipt {
+    request: crate::chat_policy::TextFilterWordsRequest,
+    tx: crate::chat_policy::WordsTx,
+    permit: crate::chat_policy::Permit,
+    source: WordsSource,
+    expected: Option<u32>,
+}
+impl WordsReceipt {
+    pub(super) fn not_dispatched(self) {
+        let Self { request, tx, permit, .. } = self;
+        drop(permit);
+        request.not_dispatched(tx);
+    }
+    pub(super) fn complete(self, packet: &Packet, source: WordsSource, online: bool, allowed: bool) {
+        let Self { request, tx, permit, source: opened, expected } = self;
+        let result = if source != opened || !source.matches(&request) { Err(ChatPolicyStatus::SessionChanged) }
+        else if !allowed { Err(ChatPolicyStatus::Restricted) }
+        else if !online { Err(ChatPolicyStatus::Offline) }
+        else if !request.current(Clock::now()) || !permit.admission.current() || tx.is_closed() {
+            Err(ChatPolicyStatus::Expired)
+        } else { words_reply(packet, source.owner, expected) };
+        let admission = permit.admission.clone();
+        drop(permit);
+        request.finish(tx, result, Some(admission));
+    }
+}
+
+#[cfg(test)]
+mod text_words_wire_tests {
+    use super::*;
+    use proto::Message;
+    fn packet(words: Option<proto::CPlayerTextFilterWords>) -> Packet {
+        Packet { emsg: emsg::SERVICE_METHOD_RESPONSE, header: proto::CMsgProtoBufHeader {
+            steamid: Some(7), eresult: Some(eresult::OK), ..Default::default()
+        }, body: proto::CPlayerGetTextFilterWordsResponse { words }.encode_to_vec() }
+    }
+    #[test]
+    fn m42i_words_real_wire_filters_have_separate_lists_and_opaque_revision() {
+        let words = proto::CPlayerTextFilterWords {
+            text_filter_custom_banned_words: vec!["one".into(), "二".into()],
+            text_filter_custom_clean_words: vec!["two".into()],
+            text_filter_words_revision: Some(0),
+        };
+        let p = packet(Some(words));
+        let read = words_reply(&p, 7, Some(0)).unwrap().unwrap();
+        assert_eq!(read.banned(), ["one", "二"]); assert_eq!(read.clean(), ["two"]);
+        assert_eq!(read.revision(), Some(0)); assert_eq!(format!("{read:?}"), "TextFilterWords(<private>)");
+        assert!(matches!(words_reply(&p, 8, None), Err(ChatPolicyStatus::SessionChanged)));
+        assert!(matches!(words_reply(&p, 7, Some(3)), Err(ChatPolicyStatus::Failed(ChatPolicyFailure::Changed))));
+        assert!(words_reply(&packet(None), 7, None).unwrap().is_none());
+        let empty = words_reply(&packet(Some(Default::default())), 7, None).unwrap().unwrap();
+        assert!(empty.banned().is_empty() && empty.clean().is_empty() && empty.revision().is_none());
+        for bad in [&[10, 3, 10, 1, 255][..], &[10,4,24,1,24,2], &[10,0,10,0], &[10,2,8,1]] {
+            assert!(decode_word_envelope(bad, true).is_err());
+        }
+        let mut oversized = vec![]; oversized.resize(MAX_BODY + 1, 0);
+        assert!(decode_word_envelope(&oversized, true).is_err());
+    }
+    #[test]
+    fn m42i_words_notice_retires_only_its_own_authenticated_lane() {
+        let mut lane = WordsLane::default();
+        let pref_lane = Lane::default();
+        let src = WordsSource { owner: 7, login_epoch: 9, generation: 31 };
+        let wake: std::sync::Arc<crate::chat_policy::Wake> = std::sync::Arc::new(|| {});
+        let permit = lane.reads.admit(&wake).unwrap();
+        let pref = pref_lane.admit(&wake).unwrap();
+        let msg = proto::CPlayerTextFilterWordsChangedNotification { words: Some(proto::CPlayerTextFilterWords {
+            text_filter_custom_banned_words: vec!["example".into()], text_filter_words_revision: Some(4),
+            ..Default::default() }) };
+        let mut p = Packet { emsg: emsg::SERVICE_METHOD, header: proto::CMsgProtoBufHeader {
+            steamid: Some(7), target_job_name: Some("PlayerClient.NotifyTextFilterWordsChanged#1".into()),
+            ..Default::default() }, body: msg.encode_to_vec() };
+        assert!(!lane.notice(&p, WordsSource { owner: 8, ..src })); assert!(permit.admission.current());
+        assert!(lane.notice(&p, src)); assert!(!permit.admission.current());
+        assert_eq!(lane.next_expected_revision, Some(4));
+        assert!(pref.admission.current());
+        let words = decode_word_envelope(&p.body, false).unwrap().unwrap();
+        assert!(words.banned().is_empty() && words.clean().is_empty());
+        drop(permit);
+        p.body = vec![255];
+        let next = lane.reads.admit(&wake).unwrap();
+        assert!(lane.notice(&p, src)); assert!(!next.admission.current());
+        assert_eq!(lane.next_expected_revision, None);
+        lane.retire(); assert!(pref.admission.current());
+    }
+    #[test]
+    fn m42i_words_explicit_read_rejects_late_receipts_and_account_or_connection_switch() {
+        use crate::chat_policy::{ChatPolicyScope, TextFilterWordsStatus as W, TextFilterWordsVisit};
+        let scope = ChatPolicyScope::new(7, 9, 11).unwrap();
+        let mut s = crate::State::default();
+        let login = |s: &mut crate::State, owner, epoch| {
+            s.apply(&crate::Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+            s.apply(&crate::Event::LaunchEpoch { owner, epoch });
+            s.apply(&crate::Event::Link(crate::Link::Online));
+        };
+        s.apply(&crate::Event::ConnectingScoped { attempt: 13 });
+        login(&mut s, 7, 9);
+        assert_eq!(s.connection_attempt, None);
+        assert_eq!(s.store_preferences_connection(), Some(13));
+        let mut visit = TextFilterWordsVisit::new(scope).unwrap();
+        let mut lane = WordsLane::default();
+        let src = WordsSource { owner:7, login_epoch:9, generation:31 };
+        let wake: std::sync::Arc<crate::chat_policy::Wake> = std::sync::Arc::new(|| {});
+        let p = packet(Some(proto::CPlayerTextFilterWords {
+            text_filter_custom_clean_words: vec!["safe fixture".into()], text_filter_words_revision: Some(7),
+            ..Default::default() }));
+        assert_eq!(visit.status(&s), W::NotRequested);
+        let req = visit.begin(&s, wake.clone()).unwrap(); let duplicate = req.clone();
+        let rx = lane.open_receipt(req, src, true, true).unwrap();
+        assert!(lane.open_receipt(duplicate, src, true, true).is_none());
+        assert!(visit.begin(&s, wake.clone()).is_none());
+        rx.complete(&p, src, true, true);
+        assert_eq!(visit.words(&s).unwrap().revision(), Some(7));
+        let mut notice = Packet { emsg: emsg::SERVICE_METHOD, header: proto::CMsgProtoBufHeader {
+            steamid: Some(7), target_job_name: Some("PlayerClient.NotifyTextFilterWordsChanged#1".into()),
+            ..Default::default() }, body: p.body.clone() };
+        assert!(!lane.notice(&notice, WordsSource { generation:99, ..src }));
+        assert_eq!(visit.status(&s), W::Reported);
+        assert!(lane.notice(&notice, src));
+        assert!(visit.words(&s).is_none());
+        let req = visit.begin(&s, wake.clone()).unwrap();
+        let rx = lane.open_receipt(req, src, true, true).unwrap();
+        notice.body = vec![10, 2, 24, 8];
+        assert!(lane.notice(&notice, src)); rx.complete(&p, src, true, true);
+        assert_eq!(visit.status(&s), W::Unavailable(ChatPolicyStatus::Expired));
+        let req = visit.begin(&s, wake.clone()).unwrap();
+        lane.open_receipt(req, src, true, true).unwrap().complete(&p, src, true, true);
+        assert_eq!(visit.status(&s), W::Unavailable(changed()));
+        let req = visit.begin(&s, wake.clone()).unwrap();
+        let rx = lane.open_receipt(req, src, true, true).unwrap();
+        s.apply(&crate::Event::ConnectingScoped { attempt: 14 }); assert!(visit.words(&s).is_none());
+        rx.complete(&p, src, true, true); assert!(visit.words(&s).is_none());
+        login(&mut s, 7, 10);
+        assert!(visit.begin(&s, wake.clone()).is_none());
+        let mut visit = TextFilterWordsVisit::new(ChatPolicyScope::new(7, 10, 12).unwrap()).unwrap();
+        let new_src = WordsSource { login_epoch:10, generation:32, ..src };
+        let req = visit.begin(&s, wake.clone()).unwrap();
+        let rx = lane.open_receipt(req, new_src, true, true).unwrap();
+        login(&mut s, 8, 11);
+        rx.complete(&p, new_src, true, true);
+        assert_eq!(visit.status(&s), W::Unavailable(ChatPolicyStatus::SessionChanged));
+        login(&mut s, 7, 12);
+        assert!(visit.begin(&s, wake.clone()).is_none());
+        let mut reopened = TextFilterWordsVisit::new(ChatPolicyScope::new(7, 12, 13).unwrap()).unwrap();
+        let new_src = WordsSource { login_epoch:12, generation:34, ..new_src };
+        let req = reopened.begin(&s, wake.clone()).unwrap();
+        assert!(lane.open_receipt(req, new_src, true, false).is_none());
+        assert_eq!(reopened.status(&s), W::Unavailable(ChatPolicyStatus::Restricted));
+        let req = reopened.begin(&s, wake.clone()).unwrap();
+        lane.open_receipt(req, new_src, true, true).unwrap().not_dispatched();
+        assert_eq!(reopened.status(&s), W::NotDispatched);
+        let req = reopened.begin(&s, wake).unwrap();
+        let rx = lane.open_receipt(req, new_src, true, true).unwrap(); reopened.revoke();
+        rx.complete(&p, new_src, true, true);
+        assert!(reopened.words(&s).is_none());
+    }
+
 }
 
 #[cfg(test)]

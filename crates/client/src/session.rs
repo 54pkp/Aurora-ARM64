@@ -4044,6 +4044,7 @@ impl Cmds {
                         }
                         Command::PrivateApps(request) => { request.reject(); continue; }
                         Command::ReadChatPolicy(request) => { request.reject(crate::chat_policy::ChatPolicyStatus::SessionChanged); continue; }
+                        Command::ReadTextFilterWords(request) => { request.reject(crate::chat_policy::ChatPolicyStatus::SessionChanged); continue; }
                         Command::ReadBigPictureGroup(request) => { request.reject(group_read_scope::GroupReadStatus::SessionChanged); continue; }
                         Command::NotificationPreferences(request) => {
                             request.reject();
@@ -5758,6 +5759,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..) | Command::VoiceRoomJoinScoped(_) => continue,
             Command::PrivateApps(request) => { request.reject(); continue; }
             Command::ReadChatPolicy(request) => { request.reject(crate::chat_policy::ChatPolicyStatus::SessionChanged); continue; }
+            Command::ReadTextFilterWords(request) => { request.reject(crate::chat_policy::ChatPolicyStatus::SessionChanged); continue; }
             Command::ReadBigPictureGroup(request) => { request.reject(group_read_scope::GroupReadStatus::SessionChanged); continue; }
             Command::NotificationPreferences(request) => {
                 request.reject();
@@ -6961,6 +6963,7 @@ async fn guard_flow(
                     reply.reject(discovery_preferences::EXPIRED);
                 }
                 Some(Command::ReadChatPolicy(request)) => { request.reject(crate::chat_policy::ChatPolicyStatus::Offline); }
+                Some(Command::ReadTextFilterWords(request)) => { request.reject(crate::chat_policy::ChatPolicyStatus::Offline); }
                 Some(Command::ReadBigPictureGroup(request)) => { request.reject(group_read_scope::GroupReadStatus::Offline); }
                 Some(_) => {}
             }
@@ -9131,6 +9134,7 @@ struct Online {
     discovery_reads:crate::discovery::QueueReadLane,
     store_preference_changes: store_preferences::ChangeFence,
     chat_policy_reads: crate::chat_policy::Lane,
+    text_filter_words: chat_policy::WordsLane,
     group_read_scope: group_read_scope::Lane,
     // Revoke even same-account family replies at the connection boundary.
     family_events: login_events::LoginEvents,
@@ -11987,6 +11991,7 @@ async fn online(
         discovery_reads:Default::default(),
         store_preference_changes: Default::default(),
         chat_policy_reads: Default::default(),
+        text_filter_words: Default::default(),
         group_read_scope: Default::default(),
         family_events: login_events::LoginEvents::new(sink),
         family_launch: Default::default(),
@@ -14858,6 +14863,16 @@ async fn online(
                     chat_policy::submit(st.conn.clone(), &st.chat_policy_reads, request, st.me,
                         st.launch_epoch, st.link == Link::Online, st.account != "demo");
                 }
+                Some(Command::ReadTextFilterWords(request)) => {
+                    let source = chat_policy::WordsSource { owner: st.me, login_epoch: st.launch_epoch, generation: st.generation };
+                    let online = st.live_social();
+                    let allowed = !st.account.is_empty() && st.account != "demo" && !offline::is_ephemeral(st.me);
+                    // Local receipt only: no outgoing words RPC is installed. Do not
+                    // wait for an unsolicited push or report success/empty words.
+                    if let Some(r) = st.text_filter_words.open_receipt(request, source, online, allowed) {
+                        r.not_dispatched();
+                    }
+                }
                 Some(Command::ReadBigPictureGroup(request)) => st.submit_group_board(request),
                 Some(Command::NotificationPreferences(request)) => {
                     let scope = st.notification_preferences_scope();
@@ -17645,6 +17660,11 @@ impl Online {
                     // Same current authenticated transport; never consume the
                     // push's preferences or automatically requery on a hint.
                     self.chat_policy_reads.changed();
+                } else if self.live_social() && !self.account.is_empty() && self.account != "demo"
+                    && !offline::is_ephemeral(self.me) && self.text_filter_words.notice(&p, chat_policy::WordsSource {
+                        owner: self.me, login_epoch: self.launch_epoch, generation: self.generation,
+                    }) {
+                    // Only the words generation was retired. No automatic read.
                 } else if self.live_social() && self.account != "demo" && !offline::is_ephemeral(self.me)
                     && group_read_scope::changed_hint(&p, self.me)
                 {
@@ -21718,6 +21738,7 @@ impl Online {
                 self.retire_store_os(sink);
                 self.discovery_reads.retire();
                 self.chat_policy_reads.retire();
+                self.text_filter_words.retire();
                 self.group_read_scope.retire();
                 self.family_launch.retire();
                 self.family_launch = Default::default();
@@ -21783,6 +21804,7 @@ impl Online {
         self.profile_events = login_events::LoginEvents::new(sink);
         self.discovery_reads.retire();
         self.chat_policy_reads.retire();
+        self.text_filter_words.retire();
         self.group_read_scope.retire();
         self.family_events = login_events::LoginEvents::new(sink);
         self.family_launch.retire();
@@ -21882,6 +21904,7 @@ impl Online {
         self.profile_events = login_events::LoginEvents::new(sink);
         self.discovery_reads.retire();
         self.chat_policy_reads.retire();
+        self.text_filter_words.retire();
         self.group_read_scope.retire();
         self.set_link(Link::Online, sink);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
