@@ -129,6 +129,7 @@ pub(super) fn open(bp: &mut BigPicture, f: &mut Frame, id: AppId, target: Target
 struct RunningVisit {
     visit: Visit,
     origin: RunningGuidesOrigin,
+    viewport: egui::ViewportId,
     opened_frame: u64,
     // Once the reader ticket expires it is never authorized again, even
     // if reconnection reports the same generation. Only Back may use it.
@@ -142,6 +143,17 @@ fn reader_slot(visit:Visit,viewport:egui::ViewportId) -> Id {
 }
 fn running_slot() -> Id { Id::new((ROUTE, "running-origin")) }
 fn edges_slot() -> Id { Id::new((ROUTE, "running-input")) }
+
+// Input deliberately shares the running slots with the native sheet. Paint
+// must not retire those slots from a stale page or a non-source viewport.
+fn running_paint_is_current(
+    visit: Visit,
+    active: Option<Visit>,
+    viewport: egui::ViewportId,
+    source: Option<(Visit, egui::ViewportId)>,
+) -> bool {
+    active == Some(visit) && source.is_none_or(|key| key == (visit, viewport))
+}
 
 pub(in crate::bigpicture) fn open_from_running(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, origin: RunningGuidesOrigin,
@@ -162,12 +174,13 @@ pub(in crate::bigpicture) fn open_from_running(
     }
     let ctx = ui.ctx();
     let opened_frame = ctx.cumulative_frame_nr();
-    let slot=reader_slot(visit,ctx.viewport_id());
+    let viewport = ctx.viewport_id();
+    let slot=reader_slot(visit,viewport);
     ctx.data_mut(|d| {
         d.remove::<Arc<Mutex<Reader>>>(slot);
         d.remove::<RunningEdges>(edges_slot());
         d.insert_temp(running_slot(), RunningVisit {
-            visit, origin, opened_frame, revoked: false,
+            visit, origin, viewport, opened_frame, revoked: false,
         });
     });
     ctx.request_repaint();
@@ -546,9 +559,16 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     let Some(visit) = arg.and_then(Visit::parse) else {
         return f.view.height();
     };
-    let area = f.view.shrink2(egui::vec2(f.pad * 0.5, 6.0 * f.s));
     let ctx = ui.ctx().clone();
-    let slot=reader_slot(visit,ctx.viewport_id());
+    let viewport = ctx.viewport_id();
+    let running = ctx.data(|d| d.get_temp::<RunningVisit>(running_slot()));
+    if visit.running && !running_paint_is_current(
+        visit, page_visit(bp), viewport, running.map(|r| (r.visit, r.viewport)),
+    ) {
+        return f.view.height();
+    }
+    let area = f.view.shrink2(egui::vec2(f.pad * 0.5, 6.0 * f.s));
+    let slot=reader_slot(visit,viewport);
     ui.painter()
         .rect_filled(f.view, egui::CornerRadius::ZERO, f.t.bg);
     let mut child = ui.new_child(
@@ -559,7 +579,6 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     );
     child.set_clip_rect(area.intersect(ui.clip_rect()));
     hub::rich::set_native_guide_scale(&mut child, f.s);
-    let running = ctx.data(|d| d.get_temp::<RunningVisit>(running_slot()));
     if visit.running && !running.is_some_and(|r| r.visit == visit && !r.revoked && r.origin.reader_current(bp, ui, f)) {
         let frame = ctx.cumulative_frame_nr();
         let back = running.filter(|r| r.visit == visit && r.origin.return_current(bp, ui, f));
@@ -1170,6 +1189,28 @@ mod tests {
         route_running_input(visit, &ctx, &mut input, None, true);
         assert!(take_running_edges(&ctx, Visit { token: 8, ..visit }, frame).is_none());
         assert!(take_running_edges(&ctx, visit, frame).is_none());
+    }
+
+    #[test]
+    fn w53_running_reader_stale_paint_cannot_retire_current_return_source() {
+        let source = egui::ViewportId::ROOT;
+        let other_viewport = egui::ViewportId::from_hash_of("synthetic-other-viewport");
+        let active = Visit::parse("42/guides/5/7/running").unwrap();
+        let old_game = Visit::parse("44/guides/5/6/running").unwrap();
+        let old_same_game = Visit::parse("42/guides/5/6/running").unwrap();
+        let old_login = Visit::parse("42/guides/4/7/running").unwrap();
+        let current = Some((active, source));
+        assert!(running_paint_is_current(active, Some(active), source, current));
+        // Actual source paint can still show and retire an expired origin.
+        assert!(running_paint_is_current(active, Some(active), source, None));
+        assert!(!running_paint_is_current(active, Some(active), other_viewport, current));
+        assert!(!running_paint_is_current(active, None, source, current));
+        for stale in [old_game, old_same_game, old_login] {
+            assert!(!running_paint_is_current(stale, Some(active), source, current));
+            // Different page instance / context must not consume the other
+            // visit's scoped reader, pending edges, or return-to-source ticket.
+            assert!(!running_paint_is_current(stale, Some(stale), source, current));
+        }
     }
 
     #[test]
