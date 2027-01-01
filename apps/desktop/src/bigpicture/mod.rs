@@ -1876,6 +1876,7 @@ pub struct BigPicture {
     /// Hold-Guide shortcut chord cheat-sheet overlay visibility (event-driven from `input.rs`).
     guide_chord_sheet: bool,
     guide_chord_visit: Option<u64>,
+    guide_zoom: input::menu_chords::GuideZoom<(magnifier::LauncherSession, magnifier::PublicPage)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     save30_witness: Option<Save30Witness>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2162,6 +2163,52 @@ impl BigPicture {
             }
         }
         bp
+    }
+
+    /// ROOT drain for Guide visibility and the only action that may cross its close fence.
+    fn drain_guide_sheet(&mut self, ctx: &egui::Context, event: PadEvent, focused: bool,
+        scope: Option<(magnifier::LauncherSession, magnifier::PublicPage)>) {
+        let foreground = focused && self.active && !self.in_game();
+        match event {
+            PadEvent::GuideSheetZoom(hold) => {
+                self.guide_zoom.edge(&hold, foreground && self.guide_chord_sheet
+                    && self.guide_chord_visit == Some(self.page_focus_epoch));
+                ctx.request_repaint();
+            }
+            PadEvent::GuideChordSheet(shown, hold) => {
+                let visible = shown && foreground;
+                self.guide_zoom.sheet(visible, hold, scope);
+                if visible {
+                    self.device = Device::Pad;
+                    self.steam_hint_context = steam_ui::glyphs::HintInputContext::Pad;
+                }
+                input::menu_chords::set_guide_sheet(ctx, &mut self.guide_chord_sheet,
+                    &mut self.guide_chord_visit, self.page_focus_epoch, Some(visible));
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_guide_zoom(&mut self, ctx: &egui::Context, guide_covered: bool,
+        current: impl FnOnce(&Self) -> Option<(magnifier::LauncherSession, magnifier::PublicPage)>) {
+        if let Some((session, page)) = self.guide_zoom.take()
+            && !guide_covered && self.active && self.is_steam_skin() && !self.in_game()
+            && input::menu_chords::guide_owns_frame(ctx, self.guide_chord_sheet)
+        {
+            // LB may reach ROOT before physical sheet(false). Retire visually
+            // now, but leave that release its normal, navigation-blocking frame.
+            if self.guide_chord_sheet {
+                let held_visit = self.guide_chord_visit;
+                input::menu_chords::set_guide_sheet(ctx, &mut self.guide_chord_sheet,
+                    &mut self.guide_chord_visit, self.page_focus_epoch, Some(false));
+                self.guide_chord_visit = held_visit;
+            }
+            if current(self) == Some((session, page))
+                && self.toggle_launcher_magnifier(ctx, Some(session))
+            {
+                ctx.request_repaint();
+            }
+        }
     }
 
     fn retire_launcher_magnifier(&mut self, ctx: &egui::Context) {
@@ -6235,6 +6282,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         }
     }
     if !focused || !bp.active || bp.in_game() {
+        bp.guide_zoom = Default::default();
         input::menu_chords::set_guide_sheet(ctx, &mut bp.guide_chord_sheet, &mut bp.guide_chord_visit,
             bp.page_focus_epoch, Some(false));
     }
@@ -6263,6 +6311,13 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let events: Vec<_> = rx.try_iter()
         .filter_map(|event| input::quicktest_current_event(ctx, event))
         .filter_map(|event| input::capture_current_event(ctx, event)).collect();
+    // Resolve the full public host only on an actual, uniquely owned opening,
+    // not on every idle poll. Recheck its exact page/session after dismissal.
+    let guide_zoom_scope = if focused && !bp.guide_chord_sheet && bp.is_steam_skin()
+        && events.iter().any(|e| matches!(e, PadEvent::GuideChordSheet(true, Some(_)))) {
+        lens_session.zip(magnifier::public_page(&app.bigpicture, app, ctx))
+    } else { None };
+    let bp = &mut app.bigpicture;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     quick_access::app_volume_target::stamp_gain_direction(ctx, 0);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6366,14 +6421,8 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 }
                 ctx.request_repaint();
             }
-            PadEvent::GuideChordSheet(shown) => {
-                let visible = shown && focused && bp.active && !bp.in_game() && !show_window;
-                if visible {
-                    bp.device=Device::Pad;
-                    bp.steam_hint_context=steam_ui::glyphs::HintInputContext::Pad;
-                }
-                input::menu_chords::set_guide_sheet(ctx, &mut bp.guide_chord_sheet, &mut bp.guide_chord_visit,
-                    bp.page_focus_epoch, Some(visible));
+            event @ (PadEvent::GuideSheetZoom(_) | PadEvent::GuideChordSheet(..)) => {
+                bp.drain_guide_sheet(ctx, event, focused && !show_window, guide_zoom_scope);
             }
             // Guide raised a different input surface. Keep connection changes,
             // but do not deliver the desktop batch to its first tile or modal.
@@ -6559,6 +6608,7 @@ impl BigPicture {
     /// Clear transient ROOT pad/OSK/quick-chat confirm and touch state when
     /// focus leaves ROOT or hands off to a native drawer.
     fn clear_unfocused_root_input(&mut self, ctx: &egui::Context) {
+        self.guide_zoom = Default::default();
         self.force_quit = None;
         // A hidden launcher may not paint a frame during this focus change.
         if let Some(menu) = &mut self.menu {
@@ -6805,7 +6855,7 @@ fn w52_reader_view_independent_root_batch_rejects_other_actions_and_native_drawe
     assert_eq!(reader_view_batch(&[PadEvent::ReaderViewChord(ticket)]),(1,false));
     assert_eq!(reader_view_batch(&[PadEvent::ReaderViewChord(ticket),PadEvent::ReaderViewChord(ticket)]),(2,false));
     for event in [PadEvent::Press(Press::SaveClip),PadEvent::Press(Press::A),PadEvent::Press(Press::Guide),
-        PadEvent::GuideChordSheet(true),PadEvent::Connected(1)]{
+        PadEvent::GuideChordSheet(true, None),PadEvent::Connected(1)]{
         assert_eq!(reader_view_batch(&[PadEvent::ReaderViewChord(ticket),event]),(1,true));
     }
     assert_eq!(unbridged_pad_route(true,false,&PadEvent::ReaderViewChord(ticket)),DrawerPadRoute::Discard);
@@ -6826,10 +6876,10 @@ fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
         PadEvent::Press(_) | PadEvent::NavigationMove { .. } | PadEvent::OskHeldXPress | PadEvent::ReaderViewChord(_)
             | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
         PadEvent::ConfirmDown(true, _, _) => true,
-        PadEvent::GuideChordSheet(true) => true,
+        PadEvent::GuideChordSheet(true, _) | PadEvent::GuideSheetZoom(_) => true,
         PadEvent::Touchpads(pads) => pads.iter().any(|t| t.down || t.click),
         PadEvent::ConfirmDown(false, _, _)
-        | PadEvent::GuideChordSheet(false)
+        | PadEvent::GuideChordSheet(false, _)
         | PadEvent::Connected(_)
         | PadEvent::ForceQuitWitness(_)
         | PadEvent::CancelTouchpads
@@ -13642,6 +13692,9 @@ impl BigPicture {
             || app.launch_popup.is_some();
         input::menu_chords::retire_covered_guide(&ctx, &mut self.guide_chord_sheet,
             &mut self.guide_chord_visit, self.page_focus_epoch, guide_covered);
+        self.finish_guide_zoom(&ctx, guide_covered, |bp| {
+            magnifier::launcher_session(app).zip(magnifier::public_page(bp, app, &ctx))
+        });
         // Read-only Guide Help owns launcher navigation through its release
         // batch. Do not let a stale Enter/B/remapped menu key operate the
         // newly exposed drawer/page. A higher priority modal keeps its input.
@@ -16497,10 +16550,13 @@ impl BigPicture {
         {
             // This sheet was opened by a physical Guide, independent of
             // footer appearance preferences. Unknown ownership has no badges.
-            let model = quick_access::help_chord_model(self, &f, input::held_guide_family(&ctx));
-            let _ = steam_skin_overlay::paint_launcher_guide(
+            let model = quick_access::help_chord_model(self, &f, input::held_guide_family(&ctx),
+                self.guide_zoom.available());
+            let layout = steam_skin_overlay::paint_launcher_guide(
                 ui.painter(), screen, 1.0, &model, guide_screenshot_hint(f.app, self, &ctx),
             );
+            self.guide_zoom.presented(!ctx.will_discard() && ctx.viewport_id() == egui::ViewportId::ROOT
+                && layout.modal_rect.intersect(ui.clip_rect()).is_positive());
         }
         let intro_reduced_motion=paint::is_reduced_motion_ctx(ui.ctx());
         if self.startup_movie.legacy_intro() && self.active && !self.in_game()
@@ -20296,7 +20352,7 @@ mod guide_tests {
         }
         let sampled = std::time::Instant::now();
         assert_eq!(unbridged_pad_route(true, false, &PadEvent::ConfirmDown(false, None, sampled)), DrawerPadRoute::Edge(false, None, sampled));
-        assert_eq!(unbridged_pad_route(true, false, &PadEvent::GuideChordSheet(true)), DrawerPadRoute::Discard);
+        assert_eq!(unbridged_pad_route(true, false, &PadEvent::GuideChordSheet(true, None)), DrawerPadRoute::Discard);
         assert_eq!(unbridged_pad_route(true, false, &PadEvent::Connected(1)), DrawerPadRoute::Root);
     }
 
@@ -23250,7 +23306,7 @@ mod layout_tests {
             Some(std::time::Instant::now()),
             std::time::Instant::now(),
         )));
-        assert!(super::pad_event_counts_as_user_activity(&PadEvent::GuideChordSheet(true)));
+        assert!(super::pad_event_counts_as_user_activity(&PadEvent::GuideChordSheet(true, None)));
         assert!(super::pad_event_counts_as_user_activity(&PadEvent::Touchpads(touched)));
         assert!(super::pad_event_counts_as_user_activity(&PadEvent::Touchpads(clicked)));
 
@@ -23262,7 +23318,7 @@ mod layout_tests {
             std::time::Instant::now(),
         )));
         assert!(!super::pad_event_counts_as_user_activity(&PadEvent::ConfirmDown(false, None, std::time::Instant::now())));
-        assert!(!super::pad_event_counts_as_user_activity(&PadEvent::GuideChordSheet(false)));
+        assert!(!super::pad_event_counts_as_user_activity(&PadEvent::GuideChordSheet(false, None)));
         assert!(!super::pad_event_counts_as_user_activity(&PadEvent::Connected(1)));
         assert!(!super::pad_event_counts_as_user_activity(&PadEvent::CancelTouchpads));
     }

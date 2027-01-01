@@ -163,6 +163,41 @@ impl MenuChords {
     }
 }
 
+/// Only a drawn sheet can lend its current physical hold to the lens. An
+/// ordinary release clears the offer but cannot invent or duplicate an edge.
+pub(in crate::bigpicture) struct GuideZoom<S> {
+    offered: Option<(super::GuideSheetHold, S)>,
+    painted: bool,
+    pending: Option<(super::GuideSheetHold, S)>,
+}
+impl<S> Default for GuideZoom<S> {
+    fn default() -> Self { Self { offered: None, painted: false, pending: None } }
+}
+impl<S: Copy> GuideZoom<S> {
+    pub(in crate::bigpicture) fn sheet(&mut self, shown: bool, hold: Option<super::GuideSheetHold>, scope: Option<S>) {
+        self.painted = false;
+        if shown { self.pending = None; }
+        self.offered = hold.filter(|h| shown && h.live()).zip(scope);
+    }
+    pub(in crate::bigpicture) fn available(&self) -> bool {
+        self.offered.as_ref().is_some_and(|(h, _)| h.live())
+    }
+    pub(in crate::bigpicture) fn presented(&mut self, painted: bool) {
+        self.painted = painted && self.available();
+    }
+    pub(in crate::bigpicture) fn edge(&mut self, hold: &super::GuideSheetHold, current: bool) {
+        if current && self.painted && hold.live()
+            && self.offered.as_ref().is_some_and(|(h, _)| h == hold)
+        {
+            self.pending = self.offered.take();
+            self.painted = false;
+        }
+    }
+    pub(in crate::bigpicture) fn take(&mut self) -> Option<S> {
+        self.pending.take().filter(|(h, _)| h.live()).map(|(_, scope)| scope)
+    }
+}
+
 // The display flag alone loses the owner of the release frame: SDL can
 // deliver sheet(false) and the keyboard can deliver a remapped menu edge
 // before the same ROOT paint. A duplicate false is not a new dismissal.

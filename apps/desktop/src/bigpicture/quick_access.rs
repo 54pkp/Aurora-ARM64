@@ -24288,7 +24288,7 @@ fn m28li_help_partial_back_retires_footer_select_before_reveal() {
     bp.focus_arbitrator.apply_event(super::focus_arbitrator::FocusEvent::OpenRightQam);
     bp.quick_access = Some(drawer);
     let model = HelpRoute {
-        launcher: true, running_game: true, page_keyboard: true, game_keyboard: false,
+        launcher: true, public_lens_offer: false, running_game: true, page_keyboard: true, game_keyboard: false,
         screenshot_route: true, clip_exporter: true, brightness_control: true,
     }.model(paint::GlyphFamily::Xbox, false, false);
     let chord = qa_id("help-chord-0");
@@ -24739,6 +24739,7 @@ fn w07_qam_help_report_is_editable_and_preview_cannot_change_draft() {
 #[derive(Clone, Copy, Default)]
 struct HelpRoute {
     launcher: bool,
+    public_lens_offer: bool,
     running_game: bool,
     page_keyboard: bool,
     game_keyboard: bool,
@@ -24759,7 +24760,7 @@ impl HelpRoute {
             screenshot: self.screenshot_route,
             save_clip: self.clip_exporter,
             brightness: self.launcher && self.brightness_control,
-            magnifier: self.launcher,
+            magnifier: self.launcher && self.public_lens_offer,
             open_game_menu: self.launcher && self.running_game,
         }
     }
@@ -25843,7 +25844,7 @@ fn w53_qam_help_subpages_retire_clipped_footer_select_and_reveal_resized_discuss
 }
 
 pub(super) fn help_chord_model(
-    bp: &BigPicture, f: &Frame<'_>, observed: Option<paint::GlyphFamily>,
+    bp: &BigPicture, f: &Frame<'_>, observed: Option<paint::GlyphFamily>, public_lens_offer: bool,
 ) -> qam::help::HelpModel {
     use super::{PictureSurface, input};
     let launcher = bp.surface == PictureSurface::Launcher;
@@ -25885,6 +25886,7 @@ pub(super) fn help_chord_model(
     let brightness_control = bp.sys_status.can_set_brightness;
     let route = HelpRoute {
         launcher,
+        public_lens_offer,
         running_game,
         page_keyboard,
         game_keyboard,
@@ -25904,7 +25906,8 @@ fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>,
 ) {
     // Footer keycap preference and the controller actually seen by the
     // launcher are independent. A preference never supplies a controller.
-    let model = help_chord_model(bp, f, observed);
+    // Even a temporarily detached launcher drawer is not a public lens host.
+    let model = help_chord_model(bp, f, observed, false);
     let reviewable_after_close = model.can_review_force_quit()
         && super::menu::force_quit_reviewable_after_qam(bp, rows.ui, f.app);
     rows.y = qam::help::draw_qam_help(
@@ -25929,18 +25932,86 @@ fn w13_qam_snapshot_uses_actual_help_and_media_rail() {
     assert_eq!(format!("{:?}", q.qa_snapshot().0), "Media");
 }
 #[test]
+fn m43g_presented_guide_chord_reaches_public_lens_once_in_both_drains() {
+    const NAME: &str = "m43g_presented_guide_chord_reaches_public_lens_once_in_both_drains";
+    const CHILD: &str = "AURORA_M43G_ISOLATED_GUIDE";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", &format!("{module}::{NAME}"), "--nocapture", "--skip", "--demo",
+            "--skip", "--no-local", "--skip", "--no-auto-login"])
+            .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("AURORA_ISOLATED_PROBE", "1");
+        for key in ["HOME","USERPROFILE","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","XDG_DATA_HOME",
+            "XDG_CACHE_HOME","STEAM_ROOT"] { child.env(key,home.path()); }
+        let result = child.output().unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("M43G_GUIDE_OK"), "{result:?}");
+        return;
+    }
+    let ctx = egui::Context::default();
+    let app = qam_painter_test_app(&ctx);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    for split in [false, true] {
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.skin.set_skin(super::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.open(super::Page::Tab(super::Tab::Downloads), 0.0);
+        let (_physical, show, chord) = input::m43g_sheet_events();
+        let mut show = Some(show);
+        let mut chord = Some(chord);
+        let mut seen = Vec::new();
+        for step in 0..4 {
+            let mut raw = egui::RawInput { focused: true, screen_rect: Some(Rect::from_min_size(
+                pos2(0.,0.), vec2(800.,500.))), ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let ctx = ui.ctx();
+                let scope = |bp: &BigPicture| super::magnifier::launcher_session(&app)
+                    .zip(super::magnifier::public_page(bp,&app,ctx));
+                if let Some(event) = show.take() {
+                    let original = scope(&bp);
+                    bp.drain_guide_sheet(ctx,event,true,original);
+                    let model = HelpRoute { launcher: true, public_lens_offer: bp.guide_zoom.available(),
+                        ..Default::default() }.model(paint::GlyphFamily::Xbox,false,false);
+                    let layout = super::steam_skin_overlay::paint_launcher_guide(ui.painter(),ui.max_rect(),1.,
+                        &model,super::steam_skin_overlay::GuideScreenshotHint::Unavailable);
+                    bp.guide_zoom.presented(!ctx.will_discard() && layout.modal_rect.intersect(ui.clip_rect()).is_positive());
+                } else if step == 1 {
+                    if let Some(event) = chord.take() { bp.drain_guide_sheet(ctx,event,true,None); }
+                    if !split { bp.drain_guide_sheet(ctx,input::PadEvent::GuideChordSheet(false,None),true,None); }
+                } else if step == 2 && split {
+                    bp.drain_guide_sheet(ctx,input::PadEvent::GuideChordSheet(false,None),true,None);
+                }
+                bp.finish_guide_zoom(ctx,false,scope);
+                seen.push((step,bp.guide_chord_sheet,bp.magnifier_active,
+                    input::menu_chords::guide_owns_frame(ctx,bp.guide_chord_sheet)));
+            });
+            textures.finish(&mut out);
+        }
+        assert!(seen.iter().any(|x| *x == (0,true,false,true)), "{seen:?}");
+        assert!(seen.iter().any(|x| *x == (1,false,true,true)), "{seen:?}");
+        assert!(seen.iter().filter(|x| x.0 >= 1).all(|x| x.2), "no repeat/second toggle: {seen:?}");
+        assert!(seen.iter().any(|x| *x == (2,false,true,split)));
+        assert!(seen.iter().any(|x| *x == (3,false,true,false)));
+    }
+    println!("M43G_GUIDE_OK");
+}
+
+#[test]
 fn m4_help_host_routes_filter_the_receiver_not_just_the_recognized_chord() {
     let family = paint::GlyphFamily::Xbox;
     let idle = HelpRoute { launcher: true, ..Default::default() }.model(family, false, false);
-    assert!(idle.magnifier);
+    assert!(!idle.magnifier, "launcher ownership alone cannot open the lens");
     assert!(!idle.keyboard && !idle.screenshot && !idle.save_clip && !idle.brightness && !idle.open_game_menu);
     let ready = HelpRoute {
-        launcher: true, running_game: true, page_keyboard: true, game_keyboard: true,
+        launcher: true, public_lens_offer: true, running_game: true, page_keyboard: true, game_keyboard: true,
         screenshot_route: true, clip_exporter: true, brightness_control: true,
     };
     let launcher = ready.model(family, false, false);
     assert!(launcher.keyboard && launcher.screenshot && launcher.save_clip && launcher.brightness
         && launcher.magnifier && launcher.open_game_menu);
+    let covered = HelpRoute { public_lens_offer: false, ..ready }.model(family, false, false);
+    assert!(!covered.magnifier && covered.keyboard && covered.open_game_menu);
     let drawer = HelpRoute { launcher: false, ..ready }.model(family, true, true);
     assert!(drawer.keyboard && drawer.screenshot && drawer.save_clip && drawer.physical_south_quick_access);
     assert!(!drawer.brightness && !drawer.magnifier && !drawer.open_game_menu);
