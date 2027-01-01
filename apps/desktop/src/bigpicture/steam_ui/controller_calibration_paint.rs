@@ -1277,6 +1277,106 @@ mod tests {
     }
 
     #[test]
+    fn w53_m43q_calibration_painter_repaints_live_missing_and_resumed_samples() {
+        use egui::{FontData, FontDefinitions};
+        use std::time::{Duration, Instant};
+
+        let view = Rect::from_min_size(pos2(17.0, 11.0), vec2(480.0, 960.0));
+        let description = "Adjust the deadzone, then save. Back discards unsaved changes.";
+        let no_sample = i18n::t!("No live stick sample");
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let unavailable = (f32::NAN, f32::NAN);
+
+        for scale in [1.42, 1.5] {
+            for side in [StickCalibrationSide::Left, StickCalibrationSide::Right] {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let mut fonts = FontDefinitions::default();
+                let mut fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+                fonts.font_data.insert("test-inter".into(), FontData::from_static(include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Medium.ttf",
+                ))).into());
+                fallback.insert(0, "test-inter".into());
+                for family in [w::font(1.0).family, w::font_medium(1.0).family, w::font_bold(1.0).family] {
+                    fonts.families.insert(family, fallback.clone());
+                }
+                ctx.set_fonts(fonts);
+                let mut floor = None;
+
+                // Separate gyro and stick inputs: a rejected gyro report must not
+                // erase a newer genuine stick reading or manufacture a center dot.
+                let cases = [
+                    (11, Some(10), (0.5, -0.25), Some(160), Some(vec2(0.5, -0.25))),
+                    (12, None, unavailable, None, None),
+                    (14, Some(12), (f32::INFINITY, 0.25), None, None),
+                    (22, Some(21), (-0.25, 0.5), Some(171), Some(vec2(-0.25, 0.5))),
+                    (23, Some(20), (0.0, 0.0), None, Some(vec2(0.0, 0.0))),
+                    (171, Some(21), unavailable, None, None),
+                    (173, Some(171), unavailable, None, None),
+                    (174, Some(174), (0.25, 0.5), Some(324), Some(vec2(0.25, 0.5))),
+                ];
+                for (at, gyro, stick, deadline, expected_marker) in cases {
+                    let pose = gyro_calibration_pose_expiry(
+                        &mut floor, gyro.map(|stamp| (ms(stamp), ms(stamp + 150))), ms(at),
+                    );
+                    let mut called = false;
+                    let readback = gyro_calibration_readback_for_frame(pose, ms(at), || {
+                        called = true;
+                        gyro
+                    });
+                    let mut painted = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                        painted = Some(paint_calibration_page(
+                            ui.painter(), view, scale, "Calibration & Advanced Settings", side,
+                            false, false, &["Left Stick", "Right Stick"], 4915, stick,
+                            "Joystick Deadzone", description,
+                        ));
+                    });
+                    textures.finish(&mut out);
+                    assert_eq!(pose, deadline.map(ms), "gyro expiry at {at} ms");
+                    assert_eq!(called, deadline.is_some(), "stale gyro readback queried at {at} ms");
+                    assert_eq!(readback, if deadline.is_some() { gyro } else { None });
+
+                    let (layout, gauge) = painted.expect("production painter did not run");
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
+                        if c.fill == CALIBRATION_OUTER_FILL && c.center == gauge.center)));
+                    let marker = out.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Circle(c) if c.fill == CALIBRATION_DOT_FILL && c.radius == gauge.dot_radius =>
+                            Some((c.center, s.clip_rect)),
+                        _ => None,
+                    });
+                    assert_eq!(marker.is_some(), expected_marker.is_some(), "{side:?}, {scale}, {at} ms");
+                    if let Some(expected) = expected_marker {
+                        let (center, clip) = marker.unwrap();
+                        let expected = gauge.center + expected * (gauge.outer_radius - gauge.dot_radius);
+                        assert!((center - expected).length() < 0.02);
+                        let size = 2.0 * gauge.dot_radius;
+                        assert!(clip.contains_rect(Rect::from_center_size(center, vec2(size, size))));
+                    }
+
+                    let text_box = |label: &str| out.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == label =>
+                            Some((t.galley.rect.translate(t.pos.to_vec2()), s.clip_rect)),
+                        _ => None,
+                    });
+                    let (hint_rect, hint_clip) = text_box(description).expect("missing slider instruction");
+                    assert!(layout.slider_card.expand(0.5).contains_rect(hint_rect));
+                    assert!(hint_clip.expand(0.5).contains_rect(hint_rect));
+                    let notice = text_box(no_sample);
+                    assert_eq!(notice.is_some(), expected_marker.is_none(), "{side:?}, {scale}, {at} ms");
+                    if let Some((notice, clip)) = notice {
+                        assert!(clip.expand(0.5).contains_rect(notice));
+                        assert!(notice.top() > gauge.center.y + gauge.outer_radius);
+                        assert!(notice.bottom() < layout.slider_card.top());
+                        assert!(!notice.intersects(hint_rect));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn controller_deep_readback_repaints_device_changes_without_old_values() {
         use controller_deep_bridge::{
             CalibrationPage, DeepPage, PageReadback, ReadbackRow, ReadbackScope, ReadbackValue,
