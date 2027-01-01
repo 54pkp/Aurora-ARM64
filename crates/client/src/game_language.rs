@@ -188,12 +188,21 @@ fn content_depot_target(app: &OwnedApp, platform: &str, branch: &str, lang: &str
     }
     let main: Vec<_> = app.depots.iter().filter(|d| base_depot(d)).collect();
     let localized = main.iter().any(|d| !d.language.is_empty());
+    // A neutral data pack is not evidence of an executable for another OS.
+    // Explicit per-OS neutral base content needs a matching published depot.
+    let platform_specific = main.iter().any(|d| d.language.is_empty() && !d.os.is_empty());
     let mut eligible: Vec<_> = main.into_iter().filter(|d| for_os(d, platform)
         && (d.language.is_empty() || d.language == lang)
         && d.manifest(branch).is_some_and(|(gid,_)| gid != 0)).collect();
+    // Check platform evidence before ordinary downloader architecture
+    // precedence (a global 64-bit depot can replace a 32-bit depot).
+    let platform_available = eligible.iter().any(|d| d.language.is_empty() && !d.os.is_empty());
     let has64 = eligible.iter().any(|d| d.arch == "64");
     eligible.retain(|d| d.arch != "32" || !has64);
-    if eligible.is_empty() || (localized && !eligible.iter().any(|d| d.language == lang)) {
+    if eligible.is_empty()
+        || (localized && !eligible.iter().any(|d| d.language == lang))
+        || (platform_specific && !platform_available)
+    {
         return None;
     }
     let mut out: Vec<_> = eligible.into_iter().filter_map(|d|
@@ -228,6 +237,16 @@ pub fn content_platform(app: &OwnedApp, installed: &[(u32,u64)], recorded: Optio
     observed.next().is_none().then_some(one)
 }
 
+// pt/es aliases may include a script before the region.
+fn locale_region<'a>(mut parts: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let first = parts.next()?;
+    if first.len() == 4 && first.bytes().all(|b| b.is_ascii_alphabetic()) {
+        parts.next()
+    } else {
+        Some(first)
+    }
+}
+
 fn fallbacks(lang: &str) -> &'static [&'static str] {
     match lang {
         "brazilian" => &["portuguese"],
@@ -257,11 +276,11 @@ fn fallbacks(lang: &str) -> &'static [&'static str] {
                         &["schinese", "tchinese"]
                     }
                 }
-                "pt" => match parts.next() {
+                "pt" => match locale_region(parts) {
                     Some("br") => &["brazilian", "portuguese"],
                     _ => &["portuguese", "brazilian"],
                 },
-                "es" => match parts.next() {
+                "es" => match locale_region(parts) {
                     Some("419" | "mx" | "ar" | "cl" | "co" | "pe" | "latam") => &["latam", "spanish"],
                     _ => &["spanish", "latam"],
                 },
@@ -604,6 +623,63 @@ mod tests {
             supported_languages: languages.iter().copied().map(String::from).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn m44d_regional_script_readback() {
+        let app = title(&["english", "brazilian", "portuguese", "latam", "spanish", "welsh"]);
+        for (locale, expected) in [
+            ("pt-Latn-BR", "brazilian"), ("pt-Latn-PT", "portuguese"),
+            ("es-Latn-MX", "latam"), ("es-Latn-419", "latam"),
+            ("es-Latn-ES", "spanish"),
+        ] {
+            assert_eq!(canonical_token(locale).as_deref(), Some(expected), "{locale}");
+            assert_eq!(resolve(Some(&app), "", None, Some(locale)).current, expected);
+            assert_eq!(for_runtime(Some(&app), Some(locale), Some("english")).current, expected);
+        }
+    }
+
+    #[test]
+    fn m44d_shared_data_is_not_an_unsupported_platform_build() {
+        let mut app = title(&["english", "brazilian", "portuguese", "latam", "spanish", "welsh"]);
+        app.app_id = 42;
+        let depot = |id, os:&str, lang:&str, branch:&str, gid| DepotInfo {
+            id, os:os.into(), language:lang.into(), manifests:vec![(branch.into(),gid,1)],
+            ..Default::default()
+        };
+        app.depots = vec![depot(1,"","","public",11), depot(2,"windows","","public",22)];
+        let target=content_target(&app,"windows","public","brazilian").unwrap();
+        assert_eq!(target, vec![(1,11),(2,22)]);
+        assert!(content_proven(&target,&[(1,11),(2,22)]));
+        assert_eq!(content_target(&app,"windows","public","es-MX"),Some(target.clone()));
+        assert!(mounted_content_proven(&app,"windows","public","pt-BR",&[(1,11),(2,22)]));
+        assert!(!content_proven(&target,&[(1,11),(2,99)]));
+        assert_eq!(in_game_only(&app), ["welsh"]);
+        assert!(content_target(&app,"windows","public","welsh").is_none());
+        app.denied_languages.push("brazilian".into());
+        assert!(content_target(&app,"windows","public","pt-BR").is_none());
+        assert!(mounted_content_proven(&app,"windows","public","pt-BR",&[(1,11),(2,22)]));
+        assert!(content_target(&app,"linux","public","latam").is_none(), "shared neutral data is not a Linux build");
+        assert!(content_target(&app,"macos","public","latam").is_none());
+        assert!(!mounted_content_proven(&app,"linux","public","latam",&[(1,11)]));
+        app.depots.push(depot(3,"linux","","other",33));
+        assert!(content_target(&app,"linux","public","latam").is_none(), "only another branch has the Linux build");
+        app.depots.push(depot(4,"linux","","public",44));
+        assert_eq!(content_target(&app,"linux","public","latam"),Some(vec![(1,11),(4,44)]));
+        assert!(!mounted_content_proven(&app,"linux","public","latam",&[(1,11),(3,33)]));
+        assert!(mounted_content_proven(&app,"linux","public","latam",&[(1,11),(4,44)]));
+        app.depots = vec![depot(1,"","","public",11),
+            DepotInfo {dlc_app:Some(99),..depot(2,"windows","","public",22)}];
+        assert_eq!(content_target(&app,"linux","public","latam"),Some(vec![(1,11)]));
+        assert!(mounted_content_proven(&app,"linux","public","latam",&[(1,11)]));
+        // Keep ordinary 64-bit precedence, not a platform denial merely
+        // because a compatible legacy 32-bit depot was superseded.
+        app.depots = vec![
+            DepotInfo {arch:"64".into(),..depot(1,"","","public",11)},
+            DepotInfo {arch:"32".into(),..depot(4,"linux","","public",44)},
+        ];
+        assert_eq!(content_target(&app,"linux","public","latam"),Some(vec![(1,11)]));
+        assert!(content_target(&app,"windows","public","latam").is_none());
     }
 
     #[test]
