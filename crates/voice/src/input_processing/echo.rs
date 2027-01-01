@@ -380,3 +380,113 @@ impl Echo {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(seed: u32, amplitude: f32) -> [f32; FRAME] {
+        let mut state = seed;
+        std::array::from_fn(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as f32 / 8_388_608.0 - 1.0) * amplitude
+        })
+    }
+
+    fn advance(reference: &mut [f32; WINDOW], played: &[f32; FRAME]) {
+        reference.copy_within(FRAME..WINDOW, 0);
+        reference[TAPS - 1..].copy_from_slice(played);
+    }
+
+    fn room(reference: &[f32; WINDOW], changed: bool) -> [f32; FRAME] {
+        std::array::from_fn(|i| {
+            let now = i + TAPS - 1;
+            if changed {
+                -0.43 * reference[now - 24] + 0.17 * reference[now - 51]
+            } else {
+                0.52 * reference[now - 11] - 0.12 * reference[now - 34]
+            }
+        })
+    }
+
+    #[test]
+    fn w53_m43t_echo_reference_silence_is_dry_until_clean_reacquisition() {
+        // The admitted-silent reference grace is six 20 ms hops (120 ms).
+        assert_eq!(SILENT_REF_RESET, 6);
+        let mut filter = Echo::default();
+        let mut reference = [0.0; WINDOW];
+        for hop in 0..8 {
+            advance(&mut reference, &noise(32_147 + 71 * hop, 0.28));
+            assert!(filter.process(&mut room(&reference, false), &reference));
+        }
+
+        let mut dry = noise(76_503, 0.20);
+        dry[303] = -0.0;
+        dry[304] = 0.0;
+        let dry_bits = dry.map(f32::to_bits);
+        let trained = filter.taps;
+
+        // The first output-stop window still contains the admitted previous tail.
+        let silence = [0.0; FRAME];
+        advance(&mut reference, &silence);
+        assert!(reference[..TAPS - 1].iter().any(|&x| x != 0.0));
+        assert_eq!(&reference[TAPS - 1..], &silence);
+        let mut local = dry;
+        assert!(!filter.process(&mut local, &reference));
+        assert_eq!(local.map(f32::to_bits), dry_bits);
+        assert_eq!(filter.silent_ref_frames, 0);
+
+        for hop in 1..SILENT_REF_RESET {
+            advance(&mut reference, &silence);
+            let mut local = dry;
+            assert_eq!(reference, [0.0; WINDOW]);
+            assert!(!filter.process(&mut local, &reference));
+            assert_eq!(local.map(f32::to_bits), dry_bits);
+            assert_eq!(filter.silent_ref_frames, hop);
+            assert!(filter.learned);
+            assert_eq!(filter.taps, trained);
+        }
+
+        // A brief qualified playback fragment breaks the silence run, but
+        // independent near-end samples must not be attenuated.
+        let mut fragment = noise(34_591, 0.25);
+        fragment[170..].fill(0.0);
+        advance(&mut reference, &fragment);
+        let mut local = dry;
+        assert!(!filter.process(&mut local, &reference));
+        assert_eq!(local.map(f32::to_bits), dry_bits);
+        assert_eq!(filter.silent_ref_frames, 0);
+        assert_eq!(filter.taps, trained);
+
+        for hop in 1..=SILENT_REF_RESET {
+            advance(&mut reference, &silence);
+            let mut local = dry;
+            assert!(!filter.process(&mut local, &reference));
+            assert_eq!(local.map(f32::to_bits), dry_bits);
+            assert_eq!(filter.silent_ref_frames, hop);
+            assert_eq!(filter.learned, hop < SILENT_REF_RESET);
+        }
+        assert_eq!(filter.taps, [0.0; TAPS]);
+
+        // On qualified return the path has changed. Start identically to a
+        // fresh filter; then require quantitative attenuation, not only true.
+        advance(&mut reference, &noise(91_079, 0.28));
+        let mut actual = room(&reference, true);
+        let mut cold = actual;
+        assert!(filter.process(&mut actual, &reference));
+        assert!(Echo::default().process(&mut cold, &reference));
+        assert_eq!(actual.map(f32::to_bits), cold.map(f32::to_bits));
+        for hop in 0..7 {
+            advance(&mut reference, &noise(101_000 + 73 * hop, 0.28));
+            assert!(filter.process(&mut room(&reference, true), &reference));
+        }
+        advance(&mut reference, &noise(105_001, 0.28));
+        let mut echo = room(&reference, true);
+        let before = Echo::energy(&echo);
+        assert!(filter.process(&mut echo, &reference));
+        let after = Echo::energy(&echo);
+        let attenuation = 10.0 * (before / after.max(f32::MIN_POSITIVE)).log10();
+        assert!(attenuation > 25.0, "return attenuation {attenuation:.2} dB");
+        println!("qualified return attenuation {attenuation:.2} dB");
+    }
+}
