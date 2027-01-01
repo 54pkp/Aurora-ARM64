@@ -60,6 +60,18 @@ impl Axis {
         }
         let config = config.clamped();
         let floor = floor.clamp(0.0, 0.50);
+        // Compare the actual evaluated thresholds: two saved values masked
+        // by the same calibration floor must not retire an active gesture.
+        let config = DualStageTriggerConfig {
+            soft_pull_threshold: if config.soft_pull_threshold <= floor {
+                floor + TRIGGER_STAGE_RELEASE_BAND
+            } else {
+                config.soft_pull_threshold
+            },
+            full_pull_threshold: config.full_pull_threshold.max(floor + 0.05),
+            ..config
+        }
+        .clamped();
         let value = f32::from(raw.max(0)) / 32767.0;
         if boundary || self.config != Some(config) || self.floor != floor {
             // Raising the calibration floor while a finger is still down
@@ -75,19 +87,7 @@ impl Axis {
             self.floor = floor;
             self.release_floor = release_floor;
             self.waiting = true;
-            // If calibration already masks the requested soft point, keep
-            // neutral authoritative and separate it from the next press.
-            // An explicit soft point above the floor and the analog curve
-            // remain untouched.
-            self.state.set_config(DualStageTriggerConfig {
-                soft_pull_threshold: if config.soft_pull_threshold <= floor {
-                    floor + TRIGGER_STAGE_RELEASE_BAND
-                } else {
-                    config.soft_pull_threshold
-                },
-                full_pull_threshold: config.full_pull_threshold.max(floor + 0.05),
-                ..config
-            });
+            self.state.set_config(config);
         }
         if !present {
             self.release_floor=if self.waiting{self.release_floor.min(floor)}else{floor};
@@ -502,4 +502,76 @@ mod tests {
         assert_eq!(stages.sample([raw(1.0), raw(0.91)], edited, 0.1, false).outputs,
             [output(true, true), output(false, true)]);
     }
-}
+
+    #[test]
+    fn m43h_equivalent_calibrated_threshold_edits_keep_the_active_stages() {
+        let initial = DualStageTriggerConfig {
+            soft_pull_threshold: 0.05,
+            full_pull_threshold: 0.50,
+            ..Default::default()
+        };
+        let edited = DualStageTriggerConfig {
+            soft_pull_threshold: 0.45,
+            full_pull_threshold: 0.54,
+            ..initial
+        };
+        let cfg = [initial; 2];
+        let same_effective = [edited, initial];
+        let mut stages = TriggerStages::default();
+        stages.sample([0; 2], cfg, 0.50, true);
+        assert_eq!(
+            stages.sample([raw(0.95); 2], cfg, 0.50, false).outputs,
+            [output(true, true); 2]
+        );
+        // Saved values changed, but actual press points (0.52 and 0.55),
+        // release bands and route remain identical.
+        let held = stages.sample([raw(0.54), raw(0.95)], same_effective, 0.50, false);
+        assert_eq!(held.blocked, [false; 2]);
+        assert_eq!(held.outputs, [output(true, true); 2]);
+        // Full lifts first and cannot chatter back below its press point.
+        for left in [0.527, 0.546, 0.507] {
+            let sample = stages.sample([raw(left), raw(0.95)], same_effective, 0.50, false);
+            assert_eq!(sample.blocked, [false; 2]);
+            assert_eq!(sample.outputs, [output(true, false), output(true, true)]);
+        }
+        assert_eq!(
+            stages.sample([raw(0.49), raw(0.95)], same_effective, 0.50, false).outputs,
+            [output(false, false), output(true, true)]
+        );
+        assert_eq!(
+            stages.sample([raw(0.53), raw(0.95)], same_effective, 0.50, false).outputs,
+            [output(true, false), output(true, true)]
+        );
+    }
+
+    #[test]
+    fn m43h_real_stage_changes_and_route_boundaries_still_retire_held_gestures() {
+        let cfg = [config(Mode::SimpleThreshold); 2];
+        let changed = [DualStageTriggerConfig { soft_pull_threshold: 0.40, ..cfg[0] }, cfg[1]];
+        let mut stages = TriggerStages::default();
+        stages.sample([0; 2], cfg, 0.10, true);
+        assert_eq!(
+            stages.sample([raw(0.95); 2], cfg, 0.10, false).outputs,
+            [output(true, true); 2]
+        );
+        let edit = stages.sample([raw(0.95); 2], changed, 0.10, false);
+        assert_eq!(edit.blocked, [true, false]);
+        assert_eq!(edit.outputs, [output(false, false), output(true, true)]);
+        stages.sample([0, raw(0.95)], changed, 0.10, false);
+        assert_eq!(
+            stages.sample([raw(0.41), raw(0.95)], changed, 0.10, false).outputs,
+            [output(true, false), output(true, true)]
+        );
+        let switch = stages.sample([raw(0.95); 2], changed, 0.10, true);
+        assert_eq!(switch.blocked, [true; 2]);
+        let missing = stages.sample_with_presence([0; 2], changed, 0.10, false, [false, true]);
+        assert_eq!(missing.blocked, [true; 2]);
+        let held = stages.sample([raw(0.95); 2], changed, 0.10, false);
+        assert_eq!(held.blocked, [true, false]);
+        assert_eq!(held.outputs, [output(false, false), output(true, true)]);
+        stages.sample([0, raw(0.95)], changed, 0.10, false);
+        assert_eq!(
+            stages.sample([raw(0.95); 2], changed, 0.10, false).outputs,
+            [output(true, true); 2]
+        );
+    }}
