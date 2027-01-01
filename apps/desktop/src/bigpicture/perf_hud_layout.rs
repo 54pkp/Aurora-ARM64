@@ -4890,6 +4890,97 @@ mod tests {
     }
 
     #[test]
+    fn m42b_managed_hud_rolling_level_clip_off_and_foreign_reopen() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let a = (42, 7);
+        let b = (42, 8); // Same AppId; the outgoing launch still has no authority.
+        let a_snapshot = sample_snapshot();
+        let fill = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+
+        let mut a_full = None;
+        for (level, launch, receipt, clipped, expected) in [
+            (PerfOverlayLevel::FpsOnly, a, (a, 173_000), false, Some("173")),
+            (PerfOverlayLevel::FullVertical, a, (a, 173_000), false, Some("173")),
+            (PerfOverlayLevel::FullVertical, a, (a, 173_000), true, None),
+            (PerfOverlayLevel::FullVertical, a, (a, 173_000), false, Some("173")),
+            (PerfOverlayLevel::Off, a, (a, 173_000), false, None),
+            (PerfOverlayLevel::FullVertical, b, (a, 173_000), false, Some("--")),
+            (PerfOverlayLevel::FullVertical, b, (b, 61_000), false, Some("61")),
+        ] {
+            let snapshot = if launch == a {
+                &a_snapshot
+            } else {
+                // The new target has no retained successful-present samples.
+                &PerfHudSnapshot::default()
+            };
+            let mut layout = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    if clipped {
+                        let clip = Rect::from_min_size(ui.clip_rect().min, vec2(8.0, 8.0));
+                        ui.set_clip_rect(clip);
+                    }
+                    stage_standalone_observation(ui.ctx(), Some(HudObservation {
+                        launch: receipt.0,
+                        native_mfps: Some(receipt.1),
+                        output_mfps: None,
+                        generated: None,
+                        direct: None,
+                        upscale: UpscaleReadout::default(),
+                    }));
+                    layout = with_native_passive_hud_paint(ui, None, None, || {
+                        paint_with_staged_observation(ui.ctx(), || {
+                            paint_perf_hud_for_managed_game(
+                                ui.ctx(), level, snapshot, HudCorner::TopLeft, launch,
+                            )
+                        })
+                    });
+                },
+            );
+            textures.with_frame(&mut out, |_, out| {
+                let plates: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    Shape::Rect(r) if r.fill == fill => Some((r.rect, shape.clip_rect)),
+                    _ => None,
+                }).collect();
+                let meshes = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                let fill_meshes: Vec<_> = meshes.iter().filter(|primitive| {
+                    matches!(&primitive.primitive, egui::epaint::Primitive::Mesh(mesh)
+                        if mesh.vertices.iter().any(|v| v.color == fill))
+                }).collect();
+                let Some(expected) = expected else {
+                    assert!(layout.is_none());
+                    assert!(plates.is_empty() && fill_meshes.is_empty());
+                    assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(_))));
+                    return;
+                };
+                let layout = layout.as_ref().expect("qualified current HUD paint");
+                assert_eq!(layout.level, level);
+                assert_eq!(plates, [(layout.panel_rect, layout.panel_rect)]);
+                assert!(fill_meshes.iter().any(|p| p.clip_rect == layout.panel_rect));
+                let text: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                }).collect();
+                assert!(text.contains(&expected), "expected {expected:?}, actual {text:?}");
+                if launch == b {
+                    assert!(!text.contains(&"173"));
+                    assert!(layout.sparkline_rect.is_none(), "no outgoing target's plot");
+                } else if level == PerfOverlayLevel::FullVertical {
+                    let plot = layout.sparkline_rect.expect("real A history still has a plot");
+                    if let Some(prior) = a_full {
+                        assert_eq!((layout.panel_rect, plot), prior);
+                    } else {
+                        a_full = Some((layout.panel_rect, plot));
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
     fn w52_passive_hud_uses_current_confirmed_scale_and_current_metrics() {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
