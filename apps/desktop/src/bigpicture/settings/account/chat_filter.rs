@@ -1566,4 +1566,212 @@ mod tests {
         assert!(rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == MANAGE)));
     }
 
+    // This checks the actual projection's pre-callback evidence, not the
+    // synthetic visit status or the outcome predicted by the fixture.
+    fn assert_refreshing_cancel_projection(
+        phase: Option<AttemptPhase>, cancel: usize, read: usize, confirm: usize,
+    ) {
+        assert_eq!(phase, Some(AttemptPhase::Refreshing), "Pending must not downgrade before Cancel");
+        assert_eq!(cancel, 1, "Refreshing must expose exactly one real Cancel action");
+        assert_eq!(read, 0, "Pending must not expose a second Read");
+        assert_eq!(confirm, 0, "Pending must not offer Confirm");
+    }
+
+    #[test]
+    fn w53_m39v_chat_filter_cancel_while_pending_refreshing_same_frame() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        // Same unpolled, pinned, same-thread fixture stages as the original
+        // replay. No app update, real Client, request, or policy change.
+        with_filter_fixture(|| crate::app::SteamApp::new(&cc, None), |app| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            app.client = client::Client::from_sender(tx);
+            app.demo = false;
+            app.exiting = false;
+            with_filter_fixture(BigPicture::default, |bp| {
+                replay_pending_refresh_cancel(&ctx, &mut textures, app, bp, &mut rx);
+            });
+        });
+    }
+
+    #[inline(never)]
+    fn replay_pending_refresh_cancel(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<client::Command>,
+    ) {
+        bp.active = true;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.open(Page::Settings, 1.0);
+        bp.settings.section = FRIENDS_CHAT;
+        let mut o = origin();
+        o.page = bp.page_focus_epoch;
+        o.since = bp.page_since.to_bits();
+        o.account_generation = crate::bigpicture::settings::security::personal_action_generation();
+        with_filter_fixture(client::State::default, |fresh| {
+            fill_synthetic_state(fresh, o);
+            std::mem::swap(&mut app.state, fresh);
+        });
+
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 480.0));
+        let raw = |now, edge: Option<bool>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(view), focused: true, time: Some(now), ..Default::default()
+            };
+            if let Some(pressed) = edge {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Enter, physical_key: None, pressed, repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            input
+        };
+
+        // Hold Enter before this visit exists. A carried key or its release
+        // must not authorize Cancel for the newly projected intent.
+        let mut old_held = false;
+        let mut output = ctx.run_ui(raw(1.0, Some(true)), |ui| {
+            old_held = ui.ctx().input(|i| i.key_down(egui::Key::Enter));
+        });
+        textures.finish(&mut output);
+        assert!(old_held);
+
+        let visit_seq = 78_u64;
+        let mut rev = review(o, visit_seq);
+        rev.attempt = Some(Attempt {
+            edit: ChatPolicyEdit::ExcludeFriends(true),
+            phase: AttemptPhase::Refreshing,
+        });
+        let scope = rev.visit.scope();
+        bp.settings.chat_filter.current = Some(rev);
+        ctx.data_mut(|d| d.insert_temp(visit_id(o.viewport), visit_seq));
+        let generation = bp.settings.chat_filter.generation;
+
+        // Explicit synthetic observation at the production projection seam.
+        // There is NO pending ticket in this visit, and NO real readback. The
+        // real Cancel callback still uses the actual current turn/State gates.
+        // Deliberately attempt the row callback on old held/release too;
+        // never substitute a fake callback or claim a renderer activation.
+        let draw = |ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+                    app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+                    now, edge, observed, activate| {
+            let mut before = None;
+            let mut after = None;
+            let mut counts = (0, 0, 0);
+            let mut invoked = 0;
+            let mut pending_status = false;
+            let mut intended = false;
+            let mut current_scope = false;
+            let mut retained = false;
+            let mut key_state = (false, false, false);
+            let mut actions_empty = false;
+            let mut full = ctx.run_ui(raw(now, edge), |ui| {
+                let context = ui.ctx();
+                let mut actions = Vec::new();
+                let mut f = Frame {
+                    app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
+                    view, pad: 16.0, now, x: false, y: false, lt: false, rt: false,
+                    lb: false, rb: false, start: false, stick_scroll: 0.0,
+                };
+                current_scope = frame_scope(bp, &f, context) == Some(o);
+                retained = context.current_pass_index() == 0 && !context.will_discard();
+                key_state = context.input(|i| (
+                    i.key_down(egui::Key::Enter), i.key_pressed(egui::Key::Enter),
+                    i.key_released(egui::Key::Enter),
+                ));
+                if current_scope {
+                    let deliberate = read_return_navigation(bp, context);
+                    if let Some(rows) = project_review_rows(bp, context, o, observed, None, now, deliberate) {
+                        before = bp.settings.chat_filter.current.as_ref()
+                            .and_then(|r| r.attempt.map(|a| a.phase));
+                        for row in &rows {
+                            if let Row::Button { key, .. } = row {
+                                counts.0 += usize::from(*key == CANCEL);
+                                counts.1 += usize::from(*key == READ);
+                                counts.2 += usize::from(*key == CONFIRM);
+                            }
+                            if let Row::Info { label, value } = row {
+                                pending_status |= label == t!("Status") && *value == status_text(ChatPolicyStatus::Pending);
+                                intended |= label.contains(t!("Not confirmed")) &&
+                                    *value == friends_exception_value_for_lang(i18n::language(), true);
+                            }
+                        }
+                        if activate {
+                            for row in rows {
+                                if let Row::Button { key, act: Act::Effect(run), .. } = row {
+                                    if key == CANCEL {
+                                        invoked += 1;
+                                        run(bp, &mut f, context);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        after = bp.settings.chat_filter.current.as_ref()
+                            .and_then(|r| r.attempt.map(|a| a.phase));
+                    }
+                }
+                actions_empty = f.actions.is_empty();
+            });
+            // Complete every real egui frame before checking any witness.
+            textures.finish(&mut full);
+            assert!(current_scope && retained, "the projection must belong to the actual retained visit");
+            assert!(actions_empty, "Cancel never emits an app action");
+            (before, after, counts, invoked, pending_status, intended, key_state)
+        };
+
+        for (now, edge, activate, keys) in [
+            (2.0, None, true, (true, false, false)),       // carried held
+            (3.0, Some(false), true, (false, false, true)), // carried release
+            (4.0, None, false, (false, false, false)),     // neutral only
+        ] {
+            let (before, after, (cancel, read, confirm), invoked, pending, intended, actual_keys) =
+                draw(ctx, textures, app, bp, now, edge, ChatPolicyStatus::Pending, activate);
+            assert_refreshing_cancel_projection(before, cancel, read, confirm);
+            assert_eq!(actual_keys, keys);
+            assert!(pending && intended);
+            assert_eq!(invoked, usize::from(activate));
+            assert_eq!(after, Some(AttemptPhase::Refreshing));
+            assert_eq!(bp.settings.chat_filter.generation, generation);
+            assert_eq!(bp.settings.chat_filter.current.as_ref().unwrap().visit.scope(), scope);
+            assert!(bp.settings.chat_filter.current.as_ref().unwrap().draft.is_none());
+            assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        }
+
+        let (before, after, (cancel, read, confirm), invoked, pending, intended, keys) =
+            draw(ctx, textures, app, bp, 5.0, Some(true), ChatPolicyStatus::Pending, true);
+        assert_refreshing_cancel_projection(before, cancel, read, confirm);
+        assert_eq!(keys, (true, true, false));
+        assert!(pending && intended);
+        assert_eq!(invoked, 1);
+        assert_eq!(after, None, "fresh Cancel must clear the in-flight local intent");
+        let cur = bp.settings.chat_filter.current.as_ref().expect("same visit remains open");
+        assert_eq!(cur.visit.scope(), scope);
+        assert!(cur.attempt.is_none() && cur.draft.is_none());
+        assert!(bp.settings.chat_filter.generation > generation);
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+
+        // Another synthetic Pending projection and a synthetic Reported
+        // observation with no review proof; NOT an actual delayed reply.
+        // Neither may recreate a canceled edit or offer Confirm.
+        let reported = ChatPolicyStatus::Reported(ChatPolicyValues {
+            text_filter_setting: ChatPolicyField::Value(ChatFilterSetting::Enabled),
+            ignore_friends: ChatPolicyField::Value(false),
+        });
+        for (now, edge, observed) in [
+            (6.0, Some(false), ChatPolicyStatus::Pending),
+            (7.0, None, reported),
+        ] {
+            let (before, after, (cancel, _, confirm), invoked, _, intended, _) =
+                draw(ctx, textures, app, bp, now, edge, observed, false);
+            assert_eq!((before, after, cancel, confirm, invoked), (None, None, 0, 0, 0));
+            assert!(!intended);
+            let cur = bp.settings.chat_filter.current.as_ref().unwrap();
+            assert_eq!(cur.visit.scope(), scope);
+            assert!(cur.attempt.is_none() && cur.draft.is_none());
+            assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        }
+    }
+
 }
