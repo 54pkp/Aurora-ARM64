@@ -458,6 +458,14 @@ fn paint_power_row(
     active && hit_visible && hit.is_some_and(|hit| hit.activated)
 }
 
+fn complete_status_note_paint(
+    painter: &Painter, active: bool, opacity: f32, galley: &egui::Galley, pos: Pos2,
+) -> bool {
+    let rect = galley.rect.translate(pos.to_vec2());
+    active && opacity >= 1.0 && painter.is_visible() && !galley.elided
+        && rect.is_finite() && rect.is_positive() && painter.clip_rect().contains_rect(rect)
+}
+
 /// Shared centered context-menu card painter for Power / SystemPower:
 /// `280px..=440px` wide, `#23262e` card via `sp_modal_shell`, `18px`
 /// medium `#dcdedf` header, status notes, then flat rows. The caller has
@@ -465,6 +473,21 @@ fn paint_power_row(
 /// safe default focus before returning.
 #[allow(clippy::too_many_arguments)]
 fn draw_context_menu_modal(
+    ui: &mut Ui, focus: &mut Focus, scroll: &mut Scroller, screen: Rect,
+    scale: f32, extent: f32, stick_delta: f32, active: bool, title: &str,
+    notes: &[String], rows: &[PowerModalRowSpec], default_id: Id,
+    launcher_scale: Option<f32>, launcher_root: Option<PowerRootGeometry>,
+    system_review: bool,
+) -> (Option<PowerModalItemAction>, bool) {
+    let mut unused = false;
+    draw_context_menu_modal_with_note(
+        ui, focus, scroll, screen, scale, extent, stick_delta, active, title,
+        notes, rows, default_id, launcher_scale, launcher_root, system_review, &mut unused,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_context_menu_modal_with_note(
     ui: &mut Ui,
     focus: &mut Focus,
     scroll: &mut Scroller,
@@ -480,7 +503,9 @@ fn draw_context_menu_modal(
     launcher_scale: Option<f32>,
     launcher_root: Option<PowerRootGeometry>,
     system_review: bool,
+    first_note_presented: &mut bool,
 ) -> (Option<PowerModalItemAction>, bool) {
+    *first_note_presented = false;
     let page_scale = primitives::sanitize_scale(scale);
     if !primitives::rect_is_finite(screen) || rows.is_empty() {
         return (None, false);
@@ -693,10 +718,15 @@ fn draw_context_menu_modal(
 
     let mut y = viewport.top() - offset + pad_y;
     let notes_painter = p.with_clip_rect(clip);
-    for galley in note_layouts {
+    for (index, galley) in note_layouts.into_iter().enumerate() {
         if let Some(galley) = galley {
             let note_h = galley.size().y;
-            notes_painter.galley(pos2(card.left() + 16.0 * s, y), galley, note_color);
+            let pos = pos2(card.left() + 16.0 * s, y);
+            if index == 0 {
+                *first_note_presented =
+                    complete_status_note_paint(&notes_painter, active, foreground_opacity, &galley, pos);
+            }
+            notes_painter.galley(pos, galley, note_color);
             y += note_h;
         }
         y += note_gap;
@@ -831,6 +861,21 @@ pub(crate) fn draw_power_modal_for_client_root(
     active: bool, model: &PowerModalModel, client_ready: [bool; 2],
     root: Option<PowerRootGeometry>,
 ) -> (Option<PowerModalItemAction>, bool) {
+    draw_power_modal_for_client_root_with_note(
+        ui, focus, scroll, screen, page_scale, picture_scale, extent, stick_delta,
+        active, model, client_ready, root,
+    ).0
+}
+
+/// A per-paint witness. Unlike the model, it cannot prove a note that was
+/// clipped, faded, disabled, or only present in a previous pass.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::bigpicture) fn draw_power_modal_for_client_root_with_note(
+    ui: &mut Ui, focus: &mut Focus, scroll: &mut Scroller, screen: Rect,
+    page_scale: f32, picture_scale: f32, extent: f32, stick_delta: f32,
+    active: bool, model: &PowerModalModel, client_ready: [bool; 2],
+    root: Option<PowerRootGeometry>,
+) -> ((Option<PowerModalItemAction>, bool), bool) {
     let root = root.filter(|_| !model.in_game);
     let rows = power_rows_for_client(model, client_ready);
     let default = if focus.current.is_none() { model.entry_focus() }
@@ -838,7 +883,8 @@ pub(crate) fn draw_power_modal_for_client_root(
         else { menu_id("power-cancel") };
     let launcher_scale = root.map(|root| root.scale)
         .or_else(|| launcher_power_picture_scale(picture_scale, model.in_game));
-    let (action, dismissed) = draw_context_menu_modal(
+    let mut first_note_presented = false;
+    let intent = draw_context_menu_modal_with_note(
         ui,
         focus,
         scroll,
@@ -854,10 +900,11 @@ pub(crate) fn draw_power_modal_for_client_root(
         launcher_scale,
         root,
         false,
+        &mut first_note_presented,
     );
     // Preserve the explicit navigation action separately from the scrim.
     // The owner alone knows whether this Power page has a live Guide opener.
-    (action, dismissed)
+    (intent, first_note_presented)
 }
 
 /// Read-only model for `View::SystemPower` diagnostic/action modal.
