@@ -3,6 +3,7 @@
                 RecordingPropertyInput, RecordingPropertyRow as Row, RecordingPropertyRows as Rows,
                 recording_property_presentation_scope, recording_property_presentation_is_current,
                 recording_property_policy_hold, recording_property_policy_offered, recording_property_feedback,
+                recording_property_receipt,
                 recording_property_stack, recording_property_info_layout, recording_property_exit_focus,
                 recording_property_stale_focus_target, recording_property_policy_detail,
                 recording_policy_option_label, recording_property_hotkey_info,
@@ -534,8 +535,10 @@
             // only the same game's observed feedback; never arm a new action.
             let off_feedback = recording_property_off_feedback(master_off,
                 launch.is_some() && ctl.app_id == Some(id) && reentry.is_none(), ctl.state.as_ref(), ctl.recent);
-            let receipt = reentry.as_ref().map(|save| save.state).or(off_feedback).or(recent);
-            let save_label = reentry.as_ref().map(|save| save.label.clone())
+            let receipt = recording_property_receipt(state, source, off_feedback.or(recent),
+                reentry.as_ref().map(|save| save.state));
+            let save_label = reentry.as_ref().filter(|save| Some(save.state) == receipt)
+                .map(|save| save.label.clone())
                 .or_else(|| receipt.map(|state| recording_save_status(state, None)));
             // The user sees the exact in-flight or terminal result on the main
             // card without scrolling to a repeated diagnostic/status row.
