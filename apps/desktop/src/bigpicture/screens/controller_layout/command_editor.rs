@@ -82,7 +82,10 @@ pub(super) fn raw_neutral(ui:&egui::Ui,pad_neutral:bool)->(bool,InputPass) {
         let pass = if !live { InputPass::Unfocused } else if repeating {
             InputPass::Repeated
         } else { InputPass::Live };
-        (live && pad_neutral && !i.pointer.any_down() && !touch && !pressed_event && keys.iter().all(|&k|!i.key_down(k)),pass)
+        // A non-primary touch need not project a pointer button. An owner
+        // change must not turn its quiet-but-held frame into neutral input.
+        (live && pad_neutral && !i.pointer.any_down() && !i.any_touches()
+            && !touch && !pressed_event && keys.iter().all(|&k|!i.key_down(k)),pass)
     })
 }
 
@@ -1364,6 +1367,8 @@ mod tests {
         scale:f32,
         screen_size:egui::Vec2,
         text_pct:u8,
+        owner_turn:u64,
+        window_focused:bool,
         status:Option<StatusPaint>,
     }
     impl DraftFrames {
@@ -1371,7 +1376,7 @@ mod tests {
             let ctx=egui::Context::default();ui::install_fonts(&ctx);
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
             Self{ctx,textures:Default::default(),focus:Default::default(),now:1.0,scale,
-                screen_size:egui::vec2(900.0,500.0),text_pct:100,status:None}
+                screen_size:egui::vec2(900.0,500.0),text_pct:100,owner_turn:0,window_focused:true,status:None}
         }
         fn frame(&mut self,d:&mut Draft,dir:Option<crate::bigpicture::focus::Dir>,confirm:bool,
             events:Vec<egui::Event>)->(Option<Row>,bool,Option<Row>,Option<egui::Rect>) {
@@ -1388,7 +1393,9 @@ mod tests {
             let mut expected_status=None;
             let scale=self.scale;
             let focus=&mut self.focus;
-            let mut out=self.ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(self.now),focused:true,events,..Default::default()},|ui| {
+            let turn=self.owner_turn;
+            let focused=self.window_focused;
+            let mut out=self.ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(self.now),focused,events,..Default::default()},|ui| {
                 if ui.ctx().current_pass_index()==0 {ui.input(&mut observe);}
                 focus.begin(ui,dir,confirm);
                 let (mut title,mut rows,mut selected)=d.options();
@@ -1399,9 +1406,11 @@ mod tests {
                 if d.observe_status_layout(banner.compact,actual){(title,rows,selected)=d.options();}
                 let title=banner.dropdown_title(title);
                 let labels:Vec<_>=rows.iter().map(|(_,label)|label.as_str()).collect();
-                let owner=egui::Id::new(("w53-command-draft",d.revision()));
                 let (neutral,pass)=raw_neutral(ui,!confirm);
-                let allow=d.allow_pass(actual,neutral,pass);
+                let live=raw_input_live(ui);
+                if actual && !live { d.retire_input(); }
+                let allow=d.allow_pass(actual,neutral,pass) && live;
+                let owner=egui::Id::new(("w53-command-draft",turn,d.revision()));
                 if !allow{focus.take_press();}
                 let outcome=sp_dropdown_overlay_owned(ui,focus,banner.overlay_screen,title,&labels,selected,scale,owner,egui::Id::new("opener"),false);
                 let observed=sp_dropdown_owned_visible_focus(ui,focus,owner,title,&labels,selected).map(|i|rows[i].0);
@@ -1539,6 +1548,112 @@ mod tests {
                 assert_eq!(out.commands.iter().map(|c|c.id).collect::<Vec<_>>(),vec![20,30]);
                 assert!(d.back());assert_eq!(d.choose(Cancel),Decision::Cancel);
             });
+        }
+    }
+
+
+    #[test]
+    fn m42d_owned_timing_waits_for_held_touch_and_preserves_dirty_discard() {
+        use crate::bigpicture::focus::Dir;
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        use Row::*;
+
+        for scale in [1.0, 1.5] {
+            let timing_draft = |target| {
+                let mut d = Draft::new(Some(target), None).unwrap();
+                assert_eq!(d.choose(Main(1)), Decision::Continue);
+                assert_eq!(d.choose(EditActivator(1)), Decision::Continue);
+                assert_eq!(
+                    d.choose(ChooseActivator(NativeActivator::LongPress { hold_ms: 500 })),
+                    Decision::Continue,
+                );
+                assert_eq!(d.choose(EditTiming(1)), Decision::Continue);
+                assert!(d.changed());
+                d
+            };
+            let mut frames = DraftFrames::new(scale);
+            let mut original = timing_draft(NativeTarget::X);
+            frames.frame(&mut original, None, false, vec![]);
+            let old = frames.frame(&mut original, None, false, vec![]);
+            assert_eq!(old.2, Some(ChooseTiming(500)));
+            let at = old.3.expect("registered old timing row").center();
+            let touch = |phase| Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(2),
+                phase, pos: at, force: None,
+            };
+            // A non-primary contact can be active without a projected pointer
+            // button. Prove that state on a later frame without a new event.
+            frames.frame(&mut original, None, false, vec![touch(TouchPhase::Start)]);
+
+            // Owner epochs represent different input/source and set projections
+            // with the same local command ID and the same timing row geometry.
+            let mut intermediate = timing_draft(NativeTarget::Y);
+            frames.owner_turn = 1;
+            let first = frames.frame(&mut intermediate, None, false, vec![]);
+            assert!(first.0.is_none() && !first.1);
+            let mut held_without_projection = false;
+            let quiet = frames.frame_observing_input(
+                &mut intermediate, None, false, vec![],
+                |i| held_without_projection = i.any_touches() && !i.pointer.any_down(),
+            );
+            assert!(held_without_projection, "the held contact survived the owner change");
+            assert_eq!(quiet.2, Some(ChooseTiming(500)));
+            assert!(quiet.3.expect("replacement timing row").contains(at));
+            assert!(!quiet.1, "a quiet frame with a held touch is not the neutral frame");
+            assert!(frames.frame(&mut intermediate, None, true, vec![]).0.is_none());
+
+            let mut current = timing_draft(NativeTarget::B);
+            frames.owner_turn = 2;
+            assert!(!frames.frame(&mut current, None, false, vec![]).1);
+            let old_release = frames.frame(&mut current, None, true, vec![touch(TouchPhase::End)]);
+            assert!(old_release.0.is_none() && !old_release.1);
+            assert_eq!(current.command(1).unwrap().activator, NativeActivator::LongPress { hold_ms: 500 });
+
+            // Same-owner focus interruption drives the actual command input
+            // retirement predicate. This is not a device or platform OSK test.
+            frames.frame(&mut current, None, false, vec![]);
+            assert!(frames.frame(&mut current, None, false, vec![]).1);
+            frames.window_focused = false;
+            let covered = frames.frame(&mut current, None, true, vec![Event::WindowFocused(false)]);
+            assert!(covered.0.is_none() && !covered.1);
+            frames.window_focused = true;
+            let restore = frames.frame(&mut current, None, true, vec![Event::WindowFocused(true)]);
+            assert!(restore.0.is_none() && !restore.1);
+            assert!(!frames.frame(&mut current, None, false, vec![]).1);
+
+            frames.frame(&mut current, Some(Dir::Down), false, vec![]);
+            let ready = frames.frame(&mut current, None, false, vec![]);
+            assert_eq!(ready.2, Some(ChooseTiming(750)));
+            let at = ready.3.expect("registered fresh timing row").center();
+            let click = |pressed| Event::PointerButton {
+                pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            let down = frames.frame(&mut current, None, false, vec![Event::PointerMoved(at), click(true)]);
+            assert!(down.0.is_none());
+            let up = frames.frame(&mut current, None, false, vec![click(false)]);
+            assert_eq!(up.0, Some(ChooseTiming(750)));
+            assert_eq!(current.choose(ChooseTiming(750)), Decision::Continue);
+            assert_eq!(current.command(1).unwrap().activator, NativeActivator::LongPress { hold_ms: 750 });
+            assert_eq!(original.command(1).unwrap().activator, NativeActivator::LongPress { hold_ms: 500 });
+            assert_eq!(intermediate.command(1).unwrap().activator, NativeActivator::LongPress { hold_ms: 500 });
+
+            assert!(current.back(), "return to the dirty command list");
+            assert!(current.back(), "Back from the dirty list requires consent");
+            assert_eq!(current.page, Page::Discard);
+            let covered_confirm = frames.frame(&mut current, None, true, vec![]);
+            assert!(covered_confirm.0.is_none() && !covered_confirm.1);
+            frames.frame(&mut current, None, false, vec![]);
+            let keep = frames.frame(&mut current, None, true, vec![]);
+            assert_eq!(keep.0, Some(Back));
+            assert_eq!(current.choose(Back), Decision::Continue);
+            assert!(current.changed());
+            assert_eq!(current.command(1).unwrap().activator, NativeActivator::LongPress { hold_ms: 750 });
+            assert!(current.back());
+            frames.frame(&mut current, None, false, vec![]);
+            frames.frame(&mut current, Some(Dir::Down), false, vec![]);
+            let discard = frames.frame(&mut current, None, true, vec![]);
+            assert_eq!(discard.0, Some(Cancel));
+            assert_eq!(current.choose(Cancel), Decision::Cancel);
         }
     }
 
