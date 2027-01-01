@@ -1165,9 +1165,11 @@ impl ReviewSession {
             .into_iter()
             .filter(|action| action_allowed(*action, &self.report, held))
             .collect();
-        // Neither a missing cloud copy nor a measured shortage should require
-        // uploading a local file to obtain a new comparison.
-        if (!restorable || self.report.restore_space().is_some_and(model::RestoreSpace::insufficient))
+        // A confirmed remote copy does not imply the target volume was measured.
+        // Offer the existing read-only check without changing any write/launch gate.
+        let proven_space = matches!(self.report.restore_space(),
+            Some(model::RestoreSpace::Measured { required, available }) if available >= required);
+        if (!restorable || !proven_space)
             && action_allowed(ConflictAction::CheckAgain, &self.report, held) {
             out.push(ConflictAction::CheckAgain);
         }
@@ -1478,9 +1480,17 @@ impl ReviewSession {
     fn admits_dispatch(&self, action: ConflictAction, owner: SteamId, live: bool, latest: Option<&CloudReport>) -> bool {
         if action == ConflictAction::Cancel { return true }
         if !live || owner == 0 || owner != self.owner || !self.can_apply(action) { return false }
-        action == ConflictAction::CheckAgain || latest.is_some_and(|r| {
+        // A failed request may have no usable comparison left: preserve its
+        // existing scoped recovery. A fresh read button, however, belongs to
+        // the exact displayed review and capacity, not a replacement copy.
+        if action == ConflictAction::CheckAgain
+            && (self.resolving.is_some() || self.watch.is_some() || self.manual_retry_unsent) {
+            return true;
+        }
+        latest.is_some_and(|r| {
             self.same_receipt(owner, self.app_id, r)
-                && (!is_source(action) || !restore_space_changed(self.report.restore_space(), r.restore_space()))
+                && (!(is_source(action) || action == ConflictAction::CheckAgain)
+                    || !restore_space_changed(self.report.restore_space(), r.restore_space()))
                 && action_allowed(action, r, self.held_launch.is_some())
         })
     }
@@ -3463,16 +3473,15 @@ pub(crate) fn show(
                 && !s.displaced_by_held_review(&f.app.state);
             if action == ConflictAction::Cancel { return current; }
             if !manual_copy_current(bp, f.app, s) { return false; }
-            if action == ConflictAction::CheckAgain {
-                // The actual scoped send below may refuse an expired holder;
-                // let that path render the failure rather than silently swallowing it.
-                return current && idle && s.manual_retry.is_none() && s.can_apply(action);
-            }
             let latest = if let Some((source, read, _)) = &s.manual_copy {
                 f.app.state.cloud_report_for(source, *read)
             } else {
                 f.app.state.cloud.get(&s.app_id)
             };
+            if action == ConflictAction::CheckAgain {
+                return current && idle && s.manual_retry.is_none()
+                    && s.admits_dispatch(action, f.app.state.steam_id, live, latest.filter(|_| scoped));
+            }
             current && scoped && idle && s.admits_dispatch(action, f.app.state.steam_id, live, latest)
                 && s.origin.is_none_or(|origin| f.app.state.matches_applied_launch_outcome(
                     &origin, &client::LaunchOutcome::HeldCloudReview))
@@ -4021,7 +4030,8 @@ mod tests {
         std::fs::create_dir(&b_dir).unwrap();
         let a = CloudReportSource::capture(7, 9, 440, &a_dir).unwrap();
         let b = CloudReportSource::capture(7, 9, 440, &b_dir).unwrap();
-        let report = sample_report(true);
+        let mut report = sample_report(true);
+        report.bind_restore_space(model::RestoreSpace::Measured { required: 128, available: 128 });
         let mut state = client::State::default();
         state.steam_id = 7;
         state.account = "fixture".into();
@@ -4041,7 +4051,11 @@ mod tests {
         publish(&mut state, &b, 2, 101);
         assert!(current_manual_retry_report(&state, &a, 101).is_none(), "same AppID, other copy");
         publish(&mut state, &a, 3, 101);
-        assert_eq!(current_manual_retry_report(&state, &a, 101).map(|(read, _)| read), Some(3));
+        assert_eq!(current_manual_retry_report(&state, &a, 101).map(|(read, r)| (read, r.restore_space())),
+            Some((3, Some(model::RestoreSpace::Measured { required: 128, available: 128 }))));
+        state.steam_id = 8;
+        assert!(current_manual_retry_report(&state, &a, 101).is_none(), "other account cannot consume same AppID/read");
+        state.steam_id = 7;
         // Remove the originally checked mount path from the fixture namespace,
         // retaining its directory as a stand-in for a disconnected volume.
         std::fs::rename(&a_dir, tmp.path().join("detached-copy")).unwrap();
@@ -4061,9 +4075,11 @@ mod tests {
         let b = client::CloudReportSource::capture(7, 9, 440, &b_dir).unwrap();
         let scope = client::LaunchScope { owner: 7, login_epoch: 9, app_id: 440,
             turn: 5, phase: client::LaunchPhase::Cloud };
-        let old = sample_report(true);
+        let mut old = sample_report(true);
+        old.bind_restore_space(model::RestoreSpace::Unknown);
         let mut fresh = old.clone();
         fresh.review = Some(Arc::new(()));
+        fresh.bind_restore_space(model::RestoreSpace::Measured { required: 128, available: 127 });
         let mut state = client::State::default();
         state.apply(&client::Event::LoggedIn{steam_id:7, account:"fixture".into()});
         state.apply(&client::Event::LaunchEpoch{owner:7,epoch:9});
@@ -4082,12 +4098,25 @@ mod tests {
         };
         let mut retry = HeldRefresh { source: a.clone(), request: 101, scope,
             began: std::time::Instant::now(), outcome: None };
+        let mut waiting = ReviewSession::open(7, 440, a_dir.clone(), old.clone(),
+            Some(client::LaunchArgs::user(String::new())), DriveLocation::Internal, 10);
+        waiting.login_epoch = 9;
+        waiting.origin = Some(scope);
+        assert_eq!(waiting.click_control(ReviewControl::Action(ConflictAction::CheckAgain), 11),
+            Some(ConflictAction::CheckAgain));
+        waiting.record_held_retry(Some(retry.clone()), 11);
+        assert_eq!(waiting.actions(), [ConflictAction::Cancel]);
+        assert_eq!(waiting.click_control(ReviewControl::Action(ConflictAction::CheckAgain), 12), None);
         publish(&mut state, &a, 1, 100);
         assert!(retry.replacement(&state, &old, scope).is_none(), "old request");
         publish(&mut state, &b, 2, 101);
         assert!(retry.replacement(&state, &old, scope).is_none(), "other copy");
         publish(&mut state, &a, 3, 101);
-        assert!(retry.replacement(&state, &old, scope).is_some(), "fresh exact conflict");
+        let exact = retry.replacement(&state, &old, scope).expect("fresh exact conflict");
+        assert_eq!(exact.restore_space(), Some(model::RestoreSpace::Measured { required: 128, available: 127 }));
+        waiting.replace_choice_report(Some(scope), exact.clone(), 13);
+        assert_eq!(waiting.focused_control(), ReviewControl::Action(ConflictAction::Cancel));
+        assert!(!waiting.can_apply(ConflictAction::UseCloudWithBackup));
         let other = client::LaunchScope { turn: 6, ..scope };
         assert!(retry.replacement(&state, &old, other).is_none(), "wrong turn");
         state.apply(&client::Event::CloudSourceReadRejected { source: b, request: 100, busy: false });
@@ -5500,6 +5529,14 @@ mod tests {
         }
     }
 
+    // The ordinary successful fixture has a measured target; recovery-specific
+    // cases explicitly model an absent, unknown or insufficient measurement.
+    fn sample_report_with_space() -> CloudReport {
+        let mut report = sample_report(true);
+        report.bind_restore_space(model::RestoreSpace::Measured { required: 8_192, available: 16_384 });
+        report
+    }
+
     fn inert_launch_review() -> ReviewModal {
         let mut modal = ReviewModal::default();
         modal.sync_launch_hold(
@@ -5507,7 +5544,7 @@ mod tests {
             Some((
                 440,
                 PathBuf::from("synthetic-cloud-review"),
-                sample_report(true),
+                sample_report_with_space(),
                 client::LaunchArgs::user(String::new()),
                 DriveLocation::Internal,
             )),
@@ -5920,7 +5957,7 @@ mod tests {
     fn launch_hold_defaults_to_cancel_and_closes_on_account_or_receipt_invalidation() {
         let owner = 76561198000000001;
         let dir = PathBuf::from("/run/media/sd0/SteamLibrary/steamapps/common/Game");
-        let report = sample_report(true);
+        let report = sample_report_with_space();
         let mut modal = ReviewModal::default();
 
         modal.sync_launch_hold(
@@ -6130,7 +6167,8 @@ mod tests {
             ReviewSession::open(owner, 440, dir.clone(), sample_report(false), None, DriveLocation::Internal, 1);
         assert_eq!(
             mixed_session.actions(),
-            vec![ConflictAction::Cancel, ConflictAction::KeepLocalUpload, ConflictAction::UseCloudWithBackup]
+            vec![ConflictAction::Cancel, ConflictAction::KeepLocalUpload, ConflictAction::UseCloudWithBackup,
+                ConflictAction::CheckAgain]
         );
         assert!(mixed_session.can_apply(ConflictAction::UseCloudWithBackup));
 
@@ -6339,7 +6377,7 @@ mod tests {
     fn launch_hold_receipt_change_resets_focus_and_rejects_same_frame_confirm() {
         let owner = 76561198000000004;
         let dir = PathBuf::from("/run/media/sd0/SteamLibrary/steamapps/common/Game");
-        let report = sample_report(true);
+        let report = sample_report_with_space();
         let args = client::LaunchArgs::user(String::new());
         let mut modal = ReviewModal::default();
         modal.sync_launch_hold(
@@ -6529,7 +6567,7 @@ mod tests {
     fn a_new_connection_or_failed_restore_never_inherits_overwrite_consent() {
         use ConflictAction::*;
         let original = sample_report(true);
-        let current = sample_report(true); // same app and bytes, different receipt
+        let current = sample_report_with_space(); // same app and bytes, new receipt with sufficient space
         let mut modal = ReviewModal::default();
         modal.open_manual(17, 440, "synthetic/game".into(), original.clone(), DriveLocation::Internal, 2);
         let s = modal.session.as_ref().unwrap();
@@ -8621,6 +8659,17 @@ mod tests {
             let unk_summary = ConflictSummary::from_report(&unknown, DriveLocation::Internal);
             assert_eq!(unk_summary.size_labels(), (ui::bytes(1_024), "\u{2014}".to_owned()));
             for missing in [None, Some(Unknown)] {
+                // Keep the remote size *verified*: it is the local target reading
+                // that is absent, not the remote file or its metadata.
+                let mut remote = same_ts_kb.clone();
+                remote.restore_receipt = None;
+                if let Some(space) = missing { remote.bind_restore_space(space); }
+                let source = ReviewSession::open(7, 440, PathBuf::from("fixture/sd"),
+                    remote, None, DriveLocation::SdCard, 10);
+                assert!(source.can_apply(CheckAgain));
+                assert!(source.can_apply(UseCloudWithBackup) && source.can_apply(KeepLocalUpload));
+                assert_eq!(source.focused_control(), Action(Cancel));
+                assert!(!source.control_enabled(Continue));
                 let (u_icon, u_msg, u_warn) = restore_space_notice(missing);
                 assert!(u_icon == icons::WARNING && u_warn && u_msg == t!("Free space is unknown"));
             }
@@ -8931,6 +8980,102 @@ mod tests {
                     }
                 }
             });
+        }
+    }
+
+    #[test]
+    fn m44l_unmeasured_read_uses_current_owner_report_and_volume_only() {
+        use ConflictAction::*;
+        use model::RestoreSpace::{Measured, Unknown};
+        for held in [false, true] {
+            for space in [None, Some(Unknown)] {
+                let mut report = sample_report(true);
+                if let Some(space) = space { report.bind_restore_space(space); }
+                let mut s = ReviewSession::open(7, 440, "fixture/copy".into(), report.clone(),
+                    held.then(|| client::LaunchArgs::user(String::new())), DriveLocation::Internal, 10);
+                s.login_epoch = 9;
+                s.origin = held.then_some(client::LaunchScope { owner: 7, login_epoch: 9,
+                    app_id: 440, turn: 5, phase: client::LaunchPhase::Cloud });
+                let changed = sample_report(true); // Identical numeric rows do not prove the same copy/receipt.
+                let mut stale = report.clone();
+                stale.bind_restore_space(Measured { required: 100, available: 99 });
+                assert!(s.admits_dispatch(CheckAgain, 7, true, Some(&report)));
+                for (owner, online, latest) in [(8, true, Some(&report)), (7, false, Some(&report)),
+                    (7, true, None), (7, true, Some(&changed)), (7, true, Some(&stale))] {
+                    assert!(!s.admits_dispatch(CheckAgain, owner, online, latest));
+                }
+                // Only a read was added. The existing two-stage source/held launch gates are unchanged.
+                assert!(s.can_apply(UseCloudWithBackup) && s.can_apply(KeepLocalUpload));
+                assert_eq!(s.can_apply(PlayWithoutSyncing), held);
+                assert_eq!(s.focused_control(), ReviewControl::Action(Cancel));
+                assert!(!s.control_enabled(ReviewControl::Continue));
+                s.begin_resolving(CheckAgain);
+                assert_eq!(s.actions(), [Cancel]);
+                assert!(!s.admits_dispatch(CheckAgain, 7, true, Some(&report)), "no second queued read");
+            }
+        }
+    }
+
+    #[test]
+    fn m44l_held_and_manual_raw_enter_do_not_spend_a_capacity_reply() {
+        use ConflictAction::*;
+        use ReviewControl::{Action, Continue};
+        use model::RestoreSpace::{Measured, Unknown};
+        use egui::Key::Enter;
+        for held in [false, true] {
+            for free in [99, 100] {
+                let mut old = sample_report(true);
+                old.bind_restore_space(Unknown);
+                let scope = held.then_some(client::LaunchScope { owner: 7, login_epoch: 9,
+                    app_id: 440, turn: 5, phase: client::LaunchPhase::Cloud });
+                let mut modal = ReviewModal::default();
+                let mut s = ReviewSession::open(7, 440, "fixture/copy".into(), old.clone(),
+                    held.then(|| client::LaunchArgs::user(String::new())), DriveLocation::Internal, 10);
+                s.login_epoch = 9;
+                s.origin = scope;
+                modal.session = Some(s);
+                let mut input = RawReviewFixture::new(1.0);
+                assert_eq!(input.frame(&mut modal, 10, 1, vec![], &[], true, None), None);
+                modal.session.as_mut().unwrap().set_focus(Action(CheckAgain));
+                let mut reads = Vec::new(); // In-memory transport boundary; no sync, launch or file I/O.
+                let request = input.frame(&mut modal, 11, 1, vec![raw_review_key(Enter, true)], &[], true, None);
+                assert_eq!(request, Some(CheckAgain));
+                let s = modal.session.as_mut().unwrap();
+                assert!(s.admits_dispatch(CheckAgain, 7, true, Some(&old)));
+                reads.push(request.unwrap());
+                if held {
+                    s.begin_resolving(CheckAgain); // Shared transition after the held actor accepts the read.
+                } else {
+                    s.record_manual_retry_enqueue(Some(41), std::time::Instant::now(), 11);
+                }
+                assert_eq!(s.actions(), [Cancel]);
+                assert_eq!(input.frame(&mut modal, 12, 1, vec![raw_review_key(Enter, true)],
+                    &[], true, Some(Action(CheckAgain))), None, "held key and old target cannot submit again");
+
+                // The scoped actor returns a new capability. A material result is not consent.
+                let mut next = sample_report(true);
+                next.bind_restore_space(Measured { required: 100, available: free });
+                let s = modal.session.as_mut().unwrap();
+                s.manual_retry = None;
+                s.replace_choice_report(scope, next.clone(), 13);
+                assert_eq!(input.frame(&mut modal, 13, 1, vec![raw_review_key(Enter, true)],
+                    &[], true, Some(Continue)), None);
+                assert_eq!(input.frame(&mut modal, 14, 1, vec![raw_review_key(Enter, false)],
+                    &[], true, None), None);
+                let s = modal.session.as_mut().unwrap();
+                assert_eq!(s.focused_control(), Action(Cancel));
+                assert!(!s.control_enabled(Continue));
+                assert_eq!(s.can_apply(CheckAgain), free < 100);
+                assert_eq!(s.can_apply(UseCloudWithBackup), free >= 100);
+                assert!(s.can_apply(KeepLocalUpload));
+                assert_eq!(s.can_apply(PlayWithoutSyncing), held);
+                if free >= 100 {
+                    assert_eq!(s.click_control(Action(UseCloudWithBackup), 15), None);
+                    assert!(s.control_enabled(Continue));
+                    assert_eq!(s.click_control(Continue, 16), Some(UseCloudWithBackup));
+                }
+                assert_eq!(reads, [CheckAgain]);
+            }
         }
     }
 
