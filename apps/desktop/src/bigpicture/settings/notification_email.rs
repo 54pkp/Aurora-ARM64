@@ -615,12 +615,23 @@ impl LastConfirmed {
         self.values.get(index).copied().flatten()
     }
 }
+/// Keep the receipt semantic so every repaint uses the current locale.
+#[derive(Clone, Copy)]
+enum Notice { Verified, Failed(Error) }
+impl Notice {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Verified => t!("Email preference saved and verified."),
+            Self::Failed(error) => error_text(error),
+        }
+    }
+}
 struct View {
     seen: Stamp,
     watch: Option<EmailOptionsWatch>,
     review: Option<Review>,
     pending: Option<Pending>,
-    notice: Option<(EmailOption, &'static str)>,
+    notice: Option<(EmailOption, Notice)>,
     recovery_row: Option<OptionRow>,
     failed: Option<Error>,
     confirmed: Option<Snapshot>,
@@ -791,7 +802,7 @@ impl View {
         match result {
             Ok(actual) if actual.is_current(state) && actual.opted_out(state,row.option) == Some(target) => {
                 self.confirmed = Some(actual);
-                self.notice = Some((row.option,t!("Email preference saved and verified.")));
+                self.notice = Some((row.option, Notice::Verified));
             }
             Ok(_) => self.fail(row, Error::WriteUnconfirmed),
             Err(error) => self.fail(row, error),
@@ -801,8 +812,20 @@ impl View {
     fn fail(&mut self, row: OptionRow, error: Error) {
         self.failed = Some(error);
         self.confirmed = None;
-        self.notice = Some((row.option, error_text(error)));
+        self.notice = Some((row.option, Notice::Failed(error)));
         self.recovery_row = Some(row);
+    }
+
+    fn notice_text(&self, option: EmailOption, read: &State, state: &client::State) -> Option<&'static str> {
+        let (_, notice) = self.notice.filter(|(owner, _)| *owner == option)?;
+        match notice {
+            Notice::Verified if matches!(read, State::Ready(now)
+                if self.confirmed.as_ref().is_some_and(|confirmed| same_snapshot(confirmed, now, state))) =>
+                Some(notice.text()),
+            Notice::Failed(error) if matches!(read, State::Unavailable(current) if *current == error)
+                && self.failed == Some(error) => Some(notice.text()),
+            _ => None,
+        }
     }
 
     fn failure_readout(&self, stamp: Stamp, now: std::time::Instant, error: Error) -> Row {
@@ -1047,12 +1070,8 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::C
                     };
                     let enabled=value.is_some() && note.is_empty() && view.review.is_none() && view.pending.is_none();
                     if note.is_empty() && view.review.is_some() { note=t!("Finish the email preference review first."); }
-                    if let Some((_,message))=view.notice.filter(|(option,_)|*option==row.option) {
-                        if view.failed.is_some() || matches!(&read, State::Ready(now) if
-                            view.confirmed.as_ref().is_some_and(|confirmed| same_snapshot(confirmed, now, state)))
-                        {
-                            note=message;
-                        }
+                    if let Some(message) = view.notice_text(row.option, &read, state) {
+                        note = message;
                     }
                     let history = (!matches!(&read, State::Ready(_))).then(|| {
                         view.last_confirmed.as_ref()?.value(stamp, std::time::Instant::now(), index)
@@ -1227,7 +1246,7 @@ mod tests {
         drop(tx);
         new.poll(&client::State::default());
         assert!(new.pending.is_none()&&new.failed==Some(Error::WriteUnconfirmed)&&new.confirmed.is_none());
-        assert_eq!(new.notice,Some((EmailOption::AllMarketing,error_text(Error::WriteUnconfirmed))));
+        assert_eq!(new.notice_text(EmailOption::AllMarketing, &new.read(&client::State::default()), &client::State::default()), Some(error_text(Error::WriteUnconfirmed)));
     }
 
     #[test]
@@ -1293,6 +1312,54 @@ mod tests {
         assert_eq!(value(s, until), reason);
         assert_eq!(value(Stamp { scope: Scope { visit: 12, ..s.scope }, ..s }, now), reason);
         assert_eq!(value(Stamp { scope: Scope { owner: 8, ..s.scope }, ..s }, now), reason);
+    }
+
+    #[test]
+    fn m42h_email_receipt_retranslates_and_cannot_cross_retry_or_reopen() {
+        let s = stamp();
+        let state = client::State::default();
+        let row = OPTIONS[2];
+        let (tx, rx) = oneshot::channel();
+        let mut view = View { seen: s, watch: None, review: None,
+            pending: Some(Pending { row, target: true, receiver: rx }), notice: None,
+            recovery_row: None, failed: None, confirmed: None, last_confirmed: None };
+        let error = Error::WriteUnconfirmed;
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert!(tx.send(Err(error)).is_ok());
+            view.poll(&state);
+            assert_eq!(view.notice_text(row.option, &view.read(&state), &state),
+                Some("Steam has not confirmed this email preference change."));
+        });
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            assert_eq!(view.notice_text(row.option, &view.read(&state), &state),
+                Some(error_text(error)));
+            assert_ne!(error_text(error), "Steam has not confirmed this email preference change.");
+            assert_eq!(view.notice_text(OPTIONS[1].option, &view.read(&state), &state), None);
+            assert_eq!(view.notice_text(row.option, &State::Loading, &state), None);
+            assert_eq!(view.notice_text(row.option, &State::Unavailable(Error::NotCurrent), &state), None);
+        });
+
+        let mut reads = 0;
+        assert!(view.retryable(&state));
+        assert_eq!(view.restart_read(|| { reads += 1; None }).map(|row| row.option), Some(row.option));
+        assert_eq!(reads, 1);
+        assert!(view.failed.is_none());
+        assert_eq!(view.notice_text(row.option, &view.read(&state), &state), None);
+
+        // Leaving drops the pending receiver, so a late old attempt cannot
+        // update a reopened watch or attach to a newly painted confirmation.
+        let (old_tx, old_rx) = oneshot::channel();
+        view.pending = Some(Pending { row, target: true, receiver: old_rx });
+        let ctx = egui::Context::default();
+        let key = handle_key(&ctx);
+        ctx.data_mut(|data| data.insert_temp(key, Arc::new(Mutex::new(Some(view)))));
+        retire(&ctx);
+        assert!(old_tx.send(Err(Error::ReadbackMismatch)).is_err());
+        let fresh = Stamp { scope: Scope { visit: s.scope.visit + 1, ..s.scope }, ..s };
+        let old_confirm = Face::Confirm { option: row.option, target: true, opened: s.frame };
+        let next_confirm = Face::Confirm { option: row.option, target: true, opened: s.frame + 2 };
+        assert_ne!(pointer_face(s, CONFIRM, old_confirm), pointer_face(fresh, CONFIRM, next_confirm));
+        assert!(current_handle(&ctx).is_none());
     }
 
     #[test]
