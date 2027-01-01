@@ -6463,6 +6463,8 @@ impl QuickAccess {
 
     fn leave_current_section(&mut self) {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        self.qam_radio.retire_airplane();
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         { self.adaptive_row_paint = QamAdaptiveRowPaint::default(); }
         // This is a local route change, unlike the first owner observation
         // or a transient focus reset during a native reopening. Those retire
@@ -10383,6 +10385,10 @@ fn show_with_geometry(
         && !bp.pin_modal_open() && !bp.is_lock_screen_active()
         && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
         && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none() && bp.game_gear_menu.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !modal_clear || !focused || !bp.active || !steam_skin {
+        drawer.qam_radio.retire_airplane();
+    }
     let stop_key = playing.filter(|id| *id != 0 && logged_in && !f.app.demo
         && f.app.state.playing_revision != 0 && f.app.state.launching.is_none())
         .map(|app| StopKey { account: f.app.state.steam_id, login, app, revision: f.app.state.playing_revision,
@@ -16219,7 +16225,7 @@ fn observed_mic_mute(source: Option<&str>, muted: Option<bool>) -> Option<(&str,
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum QamRadioKind { Wifi, Bluetooth }
+enum QamRadioKind { Wifi, Bluetooth, Airplane }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 const QAM_RADIO_WAIT: Duration = Duration::from_secs(10);
@@ -16265,6 +16271,46 @@ impl QamRadioUi {
         }
     }
 
+    fn retire_airplane(&mut self) {
+        if matches!(self.feedback,
+            Some(QamRadioFeedback::Pending { kind: QamRadioKind::Airplane, .. }
+                | QamRadioFeedback::Rejected { kind: QamRadioKind::Airplane, .. }))
+        {
+            self.feedback = None;
+        }
+    }
+
+    fn airplane_display(&self, readback: Option<bool>) -> Option<bool> {
+        // A pending request is not a new checked value. Unknown stays unknown.
+        readback.map(|checked| match self.feedback {
+            Some(QamRadioFeedback::Pending { kind: QamRadioKind::Airplane, target, .. }) => !target,
+            _ => checked,
+        })
+    }
+
+    fn airplane_rejection(&self, now: Instant) -> Option<super::system::RadioError> {
+        match self.feedback {
+            Some(QamRadioFeedback::Rejected { kind: QamRadioKind::Airplane, reason, until })
+                if now < until => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn observe_airplane_readback(
+        &mut self,
+        now: Instant,
+        readback: Option<bool>,
+        receipt: impl FnOnce(u64) -> Option<Result<Option<bool>, super::system::RadioError>>,
+    ) {
+        use super::system::RadioError;
+        let airplane = self.pending() == Some(QamRadioKind::Airplane);
+        self.observe(now, |id| match receipt(id) {
+            Some(Ok(Some(observed))) if airplane && readback != Some(observed) =>
+                Some(Err(RadioError::Unconfirmed)),
+            result => result,
+        });
+    }
+
     fn observe(
         &mut self,
         now: Instant,
@@ -16301,7 +16347,15 @@ impl QamRadioUi {
         use super::system::RadioError;
         match self.feedback {
             Some(QamRadioFeedback::Rejected { kind, reason, until }) if now < until => {
-                let name = match kind { QamRadioKind::Wifi => t!("Wi-Fi"), QamRadioKind::Bluetooth => t!("Bluetooth") };
+                let name = match kind {
+                    QamRadioKind::Wifi => t!("Wi-Fi"),
+                    QamRadioKind::Bluetooth => t!("Bluetooth"),
+                    // The Airplane row renders its own rejection.
+                    QamRadioKind::Airplane => {
+                        rows.ui.ctx().request_repaint_after(until.saturating_duration_since(now));
+                        return;
+                    }
+                };
                 let reason = match reason {
                     RadioError::SshSessionActive => t!("Wi-Fi changes blocked while SSH is active"),
                     RadioError::Unavailable => t!("Unavailable"),
@@ -16343,6 +16397,44 @@ fn w52_qam_radio_feedback_waits_for_exact_receipt_and_keeps_rejection_separate()
         Some(Ok(Some(false)))
     });
     assert!(ui.feedback.is_none());
+
+    ui.submitted(QamRadioKind::Airplane, true, Ok(8), now);
+    assert_eq!(ui.airplane_display(Some(true)), Some(false));
+    ui.observe_airplane_readback(now, Some(true), |id| {
+        assert_eq!(id, 8);
+        None // a new radio snapshot without this request's terminal result
+    });
+    assert_eq!(ui.airplane_display(Some(true)), Some(false));
+    assert_eq!(ui.airplane_display(None), None);
+    ui.observe_airplane_readback(now, Some(true), |id| {
+        assert_eq!(id, 8);
+        Some(Ok(Some(true)))
+    });
+    assert_eq!(ui.airplane_display(Some(true)), Some(true));
+    assert_eq!(ui.airplane_rejection(now), None);
+
+    ui.submitted(QamRadioKind::Airplane, false, Ok(9), now);
+    ui.observe_airplane_readback(now, None, |_| Some(Ok(Some(false))));
+    assert_eq!(ui.airplane_display(None), None);
+    assert_eq!(ui.airplane_rejection(now), Some(RadioError::Unconfirmed));
+    assert_eq!(ui.airplane_rejection(now + QAM_RADIO_NOTICE), None);
+    ui.submitted(QamRadioKind::Airplane, false, Ok(10), now);
+    ui.observe_airplane_readback(now, Some(true), |_| Some(Ok(Some(true))));
+    assert_eq!(ui.airplane_rejection(now), Some(RadioError::Unconfirmed));
+
+    ui.submitted(QamRadioKind::Airplane, true, Err(RadioError::SshSessionActive), now);
+    assert_eq!(ui.airplane_rejection(now), Some(RadioError::SshSessionActive));
+    assert_eq!(ui.airplane_display(Some(false)), Some(false));
+    ui.submitted(QamRadioKind::Airplane, true, Ok(11), now);
+    ui.observe_airplane_readback(now + QAM_RADIO_WAIT, Some(true), |_| panic!("expired token"));
+    assert_eq!(ui.airplane_rejection(now + QAM_RADIO_WAIT), Some(RadioError::Unconfirmed));
+    ui.submitted(QamRadioKind::Airplane, false, Ok(12), now);
+    ui.retire_airplane(); // native tab departure, lock, or lost QAM focus
+    ui.observe_airplane_readback(now, Some(false), |_| panic!("retired token"));
+    assert_eq!(ui.airplane_rejection(now), None);
+    ui.submitted(QamRadioKind::Wifi, false, Ok(13), now);
+    ui.retire_airplane();
+    assert_eq!(ui.pending(), Some(QamRadioKind::Wifi));
 }
 
 #[cfg(test)]
@@ -17400,10 +17492,12 @@ fn steam_quick_settings_rows(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let radio_now = Instant::now();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let airplane_readback = if !f.app.demo { sys.controls.qam_airplane_readback(radio_now) } else { None };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let radio_pending = {
         qam_radio.set_scope((f.app.state.steam_id, login, current_wake_epoch()));
         if rows.active && !ctx.will_discard() {
-            qam_radio.observe(radio_now, |id| sys.controls.qam_radio_result(id));
+            qam_radio.observe_airplane_readback(radio_now, airplane_readback, |id| sys.controls.qam_radio_result(id));
         }
         qam_radio.pending()
     };
@@ -17420,9 +17514,7 @@ fn steam_quick_settings_rows(
         can_set_volume,
         can_set_mic,
     ) = (
-        if !f.app.demo && !sys.controls.unavailable && !sys.controls.loading {
-            sys.airplane_mode_is_on()
-        } else { None },
+        qam_radio.airplane_display(airplane_readback),
         match sys.controls.radios.wifi {
             super::system::RadioState::On | super::system::RadioState::Off
                 if !f.app.demo && !sys.controls.unavailable && !sys.controls.loading =>
@@ -17522,8 +17614,12 @@ fn steam_quick_settings_rows(
         } else { busy };
         let restricted = f.app.demo || f.app.exiting || c.unavailable;
         (
-            denied(airplane_mode.is_none() || !matches!(c.radios.airplane_mode, RadioState::On | RadioState::Off),
-                busy, airplane_mode == Some(false) && c.radios.ssh_active),
+            qam_radio.airplane_rejection(radio_now).map(|reason| match reason {
+                super::system::RadioError::SshSessionActive => t!("Wi-Fi changes blocked while SSH is active"),
+                super::system::RadioError::Unavailable => t!("Unavailable"),
+                _ => t!("Wireless change not confirmed."),
+            }).or_else(|| denied(airplane_readback.is_none(), busy,
+                airplane_mode == Some(false) && c.radios.ssh_active)),
             denied(false, wifi_wait, wifi_enabled == Some(true) && c.radios.ssh_active)
                 .or_else(|| wifi_radio.disabled_reason())
                 .or_else(|| denied(c.wifi_toggle_target().is_none() || wifi_radio.target().is_none(), None, false)),
@@ -17953,10 +18049,10 @@ fn steam_quick_settings_rows(
                     && !controls.loading
                     && accepts_quick_writes
                     && availability.airplane_disabled.is_none()
-                    && bp.sys_status.airplane_mode_is_on() == Some(!desired)
+                    && controls.qam_airplane_readback(Instant::now()) == Some(!desired)
                 {
-                    play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
-                    bp.system.set_airplane_mode(desired, &ctx);
+                    let result = bp.system.set_qam_airplane(desired, &ctx);
+                    qam_radio.submitted(QamRadioKind::Airplane, desired, result, Instant::now());
                     ctx.request_repaint();
                 }
             }
