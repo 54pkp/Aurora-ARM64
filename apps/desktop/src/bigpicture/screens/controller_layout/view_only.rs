@@ -121,6 +121,9 @@ pub(super) struct ViewSelection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DocumentBinding {
+    // Only a raw, authored VDF input can attest a physical trackpad gesture.
+    // Mode, action and unknown rows may still carry useful display text.
+    pad_icon: Option<ConfiguratorIcon>,
     // Parsed machine provenance, not a localized/truncated label or row index.
     focus_key: Option<Id>,
     source: String,
@@ -250,6 +253,17 @@ impl DocumentView {
             for (id, _) in sources.into_iter().flat_map(|o| o.iter()) {
                 *source_counts.entry(id).or_insert(0usize) += 1;
             }
+            // Distinct group ids can both claim the same physical pad. Neither
+            // is evidence for its active mode or buttons. Inactive refs do not conflict.
+            let mut pad_sources = std::collections::HashMap::new();
+            for (_, raw) in sources.into_iter().flat_map(|o| o.iter()) {
+                let mut words = raw.as_str().unwrap_or_default().split_whitespace();
+                if let Some(pad @ ("left_trackpad" | "right_trackpad")) = words.next()
+                    && words.next() == Some("active")
+                {
+                    *pad_sources.entry(pad).or_insert(0usize) += 1;
+                }
+            }
             let mut mapping_uncertain = source_maps > 1 || source_counts.values().any(|&count| count > 1);
             for (id, raw) in sources.into_iter().flat_map(|o| o.iter()) {
                 let mut words = raw.as_str().unwrap_or_default().split_whitespace();
@@ -257,14 +271,15 @@ impl DocumentView {
                 if words.next() != Some("active") { continue; }
                 // A duplicate definition/reference cannot attest where this
                 // command belongs. Do not project either candidate.
-                if source_counts.get(id) != Some(&1) || duplicate_ids.contains(id) || words.next().is_some() {
+                if source_counts.get(id) != Some(&1) || duplicate_ids.contains(id) || words.next().is_some()
+                    || pad_sources.get(source).is_some_and(|&count| count > 1) {
                     mapping_uncertain = true;
                     continue;
                 }
                 let Some(group) = definitions.get(id) else { mapping_uncertain = true; continue; };
                 if let Some(actions) = group.obj("gameactions") {
                     for (set, action) in actions.iter().filter_map(|(set, v)| Some((set, v.as_str()?))) {
-                        bindings.push(DocumentBinding { focus_key: Some(Id::new(("action", id, source, set, action))),
+                        bindings.push(DocumentBinding { pad_icon: None, focus_key: Some(Id::new(("action", id, source, set, action))),
                             source: binding_caption(source),
                             input: binding_caption(group.str("mode").unwrap_or_default()),
                             label: format!("{} · {}", binding_caption(set), binding_caption(action)),
@@ -272,9 +287,14 @@ impl DocumentView {
                     }
                 } else if let Some(mode) = group.str("mode").filter(|mode| !mode.trim().is_empty()) {
                     if matches!(source, "left_joystick" | "right_joystick" | "gyro" | "left_trackpad" | "right_trackpad") {
-                        bindings.push(DocumentBinding { focus_key: Some(Id::new(("mode", id, source, mode))),
+                        bindings.push(DocumentBinding { pad_icon: None, focus_key: Some(Id::new(("mode", id, source, mode))),
                             source: binding_caption(source), input: String::new(),
-                            label: binding_caption(mode), control: Control::from_steam(source, "") });
+                            label: match (source, mode) {
+                                ("left_trackpad" | "right_trackpad", "relative_mouse") => format!("{} · {mode}", t!("As Mouse")),
+                                ("left_trackpad" | "right_trackpad", "absolute_mouse") => format!("{} · {mode}", t!("Mouse")),
+                                ("left_trackpad" | "right_trackpad", "scrollwheel") => format!("{} · {mode}", t!("Scroll wheel")),
+                                _ => binding_caption(mode),
+                            }, control: Control::from_steam(source, "") });
                     }
                 }
                 for (input, value) in group.obj("inputs").into_iter().flat_map(|o| o.iter()) {
@@ -299,7 +319,7 @@ impl DocumentView {
                         let label = if let Some(kind) = activator_caption(kind, multiple) {
                             format!("{kind} · {chord}")
                         } else { chord };
-                        bindings.push(DocumentBinding { focus_key: Some(key),
+                        bindings.push(DocumentBinding { pad_icon: trackpad_input_icon(source, input), focus_key: Some(key),
                             source: binding_caption(source), input: binding_caption(input),
                             label, control: Control::from_steam(source, input) });
                     }
@@ -323,7 +343,7 @@ impl DocumentView {
         // each native preset. Keep separate so set changes never mix inputs.
         let overrides: Vec<_> = doc.overrides().map(|(control, output)| {
             let (source, input) = control.steam();
-            DocumentBinding { focus_key: Some(Id::new(("override", source, input, output.display_label()))),
+            DocumentBinding { pad_icon: None, focus_key: Some(Id::new(("override", source, input, output.display_label()))),
                 source: source.into(), input: input.into(), label: output.display_label(), control: Some(control) }
         }).collect();
         if !overrides.is_empty() {
@@ -760,6 +780,7 @@ impl ViewLayoutSnapshot {
             if let Some(label) = label.as_deref().filter(|label| !label.trim().is_empty())
                 .or_else(||view.unsupported[index].then(||t!("Unsupported"))) {
                 merged.bindings.push(DocumentBinding {
+                    pad_icon: None,
                     focus_key: Some(Id::new(("saved-rear", view.device_key.as_deref(),
                         control.name(), label, view.unsupported[index]))),
                     source: control.name().into(), input: String::new(),
@@ -872,6 +893,20 @@ pub(super) enum ViewLayoutIntent {
     SelectGroup(usize, bool),
 }
 
+fn trackpad_input_icon(source: &str, input: &str) -> Option<ConfiguratorIcon> {
+    use ConfiguratorIcon as I;
+    let left = match source {
+        "left_trackpad" => true, "right_trackpad" => false, _ => return None,
+    };
+    Some(match input {
+        "click" => if left { I::TrackpadClickLeft } else { I::TrackpadClickRight },
+        "touch" => if left { I::TrackpadTouchLeft } else { I::TrackpadTouchRight },
+        "dpad_north" => I::TrackpadUp(left), "dpad_south" => I::TrackpadDown(left),
+        "dpad_west" => I::TrackpadLeft(left), "dpad_east" => I::TrackpadRight(left),
+        _ => return None,
+    })
+}
+
 fn diagram_icon(binding: &DocumentBinding, device: SummaryDeviceKind) -> Option<(usize, ConfiguratorIcon)> {
     use ConfiguratorIcon as I;
     use SteamGlyph as G;
@@ -897,20 +932,8 @@ fn diagram_icon(binding: &DocumentBinding, device: SummaryDeviceKind) -> Option<
         Some(B) => (5, I::Glyph(G::FaceBack)),
         Some(X) => (5, I::Glyph(G::FaceX)),
         Some(Y) => (5, I::Glyph(G::FaceY)),
-        None if device == SummaryDeviceKind::SteamDeck
-            && matches!(binding.source.as_str(), "left_trackpad" | "right_trackpad") => {
-            let left = binding.source == "left_trackpad";
-            let icon = match binding.input.as_str() {
-                "click" => if left { I::TrackpadClickLeft } else { I::TrackpadClickRight },
-                "touch" => if left { I::TrackpadTouchLeft } else { I::TrackpadTouchRight },
-                "dpad_north" => I::TrackpadUp(left),
-                "dpad_south" => I::TrackpadDown(left),
-                "dpad_west" => I::TrackpadLeft(left),
-                "dpad_east" => I::TrackpadRight(left),
-                _ => return None,
-            };
-            (usize::from(!left), icon)
-        }
+        None if device == SummaryDeviceKind::SteamDeck =>
+            (usize::from(binding.source == "right_trackpad"), binding.pad_icon?),
         _ => return None,
     };
     Some(side)
@@ -933,6 +956,7 @@ fn document_callouts(group: &DocumentGroup, device: SummaryDeviceKind) -> [Vec<(
 
 #[derive(Clone, Copy)]
 enum DeckKey {
+    Trackpad(ConfiguratorIcon),
     Cap(&'static str),
     Glyph(SteamGlyph),
     Direction(i8, i8),
@@ -1046,14 +1070,13 @@ fn trackpad_rows(group: Option<&DocumentGroup>, left: bool) -> Vec<DeckLine> {
     let mut rows = vec![DeckLine { key: None, text: if left { t!("Left Trackpad") } else { t!("Right Trackpad") }.into(), heading: true,
         focusable: group.is_some() }];
     let source = if left { "left_trackpad" } else { "right_trackpad" };
-    let key = DeckKey::Cap(if left { "L" } else { "R" });
     for binding in group.into_iter().flat_map(|g| &g.bindings).filter(|b| b.source == source) {
-        rows.push(DeckLine { key: Some(key), heading: false,
+        rows.push(DeckLine { key: binding.pad_icon.map(DeckKey::Trackpad), heading: false,
             focusable: !binding.label.trim().is_empty(),
             text: if binding.input.is_empty() { binding.label.clone() } else { format!("{} · {}", binding.input, binding.label) } });
     }
     if rows.len() == 1 {
-        rows.push(DeckLine { key: Some(key), text: empty_callout(group).into(), heading: false, focusable: false });
+        rows.push(DeckLine { key: None, text: empty_callout(group).into(), heading: false, focusable: false });
     }
     rows
 }
@@ -1061,6 +1084,7 @@ fn trackpad_rows(group: Option<&DocumentGroup>, left: bool) -> Vec<DeckLine> {
 fn deck_key(p: &egui::Painter, rect: Rect, key: DeckKey, s: f32) {
     if !rect.is_positive() || !rect.is_finite() { return; }
     match key {
+        DeckKey::Trackpad(icon) => cfg_paint::paint_read_only_deck_icon(p, rect, icon, s),
         DeckKey::Glyph(glyph) => glyphs::paint_glyph(p, rect, glyph, paint::GlyphFamily::SteamDeck, GlyphStyle::FooterLight, s),
         DeckKey::Cap(label) => {
             p.rect_filled(rect, paint::radius((2.0 * s).max(1.0)), SpPalette::HIGH_EMPHASIS);
@@ -1117,7 +1141,9 @@ fn paint_deck_lines(ui: &Ui, p: &egui::Painter, x: f32, top: f32, width: f32, s:
     let cap = (24.0 * s).min(width * 0.26).max(1.0);
     let font_size = (16.0 * s).max(1.0);
     for (index, row) in rows.iter().enumerate() {
-        let budget = if row.key.is_some() || (align_right && row.heading) {
+        // Keep the side column's measured gutter even for a text-only
+        // mode. A reserved column isn't evidence that a key was pressed.
+        let budget = if row.key.is_some() || (lane < 2 && !row.heading) || (align_right && row.heading) {
             cap + gap
         } else {
             0.0
@@ -1273,6 +1299,7 @@ fn local_button_control(key: &str) -> Option<Control> {
 fn local_button_group(rows: &[(&'static str, String)]) -> DocumentGroup {
     DocumentGroup {title: String::new(), is_layer: None, mapping_uncertain: true,
         bindings: rows.iter().map(|(key, token)| DocumentBinding {
+            pad_icon: None,
             focus_key: None,
             source: (*key).to_owned(), input: (*key).to_owned(), label: format!("SDL {token}"),
             control: local_button_control(key),
@@ -2213,6 +2240,7 @@ mod tests {
             mapping_uncertain: false,
             bindings: vec![
                 DocumentBinding {
+                    pad_icon: None,
                     focus_key: None,
                     source: "switch".into(),
                     input: "left_bumper".into(),
@@ -2220,6 +2248,7 @@ mod tests {
                     control: Some(Control::LB),
                 },
                 DocumentBinding {
+                    pad_icon: Some(ConfiguratorIcon::TrackpadTouchRight),
                     focus_key: None,
                     source: "right_trackpad".into(),
                     input: "touch".into(),
@@ -2253,6 +2282,7 @@ mod tests {
             is_layer: Some(false),
             mapping_uncertain: false,
             bindings: (0..7).map(|index| DocumentBinding {
+                pad_icon: None,
                 focus_key: None,
                 source: "button_diamond".into(),
                 input: "button_a".into(),
@@ -2761,9 +2791,9 @@ mod tests {
             ui::install_fonts(&ctx);
             let narrow=Rect::from_min_size(pos2(0.0,0.0),vec2(360.0,8000.0));
             let group=DocumentGroup {title:"Actual group".into(),is_layer:Some(false),mapping_uncertain: false,bindings:vec![
-                DocumentBinding {focus_key: None,source:"button_diamond".into(),input:"button_a".into(),
+                DocumentBinding {pad_icon: None,focus_key: None,source:"button_diamond".into(),input:"button_a".into(),
                     control:Some(Control::A),label:format!("{} END-OF-REAL-BINDING", "long command ".repeat(80))},
-                DocumentBinding {focus_key: None,source:"left_trackpad".into(),input:"touch".into(),control:None,label:"Genuine pad".into()}
+                DocumentBinding {pad_icon: Some(ConfiguratorIcon::TrackpadTouchLeft),focus_key: None,source:"left_trackpad".into(),input:"touch".into(),control:None,label:"Genuine pad".into()}
             ]};
             let mut end=0.0;
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(narrow),..Default::default()},|ui| {
@@ -3127,6 +3157,7 @@ mod tests {
                 (Control::RightStickUp, "right_stick_up", "W52-neighbour-stick"),
                 (Control::Gyro, "gyro", "W52-neighbour-gyro"),
             ].into_iter().map(|(control, input, label)| DocumentBinding {
+                pad_icon: None,
                 focus_key: None,
                 source: "button_diamond".into(),
                 input: input.into(),
@@ -3748,6 +3779,7 @@ Details"}else{"Ready"};
             is_layer: None,
             mapping_uncertain: false,
             bindings: vec![DocumentBinding {
+                pad_icon: None,
                 focus_key: None,
                 source: "left_trackpad".into(),
                 input: String::new(),
@@ -3817,12 +3849,181 @@ Details"}else{"Ready"};
     }
 
     #[test]
+    fn w53_deck_view_trackpad_mode_click_touch_direction_galley() {
+        // Same output via a physical direction and an unclassified wheel input:
+        // the command itself never attests what the user's finger did.
+        let wheel = "mouse_button WHEEL_UP";
+        assert!(matches!(Output::parse(wheel), Some(Output::Wheel(1))));
+        let long = format!("game_action one {}_END", "é測試".repeat(14));
+        let left = [
+            ("click", "game_action one L_CLICK", "click"),
+            ("touch", "game_action one L_TOUCH", "touch"),
+            ("dpad_north", wheel, "north"),
+            ("dpad_west", "game_action one L_WEST", "west"),
+            ("scroll_up", wheel, "note"),
+            ("vendor_unknown", long.as_str(), "note"),
+        ];
+        let right = [
+            ("click", "game_action one R_CLICK", "click"),
+            ("touch", "game_action one R_TOUCH", "touch"),
+            ("dpad_south", wheel, "south"),
+            ("dpad_east", "game_action one R_EAST", "east"),
+        ];
+        let inputs = |spec: &[(&str, &str, &str)]| spec.iter().map(|(name, command, _)|
+            format!(r#""{name}" {{ "activators" {{ "press" {{ "bindings" {{ "binding" "{command}" }} }} }} }}"#)
+        ).collect::<Vec<_>>().join("\n");
+        let raw = format!(r#""controller_mappings" {{
+            "controller_type" "controller_neptune"
+            "group" {{ "id" "1" "mode" "scrollwheel" "inputs" {{ {} }} }}
+            "group" {{ "id" "2" "mode" "relative_mouse" "inputs" {{ {} }} }}
+            "preset" {{ "id" "0" "name" "one" "group_source_bindings" {{
+                 "1" "left_trackpad active" "2" "right_trackpad active" }} }}
+        }}"#, inputs(&left), inputs(&right));
+        let doc = LayoutDocument::parse(&raw).expect("valid authored mapping");
+        let before = doc.write();
+        let scope = visit();
+        let selection = ViewSelection::default();
+        let saved = BindingChoice::Auto;
+        let frame = |ctx: &egui::Context, focus: &mut Focus, snap: &ViewLayoutSnapshot,
+                     selected, width, scale, top, events, confirm, back| {
+            let mut intent = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width+24.0, 7500.0))),
+                events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, confirm);
+                intent = draw_selected(ui, focus, 12.0, top, width, scale, scope, snap, &saved,
+                    selected, back, true).1;
+            });
+            finish_frame(ctx, &mut out);
+            (out, intent)
+        };
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || {
+                let project = |doc| ViewLayoutSnapshot::from_resolved_snapshot(
+                    scope, "Fixture", &saved, doc, None, None, None, lang.code()).unwrap();
+                let snap = project(Some(&doc));
+                let original = snap.clone();
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                for width in [350.0, 1700.0] {
+                    for scale in [1.0, 1.42, 1.5] {
+                        let mut focus = Focus::default();
+                        let (out, intent) = frame(&ctx, &mut focus, &snap, selection, width, scale,
+                            -55.0, vec![], false, false);
+                        assert_eq!(intent, None);
+                        for (lane, side, mode, actions) in [
+                            (0, "L", format!("{} · scrollwheel", t!("Scroll wheel")), left.as_slice()),
+                            (1, "R", format!("{} · relative_mouse", t!("As Mouse")), right.as_slice()),
+                        ] {
+                            let notes = std::iter::once((mode, "note")).chain(actions.iter().map(
+                                |&(input, cmd, mark)| (format!("{input} · {}", binding_label(cmd)), mark)));
+                            let mut last_bottom = 0.0;
+                            for (index, (caption, mark)) in notes.enumerate() {
+                                let (clip, area) = out.shapes.iter().find_map(|c| match &c.shape {
+                                    egui::Shape::Text(t) if t.galley.text() == caption && !t.galley.elided =>
+                                        Some((c.clip_rect, t.galley.rect.translate(t.pos.to_vec2()))),
+                                    _ => None,
+                                }).unwrap_or_else(|| panic!("missing complete callout: {caption}"));
+                                assert!(clip.expand(1.0).contains_rect(area), "{caption} {clip:?} {area:?}");
+                                assert!(last_bottom <= clip.top() + 0.01);
+                                last_bottom = clip.bottom();
+                                let row = DiagramFocus::id(scope, selection, lane, 6 + index, &caption);
+                                assert!(focus.exists(row), "measured callout must be read-only focusable");
+                                let mut badge = None;
+                                let mut outlined = false;
+                                let mut triangle = None;
+                                for c in out.shapes.iter().filter(|c| c.clip_rect == clip) {
+                                    match &c.shape {
+                                        egui::Shape::Text(t) if matches!(t.galley.text(), "L" | "R") => {
+                                            assert_eq!(t.galley.text(), side);
+                                            let r = t.galley.rect.translate(t.pos.to_vec2());
+                                            assert!(!r.intersects(area), "glyph crosses its own caption");
+                                            badge = Some(r);
+                                        }
+                                        egui::Shape::Rect(r) if r.stroke.width > 0.0 => outlined = true,
+                                        egui::Shape::Path(p) if p.closed && p.points.len() == 3 => {
+                                            triangle = Some([p.points[0], p.points[1], p.points[2]]);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                match mark {
+                                    "note" => assert!(badge.is_none() && !outlined && triangle.is_none(),
+                                        "unattested mode/input invented a physical glyph: {caption}"),
+                                    "touch" => assert!(badge.is_some() && outlined && triangle.is_none(),
+                                        "touch must paint its frame, not a click: {caption}"),
+                                    dir => {
+                                        assert!(badge.is_some() && !outlined);
+                                        let [a,b,c] = triangle.expect("actual input arrow");
+                                        let points_match = match dir {
+                                            "click" => a.y == b.y && c.y > a.y,
+                                            "north" => a.y < b.y && b.y == c.y,
+                                            "south" => b.y > a.y && a.y == c.y,
+                                            "west" => a.x < b.x && b.x == c.x,
+                                            "east" => b.x > a.x && a.x == c.x,
+                                            _ => false,
+                                        };
+                                        assert!(points_match, "{caption}: incorrect painted arrow");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Read and hit the very same scrolled row: never edit or
+                // activate a row that retired between pointer down and up.
+                let (width, scale, top) = (800.0, 1.42, -75.0);
+                let click = format!("click · {}", binding_label(left[0].1));
+                let id = DiagramFocus::id(scope, selection, 0, 7, &click);
+                let mut focus = Focus::default();
+                frame(&ctx, &mut focus, &snap, selection, width, scale, top, vec![], false, false);
+                focus.current = Some(id);
+                let (out, intent) = frame(&ctx, &mut focus, &snap, selection, width, scale, top, vec![], true, false);
+                assert_eq!(intent, None);
+                let r = focus.focused().expect("actual click callout").0;
+                assert!(out.shapes.iter().any(|c| c.clip_rect == r && matches!(&c.shape,
+                    egui::Shape::Text(t) if t.galley.text() == click)));
+                let pos = r.center();
+                let event = |pressed| egui::Event::PointerButton { pos,
+                    button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+                focus.current = Some(scope.back_id());
+                let (_, intent) = frame(&ctx, &mut focus, &snap, selection, width, scale, top,
+                    vec![egui::Event::PointerMoved(pos), event(true)], false, false);
+                assert_eq!(intent, None);
+                assert_eq!(frame(&ctx, &mut focus, &snap, selection, width, scale, top,
+                    vec![event(false)], false, false).1, None);
+                assert_eq!(focus.current, Some(id));
+                let xbox = LayoutDocument::parse(&raw.replace("controller_neptune","controller_xboxone")).unwrap();
+                let duplicate = LayoutDocument::parse(&raw.replace(r#""2" "right_trackpad active""#,
+                    r#""2" "left_trackpad active""#)).unwrap();
+                for (next, sel) in [(project(None), selection), (project(Some(&xbox)), selection),
+                    (project(Some(&duplicate)), selection),
+                    (snap.clone(), ViewSelection { surface: ViewSurface::Desktop, group: 0 })] {
+                    frame(&ctx, &mut focus, &snap, selection, width, scale, top, vec![event(true)], false, false);
+                    let (out, intent) = frame(&ctx, &mut focus, &next, sel, width, scale, top,
+                        vec![event(false)], false, false);
+                    assert_eq!(intent, None);
+                    assert!(!focus.exists(id));
+                    assert!(!out.shapes.iter().any(|c| matches!(&c.shape,
+                        egui::Shape::Text(t) if t.galley.text()==click)));
+                }
+                assert_eq!(frame(&ctx, &mut focus, &snap, selection, width, scale, top,
+                    vec![], false, true).1, Some(ViewLayoutIntent::Back));
+                assert_eq!(snap, original);
+            });
+        }
+        assert_eq!(doc.write(), before);
+    }
+
+    #[test]
     fn w52_left_trackpad_long_binding_wraps_in_real_fixed_wide_and_narrow_lanes() {
         let label = format!("{} END-OF-TRACKPAD-BINDING", "Synthetic trackpad command ".repeat(12));
         let group = DocumentGroup {
             title: "Synthetic layout".into(), is_layer: None,
             mapping_uncertain: false,
             bindings: vec![DocumentBinding {
+                pad_icon: None,
                 focus_key: None,
                 source: "left_trackpad".into(), input: String::new(),
                 control: None, label: label.clone(),
