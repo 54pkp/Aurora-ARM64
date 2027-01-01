@@ -79,13 +79,13 @@
         }
         fn installed_storage_caption(
             disk_state: InstalledDiskState,
-            size_on_disk: u64,
+            size_on_disk: Option<u64>,
             libraries: &[std::path::PathBuf],
             library: &std::path::Path,
         ) -> String {
             let copy_live = disk_state == InstalledDiskState::Ready;
             let disk_reason = disk_state.reason();
-            let size = installed_known_bytes(disk_state, size_on_disk)
+            let size = size_on_disk.and_then(|bytes| installed_known_bytes(disk_state, bytes))
                 .map(ui::bytes)
                 .unwrap_or_else(|| t!("Unknown").to_owned());
             if copy_live {
@@ -272,6 +272,28 @@
                 InstalledScanState::Requested
             } else { InstalledScanState::Unconfirmed }
         }
+        fn installed_inventory_size(bytes: u64, work: InstalledWorkState, scan: InstalledScanState) -> Option<u64> {
+            // The installation may still have a verified location, but its
+            // last manifest byte count is not a completed measurement while
+            // file-changing work or a replacement inventory is outstanding.
+            (scan == InstalledScanState::Idle
+                && !matches!(work, InstalledWorkState::Updating(_) | InstalledWorkState::Moving(_)
+                    | InstalledWorkState::Uninstalling | InstalledWorkState::Restoring(_)))
+                .then_some(bytes)
+        }
+        #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+        fn installed_move_review_current(
+            shown: Id,
+            current: Id,
+            report: &local::storage_breakdown::MovePreflightReport,
+            app: AppId,
+            source: &std::path::Path,
+            targets: &[std::path::PathBuf],
+        ) -> bool {
+            shown == current && report.app_id == app && report.source_library.as_path() == source
+                && report.target_library.as_path() != source
+                && targets.iter().filter(|path| *path == &report.target_library).count() == 1
+        }
         fn queue_installed_scan(ctx: &egui::Context, actions: &mut Vec<extensions::Action>,
             key: Id, scope: Id, revision: u64, now: f64, state: InstalledScanState) -> bool {
             if state == InstalledScanState::Requested || !now.is_finite()
@@ -450,6 +472,8 @@
         }
         #[cfg(test)]
         {
+            static MOVE_SPACE_INVENTORY: std::sync::Once = std::sync::Once::new();
+            MOVE_SPACE_INVENTORY.call_once(w53_m42l_installed_move_space_retains_only_the_current_inventory);
             let scope = Id::new(("installed-verify", 12_u64, 91_u32));
             let first = scope.with((10_u64, InstalledScanState::Idle));
             let pending = scope.with((10_u64, InstalledScanState::Requested));
@@ -1187,6 +1211,61 @@
         }
 
         #[cfg(test)]
+        fn w53_m42l_installed_move_space_retains_only_the_current_inventory() {
+            use std::path::{Path, PathBuf};
+            let source = Path::new("/fixture/E/steam-lib");
+            let dest = Path::new("/fixture/F/second-lib");
+            let other = Path::new("/fixture/G/replacement");
+            let report = local::storage_breakdown::MovePreflightReport {
+                app_id: 17,
+                source_library: source.into(),
+                target_library: dest.into(),
+                game_bytes: 2048,
+                margin_bytes: 1024,
+                required_bytes: 3072,
+                available_bytes: 4096,
+            };
+            let rows = vec![dest.to_owned(), other.to_owned()];
+            let copy = Id::new((17, source, "same verified copy"));
+            let stamp = |rev, scan| {
+                let (key, _) = installed_copy_input_keys(copy, (rev, scan, true), "en", "english");
+                installed_move_input(key, true, "en", "english")
+            };
+            let shown = stamp(21_u64, InstalledScanState::Idle);
+            assert!(installed_move_review_current(shown, shown, &report, 17, source, &rows));
+            assert!(!installed_move_review_current(shown, shown, &report, 19, source, &rows));
+            assert!(!installed_move_review_current(shown, shown, &report, 17, other, &rows));
+            assert!(!installed_move_review_current(shown, shown, &report, 17, source, &[other.into()]));
+            assert!(!installed_move_review_current(shown, shown, &report, 17, source,
+                &[PathBuf::from(dest), PathBuf::from(dest)]));
+            for current in [stamp(22, InstalledScanState::Idle),
+                stamp(21, InstalledScanState::Requested), stamp(21, InstalledScanState::Unconfirmed)] {
+                assert!(!installed_move_review_current(shown, current, &report, 17, source, &rows));
+            }
+            // A fresh review on the same paths after a new scan is allowed.
+            let published = stamp(22, InstalledScanState::Idle);
+            assert!(installed_move_review_current(published, published, &report, 17, source, &rows));
+
+            let libraries = [source.to_owned(), dest.to_owned()];
+            let same_drive = installed_source_caption(&libraries, source).unwrap();
+            for (work, scan) in [
+                (InstalledWorkState::Updating(Some((9, 10))), InstalledScanState::Idle),
+                (InstalledWorkState::Moving(None), InstalledScanState::Idle),
+                (InstalledWorkState::Idle, InstalledScanState::Requested),
+                (InstalledWorkState::Idle, InstalledScanState::Unconfirmed),
+            ] {
+                let pending = installed_inventory_size(2048, work, scan);
+                assert_eq!(pending, None);
+                let expected = t!("{size} on {drive}", size = t!("Unknown"), drive = same_drive.clone());
+                assert_eq!(installed_storage_caption(InstalledDiskState::Ready, pending, &libraries, source), expected);
+            }
+            // Non-file-changing verification does not obscure a known size.
+            assert_eq!(installed_inventory_size(2048, InstalledWorkState::Verifying(None),
+                InstalledScanState::Idle), Some(2048));
+            assert_eq!(installed_known_bytes(InstalledDiskState::Ready, 0), None);
+        }
+
+        #[cfg(test)]
         #[test]
         fn m30n_installed_first_visit_rejects_replaced_volume_before_inventory_publication() {
             use std::path::PathBuf;
@@ -1250,7 +1329,7 @@
                             }
                             let disk_state = installed_disk_state(true, true, incomplete, receipt_state);
                             let copy_live = disk_state == InstalledDiskState::Ready;
-                            let caption = installed_storage_caption(disk_state, size_on_disk, &roots, &card_root);
+                            let caption = installed_storage_caption(disk_state, Some(size_on_disk), &roots, &card_root);
                             let allow_panel = installed_panel_available(base_enabled, copy_live, busy);
                             let move_ready = base_enabled && copy_live && !busy;
                             let verify_ready = base_enabled && copy_live && !busy && verify_vol.is_some();
@@ -1565,9 +1644,23 @@
             // PanelVisit.copy still compares the real LibraryId itself.
             let (copy_key, panel_presentation) = installed_copy_input_keys(copy_identity,
                 (scan_revision, scan_state, mount_paired), locale, &snap.language);
-            let panel_scope_changed = old.as_ref().is_some_and(|v| v.copy != copy
-                || (odin_body && matches!(&v.panel, FilePanel::Move) && v.presentation != panel_presentation)
-                || installed_move_list_changed(v.move_libraries.as_deref(), &move_libraries));
+            // On the legacy path a preflight report is a snapshot, not a
+            // live capacity read. Retire it on inventory publication even
+            // when the destination path list happens to be unchanged.
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let review_presentation = installed_move_input(copy_key, true, locale, &snap.language);
+            let panel_scope_changed = old.as_ref().is_some_and(|v| {
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                if let FilePanel::Review(report) = &v.panel
+                    && !installed_move_review_current(v.presentation, review_presentation,
+                        report, id, &g.library, &move_libraries)
+                {
+                    return true;
+                }
+                v.copy != copy
+                    || (odin_body && matches!(&v.panel, FilePanel::Move) && v.presentation != panel_presentation)
+                    || installed_move_list_changed(v.move_libraries.as_deref(), &move_libraries)
+            });
             if panel_scope_changed {
                 // A same-account relog, changed installation or replacement
                 // drive can preserve widget IDs. Do not transfer focus/input
@@ -1633,7 +1726,7 @@
 
             let storage = installed_storage_caption(
                 disk_state,
-                g.size_on_disk,
+                installed_inventory_size(g.size_on_disk, work_state, scan_state),
                 &f.app.local.libraries,
                 &g.library,
             );
@@ -2617,8 +2710,15 @@
                         });
                         let move_libraries = (!cfg!(all(target_os = "linux", target_arch = "aarch64"))
                             && !matches!(&panel, FilePanel::Manage)).then_some(move_libraries);
+                        let presentation = panel_presentation;
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        let presentation = if matches!(&panel, FilePanel::Review(_)) {
+                            review_presentation
+                        } else {
+                            presentation
+                        };
                         d.insert_temp(panel_key, PanelVisit { copy, panel, frame, move_libraries,
-                            presentation: panel_presentation });
+                            presentation });
                     } else {
                         d.remove::<PanelVisit>(panel_key);
                         d.remove::<InstalledBackReceipt>(back_key);
