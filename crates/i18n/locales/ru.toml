@@ -7931,3 +7931,8 @@
 "Follows the schedule; does not start a download." = "По расписанию. Загрузка не начнётся."
 "Prioritizes eligible updates; does not start a download." = "Доступные обновления в приоритете. Загрузка не начнётся."
 "An update is required before this game can launch. The launch method will be checked again after the update." = "Перед запуском игру нужно обновить. После обновления способ запуска будет проверен ещё раз."
+"Recording was not saved: captured video frames are missing." = "Запись не сохранена: отсутствуют захваченные видеокадры."
+"Recording was not saved: the audio tracks do not match the approved recording." = "Запись не сохранена: звуковые дорожки не соответствуют подтверждённой записи."
+"Replay was not saved: the MP4 duration does not match the decoded video." = "Повтор не сохранён: длительность MP4 не совпадает с длительностью декодированного видео."
+"Not enough storage for the Vulkan shader cache." = "Недостаточно места для кэша шейдеров Vulkan."
+"Vulkan shader inputs or their verification record changed." = "Изменились входные данные шейдеров Vulkan или запись об их проверке."

@@ -7807,3 +7807,8 @@
 "Follows the schedule; does not start a download." = "Suit le calendrier. Aucun téléchargement lancé."
 "Prioritizes eligible updates; does not start a download." = "Priorité aux mises à jour admissibles. Aucun téléchargement lancé."
 "An update is required before this game can launch. The launch method will be checked again after the update." = "Une mise à jour est nécessaire pour lancer ce jeu. Le mode de lancement sera vérifié à nouveau après la mise à jour."
+"Recording was not saved: captured video frames are missing." = "L’enregistrement n’a pas été sauvegardé : il manque des images vidéo capturées."
+"Recording was not saved: the audio tracks do not match the approved recording." = "L’enregistrement n’a pas été sauvegardé : les pistes audio ne correspondent pas à l’enregistrement approuvé."
+"Replay was not saved: the MP4 duration does not match the decoded video." = "Le replay n’a pas été sauvegardé : la durée du MP4 ne correspond pas à celle de la vidéo décodée."
+"Not enough storage for the Vulkan shader cache." = "Espace de stockage insuffisant pour le cache de shaders Vulkan."
+"Vulkan shader inputs or their verification record changed." = "Les données d’entrée des shaders Vulkan ou leur registre de vérification ont changé."
