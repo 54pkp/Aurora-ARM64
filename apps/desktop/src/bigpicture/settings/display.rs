@@ -5984,6 +5984,19 @@ mod w43_image_scale_scope_tests {
         OutputCache { route, at: Some(now), began: Some(now), wake_epoch: 12, outputs, confirmed_modes, ..Default::default() }
     }
 
+    fn fixture_observed_receipt(source: &ModeSnapshot) -> DockReceipt {
+        let row = |mode: OutputMode| serde_json::json!({
+            "width": mode.width, "height": mode.height, "refresh": mode.mhz
+        });
+        let raw = serde_json::json!([{
+            "name": source.connector, "active": true, "power": true,
+            "serial": "synthetic-display-123",
+            "current_mode": source.current.map(row),
+            "modes": source.modes.iter().copied().map(row).collect::<Vec<_>>()
+        }]);
+        DockReceipt::for_source(source).with_observed_output(&raw)
+    }
+
     fn fixture_receipt(plan: &ActiveOutputPlan) -> DockReceipt {
         let mode = OutputMode { width: 3840, height: 2160, mhz: 60000 };
         let source = ModeSnapshot {
@@ -5991,7 +6004,7 @@ mod w43_image_scale_scope_tests {
             modes: vec![mode], automatic: false, ticket: None, phase: ModePhase::Idle,
             remaining_ms: 0, detail: String::new(),
         };
-        let mut receipt = DockReceipt::for_source(&source);
+        let mut receipt = fixture_observed_receipt(&source);
         receipt.requested = Some(plan.clone());
         receipt.detail = format!("{}: confirmed", plan.connector_id);
         receipt
@@ -6161,8 +6174,12 @@ mod w43_image_scale_scope_tests {
                 .map(|(_, _, scale)| scale)
         };
         assert_eq!(read(&cache, &receipt), Some(2.0));
+        let mut early_replacement = cache.clone();
+        early_replacement.outputs[0].id.1[2] = "same-model-new-serial".into();
+        assert_eq!(read(&early_replacement, &receipt), None,
+            "same-generation Settings read must not inherit an old receipt through identical port/timing");
         let mode = OutputMode { width: 3840, height: 2160, mhz: 60_000 };
-        let mut replug = DockReceipt::for_source(&ModeSnapshot {
+        let mut replug = fixture_observed_receipt(&ModeSnapshot {
             generation: 9, connector: "DP-1".into(), current: Some(mode), modes: vec![mode],
             automatic: false, ticket: None, phase: ModePhase::Idle, remaining_ms: 0, detail: String::new(),
         });
@@ -6206,7 +6223,8 @@ mod w43_image_scale_scope_tests {
             display_ergonomics::live_output::settings_outputs(&drift_raw);
         let drift = dock_profile::classify_observed_scale_drift(&integer_plan, &replug_snap, &drift_raw)
             .expect("valid same-filter drift");
-        let drift_receipt = DockReceipt::for_source(&replug_snap).with_observed_drift(drift.clone());
+        let drift_receipt = DockReceipt::for_source(&replug_snap)
+            .with_observed_output(&drift_raw).with_observed_drift(drift.clone());
         let mut drift_cache = OutputCache {
             route: Some((output_route_key(9, "DP-1", false, Some((3840, 2160, 59_940))), now)),
             at: Some(now),
@@ -6314,7 +6332,8 @@ mod w43_image_scale_scope_tests {
         let raw_drift = make_raw("synthetic-dp1-001", 1.5, Some("nearest"), true);
         let drift = dock_profile::classify_observed_scale_drift(&saved_plan, &snap_replug, &raw_drift)
             .expect("drift must classify cleanly");
-        let drift_receipt = DockReceipt::for_source(&snap_replug).with_observed_drift(drift.clone());
+        let drift_receipt = DockReceipt::for_source(&snap_replug)
+            .with_observed_output(&raw_drift).with_observed_drift(drift.clone());
         let mut frame1_out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let state = image_scale_row_state_from(
                 &saved_plan, Some(cache.clone()), &snap_replug, &drift_receipt, None, false,
@@ -6514,7 +6533,7 @@ mod w43_image_scale_scope_tests {
 
         // After settling to Confirmed (gen 10, 2.00x/nearest), old drift button does ZERO writes.
         let snap_applied = make_snap(10, Some(1));
-        let mut applied_receipt = DockReceipt::for_source(&snap_applied);
+        let mut applied_receipt = DockReceipt::for_source(&snap_applied).with_observed_output(&raw_initial);
         applied_receipt.requested = Some(saved_plan.clone());
         applied_receipt.detail = "DP-1: native scale confirmed and saved (ticket 1)".into();
         let mut applied_cache = cache.clone();
@@ -6534,7 +6553,8 @@ mod w43_image_scale_scope_tests {
         let snap_rolled_back = make_snap(11, Some(2));
         let rb_drift = dock_profile::classify_observed_scale_drift(&saved_plan, &snap_rolled_back, &raw_drift)
             .expect("rollback to 1.50x/nearest re-establishes exact drift witness");
-        let rb_receipt = DockReceipt::for_source(&snap_rolled_back).with_observed_drift(rb_drift.clone());
+        let rb_receipt = DockReceipt::for_source(&snap_rolled_back)
+            .with_observed_output(&raw_drift).with_observed_drift(rb_drift.clone());
         let mut rb_cache = applied_cache.clone();
         rb_cache.observe_route(&snap_rolled_back, replug_at, wake, None);
         (rb_cache.outputs, rb_cache.confirmed_modes) = settings_outputs(&raw_drift);
@@ -6553,7 +6573,8 @@ mod w43_image_scale_scope_tests {
         let snap_swapped = make_snap(10, None);
         let raw_swapped = make_raw("synthetic-dp1-002", 1.5, Some("nearest"), true);
         let swapped_drift = dock_profile::classify_observed_scale_drift(&saved_plan, &snap_swapped, &raw_swapped).unwrap();
-        let swapped_receipt = DockReceipt::for_source(&snap_swapped).with_observed_drift(swapped_drift);
+        let swapped_receipt = DockReceipt::for_source(&snap_swapped)
+            .with_observed_output(&raw_swapped).with_observed_drift(swapped_drift);
         let mut swapped_cache = cache.clone();
         swapped_cache.observe_route(&snap_swapped, replug_at, wake, None);
         (swapped_cache.outputs, swapped_cache.confirmed_modes) = settings_outputs(&raw_swapped);
@@ -9034,8 +9055,8 @@ mod refresh_subtitle_tests {
         old_profile.display_mode = dock_profile::DisplayMode::new(1920, 1080, 60);
         // Real shape of a successful passive probe: the new generation's
         // receipt can contain the *same connector's* persisted A plan.
-        let for_route = |snap: &dock_profile::ModeSnapshot| {
-            let mut r = dock_profile::DockReceipt::for_source(snap);
+        let for_route = |snap: &dock_profile::ModeSnapshot, out: &serde_json::Value| {
+            let mut r = dock_profile::DockReceipt::for_source(snap).with_observed_output(&json!([out]));
             r.requested = Some(old_profile.clone());
             r.detail = "DP-1: 1920x1080@59.940Hz, Integer".to_owned();
             r
@@ -9065,7 +9086,7 @@ mod refresh_subtitle_tests {
         assert!(initial.contains("DP-1") && initial.contains("59.940 Hz"));
         assert!(!initial.contains("115.486 Hz") && !initial.contains("120.000 Hz"));
 
-        let receipt_a = for_route(&guardian);
+        let receipt_a = for_route(&guardian, &old);
         let observed = |cache: &OutputCache, mode: &dock_profile::ModeSnapshot, at, r: &dock_profile::DockReceipt| {
             dock_plan_summary(Some(&old_profile), Some(r), Some((cache, mode)), at, wake, None)
         };
@@ -9088,7 +9109,7 @@ mod refresh_subtitle_tests {
         cache.observe_route(&replaced, replug, wake, None);
         let replacement = draw(&cache, &replaced, replug, None);
         assert!(replacement.contains("59.940 Hz") && !replacement.contains("old-dock-audio"));
-        let receipt_b = for_route(&replaced);
+        let receipt_b = for_route(&replaced, &same_name);
         let (current_b, prefs_b) = observed(&cache, &replaced, replug, &receipt_b);
         assert!(current_b.contains("DP-1") && current_b.contains("59.940 Hz") && current_b.contains("1.00×"));
         assert!(!current_b.contains(dock_scaling_label(dock_profile::ScalingMode::Integer)));

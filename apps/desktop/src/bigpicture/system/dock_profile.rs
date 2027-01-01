@@ -621,9 +621,11 @@ mod managed_mode_adapter {
         settled: Option<(u64, ConfirmedOutputMode)>,
         error: Option<(u64, u64, String)>,
         scale_edits: Vec<ScopedImageScale>,
+        observed_identity: DockOutputIdentity,
     }
     pub(super) static STATE: Mutex<Adapter> = Mutex::new(Adapter {
         active: None, recovery_ready: false, settled: None, error: None, scale_edits: Vec::new(),
+        observed_identity: DockOutputIdentity::new(),
     });
 
     fn finalized(journal: &PendingModeSave, snap: &ModeSnapshot) -> bool {
@@ -705,6 +707,9 @@ mod managed_mode_adapter {
                 Ok(disk) => Ok(disk),
                 Err(err) => { self.recovery_ready = false; Err(err) }
             }
+        }
+        pub(super) fn retain_observed_output(&mut self, receipt: &mut DockReceipt) {
+            self.observed_identity.retain(receipt);
         }
         pub(super) fn take_scale_edit(&mut self, snap: &ModeSnapshot) -> Option<ScopedImageScale> {
             let queued = std::mem::take(&mut self.scale_edits);
@@ -1450,6 +1455,41 @@ fn same_dock_scope(old: &ModeSnapshot, current: &ModeSnapshot) -> bool {
         && (old.remaining_ms > 0) == (current.remaining_ms > 0)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct DockOutputIdentity {
+    generation: u64,
+    identity: Option<super::display_ergonomics::live_output::Identity>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl DockOutputIdentity {
+    const fn new() -> Self {
+        Self { generation: 0, identity: None }
+    }
+
+    fn retain(&mut self, receipt: &mut DockReceipt) {
+        let Some(source) = receipt.source.as_ref().filter(|source| source.generation != 0) else {
+            receipt.output_identity = None;
+            return;
+        };
+        let Some(identity) = receipt.output_identity.as_ref() else { return; };
+        if source.generation < self.generation {
+            receipt.output_identity = None;
+        } else if source.generation == self.generation {
+            if self.identity.as_ref() != Some(identity) {
+                // The guardian is between observations. Do not rebind this
+                // generation to the replacement, or resurrect the first panel
+                // on another asynchronous read. A new generation must prove it.
+                self.identity = None;
+                receipt.output_identity = None;
+            }
+        } else {
+            self.generation = source.generation;
+            self.identity = Some(identity.clone());
+        }
+    }
+}
+
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Default)]
 pub(crate) struct DockReceipt {
@@ -1458,6 +1498,11 @@ pub(crate) struct DockReceipt {
     pub detail: String,
     #[cfg(any(test, target_arch = "aarch64"))]
     source: Option<ModeSnapshot>,
+    // Full powered output identity from the worker's independent exact
+    // Sway read. A connector label and unchanged timing do not prove that a
+    // subsequent Settings sample is still from this physical output.
+    #[cfg(any(test, target_arch = "aarch64"))]
+    output_identity: Option<super::display_ergonomics::live_output::Identity>,
     #[cfg(any(test, target_arch = "aarch64"))]
     owned_scale: Option<(ModeSnapshot,ModeSnapshot)>,
     #[cfg(any(test,target_arch="aarch64"))]
@@ -1473,6 +1518,19 @@ impl DockReceipt {
             source: Some(source.clone()),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn with_observed_output(mut self, outputs: &serde_json::Value) -> Self {
+        use super::display_ergonomics::live_output::parse;
+        self.output_identity = self.source.as_ref().and_then(|source| {
+            exact_active_sway_output(outputs, source)?;
+            parse(outputs).into_iter().find(|output| {
+                output.id.0 == source.connector
+                    && output.id.stable_external()
+                    && output.power == Some(true)
+            }).map(|output| output.id)
+        });
+        self
     }
 
     fn for_current(self, current: &ModeSnapshot) -> Self {
@@ -1503,6 +1561,7 @@ impl DockReceipt {
             (same_managed_mode(source, source)
                 && is_external_connector_name(&source.connector)
                 && output.id.0 == source.connector
+                && self.output_identity.as_ref() == Some(&output.id)
                 && output.power == Some(true)
                 && output.mode == Some((mode.width, mode.height, mode.mhz)))
                 .then_some(source.generation)
@@ -1520,7 +1579,9 @@ impl DockReceipt {
     pub(crate) fn same_image_scope(&self, current: &Self) -> bool {
         #[cfg(any(test, target_arch = "aarch64"))]
         {
-            self.source.as_ref().zip(current.source.as_ref())
+            self.output_identity.as_ref().is_some_and(|id|
+                current.output_identity.as_ref() == Some(id))
+                && self.source.as_ref().zip(current.source.as_ref())
                 .is_some_and(|(old, new)| old.generation != 0
                     && is_external_connector_name(&old.connector)
                     && (same_dock_scope(old, new) || current.owned_scale.as_ref().is_some_and(|(from,to)|
@@ -2149,17 +2210,25 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
     let edit = state.take_scale_edit(&snap);
     let verified = before.as_ref().ok().and_then(|all| exact_active_sway_output(all, &snap));
     let probed = probes.iter().find(|p| p.connector_id == snap.connector && p.connected && p.mode.is_some());
-    if let (Some(output), Some(probe), Some(mode)) = (verified, probed, snap.current.and_then(observed_legacy_mode)) {
+    if let (Ok(outputs), Some(output), Some(probe), Some(mode)) =
+        (&before, verified, probed, snap.current.and_then(observed_legacy_mode))
+    {
         dock.reconcile_hotplug(std::slice::from_ref(probe));
         // An observed mode is presentation state, not a new confirmed choice.
         dock.active_plan.display_mode = mode;
+        receipt = receipt.with_observed_output(outputs);
+        state.retain_observed_output(&mut receipt);
         receipt.detail = snap.detail.clone();
         receipt.native_policy=output["scale"].as_f64().zip(output["scale_filter"].as_str().map(str::to_owned));
         for (_, exact) in snap.modes.iter().copied().filter_map(|m| observed_legacy_mode(m).map(|v| (m, v))) {
             if !receipt.modes.contains(&exact) { receipt.modes.push(exact); }
         }
         receipt.modes.sort_by_key(|m| (m.width, m.height, m.refresh_hz));
-        if !state.blocked(&snap) {
+        if state.blocked(&snap) {
+            receipt.detail = "External mode preview or recovery in progress; old dock writes suspended".into();
+        } else if receipt.output_identity.is_none() {
+            receipt.detail = "External output identity not confirmed; no automatic mode or scale rewrite".into();
+        } else {
             let previous = dock.clone();
             if let Some(edit) = edit {
                 dock.set_active_scaling(edit.scale);
@@ -2172,6 +2241,10 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
                         // Only the guardian's request-owned final acknowledgement
                         // bridges the reviewed source and its new generation.
                         let mut next=DockReceipt::for_source(&post);
+                        // The committed scale turn was independently verified on
+                        // this same powered identity before the guardian applied it.
+                        next.output_identity = receipt.output_identity.clone();
+                        state.retain_observed_output(&mut next);
                         next.modes=std::mem::take(&mut receipt.modes);
                         next.native_policy=Some((applied_scale,filter.to_owned()));
                         next.owned_scale=Some((snap.clone(),post.clone()));
@@ -2225,8 +2298,6 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
             } else {
                 receipt.detail = "External image scale not confirmed; no automatic mode or scale rewrite".into();
             }
-        } else {
-            receipt.detail = "External mode preview or recovery in progress; old dock writes suspended".into();
         }
     } else {
         // Read-only hotplug presentation while a safe protocol/identity or
@@ -2239,7 +2310,8 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
     // lineage from an equal final scale, EDID or connector label.
     if receipt.owned_scale.is_none() && (receipt.requested.is_some() || receipt.observed_drift.is_some()) {
         if let Some((from,to))=last.as_ref()
-            .filter(|r|r.requested==receipt.requested && r.observed_drift==receipt.observed_drift)
+            .filter(|r|r.output_identity==receipt.output_identity
+                && r.requested==receipt.requested && r.observed_drift==receipt.observed_drift)
             .and_then(|r|r.owned_scale.as_ref()).filter(|(_,to)|
                 receipt.source.as_ref().is_some_and(|s|same_dock_scope(s,to))) {
             receipt.owned_scale=Some((from.clone(),to.clone()));
@@ -2334,6 +2406,96 @@ mod tests {
             automatic, ticket, phase, remaining_ms: 3000, detail: String::new() }
     }
 
+    fn observed_dock_fixture(snap: &ModeSnapshot, serial: &str) -> serde_json::Value {
+        let mode_row = |mode: OutputMode| serde_json::json!({
+            "width":mode.width, "height":mode.height, "refresh":mode.mhz
+        });
+        serde_json::json!([{
+            "name":snap.connector, "make":"Synthetic", "model":"Dock", "serial":serial,
+            "active":true, "power":true, "current_mode":snap.current.map(mode_row),
+            "modes":snap.modes.iter().copied().map(mode_row).collect::<Vec<_>>()
+        }])
+    }
+
+    #[test]
+    fn w53_m43h_dock_receipt_cannot_borrow_replacement_timing_or_roster() {
+        use super::super::display_ergonomics::live_output::parse;
+        let exact = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
+        let mut source = mode_fixture(7, Some(11), exact, ModePhase::Idle, false);
+        source.remaining_ms = 0;
+        let original = observed_dock_fixture(&source, "PANEL-A");
+        let receipt = DockReceipt::for_source(&source).with_observed_output(&original);
+        let read = |receipt: &DockReceipt, raw| receipt.image_output_generation(&parse(raw)[0]);
+        assert_eq!(read(&receipt, &original), Some(7));
+        assert!(receipt.same_image_scope(&receipt));
+
+        let mut reordered = original.clone();
+        reordered[0]["modes"].as_array_mut().unwrap().reverse();
+        let current = DockReceipt::for_source(&source).with_observed_output(&reordered);
+        assert_eq!(read(&current, &reordered), Some(7));
+        assert!(receipt.same_image_scope(&current));
+
+        // Independent Sway can report the replacement before the previous
+        // guardian generation has retired. Matching port and timing aren't enough.
+        let replacement = observed_dock_fixture(&source, "PANEL-B");
+        let replaced = DockReceipt::for_source(&source).with_observed_output(&replacement);
+        assert_eq!(read(&receipt, &replacement), None);
+        assert_eq!(read(&replaced, &original), None);
+        assert!(!receipt.same_image_scope(&replaced));
+
+        let mut other = original.clone();
+        other[0]["name"] = "HDMI-A-1".into();
+        assert_eq!(read(&receipt, &other), None);
+        let mut stale_roster = original.clone();
+        stale_roster[0]["modes"].as_array_mut().unwrap().pop();
+        let mut unpowered = original.clone();
+        unpowered[0]["power"] = false.into();
+        let mut duplicate = original.clone();
+        let mut inactive = original[0].clone();
+        inactive["active"] = false.into();
+        duplicate.as_array_mut().unwrap().push(inactive);
+        for unsafe_observation in [stale_roster, unpowered, duplicate, observed_dock_fixture(&source, "unknown")] {
+            let unbound = DockReceipt::for_source(&source).with_observed_output(&unsafe_observation);
+            assert_eq!(read(&unbound, &original), None);
+            assert!(!receipt.same_image_scope(&unbound));
+        }
+
+        let replug = ModeSnapshot { generation: 8, ..source.clone() };
+        assert_eq!(read(&receipt.clone().for_current(&replug), &original), None);
+        let new = DockReceipt::for_source(&replug).with_observed_output(&original);
+        assert_eq!(read(&new, &original), Some(8));
+        assert!(!receipt.same_image_scope(&new));
+    }
+
+    #[test]
+    fn w53_m43h_dock_poll_waits_for_a_new_generation_after_stable_replacement() {
+        use super::super::display_ergonomics::live_output::parse;
+        let exact = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
+        let mut source = mode_fixture(7, None, exact, ModePhase::Idle, false);
+        source.remaining_ms = 0;
+        let a = observed_dock_fixture(&source, "PANEL-A");
+        let b = observed_dock_fixture(&source, "PANEL-B");
+        let mut neighbor = a[0].clone();
+        neighbor["name"] = "HDMI-A-1".into();
+        let swap_order = serde_json::json!([neighbor, a[0]]);
+        let mut proof = DockOutputIdentity::new();
+        let mut poll = |source: &ModeSnapshot, rows: &serde_json::Value| {
+            let mut receipt = DockReceipt::for_source(source).with_observed_output(rows);
+            proof.retain(&mut receipt);
+            let output = parse(rows).into_iter().find(|o| o.id.0 == source.connector).unwrap();
+            receipt.image_output_generation(&output)
+        };
+        assert_eq!(poll(&source, &a), Some(7));
+        assert_eq!(poll(&source, &swap_order), Some(7));
+        assert_eq!(poll(&source, &b), None, "same generation cannot rebind to a replacement");
+        assert_eq!(poll(&source, &a), None, "late first-output read cannot resurrect the generation");
+        assert_eq!(poll(&source, &b), None);
+        let next = ModeSnapshot { generation: 8, ..source.clone() };
+        assert_eq!(poll(&next, &b), Some(8));
+        assert_eq!(poll(&source, &a), None, "a late prior generation cannot replace the new proof");
+        assert_eq!(poll(&next, &b), Some(8));
+    }
+
     #[test]
     fn w38_dock_status_retires_old_success_and_errors_after_mode_or_connection_change() {
         let exact = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
@@ -2348,10 +2510,11 @@ mod tests {
             }),
             modes: vec![DisplayMode::EXTERNAL_1080P_60],
             detail: "DP-1: confirmed".into(),
-            ..DockReceipt::for_source(&source)
+            ..DockReceipt::for_source(&source).with_observed_output(&observed_dock_fixture(&source, "PANEL-A"))
         };
         assert!(receipt.clone().for_current(&source).requested.is_some());
-        assert!(receipt.same_image_scope(&DockReceipt::for_source(&source)));
+        assert!(receipt.same_image_scope(&DockReceipt::for_source(&source)
+            .with_observed_output(&observed_dock_fixture(&source, "PANEL-A"))));
         assert!(!receipt.same_image_scope(&DockReceipt::default()));
         assert_eq!(receipt.requested.as_ref().unwrap().managed_image_connector(), Some("DP-1"));
         let mut not_docked = receipt.requested.clone().unwrap();
@@ -2376,7 +2539,8 @@ mod tests {
         assert!(same_managed_mode(&source, &source));
         for changed in [lost, replug, mode_change, new_ticket, withdrawn, auto] {
             assert!(!same_managed_mode(&source, &changed));
-            assert!(!receipt.same_image_scope(&DockReceipt::for_source(&changed)));
+            assert!(!receipt.same_image_scope(&DockReceipt::for_source(&changed)
+                .with_observed_output(&observed_dock_fixture(&changed, "PANEL-A"))));
             let status = receipt.clone().for_current(&changed);
             assert!(status.requested.is_none());
             assert!(status.modes.is_empty());
@@ -2578,8 +2742,8 @@ mod tests {
         let mut old=mode_fixture(22,Some(18),mode,ModePhase::Idle,false);
         old.modes=vec![mode];old.remaining_ms=0;
         let post=ModeSnapshot{generation:31,ticket:Some(19),..old.clone()};
-        let original=DockReceipt::for_source(&old);
-        let mut receipt=DockReceipt::for_source(&post);
+        let original=DockReceipt::for_source(&old).with_observed_output(&observed_dock_fixture(&old, "PANEL-A"));
+        let mut receipt=DockReceipt::for_source(&post).with_observed_output(&observed_dock_fixture(&post, "PANEL-A"));
         assert!(!original.same_image_scope(&receipt)); // values alone never carry intent
         receipt.owned_scale=Some((old.clone(),post.clone()));
         assert!(original.same_image_scope(&receipt));
@@ -2607,7 +2771,7 @@ mod tests {
         });
         let read = |row: &serde_json::Value| scoped_image_output(&serde_json::json!([row]), &snap, &id);
         let reviewed = read(&row).expect("known powered external exact mode");
-        let receipt = DockReceipt::for_source(&snap);
+        let receipt = DockReceipt::for_source(&snap).with_observed_output(&serde_json::json!([&row]));
         assert_eq!(receipt.image_output_generation(&reviewed), Some(7));
 
         let mut changed = row.clone();
@@ -2700,7 +2864,8 @@ mod tests {
         assert!(classify_observed_scale_drift(&internal_plan, &replug_snap, &drift_outputs).is_none());
 
         // Drift receipt retires immediately when guardian generation/mode/ticket changes.
-        let drift_receipt = DockReceipt::for_source(&replug_snap).with_observed_drift(drift.clone());
+        let drift_receipt = DockReceipt::for_source(&replug_snap)
+            .with_observed_output(&drift_outputs).with_observed_drift(drift.clone());
         assert_eq!(drift_receipt.observed_scale_drift(), Some(&drift));
         assert!(drift_receipt.requested.is_none());
         assert!(drift_receipt.clone().for_current(&ModeSnapshot { generation: 10, ..replug_snap.clone() })
@@ -2871,7 +3036,7 @@ mod tests {
                 restore_plan:saved.clone()},
         };
         assert!(validate_managed_scale_edit(&saved,&disk,&source,&source,&live(2.0),&rollback).is_ok());
-        let receipt = DockReceipt::for_source(&source).with_observed_drift(drift);
+        let receipt = DockReceipt::for_source(&source).with_observed_output(&live(1.5)).with_observed_drift(drift);
         for next in [&other, &returned] {
             assert!(receipt.clone().for_current(next).observed_scale_drift().is_none());
             assert!(validate_managed_scale_edit(&saved,&disk,&source,next,&live(1.5),&edit).is_err());
