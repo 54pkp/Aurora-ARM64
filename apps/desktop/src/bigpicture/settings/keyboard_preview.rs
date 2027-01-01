@@ -549,39 +549,137 @@ mod tests {
 
     /// Use the real Settings button, capture and modal painter. The host has
     /// an isolated synthetic viewer, no real owner, prefs writer or network.
-    struct PreviewHarness {
+    struct PreviewHarness<'a> {
         ctx: egui::Context,
         textures: crate::test_textures::FrameTextures,
-        bp: Box<BigPicture>,
-        app: Box<crate::app::SteamApp>,
+        bp: &'a mut BigPicture,
+        app: &'a mut crate::app::SteamApp,
         now: f64,
         scale: f32,
         screen: Rect,
-        // Drop last, after the other isolated fixture owners.
-        ui_locale: PreviewUiLocale,
+        // The enclosing root owns the guard until both pinned owners drop.
+        ui_locale: &'a PreviewUiLocale,
     }
 
-    // The production host owns a BigPicture inside SteamApp as well as the
-    // independent Settings target used by this fixture. In unoptimized Windows
-    // tests moving both by value through keyboard_root() -> new() duplicates
-    // those large temporaries on the test stack. Allocate one object at a time
-    // in separate non-inlined constructor frames, retaining the real host.
+    // A Box::new(make()) still materializes a large constructor return
+    // slot in debug builds. Allocate the unpolled future before invoking make:
+    // its live value is then stored across an immediately ready boundary.
+    // Match the same-thread staged test fixtures in detail_status_thread and
+    // power; there is neither another executor nor a different stack.
     #[inline(never)]
-    fn boxed_preview_app() -> Box<crate::app::SteamApp> {
-        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-        Box::new(crate::app::SteamApp::new(&cc, None))
+    fn preview_fixture_storage<T>(
+        make: impl FnOnce() -> T,
+        visit: impl FnOnce(&mut T),
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()>>> {
+        Box::pin(async move {
+            let mut value = make();
+            std::future::ready(()).await;
+            visit(&mut value);
+        })
     }
 
     #[inline(never)]
-    fn boxed_preview_picture() -> Box<BigPicture> {
-        Box::new(BigPicture::default())
+    fn with_preview_fixture<T>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T)) {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let mut storage = preview_fixture_storage(make, visit);
+        assert!(storage.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
     }
 
-    impl PreviewHarness {
-        fn keyboard_root(ui_language: i18n::Lang, language: OskInputLanguage, scale: f32) -> Self {
+    #[test]
+    fn m40e_preview_storage_keeps_borrowed_owners_on_same_thread_and_drops_on_unwind() {
+        use std::cell::RefCell;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        // Numerical dummy storage only: exercise the exact staged helper,
+        // not an app constructor or a simulated product UI.
+        struct Owner<'a, const N: usize> {
+            bytes: [u8; N],
+            drops: &'a RefCell<Vec<&'static str>>,
+            label: &'static str,
+        }
+        impl<const N: usize> Drop for Owner<'_, N> {
+            fn drop(&mut self) { self.drops.borrow_mut().push(self.label); }
+        }
+
+        let thread = std::thread::current().id();
+        for fail in [false, true] {
+            let drops = RefCell::new(Vec::new());
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let _locale_guard = Owner { bytes: [], drops: &drops, label: "locale" };
+                with_preview_fixture(
+                    || {
+                        assert_eq!(std::thread::current().id(), thread);
+                        Owner { bytes: [1u8; 128 * 1024], drops: &drops, label: "host" }
+                    },
+                    |host| {
+                        let address = host.bytes.as_ptr();
+                        with_preview_fixture(
+                            || Owner { bytes: [2u8; 64 * 1024], drops: &drops, label: "page" },
+                            |page| {
+                                assert_eq!(std::thread::current().id(), thread);
+                                assert_eq!(host.bytes.as_ptr(), address);
+                                host.bytes[0] = 3;
+                                page.bytes[0] = 4;
+                                assert_eq!((host.bytes[0], page.bytes[0]), (3, 4));
+                                assert!(drops.borrow().is_empty());
+                                if fail { panic!("intentional staged visitor failure"); }
+                            },
+                        );
+                        assert_eq!(host.bytes.as_ptr(), address);
+                        assert_eq!(host.bytes[0], 3);
+                        assert_eq!(&*drops.borrow(), &["page"]);
+                    },
+                );
+            }));
+            assert_eq!(result.is_err(), fail);
+            if let Err(payload) = result {
+                assert_eq!(payload.downcast_ref::<&str>(), Some(&"intentional staged visitor failure"));
+            }
+            assert_eq!(&*drops.borrow(), &["page", "host", "locale"]);
+        }
+    }
+
+    impl PreviewHarness<'_> {
+        #[inline(never)]
+        fn with_keyboard_root(
+            ui_language: i18n::Lang, language: OskInputLanguage, scale: f32,
+            visit: impl FnOnce(&mut PreviewHarness<'_>),
+        ) {
             let ui_locale = PreviewUiLocale::capture(ui_language);
             eprintln!("[preview-locale] constructor:begin requested={ui_language:?}");
-            let mut app = boxed_preview_app();
+            with_preview_fixture(
+                || {
+                    let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+                    eprintln!("[preview-stack] kittest:ready");
+                    crate::app::SteamApp::new(&cc, None)
+                },
+                |app| {
+                    eprintln!("[preview-stack] host:stored");
+                    Self::seed_app(app, &ui_locale, ui_language);
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    with_preview_fixture(BigPicture::default, |bp| {
+                        eprintln!("[preview-stack] page:stored");
+                        Self::seed_page(bp, &ctx, language);
+                        let mut h = PreviewHarness {
+                            ctx,
+                            textures: Default::default(),
+                            bp,
+                            app,
+                            now: 1.0,
+                            scale,
+                            screen: Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0 / scale, 1080.0 / scale)),
+                            ui_locale: &ui_locale,
+                        };
+                        visit(&mut h);
+                    });
+                },
+            );
+        }
+
+        #[inline(never)]
+        fn seed_app(app: &mut crate::app::SteamApp, ui_locale: &PreviewUiLocale, ui_language: i18n::Lang) {
             assert!(app.demo, "the fixture starts from its isolated offline profile");
             let startup = i18n::language();
             eprintln!("[preview-locale] constructor:ready startup={startup:?} requested={ui_language:?}");
@@ -607,12 +705,13 @@ mod tests {
                 client::Event::LaunchEpoch { owner: 17, epoch: 3 },
                 client::Event::Link(client::Link::Online),
             ] { app.state.apply(&e); }
-            let ctx = egui::Context::default();
-            ui::install_fonts(&ctx);
-            let mut bp = boxed_preview_picture();
+        }
+
+        #[inline(never)]
+        fn seed_page(bp: &mut BigPicture, ctx: &egui::Context, language: OskInputLanguage) {
             bp.active = true;
-            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
-            bp.sync_skin_with_ctx(&ctx);
+            apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(ctx);
             bp.open_settings_at(KEYBOARD, 1.0);
             bp.settings.accessibility_loaded = true;
             bp.settings.accessibility_cfg.ui_text_scale_pct = 100;
@@ -622,21 +721,21 @@ mod tests {
                 current_layout: Some(language),
                 ..Default::default()
             };
-            notifications::publish_osk_prefs(&ctx, &bp.settings.osk_prefs);
-            Self {
-                ctx,
-                textures: Default::default(),
-                bp,
-                app,
-                now: 1.0,
-                scale,
-                screen: Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0 / scale, 1080.0 / scale)),
-                ui_locale,
-            }
+            notifications::publish_osk_prefs(ctx, &bp.settings.osk_prefs);
         }
 
-        fn new(ui_language: i18n::Lang, language: OskInputLanguage, scale: f32) -> Self {
-            let mut h = Self::keyboard_root(ui_language, language, scale);
+        fn with_open(
+            ui_language: i18n::Lang, language: OskInputLanguage, scale: f32,
+            visit: impl FnOnce(&mut PreviewHarness<'_>),
+        ) {
+            Self::with_keyboard_root(ui_language, language, scale, |h| {
+                Self::open_preview(h);
+                visit(h);
+            });
+        }
+
+        #[inline(never)]
+        fn open_preview(h: &mut PreviewHarness<'_>) {
             h.frame(vec![], None, Some(false));
             h.frame(vec![], None, Some(false));
             let id = osk_position_dropdown::theme_preview_focus_id();
@@ -647,7 +746,6 @@ mod tests {
             assert!(h.bp.settings.keyboard_preview.is_open(), "real Settings Preview opened");
             eprintln!("[preview-locale] actual-preview:opened");
             h.settle();
-            h
         }
 
         fn frame(&mut self, events: Vec<egui::Event>, press: Option<Press>, root_confirm: Option<bool>) {
@@ -826,129 +924,131 @@ mod tests {
             for (lang, (scale, size, header, footer, text_scale)) in preview_locale_cases(
                 i18n::Lang::ALL.into_iter().zip(surfaces))
             {
-                let mut h = PreviewHarness::new(lang, OskInputLanguage::ZhCnPinyin, 1.0);
-                h.ui_locale.assert_current();
-                h.scale = scale;
-                h.bp.settings.accessibility_cfg.ui_text_scale_pct = text_scale;
-                h.screen = Rect::from_min_size(egui::Pos2::ZERO, size);
-                let drawer = Rect::from_min_max(h.screen.min, pos2(size.x, size.y-footer));
-                let safe = Rect::from_min_max(pos2(0.0, header), drawer.max);
-                assert!(drawer.height() * 0.06 < header, "old card actually encroaches");
+                PreviewHarness::with_open(lang, OskInputLanguage::ZhCnPinyin, 1.0, |h| {
+                    h.ui_locale.assert_current();
+                    h.scale = scale;
+                    h.bp.settings.accessibility_cfg.ui_text_scale_pct = text_scale;
+                    h.screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+                    let drawer = Rect::from_min_max(h.screen.min, pos2(size.x, size.y-footer));
+                    let safe = Rect::from_min_max(pos2(0.0, header), drawer.max);
+                    assert!(drawer.height() * 0.06 < header, "old card actually encroaches");
 
-                h.frame_on_surface(vec![], None, None, safe, drawer);
-                let shapes = h.frame_on_surface(vec![], None, None, safe, drawer);
-                let card = shapes.iter().find_map(|s| match &s.shape {
-                    egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6
-                        && r.rect.width() > drawer.width() * 0.90 => Some(r.rect),
-                    _ => None,
-                }).expect("real modal card");
-                assert!(safe.contains_rect(card), "card {card:?} entered real chrome outside {safe:?}");
-                let title = i18n::tr_for_language(lang, "Keyboard theme");
-                let sample = i18n::tr_for_language(lang, "Preview");
-                let back = i18n::tr_for_language(lang, "Back");
-                // Preserve exact source keys and existing clip assertions,
-                // but do not read the expected text from a mistaken CURRENT.
-                assert_eq!((title, sample, back), (t!("Keyboard theme"), t!("Preview"), t!("Back")));
-                for text in [title, sample, back] {
-                    assert!(shapes.iter().any(|shape| match &shape.shape {
-                        egui::Shape::Text(t) if t.galley.text().starts_with(text) =>
-                            safe.contains_rect(shape.clip_rect) && card.contains_rect(shape.clip_rect),
-                        _ => false,
-                    }), "real text/hit clip for {text} must stay in the body");
-                }
-                let painted = h.paint();
-                assert!(safe.contains_rect(painted.panel_rect()) && !painted.hits.is_empty());
-                assert!(painted.hits.iter().all(|hit| card.contains_rect(hit.rect)));
-                let [keys, back_notice, sample_notice, dropdown] = painted_keyboard_notice_regions(&h.ctx);
-                let (keys, back_notice, sample_notice) = (keys.unwrap(), back_notice.unwrap(), sample_notice.unwrap());
-                assert!(dropdown.is_none());
-                assert!([keys, back_notice, sample_notice].into_iter().all(|r| card.contains_rect(r)));
-                assert!(!keys.intersects(back_notice));
-                eprintln!("[preview-locale] actual-theme-body:painted {lang:?}");
+                    h.frame_on_surface(vec![], None, None, safe, drawer);
+                    let shapes = h.frame_on_surface(vec![], None, None, safe, drawer);
+                    let card = shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6
+                            && r.rect.width() > drawer.width() * 0.90 => Some(r.rect),
+                        _ => None,
+                    }).expect("real modal card");
+                    assert!(safe.contains_rect(card), "card {card:?} entered real chrome outside {safe:?}");
+                    let title = i18n::tr_for_language(lang, "Keyboard theme");
+                    let sample = i18n::tr_for_language(lang, "Preview");
+                    let back = i18n::tr_for_language(lang, "Back");
+                    // Preserve exact source keys and existing clip assertions,
+                    // but do not read the expected text from a mistaken CURRENT.
+                    assert_eq!((title, sample, back), (t!("Keyboard theme"), t!("Preview"), t!("Back")));
+                    for text in [title, sample, back] {
+                        assert!(shapes.iter().any(|shape| match &shape.shape {
+                            egui::Shape::Text(t) if t.galley.text().starts_with(text) =>
+                                safe.contains_rect(shape.clip_rect) && card.contains_rect(shape.clip_rect),
+                            _ => false,
+                        }), "real text/hit clip for {text} must stay in the body");
+                    }
+                    let painted = h.paint();
+                    assert!(safe.contains_rect(painted.panel_rect()) && !painted.hits.is_empty());
+                    assert!(painted.hits.iter().all(|hit| card.contains_rect(hit.rect)));
+                    let [keys, back_notice, sample_notice, dropdown] = painted_keyboard_notice_regions(&h.ctx);
+                    let (keys, back_notice, sample_notice) = (keys.unwrap(), back_notice.unwrap(), sample_notice.unwrap());
+                    assert!(dropdown.is_none());
+                    assert!([keys, back_notice, sample_notice].into_iter().all(|r| card.contains_rect(r)));
+                    assert!(!keys.intersects(back_notice));
+                    eprintln!("[preview-locale] actual-theme-body:painted {lang:?}");
 
-                // Real composer/candidate and Emoji paint on a header-safe
-                // surface, rather than a second renderer/slim fake keyboard.
-                if text_scale == 100 {
-                    use osk::ThemePreviewOp;
-                    for op in [ThemePreviewOp::Char('n'), ThemePreviewOp::Char('i')] {
-                        let key = h.hit(op).rect.center();
+                    // Real composer/candidate and Emoji paint on a header-safe
+                    // surface, rather than a second renderer/slim fake keyboard.
+                    if text_scale == 100 {
+                        use osk::ThemePreviewOp;
+                        for op in [ThemePreviewOp::Char('n'), ThemePreviewOp::Char('i')] {
+                            let key = h.hit(op).rect.center();
+                            for pressed in [true, false] {
+                                h.frame_on_surface(PreviewHarness::touch(key, pressed), None, None, safe, drawer);
+                            }
+                            h.frame_on_surface(vec![], None, None, safe, drawer);
+                        }
+                        let candidate = h.paint().hits.iter().find(|hit|
+                            matches!(hit.operation(), ThemePreviewOp::Pick(_))).expect("actual Pinyin candidate");
+                        assert!(card.contains_rect(candidate.rect));
+                        let key = candidate.rect.center();
                         for pressed in [true, false] {
                             h.frame_on_surface(PreviewHarness::touch(key, pressed), None, None, safe, drawer);
                         }
                         h.frame_on_surface(vec![], None, None, safe, drawer);
+                        assert!(!h.sample().is_empty());
+                        let emoji = h.hit(ThemePreviewOp::OpenEmoji).rect.center();
+                        for pressed in [true, false] {
+                            h.frame_on_surface(PreviewHarness::touch(emoji, pressed), None, None, safe, drawer);
+                        }
+                        h.frame_on_surface(vec![], None, None, safe, drawer);
+                        assert!(h.paint().emoji_page.is_some());
+                        assert!(h.paint().hits.iter().any(|hit|
+                            matches!(hit.operation(), ThemePreviewOp::EmojiText(_)) && card.contains_rect(hit.rect)));
+                        h.frame_on_surface(vec![], Some(Press::B), None, safe, drawer);
+                        h.frame_on_surface(vec![], None, None, safe, drawer);
+                        assert!(h.paint().emoji_page.is_none());
                     }
-                    let candidate = h.paint().hits.iter().find(|hit|
-                        matches!(hit.operation(), ThemePreviewOp::Pick(_))).expect("actual Pinyin candidate");
-                    assert!(card.contains_rect(candidate.rect));
-                    let key = candidate.rect.center();
-                    for pressed in [true, false] {
-                        h.frame_on_surface(PreviewHarness::touch(key, pressed), None, None, safe, drawer);
-                    }
-                    h.frame_on_surface(vec![], None, None, safe, drawer);
-                    assert!(!h.sample().is_empty());
-                    let emoji = h.hit(ThemePreviewOp::OpenEmoji).rect.center();
-                    for pressed in [true, false] {
-                        h.frame_on_surface(PreviewHarness::touch(emoji, pressed), None, None, safe, drawer);
-                    }
-                    h.frame_on_surface(vec![], None, None, safe, drawer);
-                    assert!(h.paint().emoji_page.is_some());
-                    assert!(h.paint().hits.iter().any(|hit|
-                        matches!(hit.operation(), ThemePreviewOp::EmojiText(_)) && card.contains_rect(hit.rect)));
-                    h.frame_on_surface(vec![], Some(Press::B), None, safe, drawer);
-                    h.frame_on_surface(vec![], None, None, safe, drawer);
-                    assert!(h.paint().emoji_page.is_none());
-                }
 
-                // Reflow the host body and actual DPR with an existing
-                // contact held; the old release may not dismiss the Preview.
-                h.frame_on_surface(PreviewHarness::touch(back_notice.center(), true), None, None, safe, drawer);
-                h.scale += 0.125;
-                let reshaped = Rect::from_min_max(safe.min + vec2(0.0, 17.0), safe.max);
-                h.frame_on_surface(PreviewHarness::touch(back_notice.center(), false), None, None, reshaped, drawer);
-                assert!(h.bp.settings.keyboard_preview.is_open(), "old Back contact was retired");
-                h.frame_on_surface(vec![], None, None, reshaped, drawer);
-                let before = h.bp.settings.osk_prefs.clone();
-                let scroll = h.bp.settings.keyboard_preview.visit.as_ref().unwrap().scroll;
-                h.frame_on_surface(vec![], Some(Press::B), None, reshaped, drawer);
-                assert!(!h.bp.settings.keyboard_preview.is_open());
-                assert_eq!(h.bp.settings.last_focus, Some(osk_position_dropdown::theme_preview_focus_id()));
-                assert_eq!((h.bp.scroller("rows").pos, h.bp.scroller("rows").target), scroll);
-                assert_eq!(h.bp.settings.osk_prefs, before);
-                assert_eq!(painted_keyboard_notice_regions(&h.ctx), [None; 4]);
-                eprintln!("[preview-locale] actual-theme-back:restored {lang:?}");
-
-                if text_scale == 100 {
-                    // Reopen through the real row from a nonzero list offset,
-                    // then prove Escape restores the exact saved offset.
-                    h.scale = scale;
-                    h.frame_on_surface(vec![], None, Some(false), safe, drawer);
-                    let scroller = h.bp.scroller("rows");
-                    (scroller.pos, scroller.target) = (21.0, 21.0);
-                    h.bp.focus.current = Some(osk_position_dropdown::theme_preview_focus_id());
-                    for _ in 0..4 {
-                        h.frame_on_surface(vec![], None, Some(true), safe, drawer);
-                        if h.bp.settings.keyboard_preview.is_open() { break; }
-                        h.frame_on_surface(vec![], None, Some(false), safe, drawer);
-                    }
-                    let origin = h.bp.settings.keyboard_preview.visit.as_ref().expect("reopen from scrolled Keyboard").scroll;
-                    assert!(origin.0 > 0.0);
-                    h.frame_on_surface(vec![], None, None, safe, drawer);
-                    h.frame_on_surface(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None,
-                        pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
-                    }], None, None, safe, drawer);
+                    // Reflow the host body and actual DPR with an existing
+                    // contact held; the old release may not dismiss the Preview.
+                    h.frame_on_surface(PreviewHarness::touch(back_notice.center(), true), None, None, safe, drawer);
+                    h.scale += 0.125;
+                    let reshaped = Rect::from_min_max(safe.min + vec2(0.0, 17.0), safe.max);
+                    h.frame_on_surface(PreviewHarness::touch(back_notice.center(), false), None, None, reshaped, drawer);
+                    assert!(h.bp.settings.keyboard_preview.is_open(), "old Back contact was retired");
+                    h.frame_on_surface(vec![], None, None, reshaped, drawer);
+                    let before = h.bp.settings.osk_prefs.clone();
+                    let scroll = h.bp.settings.keyboard_preview.visit.as_ref().unwrap().scroll;
+                    h.frame_on_surface(vec![], Some(Press::B), None, reshaped, drawer);
                     assert!(!h.bp.settings.keyboard_preview.is_open());
                     assert_eq!(h.bp.settings.last_focus, Some(osk_position_dropdown::theme_preview_focus_id()));
-                    assert_eq!((h.bp.scroller("rows").pos, h.bp.scroller("rows").target), origin);
-                }
+                    assert_eq!((h.bp.scroller("rows").pos, h.bp.scroller("rows").target), scroll);
+                    assert_eq!(h.bp.settings.osk_prefs, before);
+                    assert_eq!(painted_keyboard_notice_regions(&h.ctx), [None; 4]);
+                    eprintln!("[preview-locale] actual-theme-back:restored {lang:?}");
+
+                    if text_scale == 100 {
+                        // Reopen through the real row from a nonzero list offset,
+                        // then prove Escape restores the exact saved offset.
+                        h.scale = scale;
+                        h.frame_on_surface(vec![], None, Some(false), safe, drawer);
+                        let scroller = h.bp.scroller("rows");
+                        (scroller.pos, scroller.target) = (21.0, 21.0);
+                        h.bp.focus.current = Some(osk_position_dropdown::theme_preview_focus_id());
+                        for _ in 0..4 {
+                            h.frame_on_surface(vec![], None, Some(true), safe, drawer);
+                            if h.bp.settings.keyboard_preview.is_open() { break; }
+                            h.frame_on_surface(vec![], None, Some(false), safe, drawer);
+                        }
+                        let origin = h.bp.settings.keyboard_preview.visit.as_ref().expect("reopen from scrolled Keyboard").scroll;
+                        assert!(origin.0 > 0.0);
+                        h.frame_on_surface(vec![], None, None, safe, drawer);
+                        h.frame_on_surface(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None,
+                            pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+                        }], None, None, safe, drawer);
+                        assert!(!h.bp.settings.keyboard_preview.is_open());
+                        assert_eq!(h.bp.settings.last_focus, Some(osk_position_dropdown::theme_preview_focus_id()));
+                        assert_eq!((h.bp.scroller("rows").pos, h.bp.scroller("rows").target), origin);
+                    }
+                });
             }
 
-            let mut h = PreviewHarness::new(i18n::Lang::English, OskInputLanguage::EnUsQwerty, 1.0);
-            let screen = h.screen;
-            let empty = Rect::from_min_max(screen.max, screen.max);
-            h.frame_on_surface(vec![], None, None, empty, screen);
-            assert!(!h.bp.settings.keyboard_preview.is_open(), "empty safe body must return, not trap Back");
-            assert_eq!(h.bp.settings.last_focus, Some(osk_position_dropdown::theme_preview_focus_id()));
-            assert_eq!(painted_keyboard_notice_regions(&h.ctx), [None; 4]);
+            PreviewHarness::with_open(i18n::Lang::English, OskInputLanguage::EnUsQwerty, 1.0, |h| {
+                let screen = h.screen;
+                let empty = Rect::from_min_max(screen.max, screen.max);
+                h.frame_on_surface(vec![], None, None, empty, screen);
+                assert!(!h.bp.settings.keyboard_preview.is_open(), "empty safe body must return, not trap Back");
+                assert_eq!(h.bp.settings.last_focus, Some(osk_position_dropdown::theme_preview_focus_id()));
+                assert_eq!(painted_keyboard_notice_regions(&h.ctx), [None; 4]);
+            });
         });
     }
 
@@ -1055,92 +1155,93 @@ mod tests {
             for (lang, scale) in preview_locale_cases(
                 i18n::Lang::ALL.into_iter().zip([1.0, 1.42, 1.5, 1.0, 1.5]))
             {
-                let mut h = PreviewHarness::keyboard_root(lang, OskInputLanguage::EnUsQwerty, scale);
-                h.ui_locale.assert_current();
-                h.bp.settings.accessibility_cfg.ui_text_scale_pct = if scale > 1.0 { 150 } else { 100 };
-                for surface in [OskPositionSurface::Desktop, OskPositionSurface::GameOverlay] {
-                    h.bp.settings.osk_prefs.position = Mode::DockBottom;
-                    h.bp.settings.osk_prefs.overlay_position = Some(Mode::DockBottom);
-                    notifications::publish_osk_prefs(&h.ctx, &h.bp.settings.osk_prefs);
-                    let before = h.bp.settings.osk_prefs.clone();
-                    let key = if surface == OskPositionSurface::Desktop {
-                        osk_position_dropdown::ROW_KEY
-                    } else { osk_position_dropdown::OVERLAY_ROW_KEY };
-                    let row = Id::unique(("bp-set-row", KEYBOARD, key));
-                    let open = |h: &mut PreviewHarness, wake| {
-                        h.bp.focus.current = Some(row);
-                        for _ in 0..8 {
-                            if settings_dropdown_open(&h.bp) { break; }
-                            assert_eq!(position_frame(h, wake, Some(Press::A), vec![]).1, 0);
-                            position_frame(h, wake, None, vec![]);
-                        }
-                        assert!(settings_dropdown_open(&h.bp), "actual {key} opened");
-                        eprintln!("[preview-locale] actual-position:opened {lang:?} {surface:?}");
+                PreviewHarness::with_keyboard_root(lang, OskInputLanguage::EnUsQwerty, scale, |mut h| {
+                    h.ui_locale.assert_current();
+                    h.bp.settings.accessibility_cfg.ui_text_scale_pct = if scale > 1.0 { 150 } else { 100 };
+                    for surface in [OskPositionSurface::Desktop, OskPositionSurface::GameOverlay] {
+                        h.bp.settings.osk_prefs.position = Mode::DockBottom;
+                        h.bp.settings.osk_prefs.overlay_position = Some(Mode::DockBottom);
+                        notifications::publish_osk_prefs(&h.ctx, &h.bp.settings.osk_prefs);
+                        let before = h.bp.settings.osk_prefs.clone();
+                        let key = if surface == OskPositionSurface::Desktop {
+                            osk_position_dropdown::ROW_KEY
+                        } else { osk_position_dropdown::OVERLAY_ROW_KEY };
+                        let row = Id::unique(("bp-set-row", KEYBOARD, key));
+                        let open = |h: &mut PreviewHarness, wake| {
+                            h.bp.focus.current = Some(row);
+                            for _ in 0..8 {
+                                if settings_dropdown_open(&h.bp) { break; }
+                                assert_eq!(position_frame(h, wake, Some(Press::A), vec![]).1, 0);
+                                position_frame(h, wake, None, vec![]);
+                            }
+                            assert!(settings_dropdown_open(&h.bp), "actual {key} opened");
+                            eprintln!("[preview-locale] actual-position:opened {lang:?} {surface:?}");
+                            if surface == OskPositionSurface::Desktop {
+                                assert!(h.bp.settings.osk_position_dropdown.is_open(), "native Desktop picker");
+                            } else {
+                                let (origin, _) = h.bp.settings.listed_dropdown.opened.as_ref()
+                                    .expect("native Overlay listing");
+                                assert_eq!((origin.section, origin.row), (KEYBOARD,row));
+                            }
+                        };
+                        for _ in 0..2 { position_frame(&mut h, 20, None, vec![]); }
+                        open(&mut h, 20);
+                        position_frame(&mut h, 20, None, vec![]);
+                        assert_eq!(position_frame(&mut h, 20, Some(Press::Move(Dir::Down)), vec![]).1, 0);
+                        // Resolve a distinct real painted position after moving,
+                        // with the old action already consumed. Reuse the actual
+                        // option focus registry, including composite paint shapes.
+                        let (shapes, writes, paint) = position_frame(&mut h, 20, None, vec![]);
+                        assert_eq!(writes, 0);
+                        let (id, hit) = paint.option.expect("actual focused alternate row");
                         if surface == OskPositionSurface::Desktop {
-                            assert!(h.bp.settings.osk_position_dropdown.is_open(), "native Desktop picker");
-                        } else {
-                            let (origin, _) = h.bp.settings.listed_dropdown.opened.as_ref()
-                                .expect("native Overlay listing");
-                            assert_eq!((origin.section, origin.row), (KEYBOARD,row));
+                            assert_eq!(id, Id::unique(("sp-dropdown-opt", t!("Keyboard position"), 2)));
                         }
-                    };
-                    for _ in 0..2 { position_frame(&mut h, 20, None, vec![]); }
-                    open(&mut h, 20);
-                    position_frame(&mut h, 20, None, vec![]);
-                    assert_eq!(position_frame(&mut h, 20, Some(Press::Move(Dir::Down)), vec![]).1, 0);
-                    // Resolve a distinct real painted position after moving,
-                    // with the old action already consumed. Reuse the actual
-                    // option focus registry, including composite paint shapes.
-                    let (shapes, writes, paint) = position_frame(&mut h, 20, None, vec![]);
-                    assert_eq!(writes, 0);
-                    let (id, hit) = paint.option.expect("actual focused alternate row");
-                    if surface == OskPositionSurface::Desktop {
-                        assert_eq!(id, Id::unique(("sp-dropdown-opt", t!("Keyboard position"), 2)));
+                        let top = visible_position_label(&shapes, Mode::DockTop.display_name(lang), hit)
+                            .unwrap_or_else(|| panic!("actual alternate painted option: {surface:?} {lang:?} scale={scale} hit={hit:?}"));
+                        assert!(h.screen.contains_rect(hit));
+                        assert!(hit.contains(top));
+                        eprintln!("[preview-locale] actual-position-label:painted {lang:?} {surface:?}");
+                        assert_eq!(position_frame(&mut h, 20, None, PreviewHarness::touch(top, true)).1, 0);
+
+                        // Same root, paint, prefs and viewport; only the observer
+                        // generation changed. Release and the waking A cannot save.
+                        assert_eq!(position_frame(&mut h, 21, Some(Press::A), PreviewHarness::touch(top, false)).1, 0);
+                        assert!(!settings_dropdown_open(&h.bp));
+                        assert_eq!(h.bp.settings.last_focus, Some(row));
+                        assert_eq!(h.bp.settings.osk_prefs, before);
+                        position_frame(&mut h, 21, None, vec![]);
+
+                        // Fresh interactions can open, escape, and open again.
+                        open(&mut h, 21);
+                        assert_eq!(position_frame(&mut h, 21, Some(Press::B), vec![]).1, 0);
+                        assert!(!settings_dropdown_open(&h.bp));
+                        assert_eq!(h.bp.settings.last_focus, Some(row));
+                        let (shapes, _, paint) = position_frame(&mut h, 21, None, vec![]);
+                        // Capture the real current-pass selector, not the prior
+                        // response for the other row with the same Dock Bottom.
+                        let (id, root) = paint.root.expect("active resumed position row");
+                        assert_eq!(id,row);
+                        let selector = visible_position_label(&shapes, Mode::DockBottom.display_name(lang), root)
+                            .expect("actual current-position control");
+                        assert_eq!(position_frame(&mut h, 21, None, PreviewHarness::touch(selector, true)).1, 0);
+                        assert_eq!(position_frame(&mut h, 22, None, PreviewHarness::touch(selector, false)).1, 0);
+                        assert!(!settings_dropdown_open(&h.bp), "stale root gesture must not reopen");
+                        assert_eq!(h.bp.settings.osk_prefs, before);
+                        position_frame(&mut h, 22, None, vec![]);
+                        open(&mut h, 22);
+                        position_frame(&mut h, 22, Some(Press::Move(Dir::Down)), vec![]);
+                        position_frame(&mut h, 22, None, vec![]);
+                        assert_eq!(position_frame(&mut h, 22, Some(Press::A), vec![]).1, 1);
+                        assert_eq!(h.bp.settings.osk_prefs.position_for(surface), Mode::DockTop);
+                        let other = if surface == OskPositionSurface::Desktop {
+                            OskPositionSurface::GameOverlay
+                        } else { OskPositionSurface::Desktop };
+                        assert_eq!(h.bp.settings.osk_prefs.position_for(other), Mode::DockBottom);
+                        assert!(!settings_dropdown_open(&h.bp));
+                        eprintln!("[preview-locale] actual-position-write:verified {lang:?} {surface:?}");
                     }
-                    let top = visible_position_label(&shapes, Mode::DockTop.display_name(lang), hit)
-                        .unwrap_or_else(|| panic!("actual alternate painted option: {surface:?} {lang:?} scale={scale} hit={hit:?}"));
-                    assert!(h.screen.contains_rect(hit));
-                    assert!(hit.contains(top));
-                    eprintln!("[preview-locale] actual-position-label:painted {lang:?} {surface:?}");
-                    assert_eq!(position_frame(&mut h, 20, None, PreviewHarness::touch(top, true)).1, 0);
-
-                    // Same root, paint, prefs and viewport; only the observer
-                    // generation changed. Release and the waking A cannot save.
-                    assert_eq!(position_frame(&mut h, 21, Some(Press::A), PreviewHarness::touch(top, false)).1, 0);
-                    assert!(!settings_dropdown_open(&h.bp));
-                    assert_eq!(h.bp.settings.last_focus, Some(row));
-                    assert_eq!(h.bp.settings.osk_prefs, before);
-                    position_frame(&mut h, 21, None, vec![]);
-
-                    // Fresh interactions can open, escape, and open again.
-                    open(&mut h, 21);
-                    assert_eq!(position_frame(&mut h, 21, Some(Press::B), vec![]).1, 0);
-                    assert!(!settings_dropdown_open(&h.bp));
-                    assert_eq!(h.bp.settings.last_focus, Some(row));
-                    let (shapes, _, paint) = position_frame(&mut h, 21, None, vec![]);
-                    // Capture the real current-pass selector, not the prior
-                    // response for the other row with the same Dock Bottom.
-                    let (id, root) = paint.root.expect("active resumed position row");
-                    assert_eq!(id,row);
-                    let selector = visible_position_label(&shapes, Mode::DockBottom.display_name(lang), root)
-                        .expect("actual current-position control");
-                    assert_eq!(position_frame(&mut h, 21, None, PreviewHarness::touch(selector, true)).1, 0);
-                    assert_eq!(position_frame(&mut h, 22, None, PreviewHarness::touch(selector, false)).1, 0);
-                    assert!(!settings_dropdown_open(&h.bp), "stale root gesture must not reopen");
-                    assert_eq!(h.bp.settings.osk_prefs, before);
-                    position_frame(&mut h, 22, None, vec![]);
-                    open(&mut h, 22);
-                    position_frame(&mut h, 22, Some(Press::Move(Dir::Down)), vec![]);
-                    position_frame(&mut h, 22, None, vec![]);
-                    assert_eq!(position_frame(&mut h, 22, Some(Press::A), vec![]).1, 1);
-                    assert_eq!(h.bp.settings.osk_prefs.position_for(surface), Mode::DockTop);
-                    let other = if surface == OskPositionSurface::Desktop {
-                        OskPositionSurface::GameOverlay
-                    } else { OskPositionSurface::Desktop };
-                    assert_eq!(h.bp.settings.osk_prefs.position_for(other), Mode::DockBottom);
-                    assert!(!settings_dropdown_open(&h.bp));
-                    eprintln!("[preview-locale] actual-position-write:verified {lang:?} {surface:?}");
-                }
+                });
             }
         });
     }
@@ -1150,43 +1251,44 @@ mod tests {
         use osk::ThemePreviewOp::*;
         private_preview_fixture(|| {
             for scale in [1.0, 1.5] {
-                let mut h = PreviewHarness::new(i18n::Lang::English, OskInputLanguage::ZhCnPinyin, scale);
-                let before = h.bp.settings.osk_prefs.clone();
-                for ch in "niha".chars() { h.tap(Char(ch)); }
-                h.confirm(Char('o'));
-                let second = h.keys().keyboard.as_ref().unwrap().visible_candidates()[1];
-                assert!(h.sample().is_empty());
-                h.tap(Char('2'));
-                assert_eq!(h.sample(), second, "number selects the actual second candidate");
-                eprintln!("[preview-locale] actual-pinyin-number:verified");
+                PreviewHarness::with_open(i18n::Lang::English, OskInputLanguage::ZhCnPinyin, scale, |h| {
+                    let before = h.bp.settings.osk_prefs.clone();
+                    for ch in "niha".chars() { h.tap(Char(ch)); }
+                    h.confirm(Char('o'));
+                    let second = h.keys().keyboard.as_ref().unwrap().visible_candidates()[1];
+                    assert!(h.sample().is_empty());
+                    h.tap(Char('2'));
+                    assert_eq!(h.sample(), second, "number selects the actual second candidate");
+                    eprintln!("[preview-locale] actual-pinyin-number:verified");
 
-                for ch in "shi".chars() { h.tap(Char(ch)); }
-                // Bound the fixture even if a regression leaves a dead Next cap visible.
-                for _ in 0..128 {
-                    if !h.paint().hits.iter().any(|hit| hit.operation() == Next) { break; }
-                    h.tap(Next);
-                }
-                assert!(!h.paint().hits.iter().any(|hit| hit.operation() == Next));
-                let tail = h.keys().keyboard.as_ref().unwrap().visible_candidates();
-                assert!(!tail.is_empty() && tail.len() < 5);
-                let expected = format!("{second}{}5", tail[0]);
-                h.confirm(Char('5'));
-                assert_eq!(h.sample(), expected);
-                // This spelling has two separate dictionary commits (你好 + 游戏).
-                for ch in "nihaoyx".chars() { h.tap(Char(ch)); }
-                h.tap(Char('0'));
-                let expected = format!("{expected}你好游戏0");
-                assert_eq!(h.sample(), expected, "literal cannot be inserted ahead of a remaining tail");
+                    for ch in "shi".chars() { h.tap(Char(ch)); }
+                    // Bound the fixture even if a regression leaves a dead Next cap visible.
+                    for _ in 0..128 {
+                        if !h.paint().hits.iter().any(|hit| hit.operation() == Next) { break; }
+                        h.tap(Next);
+                    }
+                    assert!(!h.paint().hits.iter().any(|hit| hit.operation() == Next));
+                    let tail = h.keys().keyboard.as_ref().unwrap().visible_candidates();
+                    assert!(!tail.is_empty() && tail.len() < 5);
+                    let expected = format!("{second}{}5", tail[0]);
+                    h.confirm(Char('5'));
+                    assert_eq!(h.sample(), expected);
+                    // This spelling has two separate dictionary commits (你好 + 游戏).
+                    for ch in "nihaoyx".chars() { h.tap(Char(ch)); }
+                    h.tap(Char('0'));
+                    let expected = format!("{expected}你好游戏0");
+                    assert_eq!(h.sample(), expected, "literal cannot be inserted ahead of a remaining tail");
 
-                h.screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(390.0, 600.0));
-                h.settle();
-                for ch in "qqq".chars() { h.tap(Char(ch)); }
-                h.tap(Char('5'));
-                h.tap(Shift);
-                h.tap(Char('A'));
-                assert_eq!(h.sample(), format!("{expected}qqq5A"));
-                h.assert_local_return(&before);
-                eprintln!("[preview-locale] actual-pinyin-return:verified");
+                    h.screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(390.0, 600.0));
+                    h.settle();
+                    for ch in "qqq".chars() { h.tap(Char(ch)); }
+                    h.tap(Char('5'));
+                    h.tap(Shift);
+                    h.tap(Char('A'));
+                    assert_eq!(h.sample(), format!("{expected}qqq5A"));
+                    h.assert_local_return(&before);
+                    eprintln!("[preview-locale] actual-pinyin-return:verified");
+                });
             }
         });
     }
@@ -1195,38 +1297,39 @@ mod tests {
     fn w53_settings_preview_emoji_page_focus_is_local_and_fresh() {
         use osk::ThemePreviewOp::*;
         private_preview_fixture(|| {
-            let mut h = PreviewHarness::new(i18n::Lang::English, OskInputLanguage::EnUsQwerty, 1.0);
-            let before = h.bp.settings.osk_prefs.clone();
-            h.confirm(OpenEmoji);
-            assert_eq!(h.paint().emoji_page, Some((5, 0)));
-            assert!(h.paint().hits.iter().all(|hit| !matches!(hit.operation(),
-                EmojiCategory(0 | 1 | 2 | 4 | 11))));
-            let stale = h.hit(EmojiPage(true)).rect.center();
-            h.frame(PreviewHarness::touch(stale, true), None, None);
-            h.scale = 1.5;
-            h.frame(PreviewHarness::touch(stale, false), Some(Press::A), None);
-            h.settle();
-            assert_eq!(h.paint().emoji_page, Some((5, 0)));
-            assert!(h.sample().is_empty());
-            h.confirm(EmojiPage(true));
-            assert_eq!(h.paint().emoji_page, Some((5, 1)));
-            eprintln!("[preview-locale] actual-emoji-page:verified");
-            assert_eq!(h.keys().focus, Some(h.hit(EmojiPage(false)).id));
-            assert!(!h.paint().hits.iter().any(|hit| hit.operation() == EmojiPage(true)));
-            h.tap(EmojiCategory(12));
-            let emoji = "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}";
-            h.tap(EmojiText(emoji));
-            assert_eq!(h.sample(), emoji, "a Unicode item is one whole local grapheme");
-            h.confirm(CloseEmoji);
-            assert_eq!(h.paint().emoji_page, None);
-            assert_eq!(h.keys().focus, Some(h.hit(OpenEmoji).id), "ABC restores its original visible key");
-            h.tap(OpenEmoji);
-            h.frame(vec![], Some(Press::B), None);
-            h.settle();
-            assert_eq!(h.paint().emoji_page, None);
-            assert_eq!(h.sample(), emoji);
-            h.assert_local_return(&before);
-            eprintln!("[preview-locale] actual-emoji-return:verified");
+            PreviewHarness::with_open(i18n::Lang::English, OskInputLanguage::EnUsQwerty, 1.0, |h| {
+                let before = h.bp.settings.osk_prefs.clone();
+                h.confirm(OpenEmoji);
+                assert_eq!(h.paint().emoji_page, Some((5, 0)));
+                assert!(h.paint().hits.iter().all(|hit| !matches!(hit.operation(),
+                    EmojiCategory(0 | 1 | 2 | 4 | 11))));
+                let stale = h.hit(EmojiPage(true)).rect.center();
+                h.frame(PreviewHarness::touch(stale, true), None, None);
+                h.scale = 1.5;
+                h.frame(PreviewHarness::touch(stale, false), Some(Press::A), None);
+                h.settle();
+                assert_eq!(h.paint().emoji_page, Some((5, 0)));
+                assert!(h.sample().is_empty());
+                h.confirm(EmojiPage(true));
+                assert_eq!(h.paint().emoji_page, Some((5, 1)));
+                eprintln!("[preview-locale] actual-emoji-page:verified");
+                assert_eq!(h.keys().focus, Some(h.hit(EmojiPage(false)).id));
+                assert!(!h.paint().hits.iter().any(|hit| hit.operation() == EmojiPage(true)));
+                h.tap(EmojiCategory(12));
+                let emoji = "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}";
+                h.tap(EmojiText(emoji));
+                assert_eq!(h.sample(), emoji, "a Unicode item is one whole local grapheme");
+                h.confirm(CloseEmoji);
+                assert_eq!(h.paint().emoji_page, None);
+                assert_eq!(h.keys().focus, Some(h.hit(OpenEmoji).id), "ABC restores its original visible key");
+                h.tap(OpenEmoji);
+                h.frame(vec![], Some(Press::B), None);
+                h.settle();
+                assert_eq!(h.paint().emoji_page, None);
+                assert_eq!(h.sample(), emoji);
+                h.assert_local_return(&before);
+                eprintln!("[preview-locale] actual-emoji-return:verified");
+            });
         });
     }
 
