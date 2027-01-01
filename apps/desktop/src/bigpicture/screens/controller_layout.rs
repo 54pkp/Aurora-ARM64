@@ -13502,7 +13502,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     if armed && bp.focus.direction_source_id()==Some(slider) {
                         let step=match bp.focus.last_dir{Some(Dir::Left)=>-1,Some(Dir::Right)=>1,_=>0};
                         if step!=0 {bp.focus.redirect_direction(slider);
-                            picker.trigger_draft=field.nearest(&rows,(i32::from(value)+step).clamp(i32::from(lo),i32::from(hi)) as u8);}
+                            if let Some(next)=field.nudge_reviewed(&rows,lo,hi,value,step) {
+                                picker.trigger_draft=Some(next);
+                            }
+                        }
                     }
                     let drag=ui.interact(track,slider.with("drag"),egui::Sense::click_and_drag());
                     if armed && ui.clip_rect().contains_rect(track) && (drag.dragged()||drag.clicked())
