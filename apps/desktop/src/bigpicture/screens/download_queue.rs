@@ -1193,6 +1193,12 @@ fn selection_continues(p: TransferSelection, scope: Id, frame: u64, current: Opt
         && current == Some(if p.waiting_since.is_some() {neutral} else {p.row.key})
 }
 
+const TRANSFER_PUBLICATION_WAIT: f64 = 2.0;
+
+fn transfer_publication_open(since: f64, now: f64) -> bool {
+    now >= since && now - since < TRANSFER_PUBLICATION_WAIT
+}
+
 fn transfer_reveal_pending(old: TransferSelection, now: Option<TransferBand>, handoff: bool) -> bool {
     handoff || old.deferred_reveal
         || now.zip(old.band).is_some_and(|(now, old)| now.moved_from(old))
@@ -1275,7 +1281,10 @@ pub(super) fn settle_transfer_selection(
         }
         return false;
     }
-    let prior = prior.filter(|p| selection_continues(*p, identity, frame, current, neutral(p.row.app), manual));
+    let prior = prior.filter(|p| {
+        selection_continues(*p, identity, frame, current, neutral(p.row.app), manual)
+            && p.waiting_since.is_none_or(|since| transfer_publication_open(since, f.now))
+    });
     if let Some(p) = prior {
         if let Some(next) = transfer_successor(p.row, rows()).filter(|next| bp.focus.exists(next.key)) {
             let handoff = next != p.row || p.waiting_since.is_some();
@@ -1299,10 +1308,15 @@ pub(super) fn settle_transfer_selection(
                 ui.ctx().request_repaint();
             }
             return handoff;
-        } else if !contact && matches!(display,super::Re5DownloadTop::Transition) && !rows().any(|r| r.app == p.row.app)
-            && p.waiting_since.is_none_or(|since| f.now >= since && f.now - since < 2.0) {
-            // Brief unpublished handoff: no actionable widget, no fallback
-            // onto another title. Manual navigation retires this reservation.
+        } else if matches!(display, super::Re5DownloadTop::Transition)
+            && !rows().any(|r| r.app == p.row.app)
+            && f.now.is_finite()
+        {
+            // Keep the same non-interactive selection even if publication
+            // races an old pointer hold/up. Dropping it here lets Focus::end
+            // select a different download under the contact. Actual pointer
+            // selection changes and manual navigation already retire prior.
+            // No pointer proof or scroll request is carried by this sentinel.
             let id = neutral(p.row.app);
             bp.focus.current = Some(id);
             bp.focus.by_pointer = false;
@@ -1312,7 +1326,9 @@ pub(super) fn settle_transfer_selection(
             bp.focus.hide_ring();
             let since = p.waiting_since.unwrap_or(f.now);
             save(p.row, Some(since), None, false);
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((since+2.0-f.now).clamp(0.0,2.0)));
+            let remaining = (TRANSFER_PUBLICATION_WAIT - (f.now - since))
+                .clamp(0.0, TRANSFER_PUBLICATION_WAIT);
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(remaining));
             return true;
         }
     }
@@ -2196,6 +2212,142 @@ mod tests {
         assert!(!big.outside(68.0, 480.0));
         assert!(big.outside(80.0, 480.0));
         assert_eq!(TransferBand::from_paint(bounds(14.0, 0.0), -54.0), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn w53_dl_order_real_page_retains_original_across_publication_contact() {
+        use super::super::{
+            Command, Re5DownloadActionContact, Tab, boxed_screen_replay_app, boxed_screen_replay_page,
+            steam_downloads,
+        };
+        use crate::bigpicture::{
+            steam_skin_switch::{ActiveSkin, publish_active_skin},
+            system::accessibility::AccessibilityConfig,
+        };
+        use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+        use model::{DownloadPhase, DownloadStatus};
+
+        // Match the existing screen replay isolation. The application constructor
+        // gets a disposable preview profile; only a fake client receives commands.
+        const CHILD: &str = "AURORA_M43B_DL_ORDER_FIXTURE_CHILD";
+        const OK: &str = "M43B_DL_ORDER_FIXTURE_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_dl_order_real_page_retains_original_across_publication_contact");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"]
+            {
+                child.env(key, home.path());
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains(OK),
+                "{output:?}");
+            return;
+        }
+
+        let profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let mut app = boxed_screen_replay_app(Context::default());
+        assert!(app.demo);
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        let owner = 76561197960349943_u64;
+        app.state = client::State::default();
+        app.state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
+        app.state.apply(&client::Event::LaunchEpoch { owner, epoch: 4 });
+        app.state.apply(&client::Event::Link(client::Link::Online));
+        app.local.steam_root = profile.path().to_path_buf();
+        app.registry = extensions::Registry::default();
+        app.prefs = crate::app::Prefs::default();
+        app.demo = false;
+
+        let app_id = 17_u32;
+        let active = |app_id, paused| DownloadStatus {
+            app_id, paused, phase: DownloadPhase::Downloading,
+            downloaded: 32, download_total: 256, ..Default::default()
+        };
+        let original = active(app_id, false);
+        let paused = active(app_id, true);
+        let done = DownloadStatus { phase: DownloadPhase::Done, ..original.clone() };
+        let others = [active(98, false), active(99, false)];
+        let queue: Vec<AppId> = (40..52).collect();
+        let reversed: Vec<AppId> = queue.iter().rev().copied().collect();
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        publish_active_skin(&ctx, ActiveSkin::SteamGameMode);
+        ui::install_fonts_with(&ctx, false);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = boxed_screen_replay_page();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.tab = Tab::Downloads;
+        bp.stack.clear();
+        bp.settings.set_accessibility_for_test(AccessibilityConfig {
+            ui_text_scale_pct: 150, ..Default::default()
+        });
+        let hero = Id::unique(("bp-re5-dl-hero", owner, app_id));
+        let history = Id::unique(("bp-re5-dl-result", owner, app_id, None::<(Id, usize, bool)>));
+        bp.focus.current = Some(hero);
+        let fallback = pending_row_key(owner, queue[0]);
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1220.0, 648.0));
+        let mut render = |bp: &mut BigPicture, running: &[DownloadStatus], queued: &[AppId],
+                          done: &[DownloadStatus], events: Vec<Event>, press: bool| {
+            app.state.downloads = running.iter().chain(done).map(|v| (v.app_id, v.clone())).collect();
+            app.state.download_queue = queued.to_vec();
+            let mut actions = Vec::new();
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 30.0;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(view), time: Some(now),
+                events, focused: true, ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.preferred = None;
+                bp.focus.begin(ui, None, press);
+                bp.recording_fresh_a = press;
+                let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.5, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
+                    lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                steam_downloads(bp, ui, &mut f, 0.0, running, queued, &[], done, (None, vec![]));
+                bp.focus.end(&bp.preferred.into_iter().collect::<Vec<_>>(), fallback);
+            });
+            textures.finish(&mut out);
+            assert!(actions.is_empty());
+        };
+        render(&mut bp, &[original.clone()], &queue, &[], vec![], false);
+        render(&mut bp, &[original], &queue, &[], vec![], true);
+        assert!(matches!(commands.try_recv(), Ok(Command::PauseDownload { app_id: 17 })));
+        render(&mut bp, &[paused.clone()], &queue, &[], vec![], false);
+        render(&mut bp, &[paused.clone()], &queue, &[], vec![], true);
+        assert!(matches!(commands.try_recv(), Ok(Command::ResumeDownload { app_id: 17 })));
+
+        // Seed an actual rendered action plate, not an arbitrary row body.
+        render(&mut bp, &[paused.clone()], &queue, &[], vec![], false);
+        let contact = Id::unique(("bp-download-contact", ctx.viewport_id(), hero));
+        let p = ctx.data(|d| d.get_temp::<Re5DownloadActionContact>(contact)).unwrap().stamp.rect.center();
+        let pointer = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        render(&mut bp, &[paused], &queue, &[], vec![Event::PointerMoved(p), pointer(true)], false);
+        assert!(ctx.data(|d| d.get_temp::<Re5DownloadActionContact>(contact))
+            .is_some_and(|proof| proof.down.is_some()));
+        render(&mut bp, &others, &reversed, &[], vec![], false);
+        let slot = Id::unique(("bp-download-browse-selection", ctx.viewport_id()));
+        let waiting = ctx.data(|d| d.get_temp::<TransferSelection>(slot)).unwrap();
+        assert_eq!(waiting.row.app, app_id);
+        assert!(waiting.waiting_since.is_some());
+        assert_eq!(bp.scroller("page").target, 0.0);
+
+        render(&mut bp, &others[..1], &reversed, &[done.clone()], vec![pointer(false)], false);
+        assert_eq!(bp.focus.current, Some(history));
+        assert_eq!(bp.scroller("page").target, 0.0, "old up may not scroll");
+        render(&mut bp, &others[..1], &reversed, &[done], vec![], false);
+        assert!(bp.scroller("page").target > 0.0, "next quiet paint reveals the original row");
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.state.download_queue, reversed);
+        assert_eq!(app.state.downloads.len(), 2, "old up cannot clear completion");
+        println!("{OK}");
     }
 
     #[test]
