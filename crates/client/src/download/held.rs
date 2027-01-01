@@ -625,7 +625,16 @@ impl Queue {
             let storage = failure.storage;
             // A clean pause stays in the running worker or the persisted queue;
             // only a real worker error enters this branch.
-            if paused {
+            if !paused && failure.is_resumable_hold() && let Some(error) = previous {
+                // A wake/Resume storage check can park this exact worker without
+                // a manual marker. Its later transfer error cannot turn that
+                // storage hold into transport-owned automatic retry authority.
+                self.hold_with_cause(
+                    req.clone(),
+                    Reason::PausedFailure(Some(error.to_string())),
+                    Some(PausedFailureCause::Storage),
+                );
+            } else if paused {
                 if failure.preserves_verified_files() {
                     // Report this attempt's actual cause before an older storage warning.
                     let (detail, cause) = if let Some(err) = storage {
@@ -3059,6 +3068,84 @@ mod tests {
         let saved = Queue::load(Ok(q.encode(Some(&req), true, &VecDeque::new()).unwrap()));
         assert!(matches!(&saved.rows[0].reason, Reason::Paused));
         assert!(!saved.rows[0].is_storage_paused_failure());
+    }
+
+
+    #[test]
+    fn m43j_exact_storage_hold_survives_late_network_terminal_and_same_app_successor() {
+        let failure = super::super::Failure::from(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        ));
+        for held_before_loss in [false, true] {
+            for terminal_before_recovery in [false, true] {
+                let mut held = live();
+                let mut req = request("public");
+                let game = app("public", 13);
+                assert!(held.dispatch(&mut req, &game));
+                let key = held.worker().unwrap();
+
+                // Same entry sequence as a gameplay/managed wake whose target
+                // recheck refused storage while the worker was still alive.
+                // No explicit Pause was issued, so manual origin is absent.
+                assert!(held.sync_game_pause(key.1, true, [99]));
+                if held_before_loss {
+                    held.paused = Some((key.0, StorageError::Unavailable));
+                }
+                held.disconnected(true);
+                if !held_before_loss {
+                    held.paused = Some((key.0, StorageError::Unavailable));
+                }
+                assert!(held.sync_game_pause(key.1, false, []));
+                assert!(!held.sync_game_pause(key.1, false, []));
+                assert!(!held.worker_manually_paused(key));
+                if !terminal_before_recovery { held.recovered(); }
+                held.complete(key.0, Some(&req), Err(&failure));
+                if terminal_before_recovery { held.recovered(); }
+
+                let generation = held.reconnect_generation().unwrap();
+                assert!(!held.has_reconnect_wake(), "late transport cannot own the refused target");
+                assert_eq!(held.rows[0].paused_failure_cause(), Some(PausedFailureCause::Storage));
+                assert_eq!(held.rows[0].reason.paused_failure_detail(),
+                    Some(StorageError::Unavailable.to_string().as_str()));
+                assert!(held.rows[0].reconnect_ticket_for_job(key).is_none());
+
+                let mut queue = VecDeque::new();
+                let mut restored = restart(&held, &queue);
+                restored.disconnected(true);
+                restored.recovered();
+                restored.restore(&mut queue, |_| true);
+                assert!(queue.is_empty() && !restored.has_reconnect_wake());
+                assert!(restored.rows[0].is_storage_paused_failure());
+
+                // A real explicit review/confirm with only synthetic target
+                // success can still start a clean successor for the same App.
+                let visit = held.visit();
+                let row = held.rows[0].ticket;
+                held.resolve_with_storage(row, visit, Action::Review, true, &mut queue,
+                    (|r| Ok(r.target.clone().unwrap()), |_, _| Ok(())));
+                let confirm = held.rows[0].ticket;
+                assert!(held.resolve_with_storage(confirm, visit, Action::Confirm, true, &mut queue,
+                    (|_| panic!("confirm must use the reviewed target"), |_, _| Ok(()))));
+                let mut next = queue.pop_front().unwrap();
+                assert!(queue.is_empty() && held.dispatch(&mut next, &game));
+                let new_key = held.worker().unwrap();
+                assert_ne!(new_key, key);
+                assert!(held.active_storage_pause(new_key.0).is_none());
+                assert!(!held.sync_game_pause(key.1, false, []));
+                held.disconnected(true);
+                held.complete(new_key.0, Some(&next), Err(&failure));
+                held.recovered();
+                let ticket = held.rows[0].reconnect_ticket_for_job(new_key).unwrap();
+                assert!(held.rows[0].reconnect_ticket_for_job(key).is_none());
+                assert!(!held.admits_reconnect(generation, ticket));
+                let new_generation = held.reconnect_generation().unwrap();
+                assert!(held.admits_reconnect(new_generation, ticket));
+                assert!(held.revoke_reconnect_for_review_ticket(held.rows[0].ticket));
+                held.recovered();
+                assert!(!held.admits_reconnect(new_generation, ticket));
+                assert!(!held.has_reconnect_wake());
+            }
+        }
     }
 
     #[test]
