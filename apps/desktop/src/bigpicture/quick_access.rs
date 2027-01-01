@@ -17948,15 +17948,16 @@ fn steam_quick_settings_rows(
                 play_sound(&ctx,bp,f,Cue::Confirm); ctx.request_repaint();
             }
         }
-        QuickSettingsSectionIntent::SetBrightness(pct) => {
+        QuickSettingsSectionIntent::SetBrightness(change) => {
+            let pct = change.percent();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if can_set_brightness && accepts_quick_writes
                 && let Some(seen) = backlight.as_ref().map(|sample| sample.borrowed())
                 && super::system::display_ergonomics::handheld_backlight(&bp.sys_status, f.app.demo) == Some(seen)
             {
                 let current = Some(seen.percent);
-                let pointer_active = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down());
-                if let Some(target) = seen.key.level_target(current, pct, pointer_active).filter(|target| Some(*target) != current) {
+                let absolute = matches!(change, quick_settings::QuickLevelChange::Absolute(_));
+                if let Some(target) = seen.key.level_target(current, pct, absolute).filter(|target| Some(*target) != current) {
                     if bp.system.set_light_from_readback(seen, target, &ctx) {
                         play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                     } else {
@@ -28749,7 +28750,7 @@ fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutt
 
     // Verify slider stepping and toggle intents on the exact 8 official controls.
     for (focused_key, step, press, expected) in [
-        ("brightness", Step { item: Some(qa_id("brightness")), delta: 1 }, false, Some(QuickSettingsSectionIntent::SetBrightness(52))),
+        ("brightness", Step { item: Some(qa_id("brightness")), delta: 1 }, false, Some(QuickSettingsSectionIntent::SetBrightness(quick_settings::QuickLevelChange::Step(52)))),
         ("volume", Step { item: Some(qa_id("volume")), delta: -1 }, false, Some(QuickSettingsSectionIntent::SetVolume(5))),
         ("microphone", Step { item: Some(qa_id("microphone")), delta: 1 }, false, Some(QuickSettingsSectionIntent::SetMicrophone(82))),
         ("system-airplane", Step { item: None, delta: 0 }, true, Some(QuickSettingsSectionIntent::ToggleAirplaneMode(true))),
