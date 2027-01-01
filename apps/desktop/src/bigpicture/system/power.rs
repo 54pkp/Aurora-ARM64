@@ -1207,6 +1207,9 @@ struct State {
     unavailable: bool,
     queued: VecDeque<Job>,
     published: PowerStatus,
+    /// Origin of the most recent admitted perform, only for readout attribution.
+    /// Ordinary policy actions have no scoped review and replace this witness.
+    published_review: Option<PowerReview>,
     /// Incremented per probe request. Only the newest generation may publish.
     probe_seq: u64,
     probe_done: u64,
@@ -1226,6 +1229,7 @@ impl Default for State {
             unavailable: false,
             queued: VecDeque::new(),
             published: PowerStatus::default(),
+            published_review: None,
             probe_seq: 0,
             probe_done: 0,
             capability_generation: 0,
@@ -1264,6 +1268,7 @@ impl State {
     /// simply not shown.
     fn drop_stale(&mut self) {
         self.cancel_queued_reviews(PowerReviewRejection::StaleReview);
+        self.published_review = None;
         self.queued.clear();
         self.published.in_flight = None;
         self.published.loading = false;
@@ -1397,6 +1402,12 @@ impl PowerMonitor {
 
     /// A read-only snapshot for the menu. No bus work happens here.
     pub(crate) fn snapshot(&self) -> PowerStatus {
+        self.snapshot_for_review(None).0
+    }
+
+    /// Match the current published request under the same lock as its status.
+    /// This does not renew a ticket or confer authority to perform an action.
+    pub(crate) fn snapshot_for_review(&self, review: Option<&PowerReview>) -> (PowerStatus, bool) {
         let state = lock(&self.shared);
         let mut status = state.published.clone();
         status.supported = self.enabled();
@@ -1408,7 +1419,13 @@ impl PowerMonitor {
             status.capabilities = None;
             status.outcome = None;
         }
-        status
+        let same_request = review.is_some_and(|review| {
+            state.published_review.as_ref() == Some(review)
+                && state.review_scope.as_ref().is_some_and(|scope| Arc::ptr_eq(scope, &review.scope))
+                && state.gate.generation == review.gate_generation
+                && state.gate.allowed()
+        });
+        (status, same_request)
     }
 
     /// Ordinary read-only refresh. May start a never-used monitor, but
@@ -1432,6 +1449,9 @@ impl PowerMonitor {
         state.published.loading = true;
         if state.published.indeterminate.is_none() {
             state.published.outcome = None;
+            if state.published.in_flight.is_none() {
+                state.published_review = None;
+            }
         }
         // A newer probe replaces any older one that has not started yet.
         state.queued.retain(|job| !matches!(job, Job::Probe { .. }));
@@ -1446,6 +1466,7 @@ impl PowerMonitor {
         let mut state = lock(&self.shared);
         if state.review_scope.as_deref() != scope.as_ref() {
             state.review_scope = scope.map(Arc::new);
+            state.published_review = None;
         }
     }
 
@@ -1542,12 +1563,15 @@ impl PowerMonitor {
         let gate = state.gate.generation;
         state.published.in_flight = Some(action);
         state.published.outcome = None;
+        state.published_review = review.clone();
         state.queued.push_back(Job::Perform { action, gate, review });
         self.shared.1.notify_one();
     }
 
     pub(crate) fn clear_outcome(&self) {
-        lock(&self.shared).published.outcome = None;
+        let mut state = lock(&self.shared);
+        state.published.outcome = None;
+        state.published_review = None;
     }
 
     /// Called only for a confirmed resume, never just a monitor reconnect or
@@ -1558,6 +1582,7 @@ impl PowerMonitor {
     pub(crate) fn on_wake_confirmed(&self) {
         let mut state = lock(&self.shared);
         state.confirmed_wakes = state.confirmed_wakes.wrapping_add(1);
+        state.published_review = None;
         // Revoke *all* queued confirmations even if a coalesced prepare/resume
         // notification supplied no new monitor stamp. Only a new probe can arm one.
         state.gate.generation = state.gate.generation.wrapping_add(1);
@@ -1658,6 +1683,7 @@ fn spawn_power_worker<B: Bus + 'static>(
 fn mark_unavailable(shared: Shared) {
     let mut state = lock(&shared);
     state.unavailable = true;
+    state.published_review = None;
     state.capability_generation = state.capability_generation.wrapping_add(1);
     state.cancel_queued_reviews(PowerReviewRejection::Unavailable);
     state.queued.clear();
@@ -1681,6 +1707,7 @@ fn clear_stale_job(state: &mut State, job: Job) {
     job.reject_review(PowerReviewRejection::StaleReview);
     match job {
         Job::Perform { action, review, .. } => {
+            state.published_review = None;
             if state.published.in_flight == Some(action) {
                 state.published.in_flight = None;
             }
@@ -3041,6 +3068,47 @@ mod tests {
         assert!(matches!(result, JobResult::Perform { result: Ok(()), attempted: true, .. }));
         assert_eq!(claims.load(Ordering::Relaxed), 1);
         assert_eq!(bus.sends, 1);
+    }
+
+    #[test]
+    fn m43c_readout_keeps_only_the_current_scoped_sleep_source() {
+        let fake = Fake::ready();
+        fake.inside(|inner| inner.result = Err(Failure::AuthorizationCancelled));
+        let monitor = PowerMonitor::with_bus(fake.clone());
+        monitor.publish_review_scope(Some(test_review_scope()));
+        monitor.probe();
+        loaded(&monitor);
+        let action = PowerAction::Sleep;
+        let expected = Some(Outcome::Failed(action, Failure::AuthorizationCancelled));
+        let scoped = monitor.review_power(action).unwrap();
+        let unsubmitted = monitor.review_power(action).unwrap();
+        let (started, release) = fake.block_perform();
+        assert_eq!(monitor.perform_scoped(action, scoped.clone()), Ok(()));
+        // Release the fake worker even if subsequent assertions fail.
+        let received = started.recv_timeout(Duration::from_secs(3));
+        let (pending, same) = monitor.snapshot_for_review(Some(&scoped));
+        drop(release);
+        received.unwrap();
+        assert_eq!(pending.in_flight, Some(action));
+        assert!(same);
+        assert_eq!(wait_for(&monitor, "scoped failure", |p| p.outcome.is_some()).outcome, expected);
+        assert!(monitor.snapshot_for_review(Some(&scoped)).1);
+        assert!(!monitor.snapshot_for_review(Some(&unsubmitted)).1);
+
+        // The independent policy can publish exactly the same action and failure
+        // without a rendered frame between the two completed requests.
+        assert!(monitor.perform(action));
+        assert_eq!(wait_for(&monitor, "policy failure", |p| p.outcome.is_some()).outcome, expected);
+        assert!(!monitor.snapshot_for_review(Some(&scoped)).1);
+
+        let newer = monitor.review_power(action).unwrap();
+        assert_eq!(monitor.perform_scoped(action, newer.clone()), Ok(()));
+        assert_eq!(wait_for(&monitor, "new scoped failure", |p| p.outcome.is_some()).outcome, expected);
+        assert!(!monitor.snapshot_for_review(Some(&scoped)).1);
+        assert!(monitor.snapshot_for_review(Some(&newer)).1);
+        monitor.on_wake_confirmed();
+        assert!(!monitor.snapshot_for_review(Some(&newer)).1);
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 3);
     }
 
     #[test]
