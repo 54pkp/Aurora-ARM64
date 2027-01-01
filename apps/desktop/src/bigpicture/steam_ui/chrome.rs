@@ -2063,6 +2063,29 @@ fn header_download(f: &mut Frame<'_>) -> Option<crate::builtin::downloads::Capsu
     }).flatten()
 }
 
+pub(crate) fn menu_download_phase(f: &mut Frame<'_>) -> Option<&'static str> {
+    if f.app.demo || f.app.exiting { return None; }
+    menu_capsule_label(header_download(f).map(|d| d.phase))
+}
+
+fn menu_capsule_label(phase: Option<CapsulePhase>) -> Option<&'static str> {
+    match phase? {
+        CapsulePhase::Unknown | CapsulePhase::Paused | CapsulePhase::Failed => None,
+        current => Some(capsule_status(current)),
+    }
+}
+
+#[test]
+fn w53_menu_download_explanation_is_passive_and_has_no_stale_phase() {
+    use CapsulePhase::*;
+    for current in [Network, Offline, Disk, Preparing, Checking, Finishing, Network] {
+        assert_eq!(menu_capsule_label(Some(current)), Some(capsule_status(current)));
+    }
+    for retired in [None, Some(Unknown), Some(Paused), Some(Failed)] {
+        assert_eq!(menu_capsule_label(retired), None);
+    }
+}
+
 fn capsule_status(phase: CapsulePhase) -> &'static str {
     match phase {
         CapsulePhase::Preparing => t!("Preparing…"),

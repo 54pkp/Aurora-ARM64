@@ -578,6 +578,8 @@ impl RunningRootOwner {
 /// Local to one opened Menu, never shared with the power/quit confirmation path.
 #[derive(Default)]
 pub(crate) struct MainMenuSelection {
+    // Consumed before drawing. Never used as a route or presentation key.
+    pub(crate) download_phase: Option<&'static str>,
     // Unlike row receipts, the opener's logical owner survives B/Left and
     // the host's per-view reset within this same Menu instance.
     running_root_owner: Option<RunningRootOwner>,
@@ -671,6 +673,7 @@ impl MainMenuSelection {
                 && (MenuPresentation { frame: now.frame, ..before }) == now
         });
         RowAdmission {
+            download_phase: None,
             scope: now.scope,
             right_pane: now.right_pane,
             register,
@@ -693,6 +696,7 @@ impl MainMenuSelection {
 }
 
 struct RowAdmission<'a> {
+    download_phase: Option<&'static str>,
     scope: MainMenuScope,
     right_pane: bool,
     register: bool,
@@ -766,6 +770,7 @@ fn paint_menu_row(
     owner_game: Option<AppId>,
     mut admission: Option<&mut RowAdmission<'_>>,
 ) -> bool {
+    let mut download_label = None;
     let clip = if active { body_clip } else { Rect::NOTHING };
     let entry_notice = matches!(row.target, MainMenuTarget::GuidesUnavailable(..) | MainMenuTarget::AchievementsNotice(..));
     let entry_blocked = matches!(row.target, MainMenuTarget::GuidesUnavailable(..)
@@ -830,10 +835,18 @@ fn paint_menu_row(
         let focused = active && hit.focused && !rejected_focus;
         if focused {
             focus.hide_ring();
-            if fully_visible && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard()
-                && let Some(label) = if entry_notice { Some(row.label.as_str()) } else { reader_main_menu_label(row.target) }
-            {
-                crate::bigpicture::focus::offer_reader_label(ui.ctx(), row.id, true, label);
+            if fully_visible && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard() {
+                if row.target == MainMenuTarget::Tab(Tab::Downloads)
+                    && let Some(phase) = admission.as_ref().and_then(|lane| lane.download_phase)
+                {
+                    download_label = Some(format!("{} · {phase}", row.label));
+                }
+                let label = download_label.as_deref().or_else(|| {
+                    if entry_notice { Some(row.label.as_str()) } else { reader_main_menu_label(row.target) }
+                });
+                if let Some(label) = label {
+                    crate::bigpicture::focus::offer_reader_label(ui.ctx(), row.id, true, label);
+                }
             }
         }
         if let Some(stamp)=plan.filter(|_|fully_visible&&!ui.ctx().will_discard()){
@@ -885,9 +898,10 @@ fn paint_menu_row(
     };
 
     let p = ui.painter();
+    let painted_label = download_label.as_deref().unwrap_or(&row.label);
     if active {
         // Record the whole interactive row before either the one- or two-line painter.
-        let label = if matches!(row.target, MainMenuTarget::OpenRunningGame(_) | MainMenuTarget::OpenRunningShortcut(_)) { t!("Running game") } else { row.label.as_str() };
+        let label = if matches!(row.target, MainMenuTarget::OpenRunningGame(_) | MainMenuTarget::OpenRunningShortcut(_)) { t!("Running game") } else { painted_label };
         paint::qa_record_menu_control(p, row.id, rect.intersect(body_clip), label);
     }
     let mut ink = p.clone();
@@ -895,7 +909,7 @@ fn paint_menu_row(
         ink.set_opacity(ui.opacity() * 0.68);
     }
     paint_main_menu_row_face(
-        &ink, rect, pane, s, &row.label, row.end_mark, row.icon, row.danger,
+        &ink, rect, pane, s, painted_label, row.end_mark, row.icon, row.danger,
         row.active_route, match row.target {
             MainMenuTarget::OpenRunningGame(_) => MenuTitle::SteamGame,
             MainMenuTarget::OpenRunningShortcut(_) => MenuTitle::Shortcut,
@@ -965,6 +979,7 @@ pub(crate) fn draw_with_shortcut(
     chrome_body: Option<Rect>,
     accessibility_high_contrast: bool,
 ) -> (Option<MainMenuTarget>, bool) {
+    let download_phase = selection.download_phase.take();
     // An actual Steam game takes the existing Steam-only path, even if a
     // background shortcut is still present.
     let shortcut = active_running_shortcut(model.running_game.is_some(), shortcut);
@@ -1243,6 +1258,9 @@ pub(crate) fn draw_with_shortcut(
     let restore_recording_parent = focus_pass && selection.recording_focus_matches(now, focus.current);
     let mut recording_focus = None;
     let mut admission = selection.observe(now, quiet, register);
+    if quiet && !running_panel && !is_ingame_drawer {
+        admission.download_phase = download_phase;
+    }
     let mut y = viewport.top() + top_offset + pad_y
         - if running_panel { 0.0 } else { scroll_pos };
     let header_y = y;
@@ -3018,7 +3036,7 @@ mod tests {
             let previous = [PresentedRow { id: guides.id, target: guides.target, rect },
                 PresentedRow { id: achievements.id, target: achievements.target, rect }];
             let mut next = Vec::new();
-            let mut gate = RowAdmission { scope: MainMenuScope { owner: 1, login: 2,
+            let mut gate = RowAdmission { download_phase: None, scope: MainMenuScope { owner: 1, login: 2,
                 playing_revision: 3, page: 4, account: None }, right_pane: true,
                 register: true, previous: &previous, previous_registration_only: false, next: &mut next };
             assert_eq!(gate.presented(&new_g, rect, true), (false, false));
