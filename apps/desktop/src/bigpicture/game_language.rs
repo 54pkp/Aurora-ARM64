@@ -1368,6 +1368,26 @@ fn project_language_progress(
     LanguageProgress { status, toast, mounted }
 }
 
+fn project_current_language_progress(
+    shown: &mut ContentPhase, accepted_mount: &mut AcceptedReadback, phase: ContentPhase,
+    visit: Id, now: std::time::Instant, source: &client::ipc::LanguageContent,
+    current: Option<&client::ipc::LanguageContent>, check_mount: impl Fn(bool) -> bool,
+) -> Option<LanguageProgress> {
+    use ContentPhase::*;
+    // The same path can already represent a newer build, depot or mounted
+    // language. An old failure cannot describe it, and a nonmatching
+    // completion must not invalidate its independently read manifest.
+    let source_replaced = current.is_some_and(|current| current != source);
+    if source_replaced && matches!(phase, Rejected | Unverified | Failed | Cancelled) {
+        return None;
+    }
+    let progress = project_language_progress(shown, accepted_mount, phase, visit, now, check_mount);
+    if source_replaced && phase == Mounted && progress.mounted != Some(true) {
+        return None;
+    }
+    Some(progress)
+}
+
 fn language_progress(
     bp: &BigPicture, f: &Frame<'_>, ui: &Ui, app: AppId, saved: Option<&str>, visit: Id,
 ) -> LanguageProgress {
@@ -1416,12 +1436,24 @@ fn language_progress(
             }
             ReceiptVisibility::Current => {}
         }
-        if language_request_active(phase) {
+        let current = if language_request_active(phase) {
             ui.ctx().request_repaint_after(LANGUAGE_RECEIPT_POLL);
-        }
+            None
+        } else {
+            catalog_language_title(&f.app.state, app)
+                .zip(bp.installation(f.app, app))
+                .and_then(|(app, copy)| bp.manage.language_scope(app, copy, Some(scope.owner)))
+                .map(|(current, _)| current)
+        };
         let signal = &view.signal;
-        let job = project_language_progress(&mut view.shown, &mut view.accepted_mount, phase,
-            visit, now, |mounted| signal.current_mount(mounted));
+        let Some(job) = project_current_language_progress(
+            &mut view.shown, &mut view.accepted_mount, phase, visit, now, &u.source, current,
+            |mounted| signal.current_mount(mounted),
+        ) else {
+            signal.retire();
+            slot.remove(&scope);
+            return LanguageProgress::default();
+        };
         // Keep a failed attempt visible until a fresh preview is submitted or
         // the selection changes; it is terminal and never blocks a retry.
         if matches!(phase, Rejected | Unverified | Cancelled | Mounted) {
@@ -2508,6 +2540,66 @@ mod tests {
         assert!(!language_request_active(Failed));
         assert_eq!(submit_review(ReviewAction::Apply, !language_request_active(Failed), || true),
             Some(ReviewNotice::Requested));
+    }
+
+    #[test]
+    fn w53_language_superseded_terminal_preserves_independent_readback() {
+        use ContentPhase::*;
+        let visit = Id::new("current-language-visit");
+        let now = std::time::Instant::now();
+        let mut shown = Accepted;
+        let mut accepted = AcceptedReadback::default();
+        let source = client::ipc::LanguageContent {
+            app_id: 42, owner: Some(11), install_dir: "synthetic/steamapps/common/Game".into(),
+            branch: "public".into(), build: 11, mounted: Some("spanish".into()),
+            platform: Some("linux".into()), depots: vec![(1, 11)],
+        };
+        let newer = client::ipc::LanguageContent {
+            build: 12, mounted: Some("latam".into()), depots: vec![(2, 12)], ..source.clone()
+        };
+        for phase in [Failed, Cancelled, Unverified, Rejected] {
+            assert!(project_current_language_progress(
+                &mut shown, &mut accepted, phase, visit, now, &source, Some(&newer),
+                |_| panic!("retired failure cannot read a replacement"),
+            ).is_none());
+        }
+        assert!(project_current_language_progress(
+            &mut shown, &mut accepted, Mounted, visit, now, &source, Some(&newer), |completed| {
+                assert!(completed);
+                false
+            },
+        ).is_none(), "do not erase the independent readback for a newer build");
+
+        // Successful current completion also changes the old source. Only
+        // the same request's mount proof, not the change, admits the result.
+        shown = Accepted;
+        let checks = std::cell::Cell::new(0);
+        let completion = project_current_language_progress(
+            &mut shown, &mut accepted, Mounted, visit, now, &source, Some(&newer), |completed| {
+                assert!(completed);
+                checks.set(checks.get() + 1);
+                true
+            },
+        ).unwrap();
+        assert_eq!(checks.get(), 1);
+        assert_eq!(completion.mounted, Some(true));
+        assert_eq!(completion.toast, Some(t!("Installed")));
+
+        // Do not turn a missing proof into evidence of replacement: the
+        // unchanged-copy unconfirmed completion must still invalidate stale
+        // mounted readback, and the current failure stays visible for retry.
+        shown = Accepted;
+        let uncertain = project_current_language_progress(
+            &mut shown, &mut accepted, Mounted, visit, now, &source, None, |_| false,
+        ).unwrap();
+        assert_eq!(uncertain.mounted, Some(false));
+        shown = Accepted;
+        let failure = project_current_language_progress(
+            &mut shown, &mut accepted, Failed, visit, now, &source, Some(&source),
+            |_| panic!("failure doesn't prove a mount"),
+        ).unwrap();
+        assert_eq!(failure.status, Some("Download failed"));
+        assert!(failure.toast.is_some());
     }
 
     #[test]
