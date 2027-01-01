@@ -162,6 +162,7 @@ pub(super) enum WideSliderKind {
     ColorTemperature,
     NightWarmth,
     NightTint(u64, u64), // confirmed color revision and wake epoch
+    HdrPreview { generation: u64, revision: u64, wake: u64 }, // local HDR draft, never night state
     Magnifier,
     Reader,
     Keyboard(keyboard_rails::Kind),
@@ -329,6 +330,7 @@ pub(super) fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f
         WideSliderKind::Brightness => 74.0,
         WideSliderKind::TextScale | WideSliderKind::ViewScale | WideSliderKind::AccessibilityViewScale => 92.0,
         WideSliderKind::Reader => 48.0,
+        WideSliderKind::HdrPreview { .. } => 70.0,
         WideSliderKind::Keyboard(_) => 64.0,
         WideSliderKind::Magnifier | WideSliderKind::NightTint(..) => 52.0,
         WideSliderKind::ColorVibrance | WideSliderKind::ColorTemperature | WideSliderKind::NightWarmth => 64.0,
@@ -406,6 +408,13 @@ pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale
     }
     let pad = steam_skin_settings::settings_field_inset(rect.width(), s);
     let interior = (rect.width() - 2.0 * pad).max(0.0);
+    if matches!(kind, WideSliderKind::HdrPreview { .. }) {
+        // Keep the track below both measured captions and the optional note.
+        let bottom = rect.bottom() - 8.0 * s;
+        let field = Rect::from_min_max(pos2(rect.left() + pad, (bottom - 24.0 * s).max(rect.top())),
+            pos2(rect.right() - pad, bottom));
+        return (if field.is_positive() && field.is_finite() { field } else { Rect::NOTHING }, false);
+    }
     if matches!(kind, WideSliderKind::Reader | WideSliderKind::Magnifier | WideSliderKind::NightTint(..)) {
         // Reader rows use the standard 250 x 24 right-aligned field inside
         // both card insets. Keep a real left-label allocation when narrow.
@@ -446,6 +455,10 @@ pub(super) fn settings_wide_slider_can_edit(slider: WideSlider, overlay: bool, f
         return slider.enabled && !overlay && slider.steps==kind.steps().len()
             && fraction.is_some_and(|v|(0.0..=1.0).contains(&v));
     }
+    if matches!(slider.kind, WideSliderKind::HdrPreview { .. }) {
+        return slider.enabled && !overlay && slider.steps >= 2
+            && fraction.is_some_and(|v| (0.0..=1.0).contains(&v));
+    }
     if slider.kind == WideSliderKind::AccessibilityViewScale {
         return slider.enabled && !overlay && slider.steps == SIZES.len()
             && fraction.is_some_and(|v| (0.0..=1.0).contains(&v));
@@ -463,6 +476,10 @@ fn night_warmth_pointer_id(id: Id, visit: u64, scope: (Option<&std::path::Path>,
 fn wide_slider_pointer_id(id: Id, kind: WideSliderKind, visit: u64, fraction: Option<f32>) -> Id {
     let range = id.with("settings-wide-range");
     // A later Display visit or changed draft cannot complete a previous drag.
+    if let WideSliderKind::HdrPreview { generation, revision, wake } = kind {
+        // Stable row focus; a different draft cannot receive this release.
+        return range.with(("hdr-preview", visit, generation, revision, wake));
+    }
     if let WideSliderKind::NightTint(revision, wake) = kind {
         return range.with((visit, revision, wake));
     }
@@ -635,6 +652,97 @@ pub(super) fn paint_settings_wide_slider(
     label: &str, value: &str, note: &str, focused: bool, scale: f32, steam_launcher: bool,
 ) -> Rect {
     paint_settings_wide_slider_with_focus(p, rect, slider, Some(fraction), label, value, note, focused, scale, steam_launcher, None)
+}
+
+struct HdrRailCaption {
+    label: std::sync::Arc<egui::Galley>,
+    value: std::sync::Arc<egui::Galley>,
+    note: Option<std::sync::Arc<egui::Galley>>,
+    pad: f32,
+    header: f32,
+    height: f32,
+}
+
+impl HdrRailCaption {
+    fn measure(p: &Painter, width: f32, scale: f32, text: f32, enabled: bool,
+        label: &str, value: &str, note: &str) -> Self {
+        let s = primitives::sanitize_scale(scale);
+        let pad = steam_skin_settings::settings_field_inset(width, s);
+        let inner = (width - 2.0 * pad).max(1.0);
+        let secondary = steam_skin_settings::COLOR_TEXT_SECONDARY;
+        let ink = if enabled { steam_skin_settings::COLOR_SETTING_LABEL } else { secondary };
+        let wrap = |s: &str, size, color, width: f32| {
+            let mut job = egui::text::LayoutJob::simple(s.to_owned(), w::font(size), color, width.max(1.0));
+            job.wrap.break_anywhere = true;
+            p.layout_job(job)
+        };
+        let value = wrap(value, 14.0*s*text, ink, inner*0.4);
+        let label = wrap(label, 16.0*s*text, ink, inner - value.size().x - 8.0*s);
+        let header = label.size().y.max(value.size().y);
+        let note = (!note.is_empty()).then(|| wrap(note, 12.0*s*text, secondary, inner));
+        let height = (8.0*s + header + note.as_ref().map_or(0.0, |n| 4.0*s+n.size().y)
+            + 6.0*s + 24.0*s + 8.0*s).max(70.0*s);
+        Self { label, value, note, pad, header, height }
+    }
+    fn paint(self, p: &Painter, rect: Rect, slider: WideSlider, fraction: Option<f32>, scale: f32,
+        focused: bool, motion: Option<primitives::SpSliderFocus>) -> Rect {
+        let s = primitives::sanitize_scale(scale);
+        let mut p = p.with_clip_rect(p.clip_rect().intersect(rect));
+        let top = rect.top() + 8.0*s;
+        let left = rect.left() + self.pad;
+        p.galley(pos2(left,top), self.label, Color32::WHITE);
+        p.galley(pos2(rect.right()-self.pad-self.value.size().x,top), self.value, Color32::WHITE);
+        if let Some(note) = self.note {
+            p.galley(pos2(left,top+self.header+4.0*s), note, Color32::WHITE);
+        }
+        let (field, _) = settings_wide_slider_track(rect, slider.kind, s);
+        if field.is_positive() && let Some(value) = fraction.filter(|v| v.is_finite()) {
+            if !slider.enabled { p.set_opacity(0.45); }
+            primitives::paint_sp_slider_control(&p, field, value, None, focused && slider.enabled,
+                false, s, false, motion);
+        }
+        field
+    }
+}
+
+#[test]
+fn w53_hdr_rails_wrap_caption_and_keep_all_detents() {
+    let kind = WideSliderKind::HdrPreview { generation: 2, revision: 7, wake: 3 };
+    let id = Id::unique(("bp-set-row", DISPLAY, "disp-hdr-preview-ev"));
+    let press = wide_slider_pointer_id(id, kind, 5, Some(0.5));
+    for (generation, revision, wake, visit) in [(3,7,3,5), (2,8,3,5), (2,7,4,5), (2,7,3,6)] {
+        assert_ne!(press, wide_slider_pointer_id(id,
+            WideSliderKind::HdrPreview { generation, revision, wake }, visit, Some(0.5)));
+    }
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut checks = Vec::new();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for (scale, text, width) in [(1.0, 1.0, 620.0), (1.42, 1.3, 310.0), (1.5, 1.5, 250.0)] {
+            let face = HdrRailCaption::measure(ui.painter(), width, scale, text, true,
+                "Advanced exposure / Exposition / Belichtung", "+1.25 EV",
+                "Compresses near-gamut highlights; neutral white is unchanged.");
+            let card = Rect::from_min_size(pos2(0.0,0.0),vec2(width,face.height));
+            let (field, _) = settings_wide_slider_track(card, kind, scale);
+            let text_bottom = card.top() + 8.0*scale + face.header
+                + face.note.as_ref().map_or(0.0, |g| 4.0*scale + g.size().y);
+            let room = width - 2.0*face.pad;
+            checks.push(card.contains_rect(field) && field.is_positive() && text_bottom < field.top()
+                && face.label.size().x + 8.0*scale + face.value.size().x <= room + 1.0
+                && face.note.as_ref().is_some_and(|g| g.size().x <= room + 1.0));
+            for steps in [17,7,21] {
+                let rail = WideSlider { kind, steps, enabled: true };
+                checks.push(settings_wide_slider_pick(rail, Some(0.5), field, scale, field.left()) == Some(0)
+                    && settings_wide_slider_pick(rail, Some(0.5), field, scale, field.right()) == Some(steps-1)
+                    && !settings_wide_slider_can_edit(rail, true, Some(0.5))
+                    && !settings_wide_slider_can_edit(rail, false, None));
+            }
+        }
+    });
+    textures.finish(&mut out);
+    assert_eq!(checks.len(), 12);
+    assert!(checks.into_iter().all(|ok| ok));
 }
 
 struct AccessibilityScaleFace {
@@ -7480,7 +7588,10 @@ pub(super) fn draw_choice(
             WideSliderKind::Keyboard(kind) if steam_launcher && keyboard_rails::row_kind(section,&key)==Some(kind)=>Some(kind),
             _=>None,
         };
-        let height = if keyboard.is_some() {
+        let hdr = matches!(slider.kind, WideSliderKind::HdrPreview { .. }).then(||
+            HdrRailCaption::measure(q, width, control_scale, accessibility_scale_text(q),
+                slider.enabled, &label, &value, &note));
+        let height = if let Some(face) = &hdr { face.height } else if keyboard.is_some() {
             keyboard_rails::height(q,width,control_scale,&label,&note,field_label_font,field_note_font)
         } else if steam_launcher && slider.kind == WideSliderKind::AccessibilityViewScale {
             AccessibilityScaleFace::measure(q, width, control_scale, accessibility_scale_text(q),
@@ -7491,7 +7602,9 @@ pub(super) fn draw_choice(
         let (id, hit, shown) = register_row(bp, &key, r);
         let motion = (!skin_overlay && child.is_enabled()).then_some(
             primitives::SpSliderFocus { id, animate: slider.enabled && shown.intersects(row_clip) });
-        let track = if keyboard.is_some() {
+        let track = if let Some(face) = hdr {
+            face.paint(q, shown, slider, slider_fraction, control_scale, hit.focused, motion)
+        } else if keyboard.is_some() {
             keyboard_rails::draw(q,shown,slider,slider_fraction,&label,&note,&value,hit.focused,control_scale,
                 field_label_font,field_note_font,motion)
         }else{paint_settings_wide_slider_with_focus(
