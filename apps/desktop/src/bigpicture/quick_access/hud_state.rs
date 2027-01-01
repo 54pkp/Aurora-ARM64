@@ -569,4 +569,231 @@ mod tests {
         assert_eq!(draw(332.0, Some(8), 4, 100, Some(Off), false), empty);
         assert_eq!(draw(392.0, Some(9), 5, 100, Some(FpsOnly), false), first);
     }
+
+    #[test]
+    fn m44i_hud_reflows_live_insets_after_covered_preview_and_jitter() {
+        use super::super::super::focus::{Focus, Place};
+        use super::super::super::perf_hud_layout::{
+            HudCorner, PerfHudSnapshot, paint_perf_hud_for_managed_game_avoiding_menu,
+        };
+        use PerfOverlayLevel::{DetailVertical, FpsOnly, FullVertical, HorizontalBar, Off};
+        use egui::{Color32, FontDefinitions, FontFamily, Rangef, Rect, Shape, pos2, vec2};
+
+        let ctx = egui::Context::default();
+        let mut fonts = FontDefinitions::default();
+        let fallback = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(ui::widgets::font_semibold(16.0).family, fallback);
+        ctx.set_fonts(fonts);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let theme = ui::Theme::default();
+        let mut focus = Focus::default();
+        let control_id = egui::Id::unique("m44i-hud-control");
+        focus.current = Some(control_id);
+
+        let fill = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        let control_fill = Color32::from_rgb(120, 50, 200);
+        let heading = i18n::t!("Overlay preview");
+        let ram = "1234567890/2345678901 MiB";
+        let mut prior_cover = None;
+        let mut prior_horizontal_plot = None;
+        // A covered drawer scrolls its placeholder while a fresh live paint
+        // uses the current game aperture. Resize and change samples between
+        // real egui passes, never reinitializing Context or its texture cache.
+        for (i, (level, ppp, width, covered, stale, fps)) in [
+            (FullVertical, 1.0, 910.0, false, false, 9876.0),
+            (DetailVertical, 1.5, 560.0, true, false, 0.0),
+            (FullVertical, 1.42, 612.0, true, true, 0.0),
+            (HorizontalBar, 1.42, 720.0, false, false, 61.0),
+            (HorizontalBar, 1.42, 720.0, false, false, 59.0),
+            (DetailVertical, 1.42, 612.0, false, false, 65.0),
+            (FpsOnly, 1.5, 560.0, false, false, 63.0),
+            (Off, 1.5, 560.0, false, false, 0.0),
+            (FullVertical, 1.0, 910.0, false, false, 72.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let screen = Rect::from_min_size(pos2(7.25, 11.75), vec2(width, 480.0));
+            let control = Rect::from_min_size(screen.min + vec2(14.0, 10.0), vec2(185.0, 44.0));
+            let footer =
+                Rect::from_min_max(pos2(screen.left(), screen.bottom() - 34.0), screen.max);
+            let clip = Rect::from_min_max(
+                control.left_bottom(),
+                pos2(control.left() + 330.0, footer.top()),
+            );
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(ppp);
+            let mut snapshot = PerfHudSnapshot {
+                native_fps: Some(fps),
+                ram_used_mib: Some(1_234_567_890),
+                ram_total_mib: Some(2_345_678_901),
+                ..Default::default()
+            };
+            for ms in [8.25, 13.0 + i as f32 * 1.75, 38.0, 12.0] {
+                snapshot.push_frametime(ms);
+            }
+            let mut live = None;
+            let mut extent = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                let control_response = ui.interact(control, control_id, egui::Sense::click());
+                control_response.request_focus();
+                ui.painter().rect_filled(control, 0, control_fill);
+                if covered {
+                    let current = CoveredHudVisit::new(
+                        session(),
+                        NativeQamPaintScope {
+                            viewport: ui.ctx().viewport_id(),
+                            pass: ui.ctx().cumulative_pass_nr(),
+                            ..paint()
+                        },
+                        Some(100 + i as u64),
+                        ui.ctx().cumulative_frame_nr(),
+                    );
+                    let witness = if stale { prior_cover } else { current };
+                    prior_cover = current;
+                    let y = clip.top() - 50.0 * ppp;
+                    let mut rows = super::super::DrawerRows {
+                        ui,
+                        theme: &theme,
+                        focus: &mut focus,
+                        clip,
+                        span: Rangef::new(clip.left(), clip.right()),
+                        y,
+                        s: ppp,
+                        active: true,
+                        place: Place::Page,
+                        open_style: true,
+                    };
+                    if let Some(level) = preview_level(current, witness, Some(level)) {
+                        paint_preview(&mut rows, level, 150);
+                    }
+                    extent = Some(rows.y - y);
+                } else {
+                    live = paint_perf_hud_for_managed_game_avoiding_menu(
+                        ui.ctx(),
+                        level,
+                        &snapshot,
+                        HudCorner::TopLeft,
+                        (42, 7),
+                        [Some(control), Some(footer)],
+                    );
+                }
+            });
+            textures.with_frame(&mut out, |_, out| {
+                assert!((out.pixels_per_point - ppp).abs() < 0.001);
+                assert_eq!(focus.current, Some(control_id));
+                assert_eq!(ctx.memory(|m| m.focused()), Some(control_id));
+                let mut plates = Vec::new();
+                let mut ink = Vec::new();
+                for shape in &out.shapes {
+                    match &shape.shape {
+                        Shape::Rect(r) if r.fill == fill => plates.push((r.rect, shape.clip_rect)),
+                        Shape::Text(t) => {
+                            let snapped =
+                                vec2((t.pos.x * ppp).round(), (t.pos.y * ppp).round()) / ppp;
+                            let bounds = t.galley.mesh_bounds.translate(snapped);
+                            if bounds.intersect(shape.clip_rect).is_positive() {
+                                assert!(
+                                    !bounds
+                                        .intersect(shape.clip_rect)
+                                        .intersect(control)
+                                        .is_positive()
+                                );
+                                if t.galley.text() == ram {
+                                    assert!(shape.clip_rect.expand(0.01).contains_rect(bounds));
+                                }
+                                ink.push(t.galley.text());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let meshes = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                let plate_meshes: Vec<_> = meshes
+                    .iter()
+                    .filter(|primitive| {
+                        matches!(&primitive.primitive, egui::epaint::Primitive::Mesh(mesh)
+                        if mesh.vertices.iter().any(|v| v.color == fill))
+                    })
+                    .collect();
+                if stale || level == Off {
+                    assert!(live.is_none() && extent.unwrap_or_default() == 0.0);
+                    assert!(plates.is_empty() && plate_meshes.is_empty() && ink.is_empty());
+                } else if covered {
+                    assert!(extent.is_some_and(|h| h > 0.0));
+                    assert_eq!(plates.len(), 1);
+                    assert!(clip.contains_rect(plates[0].1));
+                    assert!(!plate_meshes.is_empty());
+                    assert!(plate_meshes.iter().all(|p| clip.contains_rect(p.clip_rect)));
+                    assert!(
+                        ink.contains(&"--"),
+                        "covered frames must paint unknown readings"
+                    );
+                    assert!(!ink.contains(&"9876") && !ink.contains(&ram));
+                } else {
+                    let layout = live.as_ref().expect("space for the current live HUD");
+                    assert_eq!(layout.level, level);
+                    assert!(screen.contains_rect(layout.panel_rect));
+                    assert!(!control.intersect(layout.panel_rect).is_positive());
+                    assert!(!footer.intersect(layout.panel_rect).is_positive());
+                    assert_eq!(plates, [(layout.panel_rect, layout.panel_rect)]);
+                    assert!(
+                        plate_meshes
+                            .iter()
+                            .any(|p| p.clip_rect == layout.panel_rect)
+                    );
+                    assert!(!ink.contains(&heading));
+                    // This actually draws the whole long value, not a shorter
+                    // fragment that happens to fit the new clipped viewport.
+                    assert_eq!(ink.contains(&ram), level == FullVertical);
+                    assert!(
+                        ink.contains(&format!("{fps:.0}").as_str()),
+                        "current FPS {fps}: {ink:?}"
+                    );
+                    assert_eq!(
+                        ink.contains(&"9876"),
+                        i == 0,
+                        "old live frame cannot reappear"
+                    );
+                    assert_eq!(layout.sparkline_rect.is_some(), level != FpsOnly);
+                    if let Some(plot) = layout.sparkline_rect {
+                        let series: Vec<_> = out
+                            .shapes
+                            .iter()
+                            .filter_map(|shape| match &shape.shape {
+                                Shape::Path(path)
+                                    if shape.clip_rect == plot && path.points.len() == 4 =>
+                                {
+                                    Some(&path.points)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        assert_eq!(series.len(), 1, "one current four-sample trace");
+                        assert!(series[0].iter().all(|&point| plot.contains(point)));
+                        if level == HorizontalBar {
+                            // Compare normalized geometry so jitter in frame samples,
+                            // not fractional-DPR translation, drives the difference.
+                            let y = (series[0][1].y - plot.top()) / plot.height();
+                            if let Some(previous) = prior_horizontal_plot.replace(y) {
+                                assert!(
+                                    (previous - y).abs() > 0.01,
+                                    "jitter must update plotted samples"
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
 }
