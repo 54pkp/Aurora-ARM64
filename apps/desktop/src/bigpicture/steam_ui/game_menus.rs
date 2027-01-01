@@ -11767,6 +11767,64 @@ fn account_privacy_action(ui: &mut Ui, focus: &mut Focus, row: Id, area: Rect, c
     account_privacy_action_with_button(ui, focus, row, area, clip, key, label, label, card, s)
 }
 
+
+#[allow(clippy::too_many_arguments)]
+fn account_dlc_privacy_row(ui: &mut Ui, focus: &mut Focus, game: AppId, child: AppId,
+    name: &str, marked: bool, rect: Rect, clip: Rect, key: Option<Id>, card: bool, s: f32,
+    lang: i18n::Lang) -> Option<(Id, AppId, bool)> {
+    let row = Id::unique(("bp-steam-game-privacy-dlc-row", game, child));
+    let mark = if marked { t!("Private", @lang lang) } else { t!("Not marked as private", @lang lang) };
+    let action = if marked { t!("Unmark as private", @lang lang) } else { t!("Mark as private", @lang lang) };
+    account_privacy_action_with_button(ui, focus, row, rect, clip,
+        key.map(|k| k.with(("dlc-review", child, marked))), &format!("{name} ({child}): {mark}"),
+        action, card, s).then_some((row, child, !marked))
+}
+
+#[test]
+fn m45l_dlc_rows_review_only_the_painted_child_on_pad_and_touch() {
+    let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let view = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 760.0));
+    let first = Id::unique(("bp-steam-game-privacy-dlc-row", 42u32, 100u32));
+    let second = Id::unique(("bp-steam-game-privacy-dlc-row", 42u32, 101u32));
+    let mut focus = Focus::default();
+    focus.current = Some(first);
+    let mut pass = |accept, events, visit| {
+        let mut raw = egui::RawInput { screen_rect: Some(view), time: Some(1.0 + ctx.cumulative_frame_nr() as f64 / 60.0),
+            focused: true, events, ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+        let mut hits = Vec::new();
+        let mut out = ctx.run_ui(raw, |ui| {
+            focus.begin(ui, None, accept);
+            for (id, marked, top, name) in [(100, false, 50.0, "First"), (101, true, 150.0, "Second")] {
+                let rect = Rect::from_min_size(pos2(30.0, top), vec2(640.0, 60.0));
+                hits.extend(account_dlc_privacy_row(ui, &mut focus, 42, id, name, marked,
+                    rect, view, Some(Id::new(visit)), true, 1.0, i18n::Lang::English));
+            }
+            focus.end(&[first], first);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        hits
+    };
+    assert!(pass(false, vec![], 1u64).is_empty());
+    assert!(pass(false, vec![], 1).is_empty());
+    assert_eq!(pass(true, vec![], 1), [(first, 100, true)]);
+    let pos = pos2(300.0, 175.0);
+    let contact = |down| vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(2),
+            phase: if down { egui::TouchPhase::Start } else { egui::TouchPhase::End }, pos, force: None },
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: down,
+            modifiers: Default::default() },
+    ];
+    assert!(pass(false, contact(true), 1).is_empty());
+    assert!(pass(false, contact(false), 2).is_empty(), "a new visit cannot inherit the pressed row");
+    assert!(pass(false, vec![], 2).is_empty());
+    assert!(pass(false, vec![], 2).is_empty());
+    assert!(pass(false, contact(true), 2).is_empty());
+    assert_eq!(pass(false, contact(false), 2), [(second, 101, false)]);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId,
     area: Rect, clip: Rect, s: f32, card: bool, scope: Option<AccountPrivacyScope>) -> f32 {
@@ -11854,6 +11912,12 @@ fn paint_account_game_privacy_with_lang(
                     t!("This does not change Steam profile visibility or Steam Networking.", @lang lang),
                     t!("Owned DLC", @lang lang))
             }
+            AccountPrivacyReviewMode::Dlc(child) => {
+                let action = if desired { t!("Mark as private", @lang lang) } else { t!("Unmark as private", @lang lang) };
+                let title = state.apps.as_ref().and_then(|apps| apps.get(&child))
+                    .map(|row| row.name.as_str()).unwrap_or_default();
+                format!("{action}\n{}: {title} ({child})", t!("Owned DLC", @lang lang))
+            }
             AccountPrivacyReviewMode::AlignDlcToGame => {
                 let (align_heading, _, align_note) = account_privacy_align_copy(desired, lang);
                 format!("{align_heading}\n{align_note}\n{}\n{}: {dlc}",
@@ -11901,9 +11965,34 @@ fn paint_account_game_privacy_with_lang(
         let refresh = account_privacy_action(ui, &mut bp.focus, refresh_id, row_at(y), clip,
             key.map(|k| k.with("refresh")), t!("Refresh", @lang lang), card, s);
         y += row_h + gap;
+        let mut row_review = None;
+        if dlc > 0 {
+            let list_id = Id::unique(("bp-steam-game-privacy-dlc-list", id));
+            let expanded = bp.manage.account_privacy.dlc_expanded();
+            let list_label = format!("{} ({dlc})", t!("Owned DLC", @lang lang));
+            let toggle = account_privacy_action_with_button(ui, &mut bp.focus, list_id, row_at(y), clip,
+                key.map(|k| k.with(("dlc-list", expanded))), &list_label,
+                if expanded { "▾" } else { "▸" }, card, s);
+            y += row_h + gap;
+            if toggle {
+                bp.manage.account_privacy.toggle_dlc_list(scope, state);
+                bp.focus.take_press(); bp.focus.pause_frame(); ui.ctx().request_repaint();
+            } else if expanded {
+                for (child, marked) in bp.manage.account_privacy.dlc_rows(scope, state) {
+                    let name = state.apps.as_ref().and_then(|apps| apps.get(&child))
+                        .map(|row| row.name.as_str()).unwrap_or_default();
+                    if let Some(review) = account_dlc_privacy_row(ui, &mut bp.focus, id, child,
+                        name, marked, row_at(y), clip, key, card, s, lang)
+                    { row_review = Some(review); }
+                    y += row_h + gap;
+                }
+            }
+        }
         let opened = live_scope == Some(scope) && (
             (change && bp.manage.account_privacy.begin_review(scope, state, frame, action_id, !private))
             || (align && bp.manage.account_privacy.begin_review(scope, state, frame, align_id, private))
+            || row_review.is_some_and(|(opener, child, desired)|
+                bp.manage.account_privacy.begin_dlc_review(scope, state, frame, opener, child, desired))
         );
         if opened {
             if let Some(layout) = root_layout {

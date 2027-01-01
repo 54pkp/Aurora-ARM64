@@ -112,6 +112,7 @@ fn readback_status(read: &PrivateAppReadback, scope: Scope, state: &State) -> Op
 pub(in crate::bigpicture) enum ReviewMode {
     Invert,
     AlignDlcToGame,
+    Dlc(AppId),
 }
 
 /// Only a proven current `Ready` readback can admit a privacy review.
@@ -157,6 +158,7 @@ pub(in crate::bigpicture) struct RootScrollReturn {
 #[derive(Clone, Copy)]
 struct ParentScroll {
     scope: Scope,
+    observation: u64,
     status: Status,
     scroll: RootScrollReturn,
 }
@@ -181,6 +183,7 @@ struct SyntheticReview {
 /// The actor sends the result before publishing the watch's live proof.
 struct PendingChange {
     desired: bool,
+    dlc: Option<AppId>,
     reply: Option<tokio::sync::oneshot::Receiver<PrivateAppChangeResult>>,
 }
 
@@ -199,6 +202,10 @@ pub(in crate::bigpicture) struct Panel {
     frame: Option<u64>,
     revision: u64,
     watch: Option<PrivateAppWatch>,
+    // Presentation only. A fresh receipt revokes gestures drawn for an old one.
+    presentation: Option<PrivateAppReadback>,
+    observation: u64,
+    dlc_expanded: bool,
     review: Option<Review>,
     pending: Option<PendingChange>,
     fault: Option<Status>,
@@ -218,6 +225,8 @@ impl Panel {
 
     pub(in crate::bigpicture) fn retire(&mut self) {
         self.watch = None;
+        self.presentation = None;
+        self.dlc_expanded = false;
         self.review = None;
         self.pending = None;
         self.fault = None;
@@ -255,6 +264,8 @@ impl Panel {
 
     fn fail(&mut self, reason: Status) {
         self.watch = None;
+        self.presentation = None;
+        self.dlc_expanded = false;
         self.review_parent_scroll = None;
         self.cancelled_parent_scroll = None;
         if let Some(review) = self.review.take() {
@@ -285,6 +296,8 @@ impl Panel {
         // This method is reached only from a real explicit Read/Refresh gesture.
         self.review_return = None;
         self.watch = None;
+        self.presentation = None;
+        self.dlc_expanded = false;
         self.fault = None;
         self.bump();
         self.watch = client.try_watch_private_app(state, scope.app);
@@ -296,6 +309,40 @@ impl Panel {
         let PrivateAppViewState::Ready(read) = self.watch.as_ref()?.state() else { return None };
         readback_status(&read, scope, state)?;
         Some(read)
+    }
+
+    pub(in crate::bigpicture) fn dlc_expanded(&self) -> bool { self.dlc_expanded }
+
+    pub(in crate::bigpicture) fn toggle_dlc_list(&mut self, scope: Scope, state: &State) {
+        if !self.reviewing() && self.readback(scope, state).is_some_and(|read|
+            read.app_ids().is_some_and(|ids| ids.len() > 1))
+        {
+            self.dlc_expanded = !self.dlc_expanded;
+            self.bump();
+        }
+    }
+
+    pub(in crate::bigpicture) fn dlc_rows(&self, scope: Scope, state: &State) -> Vec<(AppId, bool)> {
+        let Some(read) = self.readback(scope, state).filter(|_| self.dlc_expanded) else { return Vec::new() };
+        let Some(ids) = read.app_ids() else { return Vec::new() };
+        // All or nothing: never silently shrink a changed or revoked selection.
+        ids.iter().skip(1).map(|&id| Some((id, read.is_private(id)?)))
+            .collect::<Option<Vec<_>>>().unwrap_or_default()
+    }
+
+    pub(in crate::bigpicture) fn begin_dlc_review(&mut self, scope: Scope, state: &State,
+        frame: u64, opener: Id, id: AppId, desired: bool) -> bool {
+        if !self.dlc_expanded || self.reviewing() || self.frame != Some(frame) { return false; }
+        let Some(readback) = self.readback(scope, state) else { return false };
+        if !self.presentation.as_ref().is_some_and(|p| p.same_observation(&readback))
+            || id == scope.app || readback.is_private(id) != Some(!desired) { return false; }
+        let Some(shown) = readback_status(&readback, scope, state) else { return false };
+        self.bump();
+        self.review = Some(Review {
+            gate: ReviewGate { scope, shown_at: frame, revision: self.revision, desired },
+            mode: ReviewMode::Dlc(id), readback, opener, shown,
+        });
+        true
     }
 
     /// Only a real actor result with a fresh current selection is positive.
@@ -324,13 +371,19 @@ impl Panel {
             // The oneshot alone cannot authorize a value. Wait for the same
             // watch to publish its current owner/epoch/selection witness.
             let observed = match self.watch.as_ref().map(PrivateAppWatch::state) {
-                Some(PrivateAppViewState::Ready(read)) =>
-                    readback_status(&read, scope, state).unwrap_or(Status::Unconfirmed),
+                Some(PrivateAppViewState::Ready(read)) => match readback_status(&read, scope, state) {
+                    Some(summary) => match pending.dlc {
+                        Some(id) if read.is_private(id) == Some(pending.desired) => summary,
+                        Some(_) => Status::Mismatch,
+                        None => change_status(pending.desired, summary),
+                    },
+                    None => Status::Unconfirmed,
+                },
                 Some(PrivateAppViewState::Applying | PrivateAppViewState::Loading) => Status::Applying,
                 Some(PrivateAppViewState::Unavailable(error)) => error_status(error),
                 None => Status::Unconfirmed,
             };
-            let result = change_status(pending.desired, observed);
+            let result = observed;
             match result {
                 Status::Applying => {}
                 Status::Ready { .. } => {
@@ -369,11 +422,17 @@ impl Panel {
             Some(PrivateAppViewState::Ready(read)) => {
                 if let Some(status) = readback_status(&read, scope, state) {
                     if self.review.as_ref().is_some_and(|r|
-                        status != r.shown
+                        status != r.shown || !read.same_observation(&r.readback)
                             || readback_status(&r.readback, scope, state) != Some(r.shown))
                     {
                         self.fail(Status::Expired);
                         return Status::Expired;
+                    }
+                    if !self.presentation.as_ref().is_some_and(|old| old.same_observation(&read)) {
+                        self.presentation = Some(read);
+                        self.observation = self.observation.wrapping_add(1);
+                        self.dlc_expanded = false;
+                        self.bump();
                     }
                     status
                 } else {
@@ -438,9 +497,11 @@ impl Panel {
             return;
         }
         let Some((desired, _, opener, mode)) = self.review_details() else { return };
-        if review_mode_for_status(status, desired) == Some(mode) {
+        if review_mode_for_status(status, desired) == Some(mode)
+            || matches!(mode, ReviewMode::Dlc(_)) && self.review.as_ref().is_some_and(|r| r.shown == status)
+        {
             self.review_parent_scroll = Some(ParentScroll {
-                scope, status, scroll: RootScrollReturn { opener, layout, pos, target },
+                scope, status, observation: self.observation, scroll: RootScrollReturn { opener, layout, pos, target },
             });
         }
     }
@@ -464,7 +525,7 @@ impl Panel {
         let (last_review_frame, parent) = self.cancelled_parent_scroll.take()?;
         if last_review_frame.checked_add(1) != Some(frame)
             || self.scope != scope || scope != Some(parent.scope)
-            || self.status(state) != parent.status
+            || self.status(state) != parent.status || self.observation != parent.observation
         {
             return None;
         }
@@ -521,18 +582,22 @@ impl Panel {
         };
         if observed != review.shown
             || self.readback(review.gate.scope, state)
-                .and_then(|read| readback_status(&read, review.gate.scope, state)) != Some(review.shown)
+                .is_none_or(|read| !read.same_observation(&review.readback))
         {
             self.fail(Status::Expired);
             return false;
         }
-        let Some(intent) = review.readback.confirm_change(review.gate.desired) else {
+        let (intent, dlc) = match review.mode {
+            ReviewMode::Dlc(id) => (review.readback.confirm_dlc_change(id, review.gate.desired), Some(id)),
+            _ => (review.readback.confirm_change(review.gate.desired), None),
+        };
+        let Some(intent) = intent else {
             self.fail(Status::Expired); return false;
         };
         let Some(reply) = client.try_set_private_app_confirmed(state, intent) else {
             self.fail(Status::Unavailable); return false;
         };
-        self.pending = Some(PendingChange { desired: review.gate.desired, reply: Some(reply) });
+        self.pending = Some(PendingChange { desired: review.gate.desired, dlc, reply: Some(reply) });
         true
     }
 
@@ -550,7 +615,7 @@ impl Panel {
         error: PrivateAppActorError,
     ) {
         let (send, receive) = tokio::sync::oneshot::channel();
-        self.pending = Some(PendingChange { desired, reply: Some(receive) });
+        self.pending = Some(PendingChange { desired, dlc: None, reply: Some(receive) });
         assert!(send.send(Err(error)).is_ok());
     }
 
@@ -1021,7 +1086,7 @@ mod tests {
                     private: !desired, dlc: 0, mixed: false,
                 });
                 let (send, receive) = tokio::sync::oneshot::channel();
-                panel.pending = Some(PendingChange { desired, reply: Some(receive) });
+                panel.pending = Some(PendingChange { desired, dlc: None, reply: Some(receive) });
                 assert_eq!(panel.status(&state), Status::Applying);
                 assert!(send.send(Err(PrivateAppActorError::Change(cause))).is_ok());
                 assert_eq!(panel.status(&state), Status::Unconfirmed);
