@@ -1037,4 +1037,114 @@ mod tests {
             assert!(f.notices.borrow().is_empty());
         }
     }
+
+    // Simulate an acknowledged request whose next observation is stale or absent.
+    // The in-memory panel owns the actual state; this wrapper only delays reads.
+    #[derive(Clone, Copy)]
+    enum PostRaiseObservation {
+        StaleActual(u32),
+        Unavailable(usize),
+    }
+
+    struct DelayedReadback {
+        panel: Fake,
+        after_raise: PostRaiseObservation,
+        pending_observation: Cell<Option<PostRaiseObservation>>,
+    }
+
+    impl DelayedReadback {
+        fn new(panel: Fake, after_raise: PostRaiseObservation) -> Self {
+            Self {
+                panel,
+                after_raise,
+                pending_observation: Cell::new(None),
+            }
+        }
+    }
+
+    impl Panel for DelayedReadback {
+        fn read(&self, expected: Option<(&PanelId, u32)>) -> Result<Sample, Fault> {
+            let mut sample = self.panel.read(expected)?;
+            if expected.is_some() {
+                match self.pending_observation.take() {
+                    Some(PostRaiseObservation::StaleActual(raw)) => sample.actual = raw,
+                    Some(PostRaiseObservation::Unavailable(reads)) => {
+                        if reads > 1 {
+                            self.pending_observation
+                                .set(Some(PostRaiseObservation::Unavailable(reads - 1)));
+                        }
+                        return Err(Fault::Unavailable);
+                    }
+                    None => {}
+                }
+            }
+            Ok(sample)
+        }
+
+        fn set_if(&mut self, expected: &Sample, value: u32, valid: &dyn Fn() -> bool) -> Write {
+            let outcome = self.panel.set_if(expected, value, valid);
+            if value > expected.raw && matches!(outcome, Write::Acknowledged) {
+                self.pending_observation.set(Some(self.after_raise));
+            }
+            outcome
+        }
+
+        fn raised(&self, id: &PanelId) -> bool {
+            self.panel.raised(id)
+        }
+
+        fn revoked(&self) {
+            self.panel.revoked();
+        }
+    }
+
+    #[test]
+    fn m49l_stale_actual_after_ack_never_publishes_raise() {
+        let f = Fake::new();
+        let mut lease = Lease::new(
+            DelayedReadback::new(f.clone(), PostRaiseObservation::StaleActual(1041)),
+            2400,
+        );
+        lease.on(&|| true);
+        assert!(f.notices.borrow().is_empty(), "an acknowledged request is not fresh actual brightness");
+        assert!(lease.state == State::Disabled);
+        assert_eq!(&*f.writes.borrow(), &[2400, 1041]);
+        assert_eq!(f.read(None).unwrap().actual, 1041);
+        assert!(lease.pause_readback());
+        lease.on(&|| true);
+        drop(lease);
+        assert_eq!(f.attempts.get(), 2);
+        assert_eq!(&*f.writes.borrow(), &[2400, 1041]);
+        assert!(f.notices.borrow().is_empty());
+    }
+
+    #[test]
+    fn m49l_missing_readback_retires_raise_but_preserves_one_conditional_return() {
+        let f = Fake::new();
+        let mut lease = Lease::new(
+            DelayedReadback::new(f.clone(), PostRaiseObservation::Unavailable(2)),
+            2400,
+        );
+        lease.on(&|| true);
+        assert!(lease.state == State::ReturnOnly(true), "first rollback read sent nothing");
+        assert_eq!(&*f.writes.borrow(), &[2400]);
+        assert_eq!(f.attempts.get(), 1);
+        assert!(f.notices.borrow().is_empty());
+
+        // A later ON must not reinterpret the now-readable target as a proven
+        // raise. The independent pause may prove the baseline after rollback.
+        lease.on(&|| true);
+        assert!(lease.state == State::ReturnOnly(true));
+        assert_eq!(&*f.writes.borrow(), &[2400]);
+        assert!(f.notices.borrow().is_empty());
+        assert!(lease.pause_readback());
+        assert!(lease.state == State::Disabled);
+        assert_eq!(f.read(None).unwrap().actual, 1041);
+        lease.off();
+        lease.on(&|| true);
+        drop(lease);
+        assert_eq!(f.attempts.get(), 2);
+        assert_eq!(&*f.writes.borrow(), &[2400, 1041]);
+        assert!(f.notices.borrow().is_empty());
+    }
 }

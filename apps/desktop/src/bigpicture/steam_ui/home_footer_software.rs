@@ -5,7 +5,17 @@
 pub(crate) struct HomeFooterBackdrop;
 
 pub(crate) fn enqueue_software_footer(p: &Painter, bar: Rect) {
-    p.add(egui::PaintCallback {
+    // Callback shapes do not inherit an egui painter's partial opacity.
+    // Match the native backdrop's guard: a fading footer must not blur at full strength.
+    if !p.is_visible()
+        || p.opacity() < 0.999
+        || !bar.is_finite()
+        || !bar.is_positive()
+        || !bar.intersect(p.clip_rect()).is_positive()
+    {
+        return;
+    }
+    p.with_clip_rect(bar).add(egui::PaintCallback {
         rect: bar,
         callback: std::sync::Arc::new(HomeFooterBackdrop),
     });
@@ -102,6 +112,80 @@ pub(crate) fn blur_footer(rgba: &mut [u8], width: usize, height: usize, rect: Re
             for c in 0..3 {
                 let value: f32 = lerp(lerp(tl[c], tr[c], fx), lerp(bl[c], br[c], fx), fy);
                 rgba[i + c] = value.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod footer_software_tests {
+    use super::*;
+    use crate::test_textures::FrameTextures;
+    use egui::{RawInput, Shape, pos2};
+
+    #[test]
+    fn m49l_software_marker_respects_painter_opacity_and_visible_band() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(41.0, 32.0));
+        let clip = Rect::from_min_max(pos2(2.0, 1.0), pos2(39.0, 29.0));
+        let bar = Rect::from_min_max(pos2(-5.0, 20.75), pos2(46.0, 35.0));
+        for (opacity, bounds, enabled) in [
+            (0.75, bar, false),
+            (0.0, bar, false),
+            (1.0, bar.translate(egui::vec2(0.0, 9.0)), false),
+            (1.0, Rect::from_min_max(pos2(-5.0, 20.75), pos2(f32::INFINITY, 29.0)), false),
+            (1.0, Rect::from_min_max(pos2(4.0, 20.75), pos2(4.0, 29.0)), false),
+            (0.9995, bar, true),
+            (1.0, bar, true),
+        ] {
+            let mut frame = ctx.run_ui(RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            }, |ui| {
+                let mut painter = ui.painter().with_clip_rect(clip);
+                painter.set_opacity(opacity);
+                enqueue_software_footer(&painter, bounds);
+            });
+            textures.finish(&mut frame);
+            let markers: Vec<_> = frame.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Callback(cb) if cb.callback.is::<HomeFooterBackdrop>() => Some((s.clip_rect, cb.rect)),
+                _ => None,
+            }).collect();
+            if enabled {
+                assert_eq!(markers, vec![(clip.intersect(bar), bar)], "opacity {opacity}");
+            } else {
+                assert!(markers.is_empty(), "unexpected software backfill at opacity {opacity}, bounds {bounds:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn m49l_software_blur_limits_odd_tiny_surface_and_preserves_alpha() {
+        for (w, h) in [(1, 1), (1, 13), (17, 1), (17, 13)] {
+            let source: Vec<_> = (0..w * h).flat_map(|i| {
+                [(i * 197 % 253) as u8, (i * 51 % 251) as u8, (i * 17 % 211) as u8, (i * 47 % 256) as u8]
+            }).collect();
+            let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(w as f32, h as f32));
+            // Keep the last pixel row/column (even if it is the only one) and cross the outer edges.
+            let band = Rect::from_min_max(pos2(w as f32 - 1.25, h as f32 - 1.25), pos2(w as f32 + 1.0, h as f32 + 3.0));
+            for dpr in [f32::MIN_POSITIVE, 0.125, 1.42, f32::MAX] {
+                let mut full = source.clone();
+                let mut local = source.clone();
+                blur_footer(&mut full, w, h, whole, dpr);
+                blur_footer(&mut local, w, h, band, dpr);
+                let tail = (w * h - 1) * 4;
+                assert_eq!(&local[..tail], &source[..tail], "{w}x{h} dpr={dpr}");
+                assert_eq!(&local[tail..], &full[tail..]);
+                assert_eq!(local[tail + 3], source[tail + 3]);
+                if w * h > 1 {
+                    assert_ne!(&local[tail..tail + 3], &source[tail..tail + 3]);
+                }
+            }
+            for dpr in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+                let mut local = source.clone();
+                blur_footer(&mut local, w, h, band, dpr);
+                assert_eq!(local, source);
             }
         }
     }

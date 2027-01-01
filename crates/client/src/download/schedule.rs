@@ -1264,4 +1264,103 @@ mod tests {
         book.clear();
         assert_eq!(replacement.deadline(), None); // session end; candidate may not have polled
     }
+
+    #[test]
+    fn m49r_equal_midnight_window_retires_old_label_and_held_receipt() {
+        use crate::HeldReconnectOutcome::{Settled, WindowNotCommitted};
+        const DAY: i64 = 86_400;
+        const START: i64 = DAY - 3600; // 23:00
+        const END: i64 = DAY + 3600; // 01:00 following day
+        let utc = |_| Some(0);
+        let scope = sample_scope();
+        let release = release(77);
+        let night = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(23, 1)),
+            ..Default::default()
+        };
+        let equal = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(0, 0)),
+            ..night
+        };
+        // The real settings adapter maps an enabled but equal-hours window
+        // to an automatic stop, rather than unrestricted time.
+        let equal_from_settings = ThrottlePolicy {
+            auto_updates_enabled: false,
+            allowed_window: None,
+            ..night
+        };
+        let mut book = AutomaticUpdateBook::default();
+        let intent = book
+            .publish(scope.owner, scope.login_epoch, 42, Some(release.clone()))
+            .unwrap();
+        let mut candidate =
+            DeferredAutomatic::new(scope, intent.clone(), native_request(), release.clone());
+        let readback = |rule, now| {
+            book.booked(
+                scope.owner,
+                scope.login_epoch,
+                42,
+                Path::new("fixture-library"),
+                &release,
+                rule,
+                now,
+                utc,
+            )
+            .map(|booking| booking.opening.unix)
+        };
+        let deadline = |unix: i64| {
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(unix as u64))
+        };
+        let writes = Cell::new(0);
+        let write = || writes.set(writes.get() + 1);
+        let observed = START - 1;
+        let Err(WindowNotCommitted(held)) =
+            reconnect_admission_at(&night, 20, None, Some(observed), utc, write)
+        else {
+            panic!("closed original window must reserve the first real reopening");
+        };
+        assert!(candidate.arm((&night, 20), observed, utc));
+        assert_eq!(readback((&night, 20), observed), Some(START));
+        assert_eq!(candidate.deadline(), deadline(START));
+        // Before the actor sees any edit, the same endpoints are restored
+        // under a newer revision. The old timer must not supply the label.
+        assert_eq!(readback((&night, 22), observed), None);
+        // Clock leaps over the old opening to midnight while the edited
+        // window has equal endpoints. Neither form grants a new write.
+        for closed in [&equal, &equal_from_settings] {
+            assert_eq!(readback((closed, 21), DAY), None);
+            assert!(admit(closed, || clock(0, 0), write).is_none());
+            assert!(matches!(
+                reconnect_admission_at(closed, 21, Some(held), Some(DAY), utc, write),
+                Err(Settled)
+            ));
+            assert!(matches!(
+                reconnect_admission_at(closed, 21, None, Some(DAY), utc, write),
+                Err(Settled)
+            ));
+            assert!(!candidate.arm((closed, 21), DAY, utc));
+            assert!(candidate.deadline().is_none());
+        }
+        assert_eq!(writes.get(), 0);
+        // Restore after the exact close, then rewind into the old interval.
+        // Recompute the live offer; the old held capability cannot follow.
+        assert!(candidate.arm((&night, 22), END, utc));
+        assert_eq!(readback((&night, 22), END), Some(DAY + START));
+        assert_eq!(candidate.deadline(), deadline(DAY + START));
+        assert_eq!(readback((&night, 22), DAY), None);
+        assert!(matches!(
+            reconnect_admission_at(&night, 22, Some(held), Some(DAY), utc, write),
+            Err(Settled)
+        ));
+        assert!(!candidate.arm((&night, 22), DAY, utc));
+        assert!(candidate.deadline().is_none());
+        assert_eq!(writes.get(), 0, "an open time or display read is not a queue write");
+        assert!(intent.admit(scope, 42, Some(&release), || {
+            admit(&night, || clock(0, 0), write).is_some()
+        }));
+        assert!(!intent.admit(scope, 42, Some(&release), || {
+            admit(&night, || clock(0, 0), write).is_some()
+        }));
+        assert_eq!(writes.get(), 1);
+    }
 }

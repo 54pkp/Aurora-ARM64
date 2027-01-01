@@ -15427,6 +15427,67 @@ mod tests {
     }
 
     #[test]
+    fn m49r_qam_late_game_receipt_keeps_current_global_cap_and_own_restore() {
+        use FpsLimit::*;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("profiles.json");
+        let app = Some(42);
+        let mut base = m47k_seed(&path);
+        assert!(base.update_active(None, |p| p.fps_limit = Off));
+        assert!(base.update_active(app, |p| p.fps_limit = Off));
+        assert_eq!(save_to_path_verified(&path, &base).unwrap(), base);
+        let mut panel = m47k_open(&path);
+        let limits = finite_fps_limits();
+        let shown = |panel: &Panel, app| {
+            FpsSelection::new(panel.store.active_profile(app).fps_limit,
+                panel.store.remembered_fps(app), &limits).unwrap()
+        };
+        assert_eq!(shown(&panel, app), FpsSelection { selected: Off, resume: Fps40 });
+        let restore_game = shown(&panel, app).edit(None, Some(false), &limits).unwrap();
+        assert!(panel.store.update_active(app, |p| p.fps_limit = restore_game));
+        let intent = panel.persistence.capture_save(&panel.store, app, 1);
+        assert_eq!(panel.saver.enqueue_profile(path.clone(), intent, None, false).unwrap(), 1);
+        panel.persistence.record_selection(1, &panel.store, false);
+        panel.saver.flush();
+        assert!(panel.saver.committed(1));
+
+        // The old write is on disk, but its receipt has not yet reached the panel.
+        assert!(edit_scope(&mut panel.store, app, app, ScopeEdit::PerGame(false)).0);
+        assert_eq!(shown(&panel, app), FpsSelection { selected: Off, resume: Fps30 });
+        let restore_global = shown(&panel, app).edit(None, Some(false), &limits).unwrap();
+        assert!(panel.store.update_active(app, |p| p.fps_limit = restore_global));
+        let step_global = shown(&panel, app).edit(Some(Fps24), None, &limits).unwrap();
+        assert!(panel.store.update_active(app, |p| p.fps_limit = step_global));
+        let intent = panel.persistence.capture_save(&panel.store, app, 2);
+        panel.persistence.record_selection(2, &panel.store, false);
+        panel.poll_save_receipts();
+        assert_eq!(panel.store.active_scope(app), ProfileScope::Global, "late game receipt must not revive an override");
+        assert_eq!(shown(&panel, app), FpsSelection { selected: Fps24, resume: Fps24 });
+        assert_eq!(panel.persistence.status(&panel.store, app), ProfilePersistenceStatus::Pending);
+        assert_eq!(base.per_game[&202], panel.store.per_game[&202]);
+
+        // Save the choice based on the predecessor's verified CAS, not on recapturing user input.
+        assert_eq!(panel.saver.enqueue_profile(path.clone(), intent, None, false).unwrap(), 2);
+        panel.saver.flush();
+        panel.poll_save_receipts();
+        assert!(panel.saver.committed(2));
+        assert_eq!(panel.store, open_for_edit(&path).unwrap().0);
+        assert_eq!(panel.persistence.status(&panel.store, app), ProfilePersistenceStatus::Verified);
+
+        assert!(edit_scope(&mut panel.store, app, app, ScopeEdit::PerGame(true)).0);
+        let step_game = shown(&panel, app).edit(Some(Fps60), None, &limits).unwrap();
+        assert!(panel.store.update_active(app, |p| p.fps_limit = step_game));
+        panel.persist_to(path.clone(), None, true, false);
+        assert!(panel.saver.committed(3));
+        assert_eq!(panel.store, open_for_edit(&path).unwrap().0);
+        assert_eq!(shown(&panel, app), FpsSelection { selected: Fps60, resume: Fps60 });
+        assert_eq!(shown(&panel, None), FpsSelection { selected: Fps24, resume: Fps24 });
+        assert_eq!(panel.store.scope_snapshot(ProfileScope::PerGame(202)),
+            base.scope_snapshot(ProfileScope::PerGame(202)));
+    }
+
+
+    #[test]
     fn w53_m47k_real_worker_keeps_new_global_and_restores_editor_without_rewriting_it() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("profiles.json");

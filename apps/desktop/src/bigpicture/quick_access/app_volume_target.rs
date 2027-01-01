@@ -5447,6 +5447,158 @@ use crate::test_textures::FrameTextures;
     }
 
     #[test]
+    fn m49r_mute_round_trip_preserves_each_track_across_app_switch_and_reorder() {
+        use std::cell::Cell;
+
+        // Two tracks for one game and a same-named track for another game.
+        // Each entry retains distinct native level and mute observations.
+        let order = [41, 42, 47];
+        let mut levels = BTreeMap::from([
+            (41, (74, 19, 38, false)),
+            (42, (75, 19, 62, true)),
+            (47, (80, 20, 57, false)),
+        ]);
+        let raw = |order: &[u32], levels: &BTreeMap<u32, (u64, u32, u8, bool)>| {
+            order.iter().map(|id| {
+                let (serial, pid, gain, muted) = levels[id];
+                let row = w15_stream(*id, serial, pid, Some(gain), if muted { "yes" } else { "no" });
+                if *id == 47 {
+                    row.replace("steam.app_id = \"42\"", "steam.app_id = \"99\"")
+                } else {
+                    row
+                }
+            }).collect::<String>()
+        };
+        let static_reply = |tool: &str, args: &[&str]| {
+            match (tool, args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+                ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+                ("/usr/bin/cat", ["/proc/20/stat"]) => Some(w15_start(20, 733)),
+                _ => panic!("unexpected in-memory request: {tool} {args:?}"),
+            }
+        };
+        let observe = |raw: &str| {
+            observe_pulse_tracks(&mut |tool, args| {
+                if (tool, args) == ("pactl", ["list", "sink-inputs"].as_slice()) {
+                    Some(raw.to_owned())
+                } else {
+                    static_reply(tool, args)
+                }
+            }, None).unwrap()
+        };
+        let bind = |p: Publication<'_>, index: u32, live: &Arc<AtomicBool>| {
+            let tracks = active_tracks(p);
+            assert_eq!(tracks.iter().map(|s| s.stream_id.as_str()).collect::<Vec<_>>(), ["41", "42", "47"]);
+            let track = tracks.into_iter().find(|s| s.stream_id == index.to_string()).unwrap();
+            let was = track.observed_pulse_mute().unwrap();
+            Intent {
+                binding: select_stream(None, p, track).unwrap(),
+                // A synthetic visit signal, equivalent to the host's
+                // old-area revocation, without running an actual host.
+                visit: Arc::clone(live),
+                gain_basis: None,
+                owner_lease: None,
+                visible_lease: None,
+                change: TrackChange::Mute { was, set: !was },
+            }
+        };
+        let a = w15_owner();
+        let b = AudioScope { playing: Some(99), playing_revision: 9, ..a };
+        let a_return = AudioScope { playing_revision: 10, ..a };
+        let visit = Arc::new(AtomicBool::new(true));
+        let initial = observe(&raw(&order, &levels));
+        let a_first = Publication {
+            backend: StreamBackend::ObservedPulseSinkInput, owner: Some(a), streams: &initial,
+        };
+        let old = bind(a_first, 41, &visit);
+        let pending_peer = bind(a_first, 42, &visit);
+        assert_eq!(old.authorize(a_first), Some(("41", TrackChange::Mute { was: false, set: true })));
+
+        let shuffled = [47, 42, 41];
+        let mut writes = Vec::new();
+        let write = |intent: &Intent, levels: &mut BTreeMap<u32, (u64, u32, u8, bool)>,
+                     writes: &mut Vec<(u32, bool)>, new_order: &[u32]| {
+            let roster = Cell::new(order.as_slice());
+            execute_pulse(intent, 80, || true, |tool, args| match (tool, args) {
+                ("pactl", ["list", "sink-inputs"]) => Some(raw(roster.get(), levels)),
+                ("pactl", ["set-sink-input-mute", id, bit]) => {
+                    assert!(matches!(*bit, "0" | "1"));
+                    let target = id.parse::<u32>().unwrap();
+                    let set = *bit == "1";
+                    writes.push((target, set));
+                    levels.get_mut(&target).unwrap().3 = set;
+                    roster.set(new_order);
+                    Some(String::new())
+                }
+                _ => static_reply(tool, args),
+            })
+        };
+        assert!(write(&old, &mut levels, &mut writes, &shuffled));
+
+        let reordered = observe(&raw(&shuffled, &levels));
+        assert!(old.authorize(Publication { streams: &reordered, ..a_first }).is_none(),
+            "the old On proposal was spent by the observed mute");
+        let b_view = Publication { owner: Some(b), streams: &reordered, ..a_first };
+        assert!(pending_peer.authorize(b_view).is_none(), "scope change rejects old app's peer");
+        visit.store(false, Ordering::Release);
+        assert!(!execute_pulse(&pending_peer, 80, || true, |_, _| {
+            panic!("retired visit cannot ask even the synthetic provider")
+        }));
+
+        let current = bind(b_view, 47, &Arc::new(AtomicBool::new(true)));
+        assert!(write(&current, &mut levels, &mut writes, &shuffled));
+        let returned = observe(&raw(&shuffled, &levels));
+        let a_view = Publication { owner: Some(a_return), streams: &returned, ..a_first };
+        let unmute = bind(a_view, 41, &Arc::new(AtomicBool::new(true)));
+        assert_eq!(unmute.authorize(a_view), Some(("41", TrackChange::Mute { was: true, set: false })));
+        assert!(write(&unmute, &mut levels, &mut writes, &order));
+
+        assert_eq!(writes, [(41, true), (47, true), (41, false)]);
+        assert_eq!(levels, BTreeMap::from([
+            (41, (74, 19, 38, false)), (42, (75, 19, 62, true)), (47, (80, 20, 57, true)),
+        ]));
+    }
+
+    #[test]
+    fn m49r_mute_contact_dies_on_reflow_scope_change_or_new_readback() {
+        let off = ControlObservation {
+            gain_visible: true, observed_mute: Some(false), mute_visible: true,
+        };
+        let on = ControlObservation { observed_mute: Some(true), ..off };
+        let unknown = ControlObservation { observed_mute: None, ..off };
+        // Same control/input meaning can continue. A held pad action or
+        // pointer contact may not continue on a replacement, changed
+        // readback, or offscreen mute row, independently of gain visibility.
+        assert_eq!(off.continues(off, true), (true, true));
+        assert_eq!(off.continues(off, false), (false, false));
+        assert_eq!(off.continues(on, true), (false, false));
+        assert_eq!(off.continues(unknown, true), (false, false));
+        assert_eq!(off.continues(ControlObservation { mute_visible: false, ..off }, true),
+            (true, false));
+        assert_eq!(on.continues(on, true), (true, true));
+
+        let first = Rect::from_min_max(Pos2::new(10.0, 90.0), Pos2::new(200.0, 140.0));
+        let moved = first.translate(vec2(0.0, 60.0));
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        let origin = first.center();
+        let contact = track_drag_contact(&[pointer(origin, true)], None, true, false,
+            |pos| first.contains(pos)).expect("original physical mouse contact");
+        assert!(mute_release_matches(&[pointer(origin, false)], contact, first, false));
+        assert!(!mute_release_matches(&[pointer(origin, false)], contact, moved, false),
+            "release at the old location cannot be awarded to the moved control");
+        let crossed = [Event::PointerMoved(origin), pointer(moved.center(), false)];
+        assert!(!mute_release_matches(&crossed, contact, moved, false),
+            "same release with old path is not a current hit");
+        let fresh = moved.center();
+        let contact = track_drag_contact(&[pointer(fresh, true)], None, true, false,
+            |pos| moved.contains(pos)).expect("fresh physical contact in new bounds");
+        assert!(mute_release_matches(&[pointer(fresh, false)], contact, moved, false));
+    }
+
+    #[test]
     fn w15_rejects_replaced_scope_process_service_endpoint_scroll_and_late_reply() {
         let raw = w15_stream(41, 74, 19, Some(38), "no");
         let intent = w15_intent(&raw, TrackChange::Volume(45));

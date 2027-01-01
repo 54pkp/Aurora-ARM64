@@ -998,6 +998,43 @@ fn generate_salt_hex() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn draft_leading_zero_delete_and_cancel_stay_local_and_redacted() {
+        use crate::bigpicture::pin_modal::{PinLockModal, PinModalOutcome, PinModalPurpose};
+
+        let ctrl = PinLockController::unconfigured();
+        let before = ctrl.clone();
+        let mut first = PinLockModal::open(PinModalPurpose::ConfigureNew, 1);
+        let mut other = PinLockModal::open(PinModalPurpose::ConfigureNew, 1);
+        // Synthetic keypad inputs only. These drafts are never submitted or saved.
+        for (a, b) in [(0, 9), (2, 8), (6, 7)] {
+            assert!(first.push_digit(a, &ctrl, 1));
+            assert!(other.push_digit(b, &ctrl, 1));
+        }
+        assert_eq!(first.entered_len(), MIN_PIN_LEN - 1);
+        assert!(matches!(PinCode::from_digits("026"), Err(PinValidationError::TooShort)));
+        assert!(format!("{first:?}").contains("<redacted>"));
+        assert!(format!("{first:?}") == format!("{other:?}"), "same-length drafts must redact their values");
+
+        assert!(first.push_digit(4, &ctrl, 1));
+        assert_eq!(first.entered_len(), MIN_PIN_LEN);
+        let code = PinCode::from_digits("0264").unwrap();
+        assert_eq!(code.keys.first(), Some(&PinInputKey::Digit(0)));
+        assert_eq!(code.len(), MIN_PIN_LEN);
+        assert!(format!("{code:?}") == format!("{:?}", PinCode::from_digits("9871").unwrap()));
+
+        // A last-symbol edit restores the short state, not the empty/cancelled state.
+        assert!(first.backspace());
+        assert_eq!(first.entered_len(), MIN_PIN_LEN - 1);
+        assert!(format!("{first:?}") == format!("{other:?}"), "same-length drafts must redact their values");
+        assert_eq!(first.handle_back(), PinModalOutcome::Cancelled);
+        assert_eq!(first.entered_len(), 0);
+        assert!(!first.backspace());
+        assert_eq!(other.entered_len(), MIN_PIN_LEN - 1);
+        assert!(ctrl == before);
+        assert!(!ctrl.is_configured());
+    }
+
     fn deck_pin() -> PinCode {
         PinCode::new(vec![
             PinInputKey::Lb,
