@@ -1144,10 +1144,29 @@ impl ActionLayerEngine {
         let exists = self
             .active_action_set()
             .is_some_and(|set| set.layers.contains_key(layer_name));
-        if !exists {
+        if !exists || !self.layer_stack.try_push(layer_name) {
             return false;
         }
-        self.layer_stack.try_push(layer_name)
+        // Stack commands may arrive more than once between physical samples.
+        // Retire superseded owners now, so removing the override before the
+        // next tick cannot restore an old hold timer or pending release.
+        let admitted;
+        let pressed = if self.blocked_until_up.is_empty() {
+            &self.last_physical_inputs
+        } else {
+            admitted = self.last_physical_inputs.difference(&self.blocked_until_up)
+                .cloned().collect();
+            &admitted
+        };
+        let mut runtimes = std::mem::take(&mut self.runtimes);
+        runtimes.retain(|input, r| {
+            self.resolve_binding_owner(input, pressed).is_some_and(|(binding, layer, shift)| {
+                r.owner.layer.as_deref() == layer && r.owner.shift == shift && &r.binding == binding
+            })
+        });
+        self.runtimes = runtimes;
+        self.refresh_active_actions();
+        true
     }
 
     /// Roll back the active layer stack to at most `depth` layers.
@@ -1318,6 +1337,10 @@ impl ActionLayerEngine {
     fn retire_removed_layer_runtimes(&mut self) {
         let stack = &self.layer_stack;
         self.runtimes.retain(|_, r| r.owner.layer.as_deref().is_none_or(|layer| stack.contains(layer)));
+        self.refresh_active_actions();
+    }
+
+    fn refresh_active_actions(&mut self) {
         // Report withdrawal immediately, even between ticks. Another held input
         // can legitimately still own the same logical action.
         self.last_active_actions = self.runtimes.values().filter(|r| r.active)
@@ -1946,6 +1969,70 @@ mod tests {
         assert!(engine.tick(&inputs(&["a","b"]), 4).is_empty()); // first real tap
         assert_eq!(engine.tick(&inputs(&[]), 5), actions(&["BaseRelease"]));
         assert_eq!(engine.tick(&inputs(&["b"]), 6), actions(&["Double"]));
+    }
+
+    #[test]
+    fn m43h_held_override_retires_only_superseded_outputs_between_samples() {
+        let mut engine = ActionLayerEngine::new();
+        engine.register_action_set(
+            ActionSet::new("Play")
+                .with_binding("a", ActionBinding::regular("BaseA"))
+                .with_binding("x", ActionBinding::regular("Shared"))
+                .with_binding("y", ActionBinding::regular("Shared"))
+                .with_layer(ActionLayer::new("Hold")
+                    .with_binding("a", ActionBinding::regular("OverrideA"))
+                    .with_binding("x", ActionBinding::regular("OverrideX"))),
+        );
+        let held = inputs(&["a", "x", "y"]);
+        assert_eq!(engine.tick(&held, 1), actions(&["BaseA", "Shared"]));
+        assert!(engine.push_layer("Hold"));
+        // No fabricated press for the new owner before a real sample.
+        // The other physical owner of Shared must survive.
+        assert_eq!(engine.active_actions(), &actions(&["Shared"]));
+        assert_eq!(engine.tick(&held, 2), actions(&["OverrideA", "OverrideX", "Shared"]));
+        assert!(engine.remove_layer("Hold"));
+        assert!(!engine.remove_layer("Hold"));
+        assert_eq!(engine.active_actions(), &actions(&["Shared"]));
+        assert_eq!(engine.tick(&held, 3), actions(&["BaseA", "Shared"]));
+        assert!(engine.tick(&inputs(&[]), 4).is_empty());
+    }
+
+    #[test]
+    fn m43h_promote_and_release_between_samples_cannot_resurrect_old_edge() {
+        let edge = ActionBinding::new("Release", ActivatorKind::ReleasePress);
+        let base = ActionSet::new("Play")
+            .with_binding("side", ActionBinding::new("SideRelease", ActivatorKind::ReleasePress))
+            .with_layer(ActionLayer::new("Hold").with_binding("a", edge.clone()))
+            .with_layer(ActionLayer::new("Custom").with_binding("a", edge));
+        let mut engine = ActionLayerEngine::new();
+        engine.register_action_set(base.clone());
+        assert!(engine.push_layer("Hold"));
+        assert!(engine.push_layer("Custom"));
+        assert!(engine.tick(&inputs(&["a", "side"]), 1).is_empty());
+
+        // A held-layer promotion wins even when commands resolve to identical values.
+        assert!(engine.push_layer("Hold"));
+        assert_eq!(engine.layer_stack().len(), 2);
+        assert!(engine.remove_layer("Hold"));
+        assert!(!engine.remove_layer("Hold"));
+        assert_eq!(engine.layer_stack().as_slice(), &["Custom".to_owned()]);
+        assert_eq!(engine.tick(&inputs(&[]), 2), actions(&["SideRelease"]));
+
+        // An explicit reload retires a press and a reconnect requires neutral.
+        assert!(engine.tick(&inputs(&["a"]), 3).is_empty());
+        let updated = base.with_binding("a", ActionBinding::regular("NewBase"));
+        engine.register_action_set(updated);
+        assert!(engine.active_actions().is_empty());
+        assert_eq!(engine.layer_stack().as_slice(), &["Custom".to_owned()]);
+        assert!(engine.tick(&inputs(&["a"]), 4).is_empty());
+        assert!(engine.tick(&inputs(&[]), 5).is_empty());
+        assert!(engine.tick(&inputs(&["a"]), 6).is_empty());
+        engine.on_disconnect();
+        assert!(engine.active_actions().is_empty());
+        assert!(engine.tick(&inputs(&["a"]), 7).is_empty());
+        assert!(engine.tick(&inputs(&[]), 8).is_empty());
+        assert!(engine.tick(&inputs(&["a"]), 9).is_empty());
+        assert_eq!(engine.tick(&inputs(&[]), 10), actions(&["Release"]));
     }
 
     #[test]
