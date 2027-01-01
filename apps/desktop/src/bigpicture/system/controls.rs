@@ -939,6 +939,7 @@ pub struct Controls {
     bt_quick_is_primary: bool,
     bt_quick_in_flight: bool,
     qam_radio_receipt: Option<QamRadioReceipt>,
+    qam_explicit_airplane: Option<(bool, NetworkObservation)>,
     pub app_streams: Vec<AppAudioStream>,
     pub(in crate::bigpicture) app_stream_backend: Option<StreamBackend>,
     pub mic_source_id: Option<String>,
@@ -1303,6 +1304,12 @@ impl Controls {
 
     pub(in crate::bigpicture) fn qam_mixer_receipt(&self) -> Option<&QamMixerReceipt> {
         self.qam_mixer_receipt.as_ref()
+    }
+
+    /// Never infer the native QAM switch from Wi-Fi/Bluetooth or health alone.
+    pub(in crate::bigpicture) fn qam_airplane_readback(&self, now: Instant) -> Option<bool> {
+        if self.unavailable || self.loading { return None; }
+        self.qam_explicit_airplane.filter(|(_, stamp)| stamp.fresh(now)).map(|(enabled, _)| enabled)
     }
 
     /// Read only the receipt issued for this exact submission. Current radio
@@ -2349,6 +2356,7 @@ fn adjust_audio_with_standby<B: Backend>(
 fn adjust_radio(
     backend: &mut impl Backend,
     request: RadioRequest,
+    require_opposite_readback: bool,
     allowed: &dyn Fn() -> bool,
 ) -> (Radios, bool, RadioError) {
     let before = backend.radios();
@@ -2363,6 +2371,11 @@ fn adjust_radio(
         RadioState::Unavailable => return (before, false, RadioError::Unavailable),
         RadioState::Unknown => return (before, false, RadioError::Unconfirmed),
         RadioState::On | RadioState::Off => {}
+    }
+    // A queued native Airplane press cannot reuse a replaced preflight
+    // when the worker first sees that the requested state is already current.
+    if require_opposite_readback && request.satisfied_by(&before) {
+        return (before, false, RadioError::Unconfirmed);
     }
     let wrote = allowed() && backend.set_radio(request);
     backend.invalidate_radio_cache();
@@ -3057,7 +3070,8 @@ fn execute_with_proofs<B: Backend>(backend: &mut B, job: &Job, running: impl Fn(
         let radio_fresh = || running() && queued.elapsed() < RADIO_FRESH_WINDOW;
         let sample_at = Instant::now();
         backend.begin(sample_at + RADIO_JOB_DEADLINE);
-        let (radios, ok, err) = adjust_radio(backend, req, &radio_fresh);
+        let require_opposite = job.qam_radio_id.is_some() && matches!(req, RadioRequest::Airplane(_));
+        let (radios, ok, err) = adjust_radio(backend, req, require_opposite, &radio_fresh);
         report.radios = Some(radios);
         report.radio_sampled_at = Some(sample_at);
         report.radio_error = if ok { RadioError::None } else { err };
@@ -4244,7 +4258,7 @@ impl State {
         -> Result<Option<u64>, RadioError>
     {
         if self.bt_quick_worker.is_some() || self.active.radio.is_some() || self.queued.radio.is_some()
-            || with_receipt && matches!(req, RadioRequest::Wifi(_))
+            || with_receipt && matches!(req, RadioRequest::Wifi(_) | RadioRequest::Airplane(_))
                 && (self.active.wifi.is_some() || self.queued.wifi.is_some())
         {
             return Err(RadioError::Unconfirmed);
@@ -5451,6 +5465,13 @@ impl State {
         state.settings_output_read_pending = !state.unavailable && self.settings_audio_pending().0;
         state.qam_output_receipt = self.qam_output_receipt.clone();
         state.radios = radios;
+        state.qam_explicit_airplane = self.report.radios.zip(self.radio_observation)
+            .filter(|(sample, stamp)| stamp.fresh(now) && sample.airplane_mode == radios.airplane_mode)
+            .and_then(|(sample, stamp)| match sample.airplane_mode {
+                RadioState::On => Some((true, stamp)),
+                RadioState::Off => Some((false, stamp)),
+                _ => None,
+            });
         for request in [self.active.radio, self.queued.radio].into_iter().flatten() {
             state.pending_wifi_radio |= request.affects_wifi();
             state.pending_bluetooth_radio |= request.affects_bluetooth();
@@ -7200,6 +7221,10 @@ impl SystemMonitor {
 
     pub fn set_airplane_mode(&mut self, enable: bool, ctx: &egui::Context) {
         let _ = self.queue_radio(RadioRequest::Airplane(enable), false, ctx);
+    }
+
+    pub(in crate::bigpicture) fn set_qam_airplane(&mut self, enable: bool, ctx: &egui::Context) -> Result<u64, RadioError> {
+        self.queue_radio(RadioRequest::Airplane(enable), true, ctx)?.ok_or(RadioError::Unconfirmed)
     }
 
     pub(in crate::bigpicture) fn set_qam_wifi(&mut self, enable: bool, ctx: &egui::Context) -> Result<u64, RadioError> {
@@ -10491,6 +10516,109 @@ fn w52_qam_radio_receipt_survives_other_results_and_never_confirms_old_token() {
     }, None);
     assert_eq!(state.cached_at(now).controls.qam_radio_result(id), None);
     assert_eq!(state.cached_at(now).controls.qam_radio_result(next), Some(Ok(None)));
+
+    let mut state = State::default();
+    state.report.radios = Some(Radios { wifi: Off, bluetooth: Off, airplane_mode: Off, ssh_active: false });
+    state.network_generation = 1;
+    state.radio_observation = Some(NetworkObservation { generation: 1, at: now });
+    state.refresh.last = Some(now);
+    assert_eq!(state.cached_at(now).controls.qam_airplane_readback(now), Some(false));
+
+    state.report.radios.as_mut().unwrap().ssh_active = true;
+    assert_eq!(state.admit_radio(RadioRequest::Airplane(true), true, now), Err(RadioError::SshSessionActive));
+    assert!(state.queued.radio.is_none());
+    state.report.radios.as_mut().unwrap().ssh_active = false;
+
+    let mut old_id = None;
+    for target in [true, false] {
+        let id = state.admit_radio(RadioRequest::Airplane(target), true, now).unwrap().unwrap();
+        if let Some(previous) = old_id {
+            assert_ne!(id, previous);
+            state.finish_qam_radio(previous, Ok(target), now);
+            assert_eq!(state.cached_at(now).controls.qam_radio_result(previous), None);
+        }
+        assert_eq!(state.cached_at(now).controls.qam_radio_result(id), Some(Ok(None)));
+        assert_eq!(state.admit_radio(RadioRequest::Airplane(target), true, now), Err(RadioError::Unconfirmed));
+        let (job, a, l) = state.next_slow();
+        assert!(matches!(job.radio, Some(RadioRequest::Airplane(value)) if value == target));
+        assert_eq!(job.qam_radio_id, Some(id));
+        let mut sample = state.report.radios.unwrap();
+        sample.airplane_mode = if target { On } else { Off };
+        state.complete_slow(Report {
+            network_generation: job.network_generation,
+            radios: Some(sample),
+            radio_sampled_at: Some(now),
+            qam_radio_result: Some((id, Ok(target))),
+            ..Report::default()
+        }, a, l);
+        let projected = state.cached_at(now);
+        assert_eq!(projected.controls.qam_radio_result(id), Some(Ok(Some(target))));
+        assert_eq!(projected.controls.qam_airplane_readback(now), Some(target));
+        assert_eq!(state.admit_radio(RadioRequest::Airplane(target), true, now), Err(RadioError::Unconfirmed));
+        assert!(state.queued.radio.is_none());
+        old_id = Some(id);
+    }
+
+    let late = now + NETWORK_OBSERVATION_VALID + Duration::from_secs(1);
+    assert_eq!(state.cached_at(late).controls.qam_airplane_readback(late), None);
+    assert_eq!(state.admit_radio(RadioRequest::Airplane(true), true, late), Err(RadioError::Unconfirmed));
+    assert!(state.queued.radio.is_none());
+    state.radio_observation = Some(NetworkObservation { generation: 10, at: late });
+    state.report.radios.as_mut().unwrap().airplane_mode = RadioState::Unknown;
+    state.report.radios.as_mut().unwrap().bluetooth = On;
+    assert_eq!(state.cached_at(late).controls.qam_airplane_readback(late), None);
+    assert_eq!(state.admit_radio(RadioRequest::Airplane(true), true, late), Err(RadioError::Unconfirmed));
+    assert!(state.queued.radio.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn w53_qam_airplane_worker_requires_fresh_opposite_readback() {
+    struct RadioBackend { radios: Radios, writes: Vec<RadioRequest> }
+    impl Backend for RadioBackend {
+        fn audio(&mut self) -> Option<Audio> { None }
+        fn set_volume(&mut self, _: &Target, _: u8) -> bool { false }
+        fn set_mute(&mut self, _: &Target, _: bool) -> bool { false }
+        fn select(&mut self, _: &Target) -> bool { false }
+        fn light(&mut self) -> Option<Light> { None }
+        fn set_light(&mut self, _: &Backlight, _: u32) -> bool { false }
+        fn telemetry(&mut self) -> Health { Health::default() }
+        fn radios(&mut self) -> Radios { self.radios }
+        fn set_radio(&mut self, req: RadioRequest) -> bool {
+            self.writes.push(req);
+            let RadioRequest::Airplane(target) = req else { panic!("unexpected radio operation"); };
+            self.radios.airplane_mode = if target { RadioState::On } else { RadioState::Off };
+            true
+        }
+    }
+
+    let mut backend = RadioBackend {
+        radios: Radios { airplane_mode: RadioState::Off, ..Radios::default() },
+        writes: Vec::new(),
+    };
+    let enable = RadioRequest::Airplane(true);
+    backend.radios.ssh_active = true;
+    let (_, ok, reason) = adjust_radio(&mut backend, enable, true, &|| true);
+    assert!(!ok);
+    assert_eq!(reason, RadioError::SshSessionActive);
+    backend.radios.ssh_active = false;
+    let (_, ok, reason) = adjust_radio(&mut backend, enable, true, &|| false);
+    assert!(!ok);
+    assert_eq!(reason, RadioError::Unconfirmed);
+    backend.radios.airplane_mode = RadioState::On; // hardware wins the preflight race
+    let (_, ok, reason) = adjust_radio(&mut backend, enable, true, &|| true);
+    assert!(!ok);
+    assert_eq!(reason, RadioError::Unconfirmed);
+    assert!(backend.writes.is_empty());
+
+    backend.radios.airplane_mode = RadioState::Off;
+    let disable = RadioRequest::Airplane(false);
+    for req in [enable, disable] {
+        let (readback, ok, reason) = adjust_radio(&mut backend, req, true, &|| true);
+        assert!(ok && req.satisfied_by(&readback));
+        assert_eq!(reason, RadioError::None);
+    }
+    assert_eq!(backend.writes, [enable, disable]);
 }
 
 #[cfg(test)]
