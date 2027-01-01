@@ -544,6 +544,7 @@ fn native_upcoming(
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 pub(crate) struct NativeThroughputHistory {
+    local_clock: Option<std::time::Instant>,
     origin: Option<std::time::Instant>,
     samples: std::collections::VecDeque<ThroughputBucket>,
     peak: Option<u64>,
@@ -649,6 +650,25 @@ impl NativeThroughputHistory {
 
     fn second(origin: std::time::Instant, now: std::time::Instant) -> Option<u64> {
         Some(now.checked_duration_since(origin)?.as_secs_f64().round() as u64)
+    }
+
+    // Only a trusted read of this process's clock may start a new era.
+    // A separately ordered/late receipt still goes through precedes_latest.
+    fn observe_local_clock(&mut self, now: std::time::Instant) {
+        let previous = self.local_clock.replace(now);
+        if !previous.is_some_and(|old| now < old) {
+            return;
+        }
+        let had_window = self.current.is_some() || self.producer.latest.is_some()
+            || self.producer.invalidated;
+        *self = Self {
+            local_clock: Some(now),
+            paused: self.paused,
+            // Retire both the observed rates and the producer's moving
+            // average. Time catching up cannot confirm the old rates again.
+            producer: ProducerRateWindow { invalidated: had_window, ..Default::default() },
+            ..Default::default()
+        };
     }
 
     fn precedes_latest(&self, now: std::time::Instant) -> bool {
@@ -757,11 +777,15 @@ impl NativeThroughputHistory {
     fn fresh_sample(&self, now: std::time::Instant) -> Option<(std::time::Instant, u64, u64)> {
         // Real native events are published about twice a second. Four
         // missed nominal ticks do not renew the last instantaneous rate.
+        if self.local_clock.is_some_and(|old| now < old) { return None; }
         self.current.filter(|(at, _, _)| !self.paused &&
             now.checked_duration_since(*at).is_some_and(|dt| dt <= NATIVE_RATE_FRESHNESS))
     }
 
     pub(crate) fn view(&self, now: std::time::Instant, paused: bool) -> NativeThroughputView {
+        if self.local_clock.is_some_and(|old| now < old) {
+            return NativeThroughputView::default();
+        }
         if self.paused && !paused {
             // A newer UI snapshot cannot turn the paused timeline into a
             // resumed one before either admitted source crosses the boundary.
@@ -3483,6 +3507,8 @@ impl Downloads {
             return;
         };
         let worker = capsule_worker(state);
+        let now = std::time::Instant::now();
+        self.capsule.graph.observe_local_clock(now);
         // Do not accept a retained per-App row or queue after even a
         // same-account re-login without a fresh actor publication.
         if let Event::HeldDownloads { owner, .. } = event {
@@ -3495,14 +3521,13 @@ impl Downloads {
                     && let Some(d) = state.downloads.get(&w.app)
                     && !state.download_held(w.app) && !state.download_queue.contains(&w.app)
                 {
-                    self.capsule.graph.pause_boundary(std::time::Instant::now(),
+                    self.capsule.graph.pause_boundary(now,
                         d.paused || native_transfer_pause(state, w.app).is_some());
                 }
             }
             return;
         }
         if matches!(event, Event::DownloadQueue(_)) { self.capsule.queue_scope = Some(scope); }
-        let now=std::time::Instant::now();
         if let Event::Link(link)=event {
             self.capsule.prune_results(scope,state,worker);
             if self.capsule.scope==Some(scope) && self.capsule.announced==worker {
@@ -3946,6 +3971,7 @@ impl Extension for Downloads {
     fn tick(&mut self, ctx: &mut Ctx) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
+            self.capsule.graph.observe_local_clock(std::time::Instant::now());
             self.retry_after_reconnect(ctx);
             self.poll_native_reorder(ctx);
         }
@@ -5918,6 +5944,41 @@ mod download_policy_tests {
         assert_eq!(graph.view(at(6000), false).rates, None);
         graph.record_status(at(12_000), &tick, (0, 8000), false);
         assert_eq!(graph.view(at(12_000), false).peak, None);
+    }
+
+    #[test]
+    fn w53_m43f_native_rate_clock_rollback_retires_window_until_fresh_ticks() {
+        use model::{DownloadPhase as P, DownloadStatus as D};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut tick = D { phase: P::Downloading, downloaded: 100, disk_done: 50, ..D::default() };
+        let mut history = NativeThroughputHistory::default();
+
+        history.observe_local_clock(at(8_000));
+        history.record_status(at(8_000), &tick, (50, 30), false);
+        assert_eq!(history.view(at(8_000), false).rates, Some((50, 30)));
+        // Read-before-poll must also hide a future window.
+        assert_eq!(history.view(at(500), false).rates, None);
+        history.observe_local_clock(at(500));
+        assert_eq!(history.view(at(8_000), false).rates, None);
+        assert_eq!(history.view(at(8_000), false).peak, None);
+
+        for n in 0..9 {
+            let now = at(500 + n * 500);
+            history.observe_local_clock(now);
+            history.record_status(now, &tick, (50, 30), false);
+            assert_eq!(history.view(now, false).rates, None);
+        }
+        tick.downloaded += 10;
+        let now = at(5_000);
+        history.observe_local_clock(now);
+        history.record_status(now, &tick, (11, 7), false);
+        assert_eq!(history.view(now, false).rates, Some((11, 7)));
+        // An out-of-order receipt is not a trusted local clock observation.
+        history.record_status(at(4_999), &tick, (999, 999), false);
+        assert_eq!(history.view(now, false).rates, Some((11, 7)));
+        assert_eq!(history.view(at(7_001), false).rates, None);
     }
 
     #[test]
