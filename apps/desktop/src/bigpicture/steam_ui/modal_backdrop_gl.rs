@@ -291,6 +291,18 @@ fn key(power: bool) -> Id {
 pub(crate) struct PowerBackdrop(Option<State>);
 impl PowerBackdrop {
     pub(crate) fn new(ctx: &Context, has_glow: bool) -> Self {
+        let power = std::env::var_os("AURORA_EXPERIMENTAL_POWER_BACKDROP").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        Self::with_power_opt_in(ctx, has_glow, power)
+    }
+
+    // Test the exact renderer admission without changing process environment.
+    #[cfg(test)]
+    pub(super) fn new_for_power_test(ctx: &Context, has_glow: bool, power: bool) -> Self {
+        Self::with_power_opt_in(ctx, has_glow, power)
+    }
+
+    fn with_power_opt_in(ctx: &Context, has_glow: bool, power: bool) -> Self {
         // A new renderer admission supersedes both keys even when the
         // replacement cannot use Glow. Delayed callbacks holding the old
         // Arc must fail closed; only its old owner may destroy GL handles.
@@ -300,8 +312,6 @@ impl PowerBackdrop {
             }
         }
         let state = has_glow.then(State::default);
-        let power = std::env::var_os("AURORA_EXPERIMENTAL_POWER_BACKDROP").as_deref()
-            == Some(std::ffi::OsStr::new("1"));
         ctx.data_mut(|d| {
             d.remove::<State>(key(false));
             d.remove::<State>(key(true));
@@ -334,12 +344,13 @@ pub(crate) fn paint_power_backdrop(
     rect: Rect,
     picture_scale: f32,
     extent: f32,
-    active: bool,
+    _active: bool,
 ) {
+    // As with a centered dialog, the visible material outlives input
+    // admission. The shared painter still checks extent, opacity and visibility;
+    // the Power-specific renderer opt-in and current ROOT stamp remain required.
     shared::paint_power_backdrop(p, rect, picture_scale, extent, |blur| {
-        active
-            .then(|| same_frame_callback(p, Surface::Power, blur, false, None))
-            .flatten()
+        same_frame_callback(p, Surface::Power, blur, false, None)
     });
 }
 

@@ -489,7 +489,8 @@ fn draw_context_menu_modal(
     // The input gate may close before the last visible frame. Keep its
     // disabled painter separate from the explicit appearance of the list.
     let foreground_extent = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 0.0 };
-    let foreground_opacity = ui.opacity() * foreground_extent;
+    let inherited_opacity = ui.opacity();
+    let foreground_opacity = inherited_opacity * foreground_extent;
     let mut disabled;
     let ui = if !active {
         focus.take_press();
@@ -613,7 +614,11 @@ fn draw_context_menu_modal(
             // material belongs underneath that translucent footer too, but
             // the list, caption and outside hit strips keep their aperture.
             // Never widen a local/cropped canvas or a secondary viewport.
-            let p = ui.painter();
+            // Input fencing dims a disabled child automatically. D01 is a
+            // material, not a disabled control: use the inherited opacity
+            // exactly, never force an already faded parent to opaque.
+            let mut p = ui.painter().clone();
+            p.set_opacity(inherited_opacity);
             let full_root = ui.ctx().content_rect();
             let material = if ui.ctx().viewport_id() == egui::ViewportId::ROOT
                 && full_root.is_finite() && full_root.is_positive()
@@ -627,7 +632,7 @@ fn draw_context_menu_modal(
             };
             // One original D01 submission (dim, blur and opacity policy
             // unchanged) before the sharp card, not a second footer veil.
-            super::modal_backdrop_gl::paint_power_backdrop(p, material, s, extent, active);
+            super::modal_backdrop_gl::paint_power_backdrop(&p, material, s, extent, active);
         }
     } else {
         let opacity = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
@@ -6458,6 +6463,17 @@ mod tests {
                                 assert!(!press_left, "retired A must not replay");
                                 assert!(row_rect.is_positive());
                                 let shapes = flat_shapes(&out);
+                                if mode == 0 {
+                                    let alpha = (255.0 * 0.85 * extent).round() as u8;
+                                    let veils: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+                                        egui::Shape::Rect(r) if r.rect == full && r.fill.r() == 0
+                                            && r.fill.g() == 0 && r.fill.b() == 0 && r.fill.a() > 0 =>
+                                            Some(r.fill.a()),
+                                        _ => None,
+                                    }).collect();
+                                    assert_eq!(veils, if alpha > 0 { vec![alpha] } else { vec![] },
+                                        "D01 is independent of the foreground and input admission");
+                                }
                                 let text_ink = |value: &str| shapes.iter().find_map(|shape| match shape {
                                     egui::Shape::Text(t) if t.galley.job.text == value => Some(t.fallback_color),
                                     _ => None,
@@ -6498,6 +6514,124 @@ mod tests {
                                         egui::Shape::LineSegment { points, stroke }
                                             if (points[1].x - points[0].x - card_rect.width()).abs() < 0.1
                                                 && stroke.color == SpPalette::FIELD_SEPARATOR.gamma_multiply(extent))));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_power_modal_first_open_and_cancel_keep_full_backdrop_veil_and_gl_blur() {
+        use eframe::egui_glow::CallbackFn;
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for text_pct in [100, 150] {
+                    for ppp in [1.0, 1.42] {
+                        for has_glow in [false, true] {
+                            for power_opt_in in [false, true] {
+                                for inherited_opacity in [1.0, 0.5] {
+                                    let ctx = egui::Context::default();
+                                    let mut textures = crate::test_textures::FrameTextures::default();
+                                    ui::install_fonts(&ctx);
+                                    // An in-memory renderer registration; never run a GL callback.
+                                    let _owner = super::super::modal_backdrop_gl::PowerBackdrop::new_for_power_test(
+                                        &ctx, has_glow, power_opt_in);
+                                    let full = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+                                    let screen = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - 42.0));
+                                    let model = PowerModalModel {
+                                        in_game: false, power_supported: true, sleep_available: true,
+                                        shutdown_available: true, restart_available: true,
+                                        show_exit_big_picture: false, show_unavailable_client_lifecycle: false,
+                                        desktop_switch_available: true, status_notes: Vec::new(),
+                                    };
+                                    let mut focus = Focus::default();
+                                    let mut scroll = Scroller::default();
+                                    let selected = power_row_id(PowerAction::Sleep);
+                                    let mut row = Rect::NOTHING;
+                                    // Parent root fence, explicit input fence, settled, cancellation
+                                    // start/middle/zero. Retire a synthetic old press and release.
+                                    for (index, (extent, active, root_fenced)) in [
+                                        (1.0, true, true), (1.0, false, false), (1.0, true, false),
+                                        (1.0, false, false), (0.5, false, false), (0.0, false, false),
+                                    ].into_iter().enumerate() {
+                                        let effective_active = active && !root_fenced && extent > 0.0;
+                                        let events = match index {
+                                            3 => vec![w18_touch(1, egui::TouchPhase::Start, row.center()),
+                                                w18_primary(true, row.center())],
+                                            4 => vec![w18_touch(1, egui::TouchPhase::End, row.center()),
+                                                w18_primary(false, row.center())],
+                                            _ => Vec::new(),
+                                        };
+                                        let mut result = (None, false);
+                                        let mut registered = false;
+                                        let mut press_left = false;
+                                        let mut parent = (false, 0.0);
+                                        let mut current_ppp = 0.0;
+                                        let mut live_root = Rect::NOTHING;
+                                        let mut raw = egui::RawInput {
+                                            screen_rect: Some(full), focused: true, events, ..Default::default()
+                                        };
+                                        raw.viewports.entry(egui::ViewportId::ROOT).or_default()
+                                            .native_pixels_per_point = Some(ppp);
+                                        let mut out = ctx.run_ui(raw, |ui| {
+                                            super::super::settings_paint::publish_native_text_scale(ui.ctx(), text_pct);
+                                            if root_fenced { ui.disable(); }
+                                            ui.set_opacity(inherited_opacity);
+                                            live_root = ui.ctx().content_rect();
+                                            current_ppp = ui.ctx().pixels_per_point();
+                                            focus.current = Some(selected);
+                                            focus.begin(ui, None, !effective_active);
+                                            result = draw_power_modal_for_client_root(
+                                                ui, &mut focus, &mut scroll, screen, 1.0, 1.0, extent, 0.0,
+                                                active, &model, [false; 2], Some(PowerRootGeometry {
+                                                    scale: 1.0, header_h: 40.0,
+                                                }));
+                                            registered = focus.exists(selected);
+                                            press_left = focus.take_press();
+                                            parent = (ui.is_enabled(), ui.opacity());
+                                            if effective_active {
+                                                row = ui.ctx().read_response(selected).map_or(Rect::NOTHING, |r| r.rect);
+                                            }
+                                        });
+                                        textures.finish(&mut out);
+                                        assert_eq!(live_root, full);
+                                        assert_eq!(current_ppp, ppp);
+                                        assert_eq!(parent, (!root_fenced, inherited_opacity));
+                                        assert_eq!(result, (None, false));
+                                        assert_eq!(registered, effective_active);
+                                        assert!(!press_left, "old A must not survive the input fence");
+                                        if effective_active { assert!(row.is_positive() && screen.contains_rect(row)); }
+                                        let raw_alpha = (255.0_f32 * 0.85 * extent).round() as u8;
+                                        let expected = Color32::from_black_alpha(raw_alpha)
+                                            .gamma_multiply(inherited_opacity);
+                                        let veils: Vec<_> = out.shapes.iter().enumerate().filter_map(|(i, s)| match &s.shape {
+                                            egui::Shape::Rect(r) if r.rect == full && r.fill.r() == 0
+                                                && r.fill.g() == 0 && r.fill.b() == 0 && r.fill.a() > 0 =>
+                                                Some((i, r.fill, s.clip_rect)),
+                                            _ => None,
+                                        }).collect();
+                                        let callbacks: Vec<_> = out.shapes.iter().enumerate().filter_map(|(i, s)| match &s.shape {
+                                            egui::Shape::Callback(cb) => Some((i, cb, s.clip_rect)),
+                                            _ => None,
+                                        }).collect();
+                                        assert_eq!(veils.len(), usize::from(raw_alpha > 0));
+                                        if let Some((_, fill, clip)) = veils.first() {
+                                            assert_eq!(*fill, expected, "frame {index}: only the inherited fade applies");
+                                            assert!(clip.contains_rect(full));
+                                        }
+                                        assert_eq!(callbacks.len(), usize::from(
+                                            has_glow && power_opt_in && inherited_opacity >= 0.999 && extent > 0.0),
+                                            "frame {index}: visual lifetime, not input lifetime");
+                                        if let Some((at, cb, clip)) = callbacks.first() {
+                                            assert!(cb.callback.is::<CallbackFn>());
+                                            assert_eq!(cb.rect, full);
+                                            assert!(clip.contains_rect(full));
+                                            assert!(*at < veils[0].0, "sample before the one D01 veil");
+                                        }
+                                    }
                                 }
                             }
                         }
