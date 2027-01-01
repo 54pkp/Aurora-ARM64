@@ -48,15 +48,16 @@ static ELIGIBLE: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 static GRAVITY: AtomicU64 = AtomicU64::new(0);
 
-/// Only a pending explicit request can survive until its first foreground
-/// grant. Once bound, any grant loss or source change destroys it, including
+/// A request made without a foreground grant may wait for its first one.
+/// A request that has seen a grant cannot follow a regrant, even before the
+/// first sensor packet. A grant loss or source change destroys it, including
 /// a completed bias. Nothing here is persisted or copied from activity tests.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 pub(super) enum GameBias {
     #[default]
     Idle,
-    Waiting { until: Instant },
+    Waiting { until: Instant, front_grant: Option<u64> },
     Bound { epoch: u64, until: Instant, last_report: Instant, estimate: Estimate },
 }
 
@@ -73,12 +74,21 @@ impl GameBias {
     }
 
     pub(super) fn reconcile(&mut self, epoch: Option<u64>, now: Instant, bind: bool) {
+        let epoch = epoch.filter(|value| *value != 0);
         match self {
-            Self::Waiting { until } if now >= *until => *self = Self::Idle,
-            Self::Waiting { until } if bind && epoch.is_some_and(|epoch| epoch != 0) => {
-                let mut estimate = Estimate::default();
-                estimate.begin_game(now);
-                *self = Self::Bound { epoch: epoch.unwrap(), until: *until, last_report: now, estimate };
+            Self::Waiting { until, front_grant } => {
+                if now >= *until || (front_grant.is_some() && *front_grant != epoch) {
+                    *self = Self::Idle;
+                } else if let Some(epoch) = epoch {
+                    if bind {
+                        let mut estimate = Estimate::default();
+                        estimate.begin_game(now);
+                        *self = Self::Bound { epoch, until: *until, last_report: now, estimate };
+                    } else {
+                        // Seeing a grant pins the request, but only the reader can start sampling.
+                        *front_grant = Some(epoch);
+                    }
+                }
             }
             Self::Bound { epoch: bound, until, last_report, estimate }
                 if epoch != Some(*bound)
@@ -96,7 +106,10 @@ impl GameBias {
         self.reconcile(epoch, now, false);
         match action {
             BiasAction::Start if matches!(self.state(), BiasState::Idle | BiasState::Applied { .. }) => {
-                *self = Self::Waiting { until: now + Self::REQUEST_AGE };
+                *self = Self::Waiting {
+                    until: now + Self::REQUEST_AGE,
+                    front_grant: epoch.filter(|value| *value != 0),
+                };
             }
             BiasAction::Cancel | BiasAction::Clear => *self = Self::Idle,
             _ => {} // Inspect and repeated Start are never a lease renewal.
@@ -139,16 +152,57 @@ impl GameBias {
         true
     }
 
-    pub(super) fn lose_foreground(&mut self) {
-        if matches!(self, Self::Bound { .. }) { *self = Self::Idle; }
-    }
-
     pub(super) fn bias(&self) -> pads::gyro::GyroBias {
         match self.state() {
             BiasState::Applied { offset_deg_s } => pads::gyro::GyroBias { offset_deg_s, calibrated: true },
             _ => Default::default(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m42v_start_on_visible_game_cannot_cross_regrant_before_first_packet() {
+    use std::time::Duration;
+    let now = Instant::now();
+    let after = now + Duration::from_millis(1);
+    for observed in [None, Some(42)] {
+        let mut bias = GameBias::default();
+        assert_eq!(bias.control(BiasAction::Start, Some(41), now), BiasState::Waiting);
+        assert!(!bias.sampling(), "only the input worker starts collecting");
+        bias.reconcile(observed, after, true);
+        bias.reconcile(Some(42), after, true);
+        assert_eq!(bias.state(), BiasState::Idle, "a new grant must not inherit the old Start");
+        assert!(bias.estimate().is_none() && !bias.bias().calibrated);
+    }
+    let mut same = GameBias::default();
+    same.control(BiasAction::Start, Some(41), now);
+    same.reconcile(Some(41), after, true);
+    assert!(same.sampling(), "the same foreground still gets its explicit request");
+}
+
+#[cfg(test)]
+#[test]
+fn m42v_pending_start_survives_only_until_its_first_game_grant() {
+    use std::time::Duration;
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let mut bias = GameBias::default();
+    bias.control(BiasAction::Start, None, now);
+    bias.reconcile(None, at(1), false);
+    assert_eq!(bias.state(), BiasState::Waiting, "explicit pre-focus selection is supported");
+    bias.reconcile(Some(41), at(2), false); // compositor grants; no sensor observation yet
+    assert!(!bias.sampling());
+    bias.reconcile(Some(42), at(3), false); // same pad and window, different grant
+    bias.reconcile(Some(42), at(4), true);
+    assert_eq!(bias.state(), BiasState::Idle, "an unpolled first grant is not reusable");
+
+    bias.control(BiasAction::Start, None, at(5));
+    bias.reconcile(Some(43), at(6), false);
+    bias.reconcile(Some(43), at(7), true);
+    assert!(bias.sampling(), "collect only on the first verified grant");
+    bias.reconcile(Some(43), at(7) + pads::GYRO_REPORT_MAX_AGE, false);
+    assert_eq!(bias.state(), BiasState::Idle, "no report means no renewal");
 }
 
 // Isolate this sampler from the unrelated SDL/evdev roster. In particular,
@@ -985,7 +1039,7 @@ fn w52_game_tuning_cannot_replace_or_extend_the_exact_pending_arm() {
     assert_eq!(arm_tune(Some(&arm), 5, key, next), ArmTune::CalibrationOwnsArm);
     assert_eq!(arm_tune(Some(&arm), 5, key, cfg), ArmTune::Unchanged);
     assert_eq!(arm.selection.config, cfg);
-    let GameBias::Waiting { until } = &arm.bias else { panic!("original request preserved"); };
+    let GameBias::Waiting { until, .. } = &arm.bias else { panic!("original request preserved"); };
     assert_eq!(*until, now + Duration::from_secs(15));
     assert_eq!(arm_tune(Some(&arm), 6, key, next), ArmTune::Replace,
         "a new source never borrows the old request");
@@ -1220,7 +1274,8 @@ pub fn authorize_odin_gyro_game(
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     {
         let before = arm.bias.state();
-        arm.bias.lose_foreground();
+        // A grant that comes and goes between two reader polls still counts.
+        arm.bias.reconcile(Some(lease.epoch), Instant::now(), false);
         if arm.bias.state() != before {
             arm.source_revision = if arm.source_revision != 0 {
                 arm.source_revision.checked_add(1).unwrap_or(0)
@@ -1855,7 +1910,7 @@ pub(super) mod motion {
             assert_eq!(game_bias.control(BiasAction::Start, None, base), BiasState::Waiting);
             game_bias.reconcile(Some(1), base, true);
             out.clear();
-            game_bias.lose_foreground();
+            game_bias.reconcile(None, base, false);
             assert_eq!(game_bias.state(), BiasState::Idle);
             assert!(!game_bias.bias().calibrated);
             tick(&mut lane, &mut out, s1, 0x08, 7, -125.);
