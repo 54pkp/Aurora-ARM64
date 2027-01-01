@@ -319,11 +319,39 @@ enum GroupReviewPhase {
     Waiting(ScopedGroupPending),
     Preview(model::GroupInviteInfo, u64),
     Denied,
-    Joining(ScopedGroupPending, model::GroupInviteInfo),
+    Joining(ScopedGroupPending, model::GroupInviteInfo, GroupJoinDestination),
     Unknown,
     Confirmed(model::GroupInviteInfo),
     ConfirmedRevoked,
 }
+// Joining can observe a usable destination before its private receipt arrives.
+// If that exact destination is withdrawn, a late success confirms only the
+// write; it must not authorize opening a later same-number group or room.
+#[derive(Clone, Copy)]
+enum GroupJoinDestination {
+    Unobserved,
+    Seen,
+    Revoked,
+}
+
+impl GroupJoinDestination {
+    fn observe(&mut self, member: bool) {
+        *self = match (*self, member) {
+            (Self::Unobserved, true) => Self::Seen,
+            (Self::Seen, false) => Self::Revoked,
+            (state, _) => state,
+        };
+    }
+
+    fn confirmed(mut self, info: &model::GroupInviteInfo, member: bool) -> GroupReviewPhase {
+        self.observe(member);
+        match self {
+            Self::Revoked => GroupReviewPhase::ConfirmedRevoked,
+            _ => GroupReviewPhase::Confirmed(info.clone()),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct GroupReview {
     ticket: GroupInviteTicket,
@@ -335,7 +363,7 @@ impl GroupReview {
     // A transiently missing/denied destination must not resurrect an old
     // Resolve nonce or Open-group permission when that same number returns.
     fn revalidate_destination(&mut self, state: &client::State, now: u64) -> bool {
-        match &self.phase {
+        match &mut self.phase {
             GroupReviewPhase::Preview(info, _) => {
                 let member = GroupInviteUi::open_member(state, info);
                 if !GroupInviteUi::info_is_current(state, &self.ticket, info, now)
@@ -344,6 +372,9 @@ impl GroupReview {
                     return true;
                 }
                 self.destination_observed |= member;
+            }
+            GroupReviewPhase::Joining(_, info, destination) => {
+                destination.observe(GroupInviteUi::open_member(state, info));
             }
             GroupReviewPhase::Confirmed(info) => {
                 let member = GroupInviteUi::open_member(state, info);
@@ -419,7 +450,7 @@ impl GroupInviteUi {
         if let Some(r) = self.review.take() {
             match r.phase {
                 GroupReviewPhase::Waiting(pending) => pending.revoke(),
-                GroupReviewPhase::Joining(pending, _) => {
+                GroupReviewPhase::Joining(pending, _, _) => {
                     pending.revoke();
                     self.note_uncertain(r.ticket.ref_id());
                 }
@@ -480,11 +511,12 @@ impl GroupInviteUi {
                         this.presented = None;
                     } else { ui.ctx().request_repaint_after(GROUP_INVITE_LOOKUP_WAIT.saturating_sub(age)); }
                 }
-                GroupReviewPhase::Joining(pending, info) => {
+                GroupReviewPhase::Joining(pending, info, destination) => {
                     if let Some(receipt) = pending.receive() {
                         review.phase = match receipt {
                             client::GroupReceipt::Joined {group_id, chat_id, ..}
-                                if group_id == info.group_id && chat_id == info.chat_id => GroupReviewPhase::Confirmed(info.clone()),
+                                if group_id == info.group_id && chat_id == info.chat_id => destination.confirmed(
+                                    info, Self::open_member(&f.app.state, info)),
                             client::GroupReceipt::Rejected(_) => GroupReviewPhase::Denied,
                             _ => {
                                 this.note_uncertain(review.ticket.ref_id());
@@ -676,7 +708,7 @@ impl GroupInviteUi {
             return match &r.phase {
                 GroupReviewPhase::Waiting(_) => (0, t!("Loading invite…").into()),
                 GroupReviewPhase::Denied => (1, t!("Invitation unavailable · Retry preview").into()),
-                GroupReviewPhase::Joining(_, _) => (0, t!("Join request pending").into()),
+                GroupReviewPhase::Joining(_, _, _) => (0, t!("Join request pending").into()),
                 GroupReviewPhase::Unknown => (1, t!("Join not confirmed · Recheck membership").into()),
                 GroupReviewPhase::ConfirmedRevoked => (1, t!("Membership confirmed · Recheck group").into()),
                 GroupReviewPhase::Confirmed(info) => {
@@ -813,7 +845,7 @@ impl GroupInviteUi {
                         ticket.reference.clone(), info.group_id, info.chat_id, group_wake(ui.ctx()))
                         .and_then(|p| ScopedGroupPending::new(p, ticket.login, client::GroupOp::Join));
                     review.at = std::time::Instant::now();
-                    review.phase = pending.map(|p| GroupReviewPhase::Joining(p, info))
+                    review.phase = pending.map(|p| GroupReviewPhase::Joining(p, info, GroupJoinDestination::Unobserved))
                         .unwrap_or(GroupReviewPhase::Denied);
                     self.review_focus = (bp.focus.current == Some(id)).then_some(id);
                 }
@@ -3476,6 +3508,43 @@ mod tests {
         state.chat_groups.insert(5, destination);
         assert!(!confirmed.revalidate_destination(&state, 19));
         assert!(matches!(confirmed.phase, GroupReviewPhase::ConfirmedRevoked));
+    }
+
+    #[test]
+    fn m46j_join_receipt_cannot_reopen_a_destination_withdrawn_while_waiting() {
+        let (mut state, login, tickets) = group_ticket_fixture();
+        let [ticket, second] = tickets.as_slice() else { panic!("two live invites"); };
+        let info = model::GroupInviteInfo {
+            key: ticket.reference.key(), group_id: 5, chat_id: 6, name: "fixture".into(),
+            avatar_url: None, member_count: 1, banned: false, kick_expires: 0, expires: 20,
+            already_member: false,
+        };
+        let destination = model::ChatGroup { id: 5, my_rank: 50,
+            rooms: vec![model::ChatRoomChannel { id: 6, ..Default::default() }], ..Default::default() };
+        let observe_member = |current: &client::State| GroupInviteUi::open_member(current, &info);
+        let mut pending = GroupJoinDestination::Unobserved;
+        pending.observe(observe_member(&state)); // Ordinary absent-before-first-readback.
+        assert!(matches!(pending.confirmed(&info, false), GroupReviewPhase::Confirmed(_)));
+        assert!(ticket.live(&state, Some(login)) && second.live(&state, Some(login)));
+        state.chat_groups.insert(5, destination.clone());
+        pending.observe(observe_member(&state));
+        assert!(matches!(pending.confirmed(&info, true), GroupReviewPhase::Confirmed(_)));
+        assert!(matches!(pending.confirmed(&info, false), GroupReviewPhase::ConfirmedRevoked),
+            "the withdrawal and receipt may reach the UI on the same frame");
+
+        state.chat_groups.remove(&5);
+        pending.observe(observe_member(&state));
+        state.chat_groups.insert(5, destination);
+        pending.observe(observe_member(&state));
+        let mut invites = GroupInviteUi { login: Some(login), ..Default::default() };
+        invites.review = Some(GroupReview { ticket: ticket.clone(), at: std::time::Instant::now(),
+            phase: pending.confirmed(&info, observe_member(&state)), destination_observed: false });
+        assert!(matches!(invites.review.as_ref().unwrap().phase, GroupReviewPhase::ConfirmedRevoked));
+        assert_eq!(invites.review_presentation(&state, ticket).0, 1, "fresh readback only");
+        assert_eq!(invites.review_presentation(&state, second).0, 1, "peer has no old write result");
+        assert_ne!(ticket.widget_id(1), second.widget_id(1));
+        assert!(matches!(GroupJoinDestination::Unobserved.confirmed(&info, observe_member(&state)),
+            GroupReviewPhase::Confirmed(_)), "a new separately confirmed attempt remains usable");
     }
 
     #[test]

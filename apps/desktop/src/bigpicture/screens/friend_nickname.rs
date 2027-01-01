@@ -859,6 +859,120 @@ mod tests {
     }
 
     #[test]
+    fn m46j_nickname_direct_handoff_and_reconnect_require_new_save() {
+        with_nickname_demo(
+            "m46j_nickname_direct_handoff_and_reconnect_require_new_save",
+            "AURORA_M46J_NICKNAME_HANDOFF_CHILD",
+            |ctx, app| {
+                let mut textures = FrameTextures::default();
+                let opener = Id::unique(("bp-friend-act", "nickname"));
+                let draw = |textures: &mut FrameTextures, bp: &mut BigPicture,
+                            app: &mut SteamApp, a| {
+                    nickname_frame(ctx, textures, bp, app, 1.0, a, vec![]).0
+                };
+                let retire_tick = |textures: &mut FrameTextures, bp: &mut BigPicture,
+                                   app: &SteamApp| {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput { focused: true, ..Default::default() },
+                        |ui| retire(bp, app, ui.ctx()),
+                    );
+                    textures.finish(&mut out);
+                };
+                let open_editor = |textures: &mut FrameTextures, bp: &mut BigPicture,
+                                   app: &mut SteamApp| {
+                    draw(textures, bp, app, false);
+                    bp.focus.current = Some(opener);
+                    draw(textures, bp, app, false);
+                    draw(textures, bp, app, true);
+                    assert!(bp.friend_nickname.is_some(), "witnessed friend action");
+                };
+
+                for outcome in [client::NicknameOutcome::Observed, client::NicknameOutcome::Rejected] {
+                    let mut bp = BigPicture::default();
+                    bp.open(Page::Friend(13), 1.0);
+                    app.state.link = client::Link::Online;
+                    app.state.personas.get_mut(&13).unwrap().nickname = Some("first alias".into());
+                    app.state.personas.get_mut(&17).unwrap().nickname = Some("second alias".into());
+                    open_editor(&mut textures, &mut bp, app);
+                    assert!(close_keyboard(&mut bp));
+                    let old = bp.friend_nickname.as_mut().unwrap();
+                    old.text = "submitted first alias".into();
+                    let (sender, receipt) = std::sync::mpsc::channel();
+                    old.advance(Stage::Pending(
+                        PendingReceipt::Synthetic(receipt), Instant::now() + Duration::from_secs(15),
+                    ));
+                    let old_cancel = old.id("cancel");
+                    let labels = draw(&mut textures, &mut bp, app, false);
+                    assert!(labels.iter().any(|label| label == t!("Waiting for confirmation")));
+
+                    // A new friend page can arrive before the pending nickname
+                    // gets a chance to draw again. No Back on the old result.
+                    bp.open(Page::Friend(17), 2.0);
+                    if outcome == client::NicknameOutcome::Observed {
+                        app.state.personas.get_mut(&13).unwrap().nickname =
+                            Some("submitted first alias".into());
+                    }
+                    sender.send(outcome).unwrap();
+                    retire_tick(&mut textures, &mut bp, app);
+                    assert!(bp.friend_nickname.is_none(), "retire before observing the old result");
+                    open_editor(&mut textures, &mut bp, app);
+                    let new = bp.friend_nickname.as_mut().unwrap();
+                    assert_eq!(new.scope.friend.recipient, 17);
+                    assert_ne!(new.id("cancel"), old_cancel);
+                    assert_eq!(new.text, "second alias");
+
+                    let draft = "\u{4e2d}".repeat(171);
+                    new.text = draft.clone();
+                    assert!(close_keyboard(&mut bp));
+                    let labels = draw(&mut textures, &mut bp, app, false);
+                    assert!(labels.iter().any(|label| label == &DraftProblem::TooLong.notice()));
+                    assert!(!labels.iter().any(|label| label == t!("Save")
+                        || label == t!("Saved") || label == t!("Failed")));
+                    assert_eq!(bp.friend_nickname.as_ref().unwrap().text, draft);
+
+                    // An offline/reconnecting page cannot keep an editable
+                    // witness; re-entry after a reconnection starts afresh.
+                    app.state.link = client::Link::Reconnecting { attempt: 1, retry_in: 0 };
+                    retire_tick(&mut textures, &mut bp, app);
+                    assert!(bp.friend_nickname.is_none() && !bp.osk_open());
+                    bp.focus.current = Some(opener);
+                    let labels = draw(&mut textures, &mut bp, app, true);
+                    assert!(bp.friend_nickname.is_none());
+                    assert!(!labels.iter().any(|label| label == t!("Saved") || label == t!("Failed")));
+                    app.state.link = client::Link::Online;
+                    app.state.personas.get_mut(&17).unwrap().nickname = Some("refreshed second".into());
+
+                    open_editor(&mut textures, &mut bp, app);
+                    assert_eq!(bp.friend_nickname.as_ref().unwrap().text, "refreshed second");
+                    bp.friend_nickname.as_mut().unwrap().text = "explicit second retry".into();
+                    assert!(close_keyboard(&mut bp));
+                    let field = bp.friend_nickname.as_ref().unwrap().id("field");
+                    let save = bp.friend_nickname.as_ref().unwrap().id("save");
+                    bp.focus.current = Some(old_cancel);
+                    let labels = draw(&mut textures, &mut bp, app, true);
+                    assert!(labels.iter().any(|label| label == t!("Save")));
+                    assert!(matches!(bp.friend_nickname.as_ref().unwrap().stage, Stage::Edit));
+                    bp.focus.current = Some(save);
+                    draw(&mut textures, &mut bp, app, false);
+                    draw(&mut textures, &mut bp, app, true); // actual Save; demo sender rejects locally
+                    let edit = bp.friend_nickname.as_ref().unwrap();
+                    assert_eq!(edit.text, "explicit second retry");
+                    assert!(edit.amendable());
+                    assert!(back(&mut bp)); // cancel failure review only
+                    let edit = bp.friend_nickname.as_ref().unwrap();
+                    assert!(matches!(edit.stage, Stage::Edit));
+                    assert_ne!(edit.id("field"), field);
+                    assert_eq!(bp.focus.current, Some(edit.id("field")));
+                    assert!(back(&mut bp)); // cancel original draft, without a second write
+                    assert!(bp.friend_nickname.is_none());
+                    assert_eq!(bp.focus.current, Some(opener));
+                    assert_eq!(bp.page(), Page::Friend(17));
+                }
+            },
+        );
+    }
+
+    #[test]
     fn w53_nickname_invalid_draft_has_private_actionable_feedback() {
         with_nickname_demo("w53_nickname_invalid_draft_has_private_actionable_feedback",
             "AURORA_W53_NICKNAME_LIMIT_CHILD", |ctx, app| {

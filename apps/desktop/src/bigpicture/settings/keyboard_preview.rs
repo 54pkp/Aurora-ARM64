@@ -1112,6 +1112,60 @@ mod tests {
     }
 
     #[test]
+    fn w53_m46j_settings_preview_reopens_after_order_and_active_removal() {
+        use osk::ThemePreviewOp;
+        use OskInputLanguage::{EnUsColemak, EnUsDvorak, EnUsQwerty};
+        use super::super::keyboard_layout_picker::m46j_commit_draft_for_preview;
+
+        private_preview_fixture(|| {
+            PreviewHarness::with_keyboard_root(i18n::Lang::English, EnUsDvorak, 1.42, |h| {
+                h.bp.settings.accessibility_cfg.ui_text_scale_pct = 150;
+                h.bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty, EnUsColemak, EnUsDvorak];
+                notifications::publish_osk_prefs(&h.ctx, &h.bp.settings.osk_prefs);
+                let opener = osk_position_dropdown::theme_preview_focus_id();
+
+                PreviewHarness::open_preview(h);
+                assert_eq!(h.paint().layout, EnUsDvorak);
+                let stale = h.hit(ThemePreviewOp::Char('a')).rect.center();
+                h.tap(ThemePreviewOp::Char('a'));
+                assert_eq!(h.sample(), "a");
+                h.frame(vec![], Some(Press::B), None);
+                assert!(!h.bp.settings.keyboard_preview.is_open());
+                assert_eq!(h.bp.settings.last_focus, Some(opener));
+
+                m46j_commit_draft_for_preview(&mut h.bp.settings.osk_prefs, Some(EnUsColemak), None);
+                assert_eq!(h.bp.settings.osk_prefs.enabled_languages,
+                    vec![EnUsColemak, EnUsQwerty, EnUsDvorak]);
+                notifications::publish_osk_prefs(&h.ctx, &h.bp.settings.osk_prefs);
+                PreviewHarness::open_preview(h);
+                assert_eq!(h.paint().layout, EnUsDvorak, "reorder alone does not select the first layout");
+                h.frame(PreviewHarness::touch(stale, false), None, None);
+                h.settle();
+                assert_eq!(h.sample(), "", "the new visit never owns the old touch");
+                let after_order = h.bp.settings.osk_prefs.clone();
+                h.assert_local_return(&after_order);
+
+                m46j_commit_draft_for_preview(&mut h.bp.settings.osk_prefs, None, Some(EnUsDvorak));
+                let published = h.bp.settings.osk_prefs.clone();
+                assert_eq!(published.current_layout, Some(EnUsColemak));
+                notifications::publish_osk_prefs(&h.ctx, &published);
+                PreviewHarness::open_preview(h);
+                assert_eq!(h.paint().layout, EnUsColemak, "the previous current layout was deleted");
+                assert_eq!(h.sample(), "");
+                let fresh = h.frame(vec![], None, None);
+                let keyboard = fresh.notices[0].expect("visible keys");
+                let back = fresh.notices[1].expect("visible Back");
+                assert!(!keyboard.intersects(back));
+                assert!(h.screen.contains_rect(back));
+                assert!(h.paint().hits.iter().all(|hit| keyboard.contains_rect(hit.rect)));
+                h.tap(ThemePreviewOp::Char('a'));
+                assert_eq!(h.sample(), "a", "a fresh contact reaches the replacement layout");
+                h.assert_local_return(&published);
+            });
+        });
+    }
+
+    #[test]
     fn w53_m42d_theme_preview_reentry_after_cancel_and_published_layout_change() {
         use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
         use osk::ThemePreviewOp;

@@ -29,6 +29,24 @@ impl Scope {
     }
 }
 
+// Replay the real draft and transactional commit with an in-memory writer
+// for the sibling Settings Preview integration fixture.
+#[cfg(test)]
+pub(super) fn m46j_commit_draft_for_preview(
+    actual: &mut OskPreferences,
+    move_earlier: Option<OskInputLanguage>,
+    remove: Option<OskInputLanguage>,
+) {
+    let mut draft = LayoutValues::new(actual.clone());
+    if let Some(layout) = move_earlier {
+        assert!(draft.choose(Item::Earlier(layout)));
+    }
+    if let Some(layout) = remove {
+        assert!(draft.choose(Item::Check(layout)));
+    }
+    assert!(draft.commit(actual, |_, _| Ok(())).unwrap());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Item { Check(OskInputLanguage), Earlier(OskInputLanguage) }
 

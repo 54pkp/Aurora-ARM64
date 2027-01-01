@@ -12651,16 +12651,35 @@ mod dynamic_filter_editor {
 
     fn bind_catalog_install(ui:&Ui,f:&mut Frame,owner:u64,mut rows:Vec<groups::CollectionCatalogRow>)->Vec<groups::CollectionCatalogRow>{
         let folders = check_folders(ui, f.app);
-        let ready = (!f.app.local.steam_root.as_os_str().is_empty()
+        let inventory = folder_rows(f.app);
+        let current = owner != 0 && f.app.state.steam_id == owner && f.app.state.launch_epoch != 0
+            && folders.probe_stamp == folder_probe_stamp(&f.app.state, f.app.demo,
+                f.app.local_rev, f.app.apps_rev, inventory);
+        let ready = (current && !f.app.local.steam_root.as_os_str().is_empty()
             && folders.all_ready.get().is_some()).then(|| folders.ready.get()).flatten();
+        // The worker publishes outcomes before ready. Freeze both lookups for
+        // this binding; a pending or stale receipt must never prove absence.
+        let outcomes = ready.and_then(|_| folders.folder_observations.get());
         let complete = !f.app.local.libraries.is_empty() && f.app.local.incomplete_scans.is_empty();
+        let candidates: std::collections::BTreeSet<_> = inventory.iter().map(|row| row.app_id).collect();
         groups::bind_dynamic_install(&mut rows, owner, |id|
-            (local_observation(ready.map(|m| m.contains_key(&id)), complete), None));
+            (local_observation(id, candidates.contains(&id), current, complete, ready, outcomes, inventory), None));
         rows
     }
 
-    fn local_observation(found: Option<bool>, complete: bool) -> Option<bool> {
-        match found { Some(true) => Some(true), Some(false) if complete => Some(false), _ => None }
+    fn local_observation(app: AppId, has_candidate: bool, scope_current: bool, complete: bool,
+        ready: Option<&InstalledRows>, outcomes: Option<&FolderObservations>,
+        rows: &[model::InstalledGame]) -> Option<bool> {
+        use library_search::LibraryInstallObservation as O;
+        // Preserve the former terminal-ready gate even for a known no-candidate
+        // row. Reuse the ordinary Installed grid's exact-index, receipt and
+        // incomplete-inventory semantics instead of interpreting a ready miss.
+        ready?;
+        match ordinary_install_observation(app, has_candidate, scope_current, complete, ready, outcomes, rows).0 {
+            O::Verified => Some(true),
+            O::Absent => Some(false),
+            O::Pending | O::Unavailable => None,
+        }
     }
 
     fn positive_context(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
@@ -12872,10 +12891,39 @@ mod dynamic_filter_editor {
         use super::*;
         #[test]
         fn w35_dynamic_incomplete_scan_is_not_a_negative_install_observation() {
-            assert_eq!(local_observation(None,true),None);
-            assert_eq!(local_observation(Some(false),false),None);
-            assert_eq!(local_observation(Some(true),false),Some(true));
-            assert_eq!(local_observation(Some(false),true),Some(false));
+            let ready = InstalledRows::new();
+            assert_eq!(local_observation(42,false,true,true,None,None,&[]),None);
+            assert_eq!(local_observation(42,false,true,false,Some(&ready),None,&[]),None);
+            assert_eq!(local_observation(42,false,true,true,Some(&ready),None,&[]),Some(false));
+        }
+
+        #[test]
+        fn w53_dynamic_folder_observation_preserves_unknown_sibling_and_exact_absence() {
+            use library_search::LibraryInstallObservation as O;
+            let root = std::path::Path::new(if cfg!(windows) { "C:/synthetic" } else { "/synthetic" });
+            let row = |name: &str| model::InstalledGame {
+                app_id:42, name:name.into(), install_dir:root.join(name), library:root.join(name),
+                size_on_disk:0, last_updated:None, last_update_bytes:None, last_played:None,
+                playtime_minutes:None, state:model::InstallState::Installed,
+            };
+            let rows = [row("A"), row("B")];
+            let paths = || rows.iter().enumerate().map(|(i,row)|
+                (row.app_id,i,row.install_dir.clone())).collect();
+            let (valid,observed) = folder_path_observations(paths(), Default::default(),
+                |path| if path.ends_with("A") { O::Absent } else { O::Unavailable });
+            let ready = reachable_rows(valid, |_| true);
+            assert_eq!(local_observation(42,true,true,true,Some(&ready),Some(&observed),&rows),None);
+            let (valid,observed) = folder_path_observations(paths(), Default::default(),
+                |path| if path.ends_with("A") { O::Unavailable } else { O::Verified });
+            let ready = reachable_rows(valid, |_| true);
+            assert_eq!(local_observation(42,true,true,false,Some(&ready),Some(&observed),&rows),Some(true));
+            assert_eq!(local_observation(42,true,false,true,Some(&ready),Some(&observed),&rows),None);
+            let (valid,observed) = folder_path_observations(paths(), Default::default(), |_| O::Absent);
+            let ready = reachable_rows(valid, |_| true);
+            assert_eq!(local_observation(42,true,true,true,Some(&ready),Some(&observed),&rows),Some(false));
+            assert_eq!(local_observation(42,true,true,false,Some(&ready),Some(&observed),&rows),None);
+            assert_eq!(local_observation(42,true,true,true,Some(&ready),None,&rows),None);
+            assert_eq!(local_observation(77,false,true,true,Some(&ready),Some(&observed),&rows),Some(false));
         }
         #[test]
         fn w35_dynamic_return_only_to_same_login_and_exact_parent_visit() {

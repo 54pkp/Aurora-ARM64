@@ -4917,6 +4917,98 @@ mod tests {
     }
 
     #[test]
+    fn m46j_pin_osk_aperture_cancel_reopen_keeps_only_the_reviewed_return_row() {
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0));
+        let keyboard = Rect::from_min_max(pos2(0.0, 443.0), bounds.max);
+        let surface = |osk| {
+            let (body, footer) = pin_host_layout(bounds, 1.0, osk);
+            PinEntrySurface::new(body, footer, 1.0, 1.42, true).unwrap()
+        };
+        let opener = Id::unique("m46j-synthetic-pin-opener");
+        let next = Id::unique("m46j-synthetic-pin-next");
+        let origin = PinReturnOrigin {
+            session: PinSessionScope::new(Some(7), 2),
+            family: None,
+            visit: 17,
+            viewport: egui::ViewportId::ROOT,
+            focus: Some(opener),
+        };
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut modal = PinLockModal::open(PinModalPurpose::VerifyToDisable, 0);
+        modal.remember_settings_row(7, 2, opener, next);
+        modal.return_origin = Some(origin);
+        assert!(!modal.observe_entry_surface(1, surface(None)));
+        modal.feed_presses(&[], 1);
+        assert_eq!(modal.mandatory_frame_armed(2, true, true), (false, true));
+        assert_eq!(modal.mandatory_frame_armed(3, true, false), (true, false));
+        // Presentation-only stand-in for a finished failed attempt. No PIN
+        // verification, policy mutation, or credential data is needed here.
+        modal.record_entry_error(PinFeedback::WrongAttempts { remaining: 2 });
+        modal.feed_presses(&[(Press::A, false)], 4);
+        assert!(modal.observe_entry_surface(4, surface(Some(keyboard))));
+        assert!(modal.feedback.is_none() && modal.pending_presses.is_empty());
+        assert!(!modal.entry_neutral(4, true));
+        assert!(modal.return_origin.is_some_and(|saved| saved.still_covers(origin)));
+
+        let repeated = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(pin_keyboard_key(&repeated), None);
+        let steps = [
+            (5, vec![repeated, egui::Event::Text("synthetic".to_owned())], true, false),
+            (6, vec![w21_pin_key_event(egui::Key::Enter, false)], false, false),
+            (7, vec![], false, true),
+        ];
+        for (frame, events, held_pad, should_release) in steps {
+            modal.feed_presses(
+                if held_pad { &[(Press::A, false)] } else { &[] }, frame,
+            );
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(bounds),
+                time: Some(frame as f64 / 10.0),
+                focused: true,
+                events,
+                ..Default::default()
+            }, |ui| {
+                let quiet = ui.input(|i| PinKeyboardFrame::from_events(&i.events)
+                    .is_neutral(i.keys_down.is_empty() && !i.pointer.any_down()));
+                let neutral = modal.entry_neutral(frame, quiet);
+                assert_eq!(
+                    modal.mandatory_frame_armed(frame, true, neutral),
+                    (false, should_release),
+                );
+                ui.label("Synthetic PIN dialog input fence");
+            });
+            textures.finish(&mut out);
+            assert!(modal.pending_presses.is_empty());
+        }
+        assert!(modal.observe_entry_surface(8, surface(None)));
+        assert_eq!(modal.mandatory_frame_armed(9, true, true), (false, true));
+        modal.feed_presses(&[(Press::B, false)], 10);
+        assert_eq!(modal.mandatory_frame_armed(10, true, false), (true, false));
+        assert!(pin_cancel_pressed(modal.input_mode, &modal.pending_presses, false));
+        let outcome = modal.back_batch(10, false);
+        assert_eq!(outcome, PinModalOutcome::Cancelled);
+        assert_ne!(opener, next);
+        assert!(modal.return_origin.is_some_and(|saved| saved.still_covers(origin)));
+        assert_eq!(modal.return_row(outcome), Some((2, opener)));
+        assert_eq!(modal.return_row(outcome), None);
+
+        let mut reopened = PinLockModal::open(PinModalPurpose::VerifyToDisable, 0);
+        reopened.feed_presses(&[(Press::A, false)], 11);
+        assert!(reopened.feedback.is_none() && reopened.pending_presses.is_empty());
+        assert!(reopened.return_origin.is_none());
+        assert!(!reopened.entry_neutral(11, true));
+        assert_eq!(reopened.mandatory_frame_armed(12, true, true), (false, true));
+        assert_eq!(reopened.mandatory_frame_armed(13, true, false), (true, false));
+    }
+
+    #[test]
     fn w52_pin_held_confirm_is_not_rebound_across_a_separate_edit() {
         use super::super::steam_ui::modals::PinModalDrawEvents;
 

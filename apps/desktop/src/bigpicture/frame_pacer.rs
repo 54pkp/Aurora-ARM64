@@ -864,6 +864,89 @@ mod tests {
 
 
     #[test]
+    fn m46j_pacing_reopens_drawer_without_inheriting_the_parked_root_deadline() {
+        let root = egui::Context::default();
+        let drawer = egui::Context::default();
+        let mut wake = RootReturnWake::default();
+        let mut pacer = FramePacerState::new();
+        let origin = Instant::now();
+        let viewport = egui::ViewportId::ROOT;
+        // Separate native contexts, fixed timestamps and a deterministic paint cost.
+        // Model the ROOT visibility gate separately from the drawer's own timer.
+        let mut frame = |ms: u64, is_root: bool, open: bool, covered: bool,
+                         raw_focus: bool, cap_60: bool, motion: bool, clock: bool| {
+            let ctx = if is_root { &root } else { &drawer };
+            let start = origin + Duration::from_millis(ms);
+            let mut input = egui::RawInput {
+                time: Some(ms as f64 / 1_000.0),
+                predicted_dt: NATIVE_120HZ_INTERVAL.as_secs_f32(),
+                focused: raw_focus,
+                ..Default::default()
+            };
+            let info = input.viewports.entry(viewport).or_default();
+            info.focused = Some(!covered);
+            info.occluded = Some(covered);
+            let mut out = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx();
+                if is_root {
+                    let obscured = ctx.input(|i| root_obscured(
+                        i.raw.focused, i.viewport().focused, i.viewport().occluded, true,
+                    ));
+                    let quiet = background_root_plan(true, true, obscured, open).is_some();
+                    wake.publish(ctx, quiet, true);
+                    if quiet { return; }
+                    pacer.begin_frame();
+                    if clock { pacer.set_clock_boundary_ms(45_000); }
+                    if motion && !obscured {
+                        pacer.mark_reason(RepaintReason::ActiveAnimation);
+                    }
+                    let _cap = enter_frame_cap_wait_at(
+                        Some(ctx), cap_fps_wait(cap_60, Some(Duration::from_millis(80))), start,
+                    );
+                    pacer.plan_repaint(ms).apply_root_backdrop_at(
+                        ctx, start + Duration::from_millis(2), false,
+                    );
+                } else if open {
+                    with_drawer_pass(|| {
+                        let (_, delay) = visible_motion_sample(0.01, 0.1, NATIVE_120HZ_INTERVAL, true);
+                        ctx.request_repaint_after(delay.unwrap());
+                    });
+                }
+            });
+            crate::test_textures::finish_frame(ctx, &mut out);
+            out.viewport_output[&viewport].repaint_delay
+        };
+
+        for tick in 0..3 {
+            frame(tick * 9, true, false, false, true, false, false, false);
+            frame(tick * 9, false, false, false, true, false, false, false);
+        }
+        assert_eq!(frame(30, true, false, false, true, true, true, false),
+            Duration::from_nanos(14_666_667), "new cap budgets only the active frame");
+        assert_eq!(frame(47, true, false, false, true, true, false, true),
+            Duration::from_secs(45), "idle minute clock is not accelerated by the cap");
+
+        // Raw focus can be stale while ROOT is covered, including across
+        // two rapid openings and closes of the independently paced drawer.
+        for ms in [64, 90] {
+            assert_eq!(frame(ms, true, false, true, true, false, false, true), Duration::MAX);
+            assert_eq!(frame(ms, false, true, false, true, false, false, false),
+                NATIVE_120HZ_INTERVAL);
+            assert_eq!(frame(ms + 9, true, true, true, true, false, false, false), Duration::MAX);
+            assert_eq!(frame(ms + 9, false, false, false, true, false, false, false), Duration::MAX);
+        }
+        assert_eq!(frame(60_064, true, false, true, false, false, false, true), Duration::MAX);
+        // Viewport focus leads raw focus; restored ROOT overrides the slow
+        // clock once, with no extra empty zero-delay egui pass.
+        assert_eq!(frame(60_073, true, false, false, false, false, false, true),
+            Duration::from_nanos(1));
+        assert_eq!(frame(60_082, true, false, false, false, false, false, false), Duration::MAX);
+        assert_eq!(frame(60_091, true, false, false, true, true, true, false),
+            Duration::from_nanos(14_666_667));
+        assert_eq!(frame(60_108, true, false, false, true, false, false, false), Duration::MAX);
+    }
+
+    #[test]
     fn w53_pacer_root_scroll_rejects_other_context_viewport_and_frame() {
         use crate::test_textures::FrameTextures;
 
