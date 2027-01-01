@@ -503,26 +503,45 @@ fn index(control: Control, colors: color_pass::DisplayColorSettings) -> (usize, 
 #[derive(Clone, Copy, Debug)]
 enum Intent { Step(Control, i32), Pick(Control, usize), Reset, Back }
 
+// A directional step crosses the exact displayed value, not its rounded
+// painted notch. For an in-between value, that first notch may be the thumb.
+fn directional_notch<T: PartialOrd>(steps: &[T], value: T, delta: i32) -> usize {
+    let next = if delta > 0 {
+        (steps.partition_point(|step| step <= &value) as i32).saturating_add(delta - 1)
+    } else {
+        (steps.partition_point(|step| step < &value) as i32).saturating_add(delta)
+    };
+    next.clamp(0, steps.len() as i32 - 1) as usize
+}
+
 fn edit(colors: &mut color_pass::DisplayColorSettings, intent: Intent) {
     let shown = colors.for_controls();
     let (control, next) = match intent {
         Intent::Reset => { colors.reset_to_default(); return; }
-        Intent::Back => return,
+        Intent::Back | Intent::Step(_, 0) => return,
         Intent::Step(control, delta) => {
-            let (i, count) = index(control, shown);
-            (control, (i as i32 + delta).clamp(0, count.saturating_sub(1) as i32) as usize)
+            let next = match control {
+                Control::Vibrance => directional_notch(&DISPLAY_VIBRANCY_STEPS, shown.vibrancy, delta),
+                Control::Temperature => directional_notch(&color_pass::DISPLAY_TEMP_STEPS_K, shown.temperature_k, delta),
+                _ => {
+                    let (i, count) = index(control, shown);
+                    (i as i32).saturating_add(delta).clamp(0, count.saturating_sub(1) as i32) as usize
+                }
+            };
+            (control, next)
         }
         Intent::Pick(control, i) => {
             let (_, count) = index(control, shown);
             (control, i.min(count.saturating_sub(1)))
         }
     };
-    if index(control, shown).0 == next { return; }
     match control {
-        Control::Vibrance => colors.set_vibrancy(DISPLAY_VIBRANCY_STEPS[next]),
-        Control::Temperature => colors.set_temperature_k(color_pass::DISPLAY_TEMP_STEPS_K[next]),
+        Control::Vibrance if shown.vibrancy != DISPLAY_VIBRANCY_STEPS[next] =>
+            colors.set_vibrancy(DISPLAY_VIBRANCY_STEPS[next]),
+        Control::Temperature if shown.temperature_k != color_pass::DISPLAY_TEMP_STEPS_K[next] =>
+            colors.set_temperature_k(color_pass::DISPLAY_TEMP_STEPS_K[next]),
         Control::Preset => colors.apply_preset(color_pass::ColorPreset::ALL[next]),
-        Control::Back | Control::Reset => {}
+        _ => {}
     }
 }
 
@@ -3156,6 +3175,41 @@ mod tests {
         edit(&mut confirmed, Intent::Pick(Control::Preset, i));
         assert_eq!(confirmed.for_controls().vibrancy, custom.vibrancy);
         assert_eq!(confirmed.temperature_k, custom.temperature_k);
+        // A thumb can already be drawn at the nearest notch without the
+        // committed value being on it. Both directions cross the exact value.
+        let mut between = custom;
+        between.set_temperature_k(4300);
+        between.set_vibrancy(1.42);
+        for (control, warmer, cooler, softer, stronger) in [
+            (Control::Temperature, 4000, 4500, 1.42, 1.42),
+            (Control::Vibrance, 4300, 4300, 1.40, 1.45),
+        ] {
+            for (dir, temp, vib) in [(-1, warmer, softer), (1, cooler, stronger)] {
+                let mut stepped = between;
+                edit(&mut stepped, Intent::Step(control, dir));
+                assert_eq!((stepped.temperature_k, stepped.vibrancy), (temp, vib));
+                assert_eq!(stepped.preset, ColorPreset::Custom);
+                stepped.apply_preset(ColorPreset::Srgb);
+                stepped.apply_preset(ColorPreset::Custom);
+                assert_eq!((stepped.temperature_k, stepped.vibrancy), (temp, vib));
+                let saved = stepped;
+                let notch = index(control, stepped.for_controls()).0;
+                edit(&mut stepped, Intent::Pick(control, notch));
+                edit(&mut stepped, Intent::Back);
+                assert_eq!(stepped, saved, "same exact notch and ordinary Back cannot change the receipt");
+            }
+            let mut last = between;
+            edit(&mut last, Intent::Pick(control, usize::MAX));
+            let bound = last;
+            edit(&mut last, Intent::Step(control, 1));
+            assert_eq!(last, bound, "do not wrap or change a value at the upper bound");
+        }
+        let mut exact = between;
+        exact.set_temperature_k(4500);
+        exact.set_vibrancy(1.40);
+        edit(&mut exact, Intent::Step(Control::Temperature, 1));
+        edit(&mut exact, Intent::Step(Control::Vibrance, -1));
+        assert_eq!((exact.temperature_k, exact.vibrancy), (5000, 1.35));
         let saved = confirmed;
         edit(&mut confirmed, Intent::Back);
         assert_eq!(confirmed, saved);
@@ -3355,13 +3409,14 @@ mod tests {
 
                 let mut frame = |gate: &mut InputGate, shown: Presentation, pointer, hit| {
                     let mut release = None;
-                    let mut visual = original;
+                    let committed = shown.witness.prefs.settings;
+                    let mut visual = committed;
                     let mut output = ctx.run_ui(egui::RawInput {
                         screen_rect: Some(screen), ..Default::default()
                     }, |ui| {
                         let ready = gate.begin(shown, pointer);
                         release = gate.pointer(shown, ready, pointer, hit);
-                        visual = preview_settings(original, gate.preview(shown, pointer));
+                        visual = preview_settings(committed, gate.preview(shown, pointer));
                         gate.finish(shown);
                         paint_chart(ui, chart, &chart_params(engine, visual, &appearance), shown.witness.editable, &w::font(12.0 * unit));
                         paint_rail(ui.painter(), control, target, unit, Some(visual), shown.witness.editable);
@@ -3448,6 +3503,41 @@ mod tests {
                 let mut reopened = InputGate::default();
                 assert!(frame(&mut reopened, show(3), release, None).0.is_none());
                 assert_eq!(writes.get(), 1);
+
+                // The painted thumb is already on the nearest notch. Pressing
+                // there still previews its exact value; only release can save.
+                COLOR_PREFERENCE_RECEIPT.set(None);
+                let mut between = color_pass::DisplayColorSettings::default();
+                between.set_vibrancy(1.42);
+                between.set_temperature_k(4300);
+                settings.color_engine.settings = between;
+                let prefs = settings.color_edit_witness();
+                let granular = Witness { prefs, ..witness };
+                let show_nearest = |frame| Presentation { frame, witness: granular, ..base };
+                let (idx, count) = index(control, prefs.settings);
+                let nearest = left.lerp(right, idx as f32 / (count - 1) as f32);
+                let press = PointerInput { position: Some(nearest), ..down };
+                let release = PointerInput { down: false, released: true, ..held(nearest) };
+                let mut nearest_gate = InputGate::default();
+                let initial = frame(&mut nearest_gate, show_nearest(1), idle(), None);
+                let preview = frame(&mut nearest_gate, show_nearest(2), press, Some(control));
+                assert!(preview.0.is_none());
+                assert_eq!((initial.2, preview.2), (nearest, nearest));
+                let (temp, vib) = match control {
+                    Control::Temperature => (4500, 1.42),
+                    Control::Vibrance => (4300, 1.40),
+                    _ => unreachable!(),
+                };
+                assert_eq!((preview.1.temperature_k, preview.1.vibrancy), (temp, vib));
+                assert_eq!(settings.color_edit_witness(), prefs);
+                let (picked, ratio) = frame(&mut nearest_gate, show_nearest(3), release, None).0.unwrap();
+                assert_eq!(picked, control);
+                assert!(commit_confirmed_color(&mut settings, &ctx, prefs,
+                    |colors| edit(colors, rail_pick(picked, ratio, prefs.settings)),
+                    |_, desired| { writes.set(writes.get() + 1); Ok(*desired) }).unwrap());
+                assert_eq!(settings.color_edit_witness().settings, preview.1);
+                assert!(frame(&mut nearest_gate, show_nearest(4), release, None).0.is_none());
+                assert_eq!(writes.get(), 2, "exact-notch release adds one write to the earlier overshoot");
             }
         }
         COLOR_PREFERENCE_RECEIPT.set(None);
@@ -3484,6 +3574,99 @@ mod tests {
     }
 
 
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w53_m44v_custom_nearest_notch_draw_waits_for_confirmed_receipt() {
+        isolated_color_fixture(module_path!(), "w53_m44v_custom_nearest_notch_draw_waits_for_confirmed_receipt", |ctx,app,bp| {
+            let key = editor_id(ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                i18n::set_language(lang);
+                // Auto supplies the computed unit to this drawer. Inject a
+                // synthetic effective unit, not a statement about physical DPI.
+                for unit in [1.0, 1.5, 1.42] {
+                    for (control, temp, vib) in [(Control::Temperature, 4500, 1.42), (Control::Vibrance, 4300, 1.40)] {
+                        let mut disk = DisplayColorPersist::default();
+                        disk.color_settings.set_temperature_k(4300);
+                        disk.color_settings.set_vibrancy(1.42);
+                        let original = disk;
+                        let mut jobs = Vec::new();
+                        let shown = || ctx.data(|d| d.get_temp::<Editor>(key)).unwrap().gate.prior.unwrap();
+                        macro_rules! tick { ($open:expr, $events:expr) => {{
+                            let (actions, output) = color_fixture_output(ctx, &mut textures, app, bp, $events, |bp,ui,f| {
+                                f.s = unit;
+                                if $open { open(bp,f,ui.ctx()); }
+                                draw_with_observation(bp,ui,f, |_,_,_,job| match job.work {
+                                    SdrWork::Read => assert!(job.reply.set(job.perform(|| Ok(disk),
+                                        |_,_| panic!("read cannot write"))).is_ok()),
+                                    SdrWork::Save { .. } => jobs.push(job),
+                                }, |bp,_,_| (Witness { prefs: bp.settings.color_edit_witness(),
+                                    feedback: RuntimeOutputFeedback::default(), wake: current_wake_epoch(),
+                                    output_identity: None, editable: true }, None));
+                            });
+                            assert!(actions.is_empty(), "no native action from the synthetic drawer");
+                            output
+                        }}; }
+                        let _ = tick!(true, vec![]);
+                        for _ in 0..5 { let _ = tick!(false, vec![]); }
+                        let frame = shown();
+                        let i = control.index();
+                        assert!(frame.active && frame.witness.editable && frame.visible[i]);
+                        let (a,b,_) = rail_segment(frame.targets[i],frame.geometry.unit);
+                        let (j,n) = index(control, original.color_settings);
+                        let pos = a.lerp(b,j as f32/(n-1) as f32);
+                        let edge = |pressed| egui::Event::PointerButton { pos, pressed,
+                            button: egui::PointerButton::Primary, modifiers: Default::default() };
+                        let check_caption = |output: &egui::FullOutput, value: &str| {
+                            let paint = shown();
+                            let card = paint.geometry.cards[i].translate(paint.targets[i].min - paint.geometry.targets[i].min);
+                            let text: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                                egui::Shape::Text(t) if card.contains(t.pos) => Some(t.galley.text()),
+                                _ => None,
+                            }).collect();
+                            assert_eq!(text, [caption(control,original.color_settings).0, value]);
+                        };
+                        let old = caption(control, original.color_settings).1;
+                        let neutral = tick!(false, vec![egui::Event::PointerMoved(pos)]);
+                        check_caption(&neutral, &old);
+                        let preview = tick!(false, vec![edge(true)]);
+                        let exact = if control == Control::Temperature { "4500K" } else { "1.40×" };
+                        check_caption(&preview, exact);
+                        assert!(jobs.is_empty());
+                        assert_eq!(bp.settings.color_edit_witness().settings,original.color_settings);
+
+                        let _ = tick!(false, vec![edge(false)]);
+                        assert_eq!(jobs.len(), 1);
+                        let pending = jobs.pop().unwrap();
+                        let SdrWork::Save { expected, desired, .. } = pending.work else { panic!("expected a save"); };
+                        assert_eq!(expected, original);
+                        assert_eq!((desired.color_settings.temperature_k,desired.color_settings.vibrancy), (temp,vib));
+                        assert_eq!(desired.color_settings.preset,color_pass::ColorPreset::Custom);
+                        let waiting = tick!(false, vec![]);
+                        check_caption(&waiting, &format!("{}: {}",t!("Last confirmed"),old));
+                        assert_eq!(bp.settings.color_edit_witness().settings,original.color_settings);
+                        let _ = tick!(false, vec![edge(true)]);
+                        let _ = tick!(false, vec![edge(false)]);
+                        assert!(jobs.is_empty(),"pending must not resubmit after another click");
+                        let result = pending.perform(|| panic!("successful CAS cannot reread"), |expected,desired| {
+                            assert!(pending.editor_current(ctx,key));
+                            assert_eq!(disk,*expected);
+                            disk = *desired;
+                            Ok(disk)
+                        });
+                        assert!(pending.reply.set(result).is_ok());
+                        let confirmed = tick!(false, vec![]);
+                        check_caption(&confirmed, exact);
+                        assert_eq!(bp.settings.color_edit_witness().settings,disk.color_settings);
+                        assert!(jobs.is_empty());
+                        assert!(consume_active_settings_back(bp));
+                        assert_eq!(bp.settings.color_edit_witness().settings,disk.color_settings);
+                    }
+                }
+            }
+        });
+    }
 
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     #[test]
