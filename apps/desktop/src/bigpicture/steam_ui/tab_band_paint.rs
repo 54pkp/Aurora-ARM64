@@ -1037,7 +1037,16 @@ mod w37_tab_band_tests {
 
                     let matching_plates = |color| {
                         out.shapes.iter().filter_map(|shape| match &shape.shape {
-                            Shape::Rect(r) if r.fill == color => Some((r.rect, shape.clip_rect)),
+                            // LB and RB can use the same fill as the active tab. Only
+                            // exclude the asymmetric bumpers completely outside the strip:
+                            // a duplicate plate (even in a gap) must still fail the count.
+                            Shape::Rect(r) if r.fill == color => {
+                                let lb = r.rect.right() <= hits[0].1.left()
+                                    && r.corner_radius.nw > r.corner_radius.ne;
+                                let rb = r.rect.left() >= hits[3].1.right()
+                                    && r.corner_radius.ne > r.corner_radius.nw;
+                                (!(lb || rb)).then_some((r.rect, shape.clip_rect))
+                            }
                             _ => None,
                         }).collect::<Vec<_>>()
                     };
