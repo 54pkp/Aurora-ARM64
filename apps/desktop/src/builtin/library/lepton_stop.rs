@@ -580,4 +580,74 @@ mod tests {
         assert!(!fresh.accepts_request(Stop::Ready, first.launch_id, 7, key, current,
             || panic!("late action after unconfirmed close must stay retired")));
     }
+
+    #[test]
+    fn w53_m49u_lepton_exit_race_keeps_the_other_app_and_allows_fresh_restart() {
+        // The first child dies during a Stop transition. The other shortcut
+        // can register either side of that waiter callback. A stale action or
+        // waiter cannot attach to the remaining entry or a restarted original
+        // with the same PID. An unrelated live entry is not an exit.
+        for confirmed in [false, true] {
+            for other_registers_first in [false, true] {
+                let (first, row) = sample();
+                let (owner, at) = (7, Instant::now());
+                let key = row.key;
+                let peer = RunningShortcut { launch_id: first.launch_id + 1, pid: first.pid + 1, app_id: Some(46) };
+                let peer_row = ResolvedShortcutLaunch {
+                    key: egui::Id::unique("other Lepton app"),
+                    steam_app_id: peer.app_id,
+                    exe: "peer.apk".into(),
+                    ..row.clone()
+                };
+                let first_binding = replay_binding(first, &row);
+                let peer_binding = replay_binding(peer, &peer_row);
+                let mut launches = super::super::ShortcutLaunches::default();
+                let mut first_stop = Stop::Ready;
+                let mut issued = Vec::new();
+
+                launches.started(key, first);
+                assert!(first_binding.accepts_request(first_stop, first.launch_id, owner, key,
+                    launches.entries[&key], || Some(row.clone())));
+                assert!(first_stop.send_once(at, || { issued.push(first.launch_id); true }));
+                assert_eq!(first_stop.confirmation_wait(at), Some(STOP_CONFIRMATION_WAIT));
+                assert_eq!(launches.exited, None);
+
+                if other_registers_first {
+                    launches.started(peer_row.key, peer);
+                }
+                launches.finished(key, first.launch_id, confirmed);
+                assert_eq!(launches.exited, (confirmed && !other_registers_first).then_some(first.launch_id));
+                if !other_registers_first {
+                    launches.started(peer_row.key, peer);
+                }
+
+                let now_peer = launches.entries[&peer_row.key];
+                assert!(!peer_binding.accepts_request(Stop::Ready, first.launch_id, owner,
+                    peer_row.key, now_peer, || panic!("retired action must not resolve the live peer")));
+                assert!(!first_binding.accepts_request(Stop::Ready, first.launch_id, owner,
+                    peer_row.key, now_peer, || panic!("stale binding must not resolve another app")));
+                launches.finished(peer_row.key, first.launch_id, true);
+                assert_eq!(launches.running().iter().map(|entry| entry.launch_id).collect::<Vec<_>>(),
+                    [peer.launch_id]);
+                assert_eq!(launches.exited, None);
+
+                // The other app finishes without any stop issued by the old
+                // action. The original row can start again with a fresh serial.
+                launches.finished(peer_row.key, peer.launch_id, true);
+                let next = RunningShortcut { launch_id: first.launch_id + 2, ..first };
+                launches.started(key, next);
+                let next_binding = replay_binding(next, &row);
+                launches.finished(key, first.launch_id, confirmed);
+                let current = launches.entries[&key];
+                assert_eq!(launches.exited, None);
+                assert!(!next_binding.accepts_request(Stop::Ready, first.launch_id, owner, key,
+                    current, || panic!("old request must stay retired after restart")));
+                let mut next_stop = Stop::Ready;
+                assert!(next_binding.accepts_request(next_stop, next.launch_id, owner, key,
+                    current, || Some(row.clone())));
+                assert!(next_stop.send_once(at, || { issued.push(next.launch_id); true }));
+                assert_eq!(issued, [first.launch_id, next.launch_id]);
+            }
+        }
+    }
 }

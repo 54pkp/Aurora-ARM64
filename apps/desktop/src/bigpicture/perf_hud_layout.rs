@@ -5762,6 +5762,147 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m49s_qam_live_levels_keep_whole_current_ink_and_underlay_contact() {
+        use PerfOverlayLevel::{DetailVertical, FpsOnly, FullVertical, HorizontalBar, Off};
+        let bg = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        let focus = Id::unique("m49s-hud-underlay");
+        let corner = HudCorner::BottomRight;
+        for (locale, dpr, zoom) in [(HudLocale::En, 1.42, 1.0),
+            (HudLocale::Fr, 1.0, 1.5), (HudLocale::Es, 1.25, 1.0)]
+        {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(4.125, 7.625), vec2(415.0, 455.0));
+            let inset = Rect::from_min_max(screen.min + vec2(11.5, 9.25),
+                screen.max - vec2(47.375, 23.5));
+            let button = Rect::from_min_size(inset.min + vec2(17.0, 15.0), vec2(24.0, 20.0));
+            let point = button.center();
+            let mut clicks = 0;
+            let mut old_four = None;
+            for (frame, (level, factor, rate, interval, cpu_temp, contact)) in [
+                (FullVertical, 1.0, Some(0.0005), Some(10_000.0), Some(137.0), None),
+                (HorizontalBar, 1.5, Some(9999.0), Some(9999.0), None, Some(true)),
+                (DetailVertical, 1.42, Some(0.0), Some(8.3), None, Some(false)),
+                (FpsOnly, 1.5, None, None, Some(137.0), None),
+                (Off, 1.5, Some(9999.0), Some(9999.0), Some(137.0), None),
+                (FullVertical, 1.0, Some(0.0005), Some(10_000.0), None, None),
+            ].into_iter().enumerate() {
+                ctx.set_zoom_factor(zoom);
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen), time: Some(frame as f64 * 0.02), ..Default::default()
+                };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                if let Some(pressed) = contact {
+                    raw.events.push(egui::Event::PointerMoved(point));
+                    raw.events.push(egui::Event::PointerButton {
+                        pos: point, button: egui::PointerButton::Primary, pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut snap = sample_snapshot();
+                snap.native_fps = rate;
+                snap.framegen_output_fps = Some(1234.0);
+                snap.generated_frames = Some(7);
+                snap.cpu_percent = Some(83.0);
+                snap.cpu_temp_c = cpu_temp;
+                snap.gpu_percent = Some(0.0);
+                snap.gpu_temp_c = Some(71.0);
+                snap.frametime_history.clear();
+                if level == HorizontalBar || level >= DetailVertical {
+                    for interval in [0.04, 8.333, 10_000.0] { snap.push_frametime(interval); }
+                }
+                snap.frametime_ms = interval;
+                let mut layout = None;
+                let mut clicked = false;
+                let mut focused = None;
+                let mut current_safe = Rect::NOTHING;
+                let mut output = ctx.run_ui(raw, |ui| {
+                    current_safe = inset.intersect(ui.ctx().content_rect());
+                    ui.set_clip_rect(current_safe);
+                    clicked = ui.interact(button, focus, egui::Sense::click()).clicked();
+                    ui.ctx().memory_mut(|m| m.request_focus(focus));
+                    super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), factor);
+                    layout = with_native_passive_hud_paint(ui, None, None, || {
+                        paint_perf_hud(ui.ctx(), level, &snap, corner, locale)
+                    });
+                    focused = ui.ctx().memory(|m| m.focused());
+                });
+                textures.finish(&mut output);
+                assert_eq!(focused, Some(focus), "{locale:?} at frame {frame}");
+                clicks += usize::from(clicked);
+                assert_eq!(clicked, frame == 2, "{locale:?} at frame {frame}");
+                let plates: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    Shape::Rect(rect) if rect.fill == bg => Some((rect.rect, shape.clip_rect)),
+                    _ => None,
+                }).collect();
+                let text: Vec<_> = output.shapes.iter().filter_map(|shape| {
+                    let Shape::Text(t) = &shape.shape else { return None; };
+                    let ppp = output.pixels_per_point;
+                    let origin = vec2((t.pos.x * ppp).round(), (t.pos.y * ppp).round()) / ppp;
+                    let ink = t.galley.mesh_bounds.translate(origin);
+                    ink.is_positive().then_some((t.galley.text(), t.galley.elided, ink, shape.clip_rect))
+                }).collect();
+                if level == Off {
+                    assert!(layout.is_none() && plates.is_empty() && text.is_empty());
+                    continue;
+                }
+                let layout = layout.expect("visible current level in the narrow safe aperture");
+                assert_eq!((layout.level, layout.text_factor), (level, factor));
+                assert_eq!(plates, [(layout.panel_rect, layout.panel_rect)]);
+                assert!(current_safe.contains_rect(layout.panel_rect));
+                let expected_top_left = level == HorizontalBar;
+                let safe = hud_safe_viewport(current_safe, (14.0 * layout.scale).round());
+                let anchor = if expected_top_left { HudCorner::TopLeft } else { corner };
+                assert!(hud_anchor_point(layout.panel_rect, anchor)
+                    .distance(hud_anchor_point(safe, anchor)) < 0.002);
+                if frame == 1 {
+                    assert!(layout.panel_rect.contains(point), "the down lands under actual HUD");
+                    assert!(layout.rows.len() > 1, "narrow actual bar reflows into multiple rows");
+                }
+                for (idx, (actual, _, ink, clip)) in text.iter().enumerate() {
+                    assert!(clip.expand(0.002).contains_rect(*ink)
+                        && layout.panel_rect.contains_rect(*ink), "{locale:?} frame {frame} {actual} {ink:?}");
+                    assert!(text[..idx].iter().all(|(_, _, prior, _)| {
+                        !prior.shrink(0.002).intersect(*ink).is_positive()
+                    }), "{locale:?} frame {frame} overlapping {actual}");
+                    if let Some(plot) = layout.sparkline_rect {
+                        assert!(!plot.intersect(*ink).is_positive(), "plot covers {actual}");
+                    }
+                }
+                let whole = |value: &str| text.iter().any(|(t, ellipsis, _, _)| *t == value && !*ellipsis);
+                let paired = |label: &str, value: &str| text.windows(2).any(|pair| {
+                    pair[0].0 == label && !pair[0].1 && pair[1].0 == value && !pair[1].1
+                });
+                let labels = labels_for(locale);
+                let output_rate = if labels.framegen_fps.contains("FPS") { "1234" } else { "1234 FPS" };
+                assert!(paired(labels.framegen_fps, output_rate),
+                    "independent measured output {locale:?} frame {frame} {text:?}");
+                assert!(paired(labels.native_fps,
+                    ["<0.001", "9999", "0", MISSING_METRIC, "", "<0.001"][frame]));
+                assert_eq!(whole("RAM"), level == FullVertical);
+                assert_eq!(whole("VRAM"), level == FullVertical);
+                assert_eq!(whole("0% 71°C"), level != FpsOnly);
+                assert_eq!(whole("83% 137°C"), frame == 0);
+                assert_eq!(whole("83% --"), level != FpsOnly && frame != 0);
+                if level != FpsOnly {
+                    assert!(whole(["10000.0 ms", "9999.0 ms", "8.3 ms", "", "", "10000.0 ms"][frame]));
+                    let cpu = text.iter().find(|(name, _, _, _)| *name == "CPU").unwrap().2;
+                    let gpu = text.iter().find(|(name, _, _, _)| *name == "GPU").unwrap().2;
+                    if frame == 0 { old_four = Some((layout.panel_rect, cpu.left(), gpu.left())); }
+                    if frame == 5 {
+                        assert_eq!(old_four, Some((layout.panel_rect, cpu.left(), gpu.left())),
+                            "restored level keeps columns despite a withdrawn temperature");
+                    }
+                } else {
+                    assert!(!whole("10000.0 ms") && !whole("9999.0 ms") && !whole("8.3 ms"));
+                    assert!(!whole("CPU") && !whole("GPU") && layout.sparkline_rect.is_none());
+                }
+            }
+            assert_eq!(clicks, 1, "{locale:?}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -2961,3 +2961,124 @@ fn w53_sleep_reconnect_and_gain_restore_dont_replay_or_wake_idle_input() {
     assert!(replacement_idle.is_recent(at(2003), hot));
     assert!(!replacement_idle.is_recent(at(2253), hot));
 }
+
+#[cfg(test)]
+#[test]
+fn m49s_fast_sleep_reopened_identical_route_keeps_old_worker_and_new_idle_edge_separate() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let id = "reused-input-id";
+    let motors = (0x4000, 0x2000);
+    let scope = |born| DiagnosticPulseScope {
+        name: "Twin".into(), backend: "SDL3", transport: super::ConnectionKind::Wired,
+        ids: (1, 2), generation: Some((7, born)),
+        permit: DiagnosticGainPermit { revision: 1, motors },
+    };
+    let mut queue = InstancePulses::default();
+    let old = queue.request_inner(id, start, Some(scope(start))).unwrap();
+    let old_ticket = DiagnosticPulseTicket { id: id.into(), stamp: old, requested_at: start };
+    assert_eq!(queue.take(start)[id], old);
+
+    // The actual queue and original per-open motor ledger are separate. A
+    // synthetic worker has accepted the old effect, and still owns its cleanup.
+    let mut original = AcceptedMotor::default();
+    let original_cursor = original.cursor();
+    let MotorWrite::Accepted(Some(original_serial)) = original.write_pending_evdev(
+        original_cursor, MotorSource::Diagnostic(old), motors, 150, at(1), || Some(at(1)),
+    ) else { panic!("original worker acceptance"); };
+    queue.record(old, true, at(1));
+    assert!(queue.accepted_entry(old, at(1)).is_some());
+    assert!(original.owns_evdev(original_serial, at(1)));
+
+    let mut activity = super::idle::Activity::default();
+    activity.observe(at(2), true);
+    let hot = Duration::from_millis(250);
+    assert!(activity.is_recent(at(3), hot));
+    activity.reset();
+    queue.cancel_scoped_for_sleep();
+    original.revoke_evdev(|stamp| queue.accepted_entry(stamp, at(3)).is_some());
+    assert!(!original.owns_evdev(original_serial, at(3)));
+    original.retire();
+
+    // Rapid resume: same level on reacquisition is not a new physical edge.
+    activity.observe(at(4), true);
+    assert_eq!(activity.last_input(), None);
+    assert!(!activity.is_recent(at(4), hot));
+
+    let born = at(4);
+    // Same route identifier, same VID/PID and wrapped/reused generation
+    // number, but a different per-open birth. The old ticket is retired and
+    // the 350 ms physical cooldown is measured from the actual old admission.
+    assert!(queue.request_inner(id, at(349), Some(scope(born))).is_none());
+    queue.record(old, true, at(349));
+    assert!(queue.accepted_entry(old, at(349)).is_none());
+    assert!(!queue.cancel_ticket(&old_ticket));
+    assert_eq!(queue.feedback(id, at(349)), Some(PulseFeedback::NotDelivered));
+    assert!(queue.take(at(349)).is_empty());
+
+    let ready = at(350);
+    let fresh = queue.request_inner(id, ready, Some(scope(born))).unwrap();
+    let fresh_ticket = DiagnosticPulseTicket { id: id.into(), stamp: fresh, requested_at: ready };
+    assert!(fresh > old);
+    assert_eq!(queue.take(ready)[id], fresh);
+    assert!(!queue.cancel_ticket(&old_ticket));
+    queue.record(old, true, ready);
+    assert!(queue.ticket_entry(&fresh_ticket).unwrap().pending(ready));
+
+    // Both opened workers may have the same serial/cursor numbers. Only the
+    // originating object may erase its old effect, or process its late upload.
+    let mut reopened = AcceptedMotor::default();
+    let cursor = reopened.cursor();
+    assert_eq!(cursor, original_cursor);
+    let MotorWrite::Accepted(Some(serial)) = reopened.write_pending_evdev(
+        cursor, MotorSource::Diagnostic(fresh), motors, 150, ready, || Some(ready),
+    ) else { panic!("fresh worker acceptance"); };
+    assert_eq!(serial, original_serial);
+    queue.record(fresh, true, ready);
+    original.finish_evdev(original_serial);
+    assert_eq!(original.write_pending_evdev(
+        original_cursor, MotorSource::Diagnostic(old), motors, 150, ready,
+        || panic!("retired worker must never play after the new open"),
+    ), MotorWrite::Blocked);
+    queue.record(old, false, ready);
+    assert!(queue.accepted_entry(old, ready).is_none());
+    assert_eq!(queue.accepted_entry(fresh, ready).map(|(route, _)| route), Some(id));
+    assert_eq!(reopened.evdev_motors(serial, ready), Some(motors));
+
+    activity.observe(ready, true);
+    assert_eq!(activity.last_input(), None, "receipt does not create an input edge");
+    activity.observe(at(351), false);
+    activity.observe(at(352), true);
+    assert!(activity.is_recent(at(352), hot));
+    assert!(!activity.is_recent(at(602), hot));
+}
+
+#[cfg(test)]
+#[test]
+fn m49s_reconnect_same_generation_number_new_birth_retires_claim_before_cooldown() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let scope = |born| DiagnosticPulseScope {
+        name: "Twin".into(), backend: "SDL3", transport: super::ConnectionKind::Wired,
+        ids: (1, 2), generation: Some((7, born)),
+        permit: DiagnosticGainPermit { revision: 1, motors: (0x4000, 0x2000) },
+    };
+    let mut queue = InstancePulses::default();
+    let old = queue.request_inner("same", start, Some(scope(start))).unwrap();
+    assert_eq!(queue.take(start)["same"], old);
+    let born = at(5);
+    // No global sleep cancellation here: the exact replacement scope must
+    // retire the claimed receipt even before its same-ID cooldown permits a
+    // new diagnostic. Neither gain nor the generation number changed.
+    assert!(queue.request_inner("same", at(349), Some(scope(born))).is_none());
+    queue.record(old, true, at(349));
+    assert!(queue.accepted_entry(old, at(349)).is_none());
+    assert_eq!(queue.feedback("same", at(349)), Some(PulseFeedback::NotDelivered));
+    let fresh = queue.request_inner("same", at(350), Some(scope(born))).unwrap();
+    assert_eq!(queue.take(at(350))["same"], fresh);
+    queue.record(old, true, at(350));
+    assert_eq!(queue.feedback("same", at(350)), Some(PulseFeedback::Requested));
+    queue.record(fresh, true, at(351));
+    assert!(queue.accepted_entry(fresh, at(351)).is_some());
+    assert!(queue.take(at(351)).is_empty());
+}

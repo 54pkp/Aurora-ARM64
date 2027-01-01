@@ -9787,6 +9787,95 @@ mod tests {
     }
 
     #[test]
+    fn m49u_catalog_switch_keeps_scoped_transfer_and_retry_evidence_separate() {
+        let (owner, a, b, old_item, new_item) = (41, 620, 730, 101, 202);
+        let mut h = History::default();
+        h.bind(owner);
+        h.reset_catalog_for_app(a);
+        h.active_tab = WorkshopTab::Subscribed;
+        h.dependency_filter = DependencyFilter::Missing;
+        h.search_text = "旧地图".into();
+        h.apply_catalog_search(CatalogSearchAction::Submit);
+        let request = |h: &mut History, app: AppId, term: &str| {
+            let Some(Command::QueryNativeWorkshop { request_id, app_id, search, page, .. }) =
+                h.list_query_command(app, WorkshopTab::Subscribed, "english", true, true)
+            else {
+                panic!("missing scoped query");
+            };
+            assert_eq!((app_id, search.as_str(), page), (app, term, 1));
+            request_id
+        };
+        let result = |request_id, item| Event::WorkshopResults {
+            request_id, total: 1, items: vec![WorkshopEntry { id: item, ..Default::default() }],
+        };
+        let success = |ticket: SyncTicket, item| Event::WorkshopSyncScoped {
+            ticket, result: Ok(client::workshop::Report {
+                downloaded: vec![(item, String::new())], failed: vec![],
+            }),
+        };
+
+        let first = request(&mut h, a, "旧地图");
+        h.event(&Event::WorkshopQueryFailed { request_id: first, error: "synthetic".into() });
+        assert!(h.sub_receipt.failed());
+        let old_query_retry = request(&mut h, a, "旧地图");
+        let failed_transfer = h.begin_sync_fixture(a);
+        h.event(&Event::WorkshopSyncScoped {
+            ticket: failed_transfer.clone(),
+            result: Ok(client::workshop::Report {
+                downloaded: vec![],
+                failed: vec![(old_item, String::new(), "synthetic".into())],
+            }),
+        });
+        assert_eq!(h.detail(a, old_item).unwrap().download, Some(false));
+        let a_retry = h.begin_sync_fixture(a);
+
+        h.reset_catalog_for_app(b);
+        assert_eq!(h.active_tab, WorkshopTab::Browse);
+        assert_eq!(h.dependency_filter, DependencyFilter::All);
+        assert_eq!(h.displayed_search(), "");
+        h.active_tab = WorkshopTab::Subscribed;
+        h.dependency_filter = DependencyFilter::Unknown;
+        h.search_text = "new maps".into();
+        h.apply_catalog_search(CatalogSearchAction::Submit);
+        let current_query = request(&mut h, b, "new maps");
+        h.event(&result(old_query_retry, old_item));
+        h.event(&Event::WorkshopQueryFailed { request_id: old_query_retry, error: "late".into() });
+        assert!(h.sub_receipt.loading());
+        assert!(h.sub_items.is_empty());
+        assert_eq!(h.is_subscribed_in_view(b, old_item), None);
+        h.event(&result(current_query, new_item));
+        assert_eq!(h.is_subscribed_in_view(b, new_item), Some(true));
+        let b_sync = h.begin_sync_fixture(b);
+        assert!(h.transfer_ticket(b, new_item).unwrap().same_attempt(&b_sync));
+        // Late success from the failed attempt is not a new read or transfer.
+        h.event(&success(failed_transfer, old_item));
+        assert_eq!(h.detail(a, old_item).unwrap().download, Some(false));
+        h.event(&success(a_retry, old_item));
+        assert_eq!(h.detail(a, old_item).unwrap().download, Some(true));
+        assert!(h.detail(b, old_item).is_none());
+        assert!(h.transfer_ticket(b, new_item).unwrap().same_attempt(&b_sync));
+
+        h.reset_catalog_for_app(a);
+        assert_eq!(h.active_tab, WorkshopTab::Browse);
+        assert_eq!(h.dependency_filter, DependencyFilter::All);
+        assert_eq!(h.displayed_search(), "");
+        h.active_tab = WorkshopTab::Subscribed;
+        assert!(h.sub_items.is_empty());
+        let a_return = request(&mut h, a, "");
+        h.event(&result(current_query, new_item));
+        assert!(h.sub_receipt.loading());
+        h.event(&result(a_return, old_item));
+        assert_eq!(h.sub_items.iter().map(|row| row.id).collect::<Vec<_>>(), [old_item]);
+        assert_eq!(h.is_subscribed_in_view(a, old_item), Some(true));
+        assert_eq!(h.detail(a, old_item).unwrap().download, Some(true));
+        assert_eq!(h.transfer_ticket(a, old_item).map(SyncTicket::attempt), None);
+        h.event(&success(b_sync, new_item));
+        assert!(h.detail(a, new_item).is_none());
+        assert_eq!(h.detail(b, new_item).unwrap().download, Some(true));
+        assert_eq!(h.sub_revision, a_return);
+    }
+
+    #[test]
     fn m43h_workshop_retry_rebases_a_repeated_id_without_deduping_same_titles() {
         let mut h = History::default();
         h.bind(41);

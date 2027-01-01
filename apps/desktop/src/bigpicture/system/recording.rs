@@ -15217,6 +15217,90 @@ mod ui_w10_rolling_replay_tests{
         assert!(mgr.capture_scope.is_none());
     }
 
+    #[test]
+    fn m49r_properties_mode_choice_never_uses_another_games_live_scope() {
+        use crate::bigpicture::{
+            GameRecordingPolicy as Policy,
+            settings::{
+                property_input::recording_preference_readout,
+                recording_property_input::{
+                    RecordingPropertyPickerWitness, recording_property_presentation_scope,
+                },
+            },
+        };
+        use RecordingMode::{Background, Manual};
+
+        let capture = scope(2, 31, 7, "synthetic");
+        let game = scope(2, 32, 7, "synthetic");
+        let launch = |scope: &RecordingScope| Some((scope.account, scope.app_id, scope.session));
+        let master = Background;
+        let config = RecordingConfig {
+            mode: master,
+            ..RecordingConfig::default()
+        };
+        let mut manager =
+            RecordingManager::in_memory_for_test(config.clone(), BackendCaps::default());
+        let active = RecordingState::Recording {
+            started_unix_secs: 1,
+            app_id: Some(capture.app_id),
+        };
+        manager.capture_scope = Some(capture.clone());
+        manager.state = active.clone();
+        // A is still playing and owns a save, while Properties is showing B.
+        // Do not launch any worker, probe any service, or create a media file.
+        let permit = PublicationPermit::new();
+        {
+            let mut saves = manager.async_save.lock().unwrap();
+            saves.scoped_pending.insert(3, capture.clone());
+            saves.save_permits.insert(3, permit.clone());
+        }
+
+        let opener = |id: u32, visit: u64| egui::Id::new(("fixture", capture.account, id, visit));
+        let choice = |opener, policy| {
+            let readout = recording_preference_readout(master, Ok(policy));
+            let shown = recording_property_presentation_scope(opener, "en", "english")
+                .with(readout.selected.unwrap());
+            (readout.effective, shown)
+        };
+        let a = opener(capture.app_id, 1);
+        let b = opener(game.app_id, 2);
+        let (inherited, a_default) = choice(a, Policy::Inherit);
+        let (explicit, a_custom) = choice(a, Policy::RequestBackground);
+        assert_eq!(inherited, explicit);
+        assert_ne!(a_default, a_custom, "same effective mode is not the same choice");
+
+        let old = RecordingPropertyPickerWitness::new(a, a_default);
+        assert!(old.is_current(Some(a), Some(a_default)));
+        // Close A's chooser, visit B, then return to A. The saved preference is
+        // still Inherit in the fixture; A's old waiter must not own either view.
+        for new_opener in [b, opener(capture.app_id, 3)] {
+            let (_, readback) = choice(new_opener, Policy::Inherit);
+            assert!(!old.owns_opener(Some(new_opener)));
+            assert!(!old.is_current(Some(new_opener), Some(readback)));
+        }
+
+        for requested in [Policy::Inherit, Policy::RequestBackground, Policy::RequestManual] {
+            let (next, _) = choice(b, requested);
+            manager.observed = Some((capture.clone(), Instant::now()));
+            assert_eq!(manager.preflight_non_off_mode_change(master, next, launch(&game)), Ok(()));
+            assert_eq!(manager.capture_scope.as_ref(), Some(&capture));
+            assert_eq!(manager.state, active);
+            assert!(permit.valid());
+            assert!(manager.async_save.lock().unwrap().scope_has_pending_save(&capture));
+        }
+        // Positive control: the same busy state actually protects A, including
+        // a policy change whose effective Background mode would not change.
+        for next in [Background, Manual] {
+            manager.observed = Some((capture.clone(), Instant::now()));
+            assert_eq!(
+                manager.preflight_non_off_mode_change(master, next, launch(&capture)),
+                Err("Replay save is busy")
+            );
+        }
+        assert_eq!(manager.config(), &config);
+    }
+
+
     #[cfg(target_os="linux")]
     #[test]
     fn w52_non_off_switch_preserves_unresolved_manual_ticket_and_pending_save() {

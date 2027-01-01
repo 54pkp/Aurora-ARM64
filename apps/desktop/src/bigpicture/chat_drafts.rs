@@ -2141,6 +2141,96 @@ mod tests {
     }
 
     #[test]
+    fn m49u_home_park_and_hidden_group_rebind_preserve_only_exact_committed_caret() {
+        use crate::test_textures::finish_frame;
+        let ctx = egui::Context::default();
+
+        let state = client::State::default();
+        let dm = Friend(21);
+        let room = Group(50, 21); // A numeric room ID is not a DM.
+        let sibling = Group(60, 21); // Nor the same room number in another group.
+        let owner = 11;
+        let dm_text = "DM\r\n\u{200b}\u{02d0}aurora\u{02d0}!\nkeep";
+        let clean_dm = "DM\n\u{02d0}aurora\u{02d0}!\nkeep";
+        let group_text = "Group\n\u{1f469}\u{200d}\u{1f4bb} tail";
+        let mut d = Drafts::default();
+        d.bind(owner);
+        assert!(d.disk.is_none()); // Tests cannot reach the opt-in store.
+        d.select(Some(dm));
+        let visit = |d: &mut Drafts, ctx: &egui::Context, target, visit| {
+            d.observe_reader(ctx, &state, 7, visit, target, true);
+        };
+        let frame = |d: &mut Drafts, target, page, edge: Option<bool>| {
+            let mut input = egui::RawInput::default();
+            if let Some(pressed) = edge {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Enter, physical_key: Some(egui::Key::Enter),
+                    pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                visit(d, ui.ctx(), target, page);
+                if target == room && page == 4 && edge == Some(false) {
+                    assert!(!d.accepts_picker_edge(room, ui.ctx().cumulative_frame_nr()));
+                    d.render_connected(room, true);
+                    d.request(room);
+                    assert!(d.pending.is_none());
+                }
+            });
+            finish_frame(&ctx, &mut output);
+        };
+        frame(&mut d, dm, 1, None);
+        d.text = dm_text.into();
+        d.remember_caret(dm, 8); // Within a completed Steam emoticon token.
+        d.emoticon_search.query = "synthetic transient query".into();
+        d.remember_overlay_opener(dm, 1, ChatOverlay::Emoticons, Some(egui::Id::unique("old opener")));
+
+        // Same transition used by Home navigation, without recreating the draft store.
+        assert!(d.try_select(None));
+        assert!(d.text.is_empty() && d.emoticon_search.query.is_empty());
+        assert!(d.take_overlay_opener(dm, 1, ChatOverlay::Emoticons).is_none());
+        assert!(d.has(dm));
+        assert!(d.try_select(Some(room)));
+        assert!(d.text.is_empty());
+        frame(&mut d, room, 2, None);
+        d.text = group_text.into();
+        d.remember_caret(room, 8); // Inside the ZWJ sequence.
+        assert!(d.try_select(Some(sibling)));
+        d.text = "Sibling\ntext".into();
+        d.remember_caret(sibling, 2);
+        frame(&mut d, sibling, 3, Some(true));
+        assert!(d.try_select(None));
+        assert!(d.try_select(Some(room)));
+        // Re-entry goes through an unavailable roster before the reader paints.
+        // The shared offset now belongs to the prior view and must not replace the mark.
+        d.suspend(0);
+        assert!(d.has(room) && d.text.is_empty());
+        d.text = "ignored hidden input".into();
+        d.suspend(1);
+        assert_eq!(d.resume(), Some(9));
+        frame(&mut d, room, 4, Some(false));
+        assert_eq!((&*d.text, d.composer_caret(room)), (group_text, 9));
+        assert!(d.pending.is_none());
+        assert!(d.try_select(Some(dm)));
+        frame(&mut d, dm, 5, None);
+        assert_eq!((&*d.text, d.composer_caret(dm)), (clean_dm, 11));
+        assert!(d.try_select(Some(sibling)));
+        assert_eq!((&*d.text, d.composer_caret(sibling)), ("Sibling\ntext", 2));
+
+        assert!(d.try_select(None));
+        assert!(d.bind(12));
+        for target in [dm, room, sibling] {
+            assert!(d.try_select(Some(target)));
+            assert!(!d.has(target));
+            assert!(d.text.is_empty());
+            assert_eq!(d.composer_caret(target), 0);
+        }
+        assert!(d.bind(owner));
+        assert!(d.try_select(Some(dm)));
+        assert!(d.text.is_empty() && d.pending.is_none()); // Sign-out discarded volatile drafts.
+    }
+
+    #[test]
     fn w52_park_keeps_normalized_multiline_group_draft_caret() {
         let room = Group(3, 4);
         let mut d = Drafts::default();

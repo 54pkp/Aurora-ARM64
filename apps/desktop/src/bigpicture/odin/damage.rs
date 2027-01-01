@@ -1658,6 +1658,130 @@ mod tests {
     }
 
     #[test]
+    fn m49s_capped_drawer_terminal_and_first_resumed_frame_survive_damage() {
+        use crate::bigpicture::{
+            frame_pacer::{
+                FramePacerState, NATIVE_120HZ_INTERVAL, RepaintReason,
+                cap_fps_wait, enter_frame_cap_wait_at,
+            },
+            odin::NativeRepaintState,
+        };
+        use std::time::{Duration, Instant};
+
+        let size = [96, 64];
+        let bounds = [96, 64];
+        let start = Instant::now();
+        let cap = Duration::from_nanos(16_666_667);
+        let cost = Duration::from_millis(4);
+        let exact_wait = cap - cost;
+        for ppp in [1.0_f32, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let root = egui::ViewportId::ROOT;
+            let screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(96.0 / ppp, 64.0 / ppp));
+            let mut renderer = crate::test_textures::FrameTextures::default();
+            let mut pacer = FramePacerState::new();
+            let mut render = |damage: &mut Damage, elapsed: Duration, edge_px, animating| {
+                let at = start + elapsed;
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen), time: Some(elapsed.as_secs_f64()),
+                    predicted_dt: NATIVE_120HZ_INTERVAL.as_secs_f32(), ..Default::default()
+                };
+                raw.viewports.entry(root).or_default().native_pixels_per_point = Some(ppp);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let painter = ui.painter().with_clip_rect(screen);
+                    let bar = Rect::from_min_max(Pos2::ZERO, Pos2::new(16.0 / ppp, 8.0 / ppp));
+                    painter.with_clip_rect(bar).rect_filled(bar, 0.0, Color32::WHITE);
+                    let edge = Rect::from_min_max(
+                        Pos2::new((96.0 - edge_px) / ppp, 16.0 / ppp),
+                        Pos2::new(98.0 / ppp, 48.0 / ppp),
+                    );
+                    painter.with_clip_rect(edge).rect_filled(edge, 0.0, Color32::BLUE);
+
+                    let _budget = enter_frame_cap_wait_at(Some(ui.ctx()), cap_fps_wait(true, None), at);
+                    let reasons = if animating { &[RepaintReason::ActiveAnimation][..] } else { &[] };
+                    let plan = pacer.plan_repaint_for(reasons, elapsed.as_millis() as u64);
+                    plan.apply_root_backdrop_at(ui.ctx(), at + cost, false);
+                });
+                renderer.with_frame(&mut out, |_, out| {
+                    assert_eq!(out.pixels_per_point, ppp);
+                    let delay = out.viewport_output[&root].repaint_delay;
+                    let scene = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                    assert!(scene.iter().any(|item| viewport_raster_clip(item, ppp, bounds)
+                        == Some([0, 0, 16, 8])));
+                    let on_edge = matches!(edge_px, 0.625_f32 | 12.0_f32);
+                    let visible_edge = scene.iter().any(|item| {
+                        viewport_raster_clip(item, ppp, bounds).is_some_and(|[x0, y0, x1, y1]|
+                            y0 == 16 && y1 == 48 && x1 == 96 && x0 < x1)
+                    });
+                    assert_eq!(visible_edge, on_edge, "raster edge {edge_px}, DPR {ppp}");
+                    let idle = delay >= Duration::from_millis(40);
+                    let prepared = damage.prepare_sized(scene, ppp, size, &out.textures_delta, None, idle);
+                    (prepared.is_some(), delay)
+                })
+            };
+            let ms = Duration::from_millis;
+            let mut damage = Damage::default();
+            // Warm all egui bootstrap work before looking for pacing or attachment.
+            for tick in 0..4 { render(&mut damage, ms(tick * 17), 0.375, false); }
+            assert_eq!(render(&mut damage, ms(80), 0.375, false), (false, Duration::MAX));
+
+            let mut timer = NativeRepaintState::default();
+            timer.reset(true);
+            timer.begin_frame();
+            assert_eq!(render(&mut damage, ms(100), 0.625, true), (true, exact_wait));
+            timer.finish_frame(start + ms(100) + cost, Some(exact_wait), false);
+            assert!(timer.due(start + ms(100) + cap));
+            assert_eq!(timer.wake_ticket(), None, "an in-flight frame cannot poll for Ready");
+
+            // A late Ready skips intermediate samples; the first complete
+            // opening pixels must still submit with no follow-up deadline.
+            timer.slot = true;
+            timer.begin_frame();
+            assert_eq!(render(&mut damage, ms(500), 12.0, false), (true, Duration::MAX));
+            timer.finish_frame(start + ms(500) + cost, None, false);
+            timer.slot = true;
+            assert_eq!(render(&mut damage, ms(520), 12.0, false), (false, Duration::MAX));
+            assert_eq!(timer.wake_ticket(), None);
+
+            timer.begin_frame();
+            assert_eq!(render(&mut damage, ms(600), 0.625, true), (true, exact_wait));
+            timer.finish_frame(start + ms(600) + cost, Some(exact_wait), false);
+            let resumed_at = Duration::from_secs(93);
+            assert!(timer.due(start + resumed_at));
+            assert_eq!(timer.wake_ticket(), None, "suspend gap must not budget a burst");
+            timer.slot = true;
+            let old_ticket = timer.wake_ticket().expect("Ready returns the expired slot");
+            assert!(timer.fire(old_ticket, start + resumed_at));
+            assert!(!timer.fire(old_ticket, start + resumed_at));
+            timer.begin_frame();
+            assert_eq!(render(&mut damage, resumed_at, 0.375, false), (true, Duration::MAX),
+                "first drawable frame must erase the last visible pixel after the gap");
+            timer.finish_frame(start + resumed_at + cost, None, false);
+            let (mut slot, mut dirty) = (false, false);
+            damage.retry_rejected(&mut slot, &mut dirty);
+            assert!(slot && dirty);
+            assert_eq!(render(&mut damage, resumed_at + ms(17), 0.375, false), (true, Duration::MAX));
+            assert_eq!(render(&mut damage, resumed_at + ms(34), 0.375, false), (false, Duration::MAX));
+            assert_eq!(timer.wake_ticket(), None);
+            assert!(!timer.due(start + resumed_at + ms(34)));
+
+            // Close and reopen a private presentation whose remaining scene
+            // is pixel-identical. The pooled egui atlas does not preserve
+            // the old native attachment or its wake ticket.
+            timer.reset(false);
+            damage.reset();
+            timer.reset(true);
+            timer.slot = true;
+            assert!(!timer.fire(old_ticket, start + resumed_at + ms(51)));
+            assert_eq!(render(&mut damage, resumed_at + ms(51), 0.375, false), (true, Duration::MAX));
+            for tick in 4..=7 {
+                assert_eq!(render(&mut damage, resumed_at + ms(tick * 17), 0.375, false),
+                    (false, Duration::MAX), "unchanged idle must not request another callback");
+            }
+        }
+    }
+
+    #[test]
     fn zero_commit_idle_frame_deduplication_checks_exact_mesh_and_texture_delta() {
         let mut d = Damage::default();
         let t = TexturesDelta::default();

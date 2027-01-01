@@ -3946,6 +3946,106 @@ use crate::test_textures::FrameTextures;
     }
 
     #[test]
+    fn m49s_short_successor_scrub_does_not_inherit_old_selection_tail() {
+        // A and B can have the same nominal duration and presented timestamp.
+        // Neither is proof that A's decoded endpoint or release belongs to B.
+        let start = 1_000;
+        let range = ClipTrimRangeMs { start_ms: start, end_ms: start + 1 };
+        let first = FrameProof { ticket: 41, decode_epoch: 3, verified: Version(1, 2, 3, 4, 5) };
+        let next = FrameProof { ticket: 42, verified: Version(1, 2, 3, 4, 6), ..first };
+        let pts = 1.000_125;
+        let eof = 1.000_250;
+        let mut witness = None;
+        assert_eq!(selection_step(range, first.ticket, eof, true,
+            Some((first.ticket, pts)), true, true), SelectionStep::HoldEnd);
+        let a = selection_readback(&mut witness, first.verified, range, pts, Some(eof)).unwrap();
+        assert_eq!((a.position * 1e6).round() as u64, 125);
+        assert_eq!((a.duration * 1e6).round() as u64, 250);
+        let old_seek = PlaybackAction::Seek(a.duration);
+        let old_window = SeekWindow::new(ButtonIntent::Replay, 0.001, Some(a));
+
+        // Empty or still-loading successor: no time can be inferred from
+        // its position, a late old picture, or an EOF with no picture.
+        assert!(selection_timeline(ClipTrimRangeMs { start_ms: start, end_ms: start }, pts).is_none());
+        assert_eq!(selection_step(range, next.ticket, eof, true, None, true, true),
+            SelectionStep::Close);
+        assert_eq!(selection_step(range, next.ticket, eof, true,
+            Some((first.ticket, pts)), true, true), SelectionStep::Close);
+        assert!(!old_seek.receipt_current(Some(first), None, old_window, None));
+
+        let b = selection_readback(&mut witness, next.verified, range, pts, None).unwrap();
+        let next_window = SeekWindow::new(ButtonIntent::Play, 0.001, Some(b));
+        assert!(!old_seek.receipt_current(Some(first), Some(next), old_window, Some(next_window)));
+        assert_eq!((b.position * 1e6).round() as u64, 125, "readback is the submitted picture");
+        assert_eq!((b.duration * 1e6).round() as u64, 1_000, "old decoded tail survived clip switch");
+        assert!(witness.is_none());
+        let axis = Rect::from_min_max(pos2(20.0, 20.0), pos2(420.0, 50.0));
+        let target = b.pointer_target(axis, axis.right()).unwrap();
+        let edge = PlaybackAction::Seek(target);
+        assert!(edge.receipt_current(Some(next), Some(next), next_window, Some(next_window)));
+        let (position, replay) = selection_position_request(edge, ButtonIntent::Play, b).unwrap();
+        assert!(!replay);
+        assert_eq!((position * 1e6).round() as u64, 999, "last legal microsecond, not EOF");
+        assert_eq!((b.position * 1e6).round() as u64, 125, "seek is not a decoded receipt");
+    }
+
+    #[test]
+    fn m49s_selection_cancel_after_scrub_covers_old_picture_and_returns_to_opener() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 300.0));
+        let area = Rect::from_min_size(pos2(20.0, 20.0), vec2(440.0, 230.0));
+        let button = Rect::from_min_size(pos2(330.0, 190.0), vec2(100.0, 36.0));
+        let back = Id::unique("empty successor Back to trim");
+        let opener = Id::unique("selection preview opener");
+        let root = Id::unique("neutral root focus");
+        let mut gallery = Gallery::default();
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let mut preferred = Some(back);
+        let raw = || egui::RawInput {
+            focused: true, screen_rect: Some(screen), ..Default::default()
+        };
+        let image = ctx.load_texture("synthetic selection predecessor",
+            egui::ColorImage::filled([2, 2], Color32::BLUE), egui::TextureOptions::NEAREST);
+        let texture = image.id();
+        let mut out = ctx.run_ui(raw(), |ui| {
+            ui.set_clip_rect(screen);
+            ui.painter().image(texture, area, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE);
+        });
+        let rendered = textures.with_frame(&mut out, |resident, shapes| {
+            resident.image(texture).is_some() && !shapes.shapes.is_empty()
+        });
+        assert!(rendered);
+        drop(image);
+
+        let mut out = ctx.run_ui(raw(), |ui| {
+            ui.set_clip_rect(screen);
+            focus.begin(ui, None, false);
+            focus.current = Some(back);
+            focus.item(ui, back, button, area, Place::Page);
+            // The empty selection never offers an ordinary seek; independent
+            // Back must still win when a terminal decoder receipt races it.
+            let end = player_exit(Some(PlaybackAction::Back), Some(PlaybackNotice::DecodeFailed));
+            if end == Some(PlayerExit::Back) {
+                retire_player_surface(&mut focus, &mut preferred, ui.painter(), Some(area));
+                restore_player_origin(&mut gallery, &mut focus, opener);
+            }
+            focus.end(&preferred.into_iter().collect::<Vec<_>>(), root);
+        });
+        let covered = out.shapes.last().is_some_and(|shape|
+            shape.clip_rect == area && matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.rect == area && rect.fill == Color32::BLACK));
+        textures.finish(&mut out);
+        assert!(covered, "Back must cover the retired player and win a simultaneous failure");
+        assert!(textures.image(texture).is_none(), "old picture no longer resident after return");
+        assert!(!focus.exists(back));
+        assert!(preferred.is_none());
+        assert_eq!(focus.current, Some(opener));
+        assert_eq!(gallery.pending_focus, Some(opener));
+    }
+
+    #[test]
     fn w52_short_selection_actual_eof_holds_only_current_picture_and_readback_stays_inside() {
         use SelectionStep::*;
         for (range, pts, end) in [

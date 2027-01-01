@@ -1668,6 +1668,14 @@ impl UninstallBodyTouch {
         use egui::{Event, PointerButton, TouchPhase};
         let last = self.previous.replace((frame, view));
         let uninterrupted = last.is_some_and(|(f, old)| f.saturating_add(1) >= frame && old == view);
+        // An unchanged action ID and geometry do not carry a held footer
+        // contact to a different disclosure. Revoke even on a retried pass.
+        if last.is_some_and(|(_, old)| old.review != view.review || old.disclosure != view.disclosure
+            || old.viewport != view.viewport || old.scale != view.scale
+            || old.pixels_per_point != view.pixels_per_point)
+        {
+            self.owned |= !self.contacts.is_empty();
+        }
         if last.is_some_and(|(f, _)| f == frame) {
             // A discarded egui pass must not replay the same raw dx/dy. A
             // new pose/focus can still revoke a drag in this frame.
@@ -1677,11 +1685,6 @@ impl UninstallBodyTouch {
                 self.retire_pointer |= self.owned;
             }
             return UninstallTouchSample { scroll: 0.0, block_activation: self.blocked_this_frame };
-        }
-        if last.is_some_and(|(_, old)| old.review != view.review || old.viewport != view.viewport
-            || old.scale != view.scale || old.pixels_per_point != view.pixels_per_point)
-        {
-            self.owned |= !self.contacts.is_empty();
         }
         let mut block = self.owned;
         if !uninterrupted || !focused || !accept_drag {
@@ -8206,6 +8209,73 @@ mod tests {
         assert!(frame(taller, vec![edge(fresh, false)]).0, "fresh Cancel works without a dead frame");
         assert!(!frame(taller, vec![]).0, "one press produces one Cancel");
     }
+
+
+    #[test]
+    fn m49s_replaced_disclosure_retires_old_footer_touch_and_keeps_fresh_actions() {
+        use egui::TouchPhase::{End, Start};
+
+        for scale in [1.0_f32, 1.42, 1.5] {
+            for (action, same_frame) in [(0, false), (1, false), (0, true), (1, true)] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut focus = Focus::default();
+                let mut tracker = UninstallBodyTouch::default();
+                let spec = restart_confirm_spec();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(680., 390.));
+                let buttons = Rect::from_min_size(pos2(90., 280.), vec2(500., 48. * scale));
+                let targets = confirm_button_rects(buttons, scale, ConfirmPresentation::Standard);
+                let target = targets[action].center();
+                let old = UninstallTouchView {
+                    review: Id::new("synthetic-owner"),
+                    disclosure: Id::new("earlier-status"),
+                    body_clip: Rect::from_min_max(pos2(90., 60.), pos2(590., 260.)),
+                    viewport: screen,
+                    scale,
+                    pixels_per_point: 1.,
+                };
+                let new = UninstallTouchView { disclosure: Id::new("updated-status"), ..old };
+                let down = |id| vec![w18_touch(id, Start, target), w18_primary(true, target)];
+                let up = |id| vec![w18_touch(id, End, target), w18_primary(false, target)];
+                let frames = [vec![], vec![], down(41), vec![], up(41), down(42), up(42), vec![]];
+                for (i, events) in frames.into_iter().enumerate() {
+                    let mut result = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        focused: true, screen_rect: Some(screen), events, ..Default::default()
+                    }, |ui| {
+                        if i == 0 { focus.current = Some(spec.cancel_id); }
+                        focus.begin(ui, None, false);
+                        let frame = ui.ctx().cumulative_frame_nr();
+                        let sample = ui.input(|input| {
+                            let view = if i >= 3 { new } else { old };
+                            let first = tracker.read(frame, view, true, true, &input.events);
+                            // A retry can publish the replacement on the same input frame.
+                            // It may revoke the edge, but not replay a native touch.
+                            if same_frame && i == 2 {
+                                tracker.read(frame, new, true, true, &input.events)
+                            } else { first }
+                        });
+                        let (hit, _) = paint_cancel_confirm_pair(
+                            ui, &mut focus, screen, buttons, spec.cancel_id, &spec.cancel_label,
+                            spec.confirm_id, None, &spec.confirm_label, spec.destructive,
+                            true, !sample.block_activation, scale, ConfirmPresentation::Standard,
+                            sample.block_activation,
+                        );
+                        result = Some((sample, hit.cancel_activated, hit.confirm_activated));
+                    });
+                    textures.finish(&mut out);
+                    let (sample, cancel, confirm) = result.unwrap();
+                    if i == 4 {
+                        assert!(sample.block_activation, "old footer up must retire after replacement: scale {scale} same_frame {same_frame}");
+                    }
+                    assert_eq!((cancel, confirm), (i == 6 && action == 0, i == 6 && action == 1),
+                        "footer action at frame {i}: scale {scale} same_frame {same_frame}");
+                }
+            }
+        }
+    }
+
 
     #[test]
     fn m47u_fresh_touch_after_body_release_keeps_both_fixed_actions() {

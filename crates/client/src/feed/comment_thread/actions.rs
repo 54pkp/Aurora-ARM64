@@ -897,6 +897,103 @@ mod tests {
 
 
     #[test]
+    fn m49u_same_post_refresh_retires_pending_confirmation_and_old_page() {
+        use std::{
+            future::{Future, poll_fn},
+            task::{Context, Poll, Waker},
+        };
+
+        let target = target();
+        let live_attempt = Cell::new(10u64);
+        let witness_ready = Cell::new(false);
+        let witness_reads = Cell::new(0);
+        let writes = Cell::new(0);
+        let initial = witness(&target, Some(true), None, None, false);
+        let offer = PreparedAction::new(&target, reply(), &initial).unwrap();
+
+        let mut previous_confirm = std::pin::pin!(run(
+            &target, ActionPhase::Confirm(offer), || live_attempt.get() == 10,
+            || {
+                witness_reads.set(witness_reads.get() + 1);
+                poll_fn(|_| {
+                    if witness_ready.get() {
+                        Poll::Ready(Ok(witness(&target, Some(true), None, None, false)))
+                    } else {
+                        Poll::Pending
+                    }
+                })
+            },
+            |_| {
+                writes.set(writes.get() + 1);
+                ready(Ok(post_ack()))
+            },
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(previous_confirm.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(witness_reads.get(), 1);
+        assert_eq!(writes.get(), 0);
+
+        let old_wire = |start, ids: [u64; 2]| WirePage {
+            actor: Some(target.actor), thread_id: Some(55), start: Some(start),
+            count: Some(2), total: Some(3), kind: Some(STATUS_THREAD),
+            feature: Some(u64::from(target.post_id)), can_post: Some(true),
+            comments: ids.into_iter().map(|id| WireComment {
+                id: Some(id), author: Some(target.actor), timestamp: Some(7),
+                text: Some(format!("synthetic row {id}")), ..Default::default()
+            }).collect(),
+            ..Default::default()
+        };
+        let cursor = checked_page(&target, None, old_wire(0, [17, 16]))
+            .unwrap().next.unwrap();
+        let tail = checked_page(&target, Some(&cursor), old_wire(1, [16, 15])).unwrap();
+
+        // Two consecutive admissions for the exact same target, not an
+        // account/thread/visit change. Only the current attempt may project.
+        live_attempt.set(11);
+        let superseded_head = checked_page(&target, None, old_wire(0, [19, 18])).unwrap();
+        live_attempt.set(12);
+        let current = Some((&target, live_attempt.get()));
+        for (attempt, page) in [(10, tail), (11, superseded_head)] {
+            assert!(FriendThreadReceipt {
+                owner: target.clone(), attempt, result: Ok(page),
+                confirmed_withdrawal: false,
+            }.into_current(current).is_none());
+        }
+        let fresh_page = checked_page(&target, None, old_wire(0, [20, 17])).unwrap();
+        let current_page = FriendThreadReceipt {
+            owner: target.clone(), attempt: 12, result: Ok(fresh_page),
+            confirmed_withdrawal: false,
+        }.into_current(current).unwrap().unwrap();
+        assert_eq!(
+            current_page.comments.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [20, 17],
+        );
+
+        let new_draft = "new synthetic reply\nsecond line";
+        let mut fresh = std::pin::pin!(run(
+            &target, ActionPhase::Prepare(FriendThreadIntent::Reply(new_draft.into())),
+            || live_attempt.get() == 12,
+            || ready(Ok(witness(&target, Some(true), None, None, false))),
+            |_| { writes.set(writes.get() + 1); ready(Ok(post_ack())) },
+        ));
+        let Poll::Ready(Ok(ActionResult::Review(review))) = fresh.as_mut().poll(&mut cx) else {
+            panic!("fresh draft needs an independent read-only review");
+        };
+
+        // Completing the old pre-write witness out of order cannot send a
+        // duplicate or produce a terminal success for the newer projection.
+        witness_ready.set(true);
+        assert!(matches!(previous_confirm.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::Retired))));
+        assert_eq!(witness_reads.get(), 1);
+        assert_eq!(writes.get(), 0);
+        assert!(review.matches(&target));
+        assert!(matches!(review.intent(), FriendThreadIntent::Reply(text) if text == new_draft));
+        assert_eq!(current_page.comments[0].text, "synthetic row 20");
+        assert_eq!(current_page.comments[1].text, "synthetic row 17");
+    }
+
+    #[test]
     fn m48x_delayed_page_and_reply_do_not_follow_the_reader_to_another_post() {
         use std::{
             future::{Future, poll_fn},
