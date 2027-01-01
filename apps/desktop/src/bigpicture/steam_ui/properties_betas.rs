@@ -116,9 +116,16 @@
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Note { Checking, Granted, Rejected, Unavailable, TimedOut, Changed, Invalid, Expired }
     impl Note {
-        fn label(self) -> String {
+        fn label(self, online: bool) -> String {
+            self.label_for(online, i18n::language())
+        }
+
+        fn exposes_readonly_result(self) -> bool {
+            matches!(self, Self::Rejected | Self::TimedOut | Self::Unavailable)
+        }
+
+        fn label_for(self, online: bool, lang: i18n::Lang) -> String {
             use i18n::Lang;
-            let lang = i18n::language();
             let official = match self {
                 Self::Rejected => Some(("#AppProperties_Beta_AccessCodeInvalid", "Beta access code invalid")),
                 _ => None,
@@ -130,6 +137,13 @@
             // Keep the fallback copy in this scoped feature until catalogs can be edited.
             let (en, zh, ru, fr, es) = match self {
                 Self::Checking => ("Checking access code…", "正在检查访问代码…", "Проверяем код доступа…", "Vérification du code d’accès…", "Comprobando el código de acceso…"),
+                Self::Unavailable if online => (
+                    "Could not check the code right now. Enter the code again to retry.",
+                    "暂时无法检查代码。如需重试，请重新输入代码。",
+                    "Не удалось проверить код. Для повтора введите код заново.",
+                    "Impossible de vérifier le code pour le moment. Saisissez-le de nouveau pour réessayer.",
+                    "No se pudo comprobar el código ahora. Vuelve a introducirlo para reintentar.",
+                ),
                 Self::Unavailable => ("Could not check the code. Try again when online.", "暂时无法检查代码。请联网后重试。", "Не удалось проверить код. Повторите попытку в сети.", "Impossible de vérifier le code. Réessayez en ligne.", "No se pudo comprobar el código. Vuelve a intentarlo en línea."),
                 Self::TimedOut => ("The check timed out. Enter the code again.", "检查超时。请重新输入代码。", "Время проверки истекло. Введите код снова.", "La vérification a expiré. Saisissez de nouveau le code.", "Se agotó el tiempo de espera. Vuelve a introducir el código."),
                 Self::Changed => ("Steam session changed. Enter the code again.", "Steam 会话已变更。请重新输入代码。", "Сеанс Steam изменился. Введите код снова.", "La session Steam a changé. Saisissez de nouveau le code.", "La sesión de Steam cambió. Vuelve a introducir el código."),
@@ -1155,11 +1169,35 @@
         (build, lost_choice)
     }
 
+    // A status is a read-only label of ink in this presentation, not a focus
+    // item, tooltip, live announcement, or second hit target.
+    fn expose_beta_status(ui: &Ui, p: &egui::Painter, id: Id, ink: Rect, text: &str) {
+        let clip = ui.clip_rect().intersect(p.clip_rect());
+        let pixel = ui.ctx().pixels_per_point().recip();
+        if !private_beta_foreground(ui, true) || !p.is_visible() || !p.opacity().is_finite() || p.opacity() < 0.99
+            || ui.ctx().will_discard() || text.trim().is_empty()
+            || !ink.is_finite() || !clip.is_finite() || !clip.contains_rect(ink)
+            || ink.width() < pixel || ink.height() < pixel
+        {
+            return;
+        }
+        let response = ui.interact(ink, id, egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    }
+
     // Empty and missing-readback rows have no action or focus identity.
     // Measure both strings and advance the very same cursor as real rows.
     fn beta_readonly_details(
         p: &egui::Painter, at: Pos2, width: f32, unit: f32, minimum: f32,
         title: &str, value: &str,
+    ) -> Rect {
+        beta_readonly_details_with_status(p, at, width, unit, minimum, title, value, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn beta_readonly_details_with_status(
+        p: &egui::Painter, at: Pos2, width: f32, unit: f32, minimum: f32,
+        title: &str, value: &str, status: Option<(&Ui, Id)>,
     ) -> Rect {
         let pad = (12.0 * unit).min(width * 0.10);
         let text_width = width - 2.0 * pad;
@@ -1167,10 +1205,10 @@
         let value_ink = SpPalette::HIGH_EMPHASIS;
         let title = beta_wrapped_text(p, title, w::font(SpTypography::FIELD_DESC * unit),
             title_ink, text_width);
-        let value = beta_wrapped_text(p, value, w::font_semibold(SpTypography::ACTIVITY_META * unit),
+        let value_galley = beta_wrapped_text(p, value, w::font_semibold(SpTypography::ACTIVITY_META * unit),
             value_ink, text_width);
         let gap = 4.0 * unit;
-        let ink_h = title.size().y + value.size().y + gap;
+        let ink_h = title.size().y + value_galley.size().y + gap;
         let row = Rect::from_min_size(at, vec2(width, minimum.max(ink_h + 12.0 * unit)));
         p.rect_filled(row, primitives::corner_radius(2.0 * unit), SpPalette::GREYNEUTRAL_6);
         let p = p.with_clip_rect(row);
@@ -1178,8 +1216,142 @@
         let y = row.center().y - ink_h * 0.5;
         let value_y = y + title.size().y + gap;
         p.galley(pos2(x, y), title, title_ink);
-        p.galley(pos2(x, value_y), value, value_ink);
+        let origin = pos2(x, value_y);
+        if let Some((ui, status_id)) = status {
+            let ink = primitives::chrome_galley_bounds(&value_galley).translate(origin.to_vec2());
+            expose_beta_status(ui, &p, status_id, ink, value);
+        }
+        p.galley(origin, value_galley, value_ink);
         row
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_beta_private_note(
+        ui: &Ui, p: &egui::Painter, at: Pos2, width: f32, unit: f32,
+        text: &str, status_id: Option<Id>,
+    ) -> Rect {
+        let ink_color = SpPalette::HIGH_EMPHASIS;
+        let galley = beta_wrapped_text(p, text, w::font(14.0 * unit), ink_color, width);
+        if let Some(id) = status_id {
+            // Match the exact left/top placement used by paint::line_galley.
+            let origin = at - galley.rect.min.to_vec2();
+            let ink = primitives::chrome_galley_bounds(&galley).translate(origin.to_vec2());
+            expose_beta_status(ui, p, id, ink, text);
+        }
+        paint::line_galley(p, at, Align2::LEFT_TOP, text, galley, ink_color)
+    }
+
+
+    #[cfg(test)]
+    #[test]
+    fn m45j_beta_status_labels_match_only_fully_visible_paint() {
+        use egui::accesskit::Action;
+        for (text, public) in [
+            ("Unavailable", true),
+            ("No results", true),
+            (Note::Rejected.label_for(true, i18n::Lang::English).as_str(), false),
+            (Note::TimedOut.label_for(true, i18n::Lang::English).as_str(), false),
+        ] {
+            for (covered, clipped) in [(false, false), (true, false), (false, true)] {
+                let ctx = egui::Context::default();
+                ctx.enable_accesskit();
+                ui::install_fonts(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(500.0, 250.0));
+                let id = Id::new(("m45j-beta-status", text));
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let clip = if clipped {
+                        Rect::from_min_max(screen.min, pos2(40.0, screen.bottom()))
+                    } else { screen };
+                    let p = ui.painter().with_clip_rect(clip);
+                    let emit = !covered;
+                    if public {
+                        beta_readonly_details_with_status(&p, pos2(30.0, 35.0), 250.0, 1.0,
+                            40.0, "Versions & betas", text, emit.then_some((&*ui, id)));
+                    } else {
+                        paint_beta_private_note(ui, &p, pos2(30.0, 35.0), 250.0, 1.0,
+                            text, emit.then_some(id));
+                    }
+                });
+                textures.finish(&mut out);
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(shape) if shape.galley.job.text == text)));
+                let tree = out.platform_output.accesskit_update.as_ref().expect("AccessKit tree");
+                let visible = !covered && !clipped;
+                let exact: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.value() == Some(text)).collect();
+                assert_eq!(exact.len(), usize::from(visible), "{text} covered={covered} clipped={clipped}");
+                if let Some((node_id, node)) = exact.first().copied() {
+                    assert_eq!(*node_id, id.accesskit_id());
+                    assert_eq!(node.role(), egui::Role::Label);
+                    assert_ne!(tree.focus, *node_id);
+                    assert!(!node.supports_action(Action::Focus));
+                    assert!(!node.supports_action(Action::Click));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn m45j_beta_check_copy_reports_online_unavailable_without_network_guess() {
+        use client::AppBetaResult as R;
+        use i18n::Lang;
+        let scope: Scope = (1, 2, 3, 4, 5);
+        let now = Instant::now();
+        let mut slot = Some(Visit::new(scope, 0, 0));
+        let visit = slot.as_mut().unwrap();
+        visit.draft.push('x');
+        visit.send_check(1, now, |_, _, _| None);
+        assert_eq!(visit.note, Some(Note::Unavailable));
+        let mut online = Box::<client::State>::default();
+        online.link = client::Link::Online;
+        let mut offline = Box::<client::State>::default();
+        offline.link = client::Link::Offline;
+        let check = |note: Note| {
+            assert_eq!(note.label_for(online.online(), Lang::English),
+                "Could not check the code right now. Enter the code again to retry.");
+            assert_eq!(note.label_for(offline.online(), Lang::English),
+                "Could not check the code. Try again when online.");
+        };
+        check(visit.note.unwrap());
+        for (frame, result, expected) in [
+            (2, R::Unavailable, Note::Unavailable),
+            (4, R::Rejected, Note::Rejected),
+            (6, R::TimedOut, Note::TimedOut),
+            (8, R::SessionChanged, Note::Changed),
+        ] {
+            visit.draft.push('x');
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            visit.send_check(frame, now, |_, _, _| Some(rx));
+            let receipt = client::AppBetaReceipt {
+                owner: scope.0, epoch: scope.1, app_id: scope.2,
+                request_id: visit.pending.as_ref().unwrap().request, result,
+            };
+            assert!(tx.send(receipt).is_ok());
+            visit.observe(now, frame + 1);
+            assert_eq!(visit.note, Some(expected));
+            if expected == Note::Unavailable {
+                check(visit.note.unwrap());
+            } else {
+                assert_eq!(expected.label_for(true, Lang::English), expected.label_for(false, Lang::English));
+            }
+            assert!(!visit.can_send(frame + 1));
+        }
+        visit.draft.push('x');
+        let (late_tx, late_rx) = tokio::sync::oneshot::channel();
+        visit.send_check(10, now, |_, _, _| Some(late_rx));
+        let request = visit.pending.as_ref().unwrap().request;
+        let next_scope = (scope.0, scope.1, scope.2 + 1, scope.3, scope.4);
+        assert_eq!(track_visit(&mut slot, Some(next_scope), 11, 11), Some(scope));
+        assert!(late_tx.send(client::AppBetaReceipt {
+            owner: scope.0, epoch: scope.1, app_id: scope.2, request_id: request,
+            result: R::Rejected,
+        }).is_err());
+        let next = slot.as_mut().unwrap();
+        next.observe(now, 12);
+        assert_eq!(next.note, None);
+        assert!(!next.can_send(12));
+        assert_eq!(beta_private_hold_label(offline.online(), false, false, false), Some(t!("Go online")));
     }
 
     struct BetaActionLayout {
@@ -2356,7 +2528,7 @@
             let mut content_end_y = 0.0;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let p = ui.painter().with_clip_rect(clip);
-                let note = Note::Granted.label();
+                let note = Note::Granted.label(true);
                 let mut y = bottom_field.bottom() + 14.0 * scale;
                 let sg = beta_wrapped_text(&p, &note, w::font(14.0 * scale), SpPalette::HIGH_EMPHASIS, clip.width());
                 status_rect = paint::line_galley(&p, pos2(clip.left(), y), Align2::LEFT_TOP, &note, sg, SpPalette::HIGH_EMPHASIS);
@@ -3033,7 +3205,7 @@
             assert_eq!(beta_review_vertical_target(Some(Dir::Right), opener, selected), None);
             assert_eq!(beta_private_hold_label(true, false, false, true), None);
             assert_eq!(beta_private_hold_label(true, false, false, false), Some(t!("Unavailable")));
-            assert_eq!(beta_private_hold_label(false, false, false, false), Some(t!("Go online")));
+            assert_eq!(beta_private_hold_label(offline.online(), false, false, false), Some(t!("Go online")));
             assert_eq!(beta_private_hold_label(true, true, false, false), Some(t!("Busy")));
             assert_eq!(beta_focus_return(ticket, Some((opener, scope)), Some(selected), tab), opener);
             assert_eq!(beta_focus_return(ticket, Some((opener, scope.with("new-login"))), Some(selected), tab), selected);
@@ -3601,18 +3773,21 @@
         ui.ctx().data_mut(|d| d.insert_temp(fence_key, frame));
     }
 
+    let reader_clear = private_foreground && visibility_ok && !editor_open && !exiting;
+    let empty_reader = reader_clear
+        .then(|| (ui, Id::unique(("bp-beta-public-status", viewport_id, id, visit))));
     if visible_branches.is_empty() && !query.is_empty() {
         let painter = ui.painter().with_clip_rect(clip);
-        let empty = beta_readonly_details(&painter, pos2(left, y), width, s, hit_floor,
-            t!("Versions & betas"), t!("No results"));
+        let empty = beta_readonly_details_with_status(&painter, pos2(left, y), width, s, hit_floor,
+            t!("Versions & betas"), t!("No results"), empty_reader);
         y = empty.bottom() + card_gap;
     } else if public_branches.is_empty() {
         let default_known=chosen=="public" && (installed.is_some() && installed_branch=="public"
             && bp.manage.installed_build.0!=0 || owned.as_ref().is_some_and(|o|public_beta_manifest(o,id,"public").is_ok()));
         let empty_caption=if default_known {t!("None (default version)")}else{t!("Unavailable")};
         let painter = ui.painter().with_clip_rect(clip);
-        let empty = beta_readonly_details(&painter, pos2(left, y), width, s,
-            if odin_body { card_single_h } else { row_h }, t!("Versions & betas"), empty_caption);
+        let empty = beta_readonly_details_with_status(&painter, pos2(left, y), width, s,
+            if odin_body { card_single_h } else { row_h }, t!("Versions & betas"), empty_caption, empty_reader);
         y = empty.bottom() + card_gap;
     } else if let Some(fields) = wide_fields {
         y = beta_version_header(ui, clip, left, width, fields);
@@ -4215,16 +4390,19 @@
             }
         }
         y = check.bottom() + 14.0 * unit;
-        let note = private.as_ref().and_then(|v| v.note).map(Note::label).or_else(|| {
+        let result = private.as_ref().filter(|visit| Some(visit.scope) == private_scope)
+            .and_then(|visit| visit.note);
+        let note = result.map(|note| note.label(online)).or_else(|| {
             beta_private_hold_label(online, blocked_by_game, private_scope.is_some(), reviewing)
                 .map(str::to_owned)
         });
         let mut reveal_parts = Vec::new();
         if let Some(note) = note {
-            let status_galley = beta_wrapped_text(&painter, &note, w::font(14.0 * unit),
-                SpPalette::HIGH_EMPHASIS, width);
-            let status_rect = paint::line_galley(&painter, pos2(left, y), Align2::LEFT_TOP, &note,
-                status_galley, SpPalette::HIGH_EMPHASIS);
+            let status_id = (reader_clear && !reviewing && result.is_some_and(Note::exposes_readonly_result))
+                .then(|| field_id.with("readonly-status"));
+            let status_rect = paint_beta_private_note(
+                ui, &painter, pos2(left, y), width, unit, &note, status_id,
+            );
             reveal_parts.push(status_rect);
             y += (24.0 * unit).max(status_rect.height() + 4.0 * unit);
         }
