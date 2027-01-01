@@ -2258,6 +2258,7 @@ impl OskState {
             OskInputLanguage::EnUsColemak => "EnUsColemak",
             OskInputLanguage::UkUa => "UkUa",
             OskInputLanguage::ElGr => "ElGr",
+            OskInputLanguage::ItItQwerty => "ItItQwerty",
         }
     }
 
@@ -2287,7 +2288,7 @@ impl OskState {
             | OskInputLanguage::NbNoQwerty | OskInputLanguage::SvSeQwerty
             | OskInputLanguage::FiFiQwerty
             | OskInputLanguage::EnUsDvorak | OskInputLanguage::EnUsColemak
-            | OskInputLanguage::UkUa | OskInputLanguage::ElGr => {
+            | OskInputLanguage::UkUa | OskInputLanguage::ElGr | OskInputLanguage::ItItQwerty => {
                 // Sensitive fields (`chinese_layout == false`) strictly block Pinyin.
                 self.pinyin_enabled = false;
                 self.cyrillic = false;
@@ -5384,27 +5385,22 @@ fn fit_steam_osk_height(screen: Rect, preferred: f32, state: &OskState) -> f32 {
     lo
 }
 
-/// Resolve the single effective CSS scale shared by both `draw_overlay` and
-/// `overlay_height_for_ctx` so in-game `draft_roi` / `draft_band` inset height
-/// always matches the actual painted OSK panel with zero gap or overlap.
-fn effective_steam_osk_scale(ctx: &egui::Context, screen: Rect, s: f32, state: &OskState) -> f32 {
-    let preset = active_osk_theme(ctx, state);
-    let live_high_contrast = ctx.data(|d| {
+/// Choose the host CSS unit independently of the user's keyboard percentage.
+/// Geometry applies that percentage exactly once, including when fitting a short viewport.
+pub(super) fn steam_osk_base_scale(ctx: &egui::Context, screen: Rect, s: f32, state: &OskState) -> f32 {
+    let high_contrast = ctx.data(|d| {
         d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
     });
-    let scale_pct = if state.preview_only {
-        // A preview is isolated: never size its local preset from another owner.
-        state.prefs.scale_pct
-    } else {
-        ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
-            .map(|prefs| prefs.sanitized().scale_pct)).unwrap_or(state.prefs.scale_pct)
-    };
-    let preferred=if preset == OskThemePreset::SteamDeckDefault && !live_high_contrast && scale_pct == 100 {
+    if active_osk_theme(ctx, state) == OskThemePreset::SteamDeckDefault && !high_contrast {
         steam_osk_single_css_scale(screen, s, ctx.pixels_per_point())
     } else {
         s
-    };
-    fit_steam_osk_height(screen,preferred,state)
+    }
+}
+
+/// Shared by the painted keyboard, its reserve, and private preview.
+fn effective_steam_osk_scale(ctx: &egui::Context, screen: Rect, s: f32, state: &OskState) -> f32 {
+    fit_steam_osk_height(screen, steam_osk_base_scale(ctx, screen, s, state), state)
 }
 
 /// Current-frame launcher Search geometry, not the previous painted reserve.
@@ -5670,9 +5666,7 @@ pub(super) fn activity_editor_band(screen: Rect, keyboard_height: f32, dock_top:
 /// Compatibility entry point for existing Big Picture frame callers.
 pub fn overlay_height(screen: Rect, s: f32, state: &OskState) -> f32 {
     if super::FRAME_STEAM_SKIN.with(std::cell::Cell::get) {
-        let effective_s = if state.theme_preset == OskThemePreset::SteamDeckDefault
-            && state.prefs.scale_pct == 100
-        {
+        let effective_s = if state.theme_preset == OskThemePreset::SteamDeckDefault {
             steam_osk_single_css_scale(screen, s, 1.0)
         } else {
             s
@@ -6878,7 +6872,7 @@ fn w52_theme_preview_native_candidates_switch_and_clip_without_live_edit() {
 #[cfg(test)]
 #[test]
 fn w53_m29yu_theme_preview_painted_modifiers_type_locally_in_both_layouts() {
-    use OskInputLanguage::{EnUsQwerty, FrFrAzerty};
+    use OskInputLanguage::{EnUsQwerty, FrFrAzerty, ItItQwerty};
     use ThemePreviewOp::{Caps, Char, Done, Layout, Shift};
 
     for scale in [1.0, 1.5] {
@@ -6886,7 +6880,7 @@ fn w53_m29yu_theme_preview_painted_modifiers_type_locally_in_both_layouts() {
         ui::install_fonts(&ctx);
         let prefs = OskPreferences {
             current_layout: Some(EnUsQwerty),
-            enabled_languages: vec![EnUsQwerty, FrFrAzerty],
+            enabled_languages: vec![EnUsQwerty, FrFrAzerty, ItItQwerty],
             ..Default::default()
         };
         let underlying = OskPreferences { scale_pct: 75, ..Default::default() };
@@ -6932,7 +6926,11 @@ fn w53_m29yu_theme_preview_painted_modifiers_type_locally_in_both_layouts() {
         tap(&mut preview, Shift, "Aa!1ABaBa\u{e9}");
         tap(&mut preview, Char('2'), "Aa!1ABaBa\u{e9}2");
         tap(&mut preview, Char('a'), "Aa!1ABaBa\u{e9}2a");
-        tap(&mut preview, Done, "Aa!1ABaBa\u{e9}2a");
+        tap(&mut preview, Layout, "Aa!1ABaBa\u{e9}2a");
+        assert_eq!(preview.state.current_language(), ItItQwerty);
+        tap(&mut preview, Char('è'), "Aa!1ABaBa\u{e9}2aè");
+        tap(&mut preview, Char('ò'), "Aa!1ABaBa\u{e9}2aèò");
+        tap(&mut preview, Done, "Aa!1ABaBa\u{e9}2aèò");
         assert_eq!(preview.state.prefs.current_layout, prefs.current_layout);
         assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(underlying));
     }
@@ -18018,6 +18016,56 @@ mod tests {
     }
 
     #[test]
+    fn m44z_default_percent_uses_one_unit_for_live_cap_reserve_and_private_preview() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let sample = Id::unique(("bp-osk-k", 1usize, 1usize));
+        for host in [1.7665, 1.42] {
+            for dock in [OskPositionMode::DockBottom, OskPositionMode::DockTop] {
+                let ctx = m5_steam_context();
+                ui::install_fonts(&ctx);
+                let mut state = w41_steam_fixture();
+                let mut series = Vec::new();
+                for (i, pct) in [95, 100, 105, 100].into_iter().enumerate() {
+                    let prefs = OskPreferences { scale_pct: pct, position: dock, opacity_pct: 100,
+                        current_layout: Some(OskInputLanguage::EnUsQwerty),
+                        enabled_languages: vec![OskInputLanguage::EnUsQwerty], ..Default::default() };
+                    ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs.clone()));
+                    state.apply_preferences(prefs.clone());
+                    let time = 2.0 + i as f64;
+                    w41_steam_synthetic_frame(&ctx, &mut state, host, time, vec![], OskInput::default());
+                    let (actions, shapes) = w41_steam_synthetic_frame(&ctx, &mut state, host, time + 0.2, vec![], OskInput::default());
+                    assert!(actions.is_empty());
+                    let h = overlay_height_for_ctx(&ctx, screen, host, &state);
+                    let key = w41_cap_rect(&state, sample);
+                    let shell = shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(r) if r.fill == SpOskPalette::SHELL && r.rect.width() > screen.width() * 0.6 => Some(r.rect),
+                        _ => None,
+                    }).expect("painted keyboard shell");
+                    let unit = 1.42 * (f32::from(pct) / 100.0);
+                    assert!((key.height() - 44.0 * unit).abs() < 0.002 && shell.contains_rect(key));
+                    assert!((shell.height() - h).abs() < 0.002 && (h - 239.0 * unit).abs() < 0.002);
+                    let edge = if dock == OskPositionMode::DockTop { shell.top() - screen.top() } else { shell.bottom() - screen.bottom() };
+                    assert!(edge.abs() < 0.002);
+                    let mut preview = ThemePreviewState::new(&prefs);
+                    let mut measured = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let ink = preview.paint(ui, &Theme::default(), screen, host).unwrap();
+                        let cap = ink.hits.iter().find(|hit| hit.op == ThemePreviewOp::Char('q')).unwrap();
+                        measured = Some((ink.panel_rect(), cap.rect.height()));
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    let (private, private_key) = measured.unwrap();
+                    assert!((private.height() - h).abs() < 0.002 && (private_key - key.height()).abs() < 0.002);
+                    series.push((key.height(), shell));
+                }
+                assert!(series[0].0 < series[1].0 && series[1].0 < series[2].0);
+                assert!(series[0].1.height() < series[1].1.height() && series[1].1.height() < series[2].1.height());
+                assert_eq!(series[1], series[3]);
+            }
+        }
+    }
+
+    #[test]
     fn m4_steam_osk_host_prediction_uses_same_live_state_geometry_as_paint() {
         let ctx = egui::Context::default();
         crate::bigpicture::steam_skin_switch::publish_active_skin(
@@ -18153,6 +18201,8 @@ mod tests {
         for (lang, row, compact_col, overlay_col, plain, shifted) in [
             (DeDeQwertz, 1usize, 5usize, 6usize, 'z', 'Z'),
             (DeDeQwertz, 2, 9, 10, 'ö', 'Ö'),
+            (ItItQwerty, 1, 10, 11, 'è', 'é'),
+            (ItItQwerty, 2, 9, 10, 'ò', 'ç'),
             (FrFrAzerty, 0, 2, 2, 'é', '2'),
             (FrFrAzerty, 1, 0, 1, 'a', 'A'),
             (EsEsQwerty, 2, 9, 10, 'ñ', 'Ñ'),
@@ -20285,14 +20335,14 @@ mod w52_osk_position_visit_tests {
     fn w52_alt_direct_globe_real_touch_and_special_field_never_saves_filtered_choice() {
         use OskInputLanguage::*;
         let ctx=m5_steam_context();
-        let mut saved=OskPreferences{enabled_languages:vec![EnUsDvorak,EnUsColemak,UkUa,ElGr],
+        let mut saved=OskPreferences{enabled_languages:vec![EnUsDvorak,ItItQwerty,EnUsColemak,UkUa,ElGr],
             current_layout:Some(EnUsDvorak),..Default::default()};
         let mut state=w41_steam_fixture();
         state.apply_preferences(saved.clone());
         state.sync_target(Id::unique("alt-globe-ordinary"),"");
         let frame=|state:&mut OskState,at,events|w52_globe_receipt_frame(&ctx,state,at,OskInput::default(),events,false);
         assert!(frame(&mut state,1.0,vec![]).1.is_none());
-        for (i,to) in [EnUsColemak,UkUa,ElGr,EnUsDvorak].into_iter().enumerate(){
+        for (i,to) in [ItItQwerty,EnUsColemak,UkUa,ElGr,EnUsDvorak].into_iter().enumerate(){
             let at=2.0+i as f64;
             assert!(frame(&mut state,at,vec![]).1.is_none());
             let pos=w41_cap_rect(&state,Id::unique(("bp-osk-k",4usize,1usize))).center();

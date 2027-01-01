@@ -874,38 +874,7 @@ impl Editor {
         if !steam_skin {
             return s;
         }
-        let (preset, scale_pct) = ctx
-            .data(|d| {
-                d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
-                    .map(|prefs| {
-                        let prefs = prefs.sanitized();
-                        (prefs.theme, prefs.scale_pct)
-                    })
-            })
-            .unwrap_or_else(|| {
-                (
-                    self.osk.theme_preset,
-                    self.prefs_cache
-                        .last_applied
-                        .as_ref()
-                        .map_or(100, |prefs| prefs.scale_pct),
-                )
-            });
-        let live_high_contrast = ctx.data(|d| {
-            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
-        });
-        if preset == OskThemePreset::SteamDeckDefault
-            && !live_high_contrast
-            && scale_pct == 100
-        {
-            super::super::steam_ui::osk::steam_osk_single_css_scale(
-                screen,
-                s,
-                ctx.pixels_per_point(),
-            )
-        } else {
-            s
-        }
+        osk::steam_osk_base_scale(ctx, screen, s, &self.osk)
     }
 
     // Give the verified floating game field priority over an enlarged dock.
@@ -5910,6 +5879,55 @@ mod tests {
                     assert!(ed.take_submission().is_none() && ed.cancel_steamworks_reply().is_none());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn m44z_game_draft_percent_restores_exact_painted_keyboard_seam() {
+        use crate::bigpicture::{osk_prefs::OskPositionMode, steam_skin_switch::ActiveSkin};
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920., 1080.));
+        for dock in [OskPositionMode::DockBottom, OskPositionMode::DockTop] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            let mut ed = Editor::for_game_layer();
+            assert!(ed.change(Status::Active));
+            ed.osk.instant_menus = true;
+            ed.osk.nav_sounds = false;
+            let mut heights = Vec::new();
+            for (i, pct) in [95, 100, 105, 100].into_iter().enumerate() {
+                let prefs = OskPreferences { scale_pct: pct, position: dock, overlay_position: Some(dock),
+                    opacity_pct: 100, key_hover_haptics: false, current_layout: Some(OskInputLanguage::EnUsQwerty),
+                    enabled_languages: vec![OskInputLanguage::EnUsQwerty], ..Default::default() };
+                ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs));
+                let host = 1.7665;
+                for step in 0..2 {
+                    let now = 1.0 + i as f64 + step as f64 * 0.2;
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() };
+                    let vp = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+                    vp.native_pixels_per_point = Some(1.0);
+                    vp.focused = Some(true);
+                    let mut out = ctx.run_ui(raw, |ui| ed.frame(ui, screen, host, &Theme::default(), now, &mut vec![]));
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    if step == 0 { continue; }
+                    let top = dock == OskPositionMode::DockTop;
+                    let h = osk::overlay_height_for_ctx(&ctx, screen, host, &ed.osk);
+                    let unit = 1.42 * (f32::from(pct) / 100.0);
+                    assert!((h - 239.0 * unit).abs() < 0.002);
+                    let band = draft_band(screen, h, 92.0 * 1.42, top, None, 1.42).unwrap();
+                    let shell = Rect::from_min_size(pos2(screen.center().x - (1280.0 * unit).min(screen.width()) / 2.0,
+                        if top { screen.top() } else { screen.bottom() - h }), vec2((1280.0 * unit).min(screen.width()), h));
+                    let color = OskSkinColors::for_preset(OskThemePreset::SteamDeckDefault).shell_bg;
+                    for want in [band, shell] {
+                        assert!(out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Rect(r)
+                            if r.fill == color && r.rect.min.distance(want.min) < 0.004 && r.rect.max.distance(want.max) < 0.004)),
+                            "missing painted draft or shell: {pct}% {dock:?} {want:?}");
+                    }
+                    assert!((if top { band.top() - shell.bottom() } else { shell.top() - band.bottom() }).abs() < 0.002);
+                    heights.push(h);
+                }
+            }
+            assert!(heights[0] < heights[1] && heights[1] < heights[2]);
+            assert_eq!(heights[1], heights[3]);
         }
     }
 

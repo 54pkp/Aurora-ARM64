@@ -46,6 +46,19 @@ const FR: Matrix = Matrix {
         (",", "?"), (";", "."), (":", "/"), ("!", "§")],
 };
 
+// Italian ISO QWERTY projected onto the same compact matrix as DE/ES:
+// the physical key beside Enter occupies the last column of the Q row.
+const IT: Matrix = Matrix {
+    row0: [("\\", "|"), ("1", "!"), ("2", "\""), ("3", "£"), ("4", "$"), ("5", "%"),
+        ("6", "&"), ("7", "/"), ("8", "("), ("9", ")"), ("0", "="), ("'", "?"), ("ì", "^")],
+    row1: weighted([("q", "Q"), ("w", "W"), ("e", "E"), ("r", "R"), ("t", "T"),
+        ("y", "Y"), ("u", "U"), ("i", "I"), ("o", "O"), ("p", "P"), ("è", "é"), ("+", "*"), ("ù", "§")]),
+    row2: [("a", "A"), ("s", "S"), ("d", "D"), ("f", "F"), ("g", "G"),
+        ("h", "H"), ("j", "J"), ("k", "K"), ("l", "L"), ("ò", "ç"), ("à", "°")],
+    row3: [("z", "Z"), ("x", "X"), ("c", "C"), ("v", "V"), ("b", "B"),
+        ("n", "N"), ("m", "M"), (",", ";"), (".", ":"), ("-", "_")],
+};
+
 const ES: Matrix = Matrix {
     row0: [("º", "ª"), ("1", "!"), ("2", "\""), ("3", "·"), ("4", "$"), ("5", "%"),
         ("6", "&"), ("7", "/"), ("8", "("), ("9", ")"), ("0", "="), ("'", "?"), ("¡", "¿")],
@@ -195,6 +208,7 @@ pub(super) fn matrix(lang: OskInputLanguage) -> Option<&'static Matrix> {
         OskInputLanguage::DeDeQwertz => Some(&DE),
         OskInputLanguage::FrFrAzerty => Some(&FR),
         OskInputLanguage::EsEsQwerty => Some(&ES),
+        OskInputLanguage::ItItQwerty => Some(&IT),
         OskInputLanguage::DaDkQwerty => Some(&DK),
         OskInputLanguage::NbNoQwerty => Some(&NO),
         OskInputLanguage::SvSeQwerty | OskInputLanguage::FiFiQwerty => Some(&SE_FI),
@@ -212,6 +226,7 @@ pub(super) fn legends(base: &'static str, shifted: &'static str, shift: bool, ca
     let upper = match base {
         "é" => Some("É"), "è" => Some("È"), "ç" if shifted == "9" => Some("Ç"),
         "à" => Some("À"), "ù" => Some("Ù"), "ß" => Some("ẞ"),
+        "ò" => Some("Ò"), "ì" => Some("Ì"),
         // Ordinal indicators are symbols, not a case pair.
         "º" => return if shift { (shifted, base) } else { (base, shifted) },
         _ => None,
@@ -230,7 +245,7 @@ mod tests {
 
     #[test]
     fn w52_native_direct_matrix_dimensions_cases_and_symbols() {
-        for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty, DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty] {
+        for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty, ItItQwerty, DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty] {
             let matrix = matrix(lang).unwrap();
             for (shift, caps) in [(false, false), (true, false), (false, true), (true, true)] {
                 let rows = matrix.compact_rows(shift, caps);
@@ -247,6 +262,12 @@ mod tests {
             assert!(('!'..='~').filter(|ch| ch.is_ascii_punctuation())
                 .all(|ch| base.contains(ch) || shifted.contains(ch) || rendered.contains(ch)), "{lang:?}");
         }
+        let it = matrix(ItItQwerty).unwrap();
+        assert_eq!(it.compact_rows(false, false)[1], "qwertyuiopè+ù");
+        assert_eq!(it.compact_rows(false, false)[2], "asdfghjklòà");
+        assert_eq!(it.compact_rows(true, false)[2], "ASDFGHJKLç°");
+        assert_eq!(it.compact_rows(false, true)[2], "ASDFGHJKLÒÀ");
+        assert_eq!(it.compact_rows(false, true)[0].chars().last(), Some('Ì'));
         assert_eq!(matrix(DeDeQwertz).unwrap().compact_rows(false, false)[1], "qwertzuiopü+#");
         assert_eq!(matrix(FrFrAzerty).unwrap().compact_rows(false, false)[1], "azertyuiop^$*");
         assert_eq!(matrix(EsEsQwerty).unwrap().compact_rows(false, false)[2], "asdfghjklñ´");
