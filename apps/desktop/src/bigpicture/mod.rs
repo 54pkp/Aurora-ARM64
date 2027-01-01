@@ -15594,6 +15594,13 @@ impl BigPicture {
         }
         if self.retire_stale_page_focus_frame(&painted_page, painted_focus_epoch) {
             ctx.request_repaint();
+        } else if chat_back_frame && painted_page.chat_target().is_some_and(|target|
+            self.chat_picker_back_paint_only(f.app, &ctx, target))
+        {
+            // Back restored the opener, but this disabled paint omits composer
+            // controls. Reconciling its partial list would select Refresh.
+            // The next live paint can validate the opener or pick a fallback.
+            ctx.request_repaint();
         } else if !overlay_blocks_bg && !view_layout_transition {
             let first: Vec<Id> = self.preferred.into_iter().collect();
             let bar_fallback = if self.is_steam_skin() {
