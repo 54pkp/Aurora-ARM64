@@ -475,6 +475,51 @@ mod tests {
     }
 
     #[test]
+    fn w53_qam_color_historical_receipts_stay_with_the_painted_panel_after_cancel() {
+        let mut qam = Panel::default();
+        let mut companion = Panel::default();
+        let owner = egui::Id::unique(("color drawer", 1));
+        let other = egui::Id::unique(("color drawer", 2));
+        let live = EditOutput::Sdr { wake: 12, identity: (40, 3) };
+        let replacement = EditOutput::Sdr { wake: 12, identity: (40, 4) };
+
+        let mut saved = DisplayColorSettings::default();
+        saved.set_temperature_k(5400);
+        saved.set_vibrancy(1.35);
+        let mut latest = saved;
+        latest.set_temperature_k(7100);
+        latest.set_vibrancy(0.8);
+        qam.prepare_view(false, 12);
+        companion.prepare_view(false, 12);
+        assert_eq!(qam.historical_preference(owner, Some(live), Some(saved)), None);
+        assert_eq!(qam.historical_preference(owner, Some(live), None), Some(saved));
+
+        // A second surface may open on the same output before its own
+        // confirmed read is available. Do not borrow the other drawer's note.
+        assert_eq!(companion.historical_preference(other, Some(live), None), None);
+        assert_eq!(companion.historical_preference(other, Some(live), Some(latest)), None);
+
+        // Returning from Performance clears the native panel's history even
+        // when its next opening has the same output, wake and owner identity.
+        qam.clear_check();
+        qam.prepare_view(false, 12);
+        assert_eq!(qam.historical_preference(owner, Some(live), None), None);
+        assert_eq!(companion.historical_preference(other, Some(live), None), Some(latest));
+
+        // The next confirmed receipt can update its own note but must not
+        // become history until fresh readback is unavailable again.
+        assert_eq!(qam.historical_preference(owner, Some(live), Some(latest)), None);
+        assert_eq!(qam.historical_preference(owner, Some(live), None), Some(latest));
+
+        assert!(!current_readback(Some(live), || Some(replacement)));
+        assert_eq!(qam.historical_preference(owner, Some(replacement), None), None);
+        assert_eq!(qam.historical_preference(owner, Some(live), None), None);
+        assert!(current_readback(Some(replacement), || Some(replacement)));
+        assert_eq!(qam.historical_preference(owner, Some(replacement), Some(saved)), None);
+        assert_eq!(qam.historical_preference(owner, Some(replacement), None), Some(saved));
+    }
+
+    #[test]
     fn dsi_request_requires_both_exact_values() {
         for gate in [None, Some("0"), Some("true"), Some("01")] {
             assert!(!color::dsi_hdr_configured(gate, Some("650")));
