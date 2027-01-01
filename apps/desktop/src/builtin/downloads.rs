@@ -2243,6 +2243,17 @@ pub(crate) fn installed_verify_other_copy_label(active: bool, has_job: bool, lan
     (active && !has_job).then(|| t!("Another installation copy is being verified.", @lang lang))
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn detail_integrity_label(activity: IntegrityActivity, fraction: Option<f32>, lang: i18n::Lang) -> Option<String> {
+    if activity == IntegrityActivity::Idle { return None; }
+    let label = installed_verify_pending_label(activity, lang)
+        .unwrap_or_else(|| t!("Verifying files", @lang lang));
+    Some(match fraction.filter(|_| activity.worker_active()) {
+        Some(f) => format!("{} · {:.0}%", label, f64::from(f) * 100.0),
+        None => label.to_owned(),
+    })
+}
+
 #[cfg(test)]
 #[test]
 fn m29yg_verify_pending_labels_and_other_copy_readout() {
@@ -2292,6 +2303,20 @@ fn m29yg_integrity_activity_uses_current_request_and_worker_phase() {
 fn integrity_fraction(progress: client::IntegrityVerifyProgress) -> Option<f32> {
     let total = progress.total_bytes.filter(|&total| total > 0)?;
     Some((progress.done_bytes.min(total) as f64 / total as f64) as f32)
+}
+
+#[cfg(test)]
+#[test]
+fn m45v_detail_integrity_label_uses_worker_proof_and_never_invents_zero() {
+    use IntegrityActivity as A;
+    let lang = i18n::Lang::English;
+    let p = |a,frac| detail_integrity_label(a,frac,lang).unwrap();
+    assert_eq!(p(A::Waiting, Some(0.27)), "Waiting for verification acceptance");
+    assert_eq!(p(A::Running, Some(0.27)), "Verifying files · 27%");
+    assert!(!p(A::Running, None).contains('%'));
+    assert!(p(A::CancelSent, Some(0.27)).contains("Waiting for confirmation."));
+    assert!(p(A::Cancelling, Some(0.27)).starts_with("Cancelling verification"));
+    assert_eq!(detail_integrity_label(A::Idle,Some(0.27),lang), None);
 }
 
 #[cfg(test)]
@@ -3758,6 +3783,34 @@ impl Downloads {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn detail_integrity_status(&self, ctx: &Ctx, app: model::AppId, selected: &model::InstalledGame) -> Option<String> {
+        let state = ctx.state;
+        if app == 0 || selected.app_id != app || state.steam_id == 0 || state.launch_epoch == 0
+            || state.account == "demo" || state.phase != client::state::Phase::LoggedIn
+            || state.integrity_verify_epoch != Some((state.steam_id, state.launch_epoch))
+        { return None; }
+        let (active, waiting) = self.integrity_app_activity(state, app);
+        if !active && !waiting { return None; }
+        // App-wide exclusion is never a certificate for a copy. Use the same
+        // exact current inventory/volume/ticket as Installed Files for progress.
+        let exact = Self::integrity_copy(ctx, selected).map(|copy| self.integrity_view(ctx, selected, copy));
+        Some(exact.and_then(|row| detail_integrity_label(row.activity, row.fraction, i18n::language()))
+            .unwrap_or_else(|| t!("File integrity verification").to_owned()))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn integrity_app_activity(&self, state: &client::State, app: model::AppId) -> (bool, bool) {
+        let current = state.integrity_verifies.get(&app);
+        let active = current.is_some_and(|s| s.ticket.app_id() == app
+            && s.ticket.matches_context(state.steam_id, state.launch_epoch) && s.phase.active());
+        let waiting = self.integrity_pending.get(&app).is_some_and(|r| r.app_id() == app
+            && r.matches_context(state.steam_id, state.launch_epoch)
+            && state.integrity_verify_rejection(r).is_none()
+            && current.is_none_or(|s| s.ticket.request() != r));
+        (active, waiting)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn integrity_view(&self, ctx: &Ctx, game: &model::InstalledGame, copy: IntegrityCopy) -> IntegrityView {
         use client::{IntegrityVerifyPhase as P, IntegrityVerifyOutcome as O};
         let snapshot = ctx.state.integrity_verify_for(game, &copy.volume);
@@ -3766,11 +3819,7 @@ impl Downloads {
         let rejected = pending.and_then(|r| ctx.state.integrity_verify_rejection(r));
         let waiting = pending.is_some_and(|r| snapshot.is_none_or(|s| s.ticket.request()!=r)) && rejected.is_none();
         let cancel_sent = snapshot.is_some_and(|s| self.integrity_cancel_sent.contains(&s.ticket));
-        let active_app = ctx.state.integrity_verifies.get(&copy.app).is_some_and(|s|
-            s.ticket.matches_context(copy.owner,copy.epoch) && s.phase.active());
-        let waiting_app = self.integrity_pending.get(&copy.app).is_some_and(|r|
-            r.matches_context(copy.owner,copy.epoch) && ctx.state.integrity_verify_rejection(r).is_none()
-            && ctx.state.integrity_verifies.get(&copy.app).is_none_or(|s| s.ticket.request()!=r));
+        let (active_app, waiting_app) = self.integrity_app_activity(ctx.state, copy.app);
         let can_start = !active_app && !waiting_app && ctx.state.playing != Some(copy.app)
             && ctx.state.launching != Some(copy.app);
         let (status, fraction, ticket, can_cancel) = if waiting {

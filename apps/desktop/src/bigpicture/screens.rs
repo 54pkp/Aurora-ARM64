@@ -1982,6 +1982,28 @@ fn reconcile_detail_download_action(
     }
 }
 
+/// Both painting and the final input edge use this projection. The Downloads
+/// surface owns a submitted-before-Accepted request that Library cannot see.
+fn detail_primary_projection(f: &mut Frame, id: AppId, copy: Option<&model::InstalledGame>,
+    action: MainAction) -> (MainAction, Option<String>) {
+    let action = reconcile_detail_download_action(action, &f.app.state, id, copy);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(game) = copy.filter(|g| g.app_id == id) {
+        return detail_verify_projection(action,
+            || with_downloads(f.app, f.actions, |dl, cx| dl.detail_integrity_status(cx, id, game)).flatten());
+    }
+    (action, None)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn detail_verify_projection(action: MainAction, read: impl FnOnce() -> Option<String>) -> (MainAction, Option<String>) {
+    if matches!(action, MainAction::Play | MainAction::Update | MainAction::ViewPendingDownloads | MainAction::IntegrityVerification)
+        && let Some(status) = read() {
+        return (MainAction::IntegrityVerification, Some(status));
+    }
+    (action, None)
+}
+
 /// Subtitle for the already copy-scoped action. Do not resolve it again by AppID.
 fn detail_download_issue_subtitle(action: MainAction) -> Option<&'static str> {
     match action {
@@ -14533,7 +14555,7 @@ fn build_game_detail_model_with(
             lib.detail_action_for_copy(cx, id, installed.as_ref())
         })
         .unwrap_or(MainAction::StorePage);
-        let action = reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref());
+        let (action, integrity_label) = detail_primary_projection(f, id, installed.as_ref(), action);
         let target = detail_game_button(bp.in_game(), f.app.state.playing, id, action);
         let preparation = f.app.launch_progress.for_app(id);
         let preparing = client::STANDALONE_ARM
@@ -14548,6 +14570,8 @@ fn build_game_detail_model_with(
             .flatten();
         let (label, icon, _, progress) = if cancel_launch {
             (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
+        } else if let Some(label) = integrity_label {
+            (label, icons::CLOCK, Kind::Muted, None)
         } else if let Some(label) = detail_launch_preparation_label(stage, i18n::language()) {
             (label.to_owned(), icons::CLOCK, Kind::Muted, None)
         } else {
@@ -15417,7 +15441,7 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
         with_library(f.app, f.actions, |lib, cx| lib.detail_action_for_copy(cx, id, copy.as_ref()))
             .unwrap_or(MainAction::StorePage)
     };
-    let action = reconcile_detail_download_action(action, &f.app.state, id, copy.as_ref());
+    let (action, _) = detail_primary_projection(f, id, copy.as_ref(), action);
     let login_epoch = f.app.qam_identity_epochs().0;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_job = with_downloads(f.app, f.actions, |dl, cx| dl.native_queue_frame(cx.state)).flatten()
@@ -15743,7 +15767,7 @@ fn native_detail_play_copy(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, id: 
         || !super::steam_ui::detail::family_primary_release_current(bp,ui,f,id,false) { return None; }
     let copy = bp.installation(f.app,id)?.clone();
     let action = with_library(f.app,f.actions,|lib,cx| lib.detail_action_for_copy(cx,id,Some(&copy)))?;
-    let action = reconcile_detail_download_action(action,&f.app.state,id,Some(&copy));
+    let (action, _) = detail_primary_projection(f, id, Some(&copy), action);
     if action != MainAction::Play || detail_game_button(bp.in_game(),f.app.state.playing,id,action) != GameButton::Normal {
         return None;
     }
@@ -16139,7 +16163,7 @@ fn dispatch_game_detail_action(
                 lib.detail_action_for_copy(cx, id, installed.as_ref())
             })
             .unwrap_or(MainAction::StorePage);
-            let main_act = reconcile_detail_download_action(main_act, &f.app.state, id, installed.as_ref());
+            let (main_act, _) = detail_primary_projection(f, id, installed.as_ref(), main_act);
             let target = detail_game_button(bp.in_game(), f.app.state.playing, id, main_act);
             if target==GameButton::Normal && matches!(main_act,MainAction::Play|MainAction::Install|MainAction::Update)
                 && !detail_catalog_license(&f.app.state,id){
@@ -16383,7 +16407,7 @@ fn gear_host_model(
     let library = with_library(f.app, f.actions, |lib, cx| (
         lib.detail_action_for_copy(cx, id, copy), lib.is_app_busy(cx, id), lib.launch_dialog_pending(),
     ));
-    let action = library.map(|(action, _, _)| reconcile_detail_download_action(action, &f.app.state, id, copy));
+    let action = library.map(|(action, _, _)| detail_primary_projection(f, id, copy, action).0);
     let state = &f.app.state;
     let trusted = !f.app.demo && !f.app.exiting && id != 0 && state.launch_epoch != 0
         && crate::offline_ui::session_owner(state).is_some();
@@ -17678,12 +17702,12 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     }
 
     let copy_unavailable = detail_copy_unavailable(bp, id, installed.as_ref());
-    let action = if copy_unavailable {
-        MainAction::StorePage
+    let (action, integrity_label) = if copy_unavailable {
+        (MainAction::StorePage, None)
     } else {
         let action = with_library(f.app, f.actions, |lib, cx| lib.detail_action_for_copy(cx, id, installed.as_ref()))
             .unwrap_or(MainAction::StorePage);
-        reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref())
+        detail_primary_projection(f, id, installed.as_ref(), action)
     };
     if f.y {
         bp.open(Page::GameManage(id), f.now);
@@ -17704,6 +17728,8 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
     } else if shared_job {
         (t!("Downloads").to_owned(), icons::DOWNLOAD, Kind::Secondary, None)
+    } else if let Some(label) = integrity_label.filter(|_| target == GameButton::Normal) {
+        (label, icons::CLOCK, Kind::Muted, None)
     } else { main_button(action, target, preparation == crate::launch_popup::Preparation::Steam) };
     let main_id = Id::unique(("bp-game-main", id));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -44079,6 +44105,30 @@ mod steam_skin_screens_tests {
                 MainAction::DownloadIssue { paused: true, failed: true }
             );
             assert!(detail_download_issue_subtitle(reconcile_detail_download_action(MainAction::Install, &state, id, None)).is_some());
+        }
+    }
+
+    #[test]
+    fn m45v_detail_queued_verify_blocks_both_input_edges_until_a_fresh_play() {
+        let (busy, label) = detail_verify_projection(MainAction::Play, || Some("waiting".to_owned()));
+        assert_eq!((busy, label.as_deref()), (MainAction::IntegrityVerification, Some("waiting")));
+        let before = detail_operation_receipt(MainAction::Play, None, None);
+        let pending = detail_operation_receipt(busy, None, None);
+        let running = detail_operation_receipt(busy, None, Some((9, true)));
+        let terminal = detail_operation_receipt(MainAction::Play, None, Some((9, false)));
+        assert!(!detail_primary_release_matches(Some(before), pending, false));
+        assert!(!detail_primary_release_matches(Some(pending), pending, false));
+        assert!(!detail_primary_release_matches(Some(pending), running, false));
+        assert!(!detail_primary_release_matches(Some(running), terminal, true));
+        assert!(!detail_primary_release_matches(Some(before), terminal, true));
+        assert!(detail_primary_release_matches(Some(terminal), terminal, true));
+        for original in [MainAction::Running, MainAction::Preparing, MainAction::Queued,
+            MainAction::Busy { fraction: 0.27, paused: false, verifying: false }, MainAction::StorePage] {
+            assert_eq!(detail_verify_projection(original, || panic!("must not request an independent status")).0, original);
+        }
+        for original in [MainAction::Play, MainAction::Update, MainAction::ViewPendingDownloads, busy] {
+            assert_eq!(detail_verify_projection(original, || None), (original, None));
+            assert_eq!(detail_verify_projection(original, || Some("exact".to_owned())).0, busy);
         }
     }
 

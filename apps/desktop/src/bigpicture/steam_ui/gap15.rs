@@ -1073,7 +1073,7 @@ pub(in super::super) fn registered_hero_source_current(uri: &str) -> bool {
     !is_registered_hero_source(uri) || crate::local_art::is_registered_uri(source)
 }
 
-fn hero_stock_urls(
+pub(super) fn hero_stock_urls(
     ui: &Ui, art: Option<(&Path, &Handle)>, app: model::AppId,
 ) -> Vec<String> {
     if app == 0 { return Vec::new(); }
