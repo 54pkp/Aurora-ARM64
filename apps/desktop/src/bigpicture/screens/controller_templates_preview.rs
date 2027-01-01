@@ -131,6 +131,17 @@ pub(in crate::bigpicture) fn is_open(bp: &BigPicture) -> bool {
     bp.settings.controller_templates.active.is_some()
 }
 
+// The ROOT clock fixture needs the real built-in preview lifetime without
+// a logged-in app, local catalog read or production authority bypass.
+#[cfg(test)]
+pub(in crate::bigpicture) fn seed_clock_preview_for_test(bp: &mut BigPicture, ui: &Ui, game: AppId) -> bool {
+    let mut origin = tests::origin(game);
+    origin.opened = bp.page_since.to_bits();
+    let rect = Rect::from_min_size(ui.clip_rect().min + vec2(20.0, 100.0), vec2(250.0, 44.0));
+    open_from_hit(bp, ui, origin, rect, true)
+        && update(bp, Intent::Preview(ControllerTemplateId::NintendoFaceLayout))
+}
+
 pub(in crate::bigpicture) fn transition_frame(bp: &BigPicture, ctx: &Context) -> bool {
     let frame = ctx.cumulative_frame_nr();
     bp.settings.controller_templates.closed_frame == Some(frame)
@@ -721,7 +732,7 @@ mod tests {
         assert_eq!(preview_column(f32::NAN, 20., clip), None);
     }
 
-    fn origin(game: AppId) -> Origin {
+    pub(super) fn origin(game: AppId) -> Origin {
         Origin { owner: 76561197960265789, ui_login: 1, actor_login: 9, game, opened: 11, root: "fixture-library".into(),
             wake: None, online: true }
     }

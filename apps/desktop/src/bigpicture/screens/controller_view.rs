@@ -537,6 +537,14 @@ pub(in crate::bigpicture) fn is_open(bp: &BigPicture) -> bool {
     bp.settings.layout_view.active.is_some()
 }
 
+// Construct the same automatic read-only snapshot used by the existing
+// virtual-host tests. This test-only seed performs no device or layout I/O.
+#[cfg(test)]
+pub(in crate::bigpicture) fn seed_clock_readonly_view_for_test(bp: &mut BigPicture, ctx: &Context, game: AppId) -> bool {
+    let origin = tests::virtual_origin(bp, game);
+    begin(bp, ctx, origin, &BindingChoice::Auto, "Virtual game", None)
+}
+
 pub(in crate::bigpicture) fn transition_frame(bp: &BigPicture, ctx: &Context) -> bool {
     let frame = ctx.cumulative_frame_nr();
     bp.settings.layout_view.closed_in_frame == Some(frame)
@@ -1478,13 +1486,17 @@ mod tests {
         bp.open(Page::Controller(42), 1.0);
         bp.skin.set_skin(skin);
         bp.sync_skin_with_ctx(ctx);
-        let opened = bp.page_since.to_bits();
         let scroll = bp.scroller("page");
         scroll.pos = 28.0;
         scroll.target = 40.0;
-        (bp, ViewOrigin { visit: ViewVisit { owner: 5, game: 42, opened },
+        let origin = virtual_origin(&bp, 42);
+        (bp, origin)
+    }
+
+    pub(super) fn virtual_origin(bp: &BigPicture, game: AppId) -> ViewOrigin {
+        ViewOrigin { visit: ViewVisit { owner: 5, game, opened: bp.page_since.to_bits() },
             wake: None, preference_revision: 11, binding_revision: 2, actor_login: 9, ui_login: 3,
-            online: true, root: PathBuf::from("synthetic-no-files"), install: None })
+            online: true, root: PathBuf::from("synthetic-no-files"), install: None }
     }
 
     #[test]
