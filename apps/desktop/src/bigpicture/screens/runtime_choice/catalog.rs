@@ -166,11 +166,16 @@ impl Request {
             || needs_tool(self.current.as_deref())
             || self.review.as_ref().is_some_and(|old| needs_tool(old.choice.as_deref()));
 
-        let (saved, catalog, default_check, default, builds, review, revision) =
+        let (saved, catalog, automatic_check, default_check, default, builds, review, revision) =
             if needs_observation {
                 let source = checked.as_ref().expect("observation requires verified source");
                 let obs = CatalogObservation::capture(env, self.id)?;
                 let saved = obs.check(source.clone(), self.current.clone(), self.global.as_deref());
+                let automatic_check = if self.current.is_none() {
+                    saved.clone()
+                } else {
+                    obs.check(source.clone(), None, self.global.as_deref())
+                };
                 let default_check = native
                     .is_some_and(|(_, win)| win)
                     .then(|| {
@@ -198,14 +203,15 @@ impl Request {
                 let review = self.review.as_ref().map(|old| {
                     obs.check(source.clone(), old.choice.clone(), self.global.as_deref())
                 });
-                (saved, catalog, default_check, default, builds, review, Some(obs.revision))
+                (saved, catalog, automatic_check, default_check, default, builds, review, Some(obs.revision))
             } else {
                 let saved = check_without_catalog(checked.clone(), self.current.clone());
                 let review = self
                     .review
                     .as_ref()
                     .map(|old| check_without_catalog(checked.clone(), old.choice.clone()));
-                (saved, Vec::new(), None, None, Vec::new(), review, None)
+                let automatic_check = check_without_catalog(checked, None);
+                (saved, Vec::new(), automatic_check, None, None, Vec::new(), review, None)
             };
 
         if !env.seed_mount_current(&self.seed)
@@ -213,7 +219,7 @@ impl Request {
             || env.live_global() != self.global {
             return Err(Issue::Storage);
         }
-        Ok(Snapshot { saved, catalog, default_check, native, default, builds, review, revision })
+        Ok(Snapshot { saved, catalog, automatic_check, default_check, native, default, builds, review, revision })
     }
 }
 
@@ -221,6 +227,7 @@ impl Request {
 pub(super) struct Snapshot {
     pub(super) saved: Check,
     pub(super) catalog: Vec<CatalogChoice>,
+    pub(super) automatic_check: Check,
     pub(super) default_check: Option<Check>,
     pub(super) native: Option<(bool,bool)>,
     pub(super) default: Option<String>,
@@ -422,6 +429,7 @@ mod tests {
 
     fn synthetic_snapshot() -> Snapshot {
         Snapshot { saved:synthetic_check(), catalog:Vec::new(),
+            automatic_check:Check { choice: None, issue: Some(Issue::Empty), ..synthetic_check() },
             default_check:None,native:None,default:None,builds:Vec::new(),review:None,revision:None }
     }
 
@@ -509,7 +517,9 @@ mod tests {
             let picker=Picker {
                 visit, first_frame:frame, seen_frame:frame, review_opened:frame,
                 opener:Some(opener), review_scroll:0.0, saved:synthetic_check(),
-                catalog:Vec::new(), default_check:None, draft:Some(synthetic_check()),
+                catalog:Vec::new(),
+                automatic_check:Check { choice: None, issue: Some(Issue::Empty), ..synthetic_check() },
+                default_check:None, draft:Some(synthetic_check()),
                 changed:false, save_failed:false, device_error:false,aux_return:None,
                 dependency_visit:visit.with("deps"), draft_dependency:Some(visit.with("draft-deps")),
             };
@@ -935,6 +945,101 @@ mod tests {
             }),
             ApplyReview::Changed
         );
+        assert_eq!(env.live_pin(42), pin);
+    }
+
+    #[test]
+    fn w53_runtime_automatic_row_retires_on_empty_install_and_architecture_change() {
+        let _guard = TEST_SCAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        init_synthetic_steam_root(root);
+        let state = client::State::default();
+        let pin = Some("removed-tool".to_owned());
+        let env = SyntheticCatalogEnv::new(Some(root.to_path_buf()), pin.as_deref(), None);
+        let install_seed = Ok(seed(1, "game.exe"));
+        let visit = Id::new(("automatic-revision", 42_u32));
+        let load = |frame, opener| {
+            let request =
+                Request::new(42, pin.clone(), None, install_seed.clone(), None).with_env(env.clone());
+            let mut job = Job::new(visit, frame - 1, opener, false, request);
+            let raw = run_job_to_settlement(&rt, &ctx, &mut job, frame).expect("catalog read");
+            let snapshot = job
+                .admit_snapshot(raw, frame, &pin, &None, &pin, &None, &install_seed)
+                .expect("catalog revision admitted");
+            let native = snapshot.native;
+            let default = snapshot.default.clone();
+            let builds = snapshot.builds.clone();
+            let picker = Picker::from_snapshot(visit, frame, &job, snapshot, &state, &[], &[]);
+            let view =
+                PickerListView::build(&picker, native, default.as_deref(), &builds, visit, &state, &[], &[]);
+            (picker, view)
+        };
+        let live_automatic = || {
+            Check::read_with_env(
+                42,
+                Ok(Source { volume: seed(1, "game.exe").volume, native: Some((false, true)) }),
+                None,
+                env.as_ref(),
+                || None,
+            )
+        };
+
+        let (empty, empty_view) = load(2, None);
+        assert!(empty.catalog.is_empty());
+        let empty_row = empty_view.rows.iter().find(|r| r.choice.is_none()).unwrap();
+        let empty_shown = empty_row.shown.and_then(|kind| empty.shown_check(kind));
+        assert_eq!(empty_shown.and_then(|check| check.issue), Some(Issue::Empty));
+        assert!(!empty_row.selected);
+        assert!(selection_still_shown(empty_shown, &live_automatic(), true));
+
+        let dir = write_custom_tool(
+            &root.join("wine-cellar"), "ge-added", "GE-Proton11-7-arm64", "Proton 11", "11.0-1", 183,
+        );
+        let fresh = live_automatic();
+        assert!(fresh.witness.as_ref().is_some_and(|w| w.arm64));
+        assert!(!selection_still_shown(empty_shown, &fresh, true));
+        assert_eq!(env.live_pin(42), pin);
+
+        let (populated, view) = load(4, Some(empty_row.item));
+        let new_row = view.rows.iter().find(|r| r.choice.is_none()).unwrap();
+        let populated_shown = new_row.shown.and_then(|kind| populated.shown_check(kind));
+        assert!(selection_still_shown(populated_shown, &fresh, true));
+        assert!(populated.draft.is_none()); // Publishing the list never opens a review.
+        assert_ne!(new_row.item, empty_row.item);
+        let row_ids: Vec<_> = view.rows.iter().map(|r| r.item).collect();
+        assert_eq!(
+            register_and_restore_focus(&ctx, &mut textures, visit, empty_row.item, &row_ids, view.refresh_id),
+            Some(view.refresh_id)
+        );
+        assert_eq!(
+            register_and_restore_focus(&ctx, &mut textures, visit, new_row.item, &row_ids, view.refresh_id),
+            Some(new_row.item)
+        );
+
+        // The same registration becomes x86. Neither a stale selection nor an
+        // already open review can write the preserved preference on this revision.
+        std::fs::write(dir.join("files/bin-arm64/wine"), elf64_payload(62)).unwrap();
+        let reclassified = live_automatic();
+        assert_eq!(reclassified.issue, Some(Issue::Empty));
+        assert!(!selection_still_shown(populated_shown, &reclassified, true));
+        assert_eq!(
+            apply_review(&fresh, &reclassified, &pin, &pin, || panic!("stale Automatic wrote the pin")),
+            ApplyReview::Changed
+        );
+        let (after, after_view) = load(6, Some(new_row.item));
+        let after_row = after_view.rows.iter().find(|r| r.choice.is_none()).unwrap();
+        assert_ne!(after_row.item, new_row.item);
+        assert!(selection_still_shown(
+            after_row.shown.and_then(|kind| after.shown_check(kind)), &reclassified, true,
+        ));
         assert_eq!(env.live_pin(42), pin);
     }
 
