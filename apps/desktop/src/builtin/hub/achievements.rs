@@ -40,7 +40,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         }
     }
     let scope = AchievementScope::read(io.state, app);
-    let scope_key = egui::Id::new(("builtin-achievements-scope", io.overlay, running.is_some()));
+    let scope_key = egui::Id::new(("builtin-achievements-scope", ui.ctx().viewport_id(), io.overlay, running.is_some()));
     let previous = ui.ctx().data_mut(|d| {
         let previous = d.get_temp::<AchievementScope>(scope_key);
         d.insert_temp(scope_key, scope);
@@ -78,8 +78,13 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         old != friend
     });
     let lang = io.lang();
-    let refresh = refresh || (detail_page
-        && hv.ach_page.scope.as_ref().is_some_and(|old| old.language != lang));
+    let language_key = scope_key.with("content-language");
+    let language_changed = ui.ctx().data_mut(|d| {
+        let previous = d.get_temp::<String>(language_key);
+        d.insert_temp(language_key, lang.clone());
+        previous.is_some_and(|old| old != lang)
+    });
+    let refresh = refresh || language_changed;
     let have = io.state.achievement_list.contains_key(&app);
     let friend = friend.filter(|f| *f != 0 && *f != owner);
     let detail_scope = DetailScope { owner, epoch: scope.epoch, app, friend };
@@ -150,13 +155,20 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     // On an exact visit change, give an existing same-owner record a fresh
     // read when online, while keeping it visible. An old request key cannot
     // throttle a new account, launch epoch, game, or language.
-    if online && hv.should_request(scope.request_key(owner, &lang, None), have && !refresh) {
-        io.send(Command::LoadAchievements { app_id: app, language: lang.clone() });
-    }
-    if let Some(f) = friend.filter(|f| *f != 0 && *f != owner) {
-        let have = io.state.hub.achievements.contains_key(&(f, app));
-        if online {
-            hv.ask(io, scope.request_key(owner, &lang, Some(f)), have && !refresh && !comparison_changed, || Request::Achievements { steam_id: f, app_id: app, language: lang.clone() });
+    if online {
+        let key = scope.request_key(owner, &lang, None);
+        if refresh { hv.asked.remove(&key); }
+        if hv.should_request(key, have && !refresh) {
+            io.send(Command::LoadAchievements { app_id: app, language: lang.clone() });
+        }
+        if let Some(f) = friend {
+            let key = scope.request_key(owner, &lang, Some(f));
+            let fresh_scope = refresh || comparison_changed;
+            if fresh_scope { hv.asked.remove(&key); }
+            let have = friend_achievement_read(io.state, scope, f, &lang).is_some();
+            hv.ask(io, key, have && !fresh_scope, || Request::Achievements {
+                steam_id: f, app_id: app, language: lang.clone(),
+            });
         }
     }
     if !online && matches!(io.state.achievement_list.get(&app), Some(Ok(_))) {
@@ -239,8 +251,8 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         AchievementView::Loaded(l) => l.to_vec(),
     };
     let theirs: Option<Result<Vec<Achievement>, String>> = friend
-        .and_then(|f| friend_achievement_read(io.state, scope, f))
-        .map(|r| r.as_ref().map(|l| l.to_vec()).map_err(|e| e.clone()));
+        .and_then(|f| friend_achievement_read(io.state, scope, f, &lang))
+        .map(|r| r.map(|rows| rows.to_vec()).map_err(str::to_owned));
     let matched: Vec<Option<&Achievement>> = match &theirs {
         Some(Ok(list)) => match_friend_achievements(&mine, list),
         _ => vec![None; mine.len()],
@@ -386,10 +398,17 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                         if running.is_some(){bp::running_achievement_friend_selected(ui,next,false);}
                     }
                 }else{io.go(View::Achievements{app,friend:next});}
-            } else if running.is_some() && f == friend {
-                // Close the running picker as before; selecting its
-                // existing subject must not issue a new route.
-                bp::running_achievement_friend_selected(ui,friend,false);
+            } else if f == friend {
+                // Selecting the same comparison is an explicit retry only
+                // after a transient, current-scope failure, not a new route.
+                if online && let Some(steam_id) = f
+                    && matches!(&theirs, Some(Err(e)) if client::hub::comparison_achievement_retryable(e))
+                {
+                    hv.retry(io, Request::Achievements { steam_id, app_id: app, language: lang.clone() });
+                }
+                if running.is_some() {
+                    bp::running_achievement_friend_selected(ui,friend,false);
+                }
             }
         }
         ui.add_space(12.0);
@@ -1161,14 +1180,14 @@ impl AchievementScope {
     }
 }
 
-fn friend_achievement_read(
-    state: &client::State, scope: AchievementScope, friend: SteamId,
-) -> Option<&Result<Vec<Achievement>, String>> {
+fn friend_achievement_read<'a>(
+    state: &'a client::State, scope: AchievementScope, friend: SteamId, language: &str,
+) -> Option<Result<&'a [Achievement], &'a str>> {
     let owner = scope.owner?;
-    if friend == 0 || friend == owner || !scope.same_view(AchievementScope::read(state, scope.app)) {
+    if friend == 0 || friend == owner || scope != AchievementScope::read(state, scope.app) {
         return None;
     }
-    state.hub.achievements.get(&(friend, scope.app))
+    state.hub.achievements.get(&(friend, scope.app))?.read(language, scope.online)
 }
 
 type AchievementKey<'a> = (&'a str, &'a str);
@@ -2305,22 +2324,25 @@ mod tests {
         let mut state = owned_fixture();
         state.link = client::Link::Online;
         state.achievement_list.insert(7, Ok(vec![ach("Owned", "one", "", true, false)]));
-        state.hub.achievements.insert((42, 7), Ok(vec![ach("Friend", "one", "", false, false)]));
+        state.hub.apply(&client::hub::Response::Achievements {
+            steam_id: 42, app_id: 7, language: "english".into(),
+            result: Ok(vec![ach("Friend", "one", "", false, false)]),
+        });
         let old = AchievementScope::read(&state, 7);
-        assert!(friend_achievement_read(&state, old, 42).is_some());
-        assert!(friend_achievement_read(&state, AchievementScope::read(&state, 8), 42).is_none());
-        assert!(friend_achievement_read(&state, old, 41).is_none());
+        assert!(friend_achievement_read(&state, old, 42, "english").is_some());
+        assert!(friend_achievement_read(&state, AchievementScope::read(&state, 8), 42, "english").is_none());
+        assert!(friend_achievement_read(&state, old, 41, "english").is_none());
         let old_key = old.request_key(41, "english", Some(42));
         assert_ne!(old_key, AchievementScope::read(&state, 8).request_key(41, "english", Some(42)));
         state.apply(&client::Event::LaunchEpoch { owner: 41, epoch: 4 });
         let next = AchievementScope::read(&state, 7);
         assert!(!next.same_view(old));
         assert_ne!(next.request_key(41, "english", Some(42)), old_key);
-        assert!(friend_achievement_read(&state, old, 42).is_none());
+        assert!(friend_achievement_read(&state, old, 42, "english").is_none());
         state.apply(&client::Event::LoggedIn { steam_id: 88, account: "other".into() });
         state.apply(&client::Event::LaunchEpoch { owner: 88, epoch: 5 });
-        assert!(friend_achievement_read(&state, next, 42).is_none());
-        assert!(friend_achievement_read(&state, AchievementScope::read(&state, 7), 42).is_none());
+        assert!(friend_achievement_read(&state, next, 42, "english").is_none());
+        assert!(friend_achievement_read(&state, AchievementScope::read(&state, 7), 42, "english").is_none());
         assert!(!matches!(resolve_achievement_view(&state, 7), AchievementView::Loaded(_)));
         let mut unauthenticated = client::State::default();
         unauthenticated.achievement_list.insert(7, Ok(vec![ach("Stale", "", "", true, false)]));

@@ -1007,6 +1007,54 @@ impl HomeActivityBook {
     }
 }
 
+/// One comparison's verified offline rows and its latest localized terminal.
+/// A transient read failure never rewrites a verified offline snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct FriendAchievementRead {
+    language: String,
+    verified: Option<(String, Vec<model::Achievement>)>,
+    error: Option<String>,
+}
+
+impl FriendAchievementRead {
+    fn complete(&mut self, language: &str, result: &Result<Vec<model::Achievement>, String>) {
+        self.language.clear();
+        self.language.push_str(language);
+        match result {
+            Ok(rows) => {
+                self.verified = Some((language.to_owned(), rows.clone()));
+                self.error = None;
+            }
+            Err(error) => {
+                if !comparison_achievement_retryable(error) {
+                    self.verified = None;
+                }
+                self.error = Some(error.clone());
+            }
+        }
+    }
+
+    pub fn read(&self, language: &str, online: bool) -> Option<Result<&[model::Achievement], &str>> {
+        if online {
+            if self.language != language {
+                return None;
+            }
+            if let Some(error) = &self.error {
+                return Some(Err(error));
+            }
+        }
+        self.verified.as_ref()
+            .filter(|(verified_language, _)| verified_language == language)
+            .map(|(_, rows)| Ok(rows.as_slice()))
+    }
+}
+
+/// Privacy and unavailable-game replies are authoritative denials, not
+/// transient failures. A re-entry may read again; never show the old rows.
+pub fn comparison_achievement_retryable(error: &str) -> bool {
+    !matches!(error, "private" | "none")
+}
+
 /// Everything loaded so far, kept in [`crate::State::hub`].
 #[derive(Debug, Clone, Default)]
 pub struct Cache {
@@ -1022,7 +1070,7 @@ pub struct Cache {
     /// Legacy demo news, never a live fallback.
     pub news: crate::read_cache::ReadCache<AppId, Result<Vec<News>, String>, 64>,
     scoped_news: Arc<std::sync::Mutex<NewsBook>>,
-    pub achievements: crate::read_cache::ReadCache<(SteamId, AppId), Result<Vec<model::Achievement>, String>, 32>,
+    pub achievements: crate::read_cache::ReadCache<(SteamId, AppId), FriendAchievementRead, 32>,
     /// Favorites you changed this session.
     pub favorites: HashMap<u64, bool>,
     membership_scope: MembershipScope,
@@ -1308,8 +1356,8 @@ impl Cache {
                     .complete(ticket, result, std::time::Instant::now());
             }
             Response::GlobalAchievementsRead => {}
-            Response::Achievements { steam_id, app_id, result, .. } => {
-                self.achievements.insert((*steam_id, *app_id), result.clone());
+            Response::Achievements { steam_id, app_id, language, result } => {
+                self.achievements.get_or_default((*steam_id, *app_id)).complete(language, result);
             }
             Response::Voted { file_id, up, result: Ok(()) } => {
                 if let Some(Ok(item)) = self.items.get_mut(file_id) {
@@ -1582,10 +1630,9 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
                 }
             }
         }
-        Request::Achievements { steam_id, app_id, language } => {
-            let result = achievements(&conn, steam_id, app_id, &language).await;
-            out(Response::Achievements { steam_id, app_id, result, language });
-        }
+        // Comparison reads require the authenticated actor's ordered sink.
+        // Never run them through an unstamped generic web request.
+        Request::Achievements { .. } => {}
         Request::Vote { file_id, up } => {
             let r: Result<CPublishedFileVoteResponse, _> = conn.call("PublishedFile.Vote#1", &CPublishedFileVoteRequest { publishedfileid: Some(file_id), vote_up: Some(up) }).await;
             out(Response::Voted { file_id, up, result: r.map(|_| ()).map_err(|e| e.to_string()) });
@@ -2140,6 +2187,13 @@ fn public_global_achievements(app: AppId, schema: CPlayerGetGameAchievementsResp
         });
     }
     Ok(Arc::from(rows))
+}
+
+pub(crate) async fn load_comparison_achievements(
+    conn: Connection, steam_id: SteamId, app_id: AppId, language: String, sink: Sink,
+) {
+    let result = achievements(&conn, steam_id, app_id, &language).await;
+    sink(Event::Hub(Response::Achievements { steam_id, app_id, result, language }));
 }
 
 async fn achievements(conn: &Connection, steam_id: SteamId, app_id: AppId, language: &str) -> Result<Vec<model::Achievement>, String> {
