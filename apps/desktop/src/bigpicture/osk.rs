@@ -2794,12 +2794,12 @@ impl OskState {
             // Don't apply just the insertion portion to this local selection.
             let replacement=events.iter().any(|e| matches!(e,Event::Ime(ImeEvent::DeleteSurrounding {..})));
             // Enabled and empty preedit carry no new ownership. After a
-            // retirement only a nonempty preedit without a terminal event in
-            // that batch can start a fresh stream; never qualify a coalesced
-            // old Commit (or its Text echo) with a new marker.
+            // retirement, stage preedit changes in order. Only a complete
+            // nonterminal batch which ends with an active preedit can rearm a
+            // later commit; never qualify a coalesced old commit or its echo.
             let retired = self.activity_ime_retired;
             let terminal = replacement || events.iter().any(|e| matches!(e,
-                Event::Ime(ImeEvent::Commit(_))));
+                Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled)));
             let echo: Vec<bool> = events.iter().enumerate().map(|(n,e)| {
                 let Event::Text(value)=e else {return false;};
                 [n.checked_sub(1),n.checked_add(1)].into_iter().flatten()
@@ -2808,10 +2808,9 @@ impl OskState {
             for (n,event) in events.into_iter().enumerate() {
                 match event {
                     Event::Ime(ImeEvent::Preedit {text,..}) if live && !replay && !cancel
-                        && (!retired || (!text.is_empty() && !terminal)) =>
+                        && (!retired || !terminal) =>
                     {
-                        self.activity_ime_retired = false;
-                        self.activity_ime_armed = true;
+                        if !retired { self.activity_ime_armed = true; }
                         self.activity_ime_composing = !text.is_empty();
                     }
                     Event::Ime(ImeEvent::Commit(text)) => {
@@ -2830,6 +2829,10 @@ impl OskState {
                         Key::ArrowLeft|Key::ArrowRight|Key::ArrowUp|Key::ArrowDown,.. } if editing => {}
                     other => i.events.push(other),
                 }
+            }
+            if retired && live && !replay && !cancel && !terminal && self.activity_ime_composing {
+                self.activity_ime_retired = false;
+                self.activity_ime_armed = true;
             }
             editing
         });
@@ -3068,6 +3071,41 @@ mod w52_activity_edit_restore_tests {
         k.bind_activity_cursor(a,&text,Some(reversed));
         assert_eq!(k.caret,pos); assert_eq!(k.chat_selection_range(&text),Some(pos..pos+1));
         assert!(delete_after_caret(&mut k,&mut text)); assert_eq!(text,format!("{prefix}末"));
+    }
+
+    #[test]
+    #[allow(deprecated)] // Exercise the legacy Disabled/Enabled stream boundary too.
+    fn w53_m41j_retired_activity_batch_orders_preedit_and_preserves_literal_text() {
+        use egui::{Event, ImeEvent};
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let target = Id::unique("m41j-occluded-reply");
+        let mut k = OskState::local_draft();
+        k.bind_activity_cursor(target, "AB", None);
+        let p = |s: &str| Event::Ime(ImeEvent::Preedit {text: s.into(), active_range_chars: None});
+        let c = |s: &str| Event::Ime(ImeEvent::Commit(s.into()));
+        let t = |s: &str| Event::Text(s.into());
+        let mut step = |events, retire| {
+            let mut texts = Vec::new();
+            let mut out = ctx.run_ui(input(events), |_| {
+                if retire { k.retire_occluded_activity_input(); }
+                k.observe_activity_selection(&ctx, target);
+                k.route_activity_ime(&ctx, target);
+                texts = ctx.input(|i| i.events.iter().filter_map(|e| match e {
+                    Event::Text(value) => Some(value.clone()), _ => None
+                }).collect());
+            });
+            textures.finish(&mut out);
+            texts
+        };
+        assert_eq!(step(vec![p("old"), t("in-preedit"), p(""), t("literal")], true), ["literal"]);
+        assert!(step(vec![c("late"), t("late")], false).is_empty());
+        assert!(step(vec![p("old"), Event::Ime(ImeEvent::Disabled)], false).is_empty());
+        assert!(step(vec![Event::Ime(ImeEvent::Enabled), c("late"), t("late")], false).is_empty());
+        assert!(step(vec![p("mixed"), c("late"), t("late")], false).is_empty());
+        assert!(step(vec![p(""), p("fresh")], false).is_empty());
+        assert_eq!(step(vec![t("ok"), c("ok"), t("ok")], false), ["ok"]);
     }
 
     #[test]
@@ -6016,8 +6054,10 @@ fn draw_overlay_pass(
     let physical_draft = state.physical_draft_frame(ui.ctx());
     let activity_ime_frame = state.activity_ime_frame == Some((ui.ctx().viewport_id(),ui.ctx().cumulative_frame_nr()));
     if (state.activity_ime_composing || activity_ime_frame) && (input.back || input.toggle) {
-        // Only the system composition layer closes on this physical edge.
+        // Back wins even if a terminal IME event already disarmed the
+        // stream during routing, before this overlay receives the edge.
         state.retire_activity_ime();
+        state.activity_ime_retired = true;
         state.discard_presses(); state.cancel_confirm();
         input=OskInput::default();
     }
