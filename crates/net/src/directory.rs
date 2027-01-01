@@ -4,7 +4,8 @@ use crate::connection::ProxyResolution;
 use crate::{Error, Result};
 use serde::Deserialize;
 use std::collections::HashSet;
-use std::sync::{LazyLock, Mutex};
+use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 const DIRECTORY: &str =
@@ -17,12 +18,6 @@ const FALLBACK: &[&str] = &["ext1-fra2.steamserver.net:443", "ext2-ams1.steamser
 /// Shared default HTTP client retained for direct reuse tests.
 #[cfg(test)]
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| build_directory_client(&ProxyResolution::Direct));
-
-/// Proxy-aware cached HTTP client keyed by [`ProxyResolution`] so CM directory
-/// discovery follows `STEAMINRUST_PROXY` parity with WebSocket CM and CDN traffic,
-/// and can be evicted after a proxy disconnect or gateway failure.
-static PROXY_HTTP: LazyLock<Mutex<Option<(ProxyResolution, reqwest::Client)>>> =
-    LazyLock::new(|| Mutex::new(None));
 
 #[cfg(test)]
 fn http_client() -> &'static reqwest::Client {
@@ -45,22 +40,10 @@ fn build_directory_client(proxy: &ProxyResolution) -> reqwest::Client {
     builder.build().unwrap_or_default()
 }
 
-fn client_for_proxy(proxy: &ProxyResolution) -> reqwest::Client {
-    let mut guard = PROXY_HTTP.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached_proxy, client)) = guard.as_ref() {
-        if cached_proxy == proxy {
-            return client.clone();
-        }
-    }
-    let client = build_directory_client(proxy);
-    *guard = Some((proxy.clone(), client.clone()));
-    client
-}
-
-/// Evict the pooled CM directory HTTP client so stale proxy sockets are not
-/// reused after a proxy restart or link disconnect.
+/// Explicit link/proxy invalidation retires the current source even when the
+/// next resolved setting compares equal (e.g. direct-to-direct after wake).
 pub fn evict_http_client() {
-    *PROXY_HTTP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).retire();
 }
 
 #[derive(Deserialize)]
@@ -164,8 +147,53 @@ impl DirectoryCache {
         self.usable(now)
     }
 }
-static CACHE: LazyLock<tokio::sync::Mutex<DirectoryCache>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(DirectoryCache::default()));
+// One live source, not a map of historical proxy URLs. The Arc is a visit
+// identity: A -> B -> A must not resurrect A's old discovery or dial results.
+struct DirectoryRoute {
+    proxy: ProxyResolution,
+    cache: tokio::sync::Mutex<DirectoryCache>,
+    http: Mutex<Option<reqwest::Client>>,
+}
+impl DirectoryRoute {
+    fn new(proxy: ProxyResolution) -> Self {
+        Self { proxy, cache: Default::default(), http: Default::default() }
+    }
+
+    fn client(&self, rebuild: bool) -> reqwest::Client {
+        let mut pooled = self.http.lock().unwrap_or_else(|e| e.into_inner());
+        if rebuild { *pooled = None; }
+        pooled.get_or_insert_with(|| build_directory_client(&self.proxy)).clone()
+    }
+}
+
+#[derive(Default)]
+struct ActiveDirectory {
+    route: Option<Arc<DirectoryRoute>>,
+    order: RoundOrder,
+}
+impl ActiveDirectory {
+    fn retire(&mut self) {
+        self.route = None;
+        self.order.current = None;
+        self.order.exhausted.clear();
+        // Keep the monotonic round sequence; an old transport may still finish.
+    }
+
+    fn select(&mut self, proxy: ProxyResolution) -> Arc<DirectoryRoute> {
+        if let Some(route) = &self.route {
+            if route.proxy == proxy { return Arc::clone(route); }
+        }
+        self.retire();
+        let route = Arc::new(DirectoryRoute::new(proxy));
+        self.route = Some(Arc::clone(&route));
+        route
+    }
+
+    fn current(&mut self, owner: &Arc<DirectoryRoute>, live: ProxyResolution) -> Result<&mut RoundOrder> {
+        if Arc::ptr_eq(owner, &self.select(live)) { Ok(&mut self.order) } else { Err(Error::Disconnected) }
+    }
+}
+static ACTIVE: LazyLock<Mutex<ActiveDirectory>> = LazyLock::new(Default::default);
 
 async fn fetch_once(client: &reqwest::Client, url: &str) -> Result<Vec<String>> {
     let resp = client
@@ -189,20 +217,20 @@ async fn fetch_once(client: &reqwest::Client, url: &str) -> Result<Vec<String>> 
         .collect())
 }
 
-async fn fetch_websocket_servers_from(url: &str, proxy: &ProxyResolution) -> Result<Vec<String>> {
-    let first = client_for_proxy(proxy);
+async fn fetch_from_route(url: &str, route: &DirectoryRoute, is_current: impl FnOnce() -> bool) -> Result<Vec<String>> {
+    let first = route.client(false);
     match fetch_once(&first, url).await {
         Ok(list) => Ok(list),
         Err(err) => {
             let diag = err.diagnostic();
             if diag.class.is_transport_or_proxy_drop() {
+                if !is_current() { return Err(Error::Disconnected); }
                 tracing::warn!(
                     error_class = diag.class.code(),
                     http_status = diag.http_status,
                     "CM directory transient proxy/transport error; rebuilding client and retrying once"
                 );
-                evict_http_client();
-                let fresh = client_for_proxy(proxy);
+                let fresh = route.client(true);
                 fetch_once(&fresh, url).await
             } else {
                 Err(err)
@@ -211,13 +239,43 @@ async fn fetch_websocket_servers_from(url: &str, proxy: &ProxyResolution) -> Res
     }
 }
 
-/// WebSocket CM endpoints (`host:port`), best first.
-pub async fn websocket_servers() -> Result<Vec<String>> {
-    let mut cache = CACHE.lock().await;
-    if let Some(list) = cache.cached(Instant::now()) { return list; }
-    let proxy = crate::connection::resolve_proxy_for_host(DIRECTORY_HOST);
-    let fetched = fetch_websocket_servers_from(DIRECTORY, &proxy).await;
+#[cfg(test)]
+async fn fetch_websocket_servers_from(url: &str, proxy: &ProxyResolution) -> Result<Vec<String>> {
+    fetch_from_route(url, &DirectoryRoute::new(proxy.clone()), || true).await
+}
 
+fn live_directory_proxy() -> ProxyResolution {
+    crate::connection::resolve_proxy_for_host(DIRECTORY_HOST)
+}
+
+async fn fetch_directory(route: Arc<DirectoryRoute>) -> Result<Vec<String>> {
+    fetch_from_route(DIRECTORY, &route, || {
+        ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).current(&route, live_directory_proxy()).is_ok()
+    }).await
+}
+
+// Only callers for the *same visit* wait on its gate. Cancellation drops the
+// gate without publishing failure/backoff. No synchronous lock spans I/O.
+async fn with_servers<T, F>(
+    active: &Mutex<ActiveDirectory>,
+    resolve: impl Fn() -> ProxyResolution,
+    fetch: impl FnOnce(Arc<DirectoryRoute>) -> F,
+    accept: impl FnOnce(&mut RoundOrder, Vec<String>) -> Result<T>,
+) -> Result<T>
+where
+    F: Future<Output = Result<Vec<String>>>,
+{
+    let route = active.lock().unwrap_or_else(|e| e.into_inner()).select(resolve());
+    let mut cache = route.cache.lock().await;
+    {
+        let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
+        let order = active.current(&route, resolve())?;
+        if let Some(list) = cache.cached(Instant::now()) { return accept(order, list?); }
+    }
+
+    let fetched = fetch(Arc::clone(&route)).await;
+    let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
+    let order = active.current(&route, resolve())?;
     if let Err(err) = &fetched {
         let diag = err.diagnostic();
         tracing::warn!(
@@ -227,7 +285,12 @@ pub async fn websocket_servers() -> Result<Vec<String>> {
             "CM directory unavailable; using recent discovery or fallback"
         );
     }
-    cache.finish(Instant::now(), fetched.ok())
+    accept(order, cache.finish(Instant::now(), fetched.ok())?)
+}
+
+/// WebSocket CM endpoints (`host:port`), best first.
+pub async fn websocket_servers() -> Result<Vec<String>> {
+    with_servers(&ACTIVE, live_directory_proxy, fetch_directory, |_, list| Ok(list)).await
 }
 
 fn fallback() -> Result<Vec<String>> {
@@ -260,7 +323,7 @@ impl CmConnectRound {
     /// restores best-first discovery for the next independent connection;
     /// login is deliberately outside this ranking/transport helper.
     pub fn complete(self, success: bool) {
-        ROUND_ORDER.lock().unwrap_or_else(|e| e.into_inner()).complete(&self, success);
+        ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).order.complete(&self, success);
     }
 }
 impl RoundOrder {
@@ -292,13 +355,11 @@ impl RoundOrder {
         else { self.exhausted.extend(round.keys.iter().cloned()); }
     }
 }
-static ROUND_ORDER: LazyLock<Mutex<RoundOrder>> = LazyLock::new(|| Mutex::new(RoundOrder::default()));
 
 /// Discover exactly as before, then choose one bounded group for the existing
 /// transport race. Never start retries, login or a background task here.
 pub async fn websocket_connect_round() -> Result<CmConnectRound> {
-    let list = websocket_servers().await?;
-    ROUND_ORDER.lock().unwrap_or_else(|e| e.into_inner()).begin(list)
+    with_servers(&ACTIVE, live_directory_proxy, fetch_directory, RoundOrder::begin).await
 }
 
 #[cfg(test)]
@@ -308,6 +369,130 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn fixtures(names: &[&str]) -> Vec<String> { names.iter().map(|name| (*name).to_owned()).collect() }
+
+
+    // These drive the actual cache gate and consumer synchronously with
+    // controlled futures. No resolver environment, socket or timer is used.
+    fn poll_now<F: Future>(f: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+        f.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    }
+    fn immediately<F: Future>(f: F) -> F::Output {
+        match poll_now(std::pin::pin!(f)) {
+            std::task::Poll::Ready(v) => v,
+            std::task::Poll::Pending => panic!("blocked behind a retired or cancelled discovery"),
+        }
+    }
+    fn reply(
+        active: &Mutex<ActiveDirectory>, live: &Mutex<ProxyResolution>,
+        fetched: Option<Result<Vec<String>>>,
+    ) -> Result<Vec<String>> {
+        immediately(with_servers(active, || live.lock().unwrap().clone(),
+            |_| std::future::ready(fetched.expect("unexpected discovery; should have hit the active cache")),
+            |_, list| Ok(list)))
+    }
+    fn other_route() -> ProxyResolution { ProxyResolution::Url("http://proxy.invalid".into()) }
+
+    #[test]
+    fn m42v_cm_cache_and_backoff_never_cross_source_visits() {
+        let active = Mutex::new(ActiveDirectory::default());
+        let live = Mutex::new(ProxyResolution::Direct);
+        let first = fixtures(&["a.invalid:443"]);
+        let next = fixtures(&["new.invalid:443"]);
+        let raw = fixtures(&["a.invalid:443", "A.invalid:0443", "bad:0"]);
+        assert_eq!(reply(&active, &live, Some(Ok(raw))).unwrap(), first);
+        assert_eq!(reply(&active, &live, None).unwrap(), first);
+
+        *live.lock().unwrap() = other_route();
+        assert_eq!(reply(&active, &live, Some(Err(Error::Timeout))).unwrap(), fallback().unwrap());
+        assert_eq!(reply(&active, &live, None).unwrap(), fallback().unwrap());
+        *live.lock().unwrap() = ProxyResolution::Direct;
+        assert_eq!(reply(&active, &live, Some(Ok(next.clone()))).unwrap(), next);
+        assert_eq!(reply(&active, &live, None).unwrap(), next);
+    }
+
+    #[test]
+    fn m42v_cm_fast_switch_late_success_or_failure_cannot_publish_after_aba() {
+        for old_fails in [false, true] {
+            let active = Mutex::new(ActiveDirectory::default());
+            let live = Mutex::new(ProxyResolution::Direct);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut old = Box::pin(with_servers(&active, || live.lock().unwrap().clone(),
+                |_| async { rx.await.unwrap() }, |_, list| Ok(list)));
+            assert!(poll_now(old.as_mut()).is_pending());
+            *live.lock().unwrap() = other_route();
+            let second = fixtures(&["second.invalid:443"]);
+            assert_eq!(reply(&active, &live, Some(Ok(second.clone()))).unwrap(), second);
+            *live.lock().unwrap() = ProxyResolution::Direct;
+            let third = fixtures(&["third.invalid:443"]);
+            assert_eq!(reply(&active, &live, Some(Ok(third.clone()))).unwrap(), third);
+            let late = if old_fails { Err(Error::Timeout) } else { Ok(fixtures(&["late.invalid:443"])) };
+            tx.send(late).unwrap();
+            assert!(matches!(immediately(old), Err(Error::Disconnected)));
+            assert_eq!(reply(&active, &live, None).unwrap(), third);
+        }
+    }
+
+    #[test]
+    fn m42v_cm_rechecks_live_source_before_accepting_inflight_result() {
+        let active = Mutex::new(ActiveDirectory::default());
+        let live = Mutex::new(ProxyResolution::Direct);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut old = Box::pin(with_servers(&active, || live.lock().unwrap().clone(),
+            |_| async { rx.await.unwrap() }, |_, list| Ok(list)));
+        assert!(poll_now(old.as_mut()).is_pending());
+        *live.lock().unwrap() = other_route(); // No new caller has looked yet.
+        tx.send(Ok(fixtures(&["old.invalid"]))).unwrap();
+        assert!(matches!(immediately(old), Err(Error::Disconnected)));
+        assert_eq!(reply(&active, &live, Some(Ok(fixtures(&["live.invalid"])))).unwrap(), fixtures(&["live.invalid"]));
+    }
+
+    #[test]
+    fn m42v_cm_cancel_releases_waiter_without_backoff_and_success_coalesces_it() {
+        for cancel in [false, true] {
+            let active = Mutex::new(ActiveDirectory::default());
+            let live = || ProxyResolution::Direct;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut first = Box::pin(with_servers(&active, live,
+                |_| async { rx.await.unwrap() }, |_, list| Ok(list)));
+            assert!(poll_now(first.as_mut()).is_pending());
+            let seen = AtomicUsize::new(0);
+            let mut waiter = Box::pin(with_servers(&active, live,
+                |_| { seen.fetch_add(1, Ordering::SeqCst); std::future::ready(Ok(fixtures(&["waiter.invalid"]))) },
+                |_, list| Ok(list)));
+            assert!(poll_now(waiter.as_mut()).is_pending());
+            assert_eq!(seen.load(Ordering::SeqCst), 0);
+            if cancel {
+                drop(first);
+                assert!(tx.send(Ok(fixtures(&["abandoned.invalid"]))).is_err());
+                assert_eq!(immediately(waiter).unwrap(), fixtures(&["waiter.invalid"]));
+                assert_eq!(seen.load(Ordering::SeqCst), 1);
+            } else {
+                tx.send(Ok(fixtures(&["first.invalid"]))).unwrap();
+                assert_eq!(immediately(first).unwrap(), fixtures(&["first.invalid"]));
+                assert_eq!(immediately(waiter).unwrap(), fixtures(&["first.invalid"]));
+                assert_eq!(seen.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn m42v_cm_link_eviction_resets_same_proxy_and_retires_old_rounds() {
+        let active = Mutex::new(ActiveDirectory::default());
+        let list = fixtures(&["a.invalid", "b.invalid", "c.invalid", "d.invalid", "e.invalid"]);
+        let begin = |cold: bool| immediately(with_servers(&active, || ProxyResolution::Direct,
+            |_| { assert!(cold, "expected cache hit"); std::future::ready(Ok(list.clone())) }, RoundOrder::begin)).unwrap();
+        let first = begin(true);
+        assert_eq!(first.endpoints(), &list[..MAX_CM_DIALS]);
+        active.lock().unwrap().order.complete(&first, false);
+        let old = begin(false);
+        assert_eq!(old.endpoints(), &list[MAX_CM_DIALS..]);
+        active.lock().unwrap().retire(); // Explicit link change, still direct.
+        let fresh = begin(true);
+        assert_eq!(fresh.endpoints(), &list[..MAX_CM_DIALS]);
+        active.lock().unwrap().order.complete(&old, true);
+        active.lock().unwrap().order.complete(&fresh, false);
+        assert_eq!(begin(false).endpoints(), &list[MAX_CM_DIALS..]);
+    }
 
     #[test]
     fn w42_cm_directory_preserves_first_authority_and_filters_only_malformed_duplicates() {
