@@ -2532,10 +2532,19 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
     friend_clicked(&resp.on_hover_cursor(egui::CursorIcon::PointingHand))
 }
 
-pub fn toasts(
+#[derive(Clone, Copy)]
+pub(crate) struct ToastInsets {
+    pub(crate) bottom: f32,
+    pub(crate) launcher_keyboard: bool,
+}
+impl From<f32> for ToastInsets {
+    fn from(bottom: f32) -> Self { Self { bottom, launcher_keyboard: false } }
+}
+
+pub(crate) fn toasts(
     app: &mut SteamApp,
     ctx: &egui::Context,
-    bottom_inset: f32,
+    bottom_inset: ToastInsets,
     toast_scale: f32,
     steam_skin: bool,
     notice_rect: Option<egui::Rect>,
@@ -3694,7 +3703,7 @@ fn render_toasts(
     toasts: &mut Vec<crate::app::Toast>,
     ctx: &egui::Context,
     t: &Theme,
-    bottom_inset: f32,
+    insets: impl Into<ToastInsets>,
     toast_scale: f32,
     steam_skin: bool,
     reduced: bool,
@@ -3709,6 +3718,7 @@ fn render_toasts(
         toasts.retain(|t| t.until.is_finite() && t.until > now);
     }
     if toasts.is_empty() { return; }
+    let ToastInsets { bottom: bottom_inset, launcher_keyboard } = insets.into();
     let viewport = ctx.content_rect();
     let leading = toast_top_inset(ctx).filter(|n| steam_skin && n.is_finite());
     let chrome = steam_skin.then(|| steam_chrome_footprint(ctx)).flatten();
@@ -3847,10 +3857,8 @@ fn render_toasts(
         let dx = crate::bigpicture::steam_skin_overlay::SteamToastPose::entry_dx(anchor, reduced);
         placed.union(placed.translate(vec2(dx, 0.0))).expand(v.card_gap).intersects(drawer)
     });
-    let scoped_slot = base_scoped || row_collision || storage_collision || desktop_collision || left_collision
+    let needs_slot = base_scoped || row_collision || storage_collision || desktop_collision || left_collision
         || (rail_collision && hud_fit.is_none());
-    let mut count = if scoped_slot { 1 } else { 4 };
-    let scoped_motion = scoped_slot && steam_skin;
     let leading_floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
     let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(settings_popup).chain(keyboard)
         .chain(qam).chain(left_drawer).chain(controller).chain(controller_top.iter().copied().flatten())
@@ -3861,7 +3869,25 @@ fn render_toasts(
         Some(panel) => qam_notice_left_region(viewport, panel, v.card_gap),
         None => Some(viewport),
     };
-    let mut moved = None;
+    // A visible keyboard is not by itself a one-card limit. Keep a complete
+    // ordinary launcher stack at its chosen x anchor when even its entry
+    // sweep clears the current obstacles. Other owners keep the scoped path.
+    let keyboard_stack = (launcher_keyboard && steam_skin && keyboard.is_some() && !protected
+        && !keyboard_modal && notice.is_none() && qam.is_none() && settings_popup.is_none())
+        .then(|| (2..=4.min(toasts.len())).rev().find_map(|n| {
+            let rect = preferred_stack(&v, n);
+            if rect.left() < viewport.left() || rect.right() > viewport.right()
+                || rect.height() > limit_bottom - leading_floor { return None; }
+            let top = rect.top().clamp(leading_floor, (limit_bottom - rect.height()).max(leading_floor));
+            let slot = rect.translate(vec2(0.0, top - rect.top()));
+            let sweep = slot.union(slot.translate(vec2(dx, 0.0))).intersect(viewport);
+            blocked.iter().all(|r| !r.expand(v.card_gap).intersect(sweep).is_positive())
+                .then_some((n, slot, sweep))
+        })).flatten();
+    let scoped_slot = needs_slot && keyboard_stack.is_none();
+    let scoped_motion = scoped_slot && steam_skin;
+    let mut count = keyboard_stack.map_or(if scoped_slot { 1 } else { 4 }, |(n, _, _)| n);
+    let mut moved = keyboard_stack.map(|(_, slot, _)| slot);
     let mut scoped_toast = None;
     let mut scoped_pose = None;
     if scoped_slot {
@@ -3946,7 +3972,7 @@ fn render_toasts(
                 }
             }
         }
-    } else if hud.is_some() || rail_collision {
+    } else if keyboard_stack.is_none() && (hud.is_some() || rail_collision) {
         // The measured selection and paint use the same slot budget, with
         // the same corner priority as protected forms and controller rows.
         if let Some((n, slot)) = hud_fit {
@@ -3993,8 +4019,9 @@ fn render_toasts(
     let visible = scoped_toast.map_or_else(|| selection(count), |toast| vec![toast]);
     let mut drawn = 0usize;
     let mut painted = Rect::NOTHING;
+    let paint_clip = keyboard_stack.map(|(_, _, sweep)| sweep).or(moved);
     area.show(ctx, |ui| {
-            if let Some(clear) = moved { ui.set_clip_rect(ui.clip_rect().intersect(clear)); }
+            if let Some(clear) = paint_clip { ui.set_clip_rect(ui.clip_rect().intersect(clear)); }
             for &toast in &visible {
                 if moved.is_some_and(|clear| ui.cursor().top() >= clear.bottom()) { break; }
                 let (title, body) = toast.display_parts(hide_chat_previews);
@@ -4040,7 +4067,7 @@ fn render_toasts(
                         ui.with_visual_transform(tr, |ui| {
                             ui.multiply_opacity(alpha);
                             let rect = paint_card(ui);
-                            let clip = moved.unwrap_or(viewport).intersect(viewport);
+                            let clip = paint_clip.unwrap_or(viewport).intersect(viewport);
                             if ui.is_visible() && alpha > 0.0
                                 && rect.translate(vec2(dx, 0.0)).intersect(clip).is_positive()
                             {
@@ -4078,6 +4105,109 @@ fn render_toasts(
         crate::perf_trace::wake(crate::perf_trace::Wake::Toast);
         ctx.request_repaint_after(delay);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m45s_launcher_osk_stack_tracks_this_pass_and_original_deadlines() {
+    use crate::app::Toast;
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    use ToastCorner::{BottomRight, TopRight};
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 620.0));
+    let theme = Theme::default();
+    let focus = egui::Id::unique("m45s-synthetic-root-input");
+    let mut field = String::new();
+    let mut cards = vec![Toast::feedback_for_test("Feedback", "", 6.0),
+        Toast::download_complete_for_test("Download", "", 6.0),
+        Toast::saved_screenshot_for_test("Screenshot", "", 6.0)];
+    let names = ["Feedback", "Download", "Screenshot"];
+    let viewport = std::cell::Cell::new(screen);
+    let contact = std::cell::Cell::new(None::<(egui::Pos2, bool)>);
+    let clicks = std::cell::Cell::new(0);
+    fn card_frame(shape: &egui::Shape, ink: Rect) -> Option<Rect> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| card_frame(s, ink)),
+            egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.fill.a() > 0
+                && r.rect.expand(0.01).contains_rect(ink) => Some(r.rect),
+            _ => None,
+        }
+    }
+    let mut frame = |now: f64, corner, top: bool, height: f32, protected: bool, blocked: bool| {
+        let screen = viewport.get();
+        let events = contact.take().map_or_else(Vec::new, |(pos, pressed)| vec![
+            egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let kb = (height > 0.0).then(|| {
+            let y = if top { 0.0 } else { screen.bottom() - height };
+            Rect::from_min_size(egui::pos2(0.0, y), vec2(screen.width(), height))
+        });
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), events,
+            ..Default::default() }, |ui| {
+            // The launcher underneath, not the foreground notification, owns this click.
+            let hit = Rect::from_min_max(screen.center_top(), screen.max);
+            if ui.interact(hit, egui::Id::unique("m45s-underlying-launcher"), egui::Sense::click()).clicked() {
+                clicks.set(clicks.get() + 1);
+            }
+            let edit = ui.add(egui::TextEdit::singleline(&mut field).id(focus));
+            edit.request_focus();
+            let ctx = ui.ctx();
+            set_toast_top_inset(ctx, protected.then_some(48.0));
+            let footer = Rect::from_min_max(egui::pos2(0.0, screen.bottom() - 40.0), screen.max);
+            set_steam_chrome_footprint(ctx, footer, 1.0, None, blocked);
+            if let Some(kb) = kb { ui.painter().rect_filled(kb, 0, theme.raised); reserve_keyboard_rect(ctx, kb); }
+            let insets = crate::app::bigpicture_toast_insets(ctx, 48.0, 1.0, kb.map(|_| 385.0), true);
+            render_toasts(&mut cards, ctx, &theme, insets, 1.0, true, false, false, corner, now, None);
+            assert_eq!(ctx.memory(|m| m.focused()), Some(focus));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        let mut found = Vec::new();
+        for shape in &out.shapes {
+            if let egui::Shape::Text(ink) = &shape.shape
+                && names.contains(&ink.galley.job.text.as_str()) {
+                let text = ink.galley.mesh_bounds.translate(ink.pos.to_vec2());
+                assert!(!ink.galley.elided);
+                if now >= 1.31 {
+                    let (card, clip) = out.shapes.iter().find_map(|s| card_frame(&s.shape, text)
+                        .map(|card| (card, s.clip_rect))).expect("actual painted frame");
+                    assert!(shape.clip_rect.expand(0.1).contains_rect(text) && clip.expand(0.1).contains_rect(card));
+                    assert!(screen.contains_rect(card) && !kb.is_some_and(|k| k.intersect(card).is_positive()));
+                }
+                found.push(text);
+            }
+        }
+        assert!(cards.iter().all(|t| t.until == 6.0));
+        found
+    };
+    frame(1.01, TopRight, false, 210.0, false, false);
+    let entering = frame(1.15, TopRight, false, 210.0, false, false);
+    let turning = frame(1.20, BottomRight, true, 230.0, false, false);
+    assert_eq!(turning.len(), 3);
+    let upper = frame(1.35, TopRight, false, 210.0, false, false);
+    assert_eq!(upper.len(), 3);
+    assert_eq!(entering.len(), 3);
+    assert!(entering[0].left() > upper[0].left() + 1.0, "configured entry motion was lost");
+    assert!(upper.iter().all(|r| r.center().x > screen.center().x && r.center().y < screen.center().y));
+    contact.set(Some((upper[0].center(), true)));
+    frame(1.40, TopRight, false, 210.0, false, false);
+    contact.set(Some((upper[0].center(), false)));
+    frame(1.45, TopRight, false, 210.0, false, false);
+    assert_eq!(clicks.get(), 1, "toast intercepted a launcher click");
+    let lower = frame(1.50, BottomRight, true, 230.0, false, false);
+    assert_eq!(lower.len(), 3);
+    assert!(lower.iter().all(|r| r.center().x > screen.center().x && r.center().y > screen.center().y));
+    assert!(frame(1.6, TopRight, false, 535.0, false, false).len() < 3);
+    viewport.set(Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 235.0)));
+    assert!(frame(1.65, TopRight, false, 150.0, false, false).len() < 3);
+    viewport.set(screen);
+    assert!(frame(1.7, TopRight, false, 160.0, true, false).len() <= 1);
+    assert!(frame(1.8, TopRight, false, 160.0, false, true).is_empty());
+    assert_eq!(frame(2.0, TopRight, false, 200.0, false, false).len(), 3);
+    assert!(frame(6.01, BottomRight, false, 0.0, false, false).is_empty());
+    assert!(cards.is_empty());
 }
 
 #[cfg(test)]

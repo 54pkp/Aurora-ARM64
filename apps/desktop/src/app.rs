@@ -1552,7 +1552,7 @@ pub struct Prefs {
     #[serde(skip)]
     menu_chord_pending: Option<MenuChordEdit>,
     #[serde(skip)]
-    menu_chord_failed: Option<ScreenshotUiScope>,
+    menu_chord_failed: std::collections::BTreeMap<u64, ScreenshotUiScope>,
     #[serde(skip)]
     screenshot_ui_pending: Option<ScreenshotUiEdit>,
     #[serde(skip)]
@@ -1631,7 +1631,7 @@ impl Prefs {
         MenuChordView {
             pair,
             pending: scope.is_some_and(|s| self.menu_chord_pending.as_ref().is_some_and(|e| e.scope == s)),
-            failed: scope.is_some_and(|s| self.menu_chord_failed == Some(s)),
+            failed: scope.is_some_and(|s| self.menu_chord_failed.get(&s.owner) == Some(&s)),
         }
     }
 
@@ -1640,7 +1640,8 @@ impl Prefs {
         if scope.owner == 0 || scope.epoch == 0 || shown != self.menu_chord_view(Some(scope))
             || self.menu_chord_pending.is_some() || !desired.valid()
         { return false; }
-        self.menu_chord_failed = None;
+        // Only a verified write clears the last failure. Merely reviewing or
+        // retrying a binding does not establish a durable replacement.
         if desired == shown.pair { return true; }
         self.menu_chord_pending = Some(MenuChordEdit { scope, before: shown.pair, desired });
         true
@@ -1651,17 +1652,17 @@ impl Prefs {
     {
         let Some(edit) = self.menu_chord_pending.take() else { return; };
         if current != Some(edit.scope) || self.menu_chord_view(current).pair != edit.before || !edit.desired.valid() {
-            self.menu_chord_failed = Some(edit.scope);
+            self.menu_chord_failed.insert(edit.scope.owner, edit.scope);
             return;
         }
         let owner = edit.scope.owner;
         let old = self.bp_menu_chords.insert(owner, edit.desired.clone());
         if write_read(self, owner, true) == Some(edit.desired) {
-            self.menu_chord_failed = None;
+            self.menu_chord_failed.remove(&owner);
         } else {
             if let Some(old) = old { self.bp_menu_chords.insert(owner, old); }
             else { self.bp_menu_chords.remove(&owner); }
-            self.menu_chord_failed = Some(edit.scope);
+            self.menu_chord_failed.insert(edit.scope.owner, edit.scope);
             // Keep the actual previously effective pair; never claim that a
             // failed readback or rollback established durable storage.
             let _ = write_read(self, owner, false);
@@ -2777,7 +2778,7 @@ impl Default for Prefs {
             bp_screenshot_include_ui_owner: 0,
             bp_menu_chords: Default::default(),
             menu_chord_pending: None,
-            menu_chord_failed: None,
+            menu_chord_failed: Default::default(),
             screenshot_ui_pending: None,
             screenshot_ui_failed: None,
             bp_steam_networking_share_ip: Default::default(),
@@ -13783,6 +13784,21 @@ fn publish_overlay_launch_preference(
     }
 }
 
+/// Called after the keyboard owner has painted and toast_metrics has marked
+/// protected pages. A receipt belongs to this ROOT pass, not the last dock.
+pub(crate) fn bigpicture_toast_insets(ctx: &egui::Context, base: f32, scale: f32,
+    nominal_keyboard: Option<f32>, ordinary_launcher: bool) -> crate::shell::ToastInsets
+{
+    let live = nominal_keyboard.is_some() && ordinary_launcher && ctx.viewport_id() == egui::ViewportId::ROOT
+        && crate::shell::toast_top_inset(ctx).is_none() && crate::shell::painted_keyboard_rect(ctx).is_some();
+    crate::shell::ToastInsets {
+        // The shell already accounts for the actual top/bottom dock and its
+        // clearance. An unrelated height estimate must not remove the other edge.
+        bottom: if live { base } else { nominal_keyboard.map_or(base, |h| base.max(h + 12.0 * scale)) },
+        launcher_keyboard: live,
+    }
+}
+
 impl eframe::App for SteamApp {
     /// Runs before every frame, and also while the window gets no frames
     /// (minimized or behind a fullscreen game on Wayland). This drives the
@@ -14622,14 +14638,15 @@ impl eframe::App for SteamApp {
         };
         let (toast_scale, toast_bottom_inset, toast_steam_skin) = if big_picture {
             let (ts, bp_inset) = self.bigpicture.toast_metrics(&ctx, ui.max_rect(), self.prefs.bigpicture_scale);
-            let inset = if keyboard_open {
-                bp_inset.max(keyboard_inset + 12.0 * ts)
-            } else {
-                bp_inset
-            };
-            (ts, inset, self.bigpicture.is_steam_skin())
+            use crate::bigpicture::focus_arbitrator::ForegroundLayer;
+            let steam = self.bigpicture.is_steam_skin();
+            let focus = &self.bigpicture.focus_arbitrator;
+            let ordinary = steam && signed_in && focus.active_game_app_id().is_none()
+                && matches!(focus.active_layer(), ForegroundLayer::LauncherBase | ForegroundLayer::OnScreenKeyboard);
+            let inset = bigpicture_toast_insets(&ctx, bp_inset, ts, keyboard_open.then_some(keyboard_inset), ordinary);
+            (ts, inset, steam)
         } else {
-            (1.0, 48.0_f32.max(keyboard_inset + 12.0), false)
+            (1.0, crate::shell::ToastInsets::from(48.0_f32.max(keyboard_inset + 12.0)), false)
         };
         self.refresh_popups();
         let notice_rect = self.root_notice(&ctx);
@@ -14642,7 +14659,7 @@ impl eframe::App for SteamApp {
                 self.toast(ctx.input(|i| i.time), crate::builtin::library::format_generic_io_error(&message), "");
             }
             crate::bigpicture::steam_skin_overlay::handle_launcher_toast_overflow(
-                self, &ctx, toast_bottom_inset, toast_scale,
+                self, &ctx, toast_bottom_inset.bottom, toast_scale,
             )
         };
         if !handled_launcher_toasts {
@@ -15622,6 +15639,61 @@ mod tests {
         assert_eq!(failed.pair,unbound);
         assert!(failed.failed && !failed.pending);
         assert_eq!(prefs.menu_chord_view(Some(b)).pair,original);
+    }
+
+    #[test]
+    fn m45s_failed_binding_survives_same_pair_and_retry_until_verified() {
+        use crate::bigpicture::input::menu_chords::{MenuChords, Which};
+        let a = ScreenshotUiScope::synthetic(101, 4, Some(1));
+        let b = ScreenshotUiScope::synthetic(202, 4, Some(2));
+        let original = MenuChords::default();
+        let next = original.replaced(Which::Guide, None).unwrap();
+        let mut prefs = Prefs::default();
+        let mut storage = ShotPrefMemoryStorage::default();
+        // The callback is the actual snapshot/write/readback boundary; a
+        // rejected edit may also write one rollback, but a no-op never calls it.
+        let mut save = |prefs: &mut Prefs, scope: ScreenshotUiScope, reject, skew| {
+            storage.reject = reject;
+            let mut calls = 0;
+            prefs.save_menu_chords_transaction(Some(scope), |p, owner, verify| {
+                calls += 1;
+                eframe::set_value(&mut storage, "prefs", p);
+                let saved = verify.then(|| eframe::get_value::<Prefs>(&storage, "prefs")).flatten()
+                    .and_then(|saved| saved.bp_menu_chords.get(&owner).cloned());
+                if verify && skew { Some(original.clone()) } else { saved }
+            });
+            calls
+        };
+        for (scope, reject, skew) in [(a, true, false), (b, false, true)] {
+            assert!(!prefs.menu_chord_view(Some(scope)).failed);
+            assert!(prefs.request_menu_chords(scope, prefs.menu_chord_view(Some(scope)), next.clone()));
+            assert_eq!(save(&mut prefs, scope, reject, skew), 2);
+            let failed = prefs.menu_chord_view(Some(scope));
+            assert!(failed.failed && !failed.pending);
+            assert_eq!(failed.pair, original);
+        }
+        for scope in [b, a, a, b] {
+            let view = prefs.menu_chord_view(Some(scope));
+            assert!(prefs.request_menu_chords(scope, view.clone(), original.clone()));
+            assert_eq!(prefs.menu_chord_view(Some(scope)), view);
+            assert_eq!(save(&mut prefs, scope, false, false), 0);
+        }
+        let stale = ScreenshotUiScope::synthetic(a.owner, 5, Some(1));
+        assert!(!prefs.menu_chord_view(Some(stale)).failed);
+        let retry = |p: &mut Prefs| {
+            assert!(p.request_menu_chords(a, p.menu_chord_view(Some(a)), next.clone()));
+            let pending = p.menu_chord_view(Some(a));
+            assert!(pending.pending && pending.failed);
+        };
+        retry(&mut prefs);
+        assert_eq!(save(&mut prefs, a, false, true), 2);
+        assert!(prefs.menu_chord_view(Some(a)).failed);
+        retry(&mut prefs);
+        assert_eq!(save(&mut prefs, a, false, false), 1);
+        let good = prefs.menu_chord_view(Some(a));
+        assert_eq!(good.pair, next);
+        assert!(!good.failed && !good.pending);
+        assert!(prefs.menu_chord_view(Some(b)).failed);
     }
 
     fn shot_pref_save(prefs: &mut Prefs, storage: &mut ShotPrefMemoryStorage,
