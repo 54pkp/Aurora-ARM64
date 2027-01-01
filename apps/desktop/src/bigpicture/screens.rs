@@ -18881,6 +18881,7 @@ fn controller_axes_readback<E>(
 #[cfg(test)]
 #[test]
 fn w53_selected_calibration_gauge_pairs_saved_side_with_current_sample() {
+    use super::focus::Focus;
     use super::steam_ui::controller::{self, ControllerAxesReadback, SelectedStickCalibration as Source};
     use super::steam_ui::controller::controller_calibration_paint::{
         CALIBRATION_DOT_HALO, CALIBRATION_INNER_FILL, CALIBRATION_OUTER_FILL,
@@ -19499,10 +19500,10 @@ fn calibration_readback_checks_current_route_owner_and_pin_before_reading_settin
 
     // Drive the real Calibration gear row, its route store, passive feed and
     // real readback/back widgets. The synthetic producer never touches SDL.
-    use super::steam_ui::controller::{self, ControllerAxesReadback};
+    use super::steam_ui::controller;
     use super::steam_skin_switch::ActiveSkin;
     use super::system::display_ergonomics::ViewScalePreference;
-    use controller_stick_feed::{ReadOnlyStickFeed, ReadOnlyStickTarget};
+    use controller_stick_feed::{ReadOnlyStickFeed, ReadOnlyStickTarget, selected_stick_calibration};
     use std::time::Instant;
     let route = Page::ControllerCalibration(owner, game);
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(2200.0, 1500.0));
@@ -19563,7 +19564,7 @@ fn calibration_readback_checks_current_route_owner_and_pin_before_reading_settin
                 }
                 assert_eq!(bp.page(), route);
                 let ticket = current_controller_calibration_route::<u32>(&bp, &ctx, owner, game, captured).unwrap();
-                let target = ticket.target.unwrap();
+                let target = ticket.target.as_ref().unwrap();
                 for (pads, replacement, proof_expired, present) in [
                     (vec![b.clone(), a.clone()], false, false, true),
                     // Nonzero values from the right device still require mapping proof.
@@ -19577,10 +19578,13 @@ fn calibration_readback_checks_current_route_owner_and_pin_before_reading_settin
                     let snapshot = client::DetectionSnapshot { backend: "SDL3", controllers: pads, note: None };
                     let mut feed = ReadOnlyStickFeed::new(begin, Some(target.clone()));
                     feed.ingest(&snapshot, begin, |id| generation(id).map(|g| g + u32::from(replacement)), proof);
-                    let sample = feed.read(begin, generation, |pad| if proof_expired { None } else { proof(pad) });
+                    let sample = feed.read_with_calibration(begin, generation,
+                        |pad| if proof_expired { None } else { proof(pad) },
+                        |key| Some(selected_stick_calibration(key, || client::ControllerSettings {
+                            calibration: fixture, ..Default::default()
+                        })));
                     assert_eq!(sample.is_some(), present);
-                    let axes = sample.map(|a| ControllerAxesReadback { owner, app: game,
-                        visit: ticket.visit.opened, instance: a.instance, observation: a.observation, left: a.left, right: a.right });
+                    let axes = sample.map(|sample| controller_axes_readback(&ticket, sample));
                     for _ in 0..2 {
                         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
                             ..Default::default() }, |ui| {

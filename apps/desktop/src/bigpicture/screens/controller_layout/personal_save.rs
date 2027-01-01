@@ -1693,6 +1693,8 @@ mod tests {
 
     #[test]
     fn m45s_layer_receipt_returns_selected_walk_to_ordinary_editor_and_view() {
+        use client::pads::{NativeActivator, NativeCommand};
+
         let mut doc=LayoutDocument::automatic();
         let walk=doc.add_action_set("Walk").unwrap();
         let mut with_aux=doc.clone();

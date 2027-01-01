@@ -3203,10 +3203,14 @@
             assert_eq!(beta_review_vertical_target(Some(Dir::Up), opener, selected), Some(opener));
             assert_eq!(beta_review_vertical_target(Some(Dir::Down), opener, selected), Some(selected));
             assert_eq!(beta_review_vertical_target(Some(Dir::Right), opener, selected), None);
-            assert_eq!(beta_private_hold_label(true, false, false, true), None);
-            assert_eq!(beta_private_hold_label(true, false, false, false), Some(t!("Unavailable")));
+            let mut online = Box::<client::State>::default();
+            online.link = client::Link::Online;
+            let mut offline = Box::<client::State>::default();
+            offline.link = client::Link::Offline;
+            assert_eq!(beta_private_hold_label(online.online(), false, false, true), None);
+            assert_eq!(beta_private_hold_label(online.online(), false, false, false), Some(t!("Unavailable")));
             assert_eq!(beta_private_hold_label(offline.online(), false, false, false), Some(t!("Go online")));
-            assert_eq!(beta_private_hold_label(true, true, false, false), Some(t!("Busy")));
+            assert_eq!(beta_private_hold_label(online.online(), true, false, false), Some(t!("Busy")));
             assert_eq!(beta_focus_return(ticket, Some((opener, scope)), Some(selected), tab), opener);
             assert_eq!(beta_focus_return(ticket, Some((opener, scope.with("new-login"))), Some(selected), tab), selected);
             assert_eq!(beta_focus_return(ticket, None, None, tab), tab);

@@ -2259,8 +2259,9 @@ mod tests {
         let topic = TopicId::new(42).unwrap();
         let read1 = Read::thread(topic, 1, s.language).unwrap();
         let read2 = Read::thread(topic, 2, s.language).unwrap();
-        let body = "Long inert URL: https://example.invalid/reader/".to_owned() + &"paired-segment-".repeat(28)
-            + &" continued reading paragraph".repeat(30);
+        let mut body = String::from("Long inert URL: https://example.invalid/reader/");
+        body.push_str(&"paired-segment-".repeat(28));
+        body.push_str(&" continued reading paragraph".repeat(30));
         let page1 = paged_thread_with(read1, 16, "Synthetic long reader", &body, |n| format!("Reply {n}"));
         let page2 = paged_thread(read2, 16);
         for scale in [1.0, 1.42, 1.5] {

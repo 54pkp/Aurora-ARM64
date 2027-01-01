@@ -32,7 +32,7 @@ impl Scope {
 // Replay the real draft and transactional commit with an in-memory writer
 // for the sibling Settings Preview integration fixture.
 #[cfg(test)]
-pub(super) fn m46j_commit_draft_for_preview(
+pub(in crate::bigpicture::settings) fn m46j_commit_draft_for_preview(
     actual: &mut OskPreferences,
     move_earlier: Option<OskInputLanguage>,
     remove: Option<OskInputLanguage>,

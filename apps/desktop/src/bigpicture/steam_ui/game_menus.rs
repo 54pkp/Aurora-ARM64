@@ -18906,7 +18906,7 @@ mod tests {
         };
         let row = |s: &PropertiesFrames<'_>, key: Option<&str>| {
             let sheet = s.bp.manage.gap5_tools.as_ref().unwrap();
-            let input_key = compat_picker_input_key(s.ctx());
+            let input_key = compat_picker_input_key(s.ctx);
             let (opened, _) = s.ctx.data(|d| d.get_temp::<(u64, PropertiesDropdownInput)>(input_key)).unwrap();
             let idx = sheet.options.iter().position(|(k, _)| k.as_deref() == key).unwrap();
             Id::new(("compat-picker", sheet.properties_generation, sheet.owner, sheet.id,

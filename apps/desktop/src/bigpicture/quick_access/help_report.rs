@@ -686,7 +686,13 @@ use crate::test_textures::FrameTextures;
         // Capture preserves the IME event for the owning editor. The frame
         // converts it to text only after reserving that frame's Done action.
         assert_eq!(pending, [key(Key::Enter, true), Event::Ime(ImeEvent::Commit("local".into()))]);
-        assert!(normalize_report_ime(&mut pending, &mut editor.native_ime_composing));
+        assert!(normalize_report_ime(
+            &mut pending,
+            &mut editor.native_ime_composing,
+            &mut editor.native_ime_retired,
+            &mut editor.native_ime_rearm_frame,
+            14,
+        ));
         assert_eq!(pending, [key(Key::Enter, true), Event::Text("local".into())]);
         assert!(!pending.iter().any(fresh_report_enter));
         assert!(fresh_report_enter(&key(Key::Enter, false)));

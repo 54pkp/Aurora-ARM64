@@ -2142,15 +2142,15 @@ mod tests {
     fn project_property_save_and_replay(
         ui: &crate::app::client_lifecycle::RecordingUiLifecycle,
         launch: crate::app::client_lifecycle::RecordingIdentity,
-        now: std::time::Instant, state: Option<&RecordingState>,
-        source: Option<RecordingCapabilityReadback>, mode: RecordingMode,
-        cancellation: Option<SaveJobPhase>,
+        now: std::time::Instant, state: Option<&super::RecordingState>,
+        source: Option<super::RecordingCapabilityReadback>, mode: super::RecordingMode,
+        cancellation: Option<super::SaveJobPhase>,
     ) -> (String, &'static str, Option<(String, String)>) {
         use super::{
         recording_property_receipt, recording_property_off_feedback, recording_property_feedback,
         recording_save_status, recording_live_label, recording_storage_issue,
         recording_replay_instruction_with_shortcut, settings_save_receipt_for_view,
-        RecordingMode, RecordingState, RecordingCapabilityReadback, SaveJobPhase, RecentRecordingState,
+        RecordingMode, RecentRecordingState,
     };
         let master_off = mode == RecordingMode::Off;
         let runtime_current = !master_off;
@@ -2175,10 +2175,10 @@ mod tests {
             let status_text = save_label.as_ref().map_or_else(|| reason.to_owned(), |label| {
                 if master_off { format!("{reason}\n{label}") } else { label.clone() }
             });
-            let local_hint = t!("Existing recordings remain on this device.");
-            let hint = if recording_storage_issue(receipt, Some(reason)) { t!("Manage recordings") }
-                else if master_off { t!("Enable recording in Settings first") }
-                else if save_label.is_some() && reason != status_text { reason }
+            let local_hint = i18n::t!("Existing recordings remain on this device.");
+            let hint = if recording_storage_issue(receipt, Some(reason)) { i18n::t!("Manage recordings") }
+                else if master_off { i18n::t!("Enable recording in Settings first") }
+                else if save_label.is_some() && reason != status_text.as_str() { reason }
                 else { local_hint };
 
             if runtime_current && !saving && !recording_storage_issue(receipt, Some(reason)) {
@@ -2269,7 +2269,7 @@ mod tests {
                 let source = read(phase, ms);
                 let (status, hint, replay) = project(&ui, Some(&active), source, Mode::Background, None);
                 let expected_status = recording_live_label(source).unwrap();
-                assert_eq!(status, expected_status);
+                assert_eq!(status.as_str(), expected_status);
                 assert_ne!(status, old_label);
                 assert_ne!(hint, i18n::t!("Manage recordings"));
                 assert_eq!(replay.is_some(), should_offer);

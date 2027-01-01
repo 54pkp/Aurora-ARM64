@@ -6457,7 +6457,7 @@ mod tests {
                 focused: true, screen_rect: Some(screen), ..Default::default()
             }, |ui| {
                 sync_footer_session(&ctx, &mut bp, (7, 1, 1));
-                draw_footer_items_with_menu_cap(&mut bp, ui, 1.5, screen, pad, 1.0, &hints, binding);
+                draw_footer_items_with_menu_cap(&mut bp, ui, 1.5, screen, pad, 1.0, &hints, binding, None);
             });
             crate::test_textures::finish_frame(&ctx, &mut out);
             assert_eq!(cap_shown(&out), expected);
@@ -6539,7 +6539,7 @@ mod tests {
                     let mut hints = steam_page_footer_prompts(&page, false,
                         properties_menu_covered(bp, &ctx, &page), false, (None, None), back, None);
                     add_launcher_guide_prompt(&mut hints, properties_footer_menu_available(bp, &ctx, &page));
-                    draw_footer_items_with_menu_cap(bp, ui, scale, screen, pad, 1.0, &hints, menu_cap);
+                    draw_footer_items_with_menu_cap(bp, ui, scale, screen, pad, 1.0, &hints, menu_cap, None);
                 });
                 textures.finish(&mut out);
             };

@@ -2388,7 +2388,11 @@ mod tests {
         let waiting = Achievement { name: "Deferred synthetic unlock".into(), ..first.clone() };
         notices.enqueue(440, generation, &[(2, second.clone()), (3, third), (4, waiting.clone())]);
         assert_eq!(notices.queue.len(), MAX_QUEUED_TOASTS);
-        let waiting_admitted_at = notices.waiting.front().unwrap().admitted;
+        let waiting_toast = notices.waiting.front().unwrap();
+        let waiting_admitted_at = waiting_toast.admitted;
+        // This undated award is promoted at its admission instant on both clocks.
+        let waiting_admitted_boot = waiting_toast.admission_boot_deadline
+            .map(|deadline| deadline - PENDING_TOAST_TTL);
         notices.set_private(false);
         assert_eq!(notices.queue.len(), MAX_QUEUED_TOASTS);
         assert_eq!(notices.waiting.len(), 1);
@@ -2404,7 +2408,7 @@ mod tests {
         notices.enqueue(440, generation, &[(2, second), (4, waiting)]);
         assert_eq!(notices.waiting.len(), 1);
         notices.queue.pop_front();
-        notices.promote_waiting(waiting_admitted_at);
+        notices.promote_waiting(waiting_admitted_at, waiting_admitted_boot);
         assert!(notices.waiting.is_empty());
         assert!(notices.displayed_title(&notices.queue.back().unwrap().achievement).is_none());
         notices.queue.pop_front();
