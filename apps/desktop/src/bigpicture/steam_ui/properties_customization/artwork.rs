@@ -1627,6 +1627,303 @@ mod tests {
     }
 
     #[test]
+    fn w53_m42i_artwork_reopen_rejects_old_error_and_cancel_keeps_current_source() {
+        use crate::local_art::preview_test_art::Registration;
+        use egui::load::{
+            LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll,
+        };
+        use std::collections::{HashMap, HashSet};
+        use std::sync::{Arc, RwLock};
+
+        // Deterministic completion/error injection at egui's texture boundary.
+        // The real Properties draw, picker, registration and focus paths stay in use.
+        #[derive(Default)]
+        struct ArtLoader(RwLock<HashMap<String, LoadState>>);
+        #[derive(Clone, Copy)]
+        enum LoadState {
+            Ready(SizedTexture),
+            Pending,
+            Broken,
+        }
+        impl TextureLoader for ArtLoader {
+            fn id(&self) -> &str {
+                "w53-m42i-in-memory-art"
+            }
+            fn load(
+                &self,
+                _: &egui::Context,
+                uri: &str,
+                _: egui::TextureOptions,
+                _: SizeHint,
+            ) -> TextureLoadResult {
+                let uri = w::parse_sized(uri).map_or(uri, |(base, ..)| base);
+                match self.0.read().unwrap().get(uri).copied() {
+                    Some(LoadState::Ready(texture)) => Ok(TexturePoll::Ready { texture }),
+                    Some(LoadState::Pending) => Ok(TexturePoll::Pending { size: None }),
+                    Some(LoadState::Broken) => {
+                        Err(LoadError::Loading("synthetic decode error".into()))
+                    }
+                    None => Err(LoadError::NotSupported),
+                }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize {
+                0
+            }
+        }
+
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let [a, b] = [4_210_201_430, 4_210_201_431];
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let loader = Arc::new(ArtLoader::default());
+            ctx.add_texture_loader(loader.clone());
+            let register = |app: AppId, kind: &'static str, name: &str, color: Option<Color32>| {
+                let art = Registration::new(app, kind, "png", vec![0], [8, 4]);
+                let handle = color.map(|color| {
+                    ctx.load_texture(
+                        name,
+                        egui::ColorImage::filled([8, 4], color),
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+                let texture = handle.as_ref().map_or(LoadState::Broken, |h| {
+                    LoadState::Ready(SizedTexture::new(h.id(), vec2(8.0, 4.0)))
+                });
+                loader.0.write().unwrap().insert(art.uri.clone(), texture);
+                (art, handle)
+            };
+            let (a_cover, a_cover_tex) = register(a, "capsule", "old cover", Some(Color32::RED));
+            let _a_hero = register(a, "hero", "invalid old hero", None);
+            let _a_logo = register(a, "logo", "invalid old logo", None);
+            let (_b_cover, b_cover_tex) = register(b, "capsule", "new cover", Some(Color32::GREEN));
+            let (b_hero, b_hero_tex) = register(b, "hero", "new hero", Some(Color32::BLUE));
+            let _b_logo = register(b, "logo", "missing preview", None);
+            let old_cover = a_cover_tex.as_ref().unwrap().id();
+            let new_cover = b_cover_tex.as_ref().unwrap().id();
+            let new_hero = b_hero_tex.as_ref().unwrap().id();
+            let expected_b = HashSet::from([new_cover, new_hero]);
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let picker = picker_cell(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(402.0, 1080.0));
+            let mut bp = BigPicture::default();
+            bp.skin
+                .set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.active = true;
+            let open = |bp: &mut BigPicture, app, time| {
+                bp.open(Page::GameManage(app), time);
+                bp.manage.property_tab = GamePropertiesTab::Customization;
+                binding(bp, Some(7), 3).unwrap()
+            };
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut render = |bp: &mut BigPicture, app, focused, expected: &HashSet<_>| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        focused,
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        bp.focus.begin(ui, None, false);
+                        draw_bound(
+                            bp,
+                            ui,
+                            DrawAuthority {
+                                owner: 7,
+                                launch_epoch: 3,
+                                allowed: true,
+                                start_picker: &|_, _, _, _, _| {
+                                    panic!("no native chooser in the fixture")
+                                },
+                                reset_art: |_, _, _| panic!("fixture may not write artwork"),
+                            },
+                            app,
+                            Some(7),
+                            false,
+                            21.0,
+                            25.0,
+                            360.0,
+                            screen,
+                            1.25,
+                            true,
+                            6.0,
+                            55.0,
+                            60.0,
+                            false,
+                            false,
+                        );
+                    },
+                );
+                textures.with_frame(&mut out, |frame, output| {
+                    let color_for = |id| {
+                        if id == old_cover {
+                            Color32::RED
+                        } else if id == new_cover {
+                            Color32::GREEN
+                        } else {
+                            Color32::BLUE
+                        }
+                    };
+                    let mut painted = HashSet::new();
+                    let mut buttons = 0;
+                    for clipped in &output.shapes {
+                        match &clipped.shape {
+                            egui::Shape::Mesh(mesh)
+                                if [old_cover, new_cover, new_hero].contains(&mesh.texture_id) =>
+                            {
+                                let img = frame.image(mesh.texture_id).unwrap();
+                                assert_eq!(img.pixels.first(), Some(&color_for(mesh.texture_id)));
+                                painted.insert(mesh.texture_id);
+                            }
+                            egui::Shape::Text(text) if text.galley.text() == t!("Change") => {
+                                let label_rect = Rect::from_min_size(text.pos, text.galley.size());
+                                assert!(clipped.clip_rect.expand(0.01).contains_rect(label_rect));
+                                buttons += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(&painted, expected, "only the current visit's art may paint");
+                    assert_eq!(
+                        buttons, 3,
+                        "each Change control, including the row without an image, fits"
+                    );
+                    let mesh_ids: HashSet<_> = ctx
+                        .tessellate(output.shapes.clone(), output.pixels_per_point)
+                        .into_iter()
+                        .filter_map(|p| match p.primitive {
+                            egui::epaint::Primitive::Mesh(m)
+                                if [old_cover, new_cover, new_hero].contains(&m.texture_id) =>
+                            {
+                                assert!(m.vertices.iter().any(|v| v.uv == Pos2::ZERO));
+                                assert!(m.vertices.iter().any(|v| v.uv == pos2(1.0, 1.0)));
+                                Some(m.texture_id)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(&mesh_ids, expected);
+                });
+            };
+
+            let a_scope = open(&mut bp, a, 1.0);
+            let expected_a = HashSet::from([old_cover]);
+            render(&mut bp, a, true, &expected_a);
+            picker.lock().unwrap().start_buffered_test_pick(
+                &ctx,
+                &rt,
+                a_scope,
+                "capsule",
+                Some(a_cover.uri.clone()),
+                Err(ChangeError::InvalidImage),
+            );
+            render(&mut bp, a, false, &expected_a);
+            assert_eq!(picker.lock().unwrap().kind(), Some("capsule"));
+            assert_eq!(
+                ChangeFeedback::begin(&ctx, Some(a_scope))
+                    .unwrap()
+                    .status("capsule"),
+                None
+            );
+
+            let b_scope = open(&mut bp, b, 2.0);
+            let ready_hero = loader
+                .0
+                .write()
+                .unwrap()
+                .insert(b_hero.uri.clone(), LoadState::Pending)
+                .unwrap();
+            render(&mut bp, b, true, &HashSet::from([new_cover]));
+            assert_eq!(picker.lock().unwrap().kind(), None);
+            assert_eq!(
+                ChangeFeedback::begin(&ctx, Some(b_scope))
+                    .unwrap()
+                    .status("capsule"),
+                None
+            );
+            loader
+                .0
+                .write()
+                .unwrap()
+                .insert(b_hero.uri.clone(), ready_hero);
+            render(&mut bp, b, true, &expected_b);
+
+            picker.lock().unwrap().start_buffered_test_pick(
+                &ctx,
+                &rt,
+                b_scope,
+                "hero",
+                Some(b_hero.uri.clone()),
+                Err(ChangeError::InvalidImage),
+            );
+            render(&mut bp, b, false, &expected_b);
+            open(&mut bp, a, 3.0);
+            let reopened = open(&mut bp, b, 4.0); // Same app/source, different visit; no intervening draw.
+            assert_ne!(b_scope, reopened);
+            render(&mut bp, b, true, &expected_b);
+            assert_eq!(picker.lock().unwrap().kind(), None);
+            assert_eq!(
+                ChangeFeedback::begin(&ctx, Some(reopened))
+                    .unwrap()
+                    .status("hero"),
+                None
+            );
+
+            let mut feedback = ChangeFeedback::begin(&ctx, Some(reopened)).unwrap();
+            feedback.record(
+                "hero",
+                ChangeOperation::Import,
+                Err(ChangeError::InvalidImage),
+            );
+            feedback.save(&ctx);
+            picker.lock().unwrap().start_buffered_test_pick(
+                &ctx,
+                &rt,
+                reopened,
+                "hero",
+                Some(b_hero.uri.clone()),
+                Ok(None),
+            );
+            render(&mut bp, b, false, &expected_b);
+            assert_eq!(picker.lock().unwrap().kind(), Some("hero"));
+            render(&mut bp, b, true, &expected_b);
+            assert_eq!(picker.lock().unwrap().kind(), None);
+            assert_eq!(
+                bp.focus.current,
+                Some(Id::unique(("bp-game-change-art", b, "hero")))
+            );
+            assert_eq!(
+                ChangeFeedback::begin(&ctx, Some(reopened))
+                    .unwrap()
+                    .status("hero"),
+                None
+            );
+            assert!(preview_registration_matches(
+                b,
+                "hero",
+                Some(b_hero.uri.as_str())
+            ));
+
+            drop(render);
+            drop([a_cover_tex, b_cover_tex, b_hero_tex]);
+            let mut out = ctx.run_ui(Default::default(), |_| {});
+            textures.finish(&mut out);
+            for id in [old_cover, new_cover, new_hero] {
+                assert!(
+                    textures.image(id).is_none(),
+                    "synthetic texture must retire after the last paint"
+                );
+            }
+        });
+    }
+
+    #[test]
     fn w53_m29yg_reset_applied_transfers_focus_to_change_same_frame_once() {
         let app: AppId = 410;
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
