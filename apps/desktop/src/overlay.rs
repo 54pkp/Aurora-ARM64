@@ -2088,6 +2088,19 @@ mod w15_managed_game_hud_tests {
         crate::builtin::with_language(i18n::Lang::English, check_managed_hud_corner_return);
     }
 
+    // Inspect the actual visible glyph and its tessellated brush, not a model flag.
+    fn assert_managed_hud_ink(ctx: &egui::Context, out: &egui::FullOutput, panel: Rect,
+        reading: &str, expected: Color32) {
+        let reading: Vec<_> = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.job.text == reading && s.shape.visual_bounding_rect()
+                .intersect(s.clip_rect).intersect(panel).is_positive())).cloned().collect();
+        assert_eq!(reading.len(), 1, "exactly one visible current reading");
+        let meshes = ctx.tessellate(reading, out.pixels_per_point);
+        assert!(meshes.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(mesh)
+            if mesh.vertices.iter().any(|v| v.color == expected))),
+            "reading must submit the expected glyph color {expected:?}");
+    }
+
     fn check_managed_hud_corner_return() {
         use crate::bigpicture::perf_hud_layout::{HudCorner, PerfHudSnapshot};
         use crate::builtin::settings::FpsCorner;
@@ -2112,10 +2125,14 @@ mod w15_managed_game_hud_tests {
             (PerfOverlayLevel::FpsOnly, FpsCorner::TopLeft, HudCorner::TopLeft, wide),
         ] {
             let mut previous = None;
-            for (path, key) in [
-                (ManagedGameHudPath::NativeLayer, original),
-                (ManagedGameHudPath::Hook, original),
-                (ManagedGameHudPath::NativeLayer, resumed),
+            for (path, key, high) in [
+                (ManagedGameHudPath::NativeLayer, original, false),
+                (ManagedGameHudPath::NativeLayer, original, true),
+                (ManagedGameHudPath::NativeLayer, original, true),
+                (ManagedGameHudPath::Hook, original, true),
+                (ManagedGameHudPath::Hook, original, false),
+                (ManagedGameHudPath::NativeLayer, resumed, false),
+                (ManagedGameHudPath::NativeLayer, resumed, true),
             ] {
                 let bound = path == ManagedGameHudPath::Hook;
                 overlay.set_managed_game_hud_path(&ctx, Some(path));
@@ -2125,13 +2142,14 @@ mod w15_managed_game_hud_tests {
                     |ctx, viewport| {
                         let draw = if bound {
                             overlay.managed_game_hud.selection(key, true).and_then(|(level, _)| {
-                                paint_hook_perf_panel(ctx, &mut picture, level, &snap, saved, launch, [None; 2])
+                                paint_hook_perf_panel(ctx, &mut picture, level, &snap,
+                                    managed_hud_appearance(level, saved, high), launch, [None; 2])
                             })
                         } else {
                             crate::bigpicture::publish_passive_hud_text_factor(ctx,
                                 picture.committed_perf_hud_text_factor());
                             overlay.paint_managed_game_hud_layer_with_snapshot(key, ctx,
-                                managed_hud_corner(level, saved), |_, _| snap.clone())
+                                managed_hud_appearance(level, saved, high), |_, _| snap.clone())
                         };
                         (draw, viewport)
                     });
@@ -2143,9 +2161,12 @@ mod w15_managed_game_hud_tests {
                     _ => None,
                 }).collect();
                 assert_eq!(painted, [panel], "only the current route may paint a backing");
-                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
-                    if t.galley.job.text == "60" && s.shape.visual_bounding_rect()
-                        .intersect(s.clip_rect).intersect(panel).is_positive())), "real FPS ink");
+                let expected = if high && level == PerfOverlayLevel::FpsOnly {
+                    Color32::from_rgb(0x4A, 0xFF, 0x4A)
+                } else {
+                    Color32::from_rgb(104, 224, 146) // normal tone for 60 FPS
+                };
+                assert_managed_hud_ink(&ctx, &out, panel, "60", expected);
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(_))));
                 assert!(viewport.contains_rect(panel));
                 assert_eq!(managed_hud_corner(level, saved), anchor);
@@ -2181,12 +2202,26 @@ mod w15_managed_game_hud_tests {
             overlay.sync_managed_game_hud(&ctx, key, level, permitted);
             let mut sampled = false;
             let (draw, out) = managed_readback_test_frame(&ctx, &mut textures, 1.0, |ctx, _| {
-                overlay.paint_managed_game_hud_layer_with_snapshot(resumed, ctx, HudCorner::BottomRight,
+                overlay.paint_managed_game_hud_layer_with_snapshot(resumed, ctx,
+                    managed_hud_appearance(PerfOverlayLevel::FpsOnly, FpsCorner::BottomRight, true),
                     |_, _| { sampled = true; snap.clone() })
             });
             assert!(draw.is_none() && !sampled);
             assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(_))));
         }
+        // A new title cannot paint the previous lease or borrow its known FPS.
+        let next = ManagedGameHudKey { app_id: original.app_id + 1, ..resumed };
+        overlay.game = Some((next.app_id, Instant::now()));
+        let level = PerfOverlayLevel::FpsOnly;
+        overlay.set_managed_game_hud_path(&ctx, Some(ManagedGameHudPath::NativeLayer));
+        overlay.sync_managed_game_hud(&ctx, Some(next), Some(level), true);
+        let face = managed_hud_appearance(level, FpsCorner::BottomRight, true);
+        let ((stale, draw), out) = managed_readback_test_frame(&ctx, &mut textures, 1.0, |ctx, _| {
+            (overlay.paint_managed_game_hud_layer_with_snapshot(resumed, ctx, face, |_, _| snap.clone()),
+             overlay.paint_managed_game_hud_layer_with_snapshot(next, ctx, face, |_, _| Default::default()))
+        });
+        assert!(stale.is_none());
+        assert_managed_hud_ink(&ctx, &out, draw.unwrap().panel_rect, "--", Color32::from_rgb(160, 172, 188));
     }
 
     #[test]
@@ -2213,7 +2248,7 @@ mod w15_managed_game_hud_tests {
                             let (n, _) = managed_readback_test_frame(&native, &mut native_textures, ppp, |ctx, _| {
                                 crate::bigpicture::publish_passive_hud_text_factor(ctx,
                                     picture.committed_perf_hud_text_factor());
-                                paint_native_managed_perf_panel(ctx, level, &snap, managed_hud_corner(level, corner), launch)
+                                paint_native_managed_perf_panel(ctx, level, &snap, managed_hud_appearance(level, corner, false), launch)
                             });
                             let n = n.expect("native render");
                             let preview_pct = if text_pct == 100 { 150 } else { 100 };
@@ -2221,7 +2256,8 @@ mod w15_managed_game_hud_tests {
                                 |ctx, _| {
                                     use crate::bigpicture::steam_ui::settings_paint;
                                     settings_paint::publish_settings_text_preview(ctx, Some(preview_pct));
-                                    (paint_hook_perf_panel(ctx, &mut picture, level, &snap, corner, launch, [None; 2]),
+                                    (paint_hook_perf_panel(ctx, &mut picture, level, &snap,
+                                        managed_hud_appearance(level, corner, false), launch, [None; 2]),
                                         crate::shell::steam_footer_safe_rect(ctx), settings_paint::settings_text_scale_pct(ctx))
                                 });
                             let h = h.expect("passive Hook render");
@@ -2239,8 +2275,8 @@ mod w15_managed_game_hud_tests {
                                 |ctx, viewport| {
                                     let menu = menu.intersect(viewport);
                                     ctx.layer_painter(egui::LayerId::background()).rect_filled(menu, 0.0, Color32::BLACK);
-                                    (paint_hook_perf_panel(ctx, &mut picture, level, &snap, corner, launch,
-                                        [Some(menu), None]), crate::shell::steam_footer_safe_rect(ctx))
+                                    (paint_hook_perf_panel(ctx, &mut picture, level, &snap,
+                                        managed_hud_appearance(level, corner, false), launch, [Some(menu), None]), crate::shell::steam_footer_safe_rect(ctx))
                                 });
                             let m = m.expect("obstructed Hook keeps HUD in available space");
                             assert!(footer.is_none());
@@ -2253,7 +2289,7 @@ mod w15_managed_game_hud_tests {
                         // not inherit 150% from the prior pass of this context.
                         let (without_stamp, _) = managed_readback_test_frame(&hook, &mut hook_textures, ppp,
                             |ctx, _| paint_native_managed_perf_panel(ctx, level, &snap,
-                                managed_hud_corner(level, corner), launch));
+                                managed_hud_appearance(level, corner, false), launch));
                         assert!(without_stamp.expect("unstamped paint").font_size < normal.unwrap());
                     }
                 }
@@ -3708,9 +3744,9 @@ impl Overlay {
         rt: &tokio::runtime::Runtime, battery_percent: Option<f32>,
         cached_temperatures: impl FnOnce(Instant, bool) -> (Option<f32>, Option<f32>),
         native_history: Option<&crate::bigpicture::perf_hud_layout::FrametimeRing>,
-        corner: crate::bigpicture::perf_hud_layout::HudCorner,
+        appearance: crate::bigpicture::perf_hud_layout::HudAppearance,
     ) -> bool {
-        self.paint_managed_game_hud_layer_with_snapshot(key, ctx, corner, |overlay, level| {
+        self.paint_managed_game_hud_layer_with_snapshot(key, ctx, appearance, |overlay, level| {
             let title = overlay.game.map(|(id, _)| id);
             let launch = (key.app_id, key.launch_revision);
             let measured = if let Some(report) = basic_standalone_report_scope(level, true, key, title) {
@@ -3727,12 +3763,12 @@ impl Overlay {
 
     fn paint_managed_game_hud_layer_with_snapshot(
         &mut self, key: ManagedGameHudKey, ctx: &egui::Context,
-        corner: crate::bigpicture::perf_hud_layout::HudCorner,
+        appearance: crate::bigpicture::perf_hud_layout::HudAppearance,
         snapshot: impl FnOnce(&mut Self, PerfOverlayLevel) -> crate::bigpicture::perf_hud_layout::PerfHudSnapshot,
     ) -> Option<crate::bigpicture::perf_hud_layout::PerfHudLayout> {
         let level = self.managed_game_hud_layer(key)?;
         let snapshot = snapshot(self, level);
-        paint_native_managed_perf_panel(ctx, level, &snapshot, corner, (key.app_id, key.launch_revision))
+        paint_native_managed_perf_panel(ctx, level, &snapshot, appearance, (key.app_id, key.launch_revision))
     }
 
     /// An actual compositor-presented callback, never the egui build/commit.
@@ -9849,6 +9885,15 @@ pub(crate) fn managed_hud_corner(
     }
 }
 
+pub(crate) fn managed_hud_appearance(
+    level: PerfOverlayLevel, saved: crate::builtin::settings::FpsCorner, fps_high_contrast: bool,
+) -> crate::bigpicture::perf_hud_layout::HudAppearance {
+    crate::bigpicture::perf_hud_layout::HudAppearance {
+        corner: managed_hud_corner(level, saved),
+        fps_high_contrast: level == PerfOverlayLevel::FpsOnly && fps_high_contrast,
+    }
+}
+
 fn fps_hud(
     app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>,
     menu_bounds: [Option<Rect>; 2],
@@ -9888,7 +9933,8 @@ fn fps_hud(
         let snapshot = with_visible_host_temperatures(
             snapshot, level.is_visible(), crate::bigpicture::system::SystemStatus::cached_host_temperatures,
         );
-        return paint_hook_perf_panel(ctx, &mut app.bigpicture, level, &snapshot, corner,
+        let appearance = managed_hud_appearance(level, corner, app.prefs.fps_high_contrast);
+        return paint_hook_perf_panel(ctx, &mut app.bigpicture, level, &snapshot, appearance,
             (key.app_id, key.launch_revision), menu_bounds).map(|draw| draw.panel_rect);
     }
     let fps = app.overlay.fps?;
@@ -9899,7 +9945,9 @@ fn fps_hud(
         FpsCorner::BottomLeft => (Align2::LEFT_BOTTOM, vec2(12.0, -10.0)),
         FpsCorner::BottomRight => (Align2::RIGHT_BOTTOM, vec2(-12.0, -10.0)),
     };
-    let fg = if app.prefs.fps_high_contrast { Color32::from_rgb(0x4A, 0xFF, 0x4A) } else { t.text_dim };
+    let fg = if app.prefs.fps_high_contrast {
+        crate::bigpicture::perf_hud_layout::FPS_HIGH_CONTRAST_COLOR
+    } else { t.text_dim };
     let bg = if app.prefs.fps_high_contrast { Color32::from_black_alpha(190) } else { Color32::from_black_alpha(130) };
     egui::Area::new(egui::Id::unique("ov-fps-hud"))
         .anchor(align, offset)
@@ -9929,11 +9977,11 @@ fn fps_hud(
 fn paint_native_managed_perf_panel(
     ctx: &egui::Context, level: PerfOverlayLevel,
     snapshot: &crate::bigpicture::perf_hud_layout::PerfHudSnapshot,
-    corner: crate::bigpicture::perf_hud_layout::HudCorner, launch: (AppId, u64),
+    appearance: crate::bigpicture::perf_hud_layout::HudAppearance, launch: (AppId, u64),
 ) -> Option<crate::bigpicture::perf_hud_layout::PerfHudLayout> {
     crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
         crate::bigpicture::perf_hud_layout::paint_perf_hud_for_managed_game(
-            ctx, level, snapshot, corner, launch,
+            ctx, level, snapshot, appearance, launch,
         )
     })
 }
@@ -9943,7 +9991,7 @@ fn paint_native_managed_perf_panel(
 fn paint_hook_perf_panel(
     ctx: &egui::Context, picture: &mut crate::bigpicture::BigPicture,
     level: PerfOverlayLevel, snapshot: &crate::bigpicture::perf_hud_layout::PerfHudSnapshot,
-    saved_corner: crate::builtin::settings::FpsCorner,
+    appearance: crate::bigpicture::perf_hud_layout::HudAppearance,
     launch: (AppId, u64), menu: [Option<Rect>; 2],
 ) -> Option<crate::bigpicture::perf_hud_layout::PerfHudLayout> {
     // The Hook context has no ROOT footer, and frame dimensions say nothing
@@ -9952,7 +10000,7 @@ fn paint_hook_perf_panel(
     crate::bigpicture::publish_passive_hud_text_factor(ctx, picture.committed_perf_hud_text_factor());
     crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
         crate::bigpicture::perf_hud_layout::paint_perf_hud_for_managed_game_avoiding_menu(
-            ctx, level, snapshot, managed_hud_corner(level, saved_corner), launch, menu,
+            ctx, level, snapshot, appearance, launch, menu,
         )
     })
 }
