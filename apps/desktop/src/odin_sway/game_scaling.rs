@@ -2162,6 +2162,64 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn w53_m46d_odd_fit_fill_receipts_reject_stale_layout_after_rotation() {
+        // Logical receipts only: the Sway presentation/input cutover belongs
+        // to the provider, not this Rust gate. These dimensions need not be
+        // integral multiples of the physical output's fractional scale.
+        let now = Instant::now();
+        let scope = Scope::new(1, 2, 3, 4).unwrap();
+        let landscape = Target { epoch: 23, output: 7, source: (641, 479), destination: (1353, 761) };
+        let source = Rect { x: 0, y: 0, width: 641, height: 479 };
+        let landscape_output = Rect { x: 0, y: 0, width: 1353, height: 761 };
+        let landscape_fit = Rect { x: 167, y: 0, width: 1018, height: 761 };
+        let landscape_fill = Rect { x: 0, y: 59, width: 641, height: 360 };
+        let mut gate = Gate::default();
+        assert!(gate.seal_ready(NativeForegroundProof::new(scope, 4, landscape, 71, 123).unwrap(),
+            landscape));
+        let fit = gate.begin(4, Mode::Fit, now).unwrap();
+        let fit_result = Receipt { ticket: fit.ticket, mode: fit.mode, filter: None,
+            source, destination: landscape_fit, commit: 31 };
+        assert!(!gate.confirm(Receipt {
+            destination: Rect { x: 168, ..landscape_fit }, ..fit_result
+        }, now), "odd spare pixel belongs to the trailing bar");
+        assert!(gate.confirm(fit_result, now));
+        let fill = gate.begin(4, Mode::Fill, now).unwrap();
+        let fill_result = Receipt { ticket: fill.ticket, mode: fill.mode, source: landscape_fill,
+            destination: landscape_output, commit: 32, ..fit_result };
+        assert!(!gate.confirm(fit_result, now), "late Fit commit cannot settle Fill");
+        assert!(!gate.confirm(Receipt { source, destination: landscape_fit, ..fill_result }, now),
+            "current ticket cannot launder stale geometry");
+        assert!(!gate.confirm(Receipt { commit: 31, ..fill_result }, now));
+        assert!(gate.confirm(fill_result, now));
+        let fit = gate.begin(4, Mode::Fit, now).unwrap();
+        assert!(!gate.confirm(fill_result, now));
+        let fit_result = Receipt { ticket: fit.ticket, commit: 33, ..fit_result };
+        assert!(gate.confirm(fit_result, now));
+
+        let portrait = Target { epoch: 24, output: 8, destination: (761, 1353), ..landscape };
+        let mut rotated = Gate::default();
+        assert!(rotated.seal_ready(NativeForegroundProof::new(scope, 5, portrait, 71, 123).unwrap(),
+            portrait));
+        let q = rotated.begin(5, Mode::Fill, now).unwrap();
+        let portrait_result = Receipt { ticket: q.ticket, mode: q.mode, filter: None,
+            source: Rect { x: 186, y: 0, width: 269, height: 479 },
+            destination: Rect { x: 0, y: 0, width: 761, height: 1353 }, commit: 34 };
+        assert!(!rotated.confirm(Receipt { commit: 34, ..fill_result }, now));
+        assert!(!rotated.confirm(Receipt { ticket: Ticket {
+            output_generation: 7, ..q.ticket
+        }, ..portrait_result }, now), "old output cannot retarget exact new rectangles");
+        assert!(!rotated.confirm(Receipt {
+            destination: Rect { width: 761, height: 1352, ..portrait_result.destination },
+            ..portrait_result
+        }, now), "a one-logical-pixel short destination is not Fill");
+        assert!(rotated.confirm(portrait_result, now));
+        let read = rotated.ready_ticket(5).unwrap();
+        assert_eq!(rotated.applied_for(read), Some(portrait_result));
+        assert!(gate.applied_for(read).is_none(), "old layout must not publish under new proof");
+    }
+
     #[test]
     fn w53_m28w_per_game_limit_bounds_internal_rejection_and_no_960_half_screen() {
         let now = Instant::now();

@@ -1842,6 +1842,39 @@ mod tests {
         assert!(!ticket_can_deliver(slot.as_ref(), 10, window));
     }
 
+
+    #[test]
+    fn m46d_native_reentry_keeps_new_target_while_old_cancel_and_delivery_arrive() {
+        let old = OwnedWindow {
+            view: View { con: 2, pid: 3, shell: TargetShell::Wayland, xid: None },
+            started: 5, native_workspace: Some(10),
+        };
+        let new = OwnedWindow {
+            view: View { con: 11, ..old.view },
+            ..old
+        };
+        let mut slot = Some(ReturnFocus::pending(8, 1));
+        assert!(bind_focus(&mut slot, 8, 1, 7, Some(old)));
+        assert!(ticket_can_deliver(slot.as_ref(), 8, old));
+        slot = Some(ReturnFocus::pending(9, 1));
+        assert!(!ticket_can_deliver(slot.as_ref(), 8, old));
+        assert!(!ticket_can_deliver(slot.as_ref(), 9, new));
+        assert!(!bind_focus(&mut slot, 8, 1, 7, Some(old)));
+        assert!(bind_focus(&mut slot, 9, 1, 7, Some(new)));
+
+        let now = std::time::Instant::now();
+        revoke_record(&mut slot, 8, None);
+        revoke_record(&mut slot, 8, Some(now));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), Some(8), now), FocusReturn::LeaveUnchanged));
+        assert!(!ticket_can_deliver(slot.as_ref(), 8, new));
+        assert!(!ticket_can_deliver(slot.as_ref(), 9, old));
+        assert!(ticket_can_deliver(slot.as_ref(), 9, new));
+
+        revoke_record(&mut slot, 9, None);
+        assert!(!ticket_can_deliver(slot.as_ref(), 9, new));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), Some(9), now), FocusReturn::LeaveUnchanged));
+    }
+
     #[test]
     fn w12_restore_is_exact_only_from_our_home_on_the_same_workspace() {
         let target = View { con: 42, pid: 123, shell: TargetShell::XWayland, xid: None };

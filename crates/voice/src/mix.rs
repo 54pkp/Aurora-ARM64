@@ -2049,4 +2049,95 @@ mod tests {
         assert_eq!(soft_clip(f32::INFINITY), 0.0);
         assert_eq!(soft_clip(0.5), 0.5);
     }
+
+    #[test]
+    fn w53_repeated_catchup_never_replays_or_disturbs_live_peer() {
+        let peer = packets(121);
+        let [long] = fixture_opus_sequence([3 * FRAME]);
+        let start = Instant::now();
+        let tick = Duration::from_millis(20);
+        let mut room = Mixer::new(1.0);
+        let mut live_peer = Mixer::new(1.0);
+        room.set_gain(7, 0.25);
+        for mix in [&mut room, &mut live_peer] {
+            mix.set_gain(8, 0.25);
+            mix.push_or_discard(8, 0, &peer[0], Some(start));
+        }
+        let mut fresh = Mixer::new(1.0);
+        let mut out = [0.0; FRAME];
+        let mut live = [0.0; FRAME];
+        let mut caught_up = [0.0; FRAME];
+        const CYCLE: u32 = 40;
+        for i in 0..3 * CYCLE {
+            let round = i / CYCLE;
+            let phase = i % CYCLE;
+            let at = start + i * tick;
+            let first = 20 + 20 * u64::from(round);
+            for mix in [&mut room, &mut live_peer] {
+                mix.push_or_discard(8, u64::from(i + 1), &peer[(i + 1) as usize], Some(at));
+            }
+            if phase == 0 {
+                // An older single short packet cannot start playout.
+                room.push_or_discard(7, first, &peer[0], Some(at));
+            } else if phase == 19 {
+                assert_eq!(room.speakers[&7].played_through, Some(first));
+                assert!(room.speakers[&7].queue.is_empty());
+                // Reordered 60ms packets overflow the time budget without
+                // reaching the packet-count limit. Recover only the suffix.
+                for offset in [1, 2, 3, 4, 6, 5] {
+                    room.push_or_discard(7, first + offset, &long, Some(at));
+                }
+                let stalled = &room.speakers[&7];
+                assert_eq!(stalled.played_through, Some(first + 4));
+                assert_eq!(
+                    stalled.queue.keys().copied().collect::<Vec<_>>(),
+                    [first + 5, first + 6]
+                );
+                fresh = Mixer::new(1.0);
+                fresh.set_gain(7, 0.25);
+                for offset in [5, 6] {
+                    fresh.push_or_discard(7, first + offset, &long, Some(at));
+                }
+            }
+            if phase >= 19 {
+                // Try late payloads both within the discarded prefix and
+                // after the kept suffix has already drained.
+                for offset in [0, 2, 4] {
+                    room.push_or_discard(7, first + offset, &peer[0], Some(at));
+                }
+            }
+            room.pull_at(&mut out, at);
+            live_peer.pull_at(&mut live, at);
+            if phase >= 19 {
+                fresh.pull_at(&mut caught_up, at);
+            } else {
+                caught_up.fill(0.0);
+            }
+            let continuous = &room.speakers[&8];
+            let expected = &live_peer.speakers[&8];
+            assert_eq!(continuous.played_through, expected.played_through);
+            assert_eq!(continuous.decoded.len(), expected.decoded.len());
+            assert_eq!(continuous.applied_gain, expected.applied_gain);
+            assert!(rms(&live) > 0.0, "peer is live at tick {i}");
+            if (19..25).contains(&phase) {
+                assert!(rms(&caught_up) > 0.0, "new suffix is audible at tick {i}");
+            }
+            for (sample, (a, b)) in out.iter().zip(live.iter().zip(caught_up)) {
+                let sum = a + b;
+                assert!(sum.is_finite() && sum.abs() <= 0.8, "unclipped fixture");
+                assert!((*sample - sum).abs() < 1e-7, "mix drift at tick {i}");
+            }
+            // A bogus backend frame shape must not consume either speaker.
+            let before = room.speakers[&8].played_through;
+            let mut short = [1.0; FRAME - 1];
+            room.pull_at(&mut short, at);
+            assert_eq!(short, [0.0; FRAME - 1]);
+            assert_eq!(room.speakers[&8].played_through, before);
+            if phase == CYCLE - 1 {
+                assert_eq!(room.speakers[&7].played_through, Some(first + 6));
+                assert!(room.speakers[&7].queue.is_empty());
+                assert!(room.speakers[&7].decoded.is_empty());
+            }
+        }
+    }
 }

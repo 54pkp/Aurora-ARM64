@@ -12,6 +12,7 @@ pub(super) struct StickGate {
     retired: [bool; 2],
     // Reacquisition cannot widen the release zone of the retired route.
     release_limit: [Option<f32>; 2],
+    response: [Option<haptics::StickCurveConfig>; 2],
 }
 impl StickGate {
     pub(super) fn has_boundary(&self) -> bool {
@@ -73,6 +74,17 @@ impl StickGate {
         for side in [NativeStickSide::Left,NativeStickSide::Right] {
             let i=side.index();
             let config=tuning.stick(side);
+            let (dead,mut curve)=if i==0 {(cal.left_deadzone,ergonomics.left_stick)}
+                else {(cal.right_deadzone,ergonomics.right_stick)};
+            if let Some(c)=config.curve { curve.curve=c; }
+            let dz=config.deadzone_pct.map(|pct| f32::from(pct)/100.0).or(game_deadzone);
+            let response = super::configured_stick_response(dead, curve, dz).clamped();
+            // The effective radial mapping can change without replacing the scoped route.
+            // Retire only the changed source and keep its previous physical release limit.
+            if self.response[i].is_some_and(|previous| previous != response) {
+                self.armed[i] = false;
+            }
+            self.response[i] = Some(response);
             let limit = self.carry_release_limit(i, deadzone[i]);
             let Some(target)=config.mode.target(side) else { self.armed[i]=false; continue; };
             // Menu captures the physical source and reserves its own output
@@ -89,10 +101,6 @@ impl StickGate {
                 continue;
             }
             self.release_limit[i] = Some(deadzone[i]);
-            let (dead,mut curve)=if i==0 {(cal.left_deadzone,ergonomics.left_stick)}
-                else {(cal.right_deadzone,ergonomics.right_stick)};
-            if let Some(c)=config.curve { curve.curve=c; }
-            let dz=config.deadzone_pct.map(|pct| f32::from(pct)/100.0).or(game_deadzone);
             // With no explicit curve/deadzone, retain exact old quantized pair
             // and old right gain/Y arithmetic. A changed source is shaped once
             // from raw, never through a second radial curve.
@@ -271,4 +279,66 @@ mod tests {
             assert!(sample(wide, [24000, 0, 24000, 0], held)[0] > 0);
         }
     }
+
+    #[test]
+    fn m46d_same_route_response_edit_retires_diagonal_until_actual_center() {
+        use super::super::{configured_stick_response, stick_ring::RingGate, NativeSource};
+        let mut tune = ScopedAxisTuning::default();
+        tune.left_stick_gain_pct = 125;
+        let route = Some(((1, 2, 3, 4), tune));
+        let cal = PadCalibration::default();
+        let old = haptics::ControllerErgonomicsProfile::default();
+        let mut edited = old.clone();
+        edited.left_stick.inner_deadzone = 0.42;
+        edited.left_stick.outer_deadzone = 1.0;
+        let mut equivalent = edited.clone();
+        equivalent.left_stick.anti_deadzone = -0.0;
+        let mut axes = StickGate::default();
+        let mut rings = RingGate::default();
+        let [left, right] = NativeSource::RINGS.map(NativeSource::bit);
+        let mut poll = |raw: [i16; 4], profile: &haptics::ControllerErgonomicsProfile, menu| {
+            let q = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            let shape = |x, y, dead, curve| {
+                let (x, y) = apply_stick_ergonomics(
+                    f32::from(x) / 32767.0, f32::from(y) / 32767.0, dead, curve, None,
+                );
+                [q(x), q(y)]
+            };
+            let l = shape(raw[0], raw[1], cal.left_deadzone, profile.left_stick);
+            let r = shape(raw[2], raw[3], cal.right_deadzone, profile.right_stick);
+            let original = VirtualPadState { lx: l[0], ly: l[1], rx: r[0], ry: r[1],
+                buttons: 8, ..Default::default() };
+            let mut out = original;
+            axes.project(route, raw, &cal, profile, None, menu, &original, &mut out);
+            let response = [
+                configured_stick_response(cal.left_deadzone, profile.left_stick, None),
+                configured_stick_response(cal.right_deadzone, profile.right_stick, None),
+            ];
+            let digital = rings.sample_with_response(raw, [l, r], left | right, menu, false, response);
+            assert_eq!([out.rx, out.ry], r);
+            assert_eq!(out.buttons, original.buttons);
+            ([out.lx, out.ly], digital)
+        };
+        let held = [22000, -22000, 30000, 0];
+        let right_only = [0, 0, 30000, 0];
+        assert_eq!(poll([0; 4], &old, 0), ([0, 0], (0, left | right)));
+        let (analogue, digital) = poll(held, &old, 0);
+        assert!(analogue[0] > 0 && analogue[1] < 0);
+        assert_eq!(digital, (left | right, 0));
+        // The effective curve changes while the admitted route and raw sample do not.
+        assert_eq!(poll(held, &edited, 0), ([0, 0], (right, left)));
+        // An absent/neutral Y must not make the still-deflected X look centered.
+        // The wider new deadzone makes this pair look zero in the output only.
+        assert_eq!(poll([11000, 0, 30000, 0], &edited, 0), ([0, 0], (right, left)));
+        assert_eq!(poll(held, &edited, 0), ([0, 0], (right, left)));
+        assert_eq!(poll(right_only, &edited, 1), ([0, 0], (right, left)));
+        assert_eq!(poll(held, &edited, 0), ([0, 0], (right, left)));
+        assert_eq!(poll(right_only, &edited, 0), ([0, 0], (right, left)));
+        let (fresh, digital) = poll(held, &edited, 0);
+        assert!(fresh[0] > 0 && fresh[1] < 0);
+        assert_eq!(digital, (left | right, 0));
+        assert_eq!(poll(held, &equivalent, 0), (fresh, digital));
+        assert_eq!(poll(right_only, &edited, 0), ([0, 0], (right, 0)));
+    }
+
 }

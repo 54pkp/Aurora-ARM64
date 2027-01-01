@@ -249,6 +249,7 @@ pub(in crate::bigpicture::system) struct Cache {
     next: Option<Instant>,
     issue: Option<AmbientIssue>,
     last: Option<(Source, AmbientSnapshot)>,
+    corroborating_at: Option<Instant>,
     suggestion: Suggestion,
 }
 
@@ -271,6 +272,7 @@ impl Cache {
 
     fn retire_source(&mut self) {
         self.last = None;
+        self.corroborating_at = None;
         self.suggestion = Suggestion::default();
     }
 
@@ -297,6 +299,13 @@ impl Cache {
         (now.checked_duration_since(sample.sampled_at).is_some_and(|age|age<VALID))
             .then_some((source,sample,self.suggestion.candidate.is_none()
                 && self.suggestion.current.is_some()))
+    }
+
+    /// The last accepted observation has an adjacent, agreeing observation
+    /// captured strictly after the display recovered. This is independent of
+    /// the advisory value retained for presentation during a refresh.
+    pub(in crate::bigpicture::system) fn corroborated_after(&self, after: Instant) -> bool {
+        self.corroborating_at.is_some_and(|at| at > after)
     }
 
     pub(in crate::bigpicture::system) fn pending_matches(&self, ticket:u64)->bool {self.pending==Some(ticket)}
@@ -337,6 +346,13 @@ impl Cache {
                         && completed.checked_duration_since(previous.sampled_at)
                             .is_some_and(|age| age < VALID)
                 });
+                let corroborating_at = self.last.and_then(|(_, previous)| {
+                    (continuous
+                        && sample_gap.is_some_and(|age| age >= DEBOUNCE && age < PERIOD * 2)
+                        && ambient_brightness_suggestion(previous.lux)
+                            .abs_diff(ambient_brightness_suggestion(sample.lux)) < DEADBAND)
+                        .then_some(previous.sampled_at)
+                });
                 if !continuous {
                     self.retire_source();
                     self.generation = self.generation.saturating_add(1);
@@ -346,6 +362,7 @@ impl Cache {
                     // change instead of counting the old candidate.
                     self.suggestion.candidate = None;
                 }
+                self.corroborating_at = corroborating_at;
                 self.last = Some((sample.source, AmbientSnapshot {
                     lux: sample.lux,
                     sampled_at: at,

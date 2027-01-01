@@ -51,6 +51,7 @@ struct Session {
     // Proof starts before a future accepted broker observation, not on every
     // repaint. Missing or pending broker data never grants a write.
     began: Instant,
+    recovered_at: Option<Instant>,
     last_sample: Option<Instant>,
     source_generation: Option<u64>,
 }
@@ -254,6 +255,13 @@ impl Adaptive {
         }
         self.owner = owner.map(|o| (o, now + HEARTBEAT));
         let lost = self.output.is_some() && output.is_none();
+        if self.output.is_none() && output.is_some()
+            && let Some(session) = self.session.as_mut()
+        {
+            // A bounded refresh preserves this session, not the authority of
+            // observations captured before its display proof returned.
+            session.recovered_at = Some(now);
+        }
         self.output = output;
         if lost {
             self.fence = self.fence.saturating_add(1);
@@ -364,6 +372,7 @@ impl Adaptive {
             source: p.source,
             serial,
             began: now,
+            recovered_at: None,
             last_sample: None,
             source_generation: None,
         });
@@ -428,6 +437,7 @@ impl Adaptive {
         if sample.sampled_at != p.sampled
             || sample.sampled_at < session.began
             || !stable
+            || session.recovered_at.is_some_and(|after| !s.ambient.corroborated_after(after))
             || session.last_sample == Some(sample.sampled_at)
             || !p.panel.agrees(s.report.light.as_ref())
             || proof != Some(session.output)
@@ -435,6 +445,7 @@ impl Adaptive {
             return None;
         }
         let percent = sample.suggested_percent?;
+        session.recovered_at = None;
         session.last_sample = Some(sample.sampled_at);
         self.session = Some(session.clone());
         let current = s.report.light.as_ref()?.percent();
@@ -639,6 +650,61 @@ mod tests {
         }
         fn telemetry(&mut self) -> Health {
             Health::default()
+        }
+    }
+
+
+    #[test]
+    fn w53_m46d_ambient_same_output_refresh_needs_new_corroboration() {
+        for first_lux in [0.0, 100_000.0] {
+            let (shared, t0, panel) = fixture();
+            let mut s = shared.0.lock().unwrap();
+            let start = t0 + Duration::from_millis(2);
+            assert!(admit(&mut s, start, Some(OUTPUT)));
+            let a = start + Duration::from_millis(10);
+            renew(&mut s, t0, a);
+            sample(&mut s, a, SOURCE, 0.0, &panel);
+            let b = a + Duration::from_secs(2);
+            renew(&mut s, a, b);
+            sample(&mut s, b, SOURCE, 0.0, &panel);
+
+            // No authorised write before the display proof comes back.
+            assert!(ticket(&mut s, &shared, b + Duration::from_millis(2), None).is_none());
+            let before_gap = b + Duration::from_millis(1600);
+            renew(&mut s, b, before_gap);
+            let gap = before_gap + Duration::from_millis(200);
+            assert!(s.adaptive.foreground(Some(OWNER), None, gap));
+
+            // Still the same physical panel and lux source. Merely completing
+            // another sensor poll while display feedback is absent cannot grant
+            // a write as soon as the same display generation returns.
+            let in_gap = b + Duration::from_secs(2);
+            sample(&mut s, in_gap, SOURCE, 0.0, &panel);
+            let resume = in_gap + Duration::from_millis(2);
+            assert!(!s.adaptive.foreground(Some(OWNER), Some(OUTPUT), resume));
+            assert!(s.adaptive.has_session());
+            assert_eq!(s.report.light.as_ref().unwrap().raw, 50);
+            assert!(ticket(&mut s, &shared, resume, Some(OUTPUT)).is_none(), "sample captured during the gap");
+
+            let first = in_gap + Duration::from_secs(2);
+            renew(&mut s, resume, first);
+            sample(&mut s, first, SOURCE, first_lux, &panel);
+            assert!(ticket(&mut s, &shared, first + Duration::from_millis(2), Some(OUTPUT)).is_none());
+            let second = first + Duration::from_secs(2);
+            renew(&mut s, first, second);
+            sample(&mut s, second, SOURCE, 0.0, &panel);
+            let resumed = ticket(&mut s, &shared, second + Duration::from_millis(2), Some(OUTPUT));
+            let write = if first_lux == 0.0 {
+                resumed.expect("two agreeing post-recovery observations")
+            } else {
+                assert!(resumed.is_none(), "disagreeing observations cannot renew write authority");
+                let third = second + Duration::from_secs(2);
+                renew(&mut s, second, third);
+                sample(&mut s, third, SOURCE, 0.0, &panel);
+                ticket(&mut s, &shared, third + Duration::from_millis(2), Some(OUTPUT))
+                    .expect("next agreeing observation restores authority")
+            };
+            assert_eq!((write.panel.raw, write.percent, write.desired), (50, 12, 12));
         }
     }
 

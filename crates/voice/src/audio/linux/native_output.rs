@@ -295,17 +295,20 @@ impl Timeline {
         let Some(frontier) = accepted.checked_sub(pending) else {
             return Ok(None);
         };
-        if self.presented.is_none() && frontier > latest.first {
-            // Advancing graph ticks alone cannot anchor the first frontier on
-            // startup or after a clock loss. Only the portion past this
-            // submission's start needs to fit in time since it was queued.
+        if frontier > latest.first {
+            // Graph time before the newest submission cannot account for
+            // frames inside that submission, even on an established clock.
             let played_ns = c.observed_ns.checked_sub(unaccounted_ns).ok_or(())?;
             let since_submit = played_ns.checked_sub(latest.ns).ok_or(())?;
             if ns_for_frames(frontier - latest.first).ok_or(())?
                 > since_submit.saturating_add(2_000_000)
             {
-                // Do not anchor the timeline to this snapshot or invalidate
-                // the new media's ticket. A fresh pair may still prove it.
+                if self.presented.is_some() {
+                    // This live clock contradicted its submission boundary.
+                    // Drop the suspect overlap through the usual loss path.
+                    return Err(());
+                }
+                // No anchor yet: a fresh pair may still prove this media.
                 self.prior = None;
                 return Ok(None);
             }
@@ -2955,5 +2958,77 @@ mod tests {
         assert!(out[..FRAME].iter().all(|&sample| sample == 0.0));
         assert!(out[FRAME..].iter().all(|&sample| sample == -0.25));
         assert!(q.try_copy(fresh_scope, at(base, 53), &mut out).is_none());
+    }
+
+    #[test]
+    fn m46d_late_quantum_cannot_claim_new_frames_from_an_earlier_graph_interval() {
+        use super::super::{Pull, Signal};
+
+        let base = PcmTime::now();
+        let signal = Signal::default();
+        let q = PresentedQueue::new();
+        let s = scope(14);
+        signal.arm_pcm_watch(base);
+        assert!(signal.verify() && q.attach_once() && q.arm_scope(s));
+        let mut player = Playout::new(0);
+        let mut out = [f32::NAN; PLAYED_WINDOW];
+        let submit = |p: &mut Playout, ms: u64, n: usize, level: f32| {
+            let when = at(base, ms);
+            let mut pcm = vec![0i16; 2 * n];
+            let mut pull: Pull = Box::new(move |o| o.fill(level));
+            let mut chunk = p.staged.fill_checked(&mut pull, &signal, &q, 0, true, &mut pcm, || when);
+            p.prepare_submit(&signal, &q, when, &mut chunk, &mut pcm);
+            assert!(chunk.media_ok && chunk.contiguous);
+            assert!(p.complete_submit(&signal, &q, &chunk, &pcm, n, NS + ms * 1_000_000, when).unwrap());
+        };
+        let graph = |p: &mut Playout, ms, queued| {
+            let when = at(base, ms);
+            let mut c = report(ms);
+            c.queued = queued;
+            c.buffered = 0;
+            c.delay = 0;
+            p.observe_clock(Some((c, when, when)), &q);
+        };
+
+        // First, establish and consume a real window on this live stream.
+        submit(&mut player, 0, 1_344, 0.25);
+        let first_queue = 1_344 - PLAYED_WINDOW as u64;
+        graph(&mut player, 16, first_queue);
+        graph(&mut player, 24, first_queue);
+        let first = q.try_copy(s, at(base, 24), &mut out).unwrap();
+        assert_eq!(out, [0.25; PLAYED_WINDOW]);
+
+        // The graph advanced 20 ms (exactly one codec frame), but most of
+        // that interval occurred BEFORE the next quantum was submitted.
+        submit(&mut player, 43, 1_536, -0.5);
+        let second_queue = 2_880 - (PLAYED_WINDOW + FRAME) as u64;
+        graph(&mut player, 44, second_queue);
+        assert_eq!(player.accepted, 2_880);
+        assert!(q.try_copy(s, at(base, 44), &mut out).is_none(),
+            "a late quantum yielded a presentation receipt for frames it could not have played");
+        assert!(!q.receipt_current(s, first.sequence));
+
+        // A fresh scope and coherent pair recover without opening a stream.
+        // The repeated graph callback cannot reissue the same presentation.
+        assert!(q.arm_scope(s));
+        submit(&mut player, 48, 2 * FRAME, 0.0);
+        let pending = (2 * FRAME - PLAYED_WINDOW) as u64;
+        graph(&mut player, 52, pending);
+        assert!(q.try_copy(s, at(base, 52), &mut out).is_none());
+        graph(&mut player, 76, pending);
+        let fresh = q.try_copy(s, at(base, 76), &mut out).unwrap();
+        assert!(fresh.sequence > first.sequence);
+        assert_eq!(out, [0.0; PLAYED_WINDOW]);
+        graph(&mut player, 76, pending);
+        assert!(q.try_copy(s, at(base, 76), &mut out).is_none());
+
+        // Do not require old buffered frames to fit in the new quantum's
+        // lifetime: only the final 95 samples came from this late submit.
+        submit(&mut player, 94, 288, -0.25);
+        graph(&mut player, 96, 193);
+        let next = q.try_copy(s, at(base, 96), &mut out).unwrap();
+        assert_eq!(next.sequence, fresh.sequence + 1);
+        assert!(out[..FRAME].iter().all(|&v| v == 0.0));
+        assert!(out[FRAME..].iter().all(|&v| v == -0.25));
     }
 }
