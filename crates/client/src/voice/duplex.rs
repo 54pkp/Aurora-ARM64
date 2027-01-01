@@ -14,6 +14,11 @@ struct Origin {
     output: Option<OutputOrigin>,
 }
 
+enum Sample {
+    Unchanged,
+    Observed(Option<OutputOrigin>, DuplexReadback),
+}
+
 #[derive(Default)]
 pub(super) struct Tracker {
     origin: Option<Origin>,
@@ -27,6 +32,29 @@ impl Tracker {
     fn should_observe(&self, now: tokio::time::Instant, force: bool) -> bool {
         force || self.due().is_none_or(|due| now >= due)
     }
+    fn sample(
+        &self,
+        now: tokio::time::Instant,
+        force: bool,
+        input: &InputCaptureProof,
+        output: impl Fn() -> Option<OutputOrigin>,
+        read: impl FnOnce() -> Option<DuplexReadback>,
+    ) -> Option<Sample> {
+        let before = output();
+        // An output wake can skip intermediate routes: A -> B -> A looks
+        // unchanged by name (and even by native route identity). Poll DSP
+        // on the existing cadence only while the exact activation is stable.
+        if !self.should_observe(now, force)
+            && self.origin.as_ref().is_none_or(|origin| {
+                &origin.input == input && origin.output == before
+            })
+        {
+            return Some(Sample::Unchanged);
+        }
+        let read = read()?;
+        (output() == before).then_some(Sample::Observed(before, read))
+    }
+
     pub(super) fn retire(&mut self) {
         self.origin = None;
         self.scope = None;
@@ -157,23 +185,26 @@ impl Runner {
         let Some(proof) = self.capture_proof.clone() else { return self.retire_duplex(machine); };
         let Some(call) = machine.call_scope() else { return self.retire_duplex(machine); };
         let now = tokio::time::Instant::now();
-        if !self.duplex.should_observe(now, force) { return false; }
+        // With no published origin, preserve the bounded retry after a failed sample.
+        if self.duplex.origin.is_none() && !self.duplex.should_observe(now, force) { return false; }
         // Conservative lower bound: record both clocks BEFORE any lock or
         // engine sample; a delayed acceptance may not renew old evidence.
         let sampled_at = std::time::Instant::now();
         let sampled_wall = std::time::SystemTime::now();
         let sample = self.with_duplex_engine(machine, call, &proof, |engine| {
-            let before = output_origin(engine);
-            let read = engine.duplex_readback(&proof)?;
-            let after = output_origin(engine);
-            (before == after).then_some((before, read))
+            self.duplex.sample(now, force, &proof, || output_origin(engine),
+                || engine.duplex_readback(&proof))
         }).flatten();
-        let Some((output, read)) = sample else {
-            let changed = self.retire_duplex(machine);
-            // A surviving exact capture may still have a temporary output
-            // transition. Retry only the in-memory observation, not an edit.
-            self.duplex.due = Some(now + POLL);
-            return changed;
+        let (output, read) = match sample {
+            Some(Sample::Unchanged) => return false,
+            Some(Sample::Observed(output, read)) => (output, read),
+            None => {
+                let changed = self.retire_duplex(machine);
+                // A surviving exact capture may still have a temporary output
+                // transition. Retry only the in-memory observation, not an edit.
+                self.duplex.due = Some(now + POLL);
+                return changed;
+            }
         };
         let accepted_at = std::time::Instant::now();
         let accepted_wall = std::time::SystemTime::now();
@@ -351,6 +382,75 @@ mod tests {
             previous = fresh.scope;
             early += POLL + Duration::from_millis(1);
         }
+    }
+
+    #[test]
+    fn m43t_duplex_picker_coalesced_return_retires_echo_before_poll() {
+        let call = fixture_call();
+        let initial_a = fixture_origin(call);
+        let now = tokio::time::Instant::now();
+        let early = now + Duration::from_millis(1);
+        let mono = std::time::Instant::now();
+        let wall = std::time::SystemTime::now();
+        let read = DuplexReadback {
+            selected: DuplexConfig { noise_suppression: true, echo_cancellation: true },
+            noise_applied: true,
+            echo_applied: true,
+        };
+        let mut tracker = Tracker::default();
+        let first = tracker.observe_readback(call, initial_a.clone(), read, now,
+            mono, wall, mono, wall).unwrap();
+        assert!(first.echo_applied);
+        assert!(matches!(tracker.sample(early, false, &initial_a.input,
+            || initial_a.output, || panic!("a pending B must not disturb the live A")),
+            Some(Sample::Unchanged)));
+
+        // Neither the B activation nor its retirement reached the actor
+        // before A was selected again. The native A route is unchanged.
+        let returned_a = Some((Some(43), 12, 13, 3));
+        let Some(Sample::Observed(output, read)) =
+            tracker.sample(early, false, &initial_a.input, || returned_a, || Some(read))
+            else { panic!("the new activation must be sampled before the regular poll"); };
+        assert_eq!(output, returned_a);
+        let rotated = tracker.observe_readback(call, Origin { output, ..initial_a.clone() }, read,
+            early, mono, wall, mono, wall).unwrap();
+        assert_ne!(rotated.scope, first.scope);
+        assert_eq!(rotated.scope.capture, first.scope.capture);
+        assert!(rotated.noise_applied && rotated.echo_selected);
+        assert!(!rotated.echo_applied, "the first publication must not carry A's previous echo receipt");
+
+        // A same-name replacement can also keep the request and native serial.
+        let replacement_a = Some((Some(43), 12, 14, 4));
+        let output_at_gate = std::cell::Cell::new(returned_a);
+        assert!(tracker.sample(early, true, &initial_a.input, || output_at_gate.get(), || {
+            output_at_gate.set(replacement_a);
+            Some(read)
+        }).is_none(), "a read spanning two activations belongs to neither");
+        // A later recovery can reuse both the request and the whole native
+        // route; the engine activation generation is still new.
+        let recovered_a = Some((Some(43), 12, 14, 5));
+        let mut previous = rotated.scope;
+        for wanted in [replacement_a, recovered_a] {
+            let Some(Sample::Observed(output, read)) =
+                tracker.sample(early, false, &initial_a.input, || wanted, || Some(read))
+                else { panic!("same-name replacement or exact-route recovery must bypass the poll"); };
+            assert_eq!(output, wanted);
+            let changed = tracker.observe_readback(call, Origin { output, ..initial_a.clone() }, read,
+                early, mono, wall, mono, wall).unwrap();
+            assert_ne!(changed.scope, previous);
+            assert!(changed.echo_selected && !changed.echo_applied);
+            previous = changed.scope;
+        }
+
+        let due = early + POLL;
+        let Some(Sample::Observed(output, read)) =
+            tracker.sample(due, false, &initial_a.input, || recovered_a, || Some(read))
+            else { panic!("regular poll must still observe the current output"); };
+        assert_eq!(output, recovered_a);
+        let fresh = tracker.observe_readback(call, Origin { output, ..initial_a }, read,
+            due, mono, wall, mono, wall).unwrap();
+        assert_eq!(fresh.scope, previous);
+        assert!(fresh.echo_applied, "fresh evidence on the exact replacement may report applied");
     }
 
     #[test]
