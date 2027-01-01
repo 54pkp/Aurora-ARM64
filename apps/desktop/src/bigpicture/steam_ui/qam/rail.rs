@@ -233,6 +233,73 @@ pub(crate) fn complete_rail_slot(rect:Rect, clip:Rect, paint_clip:Rect)->bool {
         &&clip.contains_rect(rect)&&paint_clip.contains_rect(rect)
 }
 
+/// One uninterrupted projected primary contact inside a single whole painted
+/// band. Egui's click slop and the terminal up alone don't reveal a brief
+/// excursion into another band (notably Help/Decky on a compact rail).
+#[derive(Clone, Copy)]
+struct RailContact {
+    frame: u64,
+    rect: Option<Rect>,
+    ppp: u32,
+    armed: bool,
+    released: bool,
+}
+
+impl RailContact {
+    fn observe(
+        prior: Option<Self>,
+        frame: u64,
+        rect: Option<Rect>,
+        ppp: u32,
+        events: &[egui::Event],
+    ) -> Self {
+        let mut next = Self { frame, rect, ppp, armed: false, released: false };
+        let Some(rect) = rect else { return next; };
+        let Some(old) = prior.filter(|old| old.rect == Some(rect) && old.ppp == ppp) else {
+            return next;
+        };
+        if old.frame == frame { return old; }
+        if old.frame.checked_add(1) != Some(frame) { return next; }
+
+        // The seam belongs to the band below. The upper band's physical up
+        // must not get selected merely because Rect::contains is inclusive.
+        let inside = |p: egui::Pos2| rect.contains(p) && p.y < rect.bottom();
+        next.armed = old.armed;
+        for event in events {
+            match *event {
+                egui::Event::PointerMoved(pos) if !inside(pos) => next.armed = false,
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: true, ..
+                } => {
+                    next.armed = inside(pos);
+                    next.released = false;
+                }
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: false, ..
+                } => {
+                    next.released = next.armed && inside(pos);
+                    next.armed = false;
+                }
+                // Existing Focus projection handles Cancel, contact
+                // identity and native End/Gone+up ordering.
+                _ => {}
+            }
+        }
+        next
+    }
+}
+
+fn witness_rail_contact(ui: &Ui, id: Id, rect: Option<Rect>) -> Option<Rect> {
+    let ctx = ui.ctx();
+    let key = id.with(("qam-rail-primary", ctx.viewport_id()));
+    let frame = ctx.cumulative_frame_nr();
+    let ppp = ctx.pixels_per_point().to_bits();
+    let old = ctx.data(|d| d.get_temp::<RailContact>(key));
+    let next = ui.input(|i| RailContact::observe(old, frame, rect, ppp, &i.raw.events));
+    ctx.data_mut(|d| d.insert_temp(key, next));
+    next.rect.filter(|_| next.released)
+}
+
 pub(crate) fn register_rail_slot(ui:&Ui,focus:&mut Focus,id:Id,rect:Rect,clip:Rect,paint_clip:Rect,active:bool)
     -> (super::super::super::focus::Hit,bool)
 {
@@ -244,6 +311,7 @@ pub(crate) fn register_rail_slot(ui:&Ui,focus:&mut Focus,id:Id,rect:Rect,clip:Re
     // A short up outside the slot may still be assigned to its original
     // egui down ID. Require the physical up inside the same painted band;
     // retain the logical/controller path for a fully visible rail slot.
+    focus.witness_next_pointer_click(id, witness_rail_contact(ui, id, complete.then_some(rect)));
     let hit = focus.item_with_terminal_up(
         ui, id, rect, if complete { clip.intersect(paint_clip) } else { Rect::NOTHING }, Place::Bar,
     );
@@ -753,6 +821,42 @@ mod tests {
 
 
     #[test]
+    fn w53_m43c_rail_contact_never_rearms_after_crossing_or_reflow() {
+        use egui::{Event, Modifiers, PointerButton};
+        let a = Rect::from_min_size(pos2(4.0, 7.0), vec2(28.0, 22.0));
+        let down = pos2(a.center().x, a.bottom() - 0.5);
+        let seam = pos2(down.x, a.bottom());
+        let other = pos2(down.x, a.bottom() + 0.5);
+        let edge = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        for ppp in [1.0_f32, 1.42, 1.5] {
+            let ppp = ppp.to_bits();
+            let first = RailContact::observe(None, 7, Some(a), ppp, &[]);
+            let armed = RailContact::observe(Some(first), 8, Some(a), ppp, &[edge(down, true)]);
+            assert!(armed.armed);
+            let across = RailContact::observe(Some(armed), 9, Some(a), ppp,
+                &[Event::PointerMoved(other), Event::PointerMoved(down)]);
+            assert!(!across.armed);
+            for (last, frame, face, dpr, up) in [
+                (across, 10, Some(a), ppp, down),
+                (armed, 9, Some(a), ppp, seam),
+                (armed, 9, Some(a.translate(vec2(0.0, -0.25))), ppp, down),
+                (armed, 9, Some(a), ppp ^ 1, down),
+                (armed, 9, None, ppp, down),
+                (armed, 10, Some(a), ppp, down),
+            ] {
+                assert!(!RailContact::observe(Some(last), frame, face, dpr, &[edge(up, false)]).released);
+            }
+            let released = RailContact::observe(Some(armed), 9, Some(a), ppp,
+                &[Event::PointerMoved(pos2(down.x, down.y - 0.25)), edge(down, false)]);
+            assert!(released.released && !released.armed);
+            let fresh = RailContact::observe(Some(across), 10, Some(a), ppp, &[edge(down, true)]);
+            assert!(RailContact::observe(Some(fresh), 11, Some(a), ppp, &[edge(down, false)]).released);
+        }
+    }
+
+    #[test]
     fn w53_qam_rail_terminal_up_tracks_painted_bands_after_native_reopen() {
         use super::super::panel_paint::{DEFAULT_RAIL_TABS_7, QamPalette, paint_qam_rail_tab};
 
@@ -854,6 +958,21 @@ mod tests {
         let rejected = frame(short_frame, 2, true, decky, None, false,
             vec![edge(outside, false), egui::Event::PointerMoved(inside)]);
         assert!(rejected.1.is_empty(), "release below Decky must not select it even if the pointer returns");
+
+        // A sub-click-slop move can cross the real Help/Decky seam and
+        // return before its physical up. Suppress it without suppressing a
+        // fresh tap into either complete band or a later controller confirm.
+        let help_rect = short_slots[5].rect;
+        let just_inside = pos2(help_rect.center().x, help_rect.bottom() - 0.6);
+        let neighboring = pos2(just_inside.x, short_tail.top() + 0.6);
+        frame(short_frame, 2, true, help, None, false, down(just_inside));
+        assert!(frame(short_frame, 2, true, help, None, false, vec![
+            egui::Event::PointerMoved(neighboring), egui::Event::PointerMoved(just_inside),
+            edge(just_inside, false),
+        ]).1.is_empty(), "contact crossing from Help into Decky cannot re-arm Help");
+        frame(short_frame, 2, true, help, None, false, down(just_inside));
+        assert_eq!(frame(short_frame, 2, true, help, None, false,
+            vec![edge(just_inside, false)]).1, [help]);
 
         let mut selected = notifications;
         for (i, tab) in [decky, help, performance, notifications].into_iter().enumerate() {
