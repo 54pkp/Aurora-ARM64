@@ -1261,6 +1261,14 @@ mod tests {
                     assert_eq!(h.sample(), second, "number selects the actual second candidate");
                     eprintln!("[preview-locale] actual-pinyin-number:verified");
 
+                    // The second choice for "nihao" consumes just "ni". Finish
+                    // the retained "hao" through its own first candidate before
+                    // exercising the short last page of a fresh "shi" spelling.
+                    let remaining = h.keys().keyboard.as_ref().unwrap().visible_candidates();
+                    assert_eq!(remaining.first().copied(), Some("好"));
+                    h.tap(Char('1'));
+                    assert_eq!(h.sample(), "你好");
+                    assert!(h.keys().keyboard.as_ref().unwrap().visible_candidates().is_empty());
                     for ch in "shi".chars() { h.tap(Char(ch)); }
                     // Bound the fixture even if a regression leaves a dead Next cap visible.
                     for _ in 0..128 {
@@ -1270,7 +1278,7 @@ mod tests {
                     assert!(!h.paint().hits.iter().any(|hit| hit.operation() == Next));
                     let tail = h.keys().keyboard.as_ref().unwrap().visible_candidates();
                     assert!(!tail.is_empty() && tail.len() < 5);
-                    let expected = format!("{second}{}5", tail[0]);
+                    let expected = format!("你好{}5", tail[0]);
                     h.confirm(Char('5'));
                     assert_eq!(h.sample(), expected);
                     // This spelling has two separate dictionary commits (你好 + 游戏).
