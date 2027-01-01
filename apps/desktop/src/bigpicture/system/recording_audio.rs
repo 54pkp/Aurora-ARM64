@@ -4101,6 +4101,91 @@ mod tests {
     }
 
     #[test]
+    fn w53_m43v_fragmented_silence_then_idle_gap_keeps_pcm_episodes_separate() {
+        let epoch = 7;
+        let origin = 9_000_000_000;
+        let block_ns = 20_000_000;
+        for layout in [InputLayout::Stereo, InputLayout::Mono] {
+            let fence = PcmSourceFence::default();
+            let mut clock = SampleClock::after_drain(epoch, origin).unwrap();
+            let mut chunks = PcmChunks::for_layout(layout);
+            let silence = vec![0; layout.chunk_bytes()];
+            let mut end = origin;
+            for block in 0..12 {
+                // Positive byte counts, not amplitudes, distinguish complete
+                // silent frames from the empty observation between fragments.
+                let cut = if block % 2 == 0 { 7 } else { 31 };
+                let mut prefix = &silence[..cut];
+                let mut suffix = &silence[cut..];
+                assert!(matches!(clock.observe_read(epoch, end + 1, ||
+                    chunks.read_from(&mut prefix)).unwrap(), PcmRead::Partial));
+                let PcmRead::Empty(buffered) = clock.observe_read(epoch, end + 2,
+                    || chunks.read_from(&mut PipeSignal(io::ErrorKind::WouldBlock)))
+                    .unwrap() else { panic!("zero-valued short read remains buffered") };
+                assert_eq!(buffered / FRAME_BYTES, cut / layout.frame_bytes());
+                let PcmRead::Packet(mut pcm) = clock.observe_read(epoch, end + block_ns,
+                    || chunks.read_from(&mut suffix)).unwrap()
+                    else { panic!("complete silent block is real audio") };
+                let silent = fence.observe_generation(Some(0), || {
+                    clock.finish_live_read(epoch, 0, end + block_ns, None, &mut pcm)
+                }).unwrap();
+                assert_eq!((silent.epoch, silent.source_generation, silent.pts_ns),
+                    (epoch, 0, end));
+                assert_eq!(silent.pcm, vec![0; CHUNK_BYTES]);
+                end = silent.end_ns().unwrap();
+            }
+            assert_eq!(end, origin + 12 * block_ns);
+
+            // An odd, nonzero old prefix makes any unintended reuse observable.
+            // A one-nanosecond gap beyond the completed-frame boundary must not
+            // be mistaken for either silent audio or another admitted block.
+            let mut stale = &[0x72; 7][..];
+            assert!(matches!(clock.observe_read(epoch, end + 1,
+                || chunks.read_from(&mut stale)).unwrap(), PcmRead::Partial));
+            let cutoff = end + pcm_frames_ns(7 / layout.frame_bytes()).unwrap()
+                + MAX_CLOCK_DRIFT_NS;
+            assert!(matches!(clock.observe_read(epoch, cutoff,
+                || chunks.read_from(&mut PipeSignal(io::ErrorKind::WouldBlock))).unwrap(),
+                PcmRead::Empty(_)));
+            let gap = cutoff + 1;
+            assert!(matches!(clock.observe_read(epoch, gap,
+                || chunks.read_from(&mut PipeSignal(io::ErrorKind::WouldBlock))),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut));
+            assert_eq!(clock.next_pts_ns, end);
+            assert!(clock.observe_read(epoch, gap + 1,
+                || panic!("retired clock must not accept a late burst")).is_err());
+
+            // Supply the explicit same-source pause and fresh monitor proof that
+            // the backend must obtain; an idle pipe alone cannot seed a clock.
+            fence.pause(gap, false, Some(0), || { chunks.clear(); true }).unwrap();
+            assert!(fence.monitor_active_plan(gap + 1, gap + 1).is_err());
+            fence.pause(gap + 2, true, None, || true).unwrap();
+            let action = fence.monitor_active_plan(gap + 3, gap + 3).unwrap();
+            let anchor = gap + 30_000_000;
+            fence.commit_monitor_active(action, Some(anchor), || Ok(())).unwrap();
+            let proof = fence.proved_rejoin_block(0, anchor, || true).unwrap();
+            assert_eq!(fence.active_stamp().unwrap(), Some((1, anchor)));
+            assert!(fence.submit_generation::<()>(0, true,
+                || panic!("discarded episode cannot reenter the writer")).is_err());
+
+            let mut fresh_clock = SampleClock::after_drain(epoch, anchor).unwrap();
+            let input = vec![0x19; layout.chunk_bytes()];
+            let mut incoming = input.as_slice();
+            let PcmRead::Packet(mut pcm) = fresh_clock.observe_read(epoch, anchor + block_ns,
+                || chunks.read_from(&mut incoming)).unwrap()
+                else { panic!("no previous prefix may remain after the pause") };
+            let fresh = fence.observe_generation(Some(1), || {
+                fresh_clock.finish_live_read(epoch, 1, anchor + block_ns, Some(proof), &mut pcm)
+            }).unwrap();
+            assert_eq!((fresh.epoch, fresh.source_generation, fresh.pts_ns, fresh.end_ns()),
+                (epoch, 1, anchor, Some(anchor + block_ns)));
+            assert!(incoming.is_empty(), "fresh bytes must not be displaced by the old prefix");
+            assert_eq!(fresh.pcm, vec![0x19; CHUNK_BYTES]);
+            fence.submit_generation(1, false, || Ok(())).unwrap();
+        }
+    }
+
+    #[test]
     fn m24k_pcm_readback_distinguishes_pause_short_tail_and_terminal_loss() {
         let fence = PcmSourceFence::default();
         let origin = 5_000_000_000;
