@@ -818,6 +818,118 @@ mod tests{
         (visit, state, scope, candidates)
     }
 
+
+    #[test]
+    fn m42m_lobby_same_name_replacement_and_room_switch_reject_old_return() {
+        use crate::test_textures::FrameTextures;
+        use super::super::{DrawerRows, Focus, Place, Theme};
+
+        let (visit, mut state, original, candidates) = invite_picker_fixture();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(cmd_tx);
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let theme = Theme::daylight();
+        let open = activity::lobby_action_id(Action::Open);
+        let online = activity::lobby_action_id(Action::Online);
+        let old = activity::lobby_action_id(Action::Choose(20));
+        let new = activity::lobby_action_id(Action::Choose(21));
+        let back = activity::lobby_action_id(Action::Back);
+        let friends = super::super::qa_id("friends-page");
+        let submitted = status_label(LobbyInviteStatus::TransportSubmitted);
+        let mut focus = Focus::default();
+        let mut time = 1.0;
+        let mut step = |picker: &mut Picker, focus: &mut Focus, state: &State,
+                        scope: Scope, choices: &[Candidate], pressed: bool, admit: bool| {
+            time += 0.02;
+            let mut observed = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), focused: true,
+                    ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, pressed);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus, clip: screen, span: screen.x_range(),
+                        y: 30.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+                    };
+                    let (owns, nav) = picker.show(&mut rows, state, &client, visit, Some(scope),
+                        choices, "FixtureGame", 0.0, admit, admit && !pressed);
+                    observed = Some((owns, nav.map(|n| n.focus),
+                        rows.focus.exists(old), rows.focus.exists(new)));
+                });
+            textures.finish(&mut out);
+            let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            (observed.unwrap(), texts)
+        };
+
+        // The old result can return to its exact candidate only while that
+        // candidate exists. An identical label on id 21 is not the old row.
+        let replacement = vec![Candidate {
+            id: 21, name: candidates[0].name.clone(), presence: candidates[0].presence.clone(),
+            online: true, favorite: true,
+        }];
+        let mut picker = Picker {
+            scope: Some(original), stage: Stage::Result(20, LobbyInviteStatus::Expired),
+            list_scroll: 90.0, ..Default::default()
+        };
+        let original_back = picker.back().unwrap();
+        assert_eq!((original_back.focus, original_back.scroll), (old, 90.0));
+        focus.current = Some(old);
+        let ((owns, nav, has_old, has_new), _) =
+            step(&mut picker, &mut focus, &state, original, &replacement, true, false);
+        assert!(owns && !has_old && has_new);
+        assert_eq!(nav, Some(online), "Back falls to the real filter, never to a same-name replacement");
+        assert!(matches!(picker.stage, Stage::Choose));
+
+        // A genuine already-handed-off test receipt remains attached to the
+        // old room even when Back leaves its progress view before delivery.
+        let (pending, actor) = test_support::TestPending::pair(original, 20);
+        assert!(actor.handoff());
+        picker.stage = Stage::Submitting(20, PendingInvite::Test(pending));
+        assert_eq!(picker.back().unwrap().focus, online);
+        focus.current = Some(online);
+        state.game_lobby = Some(56);
+        let switched = Scope { lobby: 56, ..original };
+        actor.finish(LobbyInviteResult::Finished(LobbyInviteStatus::TransportSubmitted));
+        let ((_, nav, _, _), texts) =
+            step(&mut picker, &mut focus, &state, switched, &replacement, true, false);
+        assert_eq!(nav, Some(friends));
+        assert!(!picker.is_open() && picker.returned_submission.is_none());
+        assert!(!texts.iter().any(|s| s.contains(submitted)));
+
+        // Neither the held/blocked input nor the late old receipt can reopen
+        // the picker. A new neutral frame and distinct input work normally.
+        focus.current = Some(open);
+        let ((owns, nav, _, _), texts) =
+            step(&mut picker, &mut focus, &state, switched, &replacement, true, false);
+        assert!(!owns && nav.is_none());
+        assert!(!texts.iter().any(|s| s.contains(submitted)));
+        let _ = step(&mut picker, &mut focus, &state, switched, &replacement, false, true);
+        let ((owns, nav, _, _), _) =
+            step(&mut picker, &mut focus, &state, switched, &replacement, true, true);
+        assert!(owns && matches!(picker.stage, Stage::Choose));
+        assert_eq!(nav, Some(online));
+
+        picker.prepare_rejection = Some(test_support::PrepareRejection::new(21));
+        focus.current = Some(online);
+        let _ = step(&mut picker, &mut focus, &state, switched, &replacement, false, true);
+        focus.current = Some(new);
+        let _ = step(&mut picker, &mut focus, &state, switched, &replacement, false, true);
+        let ((_, nav, has_old, has_new), texts) =
+            step(&mut picker, &mut focus, &state, switched, &replacement, true, true);
+        assert!(!has_old && has_new);
+        assert_eq!(nav, Some(back));
+        assert!(matches!(picker.stage, Stage::Result(21, LobbyInviteStatus::QueueRejected)));
+        assert!(!texts.iter().any(|s| s.contains(submitted)));
+        assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(), 1);
+        assert!(cmd_rx.try_recv().is_err(), "the fixture sent no actor command");
+    }
+
     #[test]
     fn w53_lobby_invite_prepare_rejections_are_distinct_and_scope_bound() {
         let (_, mut state, scope, candidates) = invite_picker_fixture();
