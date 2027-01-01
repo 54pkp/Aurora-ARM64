@@ -1042,6 +1042,180 @@ mod tests {
             assert_eq!(picker.take_read_focus(app), Some(picker.row_id("wine-version-refresh")));
             assert!(picker.take_read_focus(app).is_none());
         }
+        assert_m42n_relabel_and_shortcut_refresh(wine_version_snapshot(app).unwrap(), app);
+    }
+
+    // Exercise the live picker lifecycle with fixture read receipts; archive
+    // inspection is covered by the backend, not simulated as a live install.
+    fn assert_m42n_relabel_and_shortcut_refresh(mut shown: WineVersionSnapshot, app: u32) {
+        let target = Target {
+            owner: 17,
+            login_epoch: 3,
+            playing_revision: 5,
+            playback: Playback::Steam(app),
+            app,
+            title: "Synthetic title".into(),
+        };
+        shown.host = Some("fixture-carrier-id".into());
+        shown.available = vec!["12.1".into()];
+        shown.current = Some("12.1".into());
+        let mut renamed = shown.clone();
+        renamed.available = vec!["12.2".into()];
+        let prefs = 8;
+        let now = Instant::now();
+        let mut picker = Picker {
+            target: Some(target.clone()),
+            open: true,
+            custom_wrapper: Some(false),
+            ..Default::default()
+        };
+        picker.publish_read(shown.clone(), now, prefs);
+        let old_version =
+            picker
+                .row_id("wine-version-select")
+                .with((app, shown.host.as_deref(), "12.1"));
+        let observe = |picker: &mut Picker, snapshot, at| {
+            let (tx, rx) = mpsc::channel();
+            picker.pending = Some(PendingRead {
+                rx,
+                started: at,
+                preferences: prefs,
+                recheck: true,
+            });
+            tx.send(Ok(ReadReceipt {
+                snapshot,
+                checked_at: at,
+            }))
+            .unwrap();
+            assert_eq!(picker.poll_read(at, prefs), None);
+        };
+
+        // An equal witness must keep the existing selection,
+        // generation and focus rather than needlessly restarting the drawer.
+        let stable_at = now + RECHECK_AFTER;
+        observe(&mut picker, shown.clone(), stable_at);
+        assert_eq!(picker.snapshot.as_ref(), Some(&shown));
+        assert!(picker.take_read_focus(app).is_none());
+        assert_eq!(
+            picker
+                .row_id("wine-version-select")
+                .with((app, shown.host.as_deref(), "12.1")),
+            old_version,
+        );
+        assert_eq!(
+            verified_selection(
+                shown.current.as_deref(),
+                shown.host.as_deref(),
+                &shown.available,
+                picker.custom_wrapper
+            ),
+            Some("12.1"),
+        );
+
+        // Real poll/admit logic retires same-key relabels without treating
+        // the refreshed artifact as consent or silently migrating a saved pin.
+        let rename_at = stable_at + RECHECK_AFTER;
+        observe(&mut picker, renamed.clone(), rename_at);
+        assert!(picker.open && picker.read_failed && picker.snapshot.is_none());
+        assert_eq!(picker.unverified_saved.as_deref(), Some("12.1"));
+        assert_eq!(
+            format_version_status(None, picker.unverified_saved.as_deref()),
+            format!("{} (12.1)", t!("Unavailable")),
+        );
+        assert_ne!(
+            picker
+                .row_id("wine-version-select")
+                .with((app, shown.host.as_deref(), "12.1")),
+            old_version,
+        );
+        let refresh = picker.row_id("wine-version-refresh");
+        assert_eq!(picker.take_read_focus(app), Some(refresh));
+        assert!(picker.take_read_focus(app).is_none());
+
+        let (fresh_tx, fresh_rx) = mpsc::channel();
+        picker.refresh_with(Some(ReadFocus::Refresh), || {
+            PendingRead::foreground(fresh_rx, rename_at, prefs)
+        });
+        fresh_tx
+            .send(Ok(ReadReceipt {
+                snapshot: renamed.clone(),
+                checked_at: rename_at,
+            }))
+            .unwrap();
+        assert_eq!(picker.poll_read(rename_at, prefs), None);
+        let current = picker.snapshot.as_ref().unwrap();
+        let host = current.host.as_deref();
+        let saved = current.current.as_deref();
+        assert_eq!(saved, Some("12.1"));
+        assert_eq!(
+            verified_selection(saved, host, &current.available, picker.custom_wrapper),
+            None
+        );
+        assert!(!allowed(
+            host,
+            &current.available,
+            saved,
+            Some("12.1"),
+            picker.custom_wrapper
+        ));
+        assert!(allowed(
+            host,
+            &current.available,
+            saved,
+            Some("12.2"),
+            picker.custom_wrapper
+        ));
+
+        // A configured key, including an x86 carrier with no inspected
+        // ARM64 releases, is neither an ARM64 badge nor a selectable row.
+        let x86 = Some("fixture-x86-proton");
+        assert!(!verified_arm64_carrier(x86, &[]));
+        assert_eq!(
+            verified_selection(saved, x86, &[], picker.custom_wrapper),
+            None
+        );
+        assert!(!allowed(
+            x86,
+            &[],
+            saved,
+            Some("12.2"),
+            picker.custom_wrapper
+        ));
+
+        assert_eq!(
+            picker.take_read_focus(app),
+            Some(picker.row_id("wine-version-refresh"))
+        );
+
+        // Even a shortcut using this Steam app's profile cannot inherit its
+        // picker or redirect an already outstanding read to a new owner.
+        let (late_tx, late_rx) = mpsc::channel();
+        picker.refresh_with(Some(ReadFocus::Refresh), || {
+            PendingRead::foreground(late_rx, rename_at, prefs)
+        });
+        let shortcut = Playback::Shortcut {
+            serial: 11,
+            profile: Some(app),
+        };
+        assert_eq!(game_id(shortcut, Some(app)), None);
+        let shortcut_target = game_id(shortcut, Some(app)).map(|_| target.clone());
+        assert_eq!(picker.reconcile_target(shortcut_target), (true, true));
+        assert!(
+            late_tx
+                .send(Ok(ReadReceipt {
+                    snapshot: renamed,
+                    checked_at: rename_at
+                }))
+                .is_err()
+        );
+        assert!(picker.target.is_none() && picker.snapshot.is_none() && !picker.open);
+        assert!(picker.unverified_saved.is_none() && picker.take_read_focus(app).is_none());
+        assert!(picker.owns_input(None));
+        assert_eq!(picker.input(Press::A, Some(old_version)), Some(true));
+        assert_eq!(picker.reconcile_target(None), (false, true));
+        assert_eq!(picker.input(Press::A, Some(old_version)), None);
+        assert_eq!(picker.reconcile_target(Some(target)), (false, false));
+        assert!(picker.snapshot.is_none() && !picker.open);
     }
 
     #[test]
