@@ -10749,17 +10749,20 @@ fn actual_ready_apps(bp:&BigPicture,ui:&Ui,f:&mut Frame,folders:&FolderCheck)->s
         let stamp=library_ready_projection::Stamp {
             owner,login,local_rev,apps_rev:f.app.apps_rev,games:games.len(),rows:rows.len(),
         };
-        // These indexes describe raw local/PICS data only. Owner/login and
-        // inventory/catalog revisions invalidate them even for same-size updates.
+        // Raw copy identity and PICS kinds publish on separate revisions.
         // Folder, family, worker and launch authorization stay live below.
-        let key=Id::unique(("bp-ready-raw-index",ui.ctx().viewport_id()));
-        let cached=ui.ctx().data(|d|d.get_temp::<library_ready_projection::Cached>(key));
-        let index=cached.and_then(|c|c.into_matching_index(stamp)).unwrap_or_else(||{
-            let index=std::sync::Arc::new(library_ready_projection::Index::new(games,all_copies,rows,|id|
-                f.app.state.apps.as_ref().and_then(|apps|apps.get(&id)).is_some_and(|app|local::is_music_kind(&app.kind))));
-            ui.ctx().data_mut(|d|d.insert_temp(key,library_ready_projection::Cached::new(stamp,index.clone())));
-            index
-        });
+        let key = Id::unique(("bp-ready-raw-index", ui.ctx().viewport_id()));
+        let cached = ui.ctx().data(|d| d.get_temp::<library_ready_projection::Cached>(key));
+        let (cache, changed) = library_ready_projection::Cached::resolve(
+            cached, stamp, games, all_copies, rows, |id| {
+                f.app.state.apps.as_ref().and_then(|apps| apps.get(&id))
+                    .is_some_and(|app| local::is_music_kind(&app.kind))
+            },
+        );
+        let index = cache.index();
+        if changed {
+            ui.ctx().data_mut(|d| d.insert_temp(key, cache));
+        }
         let mut candidates=Vec::new();
         let mut seen=std::collections::BTreeSet::new();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

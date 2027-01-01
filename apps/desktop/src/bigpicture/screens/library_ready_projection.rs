@@ -2,7 +2,7 @@
 //! verdict. Row indices preserve the original game's first AppID match and
 //! the exact selected copy in the folder worker's own index space.
 use model::{AppId,InstalledGame};
-use std::collections::{HashMap,HashSet};
+use std::{collections::{HashMap,HashSet}, sync::Arc};
 
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(super) struct Stamp {
@@ -20,26 +20,53 @@ pub(super) struct Cached {
 }
 
 impl Cached {
+    pub(super) fn resolve(
+        cached: Option<Self>,
+        stamp: Stamp,
+        games: &[InstalledGame],
+        all_copies: &[InstalledGame],
+        rows: &[InstalledGame],
+        pics_music: impl FnMut(AppId) -> bool,
+    ) -> (Self, bool) {
+        if let Some(cached) = cached {
+            if cached.stamp == stamp {
+                return (cached, false);
+            }
+            // A catalog publication cannot change the raw local copy keys.
+            if cached.stamp == (Stamp { apps_rev: cached.stamp.apps_rev, ..stamp }) {
+                let next = Index::with_catalog(cached.index.raw.clone(), pics_music);
+                return (Self::new(stamp, Arc::new(next)), true);
+            }
+        }
+        (Self::new(stamp, Arc::new(Index::new(games, all_copies, rows, pics_music))), true)
+    }
+
+    pub(super) fn index(&self) -> Arc<Index> {
+        self.index.clone()
+    }
+
     pub(super) fn new(stamp: Stamp, index: std::sync::Arc<Index>) -> Self {
         Self { stamp, index }
     }
 
+    #[cfg(test)]
     pub(super) fn into_matching_index(self, stamp: Stamp) -> Option<std::sync::Arc<Index>> {
         (self.stamp == stamp).then_some(self.index)
     }
 }
 
-pub(super) struct Index {
-    first:HashMap<AppId,usize>,
-    unique:Vec<bool>,
-    music:HashSet<AppId>,
+struct RawIndex {
+    first: HashMap<AppId, usize>,
+    unique: Vec<bool>,
+    local_music: HashSet<AppId>,
+    pics_candidates: Vec<AppId>,
 }
 
-impl Index {
-    pub(super) fn new(games:&[InstalledGame],all_copies:&[InstalledGame],rows:&[InstalledGame],
-        mut pics_music:impl FnMut(AppId)->bool)->Self {
+impl RawIndex {
+    fn new(games: &[InstalledGame], all_copies: &[InstalledGame], rows: &[InstalledGame]) -> Self {
         let mut first=HashMap::with_capacity(games.len());
-        let mut music=HashSet::new();
+        let mut local_music = HashSet::new();
+        let mut pics_candidates = Vec::with_capacity(games.len());
         use std::collections::hash_map::Entry;
 
         for (index, game) in games.iter().enumerate() {
@@ -50,18 +77,23 @@ impl Index {
                 }
                 Entry::Occupied(_) => false,
             };
-            if local::is_soundtrack(game) || (first_for_app && pics_music(game.app_id)) {
-                music.insert(game.app_id);
+            if local::is_soundtrack(game) {
+                local_music.insert(game.app_id);
+            } else if first_for_app {
+                pics_candidates.push(game.app_id);
             }
         }
+        let mut extra_apps = HashSet::new();
         for copy in all_copies {
-            // PICS is an AppID-level snapshot, not copy-specific. A new copy
-            // can still prove music through its own local install path.
-            if !music.contains(&copy.app_id)
-                && (local::is_soundtrack(copy)
-                    || (!first.contains_key(&copy.app_id) && pics_music(copy.app_id)))
-            {
-                music.insert(copy.app_id);
+            // A peer can prove local soundtrack status even when the
+            // selected game's path is common/. PICS remains AppID-level.
+            if local_music.contains(&copy.app_id) {
+                continue;
+            }
+            if local::is_soundtrack(copy) {
+                local_music.insert(copy.app_id);
+            } else if !first.contains_key(&copy.app_id) && extra_apps.insert(copy.app_id) {
+                pics_candidates.push(copy.app_id);
             }
         }
 
@@ -79,15 +111,33 @@ impl Index {
                 }
             }
         }
-        Self{first,unique,music}
+        Self { first, unique, local_music, pics_candidates }
+    }
+}
+
+pub(super) struct Index {
+    raw: Arc<RawIndex>,
+    music: HashSet<AppId>,
+}
+
+impl Index {
+    fn new(games: &[InstalledGame], all_copies: &[InstalledGame], rows: &[InstalledGame],
+        pics_music: impl FnMut(AppId) -> bool) -> Self {
+        Self::with_catalog(Arc::new(RawIndex::new(games, all_copies, rows)), pics_music)
+    }
+
+    fn with_catalog(raw: Arc<RawIndex>, mut pics_music: impl FnMut(AppId) -> bool) -> Self {
+        let mut music = raw.local_music.clone();
+        music.extend(raw.pics_candidates.iter().copied().filter(|id| pics_music(*id)));
+        Self { raw, music }
     }
 
     pub(super) fn is_music(&self,id:AppId)->bool {self.music.contains(&id)}
     pub(super) fn default_copy<'a>(&self,games:&'a[InstalledGame],id:AppId)->Option<&'a InstalledGame>{
-        games.get(*self.first.get(&id)?).filter(|row|row.app_id==id)
+        games.get(*self.raw.first.get(&id)?).filter(|row|row.app_id==id)
     }
     pub(super) fn matches_row(&self,index:usize,row:&InstalledGame,selected:Option<&InstalledGame>)->bool{
-        self.unique.get(index)==Some(&true)
+        self.raw.unique.get(index)==Some(&true)
             && row.state==model::InstallState::Installed
             && selected.is_some_and(|copy|copy.app_id==row.app_id&&copy.library==row.library
                 && copy.install_dir==row.install_dir&&copy.state==model::InstallState::Installed)
@@ -180,5 +230,67 @@ mod tests {
         not_installed.state = model::InstallState::UpdateRequired;
         assert!(!next.matches_row(1, &b, Some(&not_installed)));
         assert!(!next.matches_row(1, &b, None));
+    }
+
+    #[test]
+    fn m43q_ready_catalog_refresh_keeps_local_index_and_updates_music() {
+        use std::sync::Arc;
+        let mut games: Vec<_> = (1..=2_048)
+            .map(|id| game(id, "/main", &format!("steamapps/common/{id}")))
+            .collect();
+        let mut copies = games.clone();
+        let a = games[41].clone();
+        let b = game(42, "/peer", "steamapps/common/42");
+        copies.extend([b.clone(), b.clone()]);
+        copies.push(game(7, "/peer", "steamapps/music/score"));
+        let stamp = Stamp { owner: 71, login: 19, local_rev: 4, apps_rev: 20,
+            games: games.len(), rows: copies.len() };
+        let calls = Cell::new(0);
+        let (mut cache, changed) = Cached::resolve(None, stamp, &games, &copies, &copies, |id| {
+            calls.set(calls.get() + 1);
+            id == 9
+        });
+        assert!(changed);
+        assert_eq!(calls.get(), games.len());
+        let before = cache.index();
+        assert!(before.is_music(7) && before.is_music(9));
+        assert!(before.matches_row(41, &a, before.default_copy(&games, 42)));
+        assert!(!before.matches_row(games.len(), &b, Some(&b)));
+        for _ in 0..120 {
+            let (next, changed) = Cached::resolve(Some(cache), stamp, &games, &copies, &copies,
+                |_| panic!("steady Ready frame must not repeat PICS lookup"));
+            assert!(!changed && Arc::ptr_eq(&next.index(), &before));
+            cache = next;
+        }
+
+        let refreshed = Stamp { apps_rev: 21, ..stamp };
+        let (cache, changed) = Cached::resolve(Some(cache), refreshed, &games, &copies, &copies,
+            |id| id == 10);
+        let after_catalog = cache.index();
+        assert!(changed && !Arc::ptr_eq(&before, &after_catalog));
+        assert!(Arc::ptr_eq(&before.raw, &after_catalog.raw),
+            "apps-only publication must not rebuild local copy keys or uniqueness");
+        assert!(after_catalog.is_music(7) && after_catalog.is_music(10) && !after_catalog.is_music(9));
+
+        // Withdraw the old selected copy and retain one distinct peer, at
+        // the same vector sizes. The new local revision owns its own indices.
+        games[41] = b.clone();
+        copies[41] = b.clone();
+        let extra = games.len();
+        copies[extra] = game(2_049, "/main", "steamapps/common/2049");
+        copies[extra + 1] = game(2_050, "/main", "steamapps/common/2050");
+        copies.swap(41, 42);
+        let (cache, changed) = Cached::resolve(Some(cache), Stamp { local_rev: 5, ..refreshed },
+            &games, &copies, &copies, |id| id == 10);
+        let after_disk = cache.index();
+        assert!(changed && !Arc::ptr_eq(&after_catalog.raw, &after_disk.raw));
+        let current = after_disk.default_copy(&games, 42);
+        assert!(after_disk.matches_row(42, &copies[42], current));
+        assert!(!after_disk.matches_row(42, &copies[42], Some(&a)));
+        assert!(!after_disk.matches_row(42, &copies[42], None));
+        let mut pending = b;
+        pending.state = model::InstallState::UpdateRequired;
+        assert!(!after_disk.matches_row(42, &copies[42], Some(&pending)));
+        assert!(after_disk.is_music(7) && after_disk.is_music(10));
     }
 }
