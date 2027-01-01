@@ -1782,6 +1782,126 @@ mod tests {
     }
 
     #[test]
+    fn m42k_preview_source_switch_then_clear_retires_old_focus_and_contact() {
+        use super::super::{DrawerRows, TechPanel, icons, qa_id};
+        use crate::bigpicture::focus::{Focus, Place};
+        use egui::{Event, Modifiers, PointerButton};
+
+        let candidate = |name: &str, category: Option<&str>, ids: &[u32]| CandidateInput {
+            name: name.into(),
+            category: category.map(str::to_owned),
+            appids: ids.to_vec(),
+        };
+        let mut old = ManualPreview::new(
+            718, Some(718), "Tech Collections", &BTreeSet::from([11, 44]), &[],
+            &[
+                candidate("Shared name", Some("GPU"), &[11]),
+                candidate("Old uncategorized", None, &[44]),
+            ],
+        ).unwrap();
+        old.set_filter(PreviewFilter { category: Some(" gpu ".into()), ..Default::default() });
+        let logical_id = old.filtered_candidates()[0].id.clone();
+
+        let mut next = ManualPreview::new(
+            718, Some(718), "Tech Collections", &BTreeSet::from([22, 33, 44]), &[],
+            &[
+                candidate("shared   name", Some("Render"), &[44]),
+                candidate("Shared name", Some("Render"), &[22, 33]),
+                candidate("Uncategorized", None, &[44]),
+            ],
+        ).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 460.0));
+        let theme = ui::Theme::default();
+        let refresh = qa_id("p08-refresh");
+        let old_view = 42;
+        let new_view = 43;
+        let mut input = ReviewInput::default();
+        let mut focus = Focus::default();
+        let mut time = 0.0;
+        let mut draw = |preview: &mut ManualPreview, input: &mut ReviewInput, focus: &mut Focus,
+                        view, replace, press, events: Vec<Event>| {
+            time += 0.1;
+            let mut once = true;
+            let mut armed = false;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            }, |ui| {
+                if !std::mem::take(&mut once) { return; }
+                focus.begin_drawer(ui, None, press, |_| false, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus, clip: screen, span: screen.x_range(),
+                    y: 8.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+                };
+                rows.button(refresh, icons::LIST, "Refresh", "", false);
+                if replace {
+                    TechPanel::replace_review_input(input, &mut rows);
+                }
+                armed = TechPanel::paint_candidate_choices(&mut rows, preview, input, view).0;
+                TechPanel::preview_summary(&mut rows, preview);
+                rows.focus.end(&[], refresh);
+            });
+            textures.finish(&mut output);
+            armed
+        };
+
+        assert!(!draw(&mut old, &mut input, &mut focus, old_view, true, false, vec![]));
+        assert!(!draw(&mut old, &mut input, &mut focus, old_view, false, false, vec![]));
+        assert!(draw(&mut old, &mut input, &mut focus, old_view, false, false, vec![]));
+        let old_row = TechPanel::candidate_row_id(old_view, input.generation(), &logical_id);
+        let old_pos = ctx.read_response(old_row).expect("old candidate").interact_rect.center();
+        focus.current = Some(old_row);
+        let button = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        draw(&mut old, &mut input, &mut focus, old_view, false, false,
+            vec![Event::PointerMoved(old_pos), button(old_pos, true)]);
+        assert_eq!(old.selected_count(), 0);
+
+        // The source's old category no longer exists. Match the production
+        // refresh order: retain the query, cancel the old model, retire input.
+        next.set_filter(old.filter().clone());
+        old.cancel();
+        assert!(!draw(&mut next, &mut input, &mut focus, new_view, true, true, vec![]));
+        assert_eq!(next.summary().visible_candidates, 0);
+        assert_eq!(next.summary().total_candidates, 2);
+        assert_eq!(focus.current, Some(refresh));
+        assert!(focus.exists(refresh) && !focus.exists(old_row));
+
+        // Clearing that category while the old pointer releases must register
+        // the new cards without applying the old input to either of them.
+        next.set_filter(PreviewFilter::default());
+        assert!(!draw(&mut next, &mut input, &mut focus, new_view, true, true,
+            vec![button(old_pos, false)]));
+        let refreshed_row = TechPanel::candidate_row_id(new_view, input.generation(), &logical_id);
+        assert_ne!(old_row, refreshed_row);
+        assert!(focus.exists(refreshed_row) && !focus.exists(old_row));
+        assert!(focus.current.is_some_and(|id| focus.exists(id)));
+        let visible = next.filtered_candidates();
+        assert_eq!(visible.len(), 2);
+        assert!(visible.iter().any(|row| row.category.is_none() && row.appids == BTreeSet::from([44])));
+        assert!(visible.iter().any(|row| row.id == logical_id && row.appids == BTreeSet::from([22, 33])));
+        let summary = next.summary();
+        assert_eq!((summary.visible_candidates, summary.total_candidates, summary.selected_candidates,
+            summary.skipped_duplicate_candidates), (2, 2, 0, 1));
+
+        assert!(!draw(&mut next, &mut input, &mut focus, new_view, false, false, vec![]));
+        let pos = ctx.read_response(refreshed_row).expect("new candidate").interact_rect.center();
+        assert!(draw(&mut next, &mut input, &mut focus, new_view, false, false,
+            vec![Event::PointerMoved(pos), button(pos, true)]));
+        assert!(draw(&mut next, &mut input, &mut focus, new_view, false, false,
+            vec![button(pos, false)]));
+        let summary = next.summary();
+        assert_eq!((summary.selected_candidates, summary.selected_unique_apps), (1, 2));
+        assert!(old.is_cancelled() && !old.toggle(&logical_id));
+    }
+
+    #[test]
     fn m28w_card_status_transition_retires_input_and_blocks_non_unique_buttons() {
         let visible = BTreeSet::from([10, 20, 30]);
         let emu_input = CandidateInput {
