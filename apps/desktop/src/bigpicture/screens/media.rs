@@ -7780,10 +7780,38 @@ impl Gallery {
         target
     }
 
+    // The private local Steam screenshot viewer has ends, not a loop. Check
+    // the same origin the update path will use, including an in-flight turn.
+    fn blocks_local_steam_screenshot_turn(&self, steam: bool, step: i8, page: i8) -> bool {
+        if !steam || !self.fullscreen || self.shared || self.cloud_fullscreen.is_some()
+            || self.media_modal_open()
+        {
+            return false;
+        }
+        let Some(album) = self.album.as_ref() else { return false; };
+        if album.current_kind() != Some(MediaKind::Screenshot) { return false; }
+
+        let len = album.names.len();
+        let from = self.pending_viewer.as_ref().filter(|intent|
+            self.pending.is_some() && self.viewer_scope(steam).as_ref() == Some(&intent.scope))
+            .and_then(|intent| intent.destination.as_ref())
+            .map_or(album.at, |destination| destination.index);
+        let target = viewer_destination_index(from, len, step, page);
+        // A page command follows any same-frame arrow. Reject a wrap or a
+        // no-op without disturbing that arrow or a prior in-flight request.
+        let (origin, direction) = if page == 0 { (from, step) } else { (advance(from, len, step), page) };
+        match direction {
+            -1 => target >= origin,
+            1 => target <= origin,
+            _ => false,
+        }
+    }
+
     /// Only the actual single-image viewer owns horizontal page turns. All other
     /// rows, including Steam tiles and tabs, are left to the normal focus graph.
     pub(in crate::bigpicture) fn step_carousel(&mut self, delta: i8, focused: Option<Id>, steam: bool) -> bool {
         if self.cloud_fullscreen.is_some() { return delta != 0; }
+        if self.blocks_local_steam_screenshot_turn(steam, delta, 0) { return true; }
         let count = self.album.as_ref().map_or(0, |album| album.names.len());
         if !carousel_owns_arrow(delta, count, self.media_modal_open(), self.fullscreen,
                                 steam, focused == Some(shot_focus_id())) {
@@ -7794,6 +7822,12 @@ impl Gallery {
         }
         self.step = delta;
         true
+    }
+
+    fn step_fullscreen_page(&mut self, delta: i8, steam: bool) {
+        if self.blocks_local_steam_screenshot_turn(steam, self.step, delta) { return; }
+        self.page_step = delta;
+        self.fullscreen_view.reset();
     }
 
     /// Returns `true` while a Delete/Share confirmation or Clip Trim modal is open.
@@ -10470,12 +10504,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 
                 if cloud.is_none() {
                     if same && f.lt {
-                        bp.media.page_step = -1;
-                        bp.media.fullscreen_view.reset();
+                        bp.media.step_fullscreen_page(-1, steam_skin);
                     }
                     if same && f.rt {
-                        bp.media.page_step = 1;
-                        bp.media.fullscreen_view.reset();
+                        bp.media.step_fullscreen_page(1, steam_skin);
                     }
                     bp.media.update(f.app, ui.ctx(), id, false, false, None);
                 }
@@ -22186,6 +22218,12 @@ mod tests {
 
     #[test]
     fn m29yu_fullscreen_page_turn_close_and_scope_change_reset_view_and_restore_focus() {
+        for mode in [steam_skin_views::MediaViewMode::Grid, steam_skin_views::MediaViewMode::List] {
+            m45v_fullscreen_ends_from_local_shelf(mode);
+        }
+    }
+
+    fn m45v_fullscreen_ends_from_local_shelf(mode: steam_skin_views::MediaViewMode) {
         fn prepare(
             gallery: &mut Gallery, ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
             index: usize, path: &Path, color: [u8; 4],
@@ -22217,26 +22255,40 @@ mod tests {
         }
 
         let root = tempfile::tempdir().unwrap();
-        let dir_path = location(root.path(), 42, 730).unwrap();
-        std::fs::create_dir_all(&dir_path).unwrap();
-        let shot_a = dir_path.join("shot_a.png");
-        let shot_b = dir_path.join("shot_b.png");
         let red = [240, 10, 20, 255];
         let blue = [10, 20, 240, 255];
-        for (path, color) in [(&shot_a, red), (&shot_b, blue)] {
-            image::RgbaImage::from_pixel(3, 2, image::Rgba(color)).save(path).unwrap();
-        }
-
-        let album = scan(root.path(), 42, 730, false, SortOrder::Name).unwrap().unwrap();
+        let common_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        let write = |game, color| {
+            let dir = location(root.path(), 42, game).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("same.png");
+            image::RgbaImage::from_pixel(3, 2, image::Rgba(color)).save(&path).unwrap();
+            File::options().write(true).open(&path).unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(common_time)).unwrap();
+            path
+        };
+        let (red_path, blue_path) = (write(42, red), write(730, blue));
+        let album = scan_filtered_with_recordings(root.path(), 42, 0, false, SortOrder::Name,
+            MediaTab::Screenshots, None).unwrap().unwrap();
         assert_eq!(album.names.len(), 2);
-        let a = (0..album.names.len()).find(|&i| album.entry_path(i).as_deref() == Some(shot_a.as_path())).unwrap();
-        assert_eq!(album.at, a, "name-sorted fixture starts at A");
+        let a = 0;
+        let shot_a = album.entry_path(a).unwrap();
+        let shot_b = album.entry_path(1).unwrap();
+        assert!(shot_a == red_path && shot_b == blue_path || shot_a == blue_path && shot_b == red_path);
+        assert_eq!(shot_a.file_name(), shot_b.file_name());
+        assert_ne!(shot_a.parent(), shot_b.parent());
+        assert_eq!(album.modified, [common_time, common_time]);
+        let (a_color, b_color) = if shot_a == red_path { (red, blue) } else { (blue, red) };
+        assert_eq!(album.at, a, "the ROOT shelf opens its exact first inspected card");
         assert!(album.inspected.is_none() && album.selected_id.is_none());
-        let mut bp = BigPicture::default();
+        let mut focus = crate::bigpicture::focus::Focus::default();
         let mut gallery = Gallery {
-            scope: Some((42, 730, root.path().to_path_buf())),
+            scope: Some((42, 0, root.path().to_path_buf())),
             scope_login_epoch: 9,
             preview_visit: Some(4),
+            view_mode: mode,
+            sort: SortOrder::Name,
+            tab: MediaTab::Screenshots,
             album: Some(album),
             ..Default::default()
         };
@@ -22244,31 +22296,65 @@ mod tests {
         assert!(gallery.asset_return.is_none(), "a scan stamp alone cannot authorize a return");
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
-        let (opener, a_stamp) = prepare(&mut gallery, &ctx, &mut textures, a, &shot_a, red);
+        let (opener, a_stamp) = prepare(&mut gallery, &ctx, &mut textures, a, &shot_a, a_color);
 
         // Open local Steam fullscreen from the prepared tile and mutate its view.
-        gallery.open_local_steam_fullscreen(&mut bp.focus, opener, 9, 4);
+        gallery.open_local_steam_fullscreen(&mut focus, opener, 9, 4);
         assert!(gallery.fullscreen);
         let anchor = gallery.asset_return.as_ref().expect("prepared A has a return anchor");
         assert!(anchor.current(gallery.scope.as_ref(), 9, 4));
         assert_eq!((anchor.path.as_path(), anchor.stamp, anchor.index), (shot_a.as_path(), a_stamp, a));
-        assert_eq!(bp.focus.current, Some(fullscreen_close_id()));
+        assert_eq!(focus.current, Some(fullscreen_close_id()));
 
         gallery.fullscreen_view.zoom_in();
         gallery.fullscreen_view.rotate_cw();
         gallery.fullscreen_view.pan = vec2(40.0, -25.0);
         assert!(!gallery.fullscreen_view.is_default());
 
+        let assert_missing_edge = |g: &mut Gallery, delta| {
+            let pose = g.fullscreen_view;
+            let image = g.texture.as_ref().unwrap().id();
+            let album = g.album.as_ref().unwrap();
+            let selection = (album.at, album.entry_path(album.at), album.inspected);
+            assert!(g.step_carousel(delta, Some(fullscreen_close_id()), true),
+                "the viewer consumes its edge instead of moving background focus");
+            g.step_fullscreen_page(delta, true);
+            assert_eq!(g.take_carousel_steps(), (0, 0, None));
+            assert!(g.pending.is_none() && g.pending_viewer.is_none());
+            assert!(g.fullscreen);
+            assert_eq!(g.fullscreen_view, pose);
+            assert_eq!(g.texture.as_ref().unwrap().id(), image);
+            let album = g.album.as_ref().unwrap();
+            assert_eq!((album.at, album.entry_path(album.at), album.inspected), selection);
+        };
+        assert_missing_edge(&mut gallery, -1);
+        let scope = gallery.viewer_scope(true).unwrap();
+        let (tx, rx) = oneshot::channel::<Reply>();
+        gallery.pending = Some(rx);
+        gallery.pending_viewer = Some(PendingViewer { scope, destination: Some(ViewerDestination {
+            index: 1, origin: MediaD01Origin::capture(gallery.album.as_ref().unwrap(), 1),
+        }) });
+        let pose = gallery.fullscreen_view;
+        assert!(gallery.step_carousel(1, Some(fullscreen_close_id()), true));
+        gallery.step_fullscreen_page(1, true);
+        assert_eq!(gallery.take_carousel_steps(), (0, 0, None));
+        assert_eq!(gallery.fullscreen_view, pose);
+        assert!(!tx.is_closed(), "a missing edge cannot restart an accepted turn");
+        gallery.retire_viewer_preview().unwrap();
+        assert!(tx.is_closed());
+
         // Consume the page intent and install the exact second image. Stepping
         // alone does not mean B is presented, and B must not become the opener.
         assert!(gallery.step_carousel(1, Some(fullscreen_close_id()), true));
         assert!(gallery.fullscreen);
         assert!(gallery.fullscreen_view.is_default());
+        gallery.step_fullscreen_page(1, true); // the same-frame arrow already lands at the end
         let (step, page, selected) = gallery.take_carousel_steps();
         assert_eq!((step, page, selected), (1, 0, None));
         let b = viewer_destination_index(a, gallery.album.as_ref().unwrap().names.len(), step, page);
-        let (b_tile, b_stamp) = prepare(&mut gallery, &ctx, &mut textures, b, &shot_b, blue);
+        let (b_tile, b_stamp) = prepare(&mut gallery, &ctx, &mut textures, b, &shot_b, b_color);
         assert_ne!(opener, b_tile);
+        assert_ne!(a_stamp, b_stamp);
         let assert_a = |g: &Gallery| {
             let anchor = g.asset_return.as_ref().expect("page turn must keep the original anchor");
             assert!(anchor.current(g.scope.as_ref(), 9, 4));
@@ -22280,16 +22366,21 @@ mod tests {
         // Close fullscreen resets view, schedules A's return, and restores focus.
         gallery.fullscreen_view.zoom_in();
         gallery.fullscreen_view.rotate_cw();
-        bp.focus.current = Some(fullscreen_rotate_id());
-        gallery.close_fullscreen(&mut bp.focus);
+        gallery.fullscreen_view.pan = vec2(-20.0, 15.0);
+        assert_missing_edge(&mut gallery, 1);
+        let (tx, rx) = oneshot::channel::<Reply>();
+        gallery.pending = Some(rx);
+        focus.current = Some(fullscreen_rotate_id());
+        gallery.close_fullscreen(&mut focus);
         assert!(!gallery.fullscreen);
         assert!(gallery.fullscreen_view.is_default());
         assert!(gallery.asset_return_pending);
+        assert!(tx.is_closed() && !gallery.selection_ready(true));
         assert_a(&gallery);
-        assert_eq!(bp.focus.current, Some(shot_focus_id()));
+        assert_eq!(focus.current, Some(shot_focus_id()));
 
         // Non-asset-return fullscreen preserves opener focus cleanly on leave_fullscreen.
-        gallery.open_fullscreen(&mut bp.focus, opener);
+        gallery.open_fullscreen(&mut focus, opener);
         assert!(gallery.asset_return.is_none() && !gallery.asset_return_pending);
         gallery.fullscreen_view.zoom_in();
         gallery.fullscreen_view.rotate_cw();
@@ -22300,20 +22391,58 @@ mod tests {
 
         // Re-enter from prepared B: scope retirement must clear a live anchor,
         // not one already cleared by the ordinary opener.
-        gallery.open_local_steam_fullscreen(&mut bp.focus, b_tile, 9, 4);
+        gallery.open_local_steam_fullscreen(&mut focus, b_tile, 9, 4);
         let b_anchor = gallery.asset_return.as_ref().expect("live anchor before scope change");
         assert!(b_anchor.current(gallery.scope.as_ref(), 9, 4));
         assert_eq!((b_anchor.path.as_path(), b_anchor.stamp, b_anchor.index), (shot_b.as_path(), b_stamp, b));
         gallery.fullscreen_view.zoom_in();
         gallery.fullscreen_view.rotate_cw();
-        bp.focus.current = Some(fullscreen_zoom_in_id());
-        gallery.reset_for_scope_change(&mut bp.focus);
+        assert!(gallery.step_carousel(-1, Some(fullscreen_close_id()), true));
+        let (step, page, selected) = gallery.take_carousel_steps();
+        assert_eq!((step, page, selected), (-1, 0, None));
+        let back = viewer_destination_index(b, gallery.album.as_ref().unwrap().names.len(), step, page);
+        let (back_tile, back_stamp) = prepare(&mut gallery, &ctx, &mut textures, back, &shot_a, a_color);
+        assert_eq!((back_tile, back_stamp), (opener, a_stamp));
+        focus.current = Some(fullscreen_zoom_in_id());
+        gallery.reset_for_scope_change(&mut focus);
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
         textures.finish(&mut out);
         assert!(!gallery.fullscreen);
         assert!(gallery.fullscreen_view.is_default());
         assert!(gallery.asset_return.is_none() && !gallery.asset_return_pending);
-        assert_eq!(bp.focus.current, Some(shot_focus_id()));
+        assert_eq!(focus.current, Some(shot_focus_id()));
+    }
+
+    #[test]
+    fn w53_m45v_singleton_consumes_missing_edges_but_shared_and_legacy_can_wrap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, album, _) = w52_viewer_fixture(tmp.path());
+        let mut gallery = Gallery { album: Some(album), fullscreen: true, ..Default::default() };
+        let close = Some(fullscreen_close_id());
+        gallery.fullscreen_view.zoom_in();
+        assert!(gallery.step_carousel(-1, close, true));
+        assert_eq!(gallery.take_carousel_steps(), (0, 0, None));
+        assert!(!gallery.fullscreen_view.is_default());
+
+        gallery.shared = true;
+        assert!(gallery.step_carousel(-1, close, true));
+        let (step, page, _) = gallery.take_carousel_steps();
+        assert_eq!(viewer_destination_index(0, 3, step, page), 2);
+        gallery.shared = false;
+        assert!(gallery.step_carousel(-1, close, false));
+        let (step, page, _) = gallery.take_carousel_steps();
+        assert_eq!(viewer_destination_index(0, 3, step, page), 2);
+
+        gallery.album.as_mut().unwrap().names.truncate(1);
+        gallery.fullscreen_view.rotate_cw();
+        let pose = gallery.fullscreen_view;
+        for delta in [-1, 1] {
+            assert!(gallery.step_carousel(delta, close, true));
+            gallery.step_fullscreen_page(delta, true);
+            assert_eq!(gallery.take_carousel_steps(), (0, 0, None));
+            assert_eq!(gallery.fullscreen_view, pose);
+        }
+        assert!(!gallery.step_carousel(-1, close, false));
     }
 
     #[test]
