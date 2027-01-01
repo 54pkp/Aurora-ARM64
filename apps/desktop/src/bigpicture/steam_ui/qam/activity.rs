@@ -622,12 +622,13 @@ impl NoticeRoster {
                 .min_by_key(|(slot, _)| (slot.abs_diff(old_slot), *slot < old_slot));
             return Some(neighbor.map_or(settings, |(_, row)| notice_id(row.id, row.index)));
         }
-        // Only full-source absence proves removal of an already-read row.
-        // A new notice can push the selected tail beyond the paint cap without
-        // deleting it. Do not infer removal from the rendered roster, including
-        // aliases filtered out above, or jump to its previous neighbour.
-        // A newly arrived, duplicate or untimed row cannot be the fallback.
-        if old.read && !source_contains(old.id) {
+        // Use full-source absence, never just the bounded painted roster.
+        // A fresh snapshot for this login can remove an unread row outright
+        // (for example, a bulk clear with no intermediate read frame). Only
+        // restore a surviving old neighbour, not the new card at its index.
+        let fresh_removal = previous.service_available && previous.refresh != 0
+            && self.refresh > previous.refresh && old.time != 0;
+        if (old.read || fresh_removal) && !source_contains(old.id) {
             let next = previous.items[old_slot + 1..].iter()
                 .chain(previous.items[..old_slot].iter().rev())
                 .filter(|row| row.time != 0 && previous.unique_row(row.id).is_some())
@@ -4026,6 +4027,124 @@ mod tests {
         assert_eq!(focus.current, Some(notice_id(42, 1)), "truly removed read tail restores its old neighbour");
         assert_eq!(frame(&mut focus, &inbox, pane, 80.0, 3, true, vec![], 1.6).0,
             Some(ActivityAction::OpenNotification { id: 42, index: 1 }));
+    }
+
+
+    #[test]
+    fn w53_m43p_notice_fresh_removal_uses_only_a_surviving_old_neighbor() {
+        let stamp = |id, index, read| NoticeRowStamp {
+            id, index, read, time: 10, day: None, is_chat: false,
+            invite_identity: None, alias_identity: None, friend_request_route: None, selectable: true,
+        };
+        let before = NoticeRoster {
+            items: vec![stamp(42, 0, false), stamp(77, 1, false), stamp(88, 2, true)],
+            owner_epoch: Some((123, 1)), refresh: 7, unread: 2, can_mark_all: true,
+            service_available: true, summary_counts: (0, 0, 0), privacy: false,
+        };
+        let selected = notice_id(42, 0);
+        let mut after = before.clone();
+        after.items = vec![stamp(99, 0, false), stamp(88, 1, true)];
+        after.unread = 1;
+        let fallback = Some(qa_id("notification-preferences"));
+        assert_eq!(after.resolve_focus_with_source(&before, selected, |_| false), fallback,
+            "same refresh does not prove removal of the unread selection");
+        after.refresh += 1;
+        assert_eq!(after.resolve_focus_with_source(&before, selected, |_| false), Some(notice_id(88, 1)),
+            "both unread rows disappeared; only the previously visible 88 survives");
+        assert_eq!(after.resolve_focus_with_source(&before, selected, |id| id == 42), fallback,
+            "present in the complete source but outside the painted window is not removal");
+        let mut unverified = before.clone();
+        unverified.refresh = 0;
+        assert_eq!(after.resolve_focus_with_source(&unverified, selected, |_| false), fallback);
+        let mut other_owner = after.clone();
+        other_owner.owner_epoch = Some((123, 2));
+        assert_eq!(other_owner.resolve_focus_with_source(&before, selected, |_| false), fallback);
+        after.items.push(stamp(88, 2, true));
+        assert_eq!(after.resolve_focus_with_source(&before, selected, |_| false), fallback,
+            "ambiguous surviving IDs and newly arrived rows cannot inherit focus");
+    }
+
+    #[test]
+    fn w53_m43p_notice_content_refresh_and_bulk_clear_retire_the_old_contact() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(450.0, 640.0));
+        let span = Rangef::new(72.0, 428.0);
+        let notice = |id, read, title: &str| model::Notification {
+            id, read, time: 1_767_225_602, text: Some(title.to_owned()), ..Default::default()
+        };
+        let mut inbox = model::Notifications {
+            items: vec![notice(42, false, "Old title"), notice(77, false, "Also cleared"),
+                notice(88, true, "Verified neighbor")],
+            unread: 2, ..Default::default()
+        };
+        let mut focus = Focus::default();
+        let old = notice_id(42, 0);
+        focus.current = Some(old);
+        let mut time = 1.0;
+        let mut frame = |focus: &mut Focus, inbox: &model::Notifications, refresh, shown, confirm, events| {
+            time += 0.1;
+            let window = NoticeWindow::new(Some(inbox));
+            let mut model = w27_live_notice_fixture();
+            model.items = window.rows().map(|(index, n)| NotificationRowItem {
+                id: n.id, index, time: n.time, read: n.read, invite_identity: None, is_chat: false,
+                preview_text: n.text.clone().unwrap_or_default(), age_label: String::new(),
+            }).collect();
+            model.unread = inbox.unread;
+            model.refresh = refresh;
+            let mut result = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                if shown {
+                    focus.begin(ui, None, confirm);
+                    let mut pictures = Vec::new();
+                    let action = draw_notifications_in_window(
+                        ui, focus, pane, span, 80.0, 1.5, true, Place::Page, &model, &window,
+                        false, |_, id, _, rect| pictures.push((id, rect.center())),
+                    ).1;
+                    result = Some((action, pictures, existing_notice_press(ui).map(|p| p.0)));
+                }
+            });
+            textures.finish(&mut output);
+            result
+        };
+        let (_, pictures, _) = frame(&mut focus, &inbox, 7, true, false, vec![]).unwrap();
+        let pos = pictures.iter().find(|(id, _)| *id == 42).unwrap().1;
+        let touch = |pressed| vec![
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            Event::Touch { device_id: TouchDeviceId(1), id: TouchId(8),
+                phase: if pressed { TouchPhase::Start } else { TouchPhase::End }, pos, force: None },
+        ];
+        frame(&mut focus, &inbox, 7, true, false, vec![Event::PointerMoved(pos)]);
+        let (action, _, held) = frame(&mut focus, &inbox, 7, true, false, touch(true)).unwrap();
+        assert_eq!((action, held), (None, Some(old)));
+        inbox.items[0].text = Some("New title, same ID and time".into());
+        let (action, pictures, held) = frame(&mut focus, &inbox, 8, true, true, touch(false)).unwrap();
+        assert_eq!((action, held), (None, None), "a changed server snapshot retires touch and A");
+        assert!(pictures.contains(&(42, pos)), "same geometry is not proof of contact authority");
+        assert_eq!(focus.current, Some(old), "content-only refresh need not discard logical focus");
+
+        assert_eq!(frame(&mut focus, &inbox, 8, true, false, touch(true)).unwrap().2, Some(old));
+        assert_eq!(frame(&mut focus, &inbox, 8, true, false, touch(false)).unwrap().0,
+            Some(ActivityAction::OpenNotification { id: 42, index: 0 }));
+        assert_eq!(frame(&mut focus, &inbox, 8, true, false, touch(true)).unwrap().2, Some(old));
+        assert!(frame(&mut focus, &inbox, 8, false, false, vec![]).is_none(), "drawer not painted on Back");
+        inbox.items.drain(..2);
+        inbox.items.insert(0, notice(99, false, "Asynchronous arrival"));
+        inbox.unread = 1;
+        let (action, pictures, held) = frame(&mut focus, &inbox, 9, true, true, touch(false)).unwrap();
+        assert_eq!((action, held), (None, None), "the recycled rectangle cannot accept old edges");
+        assert!(pictures.contains(&(99, pos)), "new card occupies the old touch rectangle");
+        assert_eq!(focus.current, Some(notice_id(88, 1)), "the surviving prior neighbor is reachable after clear");
+        assert_eq!(frame(&mut focus, &inbox, 9, true, false, vec![]).unwrap().0, None);
+        assert_eq!(frame(&mut focus, &inbox, 9, true, true, vec![]).unwrap().0,
+            Some(ActivityAction::OpenNotification { id: 88, index: 1 }));
     }
 
     #[test]
