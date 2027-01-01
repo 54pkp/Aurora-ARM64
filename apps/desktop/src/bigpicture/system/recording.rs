@@ -7298,7 +7298,9 @@ fn record_scoped_save_receipt(
     match result {
         Ok(Some(path)) => {
             guard.last_completed_clip = Some(path.clone());
-            guard.clear_error();
+            // This job's one terminal receipt is a success; any outstanding error
+            // belongs to a different export or capture. Its owner, not this
+            // callback's arrival order, determines how it is acknowledged.
             let receipt=RecordingSaveReceipt {job_id,requested_app_id,expected_path,result:Ok(path),scope,duration_ms,recovery_path};
             guard.completed.insert(job_id,receipt.clone());guard.pending_delivery.push_back(receipt);
         }

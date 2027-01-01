@@ -259,6 +259,130 @@ mod tests {
     }
 
     #[test]
+    fn m43d_stopped_replay_failure_cannot_consume_a_live_replacement() {
+        use super::super::{
+            record_scoped_save_receipt, AsyncSaveStatus, PublicationPermit, RecordingScope,
+            ReplayLedger, ReplayReadTicket, REPLAY_SEGMENT_REQUESTED,
+        };
+        use std::{path::PathBuf, sync::{Arc, Mutex}};
+
+        const REVOKED: &str = "Recording publication authorization revoked";
+        const CLOSE_FAILED: &str = "Recording close worker failed";
+        let scope = RecordingScope { account: 1, app_id: 2, session: 3, output: "fixture".into() };
+        // No file or device is opened. Both job ids deliberately share an owner
+        // and interval: only the original source and publication grant differ.
+        for worker_error in [None, Some(CLOSE_FAILED)] {
+            let jobs = Mutex::new(AsyncSaveStatus::default());
+            let admit = |id, source: &Arc<ReplayLedger>| {
+                let grant = PublicationPermit::new().for_managed_save();
+                let read = Arc::new(ReplayReadTicket {
+                    source: Arc::downgrade(source), begin: 10_000, end: 40_000,
+                    pending_audio_generation: None, deadline: OnceLock::new(), seal: Mutex::new(None),
+                });
+                let mut jobs = jobs.lock().unwrap();
+                assert_eq!(jobs.check_replay_admission(&scope, &read, &grant), Ok(()));
+                jobs.in_flight += 1;
+                jobs.scoped_pending.insert(id, scope.clone());
+                jobs.replay_reads.insert(id, read);
+                jobs.save_permits.insert(id, grant.clone());
+                grant
+            };
+            let older = Arc::new(ReplayLedger::new("synthetic-old-ring".into(), "fixture".into()));
+            let first = admit(41, &older);
+            first.4.as_ref().unwrap().advances_to(SaveJobPhase::WritingClip);
+            older.stop_source();
+            jobs.lock().unwrap().revoke_replays_for_scope(&scope);
+            assert_eq!(first.publish(|| -> Result<(), &'static str> { panic!("revoked write") }), Err(REVOKED));
+
+            let newer = Arc::new(ReplayLedger::new("synthetic-new-ring".into(), "fixture".into()));
+            let next = admit(42, &newer);
+            let path = PathBuf::from("synthetic.mp4");
+            let receipt = |id, result| record_scoped_save_receipt(&jobs, id, Some(scope.app_id),
+                Some(path.clone()), Some(scope.clone()), result, Some(30_000), None);
+            receipt(41, worker_error.map_or_else(|| Ok(Some(path.clone())), Err));
+            {
+                let state = jobs.lock().unwrap();
+                assert_eq!(state.completed[&41].result, Err(worker_error.unwrap_or(REVOKED)));
+                assert_eq!(state.completed[&41].duration_ms, None);
+                assert_eq!(state.last_completed_clip, None);
+                assert_eq!(state.in_flight, 1);
+                assert!(state.job_permit(&scope, 41).is_none());
+                assert!(state.job_permit(&scope, 42).unwrap().valid());
+                assert_eq!(state.check_replay_admission(&scope, &state.replay_reads[&42], &next),
+                    Err(REPLAY_SEGMENT_REQUESTED));
+            }
+            assert_eq!(next.publish(|| Ok(())), Ok(()));
+            receipt(42, Ok(Some(path.clone())));
+            receipt(41, Ok(Some(path.clone()))); // late duplicate after successor publication
+            let state = jobs.lock().unwrap();
+            assert_eq!(state.completed[&41].result, Err(worker_error.unwrap_or(REVOKED)));
+            assert_eq!(state.completed[&42].result, Ok(path));
+            assert_eq!(state.pending_delivery.iter().map(|r| r.job_id).collect::<Vec<_>>(), [41, 42]);
+            assert!(!state.has_active_save());
+        }
+    }
+
+    #[test]
+    fn m43d_old_success_and_new_fault_keep_their_own_receipts_in_either_order() {
+        use super::super::{
+            record_scoped_save_receipt, AsyncSaveStatus, PublicationPermit, RecordingScope, SaveNoticeAck,
+        };
+        use std::{path::PathBuf, sync::Mutex};
+
+        const FAULT: &str = "Recording close worker failed";
+        let scope = RecordingScope { account: 1, app_id: 2, session: 3, output: "fixture".into() };
+        let new_scope = RecordingScope { session: 4, ..scope.clone() };
+        for standalone in [true, false] {
+            for success_first in [false, true] {
+                let path = PathBuf::from("synthetic-published.mp4");
+                let jobs = Mutex::new(AsyncSaveStatus::default());
+                let old = PublicationPermit::new().for_managed_save();
+                {
+                    let mut s = jobs.lock().unwrap();
+                    s.in_flight = 1;
+                    s.scoped_pending.insert(41, scope.clone());
+                    s.save_permits.insert(41, old.clone());
+                    if !standalone {
+                        s.in_flight += 1;
+                        s.scoped_pending.insert(42, new_scope.clone());
+                        s.save_permits.insert(42, PublicationPermit::new().for_managed_save());
+                    }
+                }
+                assert_eq!(old.publish(|| Ok(())), Ok(())); // in-memory publication claim
+                old.revoke(); // too late to undo the old job's committed success
+                let success = || record_scoped_save_receipt(&jobs, 41, Some(scope.app_id), Some(path.clone()),
+                    Some(scope.clone()), Ok(Some(path.clone())), Some(30_000), None);
+                let fail = || {
+                    if standalone {
+                        jobs.lock().unwrap().note_error(FAULT, None); // reconcile_early_exit
+                    } else {
+                        record_scoped_save_receipt(&jobs, 42, Some(new_scope.app_id), None,
+                            Some(new_scope.clone()), Err(FAULT), None, None);
+                    }
+                };
+                if success_first { success(); fail(); } else { fail(); success(); }
+                let mut s = jobs.lock().unwrap();
+                assert_eq!(s.completed[&41].result, Ok(path.clone()));
+                assert_eq!(s.last_completed_clip, Some(path));
+                assert_eq!(s.last_error, Some(FAULT), "old success cleared a new stop failure");
+                assert_eq!(s.last_error_job, (!standalone).then_some(42));
+                if !standalone {
+                    assert_eq!(s.completed[&42].result, Err(FAULT));
+                    assert_eq!(s.pending_delivery.pop_front().unwrap().job_id, if success_first { 41 } else { 42 });
+                    assert!(!s.clear_settled_error(SaveNoticeAck::DrainedReceipts));
+                    assert_eq!(s.last_error, Some(FAULT));
+                }
+                assert_eq!(s.pending_delivery.pop_front().unwrap().job_id,
+                    if standalone || !success_first { 41 } else { 42 });
+                assert!(s.clear_settled_error(SaveNoticeAck::DrainedReceipts));
+                assert_eq!(s.last_error, standalone.then_some(FAULT));
+                assert!(s.clear_settled_error(SaveNoticeAck::OffTransition));
+                assert_eq!(s.last_error, None);
+            }
+        }
+    }
+
+    #[test]
     fn m28o_finish_phase_distinguishes_cancel_publish_and_unclaimed_open_phases() {
         for phase in [
             SaveJobPhase::Queued,
