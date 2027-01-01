@@ -30,6 +30,17 @@
             current: &[std::path::PathBuf]) -> bool {
             previous.is_some_and(|paths| paths != current)
         }
+        fn installed_panel_scope_changed(
+            shown: &InstalledCopy,
+            current: &InstalledCopy,
+            move_presentation_changed: bool,
+            previous_libraries: Option<&[std::path::PathBuf]>,
+            current_libraries: &[std::path::PathBuf],
+        ) -> bool {
+            shown != current
+                || move_presentation_changed
+                || installed_move_list_changed(previous_libraries, current_libraries)
+        }
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum InstalledDiskState {
             Ready, Missing, Changed, ReadOnly, Incomplete, Unknown,
@@ -484,7 +495,10 @@
         #[cfg(test)]
         {
             static MOVE_SPACE_INVENTORY: std::sync::Once = std::sync::Once::new();
-            MOVE_SPACE_INVENTORY.call_once(w53_m42l_installed_move_space_retains_only_the_current_inventory);
+            MOVE_SPACE_INVENTORY.call_once(|| {
+                w53_m42l_installed_move_space_retains_only_the_current_inventory();
+                w53_m43k_installed_panel_retires_changed_copy_and_keeps_unchanged_scope();
+            });
             let scope = Id::new(("installed-verify", 12_u64, 91_u32));
             let first = scope.with((10_u64, InstalledScanState::Idle));
             let pending = scope.with((10_u64, InstalledScanState::Requested));
@@ -1222,6 +1236,65 @@
         }
 
         #[cfg(test)]
+        fn w53_m43k_installed_panel_retires_changed_copy_and_keeps_unchanged_scope() {
+            let copy = InstalledCopy {
+                account: 7,
+                login_epoch: 11,
+                app: 42,
+                visit: (3, 5),
+                library: "/fixture/source".into(),
+                folder: "/fixture/source/game".into(),
+                bytes: 4096,
+                updated: Some(9),
+                state: model::InstallState::Installed,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                volume: None,
+            };
+            let libraries = ["/fixture/first".into(), "/fixture/second".into()];
+            let same = |current: &InstalledCopy| {
+                !installed_panel_scope_changed(&copy, current, false, Some(&libraries), &libraries)
+            };
+            assert!(same(&copy));
+            for stale in [
+                InstalledCopy { account: 8, ..copy.clone() },
+                InstalledCopy { login_epoch: 12, ..copy.clone() },
+                InstalledCopy { app: 43, ..copy.clone() },
+                InstalledCopy { visit: (3, 6), ..copy.clone() },
+                InstalledCopy { library: "/fixture/replacement".into(), ..copy.clone() },
+                InstalledCopy { folder: "/fixture/source/replacement".into(), ..copy.clone() },
+                InstalledCopy { bytes: 4097, ..copy.clone() },
+                InstalledCopy { updated: Some(10), ..copy.clone() },
+                InstalledCopy { state: model::InstallState::UpdateRequired, ..copy.clone() },
+            ] {
+                assert!(!same(&stale), "the old panel cannot follow a changed copy or owner");
+            }
+            let old = Id::unique("m43k-installed-fixture-copy");
+            let (root, panel) = installed_copy_input_keys(old,
+                (7_u64, InstalledScanState::Idle, true), "en", "english");
+            let (new_root, same_panel) = installed_copy_input_keys(old,
+                (8_u64, InstalledScanState::Idle, true), "en", "english");
+            assert_ne!(root, new_root, "a new revision retires the root contact");
+            assert_eq!(panel, same_panel, "a new revision alone keeps the exact picker");
+            assert!(!installed_panel_scope_changed(
+                &copy, &copy, panel != same_panel, Some(&libraries), &libraries,
+            ));
+            let (_, relaid_panel) = installed_copy_input_keys(old,
+                (8_u64, InstalledScanState::Idle, true), "fr", "english");
+            assert!(installed_panel_scope_changed(
+                &copy, &copy, panel != relaid_panel, Some(&libraries), &libraries,
+            ));
+            assert!(installed_panel_scope_changed(
+                &copy, &copy, false, Some(&libraries), &libraries[..1],
+            ));
+            let reversed = [libraries[1].clone(), libraries[0].clone()];
+            assert!(installed_panel_scope_changed(
+                &copy, &copy, false, Some(&libraries), &reversed,
+            ));
+            assert!(!installed_panel_scope_changed(&copy, &copy, false, None, &reversed),
+                "an unchanged native panel uses its own live target-list validation");
+        }
+
+        #[cfg(test)]
         fn w53_m42l_installed_move_space_retains_only_the_current_inventory() {
             use std::path::{Path, PathBuf};
             let source = Path::new("/fixture/E/steam-lib");
@@ -1668,9 +1741,11 @@
                 {
                     return true;
                 }
-                v.copy != copy
-                    || (odin_body && matches!(&v.panel, FilePanel::Move) && v.presentation != panel_presentation)
-                    || installed_move_list_changed(v.move_libraries.as_deref(), &move_libraries)
+                installed_panel_scope_changed(
+                    &v.copy, &copy,
+                    odin_body && matches!(&v.panel, FilePanel::Move) && v.presentation != panel_presentation,
+                    v.move_libraries.as_deref(), &move_libraries,
+                )
             });
             if panel_scope_changed {
                 // A same-account relog, changed installation or replacement

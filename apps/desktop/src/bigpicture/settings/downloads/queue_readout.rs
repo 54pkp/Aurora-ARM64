@@ -2313,12 +2313,35 @@ mod tests {
         let (fields, _) = fields.split_once('}').expect("end of InstalledCopy");
         assert!(normalize(fields).contains("login_epoch: u64,"), "missing InstalledCopy login epoch");
         let source = normalize(include_str!("../../steam_ui/properties_installed.rs"));
+        // Pin the live retirement closure separately from its helper. A
+        // nested review guard may precede the exact-copy test.
+        let (_, panel_scope) = source.split_once("let panel_scope_changed = old.as_ref().is_some_and(")
+            .expect("Installed Files panel scope closure");
+        let (panel_scope, _) = panel_scope.split_once("if panel_scope_changed {")
+            .expect("Installed Files panel retirement");
+        let compact = |code: &str| code.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let panel_scope = compact(panel_scope);
         for guard in [
+            "if let FilePanel::Review(report) = &v.panel",
+            "!installed_move_review_current(v.presentation, review_presentation, report, id, &g.library, &move_libraries)",
+            "installed_panel_scope_changed(&v.copy, &copy,",
+            "odin_body && matches!(&v.panel, FilePanel::Move) && v.presentation != panel_presentation",
+            "v.move_libraries.as_deref(), &move_libraries",
+        ] {
+            assert!(panel_scope.contains(&compact(guard)), "missing Installed Files panel scope guard: {guard}");
+        }
+        let (_, scope_guard) = source.split_once("fn installed_panel_scope_changed(")
+            .expect("Installed Files copy guard");
+        let (scope_guard, _) = scope_guard.split_once('}').expect("end of Installed Files copy guard");
+        assert!(scope_guard.contains(
+            "shown != current || move_presentation_changed || installed_move_list_changed(previous_libraries, current_libraries)"
+        ), "Installed Files retirement must keep copy, presentation and target-list guards");
+        for guard in [
+            "account: f.app.state.steam_id",
             "login_epoch: f.app.state.launch_epoch",
             "v.copy.login_epoch==copy.login_epoch",
-            "let panel_scope_changed = old.as_ref().is_some_and(|v| v.copy != copy",
-            "v.presentation != panel_presentation",
-            "installed_move_list_changed(v.move_libraries.as_deref(), &move_libraries)",
+            "(scan_revision, scan_state, mount_paired), locale, &snap.language",
+            "let review_presentation = installed_move_input(copy_key, true, locale, &snap.language);",
             "if panel_scope_changed {",
             "bp.focus.take_press();",
             "allow_scoped_panel && !retired && !panel_scope_changed && v.copy == copy",
