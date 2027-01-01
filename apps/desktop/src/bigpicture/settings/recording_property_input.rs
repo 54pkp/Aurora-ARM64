@@ -329,6 +329,11 @@ impl RecordingPropertyAvailability {
 pub(in crate::bigpicture) fn try_recording_property_policy(owner: Option<u64>, app: AppId)
     -> Option<Result<GameRecordingPolicy, &'static str>>
 {
+    try_recording_property_entry(owner, app).map(|row| row.map(crate::bigpicture::GameRecordingEntry::mode))
+}
+pub(in crate::bigpicture) fn try_recording_property_entry(owner: Option<u64>, app: AppId)
+    -> Option<Result<crate::bigpicture::GameRecordingEntry, &'static str>>
+{
     let Some(owner)=owner.filter(|owner|*owner!=0 && app!=0) else {
         return Some(Err("Recording account unavailable"));
     };
@@ -1605,7 +1610,7 @@ mod tests {
             return_visit:11,viewport:egui::ViewportId::ROOT};
         let make=|| {
             let (tx,receiver)=mpsc::sync_channel(1);
-            tx.try_send(Ok(BTreeMap::from([(42,P::RequestBackground)]))).ok().unwrap();
+            tx.try_send(Ok(BTreeMap::from([(42,P::RequestBackground.into())]))).ok().unwrap();
             PolicyWarmPending{key,serial:0,retry_error:None,surface:std::sync::Arc::new(()),deadline:now+Duration::from_secs(15),receiver,result:None,returned_frame:None,retired:false}
         };
         let cache=Mutex::new(BTreeMap::new());
@@ -1617,11 +1622,11 @@ mod tests {
         assert!(held.is_empty());
         drop(held);
         assert!(publish_policy_warm(&cache,&mut pending));
-        assert_eq!(cache.lock().unwrap()[&7].as_ref().unwrap()[&42],P::RequestBackground);
-        cache.lock().unwrap().insert(7,Ok(BTreeMap::from([(42,P::RequestManual)])));
+        assert_eq!(cache.lock().unwrap()[&7].as_ref().unwrap()[&42].mode(),P::RequestBackground);
+        cache.lock().unwrap().insert(7,Ok(BTreeMap::from([(42,P::RequestManual.into())])));
         let mut late=make(); assert!(late.collect());
         assert!(publish_policy_warm(&cache,&mut late));
-        assert_eq!(cache.lock().unwrap()[&7].as_ref().unwrap()[&42],P::RequestManual);
+        assert_eq!(cache.lock().unwrap()[&7].as_ref().unwrap()[&42].mode(),P::RequestManual);
         let empty=Mutex::new(BTreeMap::new());
         for changed in [None,Some(Key{owner:99,..key}),Some(Key{login:99,..key}),
             Some(Key{account_epoch:99,..key}),Some(Key{return_visit:12,..key}),
@@ -1678,7 +1683,7 @@ mod tests {
         }
         assert!(!pending.retired && pending.returned_frame.is_none());
         assert!(!pending.poll_from_viewport(origin, Some(&surface), Some(key), 20, true, now));
-        tx.send(Ok(BTreeMap::from([(42, P::RequestBackground), (43, P::Disabled)]))).unwrap();
+        tx.send(Ok(BTreeMap::from([(42, P::RequestBackground.into()), (43, P::Disabled.into())]))).unwrap();
         assert!(!pending.poll_from_viewport(other, Some(&foreign_surface), None, 901, false, now));
         assert!(pending.result.is_none() && pending.returned_frame == Some(20));
         assert!(pending.poll_from_viewport(origin, Some(&surface), Some(key), 21, false, now));
@@ -1686,7 +1691,7 @@ mod tests {
         assert!(publish_policy_warm(&cache, &mut pending));
         let stored = cache.lock().unwrap();
         let policies = stored[&key.owner].as_ref().unwrap();
-        assert_eq!((policies[&42], policies[&43]), (P::RequestBackground, P::Disabled));
+        assert_eq!((policies[&42].mode(), policies[&43].mode()), (P::RequestBackground, P::Disabled));
 
         // Loss of authority or a different game in the actual opener still
         // retires the result, as do an unproven Back and the existing deadline.
@@ -1696,7 +1701,7 @@ mod tests {
             (Some(key), true, 15),
         ] {
             let (tx, mut denied) = make();
-            tx.send(Ok(BTreeMap::from([(42, P::RequestBackground)]))).unwrap();
+            tx.send(Ok(BTreeMap::from([(42, P::RequestBackground.into())]))).unwrap();
             assert!(denied.poll_from_viewport(origin, Some(&surface), current, 20, direct,
                 now + Duration::from_secs(elapsed)));
             assert!(denied.retired);
@@ -1727,7 +1732,7 @@ mod tests {
         slot.advance(&br,now,||2,&cache,|_|panic!("second worker on B return"));
         assert_eq!(present(Some(M::Manual),true,None),Pres::Unavailable);
         assert!(slot.active.as_ref().unwrap().retired);
-        atx.send(Ok(BTreeMap::from([(42,P::RequestBackground)]))).unwrap();
+        atx.send(Ok(BTreeMap::from([(42,P::RequestBackground.into())]))).unwrap();
         // A cannot spend B's newer receipt even if painted in its other context.
         slot.advance(&ar,now,||2,&cache,|_|panic!("old context cannot start"));
         assert!(slot.active.is_none() && cache.lock().unwrap().is_empty());
@@ -1735,7 +1740,7 @@ mod tests {
         let (btx,brx)=mpsc::sync_channel(1);
         slot.advance(&br,now,||2,&cache,|key|{assert_eq!(key,b);Some(brx)});
         assert_eq!(slot.active.as_ref().unwrap().key,b);
-        btx.send(Ok(BTreeMap::from([(43,P::RequestManual)]))).unwrap();
+        btx.send(Ok(BTreeMap::from([(43,P::RequestManual.into())]))).unwrap();
         // Same viewport number from another Context is not the receipt.
         let mut foreign=Request::new(b,2,now);
         foreign.observe(Some(b),11,true,now);
@@ -1743,7 +1748,7 @@ mod tests {
         assert!(cache.lock().unwrap().is_empty());
         br.observe(Some(b),12,false,now);
         slot.advance(&br,now,||2,&cache,|_|panic!("no duplicate B read"));
-        assert_eq!(cache.lock().unwrap()[&b.owner].as_ref().unwrap()[&b.app],P::RequestManual);
+        assert_eq!(cache.lock().unwrap()[&b.owner].as_ref().unwrap()[&b.app].mode(),P::RequestManual);
         assert!(!cache.lock().unwrap()[&b.owner].as_ref().unwrap().contains_key(&a.app));
         assert_eq!(present(Some(M::Manual),true,Some(Ok(P::RequestManual))),Pres::GamePolicy);
         assert_eq!(present(Some(M::Off),true,Some(Ok(P::RequestManual))),Pres::MasterOff);
@@ -1819,23 +1824,23 @@ mod tests {
         let mut third=Request::new(third_key,3,now);
         let (tx,rx)=mpsc::sync_channel(1);
         slot.advance(&third,now,||3,&cache,|_|Some(rx));
-        tx.send(Ok(BTreeMap::from([(42,P::RequestBackground)]))).unwrap();
+        tx.send(Ok(BTreeMap::from([(42,P::RequestBackground.into())]))).unwrap();
         slot.advance(&second,now,||3,&cache,|_|panic!("stale scope"));
         assert_eq!(cache.lock().unwrap()[&key.owner],Err("fixture second read error"));
         third.observe(Some(third_key),5,true,now);
         slot.advance(&third,now,||3,&cache,|_|panic!("no fourth read"));
-        assert_eq!(cache.lock().unwrap()[&key.owner].as_ref().unwrap()[&key.app],P::RequestBackground);
+        assert_eq!(cache.lock().unwrap()[&key.owner].as_ref().unwrap()[&key.app].mode(),P::RequestBackground);
         let recovered=Some(Ok(P::RequestBackground));
 
         let cache=Mutex::new(BTreeMap::from([(key.owner,Err("fixture retry"))]));
         let mut slot=Slot::default();
         let (tx,rx)=mpsc::sync_channel(1);
         slot.advance(&third,now,||3,&cache,|_|Some(rx));
-        tx.send(Ok(BTreeMap::from([(42,P::RequestBackground)]))).unwrap();
-        cache.lock().unwrap().insert(key.owner,Ok(BTreeMap::from([(42,P::Disabled)])));
+        tx.send(Ok(BTreeMap::from([(42,P::RequestBackground.into())]))).unwrap();
+        cache.lock().unwrap().insert(key.owner,Ok(BTreeMap::from([(42,P::Disabled.into())])));
         third.observe(Some(third_key),6,false,now);
         slot.advance(&third,now,||3,&cache,|_|panic!("new successful value wins"));
-        assert_eq!(cache.lock().unwrap()[&key.owner].as_ref().unwrap()[&key.app],P::Disabled);
+        assert_eq!(cache.lock().unwrap()[&key.owner].as_ref().unwrap()[&key.app].mode(),P::Disabled);
 
         // Production preference projection, cue and text layout at all target
         // scales/locales, using only local synthetic policy readbacks.
@@ -2047,6 +2052,25 @@ mod tests {
         assert_eq!(project(M::Background, Ok(P::Inherit), 75), Some(75));
         assert_eq!(project(M::Background, Ok(P::Inherit), 0), Some(5));
         assert_eq!(project(M::Background, Ok(P::Inherit), u16::MAX), Some(120));
+        use crate::bigpicture::{GameRecordingEntry as Entry, GameRecordingPolicies, changed_game_retention as edit};
+        let original=GameRecordingPolicies::new();
+        let inherited=Entry::new(P::Inherit, None);
+        let cfg=(M::Background, 30);
+        let a=edit(Some(7),7,41,inherited,cfg,cfg,Ok(&original),Some(15)).unwrap();
+        assert_eq!(a[&41].effective_minutes(cfg.0,cfg.1),Some(15));
+        assert_eq!(a.get(&42).copied().unwrap_or_default().effective_minutes(cfg.0,cfg.1),Some(30));
+        assert!(original.is_empty(), "the other account/global never changes");
+        assert_eq!(edit(Some(7),7,41,a[&41],cfg,cfg,Ok(&a),None).unwrap(),original);
+        assert!(edit(Some(8),7,41,a[&41],cfg,cfg,Ok(&a),None).is_err());
+        assert!(edit(Some(7),7,41,inherited,cfg,cfg,Ok(&a),None).is_err(), "stale shown value");
+        assert!(edit(Some(7),7,41,inherited,cfg,cfg,Err("synthetic read failure"),Some(15)).is_err());
+        assert!(edit(Some(7),7,41,inherited,cfg,(M::Background,45),Ok(&original),Some(15)).is_err());
+        for master in [M::Off,M::Manual] {
+            assert!(edit(Some(7),7,41,inherited,(master,30),(master,30),Ok(&original),Some(15)).is_err());
+        }
+        let row=Entry::new(P::RequestBackground,Some(15));
+        assert_eq!(row.effective_minutes(M::Manual,30),Some(15));
+        assert_eq!(row.effective_minutes(M::Off,30),None);
     }
 
     #[test]

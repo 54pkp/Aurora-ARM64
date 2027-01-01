@@ -6775,7 +6775,36 @@ impl GameRecordingPolicy {
     }
 }
 
-type GameRecordingPolicies = std::collections::BTreeMap<u32, GameRecordingPolicy>;
+// Legacy entries stay bare mode strings; only games with their own duration
+// need the expanded wire representation. Missing entries inherit both values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum GameRecordingEntry {
+    Legacy(GameRecordingPolicy),
+    Scoped { mode: GameRecordingPolicy, buffer_minutes: u16 },
+}
+impl From<GameRecordingPolicy> for GameRecordingEntry {
+    fn from(mode: GameRecordingPolicy) -> Self { Self::Legacy(mode) }
+}
+impl Default for GameRecordingEntry {
+    fn default() -> Self { Self::Legacy(GameRecordingPolicy::Inherit) }
+}
+impl GameRecordingEntry {
+    fn mode(self) -> GameRecordingPolicy {
+        match self { Self::Legacy(mode) | Self::Scoped {mode, ..} => mode }
+    }
+    fn minutes(self) -> Option<u16> {
+        match self { Self::Legacy(_) => None, Self::Scoped {buffer_minutes, ..} => Some(buffer_minutes) }
+    }
+    fn new(mode: GameRecordingPolicy, minutes: Option<u16>) -> Self {
+        match minutes { Some(buffer_minutes) => Self::Scoped {mode, buffer_minutes}, None => Self::Legacy(mode) }
+    }
+    fn effective_minutes(self, master: RecordingMode, global_minutes: u16) -> Option<u16> {
+        settings::recording_property_input::recording_property_replay_retention(
+            self.mode().resolve(master), self.minutes().unwrap_or(global_minutes))
+    }
+}
+type GameRecordingPolicies = std::collections::BTreeMap<u32, GameRecordingEntry>;
 const GAME_RECORDING_POLICY_LIMIT: usize = 4096;
 type RecordingPolicyCache = std::sync::Mutex<std::collections::BTreeMap<u64, Result<GameRecordingPolicies, &'static str>>>;
 static GAME_RECORDING_POLICIES: std::sync::OnceLock<RecordingPolicyCache> = std::sync::OnceLock::new();
@@ -6788,7 +6817,7 @@ fn try_effective_recording_mode(launch: Option<RecordingIdentity>, global: Recor
     let Some((owner, app_id, _)) = launch else { return Some(global); };
     let cache = GAME_RECORDING_POLICIES.get()?.try_lock().ok()?;
     let policies = cache.get(&owner)?.as_ref().ok()?;
-    Some(policies.get(&app_id).copied().unwrap_or_default().resolve(global))
+    Some(policies.get(&app_id).copied().unwrap_or_default().mode().resolve(global))
 }
 
 fn game_recording_policy_path(owner: u64) -> Result<std::path::PathBuf, &'static str> {
@@ -6817,13 +6846,18 @@ fn read_game_recording_policy(owner: u64) -> Result<GameRecordingPolicies, &'sta
     }
     let text = std::fs::read_to_string(path).map_err(|_| "Capture settings unavailable")?;
     let rows: GameRecordingPolicies = serde_json::from_str(&text).map_err(|_| "Capture settings unavailable")?;
-    if rows.len() > GAME_RECORDING_POLICY_LIMIT || rows.contains_key(&0) {
+    if rows.len() > GAME_RECORDING_POLICY_LIMIT || rows.contains_key(&0)
+        || rows.values().any(|row| row.minutes().is_some_and(|n|
+            !(system::recording::MIN_BUFFER_MINUTES..=system::recording::MAX_BUFFER_MINUTES).contains(&n))) {
         return Err("Capture settings unavailable");
     }
     Ok(rows)
 }
 
 fn policy_for(owner: u64, app_id: u32) -> Result<GameRecordingPolicy, &'static str> {
+    entry_for(owner, app_id).map(GameRecordingEntry::mode)
+}
+fn entry_for(owner: u64, app_id: u32) -> Result<GameRecordingEntry, &'static str> {
     if owner == 0 || app_id == 0 { return Err("Recording account unavailable"); }
     let mut cache = game_recording_policy_cache().lock().unwrap_or_else(|e| e.into_inner());
     match cache.entry(owner).or_insert_with(|| read_game_recording_policy(owner)) {
@@ -6851,6 +6885,56 @@ fn effective_recording_mode(launch: Option<RecordingIdentity>, global: Recording
 
 pub(crate) fn game_recording_mode(app: &SteamApp, app_id: u32, global: RecordingMode) -> RecordingMode {
     game_recording_policy(app, app_id).map_or(RecordingMode::Off, |policy| policy.resolve(global))
+}
+
+// Pure compare-and-set over one verified account's current snapshot. A
+// missing/broken source must never become an empty/default writable map.
+fn changed_game_retention(
+    signed: Option<u64>, owner: u64, app_id: u32, shown: GameRecordingEntry,
+    shown_config: (RecordingMode, u16), live_config: (RecordingMode, u16),
+    source: Result<&GameRecordingPolicies, &'static str>, next: Option<u16>,
+) -> Result<GameRecordingPolicies, &'static str> {
+    if signed != Some(owner) || owner == 0 || app_id == 0 { return Err("Recording account unavailable"); }
+    let rows = source?;
+    if rows.get(&app_id).copied().unwrap_or_default() != shown || live_config != shown_config
+        || shown.effective_minutes(live_config.0, live_config.1).is_none() {
+        return Err("Recording state changed");
+    }
+    if next.is_some_and(|n| !(system::recording::MIN_BUFFER_MINUTES..=system::recording::MAX_BUFFER_MINUTES).contains(&n)) {
+        return Err("Recording state changed");
+    }
+    let mut updated = rows.clone();
+    let row = GameRecordingEntry::new(shown.mode(), next);
+    if row == GameRecordingEntry::default() { updated.remove(&app_id); } else { updated.insert(app_id, row); }
+    if updated.len() > GAME_RECORDING_POLICY_LIMIT { return Err("Capture settings unavailable"); }
+    Ok(updated)
+}
+
+fn set_game_recording_retention(
+    app: &SteamApp, owner: u64, app_id: u32, shown: GameRecordingEntry,
+    shown_config: (RecordingMode, u16), next: Option<u16>,
+) -> Result<(), &'static str> {
+    if signed_recording_owner(app) != Some(owner) || app_id == 0 { return Err("Recording account unavailable"); }
+    // Consistent order with the capture poller. This deliberate gesture is
+    // the only synchronous disk read/write; painting uses the warm cache.
+    let mut manager = RecordingManager::try_global().ok_or("Capture settings unavailable")?
+        .try_lock().map_err(|_| "Capture settings unavailable")?;
+    let config = (manager.config().mode, manager.config().buffer_minutes);
+    let path = game_recording_policy_path(owner)?;
+    let mut cache = game_recording_policy_cache().try_lock().map_err(|_| "Capture settings unavailable")?;
+    let cached = cache.get(&owner).and_then(|row| row.as_ref().ok()).ok_or("Capture settings unavailable")?;
+    let disk = read_game_recording_policy(owner)?;
+    if &disk != cached { return Err("Recording state changed"); }
+    let updated = changed_game_retention(signed_recording_owner(app), owner, app_id, shown,
+        shown_config, config, Ok(&disk), next)?;
+    if updated == disk { return Ok(()); }
+    let json = serde_json::to_string(&updated).map_err(|_| "Capture settings unavailable")?;
+    system::display_ergonomics::save_json_atomic_private(&path, &json).map_err(|_| "Capture settings unavailable")?;
+    manager.restrict_game_retention(owner, app_id, next);
+    match read_game_recording_policy(owner) {
+        Ok(saved) if saved == updated => { cache.insert(owner, Ok(saved)); Ok(()) },
+        _ => { cache.insert(owner, Err("Capture settings unavailable")); Err("Capture settings unavailable") }
+    }
 }
 
 pub(crate) fn set_game_recording_policy(app: &mut SteamApp, expected_owner: u64, app_id: u32,
@@ -6885,13 +6969,16 @@ pub(crate) fn set_game_recording_policy(app: &mut SteamApp, expected_owner: u64,
             Ok(policies) => policies,
             Err(reason) => return Err(*reason),
         };
-        if policies.get(&app_id).copied().unwrap_or_default() != expected {
+        let row = policies.get(&app_id).copied().unwrap_or_default();
+        if row.mode() != expected {
             return Err("Recording state changed");
         }
         if expected == next { return Ok(()); }
+        if &read_game_recording_policy(expected_owner)? != policies { return Err("Recording state changed"); }
         let mut updated = policies.clone();
-        if next == GameRecordingPolicy::Inherit { updated.remove(&app_id); }
-        else { updated.insert(app_id, next); }
+        let next_row = GameRecordingEntry::new(next, row.minutes());
+        if next_row == GameRecordingEntry::default() { updated.remove(&app_id); }
+        else { updated.insert(app_id, next_row); }
         if updated.len() > GAME_RECORDING_POLICY_LIMIT { return Err("Capture settings unavailable"); }
         let json = serde_json::to_string(&updated).map_err(|_| "Capture settings unavailable")?;
         system::display_ergonomics::save_json_atomic_private(&path, &json).map_err(|_| "Capture settings unavailable")?;
@@ -7150,6 +7237,21 @@ pub(crate) fn finish_property_recording_reveal(app: &mut SteamApp, ui: &Ui,
     Ok(true)
 }
 
+// All production review surfaces use this helper. A preference read only
+// limits an already approved review; it cannot create a review or a grant.
+fn confirm_recording_with_retention(app:&mut SteamApp, manager:&mut RecordingManager,
+    launch:Option<RecordingIdentity>,mode:RecordingMode,surface:RecordingSurface,now:Instant)->bool {
+    let duration = if mode == RecordingMode::Background {
+        let Some(scope)=app.recording_ui.target(launch).cloned() else { return false; };
+        let Ok(row)=entry_for(scope.account,scope.app_id) else { return false; };
+        if row.effective_minutes(manager.config().mode,manager.config().buffer_minutes).is_none() { return false; }
+        Some((scope,row.minutes()))
+    } else { None };
+    if !app.recording_ui.confirm(launch,mode,surface,now) { return false; }
+    if let Some((scope,minutes))=duration { manager.remember_reviewed_retention(scope,minutes); }
+    true
+}
+
 fn property_recording_action_inner(app: &mut SteamApp, app_id: u32, visit: u64,
     frame: u64, action: PropertyRecordingAction) -> Result<(), &'static str> {
     if action == PropertyRecordingAction::Cancel {
@@ -7160,10 +7262,9 @@ fn property_recording_action_inner(app: &mut SteamApp, app_id: u32, visit: u64,
     let launch = recording_identity(app).filter(|(_, id, _)| *id == app_id)
         .ok_or("No authorized game recording session")?;
     let scope = app.recording_ui.target(Some(launch)).cloned().ok_or("Recording scope changed or expired")?;
-    let mode = {
-        let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-        effective_recording_mode(Some(launch), manager.config().mode)
-    };
+    // Manager before properties-review/cache, as in the root receipt poll.
+    let mut manager=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
+    let mode=effective_recording_mode(Some(launch),manager.config().mode);
     if mode == RecordingMode::Off { return Err("Recording is turned off"); }
     let now = Instant::now();
     let mut pending = property_recording_review().lock().unwrap_or_else(|e| e.into_inner());
@@ -7189,7 +7290,7 @@ fn property_recording_action_inner(app: &mut SteamApp, app_id: u32, visit: u64,
                 review.action_frame = frame;
                 review.frame = frame;
                 Ok(())
-            } else if app.recording_ui.confirm(Some(launch), mode, RecordingSurface::Settings, now) {
+            } else if confirm_recording_with_retention(app,&mut manager,Some(launch),mode,RecordingSurface::Settings,now) {
                 review.confirmed = true;
                 review.action_frame = frame;
                 Ok(())
@@ -8755,6 +8856,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
             notices.push((t!("Recording"), t!("Recording authorization cancelled or expired").to_owned(), None));
         }
         let awaiting_return = app.recording_ui.awaiting_return();
+        if !awaiting_return { manager.retire_reviewed_retention(); }
         let manual_key_return=if !hard && !covered && !private && mode==RecordingMode::Manual{
             app.recording_ui.consume_manual_key_return(observed.as_ref(),instant)
         }else{None};
@@ -8773,6 +8875,14 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
             }
             let audio = take_property_recording_audio(&scope, mode);
             let started_unix_secs = system::recording::now_unix_secs();
+            let master = manager.config().mode;
+            let reviewed = manager.take_reviewed_retention(&scope);
+            let retention = || {
+                let ceiling=reviewed.ok_or("Recording scope changed or expired")?;
+                let row = entry_for(scope.account, scope.app_id)?;
+                if row.mode().resolve(master) != RecordingMode::Background { return Err("Recording state changed"); }
+                Ok((row.minutes(),ceiling))
+            };
             let result = match audio {
                 Err(reason) => Err(reason),
                 // Signed 13 b1a03036 uses 12 81090b4e: independently
@@ -8782,7 +8892,8 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 Ok(true) => match mode {
                     RecordingMode::Manual => manager.start_manual_scoped_with_game_audio(
                         &scope, started_unix_secs, mode),
-                    RecordingMode::Background => manager.start_background_capture_scoped_with_game_audio(&scope, mode),
+                    RecordingMode::Background => retention().and_then(|(minutes,ceiling)|
+                        manager.start_background_capture_scoped_with_game_audio_retention(&scope, mode, minutes, ceiling)),
                     RecordingMode::Off => Err("Recording is turned off"),
                 },
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -8792,7 +8903,8 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 Ok(false) => match mode {
                     RecordingMode::Manual => manager.start_manual_scoped_in_mode(
                         &scope, started_unix_secs, mode),
-                    RecordingMode::Background => manager.start_background_capture_scoped_in_mode(&scope, mode),
+                    RecordingMode::Background => retention().and_then(|(minutes,ceiling)|
+                        manager.start_background_capture_scoped_with_retention(&scope, mode, minutes, ceiling)),
                     RecordingMode::Off => Err("Recording is turned off"),
                 },
             };
@@ -10274,7 +10386,7 @@ fn request_recording_control_observed(app: &mut SteamApp, surface: RecordingSurf
             && app.recording_ui.sealed(launch, instant).is_none()
             && !app.recording_ui.recent_busy(launch)
             && app.recording_ui.review(launch, mode, surface, instant) => Ok(()),
-        RecordingUiAction::Confirm if app.recording_ui.confirm(launch, mode, surface, instant) => Ok(()),
+        RecordingUiAction::Confirm if confirm_recording_with_retention(app,&mut manager,launch,mode,surface,instant) => Ok(()),
         RecordingUiAction::ConfirmManualKey if cfg!(all(target_os="linux",target_arch="aarch64"))
             && surface==RecordingSurface::QuickAccess && admitted_qam_scene && mode==RecordingMode::Manual
             && !property_pending && app.recording_ui.sealed(launch,instant).is_none()
@@ -10550,9 +10662,16 @@ mod w20_recording_wake_tests {
             assert_eq!(policy.resolve(RecordingMode::Off),RecordingMode::Off);
         }
         let old: GameRecordingPolicies=serde_json::from_str(r#"{"11":"RequestBackground","22":"Disabled"}"#).unwrap();
-        assert_eq!(old.get(&11),Some(&RequestBackground));
-        assert_eq!(old.get(&22),Some(&Disabled));
-        assert_eq!(old.get(&33).copied().unwrap_or_default(),Inherit);
+        assert_eq!(old.get(&11).copied(),Some(GameRecordingEntry::Legacy(RequestBackground)));
+        assert_eq!(old.get(&22).copied(),Some(GameRecordingEntry::Legacy(Disabled)));
+        assert_eq!(old.get(&33).copied().unwrap_or_default().mode(),Inherit);
+        let mut mixed=old.clone();
+        mixed.insert(33,GameRecordingEntry::new(Inherit,Some(15)));
+        let wire=serde_json::to_value(&mixed).unwrap();
+        assert_eq!(wire["11"],serde_json::json!("RequestBackground"));
+        assert_eq!(wire["33"],serde_json::json!({"mode":"Inherit","buffer_minutes":15}));
+        assert_eq!(serde_json::from_value::<GameRecordingPolicies>(wire).unwrap(),mixed);
+        assert!(serde_json::from_str::<GameRecordingPolicies>(r#"{"33":{"mode":"Inherit","buffer_minutes":"unknown"}}"#).is_err());
         for global in [RecordingMode::Manual,RecordingMode::Background] {
             assert_eq!(Inherit.resolve(global),global);
             assert_eq!(Disabled.resolve(global),RecordingMode::Off);
