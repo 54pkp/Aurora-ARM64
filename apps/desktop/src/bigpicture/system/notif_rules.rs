@@ -1524,6 +1524,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn w53_friend_notification_channels_recover_after_durable_schedule_and_bad_read() {
+        use NotificationCategory::{FriendInGame, FriendOnline};
+        use PolicyReadState::{Invalid, Saved, Unreadable};
+        use PopupSchedule::{Always, Never, OutsideGames};
+        use PresentationChannel::{Popup, Sound, WhilePlaying};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-policy.json");
+        let app = AppNotificationKey::new(7, 31).unwrap();
+        let other_app = AppNotificationKey::new(7, 32).unwrap();
+        let mut cache = LivePolicyCache::default();
+        cache.refresh_at(&path, Instant::now());
+        let edit = |cache: &mut LivePolicyCache, change| {
+            let receipt = cache.observation().2.unwrap();
+            transact_policy_with_cache(&path, &receipt, change, save_policy_json_durable, Some(cache))
+                .unwrap()
+        };
+        let channels = |p: &NotificationPolicy, category, playing, key| {
+            (p.allows_category_for(category, playing, key), p.allows_sound_for(category, playing, key))
+        };
+
+        edit(&mut cache, PolicyEdit::Cell(FriendOnline, Popup, true));
+        edit(&mut cache, PolicyEdit::Cell(FriendOnline, Sound, false));
+        edit(&mut cache, PolicyEdit::Cell(FriendOnline, WhilePlaying, true));
+        edit(&mut cache, PolicyEdit::Cell(FriendInGame, Popup, true));
+        edit(&mut cache, PolicyEdit::Cell(FriendInGame, Sound, false));
+        edit(&mut cache, PolicyEdit::Cell(FriendInGame, WhilePlaying, true));
+        edit(&mut cache, PolicyEdit::AppCell(app, FriendInGame, Popup, Some(false)));
+        edit(&mut cache, PolicyEdit::AppCell(app, FriendInGame, Sound, Some(true)));
+        let visible = |cache: &mut LivePolicyCache| {
+            cache.read_at(&path, cache.last_check, LivePolicyCache::presentation_policy)
+        };
+        let check_open = |p: &NotificationPolicy| {
+            assert_eq!(channels(p, FriendOnline, true, None), (true, false));
+            assert_eq!(channels(p, FriendInGame, true, Some(app)), (false, true));
+            assert_eq!(channels(p, FriendInGame, true, Some(other_app)), (true, false));
+        };
+        check_open(&visible(&mut cache));
+
+        edit(&mut cache, PolicyEdit::Schedule(Never));
+        assert_eq!(channels(&visible(&mut cache), FriendOnline, false, None), (false, false));
+        assert_eq!(channels(&visible(&mut cache), FriendInGame, false, Some(app)), (false, false));
+        edit(&mut cache, PolicyEdit::Schedule(OutsideGames));
+        let during_game = visible(&mut cache);
+        assert_eq!(channels(&during_game, FriendOnline, true, None), (false, false));
+        assert_eq!(channels(&during_game, FriendInGame, true, Some(app)), (false, false));
+        assert_eq!(channels(&during_game, FriendOnline, false, None), (true, false));
+        assert_eq!(channels(&during_game, FriendInGame, false, Some(app)), (false, true));
+
+        edit(&mut cache, PolicyEdit::Schedule(Always));
+        edit(&mut cache, PolicyEdit::Cell(FriendInGame, WhilePlaying, false));
+        let blocked = visible(&mut cache);
+        assert_eq!(channels(&blocked, FriendOnline, true, None), (true, false));
+        assert_eq!(channels(&blocked, FriendInGame, true, Some(app)), (false, false));
+        assert_eq!(channels(&blocked, FriendInGame, false, Some(app)), (false, true));
+        let verified = edit(&mut cache, PolicyEdit::Cell(FriendInGame, WhilePlaying, true));
+        let saved = read_policy_revision(&path).unwrap();
+        assert_eq!(decode_policy_revision(&saved).unwrap(), verified);
+        check_open(&visible(&mut cache));
+
+        let retired = cache.observation().2.unwrap();
+        // A malformed external revision, and then a missing file during
+        // recovery, cannot show routine cards or act on the prior preview.
+        save_policy_json_durable(&path, "{").unwrap();
+        cache.refresh_at(&path, Instant::now());
+        let (faulted, state, receipt) = cache.observation();
+        assert!(matches!(state, Invalid));
+        assert!(receipt.is_none());
+        assert_eq!(channels(&faulted, FriendOnline, false, None), (false, false));
+        assert_eq!(channels(&faulted, FriendInGame, false, Some(app)), (false, false));
+        assert_eq!(cache.policy, verified);
+        assert_eq!(read_policy_revision(&path).unwrap(), b"{");
+
+        let parked = dir.path().join("synthetic-faulted.json");
+        std::fs::rename(&path, &parked).unwrap();
+        cache.refresh_at(&path, Instant::now());
+        let (missing, state, receipt) = cache.observation();
+        assert!(matches!(state, Unreadable));
+        assert!(receipt.is_none());
+        assert_eq!(channels(&missing, FriendOnline, true, None), (false, false));
+        assert_eq!(channels(&missing, FriendInGame, true, Some(app)), (false, false));
+
+        save_policy_json_durable(&path, std::str::from_utf8(&saved).unwrap()).unwrap();
+        cache.refresh_at(&path, Instant::now());
+        let (recovered, state, receipt) = cache.observation();
+        assert!(matches!(state, Saved));
+        assert!(receipt.is_some());
+        assert_eq!(recovered, verified);
+        assert_eq!(read_policy_revision(&path).unwrap(), saved);
+        check_open(&recovered);
+        assert_eq!(
+            transact_policy_with_cache(&path, &retired, PolicyEdit::Cell(FriendOnline, Popup, false),
+                |_, _| panic!("faulted preview may not write after recovery"), Some(&mut cache)),
+            Err(PolicyWriteError::Conflict),
+        );
+    }
+
+
+    #[test]
     fn w52_app_rules_inherit_and_revert_without_crossing_scope_or_gates() {
         use NotificationCategory::{AchievementUnlocked, ChatMessage, RecordingSaved};
         use PresentationChannel::{Popup, Sound, WhilePlaying};
