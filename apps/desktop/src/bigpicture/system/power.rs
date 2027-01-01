@@ -2220,6 +2220,96 @@ fn w52_m26a_battery_render_reads_once_per_frame_and_retires_on_wake() {
     textures.finish(&mut next);
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn m48a_battery_ui_drops_missing_pack_and_restores_same_level_from_new_source() {
+    use super::hardware_info::BatteryStatus as Phase;
+    use super::telemetry::{Battery, Charge, Details, QamBatteryReadback};
+    use HeaderBatteryKind as Kind;
+    use std::time::{Duration, Instant};
+
+    let ctx = egui::Context::default();
+    let start = Instant::now();
+    let present = |elapsed, wake, ac| {
+        let charge = if ac { Charge::Charging } else { Charge::Discharging };
+        BatteryUiSnapshot::from_worker(
+            Battery::Present {
+                percent: Some(17),
+                charge,
+                details: Details::default(),
+            },
+            Some(QamBatteryReadback {
+                ticket: (start + Duration::from_secs(elapsed), wake),
+                percent: Some(17),
+                direction: Some(ac),
+                full: false,
+                stopped: false,
+                low: false,
+                fault: false,
+                seconds: None,
+                power_mw: None,
+                ac_input_mw: None,
+                ac: Some(ac),
+                temp_tenths_c: None,
+                active_charge: None,
+            }),
+        )
+    };
+    let charging = present(0, 41, true);
+    let discharging = present(2, 41, false);
+    let after_wake = present(3, 42, true);
+    // This is the exact fallback used when the original worker ticket is
+    // missing, contended, expired, or no longer belongs to the current wake.
+    let missing = BatteryUiSnapshot::from_worker(Battery::Unknown, None);
+    let absent = BatteryUiSnapshot::from_worker(Battery::Absent, None);
+
+    assert_eq!(charging.display.kind, Kind::Charging);
+    assert!(charging.display.green());
+    assert!(!charging.display.low_level());
+    assert_eq!(discharging.display.kind, Kind::Low);
+    assert!(!discharging.display.green());
+    assert!(discharging.display.low_level());
+    assert_eq!(discharging.phase, Phase::Discharging);
+    assert_eq!(charging.display.percent, discharging.display.percent);
+    assert_ne!(charging.detail, discharging.detail);
+    assert_eq!(missing.display.kind, Kind::Unknown);
+    assert!(missing.display.visible());
+    assert_eq!(missing.display.percent, None);
+    assert_eq!(missing.display.power_source, None);
+    assert_eq!(missing.display.charge_limit, None);
+    assert_eq!(missing.phase, Phase::Unknown);
+    assert_eq!(missing.worker_ticket, None);
+    assert_eq!(absent.display.kind, Kind::Absent);
+    assert!(!absent.display.visible());
+    assert_ne!(missing.detail, absent.detail);
+
+    for (expected, wake, check_wake_cut) in [
+        (&charging, 41, false),
+        (&missing, 41, false),
+        (&discharging, 41, true),
+        (&after_wake, 42, false),
+    ] {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let reading = frame_battery_with(ui.ctx(), wake, || expected.clone());
+            assert_eq!(&reading, expected);
+            // Both consumers share the first observation, even if the worker
+            // changes its publication between the two reads in this frame.
+            assert_eq!(
+                frame_battery_with(ui.ctx(), wake, || panic!("read twice in one frame")),
+                reading,
+            );
+            if check_wake_cut {
+                assert_eq!(
+                    frame_battery_with(ui.ctx(), 42, || missing.clone()),
+                    missing,
+                );
+            }
+        });
+        crate::test_textures::finish_frame(&ctx, &mut output);
+    }
+    assert_eq!(after_wake.worker_ticket, Some((start + Duration::from_secs(3), 42)));
+}
+
 #[cfg(test)]
 #[test]
 fn w52_m24r_header_measured_limit_never_infers_protection() {

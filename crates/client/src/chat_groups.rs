@@ -105,7 +105,7 @@ impl From<&ChatGroup> for MemberEpoch {
 // Never use a voice lease or an invitation/preview as text-history authority.
 // The join and room floors share the original pre-enqueue community clock.
 #[derive(Clone, PartialEq, Eq)]
-struct HistoryIdentity {
+struct TextRoleIdentity {
     joined: u32,
     rank: i32,
     roles: BTreeSet<u64>,
@@ -113,19 +113,25 @@ struct HistoryIdentity {
     grants: Vec<(u64, bool)>,
 }
 
-impl HistoryIdentity {
+impl TextRoleIdentity {
     fn new(g: &ChatGroup) -> Self {
-        let mut grants: Vec<_> = g.role_actions.iter().map(|a| (a.role_id, a.can_view_history)).collect();
+        Self::for_grant(g, |a| a.can_view_history)
+    }
+    fn for_grant(g: &ChatGroup, grant: fn(&ChatRoleActions) -> bool) -> Self {
+        let mut grants: Vec<_> = g.role_actions.iter().map(|a| (a.role_id, grant(a))).collect();
         grants.sort_unstable();
         Self { joined: g.time_joined, rank: g.my_rank, roles: g.my_role_ids.iter().copied().collect(),
             default_role: g.default_role_id, grants }
     }
     fn header(&mut self, update: &ChatGroup) {
+        self.header_grant(update, |a| a.can_view_history);
+    }
+    fn header_grant(&mut self, update: &ChatGroup, grant: fn(&ChatRoleActions) -> bool) {
         // Header-only updates carry no authenticated role assignment. Preserve
         // the signed assignment, never substitute an invited/preview actor.
         if update.default_role_id != 0 { self.default_role = update.default_role_id; }
         if !update.role_actions.is_empty() {
-            self.grants = update.role_actions.iter().map(|a| (a.role_id, a.can_view_history)).collect();
+            self.grants = update.role_actions.iter().map(|a| (a.role_id, grant(a))).collect();
             self.grants.sort_unstable();
         }
     }
@@ -138,11 +144,11 @@ impl HistoryIdentity {
 }
 
 pub(crate) fn confirmed_room_history(group: &ChatGroup, room: ChatRoomId) -> bool {
-    exact_room(group, room, false) && HistoryIdentity::new(group).allows()
+    exact_room(group, room, false) && TextRoleIdentity::new(group).allows()
 }
 
 pub(crate) fn readable_text_rooms(group: &ChatGroup) -> BTreeSet<ChatRoomId> {
-    if !HistoryIdentity::new(group).allows() { return BTreeSet::new(); }
+    if !TextRoleIdentity::new(group).allows() { return BTreeSet::new(); }
     unique_text_rooms(&group.rooms)
 }
 
@@ -159,28 +165,151 @@ pub(crate) fn unique_text_rooms(rooms: &[ChatRoomChannel]) -> BTreeSet<ChatRoomI
 #[derive(Clone)]
 struct TextHistoryRooms {
     detail_order: u64,
-    member: HistoryIdentity,
+    member: TextRoleIdentity,
     rooms: BTreeMap<ChatRoomId, u64>,
+    // Only installed by the authenticated GetMy response with a matching joined user row.
+    posting: Option<PostingRooms>,
 }
 
 impl TextHistoryRooms {
     fn replace(&mut self, rooms: &[ChatRoomChannel]) {
-        let old = std::mem::take(&mut self.rooms);
-        let mut seen = BTreeSet::new();
-        let floor = crate::session::community_order();
-        for room in rooms {
-            if !seen.insert(room.id) { self.rooms.remove(&room.id); continue; }
-            if room.id != 0 && !room.voice_allowed {
-                self.rooms.insert(room.id, old.get(&room.id).copied().unwrap_or(floor));
-            }
-        }
+        replace_room_floors(&mut self.rooms, rooms);
     }
-    fn policy_changed(&mut self, member: HistoryIdentity) {
+    fn policy_changed(&mut self, member: TextRoleIdentity) {
         if member != self.member {
             self.member = member;
             let floor = crate::session::community_order();
             self.rooms.values_mut().for_each(|v| *v = floor);
         }
+    }
+}
+
+fn replace_room_floors(floors: &mut BTreeMap<ChatRoomId, u64>, rooms: &[ChatRoomChannel]) {
+    let old = std::mem::take(floors);
+    let next = crate::session::community_order();
+    *floors = unique_text_rooms(rooms).into_iter().map(|id| {
+        (id, old.get(&id).copied().unwrap_or(next))
+    }).collect();
+}
+
+#[derive(Clone)]
+struct PostingRooms {
+    policy: TextRoleIdentity,
+    rooms: BTreeMap<ChatRoomId, u64>,
+    since: u64,
+}
+
+impl PostingRooms {
+    fn install(slot: &mut Option<Self>, group: &ChatGroup) {
+        let policy = TextRoleIdentity::for_grant(group, |a| a.can_chat);
+        let entry = slot.get_or_insert_with(|| Self {
+            policy: policy.clone(), rooms: Default::default(), since: crate::session::community_order(),
+        });
+        entry.set_policy(policy);
+        replace_room_floors(&mut entry.rooms, &group.rooms);
+    }
+
+    fn set_policy(&mut self, policy: TextRoleIdentity) {
+        if self.policy != policy {
+            self.policy = policy;
+            self.since = crate::session::community_order();
+        }
+    }
+
+    // A detail/preview response cannot create a write grant or add a room.
+    // Confirmed denial, an ambiguous personal row or a changed rank retires old work.
+    fn narrow(&mut self, group: &ChatGroup, me: SteamId) {
+        let rooms = unique_text_rooms(&group.rooms);
+        self.rooms.retain(|id, _| rooms.contains(id));
+        let mut policy = self.policy.clone();
+        policy.header_grant(group, |a| a.can_chat);
+        let mut mine = group.members.iter().filter(|m| m.steam_id == me);
+        if let Some(m) = mine.next() {
+            policy.rank = if mine.next().is_none() { m.rank } else { 0 };
+            policy.roles = m.role_ids.iter().copied().collect();
+        }
+        if !self.policy.allows() && policy.allows() { return; }
+        self.set_policy(policy);
+    }
+
+    fn generation(&self, room: ChatRoomId) -> Option<u64> {
+        if !self.policy.allows() { return None; }
+        self.rooms.get(&room).map(|v| (*v).max(self.since))
+    }
+}
+
+// One binding per engine, not a global account lookup. A caller
+// captures the exact grant before the command enters the actor mailbox. A weak
+// origin never keeps a finished/replaced login alive or switches to its successor.
+#[derive(Clone, Default)]
+pub(crate) struct TextOutbox(Arc<Mutex<std::sync::Weak<TextSession>>>);
+
+pub(crate) struct TextSession {
+    active: ActiveGroups,
+    owner: SteamId,
+    conn: Connection,
+}
+
+pub(crate) struct TextTicket {
+    origin: std::sync::Weak<TextSession>,
+    group: GroupChatId,
+    room: ChatRoomId,
+    generation: u64,
+}
+
+impl TextOutbox {
+    pub(crate) fn bind(&self, active: &ActiveGroups, conn: &Connection, owner: SteamId, live: bool)
+        -> Option<Arc<TextSession>>
+    {
+        let current = (live && group_transport_current(conn, owner)).then(|| Arc::new(TextSession {
+            active: active.clone(), owner, conn: conn.clone(),
+        }));
+        *self.0.lock().ok()? = current.as_ref().map(Arc::downgrade).unwrap_or_default();
+        current
+    }
+
+    pub(crate) fn ticket(&self, group: GroupChatId, room: ChatRoomId) -> Option<TextTicket> {
+        let origin = self.0.lock().ok()?.clone();
+        let session = origin.upgrade()?;
+        let roster = session.active.state.lock().ok()?;
+        if !group_transport_current(&session.conn, session.owner) { return None; }
+        let generation = roster.post_generation(group, room)?;
+        Some(TextTicket { origin, group, room, generation })
+    }
+}
+
+impl TextTicket {
+    pub(crate) fn for_owner(&self, owner: SteamId) -> bool {
+        self.with_current(|s| s.owner == owner).unwrap_or(false)
+    }
+
+    pub(crate) fn admits(&self, current: Option<&Arc<TextSession>>, owner: SteamId, group: GroupChatId, room: ChatRoomId) -> bool {
+        current.is_some_and(|s| s.owner == owner && (self.group, self.room) == (group, room)
+            && self.origin.ptr_eq(&Arc::downgrade(s))) && self.with_current(|_| ()).is_some()
+    }
+
+    pub(crate) fn with_current<T>(&self, f: impl FnOnce(&TextSession) -> T) -> Option<T> {
+        let session = self.origin.upgrade()?;
+        let roster = session.active.state.lock().ok()?;
+        if !group_transport_current(&session.conn, session.owner)
+            || roster.post_generation(self.group, self.room) != Some(self.generation) { return None; }
+        Some(f(&session))
+    }
+
+    // request_with enqueues synchronously on its first poll. Serialize that poll,
+    // and delivery of the terminal result, against registry changes. The lock
+    // is released at every Pending; never hold it across network I/O or resend.
+    async fn dispatch<F: std::future::Future>(&self, call: F, finish: impl FnOnce(F::Output)) -> bool {
+        use std::task::Poll;
+        let mut call = std::pin::pin!(call);
+        let mut finish = Some(finish);
+        std::future::poll_fn(|cx| self.with_current(|_| match call.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(result) => {
+                if let Some(finish) = finish.take() { finish(result); }
+                Poll::Ready(true)
+            }
+        }).unwrap_or(Poll::Ready(false))).await
     }
 }
 
@@ -209,6 +338,11 @@ impl HistoryRead {
 }
 
 impl GroupSubscriptions {
+    fn post_generation(&self, group: GroupChatId, room: ChatRoomId) -> Option<u64> {
+        if self.retired { return None; }
+        self.history.get(&group)?.posting.as_ref()?.generation(room)
+    }
+
     fn history_generation(&self, group: GroupChatId, room: ChatRoomId) -> Option<u64> {
         let current = self.history.get(&group)?;
         if self.retired || !current.member.allows() { return None; }
@@ -337,7 +471,7 @@ impl ActiveGroups {
         }
     }
 
-    fn header_updated(&self, group: &ChatGroup) {
+    fn header_updated(&self, group: &ChatGroup, disabled: bool) {
         let mut s = self.state.lock().unwrap();
         s.revision += 1;
         s.record_invite_change(group.id);
@@ -345,6 +479,13 @@ impl ActiveGroups {
             let mut identity = h.member.clone();
             identity.header(group);
             h.policy_changed(identity);
+            if disabled {
+                h.posting = None;
+            } else if let Some(post) = &mut h.posting {
+                let mut policy = post.policy.clone();
+                policy.header_grant(group, |a| a.can_chat);
+                post.set_policy(policy);
+            }
         }
     }
 
@@ -357,13 +498,15 @@ impl ActiveGroups {
 
     // A subscribed preview or a partial detail row may narrow an existing
     // membership, but never creates one. Serialize detail with the UI event.
-    fn publish_details(&self, revision: u64, order: u64, me: SteamId, updates: Vec<ChatGroup>, sink: &Sink) -> bool {
+    fn publish_details(&self, revision: u64, order: u64, me: SteamId, updates: Vec<(ChatGroup, bool)>, sink: &Sink) -> bool {
         let mut s = self.state.lock().unwrap();
         if s.retired || s.revision != revision { return false; }
-        for mut group in updates {
+        for (mut group, deny_post) in updates {
             if let Some(h) = s.history.get_mut(&group.id) {
                 if order <= h.detail_order { continue; }
                 h.detail_order = order;
+                if deny_post { h.posting = None; }
+                else if let Some(post) = &mut h.posting { post.narrow(&group, me); }
                 let mut identity = h.member.clone();
                 identity.header(&group);
                 if let Some(mine) = group.members.iter().find(|m| m.steam_id == me) {
@@ -526,7 +669,10 @@ impl ActiveGroups {
         state.revision += 1;
         state.record_invite_change(group);
         let revision = state.revision;
-        if let Some(h) = state.history.get_mut(&group) { h.replace(rooms); }
+        if let Some(h) = state.history.get_mut(&group) {
+            h.replace(rooms);
+            if let Some(post) = &mut h.posting { replace_room_floors(&mut post.rooms, rooms); }
+        }
         if let Some(existing) = state.voice_rooms.get_mut(&group) {
             *existing = voice_room_leases(rooms, Some(existing), revision);
             let versions = existing.iter().map(|(&id, roster)| (id, roster.version)).collect();
@@ -551,7 +697,10 @@ impl ActiveGroups {
         let mut state = self.state.lock().unwrap();
         state.revision += 1;
         state.record_invite_change(group);
-        if let Some(h) = state.history.get_mut(&group) { h.rooms.remove(&room); }
+        if let Some(h) = state.history.get_mut(&group) {
+            h.rooms.remove(&room);
+            if let Some(post) = &mut h.posting { post.rooms.remove(&room); }
+        }
         if let Some(existing) = state.voice_rooms.get_mut(&group)
             && existing.remove(&room).is_some()
         {
@@ -644,7 +793,13 @@ fn replace_active(active: &ActiveGroups, revision: u64, groups: &[ChatGroup]) ->
     install_roster(active, revision, groups, &groups.iter().map(|g| g.id).collect())
 }
 
+#[cfg(any(test, feature = "desktop-chat-roster-test"))]
 fn install_roster(active: &ActiveGroups, revision: u64, groups: &[ChatGroup], history_ids: &BTreeSet<GroupChatId>) -> bool {
+    install_roster_checked(active, revision, groups, history_ids, &BTreeSet::new())
+}
+
+fn install_roster_checked(active: &ActiveGroups, revision: u64, groups: &[ChatGroup],
+    history_ids: &BTreeSet<GroupChatId>, contradictory: &BTreeSet<GroupChatId>) -> bool {
     let mut guard = active.state.lock().unwrap();
     if guard.retired || revision != guard.revision {
         return false;
@@ -663,14 +818,16 @@ fn install_roster(active: &ActiveGroups, revision: u64, groups: &[ChatGroup], hi
             continue;
         }
         if history_ids.contains(&group.id) && !guard.history_barrier.contains_key(&group.id) && group.time_joined != 0 {
-            let identity = HistoryIdentity::new(group);
+            let identity = TextRoleIdentity::new(group);
             let previous = histories.remove(&group.id);
             if previous.as_ref().is_some_and(|h| h.member != identity
                 || h.rooms.keys().copied().collect::<BTreeSet<_>>() != unique_text_rooms(&group.rooms)) {
                 guard.record_invite_change(group.id);
             }
             let mut entry = previous.unwrap_or_else(|| TextHistoryRooms {
-                member: identity.clone(), rooms: BTreeMap::new(), detail_order: 0 });
+                member: identity.clone(), rooms: BTreeMap::new(), posting: None, detail_order: 0 });
+            if contradictory.contains(&group.id) { entry.posting = None; }
+            else { PostingRooms::install(&mut entry.posting, group); }
             entry.policy_changed(identity);
             entry.replace(&group.rooms);
             guard.history.insert(group.id, entry);
@@ -1075,9 +1232,12 @@ pub fn load_my_groups(conn: Connection, me: SteamId, active: ActiveGroups, sink:
             Ok(r) => {
                 let mut groups = Vec::with_capacity(r.chat_room_groups.len());
                 let mut history_ids = BTreeSet::new();
+                let mut seen_groups = BTreeSet::new();
+                let mut contradictory = BTreeSet::new();
                 let mut need_personas = HashSet::new();
                 for pair in &r.chat_room_groups {
                     let Some(summary) = &pair.group_summary else { continue };
+                    if !seen_groups.insert(summary.chat_group_id()) { contradictory.insert(summary.chat_group_id()); }
                     if summary.disabled() || summary.chat_group_id() == 0 { continue; }
                     let g = group_from_summary(summary, pair.user_chat_group_state.as_ref());
                     if pair.user_chat_group_state.as_ref().is_some_and(|u| u.chat_group_id() == g.id && u.time_joined() != 0) {
@@ -1092,7 +1252,7 @@ pub fn load_my_groups(conn: Connection, me: SteamId, active: ActiveGroups, sink:
                     groups.push(g);
                 }
                 let ids: Vec<u64> = groups.iter().map(|g| g.id).collect();
-                if !group_transport_current(&conn, me) || !install_roster(&active, revision, &groups, &history_ids)
+                if !group_transport_current(&conn, me) || !install_roster_checked(&active, revision, &groups, &history_ids, &contradictory)
                     || !active.publish_voice_snapshot(revision, groups, &sink)
                 {
                     return; // A newer membership read or a live revocation superseded this.
@@ -1138,7 +1298,16 @@ async fn activate_groups(
                 let mut g = ChatGroup { id: gid, virtualized_members: virtualized.contains(&gid), ..Default::default() };
                 apply_group_state(&mut g, st, None, me);
                 need_personas.extend(g.members.iter().map(|m| m.steam_id));
-                updates.push(g);
+                // Inspect the raw member rows before the presentation conversion drops
+                // non-joined entries. An omitted virtualized row is not a leave.
+                let mut mine = st.members.iter().filter(|m| account_to_steam_id(m.accountid()) == me);
+                let member = mine.next();
+                let deny_post = st.header_state.as_ref().is_some_and(|h| h.disabled())
+                    || st.kicked.iter().any(|m| account_to_steam_id(m.accountid()) == me)
+                    || mine.next().is_some() || member.is_some_and(|m|
+                        !matches!(m.state(), EChatRoomJoinState::KEChatRoomJoinStateJoined | EChatRoomJoinState::KEChatRoomJoinStateDefault))
+                    || (!g.virtualized_members && !st.members.is_empty() && member.is_none());
+                updates.push((g, deny_post));
             }
             if !group_transport_current(&conn, me) || !active.publish_details(revision, detail_order, me, updates, &sink) {
                 return;
@@ -1208,19 +1377,27 @@ pub(crate) fn load_history(conn: Connection, me: SteamId, read: HistoryRead, bef
     });
 }
 
-pub fn send_message(conn: Connection, me: SteamId, group_id: GroupChatId, chat_id: ChatRoomId, text: String, sink: Sink) {
+pub(crate) fn send_message(ticket: TextTicket, text: String, sink: Sink) {
     tokio::spawn(async move {
-        if group_id == 0 || chat_id == 0 || !group_transport_current(&conn, me) {
-            sink(Event::ChatTextUnconfirmed);
-            return;
-        }
+        let Some((conn, me)) = ticket.with_current(|s| (s.conn.clone(), s.owner)) else {
+            sink(Event::ChatTextUnconfirmed); return;
+        };
+        let (group_id, chat_id) = (ticket.group, ticket.room);
         let req = CChatRoomSendChatMessageRequest {
             chat_group_id: Some(group_id),
             chat_id: Some(chat_id),
             message: Some(text.clone()),
-            echo_to_sender: Some(true),
+            // The scoped RPC receipt is the local echo. A second uncorrelated
+            // self-echo could arrive after a leave/rejoin of these numeric IDs.
+            echo_to_sender: Some(false),
         };
-        match conn.call::<_, CChatRoomSendChatMessageResponse>("ChatRoom.SendChatMessage#1", &req).await {
+        // Never select the unauthenticated service opcode for this write.
+        let call = async {
+            let header = CMsgProtoBufHeader { target_job_name: Some("ChatRoom.SendChatMessage#1".into()), steamid: Some(me), ..Default::default() };
+            let reply = conn.request_with(emsg::SERVICE_METHOD_CALL_FROM_CLIENT, header, &req).await?;
+            reply.check()?.body::<CChatRoomSendChatMessageResponse>()
+        };
+        if !ticket.dispatch(call, |result| match result {
             Ok(r) => {
                 let raw = if r.modified_message().is_empty() { &text } else { r.modified_message() };
                 let parsed = model::chat::parse_message(raw);
@@ -1241,7 +1418,7 @@ pub fn send_message(conn: Connection, me: SteamId, group_id: GroupChatId, chat_i
                 }));
             }
             Err(e) => sink(Event::Error(format!("Message not sent: {e}"))),
-        }
+        }).await { sink(Event::ChatTextUnconfirmed); }
     });
 }
 
@@ -2381,7 +2558,7 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
             // Role-action/header changes invalidate a concurrent group-management read.
             let mut g = ChatGroup { id: h.chat_group_id(), ..Default::default() };
             apply_header(&mut g, h);
-            active.header_updated(&g);
+            active.header_updated(&g, h.disabled());
             sink(Event::GroupHeaderUpdated(g));
         }
     } else if name.starts_with("ChatRoomClient.NotifyChatRoomGroupRoomsChange") {
@@ -2516,7 +2693,7 @@ mod tests {
         send(&mut state,new,O::Loading);
         let mut deny = g.clone();
         deny.role_actions[0].can_view_history = false;
-        active.header_updated(&deny);
+        active.header_updated(&deny, false);
         send(&mut state,new,O::Failed);
         send(&mut state,new,O::Page{more:false,messages:vec![row(20)]});
         assert!(state.group_history_status(4,2,Some(before)).is_none());
@@ -2562,9 +2739,9 @@ mod tests {
         let current = active.history_request(4, 2, order()).unwrap();
         let mut deny = g.clone();
         deny.role_actions[0].can_view_history = false; // can_chat remains true
-        active.header_updated(&deny);
+        active.header_updated(&deny, false);
         assert!(active.history_request(4, 2, order()).is_none());
-        active.header_updated(&g);
+        active.header_updated(&g, false);
         assert!(!current.with_current(|| rows.push(9)));
         let home = active.history_request(4, 2, order()).unwrap();
         let away = active.history_request(4, 3, order()).unwrap();
@@ -2703,13 +2880,65 @@ mod tests {
         assert_ne!(active.voice_room_lease(7, 8), Some(original_lease));
     }
 
+    #[test]
+    fn m47k_posting_has_independent_permission_and_exact_room_generations() {
+        let a = ActiveGroups::default();
+        let room = |id| ChatRoomChannel { id, ..Default::default() };
+        let mut group = ChatGroup { id: 7, time_joined: 2, my_rank: 20, default_role_id: 4,
+            role_actions: vec![ChatRoleActions { role_id: 4, can_chat: true, ..Default::default() }],
+            rooms: vec![room(8), room(9)], ..Default::default() };
+        let post = |room| a.state.lock().unwrap().post_generation(7, room);
+        let install = |g: &ChatGroup| assert!(replace_active(&a, a.snapshot_revision(), std::slice::from_ref(g)));
+        assert!(install_roster(&a, a.snapshot_revision(), &[group.clone()], &Default::default()));
+        assert!(post(8).is_none()); // subscription/preview without matching joined user state
+        install(&group);
+        let first = post(8).unwrap();
+        assert!(a.state.lock().unwrap().history_generation(7, 8).is_none()); // send-only role
+        let sibling = post(9).unwrap();
+        a.update_voice_rooms(7, &[room(8), room(8), room(9)]);
+        assert!(post(8).is_none());
+        assert_eq!(post(9), Some(sibling));
+        a.update_voice_rooms(7, &group.rooms);
+        assert_ne!(post(8), Some(first));
+        let before = post(8).unwrap();
+        group.role_actions[0].can_view_history = true;
+        a.header_updated(&group, false);
+        assert_eq!(post(8), Some(before)); // a history-only change is not a post transition
+        group.role_actions[0].can_chat = false;
+        a.header_updated(&group, false);
+        assert!(post(8).is_none());
+        assert!(a.state.lock().unwrap().history_generation(7, 8).is_some());
+        group.role_actions[0].can_chat = true;
+        a.header_updated(&group, false);
+        assert_ne!(post(8), Some(before));
+        let before_leave = post(8).unwrap();
+        a.retire_text_history(7);
+        assert!(post(8).is_none());
+        install(&group);
+        assert!(post(8).is_some_and(|v| v != before_leave));
+        let before_disconnect = post(8).unwrap();
+        a.disconnect_rooms(&[7]);
+        assert!(post(8).is_none());
+        install(&group);
+        assert!(post(8).is_some_and(|v| v != before_disconnect));
+        a.header_updated(&group, true);
+        assert!(post(8).is_none());
+    }
+
     #[tokio::test]
     async fn w52_closed_group_transport_reports_unconfirmed_not_success_or_retry() {
         let conn = Connection::closed();
         conn.set_session(5, 1); // A remembered owner/session does not make a closed transport live.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let output: Sink = Arc::new(move |event| { tx.send(event).unwrap(); });
-        send_message(conn, 5, 7, 8, "synthetic".into(), output);
+        let active = ActiveGroups::default();
+        let g = ChatGroup { id: 7, time_joined: 1, my_rank: 50,
+            rooms: vec![ChatRoomChannel { id: 8, ..Default::default() }], ..Default::default() };
+        assert!(replace_active(&active, active.snapshot_revision(), &[g]));
+        let generation = active.state.lock().unwrap().history[&7].posting.as_ref().unwrap().generation(8).unwrap();
+        let origin = Arc::new(TextSession { active, owner: 5, conn });
+        let ticket = TextTicket { origin: Arc::downgrade(&origin), group: 7, room: 8, generation };
+        send_message(ticket, "synthetic".into(), output);
 
         assert!(matches!(rx.recv().await, Some(Event::ChatTextUnconfirmed)));
         assert!(rx.recv().await.is_none());

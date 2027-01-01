@@ -247,4 +247,44 @@ mod tests {
             reread + Duration::from_secs(5)
         ));
     }
+
+    #[test]
+    fn m47u_resume_rejects_prior_day_even_if_the_label_and_minute_phase_match() {
+        let then = Instant::now();
+        let offset = 20_700;
+        let utc = 2 * 86_400 + 18 * 3600 + 14 * 60 + 59;
+        let old = Reading::from_offset(utc, offset).unwrap();
+        let key = |r: &Reading| Some((r.utc_minute, r.window));
+        assert_eq!(old.label, "23:59");
+        assert!(!should_read(utc, key(&old), Some(then), then));
+
+        // Model a monotonic source that barely advanced during suspension.
+        // The old sample is young in monotonic time but wrong for today's wall time.
+        let now = then + Duration::from_millis(1);
+        let wake = utc + 86_400;
+        assert!(age_remaining(now, then, MAX_AGE).is_some());
+        let same_time_next_day = Reading::from_offset(wake, offset).unwrap();
+        assert_eq!(same_time_next_day.label, old.label);
+        assert_ne!(same_time_next_day.utc_minute, old.utc_minute);
+        assert!(!sample_is_current(wake, old.utc_minute, old.window));
+        assert!(should_read(wake, key(&old), Some(then), now));
+        assert!(!should_read(wake, key(&same_time_next_day), Some(now), now));
+
+        let midnight = wake + 1;
+        assert_eq!(same_time_next_day.window.1, midnight);
+        assert!(should_read(
+            midnight,
+            key(&same_time_next_day),
+            Some(now),
+            now
+        ));
+        let current = Reading::from_offset(midnight, offset).unwrap();
+        assert_eq!(current.label, "00:00");
+        assert!(sample_is_current(
+            midnight,
+            current.utc_minute,
+            current.window
+        ));
+        assert!(!sample_is_current(wake, current.utc_minute, current.window));
+    }
 }

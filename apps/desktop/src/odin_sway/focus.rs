@@ -1778,7 +1778,7 @@ pub(super) struct MenuFullscreen {
     workspace: u64,
     xid: Option<u64>,
     path: Vec<u64>,
-    native_bounds: Option<split::NativeMenuBounds>,
+    workspace_bounds: split::NativeMenuBounds,
 }
 
 impl MenuFullscreen {
@@ -1902,12 +1902,10 @@ fn menu_scene_on(
             && stacked_path && focused.as_slice() == [Some(v)] => {}
         _ => return None,
     }
-    let native_bounds = if n["shell"] == "xdg_shell" {
-        Some(split::NativeMenuBounds::verify(ws, n)?)
-    } else {
-        None
-    };
-    let result = MenuFullscreen { game: v, process, home, workspace, xid, path, native_bounds };
+    // A menu may release only the original workspace geometry. XWayland
+    // preserves an XID across an output reflow, so the XID is not bounds proof.
+    let workspace_bounds = split::NativeMenuBounds::verify(ws, n)?;
+    let result = MenuFullscreen { game: v, process, home, workspace, xid, path, workspace_bounds };
     known.is_none_or(|old| old == &result).then_some(result)
 }
 /// A native toplevel is an addressable leaf, not merely a node whose label or
@@ -3496,5 +3494,112 @@ mod robustness_tests {
         });
         assert_eq!(find_game_focus_view(&mixed, APP, None, same_scope), None);
         assert_eq!(find_game_focus_view(&mixed, APP, Some(42), same_scope), Some(View { id: 220, pid: 202 }));
+    }
+}
+
+#[cfg(test)]
+mod m48a_wayland_guide_tests {
+    use super::*;
+    use serde_json::json;
+
+    const LAUNCHER: u32 = 57;
+    const GAME: View = View { id: 1225, pid: 201 };
+
+    fn identify(pid: u32) -> Option<Process> {
+        (pid == GAME.pid).then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", 17))
+    }
+
+    fn tree(shell: &str, phase: MenuPhase, x: i64, y: i64, width: i64, height: i64, strip: i64) -> Value {
+        let rect = json!({"x":x,"y":y,"width":width,"height":height});
+        let mut game = json!({
+            "id":GAME.id,"pid":GAME.pid,"type":"con","shell":shell,
+            "visible":true,"focused":phase != MenuPhase::Exclusive,
+            "fullscreen_mode":u8::from(phase == MenuPhase::Before),
+            "border":"none","deco_rect":{"height":0},"nodes":[],"floating_nodes":[],
+            "rect":{"x":x,"y":y+strip,"width":width,"height":height-strip}
+        });
+        if shell == "xdg_shell" {
+            game["app_id"] = json!("steam_app_42");
+        } else {
+            game["window"] = json!(4225);
+            game["window_properties"] = json!({"class":"steam_app_42","window_type":"normal"});
+        }
+        let home = json!({
+            "id":1218,"pid":LAUNCHER,"type":"con","shell":"xdg_shell","app_id":"SteamInRust",
+            "fullscreen_mode":0,"visible":false,"focused":false,
+            "rect":rect.clone()
+        });
+        json!({
+            "type":"root","id":1,"focus":[2],"nodes":[{
+                "type":"output","id":2,"name":"DSI-1","active":true,"current_workspace":"1",
+                "focus":[4],"rect":rect.clone(),"nodes":[{
+                    "type":"workspace","id":4,"name":"1","output":"DSI-1","visible":true,
+                    "layout":"stacked","rect":rect,"focus":[GAME.id,1218],"nodes":[home,game]
+                }]
+            }]
+        })
+    }
+
+    fn observe(tree: &Value, phase: MenuPhase, original: Option<&MenuFullscreen>) -> Option<MenuFullscreen> {
+        // Same selectors as managed_menu_scene, without writing its global test fence.
+        menu_scene_on(tree, super::super::ipc::active_workspace_one(tree)?, LAUNCHER, original, phase, identify)
+    }
+
+    #[test]
+    fn m48a_menu_output_reflow_cannot_resume_an_old_fullscreen_witness() {
+        for shell in ["xwayland", "xdg_shell"] {
+            let before = tree(shell, MenuPhase::Before, 0, 0, 1920, 1080, 0);
+            let original = observe(&before, MenuPhase::Before, None).expect("stable original");
+            assert_eq!(original.game, GAME);
+            let mut stale_admitted = Vec::new();
+            for phase in [MenuPhase::Before, MenuPhase::Exclusive, MenuPhase::Returned] {
+                let strip = if phase == MenuPhase::Before { 0 } else { 24 };
+                for (x, y, width, height) in [(0, 0, 960, 1080), (-64, 0, 1920, 1080), (0, 0, 1920, 720)] {
+                    let moved = tree(shell, phase, x, y, width, height, strip);
+                    if observe(&moved, phase, Some(&original)).is_some() {
+                        stale_admitted.push((phase,x,y,width,height));
+                    }
+                    if phase == MenuPhase::Before {
+                        assert!(observe(&moved, phase, None).is_some(), "fresh geometry is permitted");
+                    }
+                }
+            }
+            assert!(stale_admitted.is_empty(), "{shell}: stale reflow witnesses {stale_admitted:?}");
+        }
+    }
+
+    #[test]
+    fn m48a_guide_qam_cancel_and_target_close_keep_full_width_or_decline() {
+        for shell in ["xwayland", "xdg_shell"] {
+            // Two stable open/close cycles with distinct layer geometry. GET_TREE cannot
+            // witness which layer owns keyboard focus; that live check stays with the caller.
+            for strip in [0, 24] {
+                let before = tree(shell, MenuPhase::Before, 0, 0, 1920, 1080, 0);
+                let original = observe(&before, MenuPhase::Before, None).unwrap();
+                let during = tree(shell, MenuPhase::Exclusive, 0, 0, 1920, 1080, strip);
+                assert!(observe(&during, MenuPhase::Exclusive, Some(&original)).is_some());
+                assert!(observe(&during, MenuPhase::Returned, Some(&original)).is_none());
+                let returned = tree(shell, MenuPhase::Returned, 0, 0, 1920, 1080, strip);
+                assert_eq!(&observe(&returned, MenuPhase::Returned, Some(&original)).unwrap(), &original);
+
+                let mut narrow = returned.clone();
+                narrow["nodes"][0]["nodes"][0]["nodes"][1]["rect"]["width"] = json!(960);
+                assert!(observe(&narrow, MenuPhase::Returned, Some(&original)).is_none());
+
+                let mut popup = returned.clone();
+                popup["nodes"][0]["nodes"][0]["nodes"][1]["popup"] = json!(true);
+                assert!(observe(&popup, MenuPhase::Returned, Some(&original)).is_none());
+                assert!(observe(&returned, MenuPhase::Returned, Some(&original)).is_some());
+
+                let mut closed = returned.clone();
+                closed["nodes"][0]["nodes"][0]["nodes"].as_array_mut().unwrap().pop();
+                assert!(observe(&closed, MenuPhase::Returned, Some(&original)).is_none());
+
+                let mut successor = returned.clone();
+                successor["nodes"][0]["nodes"][0]["nodes"][1]["id"] = json!(1226);
+                successor["nodes"][0]["nodes"][0]["focus"][0] = json!(1226);
+                assert!(observe(&successor, MenuPhase::Returned, Some(&original)).is_none());
+            }
+        }
     }
 }

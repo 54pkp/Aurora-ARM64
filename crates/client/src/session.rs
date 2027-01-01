@@ -1646,7 +1646,17 @@ mod prefix_cleanup_receipt_tests {
     }
 }
 pub(super) mod beta_access;
-pub(super) use cloud_policy::Inbox as CloudInbox;
+// Engine-local producer/consumer context. Keep the existing cloud gate unchanged;
+// group posting uses an independent weak login binding, never the cloud account.
+#[derive(Clone, Default)]
+pub(super) struct CloudInbox {
+    cloud: cloud_policy::Inbox,
+    text: crate::chat_groups::TextOutbox,
+}
+impl std::ops::Deref for CloudInbox {
+    type Target = cloud_policy::Inbox;
+    fn deref(&self) -> &Self::Target { &self.cloud }
+}
 mod login_events;
 mod friend_groups;
 mod workshop_sync;
@@ -3260,6 +3270,7 @@ pub(super) struct Queued {
     pub(super) auto_connect: bool,
     cloud_revision: u64,
     pub(super) chat: Option<crate::chat_delivery::Attempt>,
+    group_text: Option<crate::chat_groups::TextTicket>,
     social_order: Option<u64>,
     community_order: Option<u64>,
     voice_order: Option<u64>,
@@ -3950,6 +3961,19 @@ impl Queued {
         }
     }
 
+    fn group_text_target(cmd: &Command) -> Option<(u64, u64)> {
+        match cmd {
+            Command::SendGroupMessage { group_id, chat_id, .. }
+            | Command::SendChatAttachment { recipient: crate::ChatRecipient::Group { group_id, chat_id },
+                attachment: crate::ChatAttachment::TradeOfferUrl } => Some((*group_id, *chat_id)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn text_eligible(&self, owner: SteamId) -> bool {
+        Self::group_text_target(&self.command).is_none() || self.group_text.as_ref().is_some_and(|t| t.for_owner(owner))
+    }
+
     pub(super) fn new(command: Command, inbox: &CloudInbox) -> Self {
         let cloud_revision = match &command {
             Command::CloudPreferences { account, enabled, disabled, steam_root } =>
@@ -3975,6 +3999,7 @@ impl Queued {
         let issued = 0u64;
         Self {
             transaction_review: None,
+            group_text: Self::group_text_target(&command).and_then(|(group, room)| inbox.text.ticket(group, room)),
             social_order: crate::chat_delivery::stamp(&command),
             community_order: (community_target(&command).is_some()
                 || matches!(&command, Command::OpenChatGroup { .. } | Command::LoadHistory { .. } | Command::ReadOlderDirectHistory(_))).then(community_order),
@@ -12521,6 +12546,8 @@ async fn online(
         st.flush_offline(sink);
     }
     st.send_offline_lists(sink);
+    // connected() installs a fresh ActiveGroups. Bind only after that replacement.
+    let mut text_session = cmds.cloud.text.bind(&st.active_groups, &st.conn, st.me, st.live_social());
 
     // The connection is gone: carry on without it and try again soon.
     macro_rules! lost {
@@ -13013,6 +13040,7 @@ async fn online(
         let mut chat_attempt = None;
         let mut transaction_review = None;
         let mut sleep_grant = None;
+        let mut queued_text = None;
         let mut social_order = None;
         let mut community_stamp = None;
         let mut legacy_link = None;
@@ -13136,6 +13164,7 @@ async fn online(
                 transaction_review = item.transaction_review;
                 sleep_grant = item.sleep;
                 chat_attempt = item.chat;
+                queued_text = item.group_text;
                 social_order = item.social_order;
                 community_stamp = item.community_order;
                 legacy_link = item.legacy_link;
@@ -14592,7 +14621,8 @@ async fn online(
                         st.send_message(to, text, &output);
                     }
                 }
-                Some(Command::SendChatAttachment { recipient, attachment }) => st.send_chat_attachment(recipient, attachment, chat_sink),
+                Some(Command::SendChatAttachment { recipient, attachment }) => st.send_chat_attachment(
+                    recipient, attachment, queued_text.take(), text_session.as_ref(), chat_sink),
                 Some(Command::LoadChatGroups) => crate::chat_groups::load_my_groups(st.conn.clone(), st.me, st.active_groups.clone(), chat_sink.clone()),
                 Some(Command::OpenChatGroup { group_id }) => {
                     if community_stamp.is_some_and(|order| order>community_floor) { direct_reader=Default::default(); }
@@ -14613,8 +14643,10 @@ async fn online(
                 }
                 Some(Command::SendGroupMessage { group_id, chat_id, text }) => {
                     if let Some(output) = chat_window.sink(chat_attempt.take(), st.me, st.live_social(), chat_sink) {
-                        if st.may_deliver(crate::ChatRecipient::Group { group_id, chat_id }) {
-                            crate::chat_groups::send_message(st.conn.clone(), st.me, group_id, chat_id, text, output);
+                        if st.may_deliver(crate::ChatRecipient::Group { group_id, chat_id })
+                            && let Some(ticket) = queued_text.take().filter(|t| t.admits(text_session.as_ref(), st.me, group_id, chat_id))
+                        {
+                            crate::chat_groups::send_message(ticket, text, output);
                         } else {
                             output(Event::ChatTextUnconfirmed);
                         }
@@ -17265,6 +17297,7 @@ async fn online(
                         #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
                         { join_login = join_login.wrapping_add(1).max(1); }
                         st.reconnected(c, info, sink);
+                        text_session = cmds.cloud.text.bind(&st.active_groups, &st.conn, st.me, st.live_social());
                         offline_needs_sign_in = false;
                         finish_scoped_reconnect(&mut scoped_reconnect, st.me, origin, generation,
                             crate::GoOnlineResult::Authenticated { transport: st.launch_epoch });
@@ -18281,7 +18314,8 @@ impl Online {
         tokio::spawn(Self::send_direct_message(conn, sink, me, to, text));
     }
 
-    fn send_chat_attachment(&self, recipient: crate::ChatRecipient, attachment: crate::ChatAttachment, sink: &Sink) {
+    fn send_chat_attachment(&self, recipient: crate::ChatRecipient, attachment: crate::ChatAttachment,
+        ticket: Option<crate::chat_groups::TextTicket>, session: Option<&std::sync::Arc<crate::chat_groups::TextSession>>, sink: &Sink) {
         use crate::{ChatAttachment, ChatRecipient};
         if !self.may_deliver(recipient) {
             sink(Event::ChatAttachmentFailed("Chat attachment unavailable for this session or recipient.".into()));
@@ -18289,14 +18323,29 @@ impl Online {
         }
         let (conn, me) = (self.conn.clone(), self.me);
         if matches!(&attachment, ChatAttachment::TradeOfferUrl) {
+            let ticket = match recipient {
+                ChatRecipient::Friend(_) => None,
+                ChatRecipient::Group { group_id, chat_id } => match ticket.filter(|t| t.admits(session, me, group_id, chat_id)) {
+                    Some(t) => Some(t),
+                    None => { sink(Event::ChatTextUnconfirmed); return; }
+                },
+            };
             let sink = sink.clone();
             tokio::spawn(async move {
+                if ticket.as_ref().is_some_and(|t| t.with_current(|_| ()).is_none()) {
+                    sink(Event::ChatTextUnconfirmed); return;
+                }
                 match crate::chat_attachments::trade_offer_url(&conn, me).await {
-                    Ok(text) => match recipient {
-                        ChatRecipient::Friend(to) => Self::send_direct_message(conn, sink, me, to, text).await,
-                        ChatRecipient::Group { group_id, chat_id } => crate::chat_groups::send_message(conn, me, group_id, chat_id, text, sink),
-                    },
-                    Err(e) => sink(Event::ChatAttachmentFailed(format!("Couldn't get the trade offer URL: {e}"))),
+                    Ok(text) => {
+                        if let Some(t) = ticket { crate::chat_groups::send_message(t, text, sink); }
+                        else if let ChatRecipient::Friend(to) = recipient { Self::send_direct_message(conn, sink, me, to, text).await; }
+                    }
+                    Err(e) => {
+                        let fail = || sink(Event::ChatAttachmentFailed(format!("Couldn't get the trade offer URL: {e}")));
+                        if let Some(t) = ticket {
+                            if t.with_current(|_| fail()).is_none() { sink(Event::ChatTextUnconfirmed); }
+                        } else { fail(); }
+                    }
                 }
             });
             return;
@@ -24223,8 +24272,8 @@ mod m27d_cloud_continue_build_tests {
     #[test]
     fn session_run_future_is_send() {
         fn assert_send<F: std::future::Future<Output = ()> + Send + 'static>(_: F) {}
-        let _check = |rx, sink, cloud, voice_rooms| {
-            assert_send(run(rx, sink, cloud, voice_rooms));
+        let _check = |rx, sink, cloud, voice_rooms, initial_persona: PersonaState| {
+            assert_send(run(rx, sink, cloud, voice_rooms, initial_persona));
         };
     }
 

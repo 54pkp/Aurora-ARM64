@@ -235,6 +235,7 @@ impl Client {
             ClientTx::Engine(tx, inbox) => {
                 let (attempt, _) = Attempt::new(owner, Some(target), || {});
                 let mut queued = session::Queued::new(command, inbox);
+                if !queued.text_eligible(owner) { return false; }
                 queued.chat = Some(attempt);
                 tx.send(queued).is_ok()
             }
@@ -251,6 +252,7 @@ impl Client {
             && let ClientTx::Engine(tx, inbox) = &self.tx
         {
             let mut queued = session::Queued::new(command, inbox);
+            if !queued.text_eligible(owner) { return receipt; }
             queued.chat = Some(attempt);
             receipt.admitted = tx.send(queued).is_ok();
         }

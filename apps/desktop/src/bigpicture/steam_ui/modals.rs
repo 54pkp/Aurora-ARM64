@@ -1459,8 +1459,14 @@ fn paint_cancel_confirm_pair(
     let cancel_visible = fully_visible(cancel_rect, cancel_target);
     let confirm_target = modal_touch_rect(confirm_rect);
     let confirm_visible = fully_visible(confirm_rect, confirm_target);
+    if active && pointer_blocked {
+        // The retiring contact must not produce a Response. Egui picks a
+        // new down using the previous pass, so keep both real footer targets
+        // registered for the next independent tap without reviving this one.
+        focus.retire_drawer_pointer_for_repaint();
+    }
     let interaction_clip = |visible| {
-        if !pointer_blocked && visible { live_clip } else { Rect::NOTHING }
+        if visible { live_clip } else { Rect::NOTHING }
     };
     if active {
         let painter = ui.painter();
@@ -1477,11 +1483,11 @@ fn paint_cancel_confirm_pair(
         (
             paint_uninstall_button(
                 ui, focus, live_clip, cancel_rect, cancel_id, cancel_label, false, s, text_s,
-                pointer_blocked || !cancel_visible,
+                !cancel_visible,
             ),
             paint_uninstall_button(
                 ui, focus, live_clip, confirm_rect, confirm_id, confirm_label, destructive, s, text_s,
-                pointer_blocked || !confirm_visible,
+                !confirm_visible,
             ),
         )
     } else {
@@ -8199,6 +8205,132 @@ mod tests {
         assert!(!cancelled && pressed.is_pointer_button_down_on());
         assert!(frame(taller, vec![edge(fresh, false)]).0, "fresh Cancel works without a dead frame");
         assert!(!frame(taller, vec![]).0, "one press produces one Cancel");
+    }
+
+    #[test]
+    fn m47u_fresh_touch_after_body_release_keeps_both_fixed_actions() {
+        use egui::TouchPhase::{End, Move, Start};
+
+        for scale in [0.85_f32, 1.0, 1.42, 1.5] {
+            for action in [0, 1] {
+                for gone in [false, true] {
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+                    let mut focus = Focus::default();
+                    let mut tracker = UninstallBodyTouch::default();
+                    let spec = restart_confirm_spec();
+                    let cancel = spec.cancel_id;
+                    let confirm = spec.confirm_id;
+                    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(680., 360.));
+                    let buttons = Rect::from_min_size(pos2(90., 270.), vec2(500., 48. * scale.max(1.)));
+                    let body = Rect::from_min_max(pos2(90., 60.), pos2(590., 260.));
+                    let targets = confirm_button_rects(buttons, scale, ConfirmPresentation::Standard);
+                    let start = pos2(340., 200.);
+                    let end = pos2(340., 160.);
+                    let target = targets[action].center();
+                    let view = UninstallTouchView {
+                        review: cancel,
+                        disclosure: confirm,
+                        body_clip: body,
+                        viewport: bounds,
+                        scale,
+                        pixels_per_point: 1.,
+                    };
+                    let mut drain = vec![w18_touch(1, End, end), w18_primary(false, end)];
+                    let mut tap = vec![w18_touch(2, End, target), w18_primary(false, target)];
+                    if gone {
+                        drain.push(egui::Event::PointerGone);
+                        tap.push(egui::Event::PointerGone);
+                    }
+                    // No idle paint between the body release and the next tap.
+                    let frames = [
+                        vec![],
+                        vec![],
+                        vec![w18_touch(1, Start, start), w18_primary(true, start)],
+                        vec![w18_touch(1, Move, end), egui::Event::PointerMoved(end)],
+                        drain,
+                        vec![w18_touch(2, Start, target), w18_primary(true, target)],
+                        tap,
+                        vec![],
+                        vec![],
+                    ];
+                    let mut settled = None;
+                    let mut live_after_release = None;
+                    let mut activations = Vec::new();
+                    for (i, events) in frames.into_iter().enumerate() {
+                        let mut out = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(bounds),
+                                focused: true,
+                                events,
+                                ..Default::default()
+                            },
+                            |ui| {
+                                if i == 0 {
+                                    focus.current = Some(cancel);
+                                }
+                                focus.begin(ui, None, false);
+                                let frame = ui.ctx().cumulative_frame_nr();
+                                let sample = ui.input(|input| {
+                                    tracker.read(frame, view, true, true, &input.events)
+                                });
+                                let (hit, complete) = paint_cancel_confirm_pair(
+                                    ui,
+                                    &mut focus,
+                                    bounds,
+                                    buttons,
+                                    cancel,
+                                    &spec.cancel_label,
+                                    confirm,
+                                    None,
+                                    &spec.confirm_label,
+                                    true,
+                                    true,
+                                    i >= 1,
+                                    scale,
+                                    ConfirmPresentation::Standard,
+                                    sample.block_activation,
+                                );
+                                if i == 3 {
+                                    assert_eq!(sample.scroll, 40.);
+                                }
+                                if i == 4 {
+                                    assert!(sample.block_activation && !complete);
+                                }
+                                if hit.cancel_activated || hit.confirm_activated {
+                                    activations.push((
+                                        i,
+                                        hit.cancel_activated,
+                                        hit.confirm_clicked_primary,
+                                    ));
+                                }
+                            },
+                        );
+                        crate::test_textures::finish_frame(&ctx, &mut out);
+                        if i == 1 || i == 4 {
+                            let live = [cancel, confirm].map(|id| {
+                                crate::test_textures::last_pass_widget(&ctx, id)
+                                    .filter(|widget| widget.enabled)
+                                    .map(|widget| widget.interact_rect)
+                            });
+                            if i == 1 {
+                                settled = Some(live);
+                            } else {
+                                live_after_release = Some(live);
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        activations,
+                        vec![(6, action == 0, action == 1)],
+                        "scale={scale} action={action} gone={gone} hit={live_after_release:?}",
+                    );
+                    assert!(settled.is_some_and(|hits| hits.iter().all(Option::is_some)));
+                    assert_eq!(live_after_release, settled);
+                }
+            }
+        }
     }
 
     #[test]

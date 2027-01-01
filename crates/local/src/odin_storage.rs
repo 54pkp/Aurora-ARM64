@@ -15,9 +15,11 @@ pub use linux::{CheckedLibrary, preview, recheck};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 static SCAN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+type ScannedLibraries = std::sync::RwLock<(u64, Vec<(PathBuf, Result<LibraryId, StorageError>)>)>;
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-static LIBRARIES: std::sync::RwLock<(u64, Vec<(PathBuf, Result<LibraryId, StorageError>)>)> =
-    std::sync::RwLock::new((0, Vec::new()));
+static LIBRARIES: ScannedLibraries = std::sync::RwLock::new((0, Vec::new()));
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn begin_scan_generation() -> u64 {
@@ -45,7 +47,16 @@ pub(crate) fn publish_libraries_for_generation(
     generation: u64,
     entries: &[(PathBuf, Result<LibraryId, StorageError>)],
 ) -> u64 {
-    if let Ok(mut current) = LIBRARIES.write() {
+    publish_scanned_libraries(&LIBRARIES, generation, entries)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn publish_scanned_libraries(
+    libraries: &ScannedLibraries,
+    generation: u64,
+    entries: &[(PathBuf, Result<LibraryId, StorageError>)],
+) -> u64 {
+    if let Ok(mut current) = libraries.write() {
         if generation >= current.0 {
             current.0 = generation;
             current.1 = entries.to_vec();
@@ -63,7 +74,7 @@ pub(crate) fn remember_libraries(roots: &[PathBuf]) {
     let _ = publish_libraries_for_generation(generation, &entries);
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn validate_scanned_entry(
     root: &Path,
     entry: Result<LibraryId, StorageError>,
@@ -75,7 +86,15 @@ pub(crate) fn validate_scanned_entry(
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn scanned_library_with_generation(root: &Path) -> (Result<LibraryId, StorageError>, u64) {
-    let Ok(guard) = LIBRARIES.read() else {
+    lookup_scanned_library(&LIBRARIES, root)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn lookup_scanned_library(
+    libraries: &ScannedLibraries,
+    root: &Path,
+) -> (Result<LibraryId, StorageError>, u64) {
+    let Ok(guard) = libraries.read() else {
         return (Err(StorageError::IdentityUnknown), 0);
     };
     let generation = guard.0;
@@ -408,6 +427,70 @@ fn w52_accounting_mount_is_not_root_or_rename_domain() {
     assert_ne!(a.accounting_mount(), LibraryId { unique_mount: Some(68), ..b.clone() }.accounting_mount());
     assert_ne!(a.accounting_mount(), LibraryId { boot: "other".into(), ..b.clone() }.accounting_mount());
     assert_eq!(LibraryId { unique_mount: None, session_only: false, ..b }.accounting_mount(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn m47p_aliases_share_the_live_mount_and_cannot_come_back_after_removal() {
+    fn id(root: PathBuf, point: PathBuf, legacy: u64, unique: u64, inode: u64) -> LibraryId {
+        LibraryId {
+            canonical: root.clone(),
+            root,
+            boot: "synthetic-boot".into(),
+            mount: legacy,
+            unique_mount: Some(unique),
+            session_only: false,
+            mount_point: point,
+            device: 17,
+            root_inode: inode,
+            apps_inode: inode + 1,
+            apps_device: Some(17),
+        }
+    }
+
+    let base = Path::new(if cfg!(windows) { "X:/" } else { "/" });
+    let sd = base.join("run/media/odin/Card");
+    let first = id(sd.join("A"), sd.clone(), 20, 67, 100);
+    let second = id(sd.join("B"), sd.clone(), 20, 67, 200);
+    let alias = LibraryId { root: sd.join("LibraryAlias"), ..first.clone() };
+    let internal = id(base.join("home/odin/Steam"), base.to_owned(), 2, 7, 300);
+    assert!(first.accounting_mount().is_some());
+    assert_eq!(first.accounting_mount(), second.accounting_mount());
+    assert_eq!(first.accounting_mount(), alias.accounting_mount());
+    assert_ne!(first.accounting_mount(), internal.accounting_mount());
+
+    let snapshot = ScannedLibraries::default();
+    let live = [first.clone(), second.clone(), alias.clone(), internal.clone()]
+        .map(|id| (id.root.clone(), Ok(id)));
+    assert_eq!(publish_scanned_libraries(&snapshot, 20, &live), 20);
+    for (root, receipt) in &live {
+        assert_eq!(lookup_scanned_library(&snapshot, root), (receipt.clone(), 20));
+    }
+
+    // The enumerator can omit a removed root or return an explicit failure.
+    // Both must lose the previous positive identity; the unrelated disk stays.
+    let removed = [
+        (first.root.clone(), Err(StorageError::Unavailable)),
+        (internal.root.clone(), Ok(internal.clone())),
+    ];
+    assert_eq!(publish_scanned_libraries(&snapshot, 22, &removed), 22);
+    assert_eq!(publish_scanned_libraries(&snapshot, 21, &live), 22);
+    for root in [&first.root, &second.root, &alias.root] {
+        assert_eq!(lookup_scanned_library(&snapshot, root), (Err(StorageError::Unavailable), 22));
+    }
+    assert_eq!(lookup_scanned_library(&snapshot, &internal.root), (Ok(internal), 22));
+
+    // The same mountpoint, legacy ID, and root path may now denote a new card.
+    let replacement = LibraryId { unique_mount: Some(68), ..first.clone() };
+    let remounted = [(replacement.root.clone(), Ok(replacement.clone()))];
+    assert_eq!(publish_scanned_libraries(&snapshot, 23, &remounted), 23);
+    assert_eq!(
+        lookup_scanned_library(&snapshot, &first.root),
+        (Ok(replacement.clone()), 23)
+    );
+    assert_ne!(first.accounting_mount(), replacement.accounting_mount());
+    assert_eq!(first.check(&first.root, &replacement), Err(StorageError::LibraryChanged));
+    assert_eq!(lookup_scanned_library(&snapshot, &alias.root), (Err(StorageError::Unavailable), 23));
 }
 
 #[cfg(test)]

@@ -706,6 +706,96 @@ mod tests {
     }
 
     #[test]
+    fn w53_shot_same_app_relaunch_does_not_adopt_busy_edge_or_old_worker() {
+        use crate::overlay::{claim_admitted_shot, drain_shot_workers, ShotClaim, ShotOrigin};
+        use crate::overlay::screenshot_receipts::{CaptureGate, CaptureKey, CaptureWorker};
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let a_id = identity();
+        let b_id = Identity {
+            revision: a_id.revision + 1,
+            game_instance: a_id.game_instance + 1,
+            ..a_id
+        };
+        let b_launch = at(50);
+        let owner = model::account_id(a_id.owner);
+        let a_key = CaptureKey::for_game(a_id.app, owner, Some((a_id.app, start))).unwrap();
+        let b_game = Some((b_id.app, b_launch));
+        let b_key = CaptureKey::for_game(b_id.app, owner, b_game).unwrap();
+        let b_scope = RecordingScope { session: b_id.revision, ..scope() };
+        let ctx = egui::Context::default();
+
+        for saved_a in [
+            Ok(std::path::PathBuf::from("fixture-old-already-committed.png")),
+            Err("fixture-old-cancelled".to_owned()),
+        ] {
+            let mut route = Route::default();
+            let mut gate = CaptureGate::default();
+            let mut workers = Vec::new();
+
+            route.publish_witnessed(Some((a_id, start)), start);
+            assert!(route.request(start));
+            let a = route.pending(start).unwrap();
+            assert_eq!(claim_admitted_shot(&mut gate, &workers, a, a_key, start), ShotClaim::Ready);
+            assert!(route.begin(a, scope(), start));
+            let (a_worker, a_send) = CaptureWorker::new(a_key, start);
+            let a_source = ShotOrigin::NativeGameFrame { ticket: a };
+            workers.push((a_worker, a_source));
+            assert!(drain_shot_workers(&mut workers, &ctx, false, at(10), |old| route.finish(old)).is_empty());
+            let held = route.guard_hold(at(15)).unwrap();
+            let delayed = route.stamp(at(20)).unwrap();
+            assert!(!route.request(at(25)));
+
+            route.publish_witnessed(None, at(35));
+            assert!(!route.request(at(36)));
+            assert!(!native_commit_proven(&route, a, &scope(), at(36), true, false));
+
+            // Same visible game, but a new launch within the old 300 ms
+            // debounce. Neither an old guard hold nor a delayed edge can arm it.
+            route.publish_witnessed(Some((b_id, b_launch)), b_launch);
+            assert!(route.stamp_guard_hold(held, at(55)).is_none());
+            assert!(!route.admit(delayed, at(55)));
+            assert_eq!(claim_admitted_shot(&mut gate, &workers, a, b_key, at(55)),
+                ShotClaim::Unavailable, "old ticket must not claim the new launch");
+            assert!(route.request(at(60)));
+            let b = route.pending(at(60)).unwrap();
+            assert!(b.request_id() > a.request_id());
+            assert_eq!(b.launch, b_launch);
+            assert_eq!(claim_admitted_shot(&mut gate, &workers, b, b_key, at(60)),
+                ShotClaim::Ready, "the old worker and debounce cannot block a fresh launch");
+            assert!(route.begin(b, b_scope.clone(), at(60)));
+            let (b_worker, b_send) = CaptureWorker::new(b_key, at(60));
+            let b_source = ShotOrigin::NativeGameFrame { ticket: b };
+            workers.push((b_worker, b_source));
+            assert!(!route.request(at(61)));
+
+            // Synthetic oneshot only: even an already committed result must
+            // be observed as A, not attributed to B. No path is read or written.
+            a_send.send(saved_a.clone()).unwrap();
+            assert_eq!(drain_shot_workers(&mut workers, &ctx, false, at(62), |old| route.finish(old)),
+                vec![(a_key, a_source, saved_a)]);
+            assert!(!a_key.native_receipt_context(a.identity, b_id.owner, b_id.login,
+                b_id.login_generation, a_key.is_current(owner, b_game), false,
+                Some(b_id.app), b_id.revision, b_id.game_instance));
+            assert!(native_commit_proven(&route, b, &b_scope, at(62), true, false),
+                "draining the previous launch must not retire the new capture");
+            assert!(!native_commit_proven(&route, a, &scope(), at(62), true, false));
+
+            let saved_b = Err("fixture-new-terminal".to_owned());
+            b_send.send(saved_b.clone()).unwrap();
+            assert_eq!(drain_shot_workers(&mut workers, &ctx, false, at(63), |old| route.finish(old)),
+                vec![(b_key, b_source, saved_b)]);
+            assert!(b_key.native_receipt_context(b.identity, b_id.owner, b_id.login,
+                b_id.login_generation, b_key.is_current(owner, b_game), false,
+                Some(b_id.app), b_id.revision, b_id.game_instance));
+            assert!(workers.is_empty());
+            assert!(drain_shot_workers(&mut workers, &ctx, false, at(64), |old| route.finish(old)).is_empty());
+            assert!(route.pending(at(64)).is_none() && route.active.is_none());
+        }
+    }
+
+    #[test]
     fn w53_shot_late_stop_and_terminal_notice_keep_original_scope() {
         use crate::app::{ScreenshotFailureScope, Toast};
         use crate::overlay::{HudQuiet, RootShotFeedback, ToastPlacement, accepts_stop, render_toasts_hud_view};

@@ -251,6 +251,7 @@ fn geometry(ctx: &egui::Context) -> (usize, usize) {
 
 struct Samples {
     since: Instant,
+    last_frame_end: Option<Instant>,
     frames: u64,
     sum: f64,
     ring: [f64; CAP],
@@ -265,6 +266,7 @@ impl Samples {
     fn new(since: Instant) -> Self {
         Self {
             since,
+            last_frame_end: None,
             frames: 0,
             sum: 0.0,
             ring: [0.0; CAP],
@@ -278,21 +280,49 @@ impl Samples {
     }
 
     fn on_frame_begin(&mut self, start: Instant, pending_input_us: u64) {
-        // Re-anchor an empty window to the first frame's start so a long idle
-        // gap before scrolling never emits a spurious 1-frame <1 FPS window.
+        // Use the time *outside* completed UI work, not time since the
+        // reporting window began. An actual long UI frame is still a sample.
+        if start
+            .checked_duration_since(self.last_frame_end.unwrap_or(self.since))
+            .is_none_or(|gap| gap >= WINDOW)
+        {
+            self.reanchor(start);
+        }
         if self.frames == 0 {
-            if start.saturating_duration_since(self.since) >= WINDOW {
-                self.last_swap_us = None;
-                self.in_flight_input_us = 0;
-                self.swap_intervals_count = 0;
-                self.input_swaps_count = 0;
-            }
             self.since = start;
         }
         // Preserve the earliest unswapped input timestamp across multi-pass UI.
         if self.in_flight_input_us == 0 && pending_input_us != 0 {
             self.in_flight_input_us = pending_input_us;
         }
+    }
+
+    fn reanchor(&mut self, start: Instant) {
+        self.since = start;
+        self.last_frame_end = None;
+        self.frames = 0;
+        self.sum = 0.0;
+        self.in_flight_input_us = 0;
+        self.last_swap_us = None;
+        self.swap_intervals_count = 0;
+        self.input_swaps_count = 0;
+        // Ring contents needn't be zeroed: counts determine the valid prefix.
+    }
+
+    fn finish_frame(&mut self, start: Instant, end: Instant) -> Option<f64> {
+        let Some(cpu_time) = end.checked_duration_since(start) else {
+            self.reanchor(start);
+            return None;
+        };
+        self.last_frame_end = Some(end);
+        self.push(cpu_time.as_secs_f64() * 1000.0);
+        let span = start.checked_duration_since(self.since)?;
+        if span < WINDOW || self.frames < 2 {
+            return None;
+        }
+        // N observed frame starts span N - 1 intervals. CPU time of the
+        // reporting frame is not part of that throughput denominator.
+        Some((self.frames - 1) as f64 / span.as_secs_f64())
     }
 
     fn push(&mut self, ms: f64) {
@@ -306,6 +336,12 @@ impl Samples {
 
     fn record_swap(&mut self, now_us: u64) {
         if now_us == 0 {
+            return;
+        }
+        if self.last_swap_us.is_some_and(|prev| now_us < prev) {
+            // A late/backward completion cannot replace the monotonic
+            // anchor or claim the next swap's input latency.
+            self.in_flight_input_us = 0;
             return;
         }
         if let Some(prev) = self.last_swap_us
@@ -425,11 +461,9 @@ fn end_frame(frame: &Frame) {
     WINDOW_STATE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let w = slot.get_or_insert_with(|| Box::new(Samples::new(frame.start)));
-        w.push(now.duration_since(frame.start).as_secs_f64() * 1000.);
-        let span = now.duration_since(w.since);
-        if span < WINDOW || w.frames == 0 {
+        let Some(fps) = w.finish_frame(frame.start, now) else {
             return;
-        }
+        };
         let n = w.frames.min(CAP as u64) as usize;
         let tail = p95(&mut w.ring[..n]);
         // Geometry is a snapshot of the reporting frame, not an additional rendering pass.
@@ -442,7 +476,7 @@ fn end_frame(frame: &Frame) {
         eprintln!(
             "{} wake_causes={}{}{}{}",
             Metrics(
-                w.frames as f64 / span.as_secs_f64(),
+                fps,
                 w.sum / w.frames as f64,
                 tail,
                 shapes,
@@ -459,6 +493,94 @@ fn end_frame(frame: &Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m48a_nonempty_window_does_not_bridge_pause() {
+        let t0 = Instant::now();
+        let mut s = Samples::new(t0);
+        let done = t0 + Duration::from_millis(2);
+        s.on_frame_begin(t0, 998_000);
+        assert!(s.finish_frame(t0, done).is_none());
+        s.record_swap(1_000_000);
+        s.record_swap(1_008_333);
+        let resume = done + WINDOW;
+        s.on_frame_begin(resume, 3_001_000);
+        assert!(s.finish_frame(resume, resume + Duration::from_millis(1)).is_none());
+        assert_eq!(s.since, resume);
+        assert_eq!((s.frames, s.sum), (1, 1.0));
+        assert_eq!(s.last_swap_us, None);
+        assert_eq!(s.take_frame_intervals().count, 0);
+        assert_eq!(s.take_input_swaps().count, 0);
+        s.record_swap(3_002_000);
+        assert_eq!(s.take_frame_intervals().count, 0);
+        assert_eq!(s.take_input_swaps().p50, 1.0);
+    }
+
+    #[test]
+    fn m48a_backstep_cannot_poison_next_swap_interval() {
+        let t0 = Instant::now();
+        let mut s = Samples::new(t0);
+        s.record_swap(1_000_000);
+        s.record_swap(1_008_333);
+        s.on_frame_begin(t0, 499_000);
+        s.record_swap(500_000);
+        s.on_frame_begin(t0 + Duration::from_millis(8), 1_014_667);
+        s.record_swap(1_016_667);
+        let intervals = s.take_frame_intervals();
+        assert_eq!(intervals.count, 2);
+        assert_eq!((intervals.p50, intervals.p95, intervals.max), (8.333, 8.334, 8.334));
+        let latency = s.take_input_swaps();
+        assert_eq!((latency.count, latency.p50), (1, 2.0));
+    }
+
+    #[test]
+    fn m48a_120hz_has_240_intervals_in_two_seconds() {
+        let t0 = Instant::now();
+        let mut s = Samples::new(t0);
+        for i in 0..=240_u64 {
+            let t = t0 + Duration::from_nanos(i * 1_000_000_000 / 120);
+            s.on_frame_begin(t, 0);
+            let fps = s.finish_frame(t, t + Duration::from_millis(2));
+            if i < 240 {
+                assert!(fps.is_none(), "reported too early at {i}: {fps:?}");
+            } else {
+                assert_eq!(fps, Some(120.0));
+            }
+            s.record_swap(1_000_000 + i * 1_000_000 / 120);
+        }
+        let intervals = s.take_frame_intervals();
+        assert_eq!(intervals.count, 240);
+        assert_eq!((intervals.p50, intervals.p95, intervals.max), (8.333, 8.334, 8.334));
+    }
+
+    #[test]
+    fn m48a_subwindow_idle_and_real_render_stall_are_not_erased() {
+        let t0 = Instant::now();
+        let mut s = Samples::new(t0);
+        let first_end = t0 + Duration::from_millis(2400);
+        s.on_frame_begin(t0, 0);
+        assert!(s.finish_frame(t0, first_end).is_none());
+        assert_eq!((s.frames, s.sum), (1, 2400.0));
+        let t1 = first_end + WINDOW - Duration::from_micros(1);
+        s.on_frame_begin(t1, 0);
+        let fps = s.finish_frame(t1, t1 + Duration::from_millis(1)).unwrap();
+        assert_eq!(s.frames, 2);
+        assert_eq!(s.sum, 2401.0);
+        assert!((fps - 1.0 / t1.duration_since(t0).as_secs_f64()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn m48a_backward_frame_end_does_not_emit_zero_duration_sample() {
+        let t0 = Instant::now();
+        let mut s = Samples::new(t0);
+        let t1 = t0 + Duration::from_secs(3);
+        s.on_frame_begin(t1, 0);
+        assert!(s.finish_frame(t1, t0).is_none());
+        assert_eq!((s.frames, s.sum), (0, 0.0));
+        s.on_frame_begin(t1, 0);
+        assert!(s.finish_frame(t1, t1 + Duration::from_millis(1)).is_none());
+        assert_eq!((s.frames, s.sum), (1, 1.0));
+    }
     #[test]
     fn disabled_does_not_enter_sampler() {
         assert_eq!(

@@ -465,4 +465,59 @@ mod tests {
         tree["nodes"][0]["nodes"][0]["floating_nodes"] = json!([leaf]);
         assert_eq!(focused_game(&tree, 7, 42), None);
     }
+
+    #[tokio::test]
+    async fn same_app_restart_rejects_old_exit_and_retires_only_its_hdr_lease() {
+        use super::super::{Edge, LaunchUpdate, NativeLauncherTerminal, RunUpdate};
+        use crate::NativeLauncherReason;
+        use tokio::sync::oneshot;
+
+        // In-memory stand-ins for the two independently owned connection tasks.
+        // No compositor, real socket, process or HDR output is involved.
+        async fn active() -> (Lease, oneshot::Receiver<()>) {
+            let (started, ready) = oneshot::channel();
+            let (owned, closed) = oneshot::channel::<()>();
+            let lease = Lease(tokio::spawn(async move {
+                let _owned = owned;
+                started.send(()).expect("test must wait for original task");
+                std::future::pending::<()>().await;
+            }));
+            ready.await.expect("lease task started");
+            (lease, closed)
+        }
+
+        let app = 42;
+        let old_worker = Arc::new(AtomicBool::new(false));
+        let new_worker = Arc::new(AtomicBool::new(false));
+        let terminal = NativeLauncherTerminal {
+            owner: 7,
+            epoch: 19,
+            app_id: app,
+            reason: NativeLauncherReason::Code(17),
+        };
+        let exit = |worker| RunUpdate {
+            run: Arc::downgrade(worker),
+            edge: Edge::Stopped(Some(terminal)),
+        };
+        let (old, old_closed) = active().await;
+        let (new, mut new_closed) = active().await;
+
+        // This is the same gate Session uses before it can clear native_hdr.
+        assert!(exit(&old_worker).take_for(app, Some(&new_worker), false, Some(app)).is_none());
+        drop(old);
+        assert!(tokio::time::timeout(Duration::from_secs(1), old_closed)
+            .await.expect("original lease must retire").is_err());
+        assert!(matches!(new_closed.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+
+        // A replay after the old connection has closed is still stale, but
+        // the live worker for that exact same AppId can end its own lease.
+        assert!(exit(&old_worker).take_for(app, Some(&new_worker), false, Some(app)).is_none());
+        assert!(matches!(
+            exit(&new_worker).take_for(app, Some(&new_worker), false, Some(app)),
+            Some(LaunchUpdate::NativeExited(actual)) if actual == terminal
+        ));
+        drop(new);
+        assert!(tokio::time::timeout(Duration::from_secs(1), new_closed)
+            .await.expect("current lease must retire on its own exit").is_err());
+    }
 }

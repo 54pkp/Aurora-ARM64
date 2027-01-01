@@ -3148,6 +3148,81 @@ mod w41_nm_readback_tests {
     use super::*;
 
     #[test]
+    fn m48a_route_timeout_and_same_name_interface_replacement_show_only_current_readback() {
+        use default_network_details::{self, Wifi};
+        use std::time::{Duration, Instant};
+
+        const OLD: &str = concat!(
+            "GENERAL.DEVICE:fixture-old\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n",
+            "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/7\n",
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/9\n",
+            "GENERAL.CONNECTION:Same display name\n",
+            "IP4.ADDRESS[1]:192.0.2.14/24\nIP4.GATEWAY:192.0.2.1\nIP4.DNS[1]:192.0.2.53\n",
+        );
+        const WIRED: &str = concat!(
+            "GENERAL.DEVICE:fixture-wired\nGENERAL.TYPE:ethernet\nGENERAL.STATE:100\n",
+            "IP4.ADDRESS[1]:203.0.113.14/24\nIP4.DNS[1]:203.0.113.53\n",
+        );
+        let initial = Instant::now();
+        let reopened = initial + Duration::from_millis(2);
+        let prior = WifiRouteWitness {
+            ap: Some("/org/freedesktop/NetworkManager/AccessPoint/11".into()),
+            ip4: Some("/org/freedesktop/NetworkManager/IP4Config/12".into()),
+            ip6: None,
+            default4: true,
+            default6: false,
+            connectivity: [Some(4), None],
+        };
+        let next = WifiRouteWitness {
+            ap: Some("/org/freedesktop/NetworkManager/AccessPoint/20".into()),
+            ip4: Some("/org/freedesktop/NetworkManager/IP4Config/22".into()),
+            ..prior.clone()
+        };
+        let fixture_ap = || Some(WifiBroadcast { ssid: "Same SSID".into(), signal: Some(45) });
+        let (old_id, old_detail, old_ipv6) = scoped_wifi_lease(OLD).expect("initial lease");
+        let current = prior.finish(old_detail, old_ipv6, HttpProxyState::Unknown, fixture_ap());
+        let current = (current, initial + Duration::from_millis(1));
+        let late_equal = (current.0.clone(), reopened);
+        let render = |receipt, opened, visible| {
+            let group = ScopedWifiReadback::for_visit(receipt, opened);
+            let (readout, admitted) = default_network_details::project_bound(visible, false, group);
+            (readout.detail_value(), admitted.is_some())
+        };
+        let (display, admitted) = render(Some(&current), initial, Wifi::Connected);
+        assert!(admitted && display.contains("Same SSID") && display.contains("192.0.2.53"));
+
+        let switching = format!("{OLD}{WIRED}GENERAL.DEVICE:fixture-new\nGENERAL.TYPE:wifi\nGENERAL.STATE:70\n");
+        assert!(scoped_wifi_lease(&switching).is_none(), "no old readback during a competing transition");
+        let disconnected = format!("{WIRED}GENERAL.DEVICE:fixture-old\nGENERAL.TYPE:wifi\nGENERAL.STATE:30\n");
+        assert_eq!(parse_nmcli_wifi_readback(&disconnected), WifiLinkReadback::Offline);
+        assert!(scoped_wifi_lease(&disconnected).is_none());
+        for (receipt, link) in [
+            (None, Wifi::Unknown), // Missing current observation (e.g. timed-out read).
+            (Some(&current), Wifi::Disconnected),
+            (Some(&current), Wifi::Connected),
+            (Some(&late_equal), Wifi::Connected),
+        ] {
+            let (display, admitted) = render(receipt, reopened, link);
+            assert!(!admitted && !display.contains("Same SSID") && !display.contains("192.0.2."));
+        }
+
+        let new = OLD.replace("fixture-old", "fixture-new")
+            .replace("/Devices/7", "/Devices/8")
+            .replace("/ActiveConnection/9", "/ActiveConnection/10")
+            .replace("192.0.2.", "198.51.100.");
+        let settled = format!("{disconnected}{new}");
+        let (new_id, detail, ipv6) = scoped_wifi_lease(&settled).expect("fresh replacement");
+        assert_ne!(new_id, old_id);
+        assert!(!prior.same_routes(&next));
+        let restored = next.finish(detail.clone(), ipv6.clone(), HttpProxyState::Unknown, fixture_ap());
+        assert!(next.same_lease_payload(&restored, detail, ipv6));
+        let restored = (restored, reopened + Duration::from_millis(1));
+        let (display, admitted) = render(Some(&restored), reopened, Wifi::Connected);
+        assert!(admitted && display.contains("Same SSID") && display.contains("198.51.100.53"));
+        assert!(display.contains("198.51.100.14/24") && display.contains("198.51.100.1"));
+        assert!(!display.contains("192.0.2.") && !display.contains("203.0.113."));
+    }
+    #[test]
     fn w52_m27e_same_name_access_point_change_breaks_the_route_bracket() {
         let online = WifiRouteWitness {
             ap: Some("/org/freedesktop/NetworkManager/AccessPoint/15".into()),

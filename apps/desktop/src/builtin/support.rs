@@ -514,7 +514,13 @@ impl Support {
         let online = can_read(ctx);
         let messages = ctx.state.support_messages.get(&tk.id);
         let pending = self.asked.contains(&tk.id);
-        let retryable = matches!(messages, Some(Err(_))) || matches!(messages, Some(Ok(m)) if m.is_empty());
+        // The service can return message headers with no renderable body.
+        // Use the same parsed blocks for retry eligibility and for display.
+        let parsed = messages.and_then(|result| result.as_ref().ok())
+            .filter(|_| !pending)
+            .map(|messages| messages.iter().map(|m| (m, store::html::parse(&m.html))).collect::<Vec<_>>());
+        let retryable = matches!(messages, Some(Err(_)))
+            || parsed.as_ref().is_some_and(|messages| messages.iter().all(|(_, blocks)| blocks.is_empty()));
         let retry = retryable && online && !pending
             && w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Sm).clicked();
         if online && (messages.is_none() || retry) && self.asked.insert(tk.id.clone()) {
@@ -538,9 +544,9 @@ impl Support {
             Some(Ok(messages)) if messages.is_empty() => {
                 ui.label(w::text(t!("No readable messages. Open the request on Steam Support."), 14.0, t.text_dim));
             }
-            Some(Ok(messages)) => {
+            Some(Ok(_)) => {
                 let width = ui.available_width();
-                for m in messages.clone() {
+                for (m, blocks) in parsed.into_iter().flatten() {
                     let fill = if m.from_steam { t.surface } else { t.raised };
                     egui::Frame::new()
                         .fill(fill)
@@ -552,7 +558,6 @@ impl Support {
                             let who = if m.from_steam { format!("{}  {}", icons::SHIELD, m.header) } else { m.header.clone() };
                             ui.label(w::text_semibold(who, 12.5, if m.from_steam { t.accent } else { t.text_dim }));
                             ui.add_space(6.0);
-                            let blocks = store::html::parse(&m.html);
                             if blocks.is_empty() {
                                 ui.label(w::text(t!("No readable messages. Open the request on Steam Support."), 14.0, t.text_dim));
                             } else {
@@ -925,5 +930,90 @@ mod tests {
             let texts = collect_texts(&out);
             assert!(texts.iter().any(|item| item.text == "Recovered ticket"));
         }
+    }
+
+    #[test]
+    fn w53_support_unreadable_detail_retries_only_online_and_once() {
+        let egui = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&egui);
+        let theme = Theme::default();
+        let local = local::LocalState::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let id = "HT-EMPTY-53";
+        let url = "https://help.steampowered.com/en/wizard/HelpRequest/HT-EMPTY-53";
+        let mut page = Support::default();
+        page.on_navigate("support", Some("ticket:HT-EMPTY-53"));
+        let mut state = online_state();
+        state.apply(&client::Event::SupportTickets(Ok(vec![model::SupportTicket {
+            id: id.into(), title: "Synthetic support request".into(), url: url.into(),
+            ..Default::default()
+        }])));
+        let blank = client::Event::SupportTicket {
+            id: id.into(),
+            result: Ok(vec![model::SupportMessage { from_steam: true, header: "Synthetic author".into(), html: "<p>&nbsp;</p>".into() }]),
+        };
+        state.apply(&blank);
+        let offline = client::Event::Link(client::Link::Offline);
+        state.apply(&offline);
+
+        let mut render = |page: &mut Support, state: &client::State, event: Option<&client::Event>, click| {
+            let mut ctx = extensions::Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            if let Some(event) = event {
+                page.on_event(event, &mut ctx);
+            }
+            let mut out = egui.run_ui(raw_input(vec2(860.0, 640.0), click), |ui| {
+                page.conversation(ui, &theme, &mut ctx, id);
+            });
+            textures.finish(&mut out);
+            collect_texts(&out)
+        };
+
+        let retry_label = t!("Try again");
+        let has_retry = |texts: &[PaintedText]| texts.iter().any(|item| item.text.ends_with(retry_label));
+        let offline_texts = render(&mut page, &state, Some(&offline), None);
+        assert!(!has_retry(&offline_texts));
+        let offline_back = offline_texts.iter().find(|item| item.text.ends_with(t!("Back")))
+            .expect("Back must stay available offline").rect.center();
+        render(&mut page, &state, None, Some((offline_back, true)));
+        render(&mut page, &state, None, Some((offline_back, false)));
+        assert!(page.open_ticket.is_none(), "Back must leave the offline detail");
+        assert!(rx.try_recv().is_err(), "offline detail and Back must not enqueue work");
+        page.on_navigate("support", Some("ticket:HT-EMPTY-53"));
+
+        state.apply(&client::Event::Link(client::Link::Online));
+        let online_texts = render(&mut page, &state, None, None);
+        assert!(online_texts.iter().any(|item| item.text == t!("No readable messages. Open the request on Steam Support.")));
+        let retry = online_texts.iter().find(|item| item.text.ends_with(retry_label))
+            .expect("a rendered unreadable body must expose retry after reconnect").rect.center();
+        render(&mut page, &state, None, Some((retry, true)));
+        render(&mut page, &state, None, Some((retry, false)));
+        match rx.try_recv().expect("retry must emit one offline-fixture read command") {
+            Command::LoadSupportTicket { id: got, url: got_url } => {
+                assert_eq!(got, id);
+                assert_eq!(got_url, url);
+            }
+            _ => panic!("expected a read-only request for the current ticket"),
+        }
+        assert!(!has_retry(&render(&mut page, &state, None, None)));
+        assert!(rx.try_recv().is_err(), "pending detail must not duplicate the read");
+
+        let recovered = client::Event::SupportTicket {
+            id: id.into(),
+            result: Ok(vec![model::SupportMessage { from_steam: true, header: "Synthetic author".into(), html: "<p>Recovered body.</p>".into() }]),
+        };
+        state.apply(&recovered);
+        let texts = render(&mut page, &state, Some(&recovered), None);
+        assert!(!has_retry(&texts), "readable content must not offer the empty-detail retry");
+        assert!(texts.iter().any(|item| item.text.contains("Recovered body.")));
+        assert!(!page.asked.contains(id));
+        let back = texts.iter().find(|item| item.text.ends_with(t!("Back"))).expect("Back stays available").rect.center();
+        render(&mut page, &state, None, Some((back, true)));
+        render(&mut page, &state, None, Some((back, false)));
+        assert!(page.open_ticket.is_none(), "Back must leave the detail");
+        assert!(rx.try_recv().is_err(), "Back must not submit or enqueue a read");
     }
 }

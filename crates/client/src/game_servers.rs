@@ -99,7 +99,14 @@ pub async fn browse(conn: &Connection, app_id: AppId, filter: &str, max: u32) ->
         .call::<_, CGameServersMasterServerQueryResponse>("GameServers.MasterServerQuery#1", &req)
         .await
         .map_err(|e| e.to_string())?;
-    let r = r.query_response.unwrap_or_default();
+    decode_master_reply(r)
+}
+
+fn decode_master_reply(reply: CGameServersMasterServerQueryResponse) -> Result<Vec<GameServer>, String> {
+    // A missing payload is not a confirmed empty list. Preserve the desktop
+    // browser's existing error path so it can keep the last matching cache.
+    let r = reply.query_response
+        .ok_or_else(|| "Server list response was missing its query payload".to_string())?;
     if !r.error().is_empty() {
         return Err(r.error().to_string());
     }
@@ -259,4 +266,22 @@ mod tests {
         assert!(rows.iter().all(|entry| ServerRowKey::from(entry) == row));
     }
 
+    #[test]
+    fn master_reply_distinguishes_missing_payload_confirmed_empty_and_failure() {
+        let missing = decode_master_reply(CGameServersMasterServerQueryResponse::default());
+        assert_eq!(missing.unwrap_err(), "Server list response was missing its query payload");
+
+        let empty = decode_master_reply(CGameServersMasterServerQueryResponse {
+            query_response: Some(CMsgGmsClientServerQueryResponse::default()),
+        });
+        assert!(empty.unwrap().is_empty());
+
+        let failure = decode_master_reply(CGameServersMasterServerQueryResponse {
+            query_response: Some(CMsgGmsClientServerQueryResponse {
+                error: Some("synthetic upstream timeout".into()),
+                ..Default::default()
+            }),
+        });
+        assert_eq!(failure.unwrap_err(), "synthetic upstream timeout");
+    }
 }
