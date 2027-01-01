@@ -54,7 +54,13 @@ pub(super) fn steam_view_key(tab: LibraryTab, collection: Option<&CollectionKey>
 }
 fn scoped_steam_mode(prefs:&Prefs, owner:model::SteamId, view:Option<&str>)->LibrarySortMode {
     let legacy=prefs.bp_library_sort_readback(owner).unwrap_or_default().steam;
-    steam_mode(view.and_then(|view|prefs.bp_library_view_sort(owner,view)).or(legacy))
+    // Only a resolved, owner-scoped Steam view has an alphabetical default.
+    // No record is not the same as a saved Recent choice (code 1).
+    let saved = view.and_then(|key| prefs.bp_library_view_sort(owner, key)).or(legacy);
+    match (view, saved) {
+        (Some(_), None) => LibrarySortMode::Title,
+        (_, value) => steam_mode(value),
+    }
 }
 pub(super) fn projected_steam_mode(bp:&BigPicture,f:&Frame)->Option<LibrarySortMode> {
     let who=owner(bp,f)?;
@@ -306,11 +312,146 @@ mod tests {
         assert!(persist_choice(&mut prefs, owner, None, Choice::Collections(CollectionSort::CountDescending)));
         assert!(!persist_choice(&mut prefs, 0, None, Choice::Collections(CollectionSort::CountAscending)));
         assert_eq!(scoped_steam_mode(&prefs, owner, Some(&key)), LibrarySortMode::Size);
-        assert_eq!(scoped_steam_mode(&prefs, other, Some(&key)), LibrarySortMode::Recent);
+        assert_eq!(scoped_steam_mode(&prefs, other, Some(&key)), LibrarySortMode::Title);
         let saved = prefs.bp_library_sort_readback(owner).unwrap();
         assert_eq!(nonsteam_mode(saved.nonsteam), ShortcutSort::Recent);
         assert_eq!(collection_mode(saved.collections), CollectionSort::CountDescending);
         assert!(prefs.bp_library_sort_readback(other).is_none());
+    }
+
+    #[test]
+    fn m42w_steam_sort_without_a_record_defaults_to_title_and_keeps_saved_modes() {
+        use crate::bigpicture::screens::library_search::LibrarySortKey;
+        use LibrarySortMode::{Playtime, Recent, Title};
+
+        let mut prefs = Prefs::default();
+        let owner = model::account_to_steam_id(1);
+        let other = model::account_to_steam_id(2);
+        let all = steam_view_key(LibraryTab::AllGames, None, owner).unwrap();
+        let favorites = steam_view_key(LibraryTab::Favorites, None, owner).unwrap();
+        let alpha = LibrarySortKey { app_id: 1, title: "Alpha", ..Default::default() };
+        let zulu = LibrarySortKey { app_id: 2, title: "Zulu", last_played: 123, ..Default::default() };
+        let first = |sort: LibrarySortMode| {
+            let mut rows = [zulu, alpha];
+            rows.sort_by(|a, b| sort.cmp_entries(a, b));
+            rows[0].title
+        };
+
+        let initial = scoped_steam_mode(&prefs, owner, Some(&all));
+        assert_eq!((initial, first(initial)), (Title, "Alpha"));
+        assert_eq!(prefs.bp_library_view_sort(owner, &all), None);
+        assert!(prefs.bp_library_sort_readback(owner).is_none());
+
+        // The original account-wide code still applies in every unsaved view.
+        assert!(admit(&mut prefs, owner, Choice::Steam(Recent)));
+        assert_eq!(prefs.bp_library_sort_readback(owner).unwrap().steam, Some(1));
+        let legacy = scoped_steam_mode(&prefs, owner, Some(&all));
+        assert_eq!((legacy, first(legacy)), (Recent, "Zulu"));
+
+        // An explicit alphabetic override wins on this tab only.
+        assert!(prefs.set_bp_library_view_sort(owner, all.clone(), steam_code(Title)));
+        assert_eq!(scoped_steam_mode(&prefs, owner, Some(&all)), Title);
+        assert_eq!(scoped_steam_mode(&prefs, owner, Some(&favorites)), Recent);
+
+        // The same Recent code also remains explicit in a view; no other
+        // owner's data leaks into the unsaved default.
+        assert!(prefs.set_bp_library_view_sort(owner, all.clone(), 1));
+        assert!(admit(&mut prefs, owner, Choice::Steam(Playtime)));
+        let explicit = scoped_steam_mode(&prefs, owner, Some(&all));
+        assert_eq!((explicit, first(explicit)), (Recent, "Zulu"));
+        assert_eq!(scoped_steam_mode(&prefs, owner, Some(&favorites)), Playtime);
+        assert_eq!(scoped_steam_mode(&prefs, other, Some(&all)), Title);
+        assert_eq!(scoped_steam_mode(&prefs, other, None), Recent);
+    }
+
+    #[test]
+    fn m42w_first_y_focuses_projected_steam_sort_and_b_does_not_save() {
+        use crate::bigpicture::{
+            Page, Tab, input::Press, steam_skin_switch::ActiveSkin,
+            steam_ui::library::{FilterScope, LibraryFilterDrawerState, LibraryModel, draw_library_overlay},
+        };
+        use LibrarySortMode::{Recent, Title};
+
+        let owner = model::account_to_steam_id(1);
+        let key = steam_view_key(LibraryTab::AllGames, None, owner).unwrap();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let page = Page::Tab(Tab::Library);
+        let mut prefs = Prefs::default();
+
+        for (saved, sort, focus_tag) in [(None, Title, "title"), (Some(1), Recent, "recent")] {
+            if let Some(code) = saved {
+                assert!(prefs.set_bp_library_view_sort(owner, key.clone(), code));
+            }
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.tab = Tab::Library;
+            bp.stack.clear();
+            bp.steam_library_tab = LibraryTab::AllGames;
+            let mut view = LibraryView { owner, ..Default::default() };
+            let mut model = LibraryModel {
+                filter_scope: Some(FilterScope { owner, visit: 1, epoch: 1 }),
+                ready_only: false,
+                shortcut_view: Default::default(),
+                shortcut_revision: 0,
+                import_scope: None,
+                active_tab: LibraryTab::AllGames,
+                counts: Default::default(),
+                sort_mode: LibrarySortMode::default(),
+                explicit_search_sort: None,
+                active_filter_count: 0,
+                search_open: false,
+                search_query: String::new(),
+                deck_filter: Default::default(),
+                steamos_filter: Default::default(),
+                controller_full_only: false,
+                install_scope: Default::default(),
+                selected_tags: Default::default(),
+                gap16_facets: Default::default(),
+                gap16_languages: vec![],
+                available_tags: vec![],
+                drilled_collection: None,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                typed_members: Default::default(),
+                games: vec![],
+                collections: vec![],
+                shortcuts: vec![],
+                can_manage_local_collections: false,
+                remote_play_notice: None,
+                loading_library: false,
+                offline_library_empty: false,
+            };
+            assert!(bp.consume_library_sort_open(&page, &[(Press::Y, false)], 1.0));
+
+            let input = egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
+            let mut open_result = None;
+            let mut emitted_failure = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                restore_projected(&mut bp, ui, &mut prefs, Some(owner), None, &mut view, || {
+                    emitted_failure = true;
+                });
+                model.sort_mode = view.steam_filter.sort_mode;
+                if let Some(state) = bp.library_filter_drawer.as_mut() {
+                    open_result = Some(draw_library_overlay(state, ui, screen, 1.0, 1.0, &model, false));
+                }
+            });
+            textures.finish(&mut out);
+            assert!(!emitted_failure);
+            assert_eq!(model.sort_mode, sort);
+            assert_eq!(open_result, Some((None, false)));
+
+            let state: &mut LibraryFilterDrawerState = bp.library_filter_drawer.as_mut().unwrap();
+            // Stable widget IDs shared by the real Steam sort picker rows.
+            let row = egui::Id::unique(("bp-steam-lib-drawer-sort", focus_tag))
+                .with("bp-steam-lib-sort-dialog");
+            assert_eq!(state.focus.current, Some(row));
+            assert!(state.handle_press(Press::B, 2.0));
+            bp.close_library_filter_drawer();
+            assert!(bp.library_filter_drawer.is_none());
+            assert_eq!(prefs.bp_library_view_sort(owner, &key), saved);
+            assert!(prefs.bp_library_sort_readback(owner).is_none());
+        }
     }
 
     #[test]
