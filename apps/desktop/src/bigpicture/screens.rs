@@ -5575,7 +5575,9 @@ fn build_home_model(
         }
         if online { friends.push(card); }
     }
-    let online_friends_count = friends.len();
+    // The Home Friends pill counts playing people, not online people or AppIDs.
+    // Reuse the current roster's in_game projection; do not filter the Friends pane.
+    let online_friends_count = friends.iter().filter(|friend| friend.in_game).count();
 
     // Build unified Recent Games carousel: running/hero game first, then recent history.
     let mut raw_carousel: Vec<(AppId, String, u64, bool)> = Vec::new();
@@ -21044,6 +21046,148 @@ mod m30zp_screens_anchor_tests {
             }
         });
     }
+    #[test]
+    fn w53_m42s_home_friends_badge_counts_current_players_not_online_roster() {
+        use crate::bigpicture::steam_ui::home::{HomeAction, HomeFriendActivity, HomeSpecials, HomeTab};
+        use crate::bigpicture::system::accessibility::AccessibilityConfig;
+
+        isolated_process("w53_m42s_home_friends_badge_counts_current_players_not_online_roster", None,
+            |ctx, app, commands| {
+            const GAME: AppId = 79053;
+            let peers = [OWNER + 10, OWNER + 11, OWNER + 12, OWNER + 13];
+            let seed = |state: &mut client::State, ids: &[model::SteamId]| {
+                for &id in ids {
+                    state.friends.insert(id, model::Relationship::Friend);
+                    state.personas.insert(id, model::Persona {
+                        steam_id: id,
+                        name: format!("Synthetic peer {id}"),
+                        state: PersonaState::Online,
+                        ..Default::default()
+                    });
+                }
+            };
+            login(&mut app.state, OWNER, 9);
+            seed(&mut app.state, &peers);
+            for &id in &peers[..2] {
+                app.state.personas.get_mut(&id).unwrap().game_app_id = Some(GAME);
+            }
+            app.prefs.bigpicture_hints = super::super::ButtonHintMode::Controller;
+            app.prefs.bigpicture_instant_menus = true;
+            app.prefs.bp_home_large_art = false;
+            publish_active_skin(ctx, ActiveSkin::SteamGameMode);
+            let mut bp = boxed_screen_replay_page();
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.active = true;
+            bp.switch_tab(Tab::Home, 0.0, true);
+            bp.steam_home_tab = HomeTab::WhatsNew;
+            bp.settings.set_accessibility_for_test(AccessibilityConfig {
+                reduced_motion: true, ui_text_scale_pct: 100, ..Default::default()
+            });
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+            let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let installed = InstalledRows::default();
+            let hidden = std::collections::BTreeSet::new();
+            let recent = [(GAME, "Synthetic game".to_owned(), 0)];
+            let news = HomeNewsInputs { enabled: true, loading: false, posts: vec![] };
+
+            fn has_number(shape: &egui::Shape, clip: Rect, digits: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(t) => t.galley.job.text == digits
+                        && Rect::from_min_size(t.pos, t.galley.size()).intersect(clip).is_positive(),
+                    egui::Shape::Vec(items) => items.iter().any(|s| has_number(s, clip, digits)),
+                    _ => false,
+                }
+            }
+
+            // Draw the real tab row from build_home_model, never a manually
+            // populated HomeModel. Always consume textures before assertions.
+            let mut frame = |app: &mut SteamApp, owner, pinned: &[model::SteamId], rb: bool| {
+                let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 10.0;
+                let mut result = None;
+                let mut actions = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.preferred = None;
+                    bp.focus.current = Some(HomeTab::WhatsNew.id());
+                    bp.focus.begin(ui, None, false);
+                    let mut f = Frame {
+                        app, actions: &mut actions, t: ui::Theme::default(),
+                        s: 1.0, view, pad: 24.0, now, x: false, y: false, lb: false, rb,
+                        lt: false, rt: false, start: false, stick_scroll: 0.0,
+                    };
+                    let model = build_home_model(&bp, &mut f, &news, Some(&installed), None,
+                        &recent, &hidden, owner, pinned, HomeFriendActivity::Inactive,
+                        HomeSpecials::Inactive, HomeStoreRecommendations::default());
+                    let (_, action) = super::super::steam_ui::home::draw(
+                        &mut bp, ui, &mut f, view.top(), &model, Default::default());
+                    let first: Vec<_> = bp.preferred.into_iter().collect();
+                    bp.focus.end(&first, HomeTab::WhatsNew.id());
+                    result = Some((model, action));
+                });
+                textures.finish(&mut out);
+                assert!(actions.is_empty());
+                let visible = ["0", "1", "2", "3", "4"].map(|digits| {
+                    out.shapes.iter().any(|s| has_number(&s.shape, s.clip_rect.intersect(view), digits))
+                });
+                let (model, action) = result.unwrap();
+                (model, action, visible)
+            };
+
+            let (pair, _, digits) = frame(app, Some(OWNER), &peers[3..], false);
+            assert_eq!(pair.online_friends_count, 2, "two people in one AppID");
+            assert_eq!(pair.carousel[0].friends_playing, 2);
+            assert_eq!(pair.friends.len(), 4);
+            assert!(!pair.friend_favorites[0].card.in_game);
+            assert!(digits[2] && !digits[4]);
+
+            app.state.personas.get_mut(&peers[2]).unwrap().game_name = Some("Non-AppID game".into());
+            let (named, _, digits) = frame(app, Some(OWNER), &peers[3..], false);
+            assert_eq!(named.online_friends_count, 3);
+            assert_eq!(named.carousel[0].friends_playing, 2, "unidentified games do not affect an AppID count");
+            assert!(named.friends.iter().any(|p| p.steam_id == peers[2] && p.game_app_id.is_none() && p.in_game));
+            assert!(digits[3] && !digits[4]);
+
+            for &id in &peers {
+                let p = app.state.personas.get_mut(&id).unwrap();
+                p.game_app_id = Some(0);
+                p.game_name = Some("  ".into());
+            }
+            let (online_only, action, digits) = frame(app, Some(OWNER), &peers[3..], true);
+            assert_eq!(online_only.online_friends_count, 0);
+            assert!(!digits.into_iter().any(|digit| digit));
+            assert_eq!(online_only.friends.len(), 4);
+            assert_eq!(online_only.friend_favorites[0].card.steam_id, peers[3]);
+            assert!(online_only.friend_favorites[0].online);
+            assert_eq!(action, Some(HomeAction::SelectTab(HomeTab::Friends)));
+
+            app.state.personas.get_mut(&peers[3]).unwrap().game_app_id = Some(GAME);
+            app.state.apply(&client::Event::Link(client::Link::Offline));
+            let (offline, _, digits) = frame(app, Some(OWNER), &peers[3..], false);
+            assert_eq!(offline.online_friends_count, 0);
+            assert!(!digits.into_iter().any(|digit| digit));
+            assert!(offline.friends.is_empty());
+            assert_eq!(offline.friend_favorites[0].card.steam_id, peers[3]);
+            assert!(!offline.friend_favorites[0].online);
+
+            login(&mut app.state, OTHER, 10);
+            let (stale, _, digits) = frame(app, Some(OWNER), &peers[3..], false);
+            assert_eq!(stale.online_friends_count, 0);
+            assert!(!digits.into_iter().any(|digit| digit));
+            assert!(stale.friend_favorites.is_empty());
+            let current = OTHER + 100;
+            seed(&mut app.state, &[current]);
+            app.state.personas.get_mut(&current).unwrap().game_app_id = Some(GAME);
+            let (live, _, digits) = frame(app, Some(OTHER), &[], false);
+            assert_eq!(live.online_friends_count, 1);
+            assert!(digits[1]);
+            assert_eq!(live.friends[0].steam_id, current);
+            assert!(commands.try_recv().is_err(), "the isolated draw does not send a live command");
+        });
+    }
+
     #[test]
     fn w53_home_recent_name_receipt_preserves_live_focus_contact_and_history() {
         use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
