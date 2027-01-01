@@ -9778,11 +9778,13 @@ fn draw_steam_choose_config(
                 let gap = cfg_paint::EDITOR_CARD_GAP_CSS * cs;
                 let mut y = cfg_paint::choose_config_card_rect(ui.painter(), &probe,
                     probe.body_y, sort_label, "", None).bottom() + gap;
-                // The existing continuation status row has the same localized
-                // title and subtitle, with no new head query action.
+                // Match the real header title at narrow widths: an explicit
+                // head Refresh is present during Retry, not during Waiting.
                 let status_note = t!("Community Layouts");
+                let title = if status == Status::Loading { status_note }
+                    else { community_browse::community_head_action_label(status, first) };
                 y = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y,
-                    status_note, status_note, None).bottom() + gap;
+                    title, status_note, None).bottom() + gap;
                 for row in page.rows.iter() {
                     if !community_browse::compatible_visible(picker.catalog_search.show_all,
                         device.as_ref(), &row.controller_type) { continue; }
@@ -9939,8 +9941,11 @@ fn draw_steam_choose_config(
             let can_query = online && read_allowed && status != Status::Loading;
             let tail = remote_page.as_ref().and_then(|p| community_browse::CommunityTail::from_page(p, status, first));
             let continuation = matches!(tail, Some(community_browse::CommunityTail::Waiting | community_browse::CommunityTail::Retry));
-            let can_query_head = can_query && !continuation;
-            let first_label = if status == Status::Failed { t!("Retry") } else { t!("Refresh") };
+            // Keep a same-query head refresh available after a continuation
+            // fails: its retained interpreter cursor may be permanently stale.
+            // The tail still explicitly retries that cursor, never a new head.
+            let can_query_head = can_query;
+            let first_label = community_browse::community_head_action_label(status, first);
             let status_note = if !online {
                 if f.app.state.online() { t!("Unavailable") } else { t!("Sign in and go online to browse Community Layouts.") }
             }
@@ -9975,7 +9980,7 @@ fn draw_steam_choose_config(
             let focused = if can_query_head && !editing && !search_transition {
                 let hit = bp.focus.item(ui, qid, rr, hit_clip, Place::Page);
                 if hit.focused { bp.focus.hide_ring(); selectable_card_focus |= hit_clip.contains_rect(rr); }
-                if can_activate && hit.activated && hit_clip.contains_rect(rr) { query_remote = Some(first); }
+                if can_activate && hit.activated && hit_clip.contains_rect(rr) { query_remote = Some(true); }
                 hit.focused
             } else { false };
             cards.push((info.to_owned(), status_note.to_owned(), None, false, focused));
@@ -10053,7 +10058,7 @@ fn draw_steam_choose_config(
                                 }
                             }
                             if live.tail_activation(ui, f, rid, rr, tail, available,
-                                can_activate && !bp.focus.moved, &hit)
+                                can_activate && !bp.focus.moved, &hit) && query_remote.is_none()
                             {
                                 query_remote = Some(false);
                                 query_remote_from_tail = Some(rid);
@@ -16849,6 +16854,53 @@ mod tests {
                         assert!(!tail.sees_visible(t!("Retry")) && !tail.sees_visible(t!("Load more")));
                         tail.frame(Edges { confirm: true, ..Default::default() });
                         assert!(tail.commands.try_recv().is_err(), "completed tail is not an action");
+                    }
+
+                    if lang == i18n::Lang::English && scale == 1.0 {
+                        let mut recovery = Replay::new(scale, lang);
+                        recovery.frame(Edges::default());
+                        let (initial, visit) = recovery.query(client::CommunitySort::Votes);
+                        let cursor = client::CommunityCursor::m35k_desktop_fixture_next(
+                            GAME, client::CommunityQuery::new(TERMS, client::CommunitySort::Votes)).unwrap();
+                        let old = remote_row(73001, "M43C old prefix", "controller_xboxone");
+                        recovery.page_result(initial, Ok(client::CommunityPage {
+                            items: vec![old.clone()], next: Some(cursor.clone()),
+                        }));
+                        recovery.frame(Edges::default());
+                        let (more, head) = {
+                            let p = &recovery.bp.settings.layout;
+                            let id = recovery.owner();
+                            (Id::unique(("bp-community-next", id, GAME, recovery.bp.page_since.to_bits(),
+                                p.epoch, p.catalog_search.revision)),
+                             Id::unique(("bp-community-query", id, GAME, p.epoch, p.catalog_search.revision)))
+                        };
+                        recovery.bp.focus.current = Some(more);
+                        recovery.frame(Edges::default());
+                        recovery.frame(Edges { confirm: true, ..Default::default() });
+                        let failed = recovery.next_query(&cursor, &visit);
+                        recovery.page_result(failed, Err("synthetic cursor no longer usable".into()));
+                        recovery.frame(Edges::default());
+                        assert!(recovery.sees_visible(t!("Retry")) && recovery.sees_visible(t!("Refresh")));
+                        recovery.bp.focus.current = Some(head);
+                        recovery.frame(Edges::default());
+                        recovery.frame(Edges { confirm: true, ..Default::default() });
+                        let (refresh, same_visit) = recovery.query(client::CommunitySort::Votes);
+                        assert_ne!(refresh, failed);
+                        assert!(same_visit.ptr_eq(&visit), "same filter and browse visit, but no continuation cursor");
+                        recovery.page(failed, remote_row(73002, STALE, "controller_xboxone"));
+                        let waiting = recovery.frame(Edges::default());
+                        assert!(!sees(&waiting, STALE));
+                        let a = remote_row(73003, "M43C refreshed twins", "controller_xboxone");
+                        let b = client::CommunityLayout { id: 73004, ..a.clone() };
+                        recovery.page_result(refresh, Ok(client::CommunityPage { items: vec![a, b.clone()], next: None }));
+                        let fresh = recovery.frame(Edges::default());
+                        assert!(!sees(&fresh, STALE) && !sees(&fresh, &old.title));
+                        assert!(sees(&fresh, &b.title));
+                        recovery.remote_read(&b, Err("synthetic absent review body".into()));
+                        recovery.back();
+                        recovery.frame(Edges::default());
+                        assert_eq!(recovery.bp.preferred, Some(recovery.remote_card(&b)));
+                        assert!(recovery.commands.try_recv().is_err(), "no implicit retry, review or apply");
                     }
 
                     // Each inverse starts with an actual accepted More and a

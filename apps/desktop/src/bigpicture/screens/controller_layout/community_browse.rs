@@ -151,6 +151,10 @@ pub(super) fn live_query_state(
     }
 }
 
+pub(super) fn community_head_action_label(status: Status, first: bool) -> &'static str {
+    if status == Status::Failed && first { t!("Retry") } else { t!("Refresh") }
+}
+
 #[cfg(test)]
 #[test]
 fn w53_m35k_community_tail_uses_the_real_page_direction_and_boundary() {
@@ -539,6 +543,7 @@ pub(super) struct RemoteOpener {
     pub(super) row: client::CommunityLayout,
     query: client::CommunityQuery,
     scope: NativeCommunityScope,
+    live_visit: std::sync::Weak<()>,
     device: super::CommunityDevice,
     show_all: bool,
     pub(super) scroll: f32,
@@ -551,7 +556,18 @@ impl RemoteOpener {
             && compatible_visible(show_all, device, &self.row.controller_type)
     }
     pub(super) fn exact(&self, page: Option<&NativeCommunityPage>) -> bool {
-        page.is_some_and(|page| exact_row(&page.rows, &self.row))
+        // A first-page refresh retains the old rows for a read-only paint.
+        // Those rows cannot vouch for a reviewed body or a Back destination
+        // until the new head succeeds. A continuation only appends to the
+        // established prefix, so its wait or failure does not revoke it.
+        self.live_visit.strong_count() != 0 && page.is_some_and(|page| {
+            let current_prefix = match page.status {
+                Status::Ready | Status::Partial => true,
+                Status::Loading | Status::Failed => !page.retry_first && page.more,
+                Status::Idle => false,
+            };
+            current_prefix && exact_row(&page.rows, &self.row)
+        })
     }
 }
 pub(super) struct RemoteReview {
@@ -573,7 +589,7 @@ impl RemoteReview {
             app_id: visit.game, device: (device.0.clone(), generation), visit: Arc::downgrade(&read.token),
             row: row.clone(), reply });
         Some(Self { opener: RemoteOpener { row, query: live.query.clone(), scope: read.scope,
-            device, show_all, scroll }, read, preview: None })
+            live_visit: Arc::downgrade(&live.token), device, show_all, scroll }, read, preview: None })
     }
     pub(super) fn poll(&mut self) -> bool {
         if !self.read.poll() { return false; }
@@ -735,7 +751,8 @@ mod tests {
             }),
             remote_review: Some(RemoteReview {
                 opener: RemoteOpener {
-                    row: selected.clone(), query, scope, device: device.clone(), show_all: false, scroll: 117.0,
+                    row: selected.clone(), query, scope, live_visit: catalog_ticket.clone(),
+                    device: device.clone(), show_all: false, scroll: 117.0,
                 },
                 read: ScopedRead {
                     scope, device: device.clone(), token: review_token, receiver: Some(review_rx),
@@ -767,6 +784,43 @@ mod tests {
 
         picker.switch(View::Browse);
         assert!(catalog_ticket.upgrade().is_none() && picker.return_remote.is_none());
+    }
+
+    #[test]
+    fn m43c_community_return_requires_a_current_head_and_live_visit() {
+        let scope = NativeCommunityScope { owner: 1, app: 9, login: 3, ui_login: 4, visit: 2 };
+        let catalog = Arc::new(());
+        let row = client::CommunityLayout { id: 42, author: 20, title: "Twin".into(),
+            description: "fixture".into(), controller_type: "controller_xboxone".into(),
+            votes_up: 0, votes_down: 0, sessions: 0, content_handle: Some(55), updated_at: Some(70) };
+        let twin = client::CommunityLayout { id: 43, author: 21, ..row.clone() };
+        let ticket = RemoteOpener {
+            row: row.clone(), scope, live_visit: Arc::downgrade(&catalog),
+            query: client::CommunityQuery::new("Twin", client::CommunitySort::Recent),
+            device: ("fixture".into(), "SDL3", 0x045e, 0x0b12, Some(0), Some(7)),
+            show_all: false, scroll: 117.0,
+        };
+        let mut page = NativeCommunityPage { rows: Arc::new(vec![twin.clone(), row.clone()]),
+            status: Status::Ready, more: true, retry_first: false };
+        assert!(ticket.exact(Some(&page)));
+        for status in [Status::Loading, Status::Failed] {
+            page.status = status;
+            page.retry_first = false;
+            assert!(ticket.exact(Some(&page)), "continuation still attests the exact prefix");
+            page.retry_first = true;
+            assert!(!ticket.exact(Some(&page)), "head replacement retains pixels, not return authority");
+        }
+        page.status = Status::Ready;
+        page.more = false;
+        page.rows = Arc::new(vec![twin.clone()]);
+        assert!(!ticket.exact(Some(&page)), "same title is not the same layout");
+        page.rows = Arc::new(vec![twin.clone(), client::CommunityLayout { updated_at: Some(71), ..row.clone() }]);
+        assert!(!ticket.exact(Some(&page)), "new source version requires a newly opened card");
+        page.rows = Arc::new(vec![twin, row]);
+        assert!(ticket.exact(Some(&page)), "successful head in this visit reattests the exact row");
+        drop(catalog);
+        let _replacement = Arc::new(());
+        assert!(!ticket.exact(Some(&page)), "even identical rows cannot rearm a dropped query visit");
     }
 
     #[test]
