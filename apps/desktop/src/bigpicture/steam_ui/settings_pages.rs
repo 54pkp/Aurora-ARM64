@@ -3346,6 +3346,65 @@ fn offer_system_device_version(
     }
 }
 
+// These two fixed text lanes are not flexible egui labels. Measure the
+// logical face and actual glyph mesh together, retaining a one-point internal
+// margin for final position rounding. No enlargement of the row or icon clip
+// and no font reduction. A truly impossible single glyph remains clipped.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn hard_row_text_bounds(g: &egui::Galley) -> Rect {
+    let logical = g.rect | Rect::from_min_size(egui::Pos2::ZERO, g.size());
+    if g.mesh_bounds.is_finite() && g.mesh_bounds.is_positive() {
+        logical | g.mesh_bounds
+    } else {
+        logical
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn hard_row_text_budget(lane: f32) -> f32 {
+    (lane - 2.0).max(1.0)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn hard_row_text_layout(p: &Painter, mut job: egui::text::LayoutJob, lane: f32)
+    -> std::sync::Arc<egui::Galley>
+{
+    let budget = hard_row_text_budget(lane);
+    let initial = p.layout_job(job.clone());
+    if !initial.elided && hard_row_text_bounds(&initial).width() <= budget {
+        return initial; // preserve the existing natural/short layout
+    }
+    // Avoid egui's optional wrap-width tolerance and break a too-wide tail
+    // word at a glyph boundary. Re-measure the actual mesh before settling;
+    // a glyph's ink and the logical row width are not interchangeable.
+    job.round_output_to_gui = false;
+    job.wrap.break_anywhere = true;
+    job.wrap.max_width = budget;
+    job.wrap.max_rows = usize::MAX;
+    let mut measured = p.layout_job(job.clone());
+    for _ in 0..3 {
+        let overflow = hard_row_text_bounds(&measured).width() - budget;
+        if overflow <= 0.0 || job.wrap.max_width <= 1.0 {
+            break;
+        }
+        job.wrap.max_width = (job.wrap.max_width - overflow - 1.0).max(1.0);
+        measured = p.layout_job(job.clone());
+    }
+    measured
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn hard_row_text_origin(g: &egui::Galley, lane: Rect, align_right: bool) -> egui::Pos2 {
+    let bounds = hard_row_text_bounds(g);
+    let margin = (lane.width() - bounds.width()).max(0.0).min(2.0) * 0.5;
+    let left = if align_right {
+        (lane.right() - margin - bounds.width()).max(lane.left() + margin)
+    } else {
+        lane.left() + margin
+    };
+    pos2(left - bounds.left(), lane.center().y - bounds.height() * 0.5 - bounds.top())
+}
+
 impl SettingsPageLayout {
 
 
@@ -3539,6 +3598,22 @@ impl SettingsPageLayout {
         p: &Painter, label: &str, value: &str, width: f32, scale: f32, focused: bool,
         expanded_text_scale: Option<f32>,
     ) -> SteamSystemStatus {
+        Self::layout_steam_system_status_lanes(p, label, value, width, scale, focused, expanded_text_scale, false)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn layout_steam_system_device_status_fields(
+        p: &Painter, label: &str, value: &str, width: f32, scale: f32, focused: bool,
+        expanded_text_scale: Option<f32>,
+    ) -> SteamSystemStatus {
+        Self::layout_steam_system_status_lanes(p, label, value, width, scale, focused, expanded_text_scale, true)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn layout_steam_system_status_lanes(
+        p: &Painter, label: &str, value: &str, width: f32, scale: f32, focused: bool,
+        expanded_text_scale: Option<f32>, hard_lane: bool,
+    ) -> SteamSystemStatus {
         let s = primitives::sanitize_scale(scale);
         let text = expanded_text_scale.unwrap_or(1.0);
         let pad = steam_skin_settings::settings_field_inset(width, s);
@@ -3566,14 +3641,15 @@ impl SettingsPageLayout {
             job.wrap.max_rows = if expanded_text_scale.is_some() { usize::MAX } else { max_rows };
             job.wrap.break_anywhere = break_anywhere || expanded_text_scale.is_some();
             job.wrap.overflow_character = Some('…');
-            p.layout_job(job)
+            if hard_lane { hard_row_text_layout(p, job, max_width) } else { p.layout_job(job) }
         };
         let label = layout(label, label_col, label_width, 2, true);
         let value = (!value.is_empty()).then(|| {
             layout(value, value_col, value_width, if stacked { 4 } else { 3 }, false)
         });
-        let label_h = label.size().y;
-        let value_h = value.as_ref().map_or(0.0, |g| g.size().y);
+        let height_of = |g: &egui::Galley| if hard_lane { hard_row_text_bounds(g).height() } else { g.size().y };
+        let label_h = height_of(&label);
+        let value_h = value.as_ref().map_or(0.0, |g| height_of(g));
         let content_h = if stacked { label_h + gap + value_h } else { label_h.max(value_h) };
         let height = (content_h + 22.0 * s).max(47.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
         SteamSystemStatus { label, value, pad, label_width, value_width, stacked, gap, height }
@@ -3581,10 +3657,21 @@ impl SettingsPageLayout {
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(in crate::bigpicture::settings) fn paint_steam_system_status(p: &Painter, row: Rect, status: SteamSystemStatus) {
-        let label_h = status.label.size().y;
+        Self::paint_steam_system_status_lanes(p, row, status, false);
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn paint_steam_system_device_status(p: &Painter, row: Rect, status: SteamSystemStatus) {
+        Self::paint_steam_system_status_lanes(p, row, status, true);
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn paint_steam_system_status_lanes(p: &Painter, row: Rect, status: SteamSystemStatus, hard_lane: bool) {
+        let height_of = |g: &egui::Galley| if hard_lane { hard_row_text_bounds(g).height() } else { g.size().y };
+        let label_h = height_of(&status.label);
         let left = row.left() + status.pad;
         let right = row.right() - status.pad;
-        let value_h = status.value.as_ref().map_or(0.0, |g| g.size().y);
+        let value_h = status.value.as_ref().map_or(0.0, |g| height_of(g));
         let label_top = if status.stacked {
             row.center().y - (label_h + status.gap + value_h) * 0.5
         } else {
@@ -3592,16 +3679,26 @@ impl SettingsPageLayout {
         };
         let label_right = if status.stacked { right } else { (left + status.label_width).min(right) };
         let label_clip = Rect::from_min_max(pos2(left, row.top()), pos2(label_right, row.bottom()));
+        let label_at = if hard_lane {
+            hard_row_text_origin(&status.label,
+                Rect::from_min_max(pos2(left, label_top), pos2(label_right, label_top + label_h)), false)
+        } else { pos2(left, label_top) };
+        let label_clip = if hard_lane { label_clip.intersect(p.clip_rect()) } else { label_clip };
         p.with_clip_rect(label_clip).galley(
-            pos2(left, label_top), status.label, steam_skin_settings::COLOR_SETTING_LABEL,
+            label_at, status.label, steam_skin_settings::COLOR_SETTING_LABEL,
         );
         if let Some(value) = status.value {
             let value_top = if status.stacked { label_top + label_h + status.gap } else { row.center().y - value_h * 0.5 };
             let value_left = if status.stacked { left } else { right - status.value_width };
             let text_x = if status.stacked { left } else { (right - value.size().x).max(value_left) };
             let value_clip = Rect::from_min_max(pos2(value_left, row.top()), pos2(right, row.bottom()));
+            let value_at = if hard_lane {
+                hard_row_text_origin(&value,
+                    Rect::from_min_max(pos2(value_left, value_top), pos2(right, value_top + value_h)), !status.stacked)
+            } else { pos2(text_x, value_top) };
+            let value_clip = if hard_lane { value_clip.intersect(p.clip_rect()) } else { value_clip };
             p.with_clip_rect(value_clip).galley(
-                pos2(text_x, value_top), value, steam_skin_settings::COLOR_SETTING_SECONDARY,
+                value_at, value, steam_skin_settings::COLOR_SETTING_SECONDARY,
             );
         }
     }
@@ -4006,7 +4103,8 @@ mod row_renderer {
     }
     use super::host::notification_provider;
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    use super::{offer_system_device_version, system_device_version_label};
+    use super::{hard_row_text_bounds, hard_row_text_layout, hard_row_text_origin,
+        offer_system_device_version, system_device_version_label};
     use super::{host::*, settings_paint::{self, RowColumn}};
     use super::{nickname_example_geometry, storage_row_whole, storage_tab_compact_galley, storage_tab_full_readout,
         storage_tab_neighbor, storage_tab_one_line, storage_tab_reach_height, storage_tab_readout_spans};
@@ -5784,6 +5882,27 @@ mod row_renderer {
     }
 
 
+    // Check the actual emitted text mesh, not just a clipped logical label.
+    #[cfg(test)]
+    fn assert_hard_row_text_mesh(ctx: &egui::Context, out: &egui::FullOutput, shape: &egui::epaint::ClippedShape) {
+        let egui::Shape::Text(t) = &shape.shape else { panic!("expected actual text shape"); };
+        let bounds = hard_row_text_bounds(&t.galley).translate(t.pos.to_vec2());
+        assert!(shape.clip_rect.contains_rect(bounds),
+            "logical+mesh bounds {bounds:?} outside actual text clip {:?}", shape.clip_rect);
+        let meshes = ctx.tessellate(vec![shape.clone()], out.pixels_per_point);
+        let mut vertices = 0;
+        for primitive in meshes {
+            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                for vertex in &mesh.vertices {
+                    vertices += 1;
+                    assert!(shape.clip_rect.contains(vertex.pos),
+                        "text mesh vertex {:?} outside hard lane {:?}", vertex.pos, shape.clip_rect);
+                }
+            }
+        }
+        assert!(vertices > 0, "real nonempty text produces glyph mesh");
+    }
+
     #[test]
     fn w53_system_device_versions_keep_measured_paint_and_following_row() {
         for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
@@ -5809,9 +5928,9 @@ mod row_renderer {
                 measured_height = 18.0;
                 for (label, suffix) in labels {
                     let value = format!("6.12.0-{}-FINAL-SUFFIX", suffix.repeat(20));
-                    let layout = SettingsPageLayout::layout_steam_system_status_fields(
+                    let layout = SettingsPageLayout::layout_steam_system_device_status_fields(
                         ui.painter(), label, &value, width, scale, true, Some(text));
-                    let following = SettingsPageLayout::layout_steam_system_status_fields(
+                    let following = SettingsPageLayout::layout_steam_system_device_status_fields(
                         ui.painter(), "Aurora version", "0.1.0", width, scale, false, Some(text));
                     measured_height += layout.height + following.height + 12.0 * scale;
                 }
@@ -5826,25 +5945,25 @@ mod row_renderer {
             }, |ui| {
                 evidence.clear();
                 let p = ui.painter();
-                let short = SettingsPageLayout::layout_steam_system_status_fields(
+                let short = SettingsPageLayout::layout_steam_system_device_status_fields(
                     p, "Kernel", "6.12.1", 620.0, 1.0, false, Some(1.0));
                 let old_short = SettingsPageLayout::layout_steam_system_status_fields(
                     p, "Kernel", "6.12.1", 620.0, 1.0, false, None);
                 let mut y = 18.0;
                 for (label, suffix) in labels {
                     let value = format!("6.12.0-{}-FINAL-SUFFIX", suffix.repeat(20));
-                    let layout = SettingsPageLayout::layout_steam_system_status_fields(
+                    let layout = SettingsPageLayout::layout_steam_system_device_status_fields(
                         p, label, &value, width, scale, true, Some(text));
                     let row = Rect::from_min_size(pos2(20.0, y), vec2(width, layout.height));
-                    let next = SettingsPageLayout::layout_steam_system_status_fields(
+                    let next = SettingsPageLayout::layout_steam_system_device_status_fields(
                         p, "Aurora version", "0.1.0", width, scale, false, Some(text));
                     let next_row = Rect::from_min_size(pos2(row.left(), row.bottom() + 6.0 * scale),
                         vec2(width, next.height));
                     evidence.push((value, row, next_row, layout.stacked, layout.label.size().y,
                         layout.value.as_ref().map(|g| (g.elided, g.rows.len(), g.size().y)),
                         short.stacked, short.height, old_short.height));
-                    SettingsPageLayout::paint_steam_system_status(p, row, layout);
-                    SettingsPageLayout::paint_steam_system_status(p, next_row, next);
+                    SettingsPageLayout::paint_steam_system_device_status(p, row, layout);
+                    SettingsPageLayout::paint_steam_system_device_status(p, next_row, next);
                     y = next_row.bottom() + 6.0 * scale;
                 }
             });
@@ -5865,6 +5984,19 @@ mod row_renderer {
                     }).expect("complete device value painted");
                     assert!((shape.1.pos.y + height) < next_row.top());
                     assert!(shape.0.contains_rect(Rect::from_min_size(shape.1.pos, shape.1.galley.size())));
+                    let emitted = out.shapes.iter().find(|s| matches!(&s.shape,
+                        egui::Shape::Text(t) if t.galley.job.text == *value)).unwrap();
+                    assert_hard_row_text_mesh(&ctx, out, emitted);
+                    assert!(row.contains_rect(emitted.clip_rect));
+                    assert!(row.height() >= steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                    // Both the real following label and its value must paint
+                    // completely in the following row, beyond this value's bounds.
+                    for caption in ["Aurora version", "0.1.0"] {
+                        let following = out.shapes.iter().find(|s| next_row.contains_rect(s.clip_rect)
+                            && matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == caption))
+                            .expect("complete next-row face");
+                        assert_hard_row_text_mesh(&ctx, out, following);
+                    }
                 }
             });
         }
@@ -6696,7 +6828,10 @@ mod row_renderer {
     )->std::sync::Arc<egui::Galley>{
         // A separate measured line keeps the original SSID intact and lets
         // normal row sizing grow, even in the accessible/narrow layout.
-        layout_wrapped(p,&internet_peer_label(label,peer),font,ink,room,usize::MAX)
+        let mut job = egui::text::LayoutJob::simple(internet_peer_label(label,peer).into_owned(),
+            font, ink, room.max(1.0));
+        job.wrap.max_rows = usize::MAX;
+        hard_row_text_layout(p, job, room)
     }
 
     #[cfg(test)]
@@ -6803,7 +6938,7 @@ mod row_renderer {
             let ctx=egui::Context::default();
             let mut textures=crate::test_textures::FrameTextures::default();
             let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,1080.0));
-            for name in ["Synthetic very long wireless network name for narrow rail","\u{5408}\u{6210}\u{957f}\u{65e0}\u{7ebf}\u{7f51}\u{7edc}\u{540d}\u{79f0}\u{4ec5}\u{7528}\u{4e8e}\u{6d4b}\u{8bd5}"] {
+            for name in ["Synthetic very long wireless network name for narrow rail","Synthetic tailWordWithoutAnyOrdinaryBreaksAcrossTheHardLane","\u{5408}\u{6210}\u{957f}\u{65e0}\u{7ebf}\u{7f51}\u{7edc}\u{540d}\u{79f0}\u{4ec5}\u{7528}\u{4e8e}\u{6d4b}\u{8bd5}"] {
                 let mut a=ap("02:00:00:00:00:01",WifiSecurity::Wpa2,Some(42),true);
                 a.ssid=name.into();a.band=WifiBand::Ghz24;
                 let mut b=ap("02:00:00:00:00:02",WifiSecurity::Wpa2,Some(66),false);
@@ -6820,26 +6955,104 @@ mod row_renderer {
                                 let font=w::font(16.0*scale*text_factor);
                                 let g=internet_peer_text(p,name,Some(peer),font.clone(),Color32::WHITE,room);
                                 let plain=internet_peer_text(p,name,None,font,Color32::WHITE,room);
-                                let height=g.size().y+18.0*scale;
+                                let height=(hard_row_text_bounds(&g).height()+18.0*scale).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
                                 let row=Rect::from_min_size(pos2(4.0,4.0),vec2(width,height));
                                 let text_left=row.left()+inset+check;
                                 let clip=Rect::from_min_size(pos2(text_left,row.top()),vec2(room,row.height()));
-                                let origin=pos2(text_left,row.center().y-g.size().y*0.5);
+                                let origin=hard_row_text_origin(&g,clip,false);
                                 p.with_clip_rect(clip.intersect(p.clip_rect())).galley(origin,g.clone(),Color32::WHITE);
                                 observed=Some((g.job.text.clone(),g.elided,g.size(),plain.size(),clip,row,
                                     g.rect.translate(origin.to_vec2())));
                             });
-                            textures.finish(&mut out);
-                            let (text,elided,measured,plain,clip,row,bounds)=observed.unwrap();
-                            assert_eq!(text,format!("{name}\n2.4 GHz"));
-                            assert!(!elided && measured.y>plain.y);
-                            assert!(row.contains_rect(clip) && clip.expand(0.1).contains_rect(bounds));
-                            // Right edge of text stays clear of the reserved
-                            // lock/signal rail; the left check is untouched.
-                            assert!(clip.right() <= row.right()-56.0*u);
-                            assert!(clip.left() >= row.left()+24.0*u);
+                            textures.with_frame(&mut out, |_, out| {
+                                let (text,elided,measured,plain,clip,row,bounds)=observed.unwrap();
+                                assert_eq!(text,format!("{name}\n2.4 GHz"));
+                                assert!(!elided && measured.y>plain.y);
+                                assert!(row.contains_rect(clip) && clip.expand(0.1).contains_rect(bounds));
+                                assert!(clip.contains_rect(bounds), "hard logical bounds: {name} scale={scale} text={text_factor} width={width}");
+                                // Right edge of text stays clear of the reserved
+                                // lock/signal rail; the left check is untouched.
+                                assert!(clip.right() <= row.right()-56.0*u);
+                                assert!(clip.left() >= row.left()+24.0*u);
+                                assert!(row.height() >= steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                                let emitted = out.shapes.iter().find(|s| matches!(&s.shape,
+                                    egui::Shape::Text(t) if t.galley.job.text == text)).expect("actual complete network caption");
+                                assert_eq!(emitted.clip_rect, clip);
+                                assert_hard_row_text_mesh(&ctx, out, emitted);
+                            });
                         }
                     }
+                }
+            }
+        }
+
+        #[test]
+        fn m40i_network_name_keeps_horizontal_ink_inside_a_scrolled_text_lane() {
+            use crate::bigpicture::system::net_diag::WifiBand;
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut a = ap("02:00:00:00:00:01", WifiSecurity::Wpa2, Some(42), true);
+            a.ssid = "Synthetic tailWordWithoutAnyOrdinaryBreaksAcrossTheHardLane".into();
+            a.band = WifiBand::Ghz24;
+            let mut b = ap("02:00:00:00:00:02", WifiSecurity::Wpa2, Some(66), false);
+            b.ssid = a.ssid.clone();
+            b.band = WifiBand::Ghz5;
+            let name = a.ssid.clone();
+            let peer = internet_peer("net-wifi-ap-0-02:00:00:00:00:01", &[a,b],
+                true, true, true, true).unwrap();
+            let width = 240.0;
+            let scale = 1.5;
+            let u = internet_peer_scale(width, scale);
+            let (inset, check, room) = internet_peer_text_room(width, u, Some(peer));
+            // A long name at large text scale can exceed the viewport. Full ink
+            // belongs to the row, while its on-screen clip must follow the parent.
+            let viewport = Rect::from_min_size(pos2(4.375, 4.625), vec2(width, 160.0));
+            for dpr in [0.875_f32, 1.0, 1.42, 1.5, 2.0] {
+                for progress in [0.0, 0.5, 1.0] {
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0))),
+                        ..Default::default()
+                    };
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpr);
+                    let mut observed = None;
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let p = ui.painter().with_clip_rect(viewport);
+                        let galley = internet_peer_text(&p, &name, Some(peer),
+                            w::font(16.0 * scale * 1.5), Color32::WHITE, room);
+                        let height = hard_row_text_bounds(&galley).height() + 18.0 * scale;
+                        assert!(height > viewport.height() && !galley.elided);
+                        let top = viewport.top() - progress * (height - viewport.height());
+                        let lane = Rect::from_min_size(pos2(viewport.left() + inset + check, top),
+                            vec2(room, height));
+                        let origin = hard_row_text_origin(&galley, lane, false);
+                        p.with_clip_rect(lane.intersect(p.clip_rect())).galley(origin, galley, Color32::WHITE);
+                        observed = Some(lane);
+                    });
+                    textures.with_frame(&mut out, |_, out| {
+                        let lane = observed.unwrap();
+                        assert_eq!(out.pixels_per_point, dpr);
+                        let caption = format!("{name}\n2.4 GHz");
+                        let shape = out.shapes.iter().find(|s| matches!(&s.shape,
+                            egui::Shape::Text(t) if t.galley.job.text == caption)).expect("painted band");
+                        assert_eq!(shape.clip_rect, lane.intersect(viewport));
+                        assert!(shape.clip_rect.height() >= viewport.height() - 0.001);
+                        assert!(shape.clip_rect.left() >= viewport.left() + check);
+                        assert!(shape.clip_rect.right() <= viewport.right() - 56.0 * u);
+                        let egui::Shape::Text(t) = &shape.shape else { unreachable!() };
+                        assert!(lane.contains_rect(hard_row_text_bounds(&t.galley).translate(t.pos.to_vec2())));
+                        let mut visible = false;
+                        for primitive in ctx.tessellate(vec![shape.clone()], dpr) {
+                            assert_eq!(primitive.clip_rect, shape.clip_rect);
+                            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                                for vertex in &mesh.vertices {
+                                    assert!(vertex.pos.x >= lane.left() && vertex.pos.x <= lane.right());
+                                    visible |= shape.clip_rect.contains(vertex.pos);
+                                }
+                            }
+                        }
+                        assert!(visible, "the viewport must contain caption ink");
+                    });
                 }
             }
         }
@@ -8412,8 +8625,13 @@ mod row_renderer {
                             let expanded_status_text = (update_status || cache_status || (device_version && steam_skin))
                                 .then_some(text);
                             let system_status = if expanded_status_text.is_some() {
-                                Some(SettingsPageLayout::layout_steam_system_status_fields(
-                                    &q, &label, &value, width, control_scale, false, expanded_status_text))
+                                Some(if device_version {
+                                    SettingsPageLayout::layout_steam_system_device_status_fields(
+                                        &q, &label, &value, width, control_scale, false, expanded_status_text)
+                                } else {
+                                    SettingsPageLayout::layout_steam_system_status_fields(
+                                        &q, &label, &value, width, control_scale, false, expanded_status_text)
+                                })
                             } else {
                                 (section == SYSTEM && steam_skin && !bp.in_game() && text == 1.0)
                                     .then(|| layout_steam_system_status(&q, &label, &value, width, control_scale))
@@ -8493,13 +8711,21 @@ mod row_renderer {
                                 // The same existing bp-status ID, row hit rectangle and
                                 // reveal path remain in use, with no new action.
                                 let status = if (calibrated || update_status) && hit.focused {
-                                    SettingsPageLayout::layout_steam_system_status_fields(
-                                        &q, &label, &value, width, control_scale, true, expanded_status_text,
-                                    )
+                                    if device_version {
+                                        SettingsPageLayout::layout_steam_system_device_status_fields(
+                                            &q, &label, &value, width, control_scale, true, expanded_status_text)
+                                    } else {
+                                        SettingsPageLayout::layout_steam_system_status_fields(
+                                            &q, &label, &value, width, control_scale, true, expanded_status_text)
+                                    }
                                 } else {
                                     status
                                 };
-                                SettingsPageLayout::paint_steam_system_status(&q, r, status);
+                                if device_version {
+                                    SettingsPageLayout::paint_steam_system_device_status(&q, r, status);
+                                } else {
+                                    SettingsPageLayout::paint_steam_system_status(&q, r, status);
+                                }
                             } else if let Some(g) = status_galley {
                                 let at = pos2(r.left() + pad, r.center().y - g.size().y * 0.5);
                                 if steam_skin {
@@ -10523,7 +10749,7 @@ mod row_renderer {
                             let u = internet_peer_scale(width, control_scale);
                             let (inset,check_slot,label_room) = internet_peer_text_room(width,u,peer);
                             let mut galley = internet_peer_text(&q,&label,peer,field_label_font.clone(),c,label_room);
-                            let h = field_height(galley.size().y, 0.0, false);
+                            let h = field_height(hard_row_text_bounds(&galley).height(), 0.0, false);
                             let r = column.next(&mut y, h, row_gap);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                             let peer_ink = if hit.focused {
@@ -10558,12 +10784,12 @@ mod row_renderer {
                                 p.text(pos2(left + 9.0 * u, shown.center().y), Align2::CENTER_CENTER,
                                     icons::CHECK, w::font(20.0 * u), SpPalette::PLAY_GREEN);
                             }
-                            // Clip an oversized glyph to the text lane, never
-                            // underneath the security/strength rail.
+                            // Center the actual measured face/mesh within its
+                            // lane, without borrowing the check/lock/signal slots.
                             let text_left = left + check_slot;
                             let label_clip = Rect::from_min_size(pos2(text_left, shown.top()), vec2(label_room, shown.height()));
-                            p.with_clip_rect(label_clip.intersect(p.clip_rect())).galley(
-                                pos2(text_left, shown.center().y - galley.size().y * 0.5), galley, peer_ink);
+                            let origin = hard_row_text_origin(&galley, label_clip, false);
+                            p.with_clip_rect(label_clip.intersect(p.clip_rect())).galley(origin, galley, peer_ink);
                             dispatch_body(&child, &mut picked, f.actions, id, &hit, r, None,
                                 peer.is_some(), None, act);
                             continue;
