@@ -306,21 +306,32 @@ pub(super) fn submit(
     };
     let store = AuthenticatedStore { conn, owner };
     tokio::spawn(async move {
-        let current = || lane.is_live() && request.strong_count() != 0 && !reply.is_closed() && store.is_live();
-        let result = if !current() {
-            Err(EXPIRED.into())
-        } else {
-            match tokio::time::timeout(Duration::from_secs(12), lane.serial()).await {
-                // Serialize with this transport's existing rebuilds and reads.
-                // Hold through the reply to a submitted change: a UI cancellation
-                // can't undo its effects or let another local read overtake it.
-                Ok(_guard) => exchange(&store, query, &current).await,
-                Err(_) => Err("The discovery queue is busy. Try again.".into()),
-            }
-        };
-        let result = if current() { result } else { Err(EXPIRED.into()) };
-        let _ = reply.send(result);
+        exchange_with_reply(&store, &lane, query, request, reply, || store.is_live()).await;
     });
+}
+
+async fn exchange_with_reply(
+    wire: &impl StoreWire,
+    lane: &QueueReadLane,
+    query: Query,
+    request: Weak<()>,
+    reply: Reply,
+    session_current: impl Fn() -> bool,
+) {
+    let current = || lane.is_live() && request.strong_count() != 0 && !reply.is_closed() && session_current();
+    let result = if !current() {
+        Err(EXPIRED.into())
+    } else {
+        match tokio::time::timeout(Duration::from_secs(12), lane.serial()).await {
+            // Serialize with this transport's existing rebuilds and reads.
+            // Hold through the reply to a submitted change: a UI cancellation
+            // can't undo its effects or let another local read overtake it.
+            Ok(_guard) => exchange(wire, query, &current).await,
+            Err(_) => Err("The discovery queue is busy. Try again.".into()),
+        }
+    };
+    let result = if current() { result } else { Err(EXPIRED.into()) };
+    let _ = reply.send(result);
 }
 
 #[cfg(test)]
@@ -684,6 +695,120 @@ mod tests {
                 assert_eq!((verified.region,verified.values[4],verified.verification),
                     (shown.region,Some(true),Verification::Matched));
                 assert_eq!(&*wire.calls.lock().unwrap(),&["read","read","change","read"]);
+            }
+        }
+    }
+
+    struct PausedExchange {
+        wire: ConflictWire,
+        pause_on_ack: bool,
+        gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    }
+
+    impl PausedExchange {
+        async fn pause(&self) {
+            let (entered, resume) = self.gate.lock().unwrap().take().unwrap();
+            entered.send(()).unwrap();
+            resume.await.unwrap();
+        }
+    }
+
+    impl StoreWire for PausedExchange {
+        async fn read(&self, kind: i32) -> Result<Snapshot, String> {
+            let result = self.wire.read(kind).await;
+            let final_read = self.wire.reads.lock().unwrap().is_empty();
+            if !self.pause_on_ack && final_read {
+                self.pause().await;
+            }
+            result
+        }
+
+        async fn change(&self, req: &ChangeRequest) -> Result<(), String> {
+            let result = self.wire.change(req).await;
+            if self.pause_on_ack {
+                self.pause().await;
+            }
+            result
+        }
+    }
+
+    async fn poll_pending_once<F: Future>(mut future: std::pin::Pin<&mut F>) {
+        std::future::poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn w53_discovery_late_write_receipt_cannot_cross_reopen_or_reconnect() {
+        use std::{pin::pin, sync::Arc};
+        let fresh_read = Query::new(0, None).unwrap();
+        let write = Query::new(0, Some(displayed(0, jp(), 4, false, true))).unwrap();
+        for reconnect in [false, true] {
+            for old_ack_failed in [false, true] {
+                let mut lane = QueueReadLane::default();
+                let old_lane = lane.clone();
+                let old_visit = Arc::new(());
+                let (old_tx, old_rx) = oneshot::channel();
+                let claim = crate::DiscoveryPreferencesReply::new(old_tx);
+                let duplicate = claim.clone();
+                let claimed = claim.take().unwrap();
+                assert!(duplicate.take().is_none(), "a replay cannot start another write");
+
+                let (entered, mut paused) = oneshot::channel();
+                let (resume, wait) = oneshot::channel();
+                let mut wire = ConflictWire::new(0,
+                    settings(&[0x70, 0, 0x68, 0, 0xa2, 1, 2, 0xf0, 0x09]),
+                    settings(&[0x70, 1, 0x68, 0]));
+                if old_ack_failed {
+                    wire.ack.header.eresult = Some(2);
+                }
+                let old_wire = PausedExchange {
+                    wire, pause_on_ack: old_ack_failed, gate: Mutex::new(Some((entered, wait))),
+                };
+                let mut old_exchange = pin!(exchange_with_reply(
+                    &old_wire, &old_lane, write, Arc::downgrade(&old_visit), claimed, || true,
+                ));
+                poll_pending_once(old_exchange.as_mut()).await;
+                paused.try_recv().expect("old ACK or independent GET must be in flight");
+
+                if reconnect {
+                    lane.retire();
+                    assert!(!old_lane.is_live());
+                } else {
+                    drop(old_visit);
+                }
+                // Keep the old receiver observable in this test; neither an
+                // exact old match nor an old server error may be published.
+                let new_visit = Arc::new(());
+                let (new_tx, new_rx) = oneshot::channel();
+                let new_wire = ConflictWire::new(0, settings(&[0x70, 0, 0x68, 1]), settings(&[]));
+                let mut new_exchange = pin!(exchange_with_reply(
+                    &new_wire, &lane, fresh_read, Arc::downgrade(&new_visit), new_tx, || true,
+                ));
+                if reconnect {
+                    // A new transport has its own lane even before the old RPC returns.
+                    new_exchange.as_mut().await;
+                    assert_eq!(&*new_wire.calls.lock().unwrap(), &["read"]);
+                } else {
+                    // A same-transport reopen must not overtake an in-flight write.
+                    poll_pending_once(new_exchange.as_mut()).await;
+                    assert!(new_wire.calls.lock().unwrap().is_empty());
+                }
+
+                resume.send(()).unwrap();
+                old_exchange.await;
+                assert_eq!(old_rx.await.unwrap().unwrap_err(), EXPIRED);
+                let expected = if old_ack_failed { &["read", "change"][..] } else { &["read", "change", "read"][..] };
+                assert_eq!(old_wire.wire.calls.lock().unwrap().as_slice(), expected);
+                if !reconnect {
+                    new_exchange.await;
+                }
+                let receipt = new_rx.await.unwrap().unwrap();
+                assert!(receipt.matches_request(0, None));
+                assert_eq!((receipt.verification, receipt.values[4], receipt.values[3]),
+                    (Verification::Read, Some(false), Some(true)));
+                assert_eq!(&*new_wire.calls.lock().unwrap(), &["read"]);
             }
         }
     }
