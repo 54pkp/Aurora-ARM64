@@ -531,6 +531,16 @@ pub(super) fn preview_action(
     (rect, hit)
 }
 
+// Back restores both the current position and an in-flight destination.
+// The card may be fully drawn now but scroll out as the old target settles.
+fn reveal_returned_card(scroll: &mut crate::bigpicture::focus::Scroller, rect: Rect, clip: Rect, margin: f32) {
+    let destination = rect.translate(vec2(0.0, scroll.pos - scroll.target));
+    if !clip.contains_rect(rect) || !clip.contains_rect(destination) {
+        let start = rect.top() - clip.top() + scroll.pos;
+        scroll.reveal(start, start + rect.height(), clip.height(), margin);
+    }
+}
+
 fn draw(
     bp: &mut BigPicture, ui: &Ui, origin: Option<&Origin>, view: Rect,
     left: f32, top: f32, width: f32, scale: f32, text_color: egui::Color32,
@@ -599,10 +609,8 @@ fn draw(
             // width or text scale can move this exact card off screen. Only
             // reveal the verified opener; selection still needs a new edge
             // on a fully visible card.
-            if returning && id == preferred && !clip.contains_rect(rect) {
-                let scroll = bp.scroller("page");
-                let start = rect.top() - clip.top() + scroll.pos;
-                scroll.reveal(start, start + rect.height(), clip.height(), 4.0 * s);
+            if returning && id == preferred {
+                reveal_returned_card(bp.scroller("page"), rect, clip, 4.0 * s);
             }
             y = rect.bottom() + 6.0*s;
             if armed && !bp.focus.moved && activated && hit_clip.contains_rect(rect) && picked.is_none() {
@@ -998,6 +1006,62 @@ mod tests {
             let (row, _) = bp.focus.focused().expect("same card after reflow");
             assert!(compact.intersect(ui.clip_rect()).contains_rect(row));
             assert!((previous_top.unwrap() - row.top() - (target - position)).abs() < 0.5);
+        });
+        assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
+    }
+
+    #[test]
+    fn w53_template_back_keeps_visible_card_at_the_settled_scroll_destination() {
+        let ctx = Context::default();
+        let current = origin(54321);
+        let mut bp = virtual_controller(&ctx, current.game);
+        let template = ControllerTemplateId::WebBrowser;
+        let compact = Rect::from_min_size(Pos2::ZERO, vec2(410.0, 220.0));
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
+        let card = template_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, template);
+
+        // Capture the real laid-out card, then open the preview during an
+        // upward scroll animation, before its destination is reached.
+        bp.focus.current = Some(card);
+        let mut saved_pos = 0.0;
+        frame(&ctx, |ui| {
+            bp.focus.begin(ui, None, false);
+            draw(&mut bp, ui, Some(&current), compact, 30.0, 0.0, 350.0, 1.5,
+                egui::Color32::WHITE).unwrap();
+            let (row, _) = bp.focus.focused().expect("exact original template card");
+            assert!(row.top() > compact.bottom());
+            assert!(row.height() + 24.0 < compact.height());
+            saved_pos = row.top() - compact.top() - 24.0;
+            set_scroll(&mut bp, (saved_pos, 0.0));
+            assert!(update(&mut bp, Intent::Preview(template)));
+        });
+        frame(&ctx, |ui| {
+            bp.focus.begin(ui, None, false);
+            draw(&mut bp, ui, Some(&current), compact, 30.0, 0.0, 350.0, 1.5,
+                egui::Color32::WHITE).unwrap();
+        });
+        frame(&ctx, |ui| {
+            let mut presses = vec![(Press::B, false), (Press::A, false)];
+            assert!(capture(&mut bp, ui.ctx(), &mut presses, true) && presses.is_empty());
+            bp.focus.begin(ui, None, false);
+            draw(&mut bp, ui, Some(&current), compact, 30.0, 0.0, 350.0, 1.5,
+                egui::Color32::WHITE).unwrap();
+            assert_eq!(bp.focus.current, Some(card));
+            let (row, _) = bp.focus.focused().expect("returned card");
+            assert!(compact.intersect(ui.clip_rect()).contains_rect(row));
+        });
+        let (position, target) = get_scroll(&mut bp);
+        assert_eq!(position, saved_pos);
+        // The saved target was 0, where this exact card was off-screen.
+        assert!(target > 0.0 && target < position);
+        set_scroll(&mut bp, (target, target));
+        frame(&ctx, |ui| {
+            bp.focus.begin(ui, None, false);
+            draw(&mut bp, ui, Some(&current), compact, 30.0, -target, 350.0, 1.5,
+                egui::Color32::WHITE).unwrap();
+            assert_eq!(bp.focus.current, Some(card));
+            let (row, _) = bp.focus.focused().expect("same card after scroll settles");
+            assert!(compact.intersect(ui.clip_rect()).contains_rect(row));
         });
         assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
     }
