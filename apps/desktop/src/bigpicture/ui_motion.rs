@@ -1565,6 +1565,75 @@ mod tests {
     }
 
     #[test]
+    fn m43f_reduced_motion_retires_reversed_focus_and_only_fresh_navigation_rearms() {
+        use crate::bigpicture::paint::{is_reduced_motion_ctx, set_reduced_motion_ctx};
+
+        for hz in [15.0_f32, 120.0] {
+            let step = 1.0 / hz;
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut glide = FocusRectSpring::new();
+            let mut ring = SteamFocusRingAnim::new();
+            let a = Rect::from_min_size(pos2(10.0, 20.0), vec2(40.0, 20.0));
+            let b = a.translate(vec2(240.0, 0.0));
+            let c = a.translate(vec2(95.0, 15.0));
+            let mut time = 1.0;
+            let mut frame = |toggle: Option<bool>, target: Option<Rect>| {
+                time += f64::from(step);
+                let mut pose = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(time),
+                        predicted_dt: step,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if let Some(reduced) = toggle {
+                            set_reduced_motion_ctx(ui.ctx(), reduced);
+                        }
+                        let reduced = is_reduced_motion_ctx(ui.ctx());
+                        let (stable, elapsed) = ui.input(|i| (i.stable_dt, i.unstable_dt));
+                        if let Some(target) = target {
+                            glide.set_target(target, reduced);
+                            ring.trigger(reduced);
+                        }
+                        let rect = glide.advance_frame(stable, elapsed, reduced);
+                        let ring_sample = ring.advance(elapsed, reduced);
+                        pose = Some((rect, glide.is_animating(), ring_sample, ring.next_repaint_delay()));
+                    },
+                );
+                textures.finish(&mut out);
+                pose.expect("the synthetic egui frame ran")
+            };
+
+            assert_eq!(frame(None, Some(a)).0, Some(a));
+            let outward = frame(None, Some(b));
+            let outward_rect = outward.0.unwrap();
+            assert!(a.min.x < outward_rect.min.x && outward_rect.min.x < b.min.x);
+            assert!(outward.1 && outward.2.animating && outward.3.is_some());
+
+            let reversing = frame(None, Some(a));
+            let reverse_rect = reversing.0.unwrap();
+            assert!(a.min.x < reverse_rect.min.x && reverse_rect.min.x < outward_rect.min.x);
+            assert!(reversing.1 && reversing.2.animating);
+
+            let resting_ring = SteamFocusRingAnim::new().sample();
+            let settled = (Some(a), false, resting_ring, None);
+            assert_eq!(frame(Some(true), None), settled);
+            // The previous trajectory would not have finished at this
+            // cadence yet; turning motion on must not display it again.
+            assert_eq!(frame(Some(false), None), settled);
+
+            let fresh = frame(None, Some(c));
+            let fresh_rect = fresh.0.unwrap();
+            assert!(a.min.x < fresh_rect.min.x && fresh_rect.min.x < c.min.x);
+            assert!(fresh.1 && fresh.2.animating && fresh.3.is_some());
+            assert_eq!(frame(Some(true), Some(b)), (Some(b), false, resting_ring, None));
+            assert_eq!(frame(Some(false), None), (Some(b), false, resting_ring, None));
+        }
+    }
+
+    #[test]
     fn steam_focus_ring_reduced_motion_snaps_instantly_zero_repaints() {
         let mut ring = SteamFocusRingAnim::new();
         ring.trigger(true);

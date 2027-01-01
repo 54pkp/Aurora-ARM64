@@ -1832,8 +1832,8 @@ impl Menu {
         if steam_skin { SpMotion::MAIN_MENU_SLIDE_SECS } else { OPEN_SECS }
     }
 
-    fn position(&self, now: f64, steam_skin: bool, instant: bool) -> Option<(f32, bool)> {
-        self.slide.position(now, self.closing, Self::slide_secs(steam_skin), instant)
+    fn position(&mut self, now: f64, steam_skin: bool, instant: bool) -> Option<(f32, bool)> {
+        self.slide.present(now, self.closing, Self::slide_secs(steam_skin), instant)
     }
 
     fn capture_parent_focus(&mut self, current: Option<Id>) {
@@ -6354,6 +6354,16 @@ impl DrawerOpen {
         Self { at: now, from }
     }
 
+    /// A live reduced-motion paint settles an open drawer permanently.
+    /// Merely returning a full pose would let the previous entrance or
+    /// closing reversal play again when normal motion is re-enabled.
+    pub(super) fn present(&mut self, now: f64, closing: Option<f64>, secs: f32, instant: bool) -> Option<(f32, bool)> {
+        if instant && closing.is_none() {
+            self.from = 1.0;
+        }
+        self.position(now, closing, secs, instant)
+    }
+
     /// None releases the layer; immediate mode has no animation tail.
     pub(super) fn position(self, now: f64, closing: Option<f64>, secs: f32, instant: bool) -> Option<(f32, bool)> {
         let duration = super::motion_duration(secs, instant);
@@ -6503,6 +6513,49 @@ pub(super) fn record_root_glass(ctx: &egui::Context, paint: RootGlassPaint) {
             d.insert_temp(root_glass_key(), value);
         }
     });
+}
+
+#[cfg(test)]
+#[test]
+fn m43f_drawer_motion_snap_retires_old_open_and_reversed_clocks() {
+    for (hz, secs) in [(15.0, OPEN_SECS), (120.0, SpMotion::MAIN_MENU_SLIDE_SECS)] {
+        let dt = 1.0 / hz;
+        for reversed in [false, true] {
+            let opened = 1.0;
+            let mut slide = DrawerOpen::new(opened);
+            if reversed {
+                // The closing segment was actually visible when it reversed.
+                let close = opened + dt;
+                let reverse = opened + 2.0 * dt;
+                let (visible, true) = slide.position(reverse, Some(close), secs, false).unwrap()
+                    else { panic!("closing should be in flight") };
+                assert!((0.0..1.0).contains(&visible) && visible > 0.0);
+                slide = slide.reverse_close(reverse, close, secs);
+            }
+            let now = slide.at + dt;
+            let (partly_open, true) = slide.position(now, None, secs, false).unwrap()
+                else { panic!("opening should be in flight") };
+            assert!((0.0..1.0).contains(&partly_open) && partly_open > 0.0);
+
+            assert_eq!(slide.present(now, None, secs, true), Some((1.0, false)));
+            let restored = now + dt;
+            assert_eq!(slide.present(restored, None, secs, false), Some((1.0, false)),
+                "turning motion back on must not re-run the old opening");
+
+            // The next real close starts at the last visible extent, not
+            // from a reversal sample that predates the reduced-motion frame.
+            assert_eq!(slide.present(restored, Some(restored), secs, false), Some((1.0, true)));
+            let (closing, true) = slide.present(restored + dt, Some(restored), secs, false).unwrap()
+                else { panic!("a fresh close should animate") };
+            assert!((0.0..1.0).contains(&closing) && closing > 0.0);
+            assert_eq!(slide.present(restored + dt, Some(restored), secs, true), None);
+            // The owner drops a closed drawer. A fresh instance can animate.
+            let fresh_at = restored + 2.0 * dt;
+            let mut fresh = DrawerOpen::new(fresh_at);
+            assert_eq!(fresh.present(fresh_at, None, secs, false), Some((0.0, true)));
+            assert_eq!(fresh.present(fresh_at + f64::from(secs) + dt, None, secs, false), Some((1.0, false)));
+        }
+    }
 }
 
 #[cfg(test)]
