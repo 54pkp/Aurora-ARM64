@@ -222,6 +222,54 @@ struct ListAnchor {
     neighbor: Option<u64>,
 }
 
+// Navigation only: do not carry catalogue entries, receipts, focus geometry,
+// or an activation across a reconnect.
+#[derive(Clone, Copy)]
+struct SubscribedReconnectReturn {
+    page: u32,
+    anchor: ListAnchor,
+    previous_neighbor: Option<u64>,
+}
+
+impl SubscribedReconnectReturn {
+    fn capture(
+        live: (WorkshopTab, SteamId, AppId),
+        accepted_page: Option<u32>,
+        opener: Option<(WorkshopTab, u32, ListAnchor)>,
+        secondary: Option<(SteamId, AppId, u64, u64)>,
+        carried: Option<Self>,
+    ) -> Option<Self> {
+        let (tab, owner, app) = live;
+        let page = accepted_page?;
+        if tab != WorkshopTab::Subscribed || owner == 0 || app == 0 || page == 0 {
+            return None;
+        }
+        if let Some((saved_tab, saved_page, anchor)) = opener
+            && (saved_tab, saved_page, anchor.owner, anchor.app) == (tab, page, owner, app)
+            && anchor.item != 0
+        {
+            let previous_neighbor = secondary
+                .filter(|&(o, a, i, _)| (o, a, i) == (owner, app, anchor.item))
+                .map(|(_, _, _, previous)| previous);
+            return Some(Self { page, anchor, previous_neighbor });
+        }
+        // A second disconnect while awaiting the replacement page does
+        // not invalidate the purely navigational, still-scoped opener.
+        carried.filter(|saved| (saved.page, saved.anchor.owner, saved.anchor.app) == (page, owner, app))
+    }
+
+    fn keeps_focus(self, live: (WorkshopTab, SteamId, AppId), current: Option<Id>, back: Id) -> bool {
+        let (tab, owner, app) = live;
+        (tab, owner, app) == (WorkshopTab::Subscribed, self.anchor.owner, self.anchor.app)
+            && current.is_none_or(|id| id == back || id == catalog_row_id(owner, app, tab, self.anchor.item))
+    }
+
+    fn target(self, ids: &[u64]) -> Option<u64> {
+        [Some(self.anchor.item), self.anchor.neighbor, self.previous_neighbor]
+            .into_iter().flatten().find(|id| ids.contains(id))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CatalogFocus {
     tab: WorkshopTab,
@@ -744,6 +792,7 @@ pub(crate) struct History {
     blocked: ReadCache<(AppId, u64), WorkshopItemFailure, 96>,
     list_anchor: Option<ListAnchor>,
     catalog_return: Option<(WorkshopTab, u32, ListAnchor)>,
+    catalog_reconnect_return: Option<SubscribedReconnectReturn>,
     catalog_fallback_neighbor: Option<(SteamId, AppId, u64, u64)>,
     catalog_focus: Option<CatalogFocus>,
     browse_revision: u64,
@@ -1583,6 +1632,8 @@ impl History {
         if owner == 0 || app == 0 || self.owner != owner || self.catalog_app != app {
             return;
         }
+        self.catalog_return = None;
+        self.catalog_reconnect_return = None;
         self.sub_page = self.sub_resume_page.unwrap_or(1);
         self.sub_receipt = CatalogReceipt::default();
         self.sub_revision = 0;
@@ -1648,6 +1699,7 @@ impl History {
 
     fn forget_list_restore(&mut self) {
         self.catalog_return = None;
+        self.catalog_reconnect_return = None;
         self.catalog_fallback_neighbor = None;
         self.catalog_focus = None;
         self.list_anchor = None;
@@ -1714,7 +1766,8 @@ impl History {
     }
 
     // Keep only UI intent across a same-owner reconnect; authoritative rows,
-    // item details, pending mutations and receipt/return anchors start fresh.
+    // item details and receipts start fresh. Only the Online recovery path
+    // may reattach a separately validated navigation bookmark.
     fn reset_session(&mut self, owner: SteamId, keep_intent: bool) {
         let mut fresh = Self { owner, language: self.language, next_req: self.next_req, ..Default::default() };
         if owner != 0 && owner == self.owner {
@@ -2360,6 +2413,11 @@ impl History {
                     if self.disconnected {
                         let browse_resume = self.browse_resume_page;
                         let sub_resume = self.sub_resume_page;
+                        let bookmark = SubscribedReconnectReturn::capture(
+                            (self.active_tab, self.owner, self.catalog_app),
+                            sub_resume, self.catalog_return, self.catalog_fallback_neighbor,
+                            self.catalog_reconnect_return,
+                        );
                         self.reset_session(self.owner, true);
                         self.discard_search_osk();
                         if self.owner != 0 && self.catalog_app != 0 {
@@ -2367,6 +2425,7 @@ impl History {
                             self.browse_page = browse_resume.unwrap_or(1);
                             self.sub_resume_page = sub_resume;
                             self.sub_page = sub_resume.unwrap_or(1);
+                            self.catalog_reconnect_return = bookmark;
                             self.reconnect_login_echo = true;
                         }
                     }
@@ -3257,6 +3316,7 @@ fn history_page_for_index(index:usize)->u32 {
 }
 
 fn open_catalog_detail(bp: &mut BigPicture, tab: WorkshopTab, page: u32, anchor: ListAnchor, now: f64) {
+    bp.workshop.catalog_reconnect_return = None;
     bp.workshop.catalog_return = Some((tab, page, anchor));
     bp.focus.current = Some(catalog_row_id(anchor.owner, anchor.app, tab, anchor.item));
     bp.focus.by_pointer = false;
@@ -3307,6 +3367,34 @@ fn reconcile_catalog_focus(
         WorkshopTab::History => return (false, None),
     };
     let settled_page = receipt.shown_page().filter(|_| !receipt.loading() && !receipt.failed());
+    if let Some(bookmark) = bp.workshop.catalog_reconnect_return {
+        // An explicit directional move may itself make this pass ineligible
+        // to restore. Retire it immediately instead of waiting for a later
+        // direction that happens to return to Back.
+        let moved = bp.focus.moved && bp.focus.direction_source_id().is_some()
+            && bp.page() == Page::Workshop(owner, app, None);
+        if moved {
+            bp.workshop.catalog_reconnect_return = None;
+        } else if !focus_pass {
+            return (false, None);
+        } else if !bookmark.keeps_focus(scope, bp.focus.current, back) {
+            bp.workshop.catalog_reconnect_return = None;
+        } else if let Some(page) = settled_page.filter(|_| !bp.workshop.disconnected) {
+            bp.workshop.catalog_reconnect_return = None;
+            if page == bookmark.page {
+                let row = bookmark.target(ids);
+                recover_list_focus(bp, row.map_or(back, |id| catalog_row_id(owner, app, tab, id)));
+                return (true, row);
+            }
+        } else {
+            // The old row is not present while awaiting authoritative data.
+            // Park on the actual Back control rather than an arbitrary pill.
+            if bp.focus.current != Some(back) {
+                recover_list_focus(bp, back);
+            }
+            return (false, None);
+        }
+    }
     let returned = take_catalog_return(
         &mut bp.workshop.catalog_return, scope, settled_page, bp.focus.current, back, focus_pass,
     );
@@ -9576,6 +9664,136 @@ mod tests {
         assert_eq!(m42h_reconcile(&mut bp, back, true), (true, None));
         assert_eq!(bp.focus.current, Some(back));
         assert!(bp.workshop.catalog_return.is_none());
+    }
+
+    fn m45j_reconnecting_subscriptions() -> (BigPicture, u64) {
+        let mut bp = m42h_managed_subscriptions();
+        let tab = WorkshopTab::Subscribed;
+        bp.workshop.observe_detail_epoch(41, 12);
+        bp.workshop.sub_page = 2;
+        let initial = search_test_request(&mut bp.workshop, tab, true, false, 2, "");
+        bp.workshop.event(&m42h_results(initial, CATALOG_PAGE_SIZE + 3, &[70, 74, 75]));
+        assert_eq!(bp.workshop.sub_resume_page, Some(2));
+        bp.workshop.catalog_fallback_neighbor = Some((41, 620, 74, 70));
+        open_catalog_detail(&mut bp, tab, 2,
+            ListAnchor { owner: 41, app: 620, item: 74, neighbor: Some(75) }, 3.0);
+        bp.workshop.event(&Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 1 }));
+        bp.workshop.event(&Event::Link(client::Link::Online));
+        bp.workshop.event(&Event::LoggedIn { steam_id: 41, account: "fixture".into() });
+        bp.workshop.event(&Event::LaunchEpoch { owner: 41, epoch: 13 });
+        assert_eq!(bp.workshop.sub_resume_page, Some(2));
+        assert_eq!(bp.workshop.sub_receipt.shown_page(), None);
+        assert!(bp.workshop.sub_items.is_empty());
+        assert_eq!(bp.workshop.is_subscribed_in_view(620, 74), None);
+        assert!(!bp.workshop.actionable_item(620, 74));
+        (bp, initial)
+    }
+
+    #[test]
+    fn m45j_subscribed_detail_reconnect_back_waits_for_exact_page_then_restores_once() {
+        let tab = WorkshopTab::Subscribed;
+        let back = Id::unique(("ws-back", 41u64, 620u32, None::<u64>));
+        for (use_toolbar, rows, restored) in [
+            (false, &[80, 75, 74][..], Some(74)),
+            (true, &[80, 75][..], Some(75)),
+            (false, &[80, 70][..], Some(70)),
+            (true, &[80][..], None),
+            (false, &[][..], None),
+        ] {
+            let (mut bp, old) = m45j_reconnecting_subscriptions();
+            if use_toolbar {
+                workshop_toolbar_back(&mut bp, 41, 620, Some(74), 4.0);
+            } else {
+                bp.back(4.0);
+            }
+            assert_eq!(bp.page(), Page::Workshop(41, 620, None));
+            // The intervening loading frame has no rows. Stale replies may
+            // not consume the bookmark or establish action evidence.
+            let fresh = search_test_request(&mut bp.workshop, tab, true, false, 2, "");
+            bp.workshop.event(&m42h_results(old, CATALOG_PAGE_SIZE + 3, &[74]));
+            assert!(bp.workshop.sub_items.is_empty());
+            assert_eq!(m42h_reconcile(&mut bp, back, true), (false, None));
+            assert_eq!(bp.focus.current, Some(back));
+            assert!(bp.workshop.catalog_reconnect_return.is_some());
+
+            bp.workshop.event(&m42h_results(fresh, CATALOG_PAGE_SIZE + rows.len().max(1) as u64, rows));
+            assert_eq!(m42h_reconcile(&mut bp, back, false), (false, None));
+            assert!(bp.workshop.catalog_reconnect_return.is_some());
+            assert_eq!(m42h_reconcile(&mut bp, back, true), (true, restored));
+            assert_eq!(bp.focus.current, Some(restored.map_or(back, |id| catalog_row_id(41, 620, tab, id))));
+            assert!(bp.focus.moved && !bp.focus.by_pointer);
+            assert!(bp.workshop.catalog_reconnect_return.is_none());
+            assert_eq!(m42h_reconcile(&mut bp, back, true), (false, None));
+
+            bp.back(5.0);
+            assert_eq!(bp.page(), Page::GameManage(620));
+            assert_eq!(bp.focus.current, Some(management_row_id(41, 620)));
+        }
+    }
+
+    #[test]
+    fn m45j_reconnect_bookmark_does_not_cross_explicit_navigation_or_session_scope() {
+        let (mut bp, _) = m45j_reconnecting_subscriptions();
+        bp.back(4.0);
+        let back = Id::unique(("ws-back", 41u64, 620u32, None::<u64>));
+        let fresh = search_test_request(&mut bp.workshop, WorkshopTab::Subscribed, true, false, 2, "");
+        assert_eq!(m42h_reconcile(&mut bp, back, true), (false, None));
+        let explicit = workshop_tab_id(41, 620, WorkshopTab::Subscribed);
+        bp.focus.current = Some(explicit);
+        assert_eq!(m42h_reconcile(&mut bp, back, true), (false, None));
+        assert!(bp.workshop.catalog_reconnect_return.is_none());
+        bp.workshop.event(&m42h_results(fresh, CATALOG_PAGE_SIZE + 1, &[74]));
+        assert_eq!(m42h_reconcile(&mut bp, back, true), (false, None));
+        assert_eq!(bp.focus.current, Some(explicit));
+
+        for retire in 0..6 {
+            let (mut bp, _) = m45j_reconnecting_subscriptions();
+            match retire {
+                0 => bp.workshop.event(&Event::LoggedIn { steam_id: 42, account: "other".into() }),
+                1 => bp.workshop.event(&Event::LaunchEpoch { owner: 41, epoch: 14 }),
+                2 => bp.workshop.reset_catalog_for_app(621),
+                3 => step_workshop_tab(&mut bp, 41, 620, true),
+                4 => {
+                    bp.workshop.search_text = "changed filter".into();
+                    bp.workshop.apply_catalog_search(CatalogSearchAction::Submit);
+                }
+                _ => bp.workshop.retire_subscribed_management_exit(41, 620),
+            }
+            assert!(bp.workshop.catalog_reconnect_return.is_none());
+        }
+    }
+
+    #[test]
+    fn m45j_reconnect_back_retires_old_contact_until_new_row_is_observed() {
+        let (mut bp, old) = m45j_reconnecting_subscriptions();
+        let tab = WorkshopTab::Subscribed;
+        let back = Id::unique(("ws-back", 41u64, 620u32, None::<u64>));
+        let bounds = Rect::from_min_size(pos2(20.0, 30.0), vec2(300.0, 96.0));
+        let old_scope = ListRowScope { owner: 41, app: 620, tab, page: 2, epoch: 12,
+            page_epoch: bp.page_focus_epoch, revision: old, item: 74, subscription: Some(true),
+            bounds, clip: bounds.expand(10.0) };
+        let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1), phase, pos: bounds.center(), force: None };
+        bp.back(4.0);
+        let fresh = search_test_request(&mut bp.workshop, tab, true, false, 2, "");
+        assert_eq!(m42h_reconcile(&mut bp, back, true), (false, None));
+        bp.workshop.event(&m42h_results(fresh, CATALOG_PAGE_SIZE + 1, &[74]));
+        let (recovered, row) = m42h_reconcile(&mut bp, back, true);
+        assert_eq!((recovered, row), (true, Some(74)));
+        let new_scope = ListRowScope { epoch: 13, page_epoch: bp.page_focus_epoch, revision: fresh, ..old_scope };
+        let activation = &mut bp.workshop.list_activation;
+        // The return paint disables activation. Neither a carried release nor
+        // a same-batch controller edge can reopen the restored row.
+        activation.begin(1, !recovered);
+        assert_eq!(activation.observe(new_scope, true, true, true, true,
+            &[touch(egui::TouchPhase::End)]), DependencyIntent::Ignore);
+        activation.begin(2, true);
+        assert_eq!(activation.observe(new_scope, true, true, true, false, &[]), DependencyIntent::Ignore);
+        activation.begin(3, true);
+        activation.observe(new_scope, true, false, false, false, &[touch(egui::TouchPhase::Start)]);
+        activation.begin(4, true);
+        assert_eq!(activation.observe(new_scope, true, true, false, true,
+            &[touch(egui::TouchPhase::End)]), DependencyIntent::Open);
     }
 
     #[test]
