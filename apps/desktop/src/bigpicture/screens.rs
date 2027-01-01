@@ -19281,6 +19281,13 @@ mod m30zp_screens_anchor_tests {
         selector: &str, run: impl FnOnce(&egui::Context, &mut SteamApp,
                                        &mut tokio::sync::mpsc::UnboundedReceiver<Command>),
     ) {
+        isolated_process(selector, Some("8388608"), run)
+    }
+
+    fn isolated_process(
+        selector: &str, stack: Option<&str>, run: impl FnOnce(&egui::Context, &mut SteamApp,
+                                       &mut tokio::sync::mpsc::UnboundedReceiver<Command>),
+    ) {
         const CHILD: &str = "AURORA_M30ZP_SCREENS_FIXTURE_CHILD";
         const DONE: &str = "M30ZP_SCREENS_FIXTURE_OK";
         if std::env::var(CHILD).ok().as_deref() != Some(selector) {
@@ -19290,7 +19297,8 @@ mod m30zp_screens_anchor_tests {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
                 "--skip", "--no-local", "--skip", "--no-auto-login"])
-                .env(CHILD, selector).env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+                .env(CHILD, selector).env("AURORA_WAYLAND_PROBE", "1");
+            if let Some(size) = stack { child.env("RUST_MIN_STACK", size); }
             for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"]
             {
@@ -19358,6 +19366,94 @@ mod m30zp_screens_anchor_tests {
         });
         textures.finish(&mut out);
         result.unwrap()
+    }
+
+    // Reuse the very same reducer publication as the Settings readout test.
+    // Only the producer boundary is substituted; the fixed Downloads page,
+    // its active hero, actionable rows, painter, input and command sink run.
+    #[test]
+    fn w53_m39p_rowless_cancel_fixed_downloads_page_no_release_or_command() {
+        isolated_process("w53_m39p_rowless_cancel_fixed_downloads_page_no_release_or_command", None,
+            |ctx, app, commands| {
+            use crate::builtin::downloads::cancelled_observation_readout_fixture;
+            let (state, frame, observations) = cancelled_observation_readout_fixture();
+            app.state = state;
+            app.state.apply(&client::Event::Apps(vec![
+                model::OwnedApp {app_id:91, name:"Historical A".into(), kind:"game".into(), ..Default::default()},
+                model::OwnedApp {app_id:92, name:"Current B".into(), kind:"game".into(), ..Default::default()},
+            ]));
+            let h = observations[0];
+            let live = frame.current.unwrap();
+            assert_eq!((live.app, live.job, live.metrics.network.done, live.metrics.disk.done), (92,6,11,2));
+            assert_eq!((h.network.unwrap().done, h.disk.unwrap().done), (96,32));
+            let duplicate = vec![h, h];
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            publish_active_skin(ctx, ActiveSkin::SteamGameMode);
+            bp.tab = Tab::Downloads;
+            bp.stack.clear();
+            let mut render = |app: &mut SteamApp, bp: &mut BigPicture, published: Re5NativePublication,
+                              events: Vec<egui::Event>| {
+                let view = Rect::from_min_size(pos2(0.,0.),vec2(1024.,960.));
+                let now = 1. + ctx.cumulative_frame_nr() as f64 / 30.;
+                let mut actions = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(view),time:Some(now),
+                    events, focused:true, ..Default::default() }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, false);
+                    let mut f = Frame {app,actions:&mut actions,t:ui::Theme::default(),s:1.,view,pad:24.,now,
+                        x:false,y:false,lb:false,rb:false,lt:false,rt:false,start:false,stick_scroll:0.};
+                    downloads_page(bp, ui, &mut f, 0., published.clone());
+                });
+                textures.finish(&mut out);
+                assert!(actions.is_empty());
+                assert!(commands.try_recv().is_err());
+                assert_eq!(bp.page(), Page::Tab(Tab::Downloads));
+                out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => {
+                        let r = t.visual_bounding_rect().intersect(shape.clip_rect).intersect(view);
+                        r.is_positive().then(|| (t.galley.text().to_owned(), r))
+                    }
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            let publication = || (Some(frame.clone()), duplicate.clone());
+            let first = render(app, &mut bp, publication(), vec![]);
+            let label = h.label();
+            let lines = |text:&str| first.iter().filter(|(t,_)|t==text).count();
+            assert_eq!(lines("Historical A"),1);
+            assert_eq!(lines(&label),1);
+            assert!(label.contains(&ui::bytes(96)) && label.contains(&ui::bytes(32))
+                && !label.contains("/s") && !label.contains('%'));
+            assert!(first.iter().any(|(t,_)| t.contains(&ui::bytes(11)) && t.contains(&ui::bytes(256))),
+                "hero must paint B's wire sample, not A's history");
+            assert_eq!(bp.bg_want, Some(92), "the active hero stays on B");
+            let disk_pct = |value| i18n::steam_loc_args("#DisplayStatus_Percent_Fmt", "%1$s%", &[value]);
+            assert!(first.iter().any(|(text,_)| text == &disk_pct("2")),
+                "the active disk axis must paint B's 2/100");
+            assert!(!first.iter().any(|(text,_)| text == &disk_pct("32")));
+            assert!(!first.iter().any(|(t,_)| t==&i18n::steam_loc_or("#Downloads_RemoveAll","Clear All")));
+            let hit = first.iter().find(|(t,_)|t==&label).unwrap().1.center();
+            let ptr = |pressed| egui::Event::PointerButton {pos:hit,button:egui::PointerButton::Primary,
+                pressed,modifiers:egui::Modifiers::NONE};
+            render(app, &mut bp, publication(),vec![egui::Event::PointerMoved(hit),ptr(true)]);
+            let released = render(app,&mut bp,publication(),vec![ptr(false)]);
+            assert_eq!(released.iter().filter(|(t,_)|t==&label).count(),1);
+            assert!(bp.focus.focused().is_none_or(|(r,_)| !r.contains(hit)),
+                "press/release on history must not focus or activate its painted rect");
+            assert!(!app.state.downloads.contains_key(&91));
+            assert_eq!(app.state.downloads[&92].disk_done,2);
+            // The original down cannot attach to a replacement receipt or
+            // turn the current B into a cancel target after A was requeued.
+            render(app,&mut bp,publication(),vec![ptr(true)]);
+            app.state.apply(&client::Event::DownloadQueue(vec![91]));
+            let mut next = frame.clone();
+            next.upcoming.push(91);
+            let replaced = render(app,&mut bp,(Some(next),duplicate.clone()),vec![ptr(false)]);
+            assert!(!replaced.iter().any(|(t,_)|t==&label));
+            assert_eq!(app.state.download_queue,[91]);
+        });
     }
 
     #[test]
@@ -30931,9 +31027,67 @@ mod native_reorder {
     }
 }
 
+// The actor deletes a typed Cancelled row before publishing the next worker.
+// Read both products of the same Downloads/State observation; never synthesize
+// a DownloadStatus to make this independent history look like a transfer.
+type Re5NativePublication = (
+    Option<crate::builtin::downloads::NativeQueueFrame>,
+    Vec<crate::builtin::downloads::NativeCancelledObservation>,
+);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn re5_cancelled_results(
+    state: &client::State, frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
+    history: &[crate::builtin::downloads::NativeCancelledObservation],
+) -> Vec<crate::builtin::downloads::NativeCancelledObservation> {
+    let Some(frame) = frame else { return Vec::new(); };
+    if matches!(state.link, client::Link::Reconnecting { .. })
+        || state.online() && !(frame.catalog_ready && frame.queue_published)
+    {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    history.iter().copied().filter(|h| {
+        let r = h.receipt;
+        // Only rowless facts belong in this lane. A real row (including
+        // Verify or Failed with a cancel-looking string) retains its own UI.
+        h.current_for(state, frame.worker)
+            && !state.downloads.contains_key(&r.app)
+            && !frame.upcoming.contains(&r.app)
+            && !frame.current.is_some_and(|worker| worker.app == r.app)
+            && seen.insert((r.owner, r.login_epoch, r.app, r.job))
+    }).take(8).collect()
+}
+
+// Paint only, after all interactive sections: a late receipt cannot move a
+// control under a held contact, join focus traversal or acquire a release.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn paint_re5_cancelled_results(
+    p: &egui::Painter, x: f32, mut y: f32, width: f32, s: f32,
+    results: &[crate::builtin::downloads::NativeCancelledObservation],
+    title: impl Fn(AppId) -> String,
+) -> f32 {
+    let pad = (12.0 * s).min(width * 0.2);
+    let wrap = (width - pad * 2.0).max(1.0);
+    for h in results {
+        let title = p.layout(title(h.receipt.app), w::font_semibold(16.0 * s), Color32::WHITE, wrap);
+        let label = p.layout(h.label(), w::font(14.0 * s), Color32::LIGHT_GRAY, wrap);
+        let body_y = y + pad + title.size().y + 3.0 * s;
+        let card = Rect::from_min_max(pos2(x, y), pos2(x + width, body_y + label.size().y + pad));
+        if card.intersects(p.clip_rect()) {
+            p.rect_filled(card, paint::radius(2.0 * s), Color32::from_white_alpha(10));
+            p.galley(pos2(x + pad, y + pad), title, Color32::WHITE);
+            p.galley(pos2(x + pad, body_y), label, Color32::LIGHT_GRAY);
+        }
+        y = card.bottom() + 6.0 * s;
+    }
+    y
+}
+
 fn steam_downloads(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, active: &[model::DownloadStatus],
     queue: &[AppId], updates: &[Re5DownloadUpdate], completed: &[model::DownloadStatus],
+    publication: Re5NativePublication,
 ) -> f32 {
     use super::steam_skin_views as ssv;
     let s = steam_views_scale(bp, ui, f);
@@ -30946,8 +31100,11 @@ fn steam_downloads(
     let inset = (24.0 * s).min(width * 0.12);
     let page_x = left + inset;
     let page_w = (width - 2.0 * inset).max(1.0);
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let native = with_downloads(f.app, f.actions, |dl, cx| dl.native_queue_frame(cx.state)).flatten();
+    let (native, observations) = publication;
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    let cancelled = re5_cancelled_results(&f.app.state, native.as_ref(), &observations);
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    let _ = (native, observations);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let reported_worker = native.as_ref().and_then(|lease| lease.worker);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -31825,6 +31982,16 @@ fn steam_downloads(
         }
         y += (if i == 0 && rows.is_empty() { 9.0 } else { 17.0 }) * s;
     }
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        y = paint_re5_cancelled_results(&p, page_x, y, page_w, s, &cancelled, |id| {
+            // Rowless cancellations need not have catalog metadata yet.
+            f.app.state.app_name(id).filter(|name| !name.trim().is_empty())
+                .or_else(|| f.app.local.games.iter().find(|g| g.app_id == id)
+                    .map(|g| g.name.as_str()).filter(|name| !name.trim().is_empty()))
+                .map_or_else(|| format!("#{id}"), str::to_owned)
+        });
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if menu.is_some_and(|m|m.opened==frame) && ui.ctx().current_pass_index()==0 {
         ui.data_mut(|d|d.insert_temp(reorder_slot.with("menu"),seen.clone()));
@@ -32092,6 +32259,50 @@ fn steam_downloads(
 #[cfg(test)]
 mod re5_download_tests {
     use super::*;
+
+    #[test]
+    fn w53_m39p_cancel_projection_validates_ticket_replacements_and_bound() {
+        use crate::builtin::downloads::{cancelled_observation_readout_fixture, NativeTransferOutcome};
+        let (mut state, mut frame, mut history) = cancelled_observation_readout_fixture();
+        let mut h = history[0];
+        history.push(h);
+        assert_eq!(re5_cancelled_results(&state,Some(&frame),&history),[h]);
+        assert!(re5_cancelled_results(&state,None,&history).is_empty());
+        for change in [0,1,2,3] {
+            let mut next = frame.clone();
+            match change { 0=>next.upcoming.push(91), 1=>next.worker=Some((91,12)),
+                2=>next.catalog_ready=false, _=>next.queue_published=false }
+            assert!(re5_cancelled_results(&state,Some(&next),&history).is_empty());
+        }
+        for phase in [model::DownloadPhase::Verifying,model::DownloadPhase::Failed] {
+            state.downloads.insert(91, model::DownloadStatus {app_id:91,phase,
+                error:Some("cancelled".into()),..Default::default()});
+            assert!(re5_cancelled_results(&state,Some(&frame),&history).is_empty());
+        }
+        state.downloads.remove(&91);
+        state.download_queue.push(91);
+        assert!(re5_cancelled_results(&state,Some(&frame),&history).is_empty());
+        state.download_queue.clear();
+        assert!(re5_cancelled_results(&state,Some(&frame),&[]).is_empty(),
+            "removing a queue item is not a cancellation receipt");
+        let owner = state.steam_id;
+        state.steam_id = owner + 1;
+        assert!(re5_cancelled_results(&state,Some(&frame),&history).is_empty());
+        state.steam_id = owner;
+        state.launch_epoch+=1;
+        assert!(re5_cancelled_results(&state,Some(&frame),&history).is_empty(),
+            "same account after a new login cannot see the old ticket");
+        h.receipt.login_epoch = state.launch_epoch;
+        h.receipt.outcome=NativeTransferOutcome::Failed;
+        assert!(re5_cancelled_results(&state,Some(&frame),&[h]).is_empty());
+        h.receipt.outcome=NativeTransferOutcome::Cancelled;
+        h.network=None; h.disk=None;
+        frame.worker=None; frame.current=None;
+        let many=(100..116).map(|app| {let mut x=h; x.receipt.app=app; x}).collect::<Vec<_>>();
+        let visible=re5_cancelled_results(&state,Some(&frame),&many);
+        assert_eq!(visible,&many[..8]);
+        assert_eq!(visible[0].label(),t!("Download canceled."));
+    }
 
     #[test]
     fn w35_checked_move_preserves_painted_target_not_index_after_change() {
@@ -34762,6 +34973,23 @@ fn downloads_button(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, at: egui::P
 }
 
 fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let publication = {
+        let demo = f.app.demo;
+        with_downloads(f.app, f.actions, |dl, cx| {
+            (dl.native_queue_frame(cx.state), if demo { Vec::new() } else {
+                dl.native_cancelled_history(cx.state)
+            })
+        }).unwrap_or_default()
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let publication = Re5NativePublication::default();
+    downloads_page(bp, ui, f, top, publication)
+}
+
+fn downloads_page(
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, publication: Re5NativePublication,
+) -> f32 {
     let s = f.s;
     let mut y = top + DOWNLOADS_INSET * s;
     let left = f.view.left() + f.pad;
@@ -34803,7 +35031,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         .collect();
 
     if steam_skin {
-        return steam_downloads(bp, ui, f, top, &active, &queue, &updates, &completed);
+        return steam_downloads(bp, ui, f, top, &active, &queue, &updates, &completed, publication);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
