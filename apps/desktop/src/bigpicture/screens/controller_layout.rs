@@ -9584,6 +9584,7 @@ struct CatalogSearch {
     community_sort: client::CommunitySort,
     community_requested: bool,
     show_all: bool,
+    filter_return: Option<community_browse::FilterReturn>,
 }
 
 fn clean_catalog_query(text: &str) -> String {
@@ -9786,6 +9787,16 @@ fn draw_steam_choose_config(
     device: Option<CommunityDevice>,
 ) -> f32 {
     let remote_query = client::CommunityQuery::new(&picker.catalog_search.query, picker.catalog_search.community_sort);
+    let filter_projection = community_browse::FilterProjection {
+        visit: scope, login: catalog_login(f), device: device.clone(), query: remote_query.clone(),
+        tab: picker.choose_tab, epoch: picker.epoch, revision: picker.catalog_search.revision,
+        show_all: picker.catalog_search.show_all, viewport: ui.ctx().viewport_id(),
+        frame: ui.ctx().cumulative_frame_nr() as u64,
+    };
+    let filter_return = picker.catalog_search.filter_return.take().filter(|ticket|
+        !picker.catalog_search.editing() && ui.is_enabled() && ui.ctx().current_pass_index() == 0
+            && !ui.ctx().will_discard()
+            && ticket.current(&filter_projection, personal_template_surface(bp, ui, f, scope)));
     let official_return = picker.return_official.take();
     let official_exact = official_return.as_ref().is_some_and(|opener|
         picker.official_browse.as_ref().is_some_and(|read| read.current(f,scope,device.as_ref())
@@ -9793,10 +9804,31 @@ fn draw_steam_choose_config(
         && community_browse::compatible_visible(picker.catalog_search.show_all,device.as_ref(),&opener.row.controller_type)
         && catalog_matches(&picker.catalog_search.query,&[&opener.row.label,&community_browse::official_label(&opener.row),&opener.row.controller_type]));
     let remote_return = picker.return_remote.take();
-    let returned_page = remote_return.as_ref().and_then(|_| picker.live_community.as_ref().and_then(|live| live.snapshot(f, scope)));
+    let needs_returned_page = remote_return.is_some() || filter_return.as_ref().is_some_and(|ticket|
+        matches!(ticket.row.as_ref(), Some(community_browse::FilterRow::Remote(_))));
+    let returned_page = needs_returned_page.then(||
+        picker.live_community.as_ref().and_then(|live| live.snapshot(f, scope))).flatten();
     let remote_exact = remote_return.as_ref().is_some_and(|opener|
         opener.current(f, scope, &remote_query, device.as_ref(), picker.catalog_search.show_all)
             && opener.exact(returned_page.as_ref()));
+    let filter_row = filter_return.as_ref().and_then(|ticket| ticket.row.as_ref()).filter(|row| {
+        let search = &picker.catalog_search;
+        let compatible = |kind| community_browse::compatible_visible(search.show_all, device.as_ref(), kind);
+        match row {
+            community_browse::FilterRow::Cached(item) => compatible(&item.kind)
+                && community_browse::catalog_visible_row(&picker.selection.items, item,
+                    filter_projection.tab, &search.query, evidence).is_some(),
+            community_browse::FilterRow::Remote(opener) =>
+                opener.current(f, scope, &remote_query, device.as_ref(), search.show_all)
+                    && opener.exact(returned_page.as_ref()),
+            community_browse::FilterRow::Official(row) => compatible(&row.controller_type)
+                && picker.official_browse.as_ref().is_some_and(|read| read.current(f, scope, device.as_ref())
+                    && read.result.as_ref().and_then(|result| result.as_ref().ok()).is_some_and(|report|
+                        community_browse::official_rows(report, id).contains(&row)))
+                && catalog_matches(&search.query,
+                    &[&row.label, &community_browse::official_label(row), &row.controller_type]),
+        }
+    });
     let restored = picker.take_catalog_return_for_render(scope, catalog_login(f));
     let template_restored = picker.return_template_opener.take().filter(|opener|
         opener.current(scope, catalog_login(f)) && picker.return_template == Some(opener.template));
@@ -9822,7 +9854,9 @@ fn draw_steam_choose_config(
                 PersonalReturnTarget::Personal => community_browse::personal_entry_matches(&picker.catalog_search.query),
             };
             (opener.tab,if available {opener.scroll} else {0.0})
-        }));
+        }))
+        .or_else(|| filter_return.as_ref().map(|ticket|
+            (ticket.projection.tab, ticket.position(filter_row.is_some()))));
     let mut top = if let Some((tab, position)) = restore_scroll {
         picker.choose_tab = tab;
         let scroll = bp.scroller("page");
@@ -9846,7 +9880,7 @@ fn draw_steam_choose_config(
     let family = bp.active_glyph_family(bp.pads > 0);
     let tabs = [t!("Templates"), t!("Local Layouts"), t!("Current"), t!("Community"), t!("Official Layouts")];
     let editing = picker.catalog_search.editing();
-    let same_chooser_turn = !editing && restored.is_none() && template_restored.is_none()
+    let same_chooser_turn = !editing && filter_return.is_none() && restored.is_none() && template_restored.is_none()
         && personal_restored.is_none() && remote_return.is_none() && official_return.is_none();
     let ready = ready && same_chooser_turn;
     let first_view_fence = first_view_fence && same_chooser_turn;
@@ -10017,7 +10051,7 @@ fn draw_steam_choose_config(
     // the chooser's row positions and scrolling geometry stay unchanged.
     let field_id = Id::unique(("bp-steam-choose-search", scope.owner, id, scope.opened, picker.epoch));
     let clear_id = field_id.with("clear");
-    if std::mem::take(&mut picker.catalog_search.restore) {
+    if std::mem::take(&mut picker.catalog_search.restore) || (filter_return.is_some() && filter_row.is_none()) {
         restore_template_focus(bp, field_id);
     }
     let right = probe.header.right() - 12.0 * cs;
@@ -10065,6 +10099,7 @@ fn draw_steam_choose_config(
     let mut activated_remote = None;
     let mut official_retry = false;
     let mut activated_official = None;
+    let mut focused_filter_row = None;
     let mut selectable_card_focus = false;
     let mut matching_layout_rows = 0usize;
 
@@ -10181,7 +10216,9 @@ fn draw_steam_choose_config(
                     // a valid preview or a download when no body is proven.
                     let rid = Id::unique(("bp-community-metadata", scope.owner, id, picker.epoch, revision,
                         row.id, row.content_handle, row.updated_at));
-                    if remote_exact && remote_return.as_ref().is_some_and(|opener| opener.row == *row) {
+                    if (remote_exact && remote_return.as_ref().is_some_and(|opener| opener.row == *row))
+                        || matches!(filter_row, Some(community_browse::FilterRow::Remote(opener)) if opener.row == *row)
+                    {
                         restore_template_focus(bp, rid);
                         let scroll = bp.scroller("page");
                         if let Some((start,end)) = community_browse::restored_card_reveal_span(scroll.pos, rr, hit_clip) {
@@ -10190,7 +10227,15 @@ fn draw_steam_choose_config(
                     }
                     let focused = if !editing && !search_transition {
                         let hit = bp.focus.item(ui, rid, rr, hit_clip, Place::Page);
-                        if hit.focused { bp.focus.hide_ring(); selectable_card_focus |= reviewable && hit_clip.contains_rect(rr); }
+                        if hit.focused {
+                            bp.focus.hide_ring();
+                            selectable_card_focus |= reviewable && hit_clip.contains_rect(rr);
+                            if reviewable && hit_clip.contains_rect(rr)
+                                && let (Some(live), Some(device)) = (&picker.live_community, device.clone())
+                            {
+                                focused_filter_row = Some(live.filter_return(row.clone(), device, !picker.catalog_search.show_all));
+                            }
+                        }
                         if reviewable && personal_action_ready(ui,f,can_activate && !toggle_all && !sort_changed && hit_clip.contains_rect(rr),&hit,rr) {
                             activated_remote = Some(row.clone());
                         }
@@ -10305,6 +10350,7 @@ fn draw_steam_choose_config(
             let cid = Id::unique(("bp-steam-choose-cat", scope.owner, id, picker.epoch, revision,
                 active_tab, community_browse::choice_key(&item.choice)));
             if (restored_row == Some(idx)
+                || matches!(filter_row, Some(community_browse::FilterRow::Cached(row)) if row == item)
                 || personal_restored.as_ref().is_some_and(|opener|
                     opener.target == PersonalReturnTarget::Catalog(item.clone())))
                 && selectable
@@ -10321,6 +10367,9 @@ fn draw_steam_choose_config(
                 if hit.focused {
                     bp.focus.hide_ring();
                     selectable_card_focus |= hit_clip.contains_rect(rect);
+                    if active_tab == 3 && hit_clip.contains_rect(rect) {
+                        focused_filter_row = Some(community_browse::FilterRow::Cached(item.clone()));
+                    }
                 }
                 if can_activate && !bp.focus.moved && hit.activated && hit_clip.contains_rect(rect) {
                     activated_catalog = Some(item.clone());
@@ -10370,7 +10419,9 @@ fn draw_steam_choose_config(
                     community_browse::compatibility_caption(device.as_ref(),&row.controller_type));
                 let rr = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,&title,&value,None);
                 let rid = Id::unique(("bp-official-card",scope.owner,id,picker.epoch,revision,row.workshop_id));
-                if official_exact && official_return.as_ref().is_some_and(|opener| &opener.row == row) {
+                if (official_exact && official_return.as_ref().is_some_and(|opener| &opener.row == row))
+                    || matches!(filter_row, Some(community_browse::FilterRow::Official(target)) if target == row)
+                {
                     restore_template_focus(bp,rid);
                     let scroll = bp.scroller("page");
                     if let Some((start,end)) = community_browse::restored_card_reveal_span(scroll.pos,rr,hit_clip) {
@@ -10379,7 +10430,13 @@ fn draw_steam_choose_config(
                 }
                 let focused = if !editing && !search_transition {
                     let hit = bp.focus.item(ui,rid,rr,hit_clip,Place::Page);
-                    if hit.focused { bp.focus.hide_ring(); selectable_card_focus |= hit_clip.contains_rect(rr); }
+                    if hit.focused {
+                        bp.focus.hide_ring();
+                        selectable_card_focus |= hit_clip.contains_rect(rr);
+                        if read_allowed && hit_clip.contains_rect(rr) {
+                            focused_filter_row = Some(community_browse::FilterRow::Official(row.clone()));
+                        }
+                    }
                     if read_allowed && personal_action_ready(ui,f,can_activate && !toggle_all && hit_clip.contains_rect(rr),&hit,rr) {
                         activated_official = Some(row.clone());
                     }
@@ -10536,6 +10593,20 @@ fn draw_steam_choose_config(
     } else if toggle_all {
         picker.catalog_search.show_all = !picker.catalog_search.show_all;
         picker.catalog_search.revision = picker.catalog_search.revision.wrapping_add(1);
+        if matches!(active_tab, 3 | 4) && read_allowed && ui.is_enabled()
+            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        {
+            picker.catalog_search.filter_return = Some(community_browse::FilterReturn {
+                projection: community_browse::FilterProjection {
+                    tab: active_tab, show_all: picker.catalog_search.show_all,
+                    revision: picker.catalog_search.revision,
+                    frame: filter_projection.frame.wrapping_add(1),
+                    ..filter_projection
+                },
+                row: focused_filter_row,
+                scroll: bp.scroller("page").pos,
+            });
+        }
         picker.displayed = None;
         bp.focus.retire_drawer_pointer_for_repaint();
         *bp.scroller("page") = Default::default();
@@ -16837,6 +16908,75 @@ mod tests {
             (i18n::Lang::SimplifiedChinese, "\u{9009}\u{62e9}\u{5e03}\u{5c40}")] {
             for scale in [1.0, 1.42, 1.5] {
                 crate::builtin::with_language(lang, || {
+                    // Real ROOT painter: X keeps an exact still-visible card in
+                    // both catalog sources, but never reuses the previous revision.
+                    let mut filter = Replay::new(scale, lang);
+                    filter.frame(Edges::default());
+                    let (head, _) = filter.query(client::CommunitySort::Votes);
+                    let kept = remote_row(71001, "compatibility retained fixture", "controller_xboxone");
+                    let hidden = remote_row(71002, "compatibility removed fixture", "controller_ps5");
+                    filter.page_result(head, Ok(client::CommunityPage {
+                        items: vec![kept.clone(), hidden.clone()], next: None,
+                    }));
+                    filter.frame(Edges::default());
+                    filter.couple_chooser_scroll = true;
+                    {
+                        let scroll = filter.bp.scroller("page");
+                        scroll.pos = 24.0;
+                        scroll.target = 24.0;
+                    }
+                    let old = filter.remote_card(&kept);
+                    filter.bp.focus.current = Some(old);
+                    filter.frame(Edges { compatibility: true, confirm: true, ..Default::default() });
+                    assert!(filter.bp.settings.layout.catalog_search.show_all);
+                    let fresh = filter.remote_card(&kept);
+                    assert_ne!(old, fresh);
+                    filter.frame(Edges { confirm: true, ..Default::default() });
+                    assert_eq!(filter.bp.preferred, Some(fresh));
+                    assert_eq!(filter.bp.focus.current, Some(fresh));
+                    assert_eq!(filter.bp.scroller("page").pos, 24.0);
+                    assert!(filter.commands.try_recv().is_err(), "no old confirmation or new query on a local filter");
+                    let hidden_id = filter.remote_card(&hidden);
+                    assert!(filter.bp.focus.exists(hidden_id));
+                    filter.bp.focus.current = Some(hidden_id);
+                    filter.frame(Edges { compatibility: true, confirm: true, ..Default::default() });
+                    let field = {
+                        let p = &filter.bp.settings.layout;
+                        Id::unique(("bp-steam-choose-search", filter.owner(), GAME, filter.bp.page_since.to_bits(), p.epoch))
+                    };
+                    filter.frame(Edges { confirm: true, ..Default::default() });
+                    assert_eq!(filter.bp.preferred, Some(field));
+                    assert_eq!(filter.bp.scroller("page").pos, 0.0);
+                    assert!(filter.commands.try_recv().is_err(), "retired card cannot select its neighbor");
+                    assert_eq!(filter.bp.settings.layout.catalog_search.query, TERMS);
+                    drop(filter);
+
+                    let mut official = Replay::new(scale, lang);
+                    official.bp.settings.layout.choose_tab = 4;
+                    official.bp.settings.layout.catalog_search.set_query("opaque official".into());
+                    official.frame(Edges::default());
+                    official.official_reply("controller_xboxone", GAME);
+                    official.frame(Edges::default());
+                    official.couple_chooser_scroll = true;
+                    {
+                        let scroll = official.bp.scroller("page");
+                        scroll.pos = 19.0;
+                        scroll.target = 19.0;
+                    }
+                    let old = official.official_card();
+                    official.bp.focus.current = Some(old);
+                    official.frame(Edges { compatibility: true, confirm: true, ..Default::default() });
+                    let fresh = official.official_card();
+                    assert_ne!(old, fresh);
+                    official.frame(Edges { confirm: true, ..Default::default() });
+                    assert_eq!(official.bp.preferred, Some(fresh));
+                    assert_eq!(official.bp.focus.current, Some(fresh));
+                    assert_eq!(official.bp.scroller("page").pos, 19.0);
+                    assert!(matches!(official.bp.settings.layout.view, View::Templates));
+                    assert!(official.commands.try_recv().is_err());
+                    assert_eq!(official.bp.settings.layout.catalog_search.query, "opaque official");
+                    drop(official);
+
                     let mut r = Replay::new(scale, lang);
                     assert_eq!(r.bp.focus.current, None, "fresh Controller visit has no old focus");
                     let first = r.frame(Edges::default());
