@@ -861,16 +861,7 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
         }
     }
     out.extend(pad_details::back_paddle_rows());
-    out.extend([
-        Row::Button {
-            key: "ctrl-reset".into(),
-            icon: icons::RESTORE,
-            label: t!("Reset calibration").into(),
-            danger: false,
-            checked: false,
-            act: controller_change(|c| c.calibration = client::PadCalibration::default()),
-        },
-    ]);
+    out.extend(calibration_reset_rows(bp, ctx, CalibrationResetTarget::Global, cfg));
     // A detected controller belongs to the connected inventory, not below the
     // global reset/desktop rows. Preserve the original capability-bound action.
     if steam_skin {
@@ -1500,7 +1491,7 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
     // without presenting a device-owned action for a global mutation.
     rows.extend(pad_details::global_haptics_readout(client::pads::ergonomics().rumble));
     if let Some(owner) = visit.as_ref() {
-        rows.extend(device_calibration_preference_rows(owner, local_calibration.as_ref(), &cfg));
+        rows.extend(device_calibration_preference_rows(bp, ctx, owner, local_calibration.as_ref(), &cfg));
         let input = owner.endpoint.input_key();
         if controller_calibration_scope(bp)
             && owner.resolve_quicktest(&snapshot.controllers).is_some_and(|resolved| std::ptr::eq(resolved, pad)) {
@@ -1928,7 +1919,7 @@ fn device_game_rumble_row(target: Option<(&DeviceDetailVisit, &LocalCalibrationT
         }))
 }
 
-fn device_calibration_preference_rows(owner: &DeviceDetailVisit, target: Option<&LocalCalibrationTarget>,
+fn device_calibration_preference_rows(bp: &mut BigPicture, ctx: &Context, owner: &DeviceDetailVisit, target: Option<&LocalCalibrationTarget>,
     cfg: &client::ControllerSettings) -> Vec<Row> {
     let Some(target) = target.cloned() else {
         return vec![Row::Info { label:t!("Per-controller calibration").into(),
@@ -1943,13 +1934,7 @@ fn device_calibration_preference_rows(owner: &DeviceDetailVisit, target: Option<
         device_deadzone_row("ctrl-local-cal-right",t!("Right stick deadzone (this controller)"),owner,&target,shown,shown_override,|c|&mut c.right_deadzone),
         device_deadzone_row("ctrl-local-cal-trigger",t!("Trigger threshold (this controller)"),owner,&target,shown,shown_override,|c|&mut c.trigger_threshold),
     ];
-    let reset_owner=owner.clone();
-    let reset_target=target.clone();
-    rows.push(panel_button("ctrl-local-cal-reset",icons::RESTORE,t!("Reset calibration for this controller"),act(move |bp,f,ctx| {
-        device_calibration_edit(bp,f,ctx,&reset_owner,&reset_target,shown,shown_override,|next| {
-            next.set_device_calibration(reset_target.key.clone(),client::PadCalibration::default());
-        });
-    })));
+    rows.extend(calibration_reset_rows(bp, ctx, CalibrationResetTarget::Device(owner.clone(), target.clone()), cfg));
     if shown_override.is_some() {
         let owner=owner.clone();
         rows.push(panel_button("ctrl-local-cal-inherit",icons::RESTORE,t!("Use global calibration"),act(move |bp,f,ctx| {
@@ -1960,6 +1945,212 @@ fn device_calibration_preference_rows(owner: &DeviceDetailVisit, target: Option<
     }
     rows
 }
+
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CalibrationResetScope {
+    account: Option<pad_details::DevicePreferenceScope>,
+    login: u64,
+    visit: u64,
+    since: u64,
+    wake: u64,
+    context: u64,
+    steam: bool,
+    in_game: bool,
+}
+
+impl CalibrationResetScope {
+    fn same_page(self, bp: &BigPicture) -> bool {
+        bp.active && bp.page() == Page::Settings && bp.settings.section == CONTROLLER
+            && bp.page_focus_epoch == self.visit && bp.page_since.to_bits() == self.since
+            && current_wake_epoch() == self.wake && bp.is_steam_skin() == self.steam
+            && bp.in_game() == self.in_game
+            && bp.menu.is_none() && bp.quick_access.is_none() && !bp.osk_open()
+            && !bp.launch_dialog && !bp.pin_modal_open() && !bp.cloud_conflict.is_open()
+            && !bp.activate_product.is_open() && !bp.is_lock_screen_active()
+            && bp.settings.eject_confirm.is_none() && bp.settings.signout_guard.is_none()
+            && bp.settings.controller_calibration_parent.is_none() && bp.settings.input_test.is_none()
+            && !settings_dropdown_open(bp)
+            && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
+    }
+
+    fn live(bp: &BigPicture, f: &Frame, ctx: &Context) -> Option<Self> {
+        if f.app.exiting || f.app.demo || f.app.login.cancelling || f.app.login.signing_in.is_some()
+            || ctx.viewport_id() != egui::ViewportId::ROOT || !crate::bigpicture::handoff::focused(ctx)
+        { return None; }
+        let scope = Self {
+            account: preference_scope(f), login: f.app.state.launch_epoch, visit: bp.page_focus_epoch,
+            since: bp.page_since.to_bits(), wake: current_wake_epoch(),
+            context: pad_details::order_context(ctx)?, steam: bp.is_steam_skin(), in_game: bp.in_game(),
+        };
+        scope.same_page(bp).then_some(scope)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum CalibrationResetTarget {
+    Global,
+    Device(DeviceDetailVisit, LocalCalibrationTarget),
+}
+
+impl CalibrationResetTarget {
+    fn opener(&self) -> &'static str {
+        match self { Self::Global => "ctrl-reset", Self::Device(..) => "ctrl-local-cal-reset" }
+    }
+
+    fn live(&self, bp: &BigPicture, f: &Frame, ctx: &Context) -> bool {
+        match self {
+            Self::Global => bp.settings.controller_hub.is_none(),
+            Self::Device(owner, target) => live_calibration_target(bp, f, ctx, owner, target),
+        }
+    }
+
+    fn replacement(&self, before: &client::ControllerSettings) -> client::ControllerSettings {
+        let mut next = before.clone();
+        match self {
+            Self::Global => next.calibration = client::PadCalibration::default(),
+            Self::Device(_, target) => {
+                next.set_device_calibration(target.key.clone(), client::PadCalibration::default());
+            }
+        }
+        next
+    }
+}
+
+pub(super) struct CalibrationResetReview {
+    scope: CalibrationResetScope,
+    target: CalibrationResetTarget,
+    before: client::ControllerSettings,
+    nonce: u64,
+    opened: u64,
+    rendered: Option<u64>,
+}
+
+impl CalibrationResetReview {
+    // Only a subsequent presented pass in the same visit may consume a choice.
+    fn fresh(&self, scope: Option<CalibrationResetScope>, before: &client::ControllerSettings,
+        nonce: u64, frame: u64) -> bool {
+        scope == Some(self.scope) && nonce == self.nonce && before == &self.before
+            && frame > self.opened && self.rendered.is_some_and(|last|
+                frame.checked_sub(last).is_some_and(|age| age <= 1))
+    }
+
+    fn row_key(&self, confirm: bool) -> String {
+        format!("{}-review-{}-{}", self.target.opener(), self.nonce, if confirm { "confirm" } else { "cancel" })
+    }
+}
+
+fn focus_calibration_reset_row(bp: &mut BigPicture, key: &str) {
+    let id = controller_calibration_row_id(key);
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.focus.redirect_direction(id);
+    bp.settings.last_focus = Some(id);
+    bp.settings.last_row_index = None;
+    bp.settings.pending_step = None;
+    bp.settings.rows_paused = None;
+}
+
+pub(super) fn cancel_calibration_reset_back(bp: &mut BigPicture) -> bool {
+    let Some(review) = bp.settings.calibration_reset_review.take() else { return false; };
+    if !review.scope.same_page(bp) { return false; }
+    focus_calibration_reset_row(bp, review.target.opener());
+    true
+}
+
+pub(super) fn reconcile_calibration_reset(bp: &mut BigPicture, f: &Frame, ctx: &Context) {
+    let Some(review) = bp.settings.calibration_reset_review.as_ref() else { return; };
+    let frame = ctx.cumulative_frame_nr();
+    let valid = CalibrationResetScope::live(bp, f, ctx) == Some(review.scope)
+        && frame.checked_sub(review.rendered.unwrap_or(review.opened)).is_some_and(|age| age <= 1)
+        && review.target.live(bp, f, ctx)
+        && client::controller_settings() == review.before;
+    if !valid {
+        // Retire this review's pending edge as well as its callbacks. Do not
+        // redirect focus to any opener belonging to an unverified access.
+        let owns_focus = [review.row_key(false), review.row_key(true)].iter()
+            .any(|key| bp.focus.current == Some(controller_calibration_row_id(key)));
+        bp.settings.calibration_reset_review = None;
+        if owns_focus {
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+            bp.settings.last_row_index = None;
+            bp.settings.pending_step = None;
+        }
+    }
+}
+
+fn finish_calibration_reset(bp: &mut BigPicture, f: &mut Frame, ctx: &Context,
+    nonce: u64, confirm: bool) {
+    if ctx.will_discard()
+        || !bp.settings.calibration_reset_review.as_ref().is_some_and(|review| review.nonce == nonce)
+    { return; }
+    let review = bp.settings.calibration_reset_review.take().unwrap();
+    let scope = CalibrationResetScope::live(bp, f, ctx);
+    if scope != Some(review.scope) || !review.target.live(bp, f, ctx) { return; }
+    focus_calibration_reset_row(bp, review.target.opener());
+    ctx.request_repaint();
+    if !confirm || !review.fresh(scope, &client::controller_settings(), nonce, ctx.cumulative_frame_nr()) {
+        return;
+    }
+    let next = review.target.replacement(&review.before);
+    if next == review.before { return; }
+    let old_rumble = match &review.target {
+        CalibrationResetTarget::Global => review.before.calibration.rumble_enabled,
+        CalibrationResetTarget::Device(_, target) => review.before.calibration_for(&target.key).rumble_enabled,
+    };
+    let new_rumble = match &review.target {
+        CalibrationResetTarget::Global => next.calibration.rumble_enabled,
+        CalibrationResetTarget::Device(_, target) => next.calibration_for(&target.key).rumble_enabled,
+    };
+    let saved = crate::app::commit_controller_preferences(&review.before, next, ||
+        CalibrationResetScope::live(bp, f, ctx) == Some(review.scope) && review.target.live(bp, f, ctx));
+    if saved.is_err() {
+        f.actions.push(Action::Toast(t!("Could not confirm saved calibration. Check the controller and try again.").into()));
+    } else if old_rumble && !new_rumble && match &review.target {
+        CalibrationResetTarget::Global => true,
+        CalibrationResetTarget::Device(owner, _) => pulse_belongs_to_visit(
+            ctx.data(|data| data.get_temp::<u64>(device_pulse_visit_id())), Some(owner.nonce)),
+    } {
+        retire_device_pulse(ctx);
+    }
+}
+
+fn calibration_reset_rows(bp: &mut BigPicture, ctx: &Context, target: CalibrationResetTarget,
+    before: &client::ControllerSettings) -> Vec<Row> {
+    let label = match &target {
+        CalibrationResetTarget::Global => t!("Reset global controller calibration"),
+        CalibrationResetTarget::Device(..) => t!("Reset calibration for this controller"),
+    };
+    if let Some(review) = bp.settings.calibration_reset_review.as_mut().filter(|review| review.target == target) {
+        // Use ordinary row visibility/activation, with distinct per-review action keys.
+        if !ctx.will_discard() { review.rendered = Some(ctx.cumulative_frame_nr()); }
+        let nonce = review.nonce;
+        let scope = match &target {
+            CalibrationResetTarget::Global => t!("Global calibration; per-controller overrides stay unchanged.").to_string(),
+            CalibrationResetTarget::Device(owner, _) => format!("{}: {}", t!("Per-controller calibration"), owner.name),
+        };
+        return vec![
+            Row::Info { label: label.into(), value: scope },
+            panel_button(&review.row_key(false), icons::CARET_LEFT, t!("Cancel"),
+                act(move |bp, f, ctx| finish_calibration_reset(bp, f, ctx, nonce, false))),
+            panel_button(&review.row_key(true), icons::RESTORE, t!("Confirm reset"),
+                act(move |bp, f, ctx| finish_calibration_reset(bp, f, ctx, nonce, true))),
+        ];
+    }
+    let before = before.clone();
+    vec![panel_button(target.opener(), icons::RESTORE, label, act(move |bp, f, ctx| {
+        if ctx.will_discard() || bp.settings.calibration_reset_review.is_some()
+            || client::controller_settings() != before || !target.live(bp, f, ctx) { return; }
+        let Some(scope) = CalibrationResetScope::live(bp, f, ctx) else { return; };
+        let review = CalibrationResetReview { scope, target, before, nonce: next_device_visit(),
+            opened: ctx.cumulative_frame_nr(), rendered: None };
+        focus_calibration_reset_row(bp, &review.row_key(false));
+        bp.settings.calibration_reset_review = Some(review);
+        ctx.request_repaint();
+    }))]
+}
+
 
 fn commit_controller_row(
     f: &mut Frame, ctx: &egui::Context, before: &client::ControllerSettings,
@@ -2837,6 +3028,69 @@ mod ui_w06_settings_controller {
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         bp.sync_skin_with_ctx(&ctx);
         bp
+    }
+
+
+    #[test]
+    fn m43l_calibration_reset_review_uses_fresh_exact_scope_and_preserves_peer() {
+        let ctx = egui::Context::default();
+        let mut bp = fixture_page();
+        bp.active = true;
+        let mut pad = fixture_pad("target");
+        pad.vendor_id = 1;
+        pad.product_id = 2;
+        let roster = client::DetectionSnapshot { controllers: vec![pad.clone()], ..Default::default() };
+        let (_, visit) = detail_test_fixture(&mut bp, &ctx, &roster, &pad, Some(7));
+        let target = unique_calibration_target(&pad, &roster.controllers, current_wake_epoch(), |_| Some(7)).unwrap();
+        let scope = CalibrationResetScope {
+            account: Some(pad_details::DevicePreferenceScope { owner: 5, epoch: 3 }),
+            login: 3, visit: bp.page_focus_epoch, since: bp.page_since.to_bits(),
+            wake: current_wake_epoch(), context: 1, steam: true, in_game: false,
+        };
+        let mut before = client::ControllerSettings::default();
+        before.calibration.left_deadzone = 0.35;
+        let mut peer = client::PadCalibration::default();
+        peer.right_deadzone = 0.40;
+        before.set_device_calibration("peer", peer);
+        let device = CalibrationResetTarget::Device(visit.owner, target.clone());
+        let mut review = CalibrationResetReview { scope, target: device, before: before.clone(),
+            nonce: 4, opened: 8, rendered: None };
+
+        assert!(before.device_calibrations.get(&target.key).is_none(), "initially inherits");
+        assert!(!review.fresh(Some(scope), &before, 4, 9), "unpresented choice is inert");
+        review.rendered = Some(8);
+        assert!(!review.fresh(Some(scope), &before, 4, 8), "opening A cannot confirm");
+        assert!(!review.fresh(Some(scope), &before, 5, 9), "another review");
+        assert!(!review.fresh(Some(scope), &before, 4, 10), "unpainted gap");
+        for changed in [
+            CalibrationResetScope { account: None, ..scope },
+            CalibrationResetScope { login: 4, ..scope },
+            CalibrationResetScope { visit: scope.visit.wrapping_add(1), ..scope },
+            CalibrationResetScope { wake: scope.wake.wrapping_add(1), ..scope },
+            CalibrationResetScope { context: 2, ..scope },
+        ] {
+            assert!(!review.fresh(Some(changed), &before, 4, 9));
+        }
+        let mut changed = before.clone();
+        changed.calibration.left_deadzone = 0.27;
+        assert!(!review.fresh(Some(scope), &changed, 4, 9), "CAS before image changed");
+        assert!(review.fresh(Some(scope), &before, 4, 9));
+        assert_ne!(review.row_key(false), review.row_key(true));
+
+        let next = review.target.replacement(&before);
+        assert_eq!(next.calibration, before.calibration);
+        assert_eq!(next.device_calibrations.get(&target.key), Some(&client::PadCalibration::default()));
+        assert_eq!(next.calibration_for("peer"), peer);
+        let global = CalibrationResetTarget::Global.replacement(&before);
+        assert_eq!(global.calibration, client::PadCalibration::default());
+        assert_eq!(global.device_calibrations, before.device_calibrations);
+
+        let expected_opener = controller_calibration_row_id(review.target.opener());
+        bp.settings.calibration_reset_review = Some(review);
+        assert!(super::super::consume_active_settings_back(&mut bp), "B/Escape is claimed before detail navigation");
+        assert!(bp.settings.calibration_reset_review.is_none());
+        assert_eq!(bp.focus.current, Some(expected_opener));
+        assert!(before.device_calibrations.get(&target.key).is_none(), "Back never creates a device override");
     }
 
     #[test]
