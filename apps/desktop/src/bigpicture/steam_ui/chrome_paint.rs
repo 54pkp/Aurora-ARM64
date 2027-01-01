@@ -2135,77 +2135,176 @@ fn paint_status_wifi(p: &Painter, rect: Rect, signal: Option<u8>, s: f32) {
     paint_odin_wifi_icon(p, rect, signal, s);
 }
 
+// Keep unmeasured levels visible without lighting them as measured signal.
+// The dark edge remains visible against a light Hero, while the opaque grey
+// interior remains legible on dark backgrounds (and on the edge itself).
+const WIFI_UNLIT_INK: Color32 = Color32::from_gray(114);
+const WIFI_EDGE_INK: Color32 = Color32::from_black_alpha(235);
+
+fn wifi_edge(stroke: Stroke, unit: f32) -> Stroke {
+    Stroke::new(stroke.width + 1.4 * unit, WIFI_EDGE_INK)
+}
+
 fn paint_header_wifi(p: &Painter, rect: Rect, wifi: HeaderWifi, s: f32) {
-    if !primitives::rect_is_finite(rect) {return;}
+    if !primitives::rect_is_finite(rect) { return; }
     if !matches!(wifi, HeaderWifi::Connected(None) | HeaderWifi::Connecting) {
-        paint_status_wifi(p,rect,wifi.strength(),s);
+        paint_status_wifi(p, rect, wifi.strength(), s);
         return;
     }
     // The dim fan and distinct association/connecting mark own separate
-    // portions of the actual cell. They cannot overwrite each other when
-    // several real neighboring header statuses compress the cluster.
-    let split = rect.left()+rect.width()*0.69;
-    let fan=Rect::from_min_max(rect.min,pos2(split,rect.bottom()));
-    let marker=Rect::from_min_max(pos2(split,rect.top()),rect.max);
-    paint_status_wifi(&p.with_clip_rect(fan),fan,None,s);
-    let Some(unit)=primitives::fit_chrome_unit(marker,s,vec2(9.0,9.0)) else {return;};
-    let center=marker.center()+vec2(0.0,unit*1.0);
-    let p=p.with_clip_rect(marker.intersect(p.clip_rect()));
-    let stroke=Stroke::new((1.25*unit).min(marker.width().min(marker.height())/6.0),SpPalette::HIGH_EMPHASIS);
+    // portions of the actual cell, even when the live status cluster shrinks.
+    let split = rect.left() + rect.width() * 0.69;
+    let fan = Rect::from_min_max(rect.min, pos2(split, rect.bottom()));
+    let marker = Rect::from_min_max(pos2(split, rect.top()), rect.max);
+    paint_status_wifi(&p.with_clip_rect(fan), fan, None, s);
+    let Some(unit) = primitives::fit_chrome_unit(marker, s, vec2(9.0, 9.0)) else { return; };
+    let center = marker.center();
+    let p = p.with_clip_rect(marker);
+    let width = (1.25 * unit).min(marker.width().min(marker.height()) / 6.0);
     if wifi == HeaderWifi::Connecting {
-        p.circle_stroke(center, 2.8 * unit, Stroke::new(stroke.width, SpPalette::FIELD_LABEL));
+        let stroke = Stroke::new(width, WIFI_UNLIT_INK);
+        p.circle_stroke(center, 2.8 * unit, wifi_edge(stroke, unit));
+        p.circle_stroke(center, 2.8 * unit, stroke);
     } else {
-        p.line_segment([center + vec2(-2.5, 0.0) * unit, center + vec2(-0.7, 1.8) * unit], stroke);
-        p.line_segment([center + vec2(-0.7, 1.8) * unit, center + vec2(2.8, -2.1) * unit], stroke);
+        let start = center + vec2(-2.5, 0.0) * unit;
+        let turn = center + vec2(-0.7, 1.8) * unit;
+        let end = center + vec2(2.8, -2.1) * unit;
+        let stroke = Stroke::new(width, SpPalette::HIGH_EMPHASIS);
+        for pen in [wifi_edge(stroke, unit), stroke] {
+            p.line_segment([start, turn], pen);
+            p.line_segment([turn, end], pen);
+        }
     }
 }
 
 fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
-    // Measured SteamOS 18×18 CSS Wi-Fi quarter-circle fan (21×21px @ 1.42x):
-    // flush bottom-left quarter-circle wedge + 3 concentric 90° arcs. Keep the
-    // disconnect slash on Some(0) and never infer connectivity from the skin.
-    let Some(s)=primitives::fit_chrome_unit(rect,s,vec2(18.0,18.0)) else {return;};
-    let span = (15.0*s).min(rect.width().min(rect.height())*0.84);
-    let corner = rect.center() + vec2(-span * 0.49, span * 0.53);
-    let known_strength = strength.map_or(0, |level| level.min(4));
+    // Measured SteamOS 18×18 CSS Wi-Fi quarter-circle fan: one wedge plus
+    // three arcs. Fit the dark edge inside the signal cell, including at
+    // the minimum cluster width; keep the incoming clip for partial cells.
+    let Some(s) = primitives::fit_chrome_unit(rect, s, vec2(18.0, 18.0)) else { return; };
+    let span = (14.4 * s).min(rect.width().min(rect.height()) * 0.80);
+    let corner = rect.center() + vec2(-span * 0.465, span * 0.465);
+    let known_strength = strength.filter(|n| (1..=4).contains(n)).unwrap_or(0);
     let ink = |level| if level <= known_strength {
         SpPalette::HIGH_EMPHASIS
     } else {
-        SpPalette::GREYNEUTRAL_11.gamma_multiply(0.35)
+        WIFI_UNLIT_INK
     };
-    // With a very small cell a fixed pixel stroke/fill would clip an
-    // arc and misrepresent the measured strength.
-    let sw = (2.10*s).min(3.3);
-    // Level 1: solid 90° quarter-circle wedge flush with the bottom-left corner.
-    let wedge_r = span*0.255;
-    let mut wedge = egui::Mesh::default();
-    let wedge_color = ink(1);
-    wedge.colored_vertex(corner, wedge_color);
-    const WEDGE_SEGS: usize = 8;
-    for i in 0..=WEDGE_SEGS {
-        let angle = -std::f32::consts::FRAC_PI_2
-            + std::f32::consts::FRAC_PI_2 * (i as f32 / WEDGE_SEGS as f32);
-        wedge.colored_vertex(corner + vec2(angle.cos() * wedge_r, angle.sin() * wedge_r), wedge_color);
-    }
-    for i in 0..WEDGE_SEGS as u32 {
-        wedge.add_triangle(0, i + 1, i + 2);
-    }
-    p.add(egui::Shape::mesh(wedge));
-    for (level, frac) in [(2_u8, 0.435_f32), (3_u8, 0.695_f32), (4_u8, 0.955_f32)] {
-        let radius = span * frac;
-        let points = (0..=8).map(|i| {
-            let angle = -std::f32::consts::FRAC_PI_2
-                + std::f32::consts::FRAC_PI_2 * (i as f32 / 8.0);
+    let sw = (2.10 * s).min(3.3);
+    let arc = |radius| -> Vec<Pos2> {
+        (0..=8).map(|i| {
+            let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_2 * (i as f32 / 8.0);
             corner + vec2(angle.cos() * radius, angle.sin() * radius)
-        }).collect();
-        p.add(egui::Shape::line(points, Stroke::new(sw, ink(level))));
+        }).collect()
+    };
+
+    let wedge_points: Vec<_> = std::iter::once(corner).chain(arc(span * 0.255)).collect();
+    let mut wedge = egui::Mesh::default();
+    for &point in &wedge_points {
+        wedge.colored_vertex(point, ink(1));
     }
+    for i in 1..wedge_points.len() as u32 - 1 {
+        wedge.add_triangle(0, i, i + 1);
+    }
+    let mut edges = vec![egui::Shape::closed_line(wedge_points, Stroke::new(1.4 * s, WIFI_EDGE_INK))];
+    let mut arcs = Vec::with_capacity(3);
+    for (level, frac) in [(2_u8, 0.435_f32), (3_u8, 0.695_f32), (4_u8, 0.955_f32)] {
+        let points = arc(span * frac);
+        let stroke = Stroke::new(sw, ink(level));
+        edges.push(egui::Shape::line(points.clone(), wifi_edge(stroke, s)));
+        arcs.push(egui::Shape::line(points, stroke));
+    }
+    // Draw all edges first, so they never cover an adjacent active level.
+    p.add(egui::Shape::Vec(edges));
+    p.add(egui::Shape::mesh(wedge));
+    p.extend(arcs);
     if strength == Some(0) {
         let box_r = Rect::from_center_size(rect.center(), vec2(span, span)).intersect(rect);
-        p.line_segment([
-            box_r.left_bottom(),
-            box_r.right_top(),
-        ], Stroke::new(sw, SpPalette::DESTRUCTIVE_RED));
+        let stroke = Stroke::new(sw, SpPalette::DESTRUCTIVE_RED);
+        let segment = [box_r.left_bottom(), box_r.right_top()];
+        p.line_segment(segment, wifi_edge(stroke, s));
+        p.line_segment(segment, stroke);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m42i_wifi_paint_distinguishes_signal_and_keeps_contrast_under_clip() {
+    let rect_at = |size: egui::Vec2| Rect::from_min_size(pos2(20.0, 20.0), size);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0));
+    let dark = Color32::from_gray(30);
+    let light = Color32::from_gray(225);
+    let dim = Color32::from_gray(114);
+    let bright = SpPalette::HIGH_EMPHASIS;
+    let edge = Color32::from_black_alpha(235);
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    for dpr in [1.0, 1.42, 1.5] {
+        for (cell, trim) in [(rect_at(vec2(38.0, 26.0)), 0.0), (rect_at(vec2(14.0, 12.0)), 0.75)] {
+            let clip = Rect::from_min_max(cell.min, cell.max - vec2(trim, trim));
+            for background in [dark, light] {
+                for (wifi, count, slash, ring, check) in [
+                    (HeaderWifi::Unknown, 0, false, false, false),
+                    (HeaderWifi::Connected(None), 0, false, false, true),
+                    (HeaderWifi::Connecting, 0, false, true, false),
+                    (HeaderWifi::Disconnected, 0, true, false, false),
+                    (HeaderWifi::Connected(Some(1)), 1, false, false, false),
+                    (HeaderWifi::Connected(Some(2)), 2, false, false, false),
+                    (HeaderWifi::Connected(Some(3)), 3, false, false, false),
+                    (HeaderWifi::Connected(Some(4)), 4, false, false, false),
+                ] {
+                    let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                    let mut out = ctx.run_ui(input, |ui| {
+                        ui.painter().rect_filled(screen, CornerRadius::ZERO, background);
+                        paint_header_wifi(&ui.painter().with_clip_rect(clip), cell, wifi, 1.0);
+                    });
+                    textures.finish(&mut out);
+                    assert!((out.pixels_per_point - dpr).abs() < 1e-4);
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                        egui::Shape::Rect(r) if r.fill == background && r.rect == screen)));
+                    let fan_clip = if ring || check {
+                        Rect::from_min_max(clip.min, pos2(cell.left() + cell.width() * 0.69, clip.bottom()))
+                    } else { clip };
+                    let fan = out.shapes.iter().filter(|s| s.clip_rect == fan_clip).collect::<Vec<_>>();
+                    let wedge = fan.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Mesh(m) if m.vertices.len() == 10 => Some(m),
+                        _ => None,
+                    }).expect("fan wedge must be painted inside its live clip");
+                    assert!(wedge.vertices.iter().all(|v| v.color == if count > 0 { bright } else { dim }));
+                    let arcs: Vec<_> = fan.iter().filter_map(|s| match &s.shape {
+                        egui::Shape::Path(path) if path.points.len() == 9 => Some(&path.stroke.color),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(arcs.len(), 3);
+                    for (i, color) in arcs.into_iter().enumerate() {
+                        let expected = if i + 2 <= count { bright } else { dim };
+                        assert!(matches!(color, egui::epaint::ColorMode::Solid(actual) if *actual == expected));
+                    }
+                    assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape,
+                        egui::Shape::LineSegment { stroke, .. } if stroke.color == SpPalette::DESTRUCTIVE_RED)), slash);
+                    assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape,
+                        egui::Shape::Circle(c) if c.stroke.color == dim && c.fill == Color32::TRANSPARENT)), ring);
+                    assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                        egui::Shape::LineSegment { stroke, .. } if stroke.color == bright)).count(), if check { 2 } else { 0 });
+                    // Inspect actual tessellated ink, not just nominal shape bounds.
+                    let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+                    let fan_meshes: Vec<_> = meshes.iter().filter_map(|m| match &m.primitive {
+                        egui::epaint::Primitive::Mesh(mesh) if m.clip_rect == fan_clip => Some(mesh),
+                        _ => None,
+                    }).collect();
+                    assert!(!fan_meshes.is_empty());
+                    assert!(fan_meshes.iter().flat_map(|m| &m.vertices).any(|v|
+                        v.color == edge && fan_clip.contains(v.pos)), "{wifi:?} {cell:?} @ {dpr}");
+                    if count < 4 {
+                        assert!(fan_meshes.iter().flat_map(|m| &m.vertices).any(|v|
+                            v.color == dim && fan_clip.contains(v.pos)));
+                    }
+                    assert!(meshes.iter().filter(|m| m.clip_rect != screen).all(|m|
+                        clip.contains_rect(m.clip_rect)));
+                }
+            }
+        }
     }
 }
 
