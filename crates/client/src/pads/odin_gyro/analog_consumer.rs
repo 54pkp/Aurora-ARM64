@@ -430,4 +430,103 @@ mod tests {
         assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 208, Some((208_000_000, [0.0, -49.5, 0.0])), held, [0, 0], true), half_right);
         assert_eq!(on_same_grant(|| Some(12), |_| Some(half_right)), Some(half_right));
     }
+
+    #[test]
+    fn m43h_native_reconnect_jitter_preserves_center_and_first_live_pair() {
+        use crate::pads::gyro::{
+            AimStream, FreshSdlRates, GyroActivation, GyroBehavior, GyroBias, GyroConfig,
+            GyroOrientation, GyroOutput, GyroTriggerState, MotionClock, TimedRate,
+        };
+
+        #[derive(Default)]
+        struct Pad {
+            arm: Option<(u64, u64, u64)>,
+            aim: AimStream,
+            reports: FreshSdlRates,
+            floor: Option<Instant>,
+            released: bool,
+        }
+
+        let start = Instant::now();
+        let t = |ms| start + Duration::from_millis(ms);
+        let held = GyroTriggerState { button_hold: true, ..Default::default() };
+        let config = GyroConfig {
+            behavior: GyroBehavior::AsRightStick,
+            activation: GyroActivation::ButtonHold,
+            activation_button_mask: 0x1000,
+            orientation: GyroOrientation::HandheldLandscape,
+            sensitivity: 1.0,
+            deadzone_deg_s: 4.0,
+            stick_full_scale_deg_s: 100.0,
+            ..Default::default()
+        };
+        let make_pad = |bias_y| {
+            let mut pad = Pad { released: true, ..Default::default() };
+            assert!(pad.aim.configure(42, Some(config), GyroBias {
+                calibrated: true, offset_deg_s: [0.0, bias_y, 0.0],
+            }));
+            pad
+        };
+        let frame = |pad: &mut Pad, ms: u64, identity: (u64, u64, u64),
+                     sample: Option<(u64, [f32; 3])>, scope_same: bool,
+                     raw: [i16; 2], mapped: [i16; 2]| {
+            let now = t(ms);
+            let same_arm = same_source_arm(&mut pad.arm, identity.0, identity.1, identity.2);
+            let expired = pad.reports.expire(now);
+            let fresh = same_arm && sample.is_some_and(|(ns, degrees_per_second)| {
+                pad.reports.accept(TimedRate {
+                    clock: MotionClock::SdlDevice, ns, degrees_per_second,
+                }, now)
+            });
+            let interrupted =
+                expired | pad.reports.take_discontinuity() | pad.reports.take_clock_change();
+            if interrupted {
+                pad.aim.retire_live();
+            }
+            let live_report = (same_arm && sample.is_some())
+                .then(|| pad.reports.current_report(now)).flatten();
+            let live = pad.aim.admit_scoped_live(
+                live_report.is_some(), scope_same && same_arm && !interrupted, fresh, held,
+            );
+            let allowed = allow_native_right(&mut pad.floor, &mut pad.released, raw, mapped,
+                live_report.map(|(_, at)| at), now);
+            let projection = if live && allowed {
+                match pad.aim.gamepad(live_report.map(|(r, _)| r.degrees_per_second), held) {
+                    Some(GyroOutput::RightStick { x, y }) =>
+                        Some([(x * 32767.0).round() as i16, (y * 32767.0).round() as i16]),
+                    other => panic!("active configured aim should return right-stick output: {other:?}"),
+                }
+            } else {
+                None
+            };
+            finish_read(mapped, now, now, Duration::from_millis(20), projection).unwrap()
+        };
+        let old = (7, 11, 1);
+        let replacement = (8, 12, 2);
+        let motion = |stamp: u64, xyz| Some((stamp * 1_000_000, xyz));
+        let center = [0, 0];
+        let x = |v: f32| [(v * 32767.0).round() as i16, 0];
+        let mut first = make_pad(-1.0);
+        assert_eq!(frame(&mut first, 1, old, motion(1, [0.0, -21.0, 0.0]), false, center, center), center);
+        assert_eq!(frame(&mut first, 2, old, motion(2, [0.0, -21.0, 0.0]), true, center, center), x(0.16));
+        assert_eq!(frame(&mut first, 3, old, None, true, center, center), center);
+        assert_eq!(frame(&mut first, 4, replacement, motion(4, [0.0, -20.0, 0.0]), true, center, [0, -129]), [0, -129]);
+
+        // A new controller has independent calibration, scope, and manual state.
+        let mut second = make_pad(2.0);
+        assert_eq!(frame(&mut second, 5, replacement, motion(5, [0.0, -20.0, 0.0]), false, center, center), center);
+        assert_eq!(frame(&mut second, 6, replacement, motion(6, [0.0, 3.0, 1.5]), true, center, center), center);
+        assert_eq!(frame(&mut second, 7, replacement, motion(7, [0.0, 1.0, -1.5]), true, center, center), center);
+        assert_eq!(frame(&mut second, 8, replacement, motion(8, [0.0, -20.0, 0.0]), true, center, center), x(0.18));
+        assert_eq!(frame(&mut second, 9, replacement, motion(9, [0.0, -20.0, 0.0]), true, center, [17, -42]), [17, -42]);
+        assert_eq!(frame(&mut second, 10, replacement, motion(10, [0.0, -20.0, 0.0]), true, center, center), center);
+        assert_eq!(frame(&mut second, 11, replacement, motion(10, [0.0, -20.0, 0.0]), true, center, center), center);
+        assert_eq!(frame(&mut second, 12, replacement, motion(12, [0.0, -20.0, 0.0]), true, center, center), x(0.18));
+
+        // After sleep the first fresh packet may anchor but may not replay gyro;
+        // the first eligible later packet uses this pad's same calibrated bias.
+        assert_eq!(frame(&mut second, 200, replacement, None, false, center, center), center);
+        assert_eq!(frame(&mut second, 201, replacement, motion(201, [0.0, -20.0, 0.0]), false, center, center), center);
+        assert_eq!(frame(&mut second, 202, replacement, motion(202, [0.0, -20.0, 0.0]), true, center, center), x(0.18));
+    }
 }
