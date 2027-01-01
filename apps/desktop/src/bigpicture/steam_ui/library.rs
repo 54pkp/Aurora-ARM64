@@ -1162,6 +1162,23 @@ impl FilterDraft {
         draft
     }
 
+    // Mirror only the actual committed facets; sorting remains separate.
+    fn from_committed(filters: &super::super::screens::library_search::LibraryFilterState) -> Self {
+        let mut draft = Self {
+            ready_only: filters.ready_only,
+            deck_filter: if filters.deck_verified_only { DeckFilter::Verified }
+                else if filters.deck_playable_or_verified { DeckFilter::PlayableOrVerified }
+                else { DeckFilter::Any },
+            steamos_filter: filters.steamos,
+            controller_full_only: filters.controller_full,
+            install_scope: filters.install_scope,
+            selected_tags: filters.genre_tags.clone(),
+            gap16_facets: filters.extra.clone(),
+        };
+        draft.normalize_categories();
+        draft
+    }
+
     fn normalize_categories(&mut self) {
         self.gap16_facets.categories.sort_unstable();
         self.gap16_facets.categories.dedup();
@@ -4681,6 +4698,73 @@ struct ColdClearPaint {
     filters: FilterDraft,
 }
 
+// Unlike the background same-draft refill, a Clear action needs an actual
+// acceptance receipt from the committed view change, not just the old paint.
+#[derive(Clone)]
+struct ColdClearCandidate {
+    stamp: (u64, u64),
+    scope: LibraryGridFocusScope,
+    tab: LibraryTab,
+    filters: FilterDraft,
+    sort: LibrarySortMode,
+}
+
+#[derive(Clone)]
+struct AcceptedColdClear(ColdClearCandidate);
+
+// Retained repasses can see the new projection in the acceptance frame; the
+// next frame is the only later opportunity. Never replay an earlier pass.
+fn cold_clear_adjacent(accepted: (u64, u64), observed: (u64, u64)) -> bool {
+    (observed.0 == accepted.0 && observed.1 > accepted.1)
+        || observed.0.checked_sub(1) == Some(accepted.0)
+}
+
+fn cold_clear_projection_matches<T: PartialEq, S: PartialEq>(
+    from: &T, committed_before: &T, projected_after: &T, cleared: &T,
+    old_sort: S, observed_sort: S, before_count: usize, after_count: usize,
+) -> bool {
+    before_count > 0 && after_count == 0 && from == committed_before
+        && from != cleared && projected_after == cleared && old_sort == observed_sort
+}
+
+fn cold_clear_key(bp: &BigPicture, ui: &Ui) -> Id {
+    Id::unique(("bp-library-cold-clear", bp.in_game(), ui.ctx().viewport_id()))
+}
+
+/// The real action owner calls this only after committing ClearFilters.
+/// A same-ID synthetic/overlay action without the exact live controller
+/// candidate cannot create a focus transfer. It does not authorize another action.
+pub(crate) fn accept_cold_clear_focus(
+    bp: &BigPicture, ui: &Ui, parent: Option<FilterScope>, login: u64,
+    before: &super::super::screens::library_search::LibraryFilterState,
+    after: &super::super::screens::library_search::LibraryFilterState,
+) {
+    let key = cold_clear_key(bp, ui).with("candidate");
+    let stamp = (ui.ctx().cumulative_frame_nr(), ui.ctx().cumulative_pass_nr());
+    let candidate = ui.data_mut(|d| {
+        let receipt = d.get_temp::<ColdClearCandidate>(key);
+        d.remove::<ColdClearCandidate>(key);
+        receipt
+    });
+    let clear = Id::unique("bp-steam-lib-empty-clear-filters");
+    let Some(candidate) = candidate.filter(|c| c.stamp == stamp
+        && Some(c.scope.parent) == parent && c.scope.login == login && login != 0
+        && c.tab == bp.steam_library_tab && c.tab.has_gap16_filter_sheet()
+        && !bp.in_game() && bp.steam_library_collection.is_none()
+        && !bp.library_search_open && bp.library_query.is_empty()
+        && bp.library_filter_drawer.is_none() && bp.focus.current == Some(clear) && !bp.focus.by_pointer
+        && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && super::super::handoff::focused(ui.ctx()) && !ui.ctx().will_discard()
+        && before.sort_mode == after.sort_mode
+        && cold_clear_projection_matches(
+            &c.filters, &FilterDraft::from_committed(before), &FilterDraft::from_committed(after),
+            &FilterDraft::default(), c.sort, effective_sort(after.sort_mode),
+            before.active_filter_count(), after.active_filter_count(),
+        )) else { return; };
+    let accepted = cold_clear_key(bp, ui).with("accepted");
+    ui.data_mut(|d| d.insert_temp(accepted, AcceptedColdClear(candidate)));
+}
+
 fn collection_back_id(key: &CollectionKey, scope: Option<LibraryGridFocusScope>) -> Id {
     Id::unique(("bp-steam-lib-collection-back", key, scope.map(|s| (s.parent, s.login))))
 }
@@ -5414,12 +5498,30 @@ fn draw_capsule_grid(
         old.is_detail_return(scope, model.active_tab, collection, bp.focus.current));
     let old = cached.filter(|old| returning || old.matches(scope, model.active_tab, collection));
     let clear = Id::unique("bp-steam-lib-empty-clear-filters");
-    let cold_key = Id::unique(("bp-library-cold-clear", bp.in_game(), ui.ctx().viewport_id()));
+    let cold_key = cold_clear_key(bp, ui);
+    let candidate_key = cold_key.with("candidate");
+    let accepted_key = cold_key.with("accepted");
     let frame = ui.ctx().cumulative_frame_nr();
-    let cold_scope = scope.filter(|_| interactive && model.active_tab.has_gap16_filter_sheet() && !bp.in_game()
+    let stamp = (frame, ui.ctx().cumulative_pass_nr());
+    let discard = ui.ctx().will_discard();
+    let cold_context = scope.filter(|_| interactive && model.active_tab.has_gap16_filter_sheet() && !bp.in_game()
         && collection.is_none() && input.returned_collection.is_none() && model.search_query.is_empty()
-        && !model.loading_library && !model.offline_library_empty && model.active_filter_count > 0
+        && !model.loading_library && !model.offline_library_empty
         && old.as_ref().is_none_or(|old| old.focused.is_none()));
+    let cold_scope = cold_context.filter(|_| model.active_filter_count > 0);
+    // An actual acceptance may cross exactly one frame (or a retained later
+    // pass). Remove it on the first retained observation regardless of whether
+    // the projection, current owner or geometry qualifies. It is never a lease.
+    let accepted_clear = ui.data_mut(|d| {
+        let accepted = d.get_temp::<AcceptedColdClear>(accepted_key);
+        if accepted.as_ref().is_some_and(|p| stamp != p.0.stamp
+            && (!discard || stamp.0.saturating_sub(p.0.stamp.0) > 1))
+        {
+            d.remove::<AcceptedColdClear>(accepted_key);
+        }
+        d.remove::<ColdClearCandidate>(candidate_key);
+        accepted
+    });
     if returning {
         // Neither the Back edge nor an overlapping contact belongs to the
         // returned grid, even if a new card already occupies the old rect.
@@ -5444,7 +5546,25 @@ fn draw_capsule_grid(
             (top, None)
         } else {
             let mut activation = LibraryCardActivation::begin(bp, ui, input, model, "empty-capsules", false);
+            let controller_clear = bp.focus.controller_press_on(clear)
+                && !activation.pointer_busy && quiet_grid_refill(bp, ui, input);
             let result = draw_empty_state(bp, ui, left, top, width, clip.intersect(input.view), model, s, &mut activation);
+            // Only the real retained Clear action from the current controller
+            // can become a candidate. Its old filters and sort are bound before
+            // screens changes them; unaccepted paints retain original behavior.
+            let candidate = cold_scope.and_then(|scope| {
+                if !controller_clear || result.1 != Some(LibraryAction::ClearFilters)
+                    || model.explicit_search_sort.is_some()
+                    || !bp.focus.exists(clear)
+                    || !activation.paint.current.complete.get(&clear).is_some_and(|r|
+                        clip.intersect(input.view).intersect(ui.clip_rect()).contains_rect(*r))
+                { return None; }
+                let EmptyClearSelection::Steam(filters) = activation.paint.current.empty_clear.as_ref()? else { return None };
+                Some(ColdClearCandidate { stamp, scope, tab: model.active_tab, filters: filters.clone(), sort: model.current_sort() })
+            });
+            if let Some(candidate) = candidate {
+                ui.data_mut(|d| d.insert_temp(candidate_key, candidate));
+            }
             // Record only the Clear button the real painter actually registered and fully
             // presented. Its focus may still be assigned by the host at the end of this pass.
             let receipt = cold_scope.and_then(|scope| {
@@ -5584,11 +5704,19 @@ fn draw_capsule_grid(
         }
         prior
     });
-    let from_clear = bp.focus.current == Some(clear) && !bp.focus.by_pointer
-        && quiet_grid_refill(bp, ui, input) && !manual_scroll && resumed.is_none()
+    let clear_owner = bp.focus.current == Some(clear) && !bp.focus.by_pointer
+        && quiet_grid_refill(bp, ui, input) && !manual_scroll && resumed.is_none();
+    let applied_clear = clear_owner && accepted_clear.is_some_and(|p| {
+        let p = p.0;
+        cold_clear_adjacent(p.stamp, stamp) && Some(p.scope) == cold_context
+            && p.tab == model.active_tab && model.explicit_search_sort.is_none()
+            && p.sort == model.current_sort() && model.active_filter_count == 0
+            && FilterDraft::from_model(model) == FilterDraft::default()
+    });
+    let from_clear = applied_clear || (clear_owner
         && prior_clear.is_some_and(|p| frame.checked_sub(1) == Some(p.frame)
             && Some(p.scope) == cold_scope && p.tab == model.active_tab
-            && p.filters == FilterDraft::from_model(model));
+            && p.filters == FilterDraft::from_model(model)));
     let mut replaced = resumed.is_some() || reflow_source.is_some() || from_clear;
     if let Some((id, _)) = resumed {
         bp.focus.take_press();
@@ -5684,6 +5812,7 @@ fn draw_capsule_grid(
         let allowed = activation.allow_capsule(bp, ui, item, hit_rect, paint_clip, &hit);
         if from_clear && first_presented.is_none() && activation.paint.current.complete.contains_key(&key)
             && bp.focus.exists(item.focus_id)
+            && (!applied_clear || paint_clip.contains_rect(hit_rect))
         {
             first_presented = Some(item.focus_id);
         }
@@ -10406,6 +10535,28 @@ mod tests {
             None, false, false, vec![]).0, None);
         assert_eq!(cold_library_frame(ctx, &mut bp, screen, scale, &full, &state,
             None, true, false, vec![]).0, Some(LibraryAction::OpenGame(full.games[0].app_id)));
+    }
+
+    #[test]
+    fn w53_cold_clear_applied_receipt_requires_exact_transition_and_adjacent_paint() {
+        // The actual generic predicates used by the production acceptance are
+        // independent of egui. Neither an unchanged/partial draft nor a
+        // sort-only change can certify the clear projection.
+        let old = (true, true);
+        let cleared = (false, false);
+        assert!(cold_clear_projection_matches(&old, &old, &cleared, &cleared, 3, 3, 2, 0));
+        assert!(!cold_clear_projection_matches(&old, &(true, false), &cleared, &cleared, 3, 3, 2, 0));
+        assert!(!cold_clear_projection_matches(&old, &old, &(true, false), &cleared, 3, 3, 2, 0));
+        assert!(!cold_clear_projection_matches(&old, &old, &cleared, &cleared, 3, 4, 2, 0));
+        assert!(!cold_clear_projection_matches(&old, &old, &cleared, &cleared, 3, 3, 0, 0));
+        assert!(!cold_clear_projection_matches(&old, &old, &cleared, &cleared, 3, 3, 2, 1));
+        assert!(!cold_clear_projection_matches(&cleared, &cleared, &cleared, &cleared, 3, 3, 2, 0));
+        assert!(!cold_clear_adjacent((8, 20), (8, 20)));
+        assert!(!cold_clear_adjacent((8, 20), (8, 19)));
+        assert!(cold_clear_adjacent((8, 20), (8, 21)));
+        assert!(cold_clear_adjacent((8, 20), (9, 21)));
+        assert!(!cold_clear_adjacent((8, 20), (10, 22)));
+        assert!(!cold_clear_adjacent((8, 20), (7, 19)));
     }
 
     #[test]
