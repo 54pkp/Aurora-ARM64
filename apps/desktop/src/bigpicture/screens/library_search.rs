@@ -101,31 +101,34 @@ impl LibrarySortMode {
         self, a: &LibrarySortKey<'_>, b: &LibrarySortKey<'_>,
         names: Option<&std::collections::BTreeMap<model::AppId, String>>,
     ) -> Ordering {
-        if self != Self::Title || names.is_none() {
-            return self.cmp_entries(a, b);
-        }
-        let names = names.unwrap();
-        // Borrow the preference only for ordering. Never change the visible
-        // title or inject the private text into search aliases.
-        fn name<'a>(display: &'a str, id: model::AppId,
-            names: &'a std::collections::BTreeMap<model::AppId, String>) -> &'a str {
-            names.get(&id).map(String::as_str)
-                .filter(|value| !value.trim().is_empty()).unwrap_or(display)
-        }
-        let a_name = name(a.title, a.app_id, names);
-        let b_name = name(b.title, b.app_id, names);
-        crate::bigpicture::search_rank::cmp_normalized(a_name, b_name)
-            .then_with(|| a_name.cmp(b_name))
-            .then_with(|| a.app_id.cmp(&b.app_id))
+        self.cmp_entries_with_sort_name_ties(a, b, names.filter(|_| self == Self::Title))
     }
 
     /// Deterministically compare two library entries under this sort mode.
     pub(crate) fn cmp_entries(self, a: &LibrarySortKey<'_>, b: &LibrarySortKey<'_>) -> Ordering {
+        self.cmp_entries_with_sort_name_ties(a, b, None)
+    }
+
+    /// The ordinary Steam grid may use owner-local names for metric ties.
+    /// Borrow them only after an equal primary comparison, never for search
+    /// aliases or visible captions.
+    pub(crate) fn cmp_entries_with_sort_name_ties(
+        self, a: &LibrarySortKey<'_>, b: &LibrarySortKey<'_>,
+        names: Option<&std::collections::BTreeMap<model::AppId, String>>,
+    ) -> Ordering {
         use crate::bigpicture::search_rank::cmp_normalized;
 
+        fn name<'a>(display: &'a str, id: model::AppId,
+            names: Option<&'a std::collections::BTreeMap<model::AppId, String>>,
+        ) -> &'a str {
+            names.and_then(|names| names.get(&id)).map(String::as_str)
+                .filter(|value| !value.trim().is_empty()).unwrap_or(display)
+        }
         let tiebreak = || {
-            cmp_normalized(a.title, b.title)
-                .then_with(|| a.title.cmp(b.title))
+            let a_name = name(a.title, a.app_id, names);
+            let b_name = name(b.title, b.app_id, names);
+            cmp_normalized(a_name, b_name)
+                .then_with(|| a_name.cmp(b_name))
                 .then_with(|| a.app_id.cmp(&b.app_id))
         };
 

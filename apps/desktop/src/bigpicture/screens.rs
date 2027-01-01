@@ -9466,6 +9466,61 @@ fn library_sort_name_stamp(
     Some((owner, login, revision(owner)))
 }
 
+// Use the same owner and mode gates for sorting and the cache stamp.
+fn steam_library_sort_names_enabled(
+    prefs: &crate::app::Prefs,
+    tab: super::steam_ui::library::LibraryTab,
+    collection: Option<&super::steam_ui::library::CollectionKey>,
+    owner: Option<model::SteamId>,
+    mode: library_search::LibrarySortMode,
+    explicit: Option<library_search::LibrarySortMode>,
+    query: &str,
+) -> bool {
+    mode.uses_sort_names(explicit, query)
+        || (query.trim().is_empty()
+            && owner.is_some_and(|owner| steam_library_allows_metric_sort_names(prefs, tab, collection, owner, mode)))
+}
+
+fn steam_library_allows_metric_sort_names(
+    prefs: &crate::app::Prefs,
+    tab: super::steam_ui::library::LibraryTab,
+    collection: Option<&super::steam_ui::library::CollectionKey>,
+    owner: model::SteamId,
+    mode: library_search::LibrarySortMode,
+) -> bool {
+    use super::steam_ui::library::LibraryTab;
+    if tab == LibraryTab::NonSteam || (tab == LibraryTab::Collections && collection.is_none()) {
+        return false;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if matches!(collection, Some(super::steam_ui::library::CollectionKey::LocalGroup { owner: current, .. }) if *current == owner) {
+        return false;
+    }
+    if mode != library_search::LibrarySortMode::Recent {
+        return true;
+    }
+    // On older snapshots Recent may be the fallback rather than a choice.
+    // Honor an explicit view or legacy Recent without enabling metric names
+    // for this implicit fallback.
+    let view = library_sort_prefs::steam_view_key(tab, collection, owner);
+    view.as_deref().and_then(|key| prefs.bp_library_view_sort(owner, key))
+        .or_else(|| prefs.bp_library_sort_readback(owner).and_then(|saved| saved.steam))
+        == Some(1)
+}
+
+fn hash_steam_library_sort_names(
+    h: &mut impl std::hash::Hasher,
+    use_names: bool,
+    owner: Option<model::SteamId>,
+    login: u64,
+    revision: impl FnOnce(model::SteamId) -> u64,
+) {
+    use std::hash::Hash;
+    if use_names {
+        library_sort_name_stamp(owner, login, revision).hash(h);
+    }
+}
+
 fn order_steam_library_rows(
     rows: &mut Vec<LibrarySortRow>,
     query: &str,
@@ -9477,8 +9532,10 @@ fn order_steam_library_rows(
     // The projection orders every matched card once. For relevance, keep the
     // field sort as fallback when a query has no ranked match for a row.
     let effective = super::steam_ui::library::effective_sort(explicit.unwrap_or(mode));
-    let sort_names = if mode.uses_sort_names(explicit, query) { sort_names } else { None };
-    rows.sort_by(|a, b| effective.cmp_entries_with_sort_names(&a.sort_key(), &b.sort_key(), sort_names));
+    // An active query keeps its existing tie ordering, except for an
+    // explicit Title sort. Sort As is never a relevance input.
+    let sort_names = sort_names.filter(|_| query.trim().is_empty() || mode.uses_sort_names(explicit, query));
+    rows.sort_by(|a, b| effective.cmp_entries_with_sort_name_ties(&a.sort_key(), &b.sort_key(), sort_names));
     if explicit.is_none() {
         super::search_rank::rank_filtered_entries_with_aliases(
             query,
@@ -9690,6 +9747,68 @@ mod w22_library_search_sort {
         assert_eq!(library_sort_name_owner(&state, false, false), Some(82));
         state.apply(&client::Event::LoggedOut { reason: "fixture".into() });
         assert_eq!(library_sort_name_owner(&state, false, false), None);
+    }
+
+    #[test]
+    fn m42w_metric_ties_use_current_owner_names_and_invalidate_the_steam_cache() {
+        use super::super::steam_ui::library::LibraryTab;
+
+        let mut state = client::State::default();
+        let mut prefs = crate::app::Prefs::default();
+        let sign_in = |state: &mut client::State, steam_id| {
+            state.apply(&client::Event::LoggedIn { steam_id, account: "fixture".into() });
+        };
+        let inspect = |prefs: &crate::app::Prefs, state: &client::State, alpha, query, explicit, mode| {
+            let owner = library_sort_name_owner(state, false, false);
+            let enabled = steam_library_sort_names_enabled(prefs, LibraryTab::AllGames, None, owner, mode, explicit, query);
+            let mut key = DefaultHasher::new();
+            hash_steam_library_sort_names(&mut key, enabled, owner, state.launch_epoch,
+                |owner| prefs.bp_library_sort_revision(owner));
+            let names = owner.filter(|_| enabled).and_then(|owner| prefs.bp_library_sort_names(owner));
+            let mut rows = vec![
+                row(1, "Alpha".into(), true, 5, None, None),
+                row(2, "Beta".into(), true, 5, None, None),
+            ];
+            rows[0].playtime_mins = alpha;
+            rows[1].playtime_mins = 60;
+            let ids = [rows[0].item.focus_id, rows[1].item.focus_id];
+            order_steam_library_rows(&mut rows, query, mode, explicit, None, names);
+            for r in &rows {
+                let i = (r.item.app_id - 1) as usize;
+                assert_eq!(r.item.title, ["Alpha", "Beta"][i]);
+                assert_eq!(r.item.focus_id, ids[i]);
+            }
+            ([rows[0].item.app_id, rows[1].item.app_id], key.finish())
+        };
+
+        sign_in(&mut state, 81);
+        let before = inspect(&prefs, &state, 60, "", None, Sort::Playtime);
+        let search = inspect(&prefs, &state, 60, "a", None, Sort::Playtime);
+        let explicit_search = inspect(&prefs, &state, 60, "a", Some(Sort::Playtime), Sort::Playtime);
+        let implicit_recent = inspect(&prefs, &state, 60, "", None, Sort::Recent);
+        assert_eq!(before.0, [1, 2]);
+        assert!(prefs.set_bp_library_sort_as(81, 1, "Zulu"));
+        let changed = inspect(&prefs, &state, 60, "", None, Sort::Playtime);
+        assert_eq!(changed.0, [2, 1]);
+        assert_ne!(changed.1, before.1);
+        assert_eq!(inspect(&prefs, &state, 61, "", None, Sort::Playtime).0, [1, 2]);
+        assert_eq!(inspect(&prefs, &state, 60, "a", None, Sort::Playtime), search);
+        assert_eq!(inspect(&prefs, &state, 60, "a", Some(Sort::Playtime), Sort::Playtime), explicit_search);
+        assert_eq!(inspect(&prefs, &state, 60, "", None, Sort::Recent), implicit_recent);
+        assert!(prefs.set_bp_library_sort_readback(81,
+            crate::app::LibrarySortReadback { steam: Some(1), ..Default::default() }));
+        assert_eq!(inspect(&prefs, &state, 60, "", None, Sort::Recent).0, [2, 1]);
+
+        sign_in(&mut state, 82);
+        let other = inspect(&prefs, &state, 60, "", None, Sort::Playtime);
+        assert_eq!(other.0, [1, 2]);
+        assert_ne!(other.1, changed.1);
+        assert!(prefs.set_bp_library_sort_as(81, 1, ""));
+        assert_eq!(inspect(&prefs, &state, 60, "", None, Sort::Playtime), other);
+        sign_in(&mut state, 81);
+        let cleared = inspect(&prefs, &state, 60, "", None, Sort::Playtime);
+        assert_eq!(cleared.0, before.0);
+        assert_ne!(cleared.1, changed.1);
     }
 
     #[test]
@@ -10738,10 +10857,13 @@ fn steam_library_fingerprint(bp: &BigPicture, ui: &Ui, f: &Frame, inputs: &Steam
     hash_library_search_sort(inputs.explicit_search_sort, f.app.state.launch_epoch, &mut h);
     // The owning Prefs supplies one monotonic owner-local revision. No map or
     // string traversal/cloning on the repaint cache-hit path.
-    if inputs.steam_filter.sort_mode.uses_sort_names(inputs.explicit_search_sort, &bp.library_query) {
-        library_sort_name_stamp(library_sort_name_owner(&f.app.state, f.app.demo, f.app.exiting),
-            f.app.state.launch_epoch, |owner| f.app.prefs.bp_library_sort_revision(owner)).hash(&mut h);
-    }
+    let sort_owner = library_sort_name_owner(&f.app.state, f.app.demo, f.app.exiting);
+    let use_sort_names = steam_library_sort_names_enabled(
+        &f.app.prefs, bp.steam_library_tab, bp.steam_library_collection.as_ref().map(|(key, _)| key),
+        sort_owner, inputs.steam_filter.sort_mode, inputs.explicit_search_sort, &bp.library_query,
+    );
+    hash_steam_library_sort_names(&mut h, use_sort_names, sort_owner, f.app.state.launch_epoch,
+        |owner| f.app.prefs.bp_library_sort_revision(owner));
     (&inputs.ready_apps,inputs.shortcut_view,inputs.shortcut_revision).hash(&mut h);
     let sources = &inputs.sources;
     // Key on shareable snapshot generations rather than deep-hashing sets,
@@ -11823,9 +11945,13 @@ fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &
     }
     let sort_mode = super::steam_ui::library::effective_sort(steam_filter.sort_mode);
     let raw_query: &str = if query.is_empty() { "" } else { &bp.library_query };
-    let sort_names = if sort_mode.uses_sort_names(explicit_search_sort, raw_query) {
-        library_sort_name_owner(&f.app.state, f.app.demo, f.app.exiting)
-            .and_then(|owner| f.app.prefs.bp_library_sort_names(owner))
+    let sort_owner = library_sort_name_owner(&f.app.state, f.app.demo, f.app.exiting);
+    let use_sort_names = steam_library_sort_names_enabled(
+        &f.app.prefs, active_tab, drilled.as_ref().map(|(key, _)| key),
+        sort_owner, sort_mode, explicit_search_sort, raw_query,
+    );
+    let sort_names = if use_sort_names {
+        sort_owner.and_then(|owner| f.app.prefs.bp_library_sort_names(owner))
     } else { None };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mixed_drill = matches!(drilled.as_ref(), Some((CollectionKey::LocalGroup { owner: current, .. }, _)) if *current == owner);
