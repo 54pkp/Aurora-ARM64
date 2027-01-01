@@ -5310,6 +5310,96 @@ mod tests {
         out
     }
 
+    // The contrast pass follows the very same paths as the status ink. Count
+    // logical marks, but require exactly one wider back edge for each one.
+    fn assert_wifi_cell(shapes: &[&egui::Shape], cell: Rect, wifi: HeaderWifi) {
+        use egui::{epaint::ColorMode, Shape};
+        let mut wedges = Vec::new();
+        let mut outlines = Vec::new();
+        let mut arcs = Vec::new();
+        let mut edges = Vec::new();
+        let mut lines = Vec::new();
+        let mut rings = Vec::new();
+        for &shape in shapes {
+            // Select by geometry, just like the frozen arc/mesh assertions.
+            // A too-wide stroke must fail, not silently fall outside the count.
+            let bounds = shape.visual_bounding_rect();
+            let owned = match shape {
+                Shape::Mesh(m) => !m.vertices.is_empty() && m.vertices.iter().all(|v| cell.contains(v.pos)),
+                Shape::Path(p) => !p.points.is_empty() && p.points.iter().all(|&pt| cell.contains(pt)),
+                Shape::LineSegment { points, .. } => points.iter().all(|&pt| cell.contains(pt)),
+                Shape::Circle(c) => cell.contains(c.center),
+                Shape::Rect(r) => cell.contains_rect(r.rect),
+                _ => bounds.is_positive() && cell.contains_rect(bounds),
+            };
+            if !owned { continue; }
+            assert!(bounds.is_positive() && cell.contains_rect(bounds), "Wi-Fi ink escapes its cell");
+            match shape {
+                Shape::Mesh(m) => wedges.push(m),
+                Shape::Path(p) if p.closed => outlines.push(p),
+                Shape::Path(p) if p.stroke.color == ColorMode::Solid(WIFI_EDGE_INK) => edges.push(p),
+                Shape::Path(p) => arcs.push(p),
+                Shape::LineSegment { points, stroke } => lines.push((points, stroke)),
+                Shape::Circle(c) => rings.push(c),
+                unexpected => panic!("unexpected Wi-Fi cell ink: {unexpected:?}"),
+            }
+        }
+        let level = wifi.strength().unwrap_or(0);
+        let ink = |n| if level >= n { SpPalette::HIGH_EMPHASIS } else { WIFI_UNLIT_INK };
+        assert_eq!((wedges.len(), outlines.len(), arcs.len(), edges.len()), (1, 1, 3, 3));
+        let (wedge, outline) = (wedges[0], outlines[0]);
+        assert_eq!(wedge.vertices.len(), 10);
+        assert_eq!(wedge.indices.len(), 8 * 3);
+        assert!(wedge.vertices.iter().all(|v| v.color == ink(1)));
+        assert!(outline.points.iter().copied().eq(wedge.vertices.iter().map(|v| v.pos)));
+        assert_eq!(outline.fill, Color32::TRANSPARENT);
+        assert!(outline.stroke.width > 0.0);
+        assert_eq!(outline.stroke.color, ColorMode::Solid(WIFI_EDGE_INK));
+
+        let corner = wedge.vertices[0].pos;
+        let mut last_radius = corner.distance(wedge.vertices[1].pos);
+        for (i, arc) in arcs.iter().enumerate() {
+            assert_eq!(arc.points.len(), 9);
+            assert_eq!(arc.fill, Color32::TRANSPARENT);
+            assert_eq!(arc.stroke.color, ColorMode::Solid(ink(i as u8 + 2)));
+            let radius = corner.distance(arc.points[0]);
+            assert!(radius > last_radius, "distinct concentric signal levels");
+            assert!(arc.points.iter().all(|p| (corner.distance(*p) - radius).abs() < 0.01));
+            last_radius = radius;
+            assert!(arc.stroke.width > 0.0);
+            assert_eq!(edges.iter().filter(|e| e.points == arc.points
+                && e.fill == Color32::TRANSPARENT && e.stroke.width > arc.stroke.width).count(), 1);
+        }
+
+        let checked = wifi == HeaderWifi::Connected(None);
+        let slash = wifi == HeaderWifi::Disconnected;
+        let ring = wifi == HeaderWifi::Connecting;
+        let segments = if checked { 2 } else if slash { 1 } else { 0 };
+        assert_eq!(lines.len(), 2 * segments);
+        let strokes: Vec<_> = lines.iter().filter(|(_, s)| s.color != WIFI_EDGE_INK).collect();
+        assert_eq!(strokes.len(), segments);
+        for &(points, stroke) in &strokes {
+            assert_ne!(points[0], points[1]);
+            assert!(stroke.width > 0.0);
+            assert_eq!(stroke.color, if checked { SpPalette::HIGH_EMPHASIS } else { SpPalette::DESTRUCTIVE_RED });
+            assert_eq!(lines.iter().filter(|(p, s)| p == points && s.color == WIFI_EDGE_INK
+                && s.width > stroke.width).count(), 1);
+        }
+        if checked {
+            let (a, b) = (strokes[0].0, strokes[1].0);
+            assert_eq!(a[1], b[0]);
+            assert!(a[0].x < a[1].x && a[1].x < b[1].x && a[0].y < a[1].y && b[1].y < b[0].y);
+        }
+        assert_eq!(rings.len(), if ring { 2 } else { 0 });
+        if ring {
+            let (edge, face) = (rings[0], rings[1]);
+            assert_eq!((edge.center, edge.radius), (face.center, face.radius));
+            assert!(face.radius > 0.0 && edge.stroke.width > face.stroke.width && face.stroke.width > 0.0);
+            assert_eq!((edge.fill, face.fill), (Color32::TRANSPARENT, Color32::TRANSPARENT));
+            assert_eq!((edge.stroke.color, face.stroke.color), (WIFI_EDGE_INK, WIFI_UNLIT_INK));
+        }
+    }
+
     fn overlap_area(a: Rect, b: Rect) -> f32 {
         let inter = a.intersect(b);
         if inter.is_positive() {
@@ -6487,18 +6577,14 @@ mod tests {
         let ctx=egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         let rect=Rect::from_min_size(pos2(100.0,10.0),vec2(60.0,48.0));
-        for (wifi, expected_shapes) in [(W::Unknown,4),(W::Connected(None),6),(W::Connecting,5),(W::Disconnected,5)] {
+        for wifi in [W::Unknown, W::Connected(None), W::Connecting, W::Disconnected,
+            W::Connected(Some(1)), W::Connected(Some(2)), W::Connected(Some(3)),
+            W::Connected(Some(4)), W::Connected(None), W::Unknown] {
             let mut out=ctx.run_ui(egui::RawInput::default(),|ui| {
                 paint_header_wifi(ui.painter(),rect,wifi,1.5);
             });
             textures.finish(&mut out);
-            // The actual fan is always a mesh plus three path arcs. The
-            // association marks are distinct, clipped, and add no signal bars.
-            let local: Vec<_> = out.shapes.iter().filter(|shape| {
-                let r=shape.shape.visual_bounding_rect();
-                r.is_positive() && rect.contains_rect(r)
-            }).collect();
-            assert_eq!(local.len(),expected_shapes);
+            assert_wifi_cell(&collect_shapes(&out.shapes), rect, wifi);
         }
     }
 
@@ -8562,11 +8648,7 @@ mod tests {
         );
         let layout = compute_top_bar_layout(screen, scale, false, false, false, true, appearance);
         // 1. Quarter-circle fan Wi-Fi (10-vertex wedge mesh + 3 concentric 9-point arcs), NOT 4 vertical bars.
-        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Mesh(m)
-            if m.vertices.len() == 10 && m.vertices.iter().all(|v| layout.wifi_rect.contains(v.pos)))));
-        assert_eq!(shapes.iter().filter(|s| matches!(s, egui::Shape::Path(path)
-            if !path.closed && path.points.len() == 9
-                && path.points.iter().all(|pt| layout.wifi_rect.contains(*pt)))).count(), 3);
+        assert_wifi_cell(&shapes, layout.wifi_rect, HeaderWifi::Connected(Some(4)));
         // 2. Solid SteamOS bell silhouette (zero hollow Phosphor BELL text fallback).
         assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Path(path)
             if path.closed && path.fill == SpPalette::HIGH_EMPHASIS
@@ -9657,11 +9739,7 @@ mod tests {
             textures.finish(&mut out);
             let shapes = collect_shapes(&out.shapes);
             // 1. Fan Wi-Fi (wedge + 3 arcs), ZERO legacy 4-bar rectangles inside wifi_rect.
-            assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Mesh(m)
-                if m.vertices.len() == 10 && m.vertices.iter().all(|v| layout.wifi_rect.contains(v.pos)))));
-            assert_eq!(shapes.iter().filter(|s| matches!(s, egui::Shape::Path(path)
-                if !path.closed && path.points.len() == 9
-                    && path.points.iter().all(|pt| layout.wifi_rect.contains(*pt)))).count(), 3);
+            assert_wifi_cell(&shapes, layout.wifi_rect, HeaderWifi::Connected(Some(4)));
             assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
                 if layout.wifi_rect.contains_rect(r.rect))));
             // 2. Solid SteamOS bell silhouette, ZERO hollow Phosphor `\u{E0CE}` fallback.
