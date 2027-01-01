@@ -73,6 +73,23 @@ fn startup_options() -> video::Options {
     video::Options { autoplay: true, muted: true, looping: false, ..Default::default() }
 }
 
+// The common player reports admission refusal with a static error string.
+// Only that result is retryable; decoder/asset failures keep their old path.
+enum LocalOpenFailure {
+    Draining,
+    Failed,
+}
+
+impl LocalOpenFailure {
+    fn from_player(message: &str) -> Self {
+        if message == "Local player is still stopping" {
+            Self::Draining
+        } else {
+            Self::Failed
+        }
+    }
+}
+
 enum LocalState {
     None,
     Active {
@@ -228,28 +245,50 @@ impl Movie {
         });
     }
 
+    fn after_local_open_failure(
+        &mut self,
+        error: LocalOpenFailure,
+        supported: bool,
+        request_retry: impl FnOnce(Duration),
+    ) -> Option<Progress> {
+        match error {
+            LocalOpenFailure::Draining => {
+                // The old worker owns the decoder until its join is done.
+                // Keep this cover cold and use the caller's existing deadline;
+                // neither this clip nor its remote fallback failed.
+                self.rejected_local = false;
+                request_retry(Duration::from_millis(100));
+                Some(Progress::Waiting)
+            }
+            LocalOpenFailure::Failed => {
+                self.rejected_local = supported;
+                None
+            }
+        }
+    }
+
     fn open_local_player(
         ctx: &Context,
         clip: &super::owned_cache::VerifiedClip,
-    ) -> Result<(video::Player, video::LocalPlayback, Arc<AtomicBool>), &'static str> {
+    ) -> Result<(video::Player, video::LocalPlayback, Arc<AtomicBool>), LocalOpenFailure> {
         if !clip.format.local_player_supported() {
-            return Err("Local startup movie decoder unavailable");
+            return Err(LocalOpenFailure::Failed);
         }
         let file = clip
             .open_verified_file()
-            .map_err(|_| "Cached startup movie file unavailable")?;
+            .map_err(|_| LocalOpenFailure::Failed)?;
         let allowed = Arc::new(AtomicBool::new(true));
         let check_allowed = Arc::clone(&allowed);
         let check_clip = clip.clone();
         let ticket = next_local_ticket();
         let local_file = video::LocalFile::new(file, clip.len, ticket, move |bytes| {
             check_allowed.load(Ordering::Acquire) && check_clip.verify_bytes_digest(bytes)
-        })?;
+        }).map_err(|_| LocalOpenFailure::Failed)?;
         match video::Player::new_local(ctx, local_file, startup_options()) {
             Ok((player, lease)) => Ok((player, lease, allowed)),
             Err(err) => {
                 allowed.store(false, Ordering::Release);
-                Err(err)
+                Err(LocalOpenFailure::from_player(err))
             }
         }
     }
@@ -288,8 +327,14 @@ impl Movie {
                                 started_play: false,
                             };
                         }
-                        Err(_) => {
-                            self.rejected_local = clip.format.local_player_supported();
+                        Err(error) => {
+                            if let Some(progress) = self.after_local_open_failure(
+                                error,
+                                clip.format.local_player_supported(),
+                                |delay| ctx.request_repaint_after_for(delay, egui::ViewportId::ROOT),
+                            ) {
+                                return progress;
+                            }
                             let Some(url) = remote_fallback.as_deref() else {
                                 return Progress::Failed;
                             };
@@ -471,6 +516,59 @@ mod tests {
         assert!(!clock.stalled(t+limit,None));
         assert!(clock.stalled(t+limit+limit/2,Some(1.0)));
         assert!(clock.stalled(t+limit*2,Some(f64::NAN)));
+    }
+
+    #[test]
+    fn w53_startup_movie_draining_previous_player_does_not_reject_fresh_preview() {
+        let mut fresh = Movie::local_ready();
+        for _ in 0..2 {
+            let mut retry = None;
+            assert!(matches!(
+                fresh.after_local_open_failure(
+                    LocalOpenFailure::from_player("Local player is still stopping"),
+                    true,
+                    |delay| retry = Some(delay),
+                ),
+                Some(Progress::Waiting)
+            ));
+            assert_eq!(retry, Some(Duration::from_millis(100)));
+            assert!(!fresh.rejected_local());
+            assert!(!fresh.probe_started && fresh.probe.is_none());
+            assert!(fresh.texture().is_none());
+            assert!(!fresh.has_presented_frame());
+            assert_eq!(fresh.stall_remaining(Instant::now()), None);
+        }
+
+        // Once admitted, only this Movie's own presented frame can make EOF
+        // a successful completion; a retired attempt never contributes it.
+        let now = Instant::now();
+        assert!(matches!(
+            fresh.sample(video::Status::Paused, true, None, now),
+            Progress::Waiting
+        ));
+        assert!(matches!(
+            fresh.sample(video::Status::Ended, true, None, now),
+            Progress::Failed
+        ));
+        fresh.record_painted_frame(now);
+        assert!(matches!(
+            fresh.sample(video::Status::Ended, true, None, now),
+            Progress::Ended
+        ));
+
+        let mut failed = Movie::synthetic(false);
+        assert!(failed.after_local_open_failure(
+            LocalOpenFailure::from_player("Could not start local playback reader"),
+            true,
+            |_| panic!("real failure must not wait for admission"),
+        ).is_none());
+        assert!(failed.rejected_local());
+        assert!(failed.after_local_open_failure(
+            LocalOpenFailure::Failed,
+            false,
+            |_| panic!("unavailable decoder must not retry admission"),
+        ).is_none());
+        assert!(!failed.rejected_local());
     }
 
     #[test]
