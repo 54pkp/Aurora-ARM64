@@ -470,20 +470,66 @@
     fn beta_guarded_public_row(ui:&mut Ui,focus:&mut Focus,id:Id,rect:Rect,clip:Rect,
         scope:Option<Id>,draw:impl FnOnce(&mut Ui,&mut Focus)->bool)->bool
     {
+        beta_guarded_row(ui, focus, id, rect, clip, scope, false, draw)
+    }
+
+    // A native short tap can begin and end inside one egui input batch.
+    // Require both exact native edges and their primary-pointer projections;
+    // this cannot manufacture an egui click or inherit another finger's end.
+    fn beta_paired_touch(events: &[egui::Event], rect: Rect) -> bool {
+        use egui::{Event, PointerButton, TouchPhase};
+        if events.iter().any(|e| matches!(e, Event::MouseWheel { .. } | Event::Zoom(_) | Event::Rotate(_))
+            || matches!(e, Event::PointerButton { button, .. } if *button != PointerButton::Primary)) {
+            return false;
+        }
+        let mut pointer = events.iter().filter_map(|e| match *e {
+            Event::PointerButton { button: PointerButton::Primary, pressed, pos, .. } => Some((pressed, pos)),
+            _ => None,
+        });
+        let mut touch = events.iter().filter_map(|e| match *e {
+            Event::Touch { phase, pos, .. } if phase != TouchPhase::Move => Some((phase, pos)),
+            _ => None,
+        });
+        let (Some((true, start)), Some((false, end)), None) =
+            (pointer.next(), pointer.next(), pointer.next()) else { return false; };
+        let mut held = false;
+        for event in events {
+            match *event {
+                Event::PointerButton { button: PointerButton::Primary, pressed, .. } => held = pressed,
+                Event::PointerMoved(pos) if held && !rect.contains(pos) => return false,
+                _ => {}
+            }
+        }
+        if (touch.next(), touch.next(), touch.next())
+            != (Some((TouchPhase::Start, start)), Some((TouchPhase::End, end)), None) {
+            return false;
+        }
+        super::super::recording_contact_edges(events, rect, None, true).1
+    }
+
+    fn beta_guarded_row(ui:&mut Ui,focus:&mut Focus,id:Id,rect:Rect,clip:Rect,
+        scope:Option<Id>,allow_paired_touch:bool,draw:impl FnOnce(&mut Ui,&mut Focus)->bool)->bool
+    {
         let prior=(focus.current,focus.by_pointer,focus.moved);
         let scope=scope.filter(|_|ui.is_enabled()&&ui.is_visible()
             &&complete_row_clip(rect,clip)&&complete_row_clip(rect,ui.clip_rect()));
         let armed=scope.is_some();
-        let accepted=guarded_complete_property_row(ui,focus,id,rect,clip,scope,|ui,focus|{
-            if armed {draw(ui,focus)}
-            else {
-                let mut passive=ui.new_child(egui::UiBuilder::new().id_salt(id.with("beta-passive")).max_rect(rect));
-                passive.set_clip_rect(clip.intersect(ui.clip_rect()));
-                passive.disable();
-                let _=draw(&mut passive,focus);
-                false
-            }
-        });
+        let controller_edge = focus.controller_press_on(id) || focus.last_dir.is_some() || focus.moved;
+        let mut gesture = begin_complete_property_row(ui, focus, id, rect, clip, scope);
+        let paired = allow_paired_touch && armed && !controller_edge
+            && gesture.released && gesture.gate.consumed != Some(gesture.frame)
+            && gesture.gate.shown.is_some_and(|shown| shown.ready && !shown.wait_pointer_up)
+            && ui.input(|i| !i.pointer.primary_down()
+                && beta_paired_touch(&i.events, rect));
+        gesture.pointer |= paired;
+        let activated = if armed { draw(ui,focus) } else {
+            let mut passive=ui.new_child(egui::UiBuilder::new().id_salt(id.with("beta-passive")).max_rect(rect));
+            passive.set_clip_rect(clip.intersect(ui.clip_rect()));
+            passive.disable();
+            let _=draw(&mut passive,focus);
+            false
+        };
+        let accepted = gesture.accept(ui, id, activated);
         if !accepted&&focus.current==Some(id)&&ui.ctx().read_response(id)
             .is_some_and(|r|r.clicked_by(egui::PointerButton::Primary))
         {
@@ -886,6 +932,60 @@
         } else {
             manage::version_rows(branches, installed, chosen).into_iter().filter(selectable).collect()
         }
+    }
+
+    #[derive(Clone)]
+    struct BetaBranchFilter {
+        scope: Id,
+        frame: u64,
+        query: String,
+    }
+
+    impl BetaBranchFilter {
+        fn for_frame(scope: Id, frame: u64, old: Option<Self>) -> Self {
+            old.filter(|old| old.scope == scope && frame.checked_sub(old.frame).is_some_and(|gap| gap <= 1))
+                .map_or(Self { scope, frame, query: String::new() }, |old| Self { frame, ..old })
+        }
+    }
+
+    fn beta_branch_filter_matches(name: &str, default_label: &str, query: &str) -> bool {
+        query.is_empty() || name.to_lowercase().contains(query)
+            || (name == "public" && default_label.to_lowercase().contains(query))
+    }
+
+    fn beta_search_field(ui: &Ui, focus: &mut Focus, field: Id, edit: Id, rect: Rect, clip: Rect,
+        query: &mut String, enabled: bool, s: f32) -> bool
+    {
+        let clip = clip.intersect(ui.clip_rect());
+        let fresh = enabled && ui.is_enabled() && ui.is_visible() && ui.ctx().current_pass_index() == 0
+            && !ui.ctx().will_discard()
+            && complete_row_clip(rect, clip);
+        let controller = focus.last_dir.is_none() && !focus.moved && focus.controller_press_on(field);
+        // Do not replace the existing first branch/rail entry default.
+        let entry = focus.take_first_page_entry();
+        focus.passive_page_geometry(ui, std::iter::once((field, rect)));
+        focus.set_first_page_entry(entry);
+        if controller { focus.take_press(); }
+        let owned_text = ui.ctx().memory(|m| m.has_focus(edit));
+        if owned_text && (!fresh || focus.current != Some(field)) {
+            ui.ctx().memory_mut(|m| m.surrender_focus(edit));
+        }
+        let mut child = Ui::new(ui.ctx().clone(), edit.with("ui"), egui::UiBuilder::new()
+            .max_rect(rect).layer_id(ui.layer_id()));
+        child.set_clip_rect(clip.intersect(rect));
+        // An invisible editor cannot own text or leave a latent grey click.
+        if !fresh { child.disable(); }
+        let response = child.add_sized(rect.size(), egui::TextEdit::singleline(query)
+            .id(edit).font(w::font(17.0 * s)).hint_text(t!("Search")).char_limit(128));
+        if fresh && response.clicked() {
+            focus.current = Some(field);
+            focus.by_pointer = false;
+        }
+        if fresh && controller { response.request_focus(); }
+        if focus.current == Some(field) {
+            focus.ring_around_clipped(rect, 4.0 * s, clip);
+        }
+        controller || owned_text || (fresh && (response.changed() || response.has_focus() || response.lost_focus()))
     }
 
     fn beta_compact_branch_label(branch: &model::Branch, lang: i18n::Lang) -> std::borrow::Cow<'_, str> {
@@ -2484,6 +2584,122 @@
         }
     }
 
+    #[cfg(test)]
+    fn w53_m43b_beta_filter_contact_requires_same_visible_branch() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let rail = Id::unique("m43b-beta-rail");
+        let old_row = beta_branch_id(42, "staging");
+        let long = "ÉTAPE-public-branch-".repeat(20);
+        let new_row = beta_branch_id(42, &long);
+        let surface = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 220.0));
+        let rect = Rect::from_min_size(pos2(40.0, 55.0), vec2(260.0, 55.0));
+        let at = rect.center();
+        let clip = Rect::from_min_max(surface.min, pos2(surface.right(), rect.center().y));
+        let down = Event::PointerButton { pos: at, button: PointerButton::Primary,
+            pressed: true, modifiers: Modifiers::NONE };
+        let up = Event::PointerButton { pos: at, button: PointerButton::Primary,
+            pressed: false, modifiers: Modifiers::NONE };
+        let finger = |id, phase| Event::Touch {
+            device_id: TouchDeviceId(1), id: TouchId(id), phase, pos: at, force: None,
+        };
+        let tap = || vec![Event::PointerMoved(at), down.clone(), finger(3, TouchPhase::Start),
+            up.clone(), Event::PointerGone, finger(3, TouchPhase::End)];
+        assert!(beta_paired_touch(&tap(), rect));
+        assert!(!beta_paired_touch(&[up.clone(), finger(3, TouchPhase::End)], rect));
+        assert!(!beta_paired_touch(&[down.clone(), finger(3, TouchPhase::Start),
+            up.clone(), finger(9, TouchPhase::End)], rect));
+        assert!(!beta_paired_touch(&[down.clone(), finger(3, TouchPhase::Start),
+            up.clone(), finger(3, TouchPhase::Cancel)], rect));
+        assert!(beta_branch_filter_matches(&long, "Default", "étape"));
+        assert!(beta_branch_filter_matches("public", "Default", "default"));
+        assert!(!beta_branch_filter_matches("staging", "Default", "étape"));
+        let visit = (Some(4), 1, (2, 3));
+        let before = BetaChoiceRows { visit, ids: vec![old_row, new_row] };
+        let after = BetaChoiceRows { visit, ids: vec![new_row] };
+        assert_eq!(beta_retired_row(Some(&before), &after, &before.ids, [Some(old_row), None, None],
+            None, rail), Some(rail));
+        let swapped = BetaChoiceRows { visit, ids: vec![new_row, old_row] };
+        assert_eq!(beta_retired_row(Some(&before), &swapped, &before.ids, [Some(old_row), None, None],
+            Some(new_row), rail), None);
+
+        let old_proof = Id::unique("staging:build-1");
+        let new_proof = Id::unique("synthetic-long:build-2");
+        // The "search result" changes either the actual row in the same
+        // position, or the same branch's exact metadata/manifest proof.
+        for (label, id, proof, hit, pressed, events, accepts) in [
+            ("same short touch", old_row, Some(old_proof), surface, false, tap(), true),
+            ("refreshed row at old coordinates", new_row, Some(new_proof), surface, false, tap(), false),
+            ("refreshed manifest", old_row, Some(new_proof), surface, false, tap(), false),
+            ("withdrawn/protected", old_row, None, surface, false, tap(), false),
+            ("clipped row", old_row, Some(old_proof), clip, false, tap(), false),
+            ("same fresh controller", old_row, Some(old_proof), surface, true, Vec::new(), true),
+            ("controller on replacement", new_row, Some(new_proof), surface, true, Vec::new(), false),
+            // Existing Focus arbitration gives a real hit priority over a
+            // competing A. Only that still-current row may claim the frame.
+            ("current touch owns competing A", old_row, Some(old_proof), surface, true, tap(), true),
+            ("replacement wins neither input", new_row, Some(new_proof), surface, true, tap(), false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut focus = Focus::default();
+            for (t, (row, proof, clip, dir_press, events, expected)) in [
+                (old_row, Some(old_proof), surface, false, Vec::new(), false),
+                (old_row, Some(old_proof), surface, false, Vec::new(), false),
+                (id, proof, hit, pressed, events, accepts),
+            ].into_iter().enumerate() {
+                let mut action = false;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(surface),
+                    time: Some(t as f64 / 60.0), events, ..Default::default() }, |ui| {
+                    focus.begin(ui, None, dir_press);
+                    focus.current = Some(if dir_press { row } else { rail });
+                    focus.by_pointer = false;
+                    action = beta_guarded_row(ui, &mut focus, row, rect, clip, proof, true,
+                        |ui, focus| focus.item(ui, row, rect, clip, Place::Page).activated);
+                });
+                textures.finish(&mut out);
+                assert_eq!(action, expected, "{label}: frame {t}");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn w53_m43b_beta_filter_text_field_owns_input() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut focus = Focus::default();
+        let scope = Id::unique("m43b-beta-filter-visit");
+        let field = Id::unique("m43b-beta-filter-field");
+        let edit = field.with(scope);
+        let surface = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 240.0));
+        let box_rect = Rect::from_min_size(pos2(35.0, 28.0), vec2(280.0, 48.0));
+        let mut filter = BetaBranchFilter::for_frame(scope, 0, None);
+        for (i, (enabled, pressed, events, blocks)) in [
+            (true, false, vec![], false),
+            (true, true, vec![], true),
+            (true, false, vec![egui::Event::Text("ÉTAPE".into())], true),
+            // Lost focus fences this input batch as well; the subsequent
+            // neutral disabled paint cannot retain the text owner.
+            (false, false, vec![egui::Event::Text("retired".into())], true),
+            (false, false, vec![], false),
+        ].into_iter().enumerate() {
+            let mut observed = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(surface), events,
+                time: Some(i as f64 / 60.0), ..Default::default() }, |ui| {
+                focus.begin(ui, None, pressed);
+                focus.current = Some(field);
+                focus.by_pointer = false;
+                observed = beta_search_field(ui, &mut focus, field, edit, box_rect, surface,
+                    &mut filter.query, enabled, 1.0);
+            });
+            textures.finish(&mut out);
+            assert_eq!(observed, blocks, "search edit ownership at frame {i}");
+        }
+        assert_eq!(filter.query, "ÉTAPE");
+        assert_eq!(BetaBranchFilter::for_frame(scope, 1, Some(filter.clone())).query, "ÉTAPE");
+        assert!(BetaBranchFilter::for_frame(scope, 2, Some(filter.clone())).query.is_empty());
+        assert!(BetaBranchFilter::for_frame(scope.with("different app or login"), 1, Some(filter)).query.is_empty());
+    }
+
     // This source is an included block expression. Test builds exercise the
     // same transaction once when a fixture draws Betas. Only synthetic receipts.
     #[cfg(test)]
@@ -2493,6 +2709,8 @@
             m32h_beta_private_hidden_form_retires();
             m42d_private_beta_background_paint_has_no_code_field();
             m42d_beta_review_notice_does_not_revive_after_reconnect();
+            w53_m43b_beta_filter_contact_requires_same_visible_branch();
+            w53_m43b_beta_filter_text_field_owns_input();
             m32h_beta_private_dpr_edge_retires();
             use client::AppBetaResult as R;
             // This fixture is called by the actual included Betas screen
@@ -3183,8 +3401,60 @@
     }));
     let visibility_ok = property_view_clear(bp, ui, id,
         bp.manage.confirm_uninstall || bp.manage.cleanup_plan.is_some() || bp.manage.dlc_plan.is_some());
+    // Search is local to this exact viewer, app, connection and contiguous
+    // Properties visit. It only filters visibility; the unfiltered catalog
+    // still supplies exact eligibility, installed readback and manifests.
+    let search_key = review_key.with("branch-search");
+    let search_id = search_key.with("focus");
+    let search_scope = readback_current.then(|| Id::unique((state.steam_id, state.launch_epoch, visit, id,
+        beta_connection)));
+    let search_edit = search_id.with(search_scope);
+    let previous_search = ui.ctx().data(|d| d.get_temp::<BetaBranchFilter>(search_key));
+    let mut search = search_scope.map(|scope| BetaBranchFilter::for_frame(scope, frame, previous_search.clone()));
+    if let Some(stale) = previous_search.filter(|old| Some(old.scope) != search_scope
+        || frame.checked_sub(old.frame).is_none_or(|gap| gap > 1)) {
+        ui.ctx().memory_mut(|m| m.surrender_focus(search_id.with(Some(stale.scope))));
+        if [bp.focus.current, pending_focus, bp.preferred].contains(&Some(search_id)) {
+            let rail = GamePropertiesTab::Betas.id();
+            bp.focus.take_press();
+            bp.focus.redirect_direction(rail);
+            bp.preferred = Some(rail);
+            pending_focus = None;
+        }
+    }
+    let mut search_blocks = false;
+    let mut search_changed = false;
+    let mut search_visible = false;
+    if let Some(filter) = search.as_mut().filter(|filter| public_branches.len() > 1 || !filter.query.is_empty()
+        || bp.focus.current == Some(search_id)) {
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h.max(hit_floor)));
+        let before = filter.query.clone();
+        search_blocks = beta_search_field(ui, &mut bp.focus, search_id, search_edit, rect, clip,
+            &mut filter.query, visibility_ok && !editor_open && !private_blocks_mutation
+                && bp.manage.beta_preview.is_none() && !touch_cancel, s);
+        search_changed = before != filter.query;
+        search_visible = true;
+        y = rect.bottom() + card_gap;
+    } else if [bp.focus.current, pending_focus, bp.preferred].contains(&Some(search_id)) {
+        let rail = GamePropertiesTab::Betas.id();
+        bp.focus.take_press();
+        bp.focus.redirect_direction(rail);
+        bp.preferred = Some(rail);
+        pending_focus = None;
+    }
+    if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+        ui.ctx().data_mut(|d| {
+            if let Some(filter) = search.clone() { d.insert_temp(search_key, filter); }
+            else { d.remove::<BetaBranchFilter>(search_key); }
+        });
+    }
+    let query = search.as_ref().map_or(String::new(), |filter| filter.query.trim().to_lowercase());
+    let default_label = t!("None (default version)");
+    let visible_branches = public_branches.iter().copied()
+        .filter(|branch| beta_branch_filter_matches(&branch.name, default_label, &query))
+        .collect::<Vec<_>>();
     let switch_id = installed.as_ref().filter(|_| {
-        readback_current && match proven_installed {
+        readback_current && beta_branch_filter_matches(&chosen, default_label, &query) && match proven_installed {
             Some((current, _)) => chosen != current,
             None => saved_choice.is_some_and(|saved| saved != "public"),
         }
@@ -3247,7 +3517,7 @@
     let selection_scope = presentation_scope.filter(|_|public_switch_allowed);
     let pick_signature = |branch: &model::Branch| selection_scope.and_then(|scope|
         owned.as_ref().and_then(|o| public_beta_pick_signature(o,id,&branch.name,scope,&snap.branch)));
-    let same_branch = public_branches.iter().find(|branch| branch.name == chosen && pick_signature(branch).is_some())
+    let same_branch = visible_branches.iter().find(|branch| branch.name == chosen && pick_signature(branch).is_some())
         .map(|branch| beta_branch_id(id, &branch.name));
     let cancel_id = Id::unique(("bp-manage-beta-cancel", id));
     let focus_return = beta_focus_return(receipt,
@@ -3299,7 +3569,7 @@
             bp.focus.current = Some(focus_return);
         }
     }
-    let no_reuse = touch_cancel || retire_preview || private_beta_input_fenced(ui.ctx())
+    let no_reuse = touch_cancel || retire_preview || search_blocks || search_changed || private_beta_input_fenced(ui.ctx())
         || ui.ctx().data(|d| d.get_temp::<u64>(fence_key)) == Some(frame);
 
     // Remember actual selectable IDs for this exact visit. If a refresh
@@ -3307,7 +3577,7 @@
     // a current selectable row/section rather than a hidden ordinal.
     let branch_rows_key=review_key.with("selectable-rows");
     let known_rows=public_branches.iter().map(|b|beta_branch_id(id,&b.name)).collect::<Vec<_>>();
-    let selectable_rows=BetaChoiceRows {visit:note_scope,ids:public_branches.iter()
+    let selectable_rows=BetaChoiceRows {visit:note_scope,ids:visible_branches.iter()
         .filter(|b|pick_signature(b).is_some()).map(|b|beta_branch_id(id,&b.name)).collect()};
     let old_rows=ui.ctx().data_mut(|d|{
         let old=d.get_temp::<BetaChoiceRows>(branch_rows_key);
@@ -3317,6 +3587,7 @@
     let retired_target=beta_retired_row(old_rows.as_ref(),&selectable_rows,&known_rows,
         [bp.focus.current,pending_focus,bp.preferred],same_branch,GamePropertiesTab::Betas.id());
     if let Some(fallback)=retired_target {
+        let fallback = if search_visible && (search_blocks || search_changed) { search_id } else { fallback };
         bp.focus.take_press();
         bp.focus.redirect_direction(fallback);
         bp.preferred=Some(fallback);
@@ -3325,8 +3596,17 @@
     }
     if touch_cancel||retired_target.is_some(){ui.ctx().data_mut(|d|d.insert_temp(fence_key,frame));}
     let no_reuse=no_reuse||retired_target.is_some();
+    if search_blocks || search_changed {
+        bp.focus.take_press();
+        ui.ctx().data_mut(|d| d.insert_temp(fence_key, frame));
+    }
 
-    if public_branches.is_empty() {
+    if visible_branches.is_empty() && !query.is_empty() {
+        let painter = ui.painter().with_clip_rect(clip);
+        let empty = beta_readonly_details(&painter, pos2(left, y), width, s, hit_floor,
+            t!("Versions & betas"), t!("No results"));
+        y = empty.bottom() + card_gap;
+    } else if public_branches.is_empty() {
         let default_known=chosen=="public" && (installed.is_some() && installed_branch=="public"
             && bp.manage.installed_build.0!=0 || owned.as_ref().is_some_and(|o|public_beta_manifest(o,id,"public").is_ok()));
         let empty_caption=if default_known {t!("None (default version)")}else{t!("Unavailable")};
@@ -3352,12 +3632,12 @@
         && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
         && !(f.lb || f.rb || f.lt || f.rt)
         && live_owner.is_some())
-        .then(|| Id::new(("beta-branch-input", viewport_id, id, note_scope, &snap.branch)));
+        .then(|| Id::new(("beta-branch-input", viewport_id, id, note_scope, &snap.branch, &query)));
     let mut branch_failure = beta_current_choice_failure(ui.ctx(), branch_failure_key, now, |name| {
         if reviewing || retire_preview || touch_cancel { None } else { failed_selection(name) }
     });
     let mut failed_row = None;
-    for (index, &branch) in public_branches.iter().enumerate() {
+    for (index, &branch) in visible_branches.iter().enumerate() {
         let lang = i18n::language();
         let label = beta_compact_branch_label(branch, lang);
         let selected = chosen == branch.name;
@@ -3441,7 +3721,7 @@
             beta_branch_placement_scope(note_scope, id, signature.filter(|_| enabled)),
             scroll_pos,scrolling,permit.is_some());
         beta_reveal_clipped_press(ui,&mut bp.focus,branch_id,target,clip,permit.is_some());
-        let activated=beta_guarded_public_row(ui,&mut bp.focus,branch_id,target,clip,permit,draw);
+        let activated=beta_guarded_row(ui,&mut bp.focus,branch_id,target,clip,permit,!scrolling,draw);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = activated;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
