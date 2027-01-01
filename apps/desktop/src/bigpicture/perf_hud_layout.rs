@@ -1435,6 +1435,15 @@ fn aperture_readings(ctx: &egui::Context, layout: &PerfHudLayout) -> (usize, usi
     })
 }
 
+fn hud_anchor_point(panel: Rect, corner: HudCorner) -> Pos2 {
+    match corner {
+        HudCorner::TopLeft => panel.left_top(),
+        HudCorner::TopRight => panel.right_top(),
+        HudCorner::BottomLeft => panel.left_bottom(),
+        HudCorner::BottomRight => panel.right_bottom(),
+    }
+}
+
 fn reflow_hud_in_free_aperture(
     ctx: &egui::Context,
     viewport: Rect,
@@ -1448,6 +1457,15 @@ fn reflow_hud_in_free_aperture(
     let safe = hud_safe_viewport(viewport, margin);
     let blocked = hud_exclusions(viewport, normal.scale, menu);
     let mut best: Option<((usize, usize, bool), f32, PerfHudLayout)> = None;
+    // Reflow can resize the card. Comparing min points rewards a narrower
+    // card that moved away from the configured right/bottom edge. Preserve
+    // reading quality first, then compare the edges we actually anchor to.
+    let anchor = if normal.level == PerfOverlayLevel::HorizontalBar {
+        HudCorner::TopLeft
+    } else {
+        corner
+    };
+    let desired = hud_anchor_point(normal.panel_rect, anchor);
     for aperture in hud_free_apertures(safe, blocked) {
         // The layout helpers already apply the HUD inset. Restore that
         // breathing space to their measuring viewport without changing scale.
@@ -1466,7 +1484,7 @@ fn reflow_hud_in_free_aperture(
         let (core, total) = aperture_readings(ctx, &candidate);
         if core == 0 { continue; }
         let quality = (core, total, candidate.sparkline_rect.is_some());
-        let distance = (candidate.panel_rect.min - normal.panel_rect.min).length_sq();
+        let distance = (hud_anchor_point(candidate.panel_rect, anchor) - desired).length_sq();
         if best.as_ref().is_none_or(|(score, old, _)| quality > *score || (quality == *score && distance < *old)) {
             best = Some((quality, distance, candidate));
         }
@@ -5230,6 +5248,65 @@ mod tests {
                 if level == PerfOverlayLevel::FullVertical {
                     assert!(texts.contains(&("18446744073709551615", false)));
                     assert!(texts.iter().any(|(text, elided)| text.starts_with("Unusually long") && *elided));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m43f_floating_hud_reflow_retains_right_edge_on_equal_readings() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(7.375, 13.625), vec2(222.0, 390.0));
+        let hud_bg = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        for (ppp, factor) in [(1.42, 1.0), (1.5, 1.5)] {
+            for corner in [HudCorner::TopRight, HudCorner::BottomRight] {
+                let mut unblocked = None;
+                for (fps, blocked) in [(Some(120.0), false), (Some(120.0), true),
+                    (None, true), (Some(120.0), false)]
+                {
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                    let mut painted = None;
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let viewport = ui.ctx().content_rect();
+                        let menu = blocked.then(|| Rect::from_min_max(
+                            pos2(viewport.left() + 111.0, viewport.top()),
+                            pos2(viewport.left() + 123.0, viewport.bottom()),
+                        ));
+                        super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), factor);
+                        painted = paint_perf_hud_with_observation_and_menu(
+                            ui.ctx(), PerfOverlayLevel::FpsOnly, &PerfHudSnapshot {
+                                native_fps: fps, direct_scanout: Some(true), ..Default::default()
+                            }, corner, HudLocale::En, None, false, [menu, None],
+                        ).map(|layout| (viewport, menu, layout));
+                    });
+                    textures.finish(&mut out);
+
+                    let (viewport, menu, layout) = painted.expect("a complete FPS reading fits");
+                    let panel = layout.panel_rect;
+                    let safe = hud_safe_viewport(viewport, (14.0 * layout.scale).round());
+                    assert!(safe.expand(0.002).contains_rect(panel));
+                    assert!(match corner {
+                        HudCorner::TopRight => (panel.top() - safe.top()).abs() < 0.002,
+                        HudCorner::BottomRight => (panel.bottom() - safe.bottom()).abs() < 0.002,
+                        _ => unreachable!(),
+                    });
+                    if let Some(menu) = menu {
+                        assert!(panel.left() >= menu.right()
+                            && (panel.right() - safe.right()).abs() < 0.002,
+                            "equal readings must keep the right edge: {panel:?} vs {menu:?}");
+                    } else if let Some(previous) = unblocked {
+                        assert_eq!(panel, previous, "removing obstruction restores exact geometry");
+                    } else {
+                        unblocked = Some(panel);
+                    }
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+                        if r.fill == hud_bg && r.rect == panel && s.clip_rect == panel)));
+                    let expected = if fps.is_some() { "120" } else { MISSING_METRIC };
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                        if t.galley.text() == expected && !t.galley.elided
+                            && s.clip_rect.expand(0.5).contains_rect(t.visual_bounding_rect()))));
                 }
             }
         }
