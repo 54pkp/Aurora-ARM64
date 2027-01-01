@@ -4695,7 +4695,26 @@ impl State {
             // revoked it or retire a newer physical lease. Read afresh.
             self.queued.read_audio = true;
         }
-        let stale_audio = obsolete_qam || revoked_hotplug || started_gens.is_some_and(|(ag, _)| ag != self.audio_gen);
+        // Fast and slow workers can complete in either order. A late report
+        // cannot roll back a newer default, levels, or endpoint proof. The
+        // stamp describes the capture attempt, not when the lock was acquired.
+        let superseded_audio = audio_mixer::route_change::superseded_output_observation(
+            self.report.audio_route_sampled_at, report.audio_route_sampled_at,
+        );
+        if superseded_audio && job.audio.is_some() {
+            // A write may already have crossed the backend boundary. Retire
+            // only its matching receipt and read afresh; never replay it.
+            self.queued.read_audio = true;
+            if let Some(Request::QamOutput { ticket, .. }) = &job.audio
+                && let Some(receipt) = &mut self.qam_output_receipt
+                && receipt.key == ticket.key && receipt.outcome == QamOutputOutcome::Pending
+            {
+                receipt.outcome = QamOutputOutcome::Stale;
+                receipt.observed_route = self.qam_route_generation;
+            }
+        }
+        let stale_audio = obsolete_qam || revoked_hotplug || superseded_audio
+            || started_gens.is_some_and(|(ag, _)| ag != self.audio_gen);
         if job.read_audio || job.read_levels || job.audio.is_some() {
             // A new ordinary output observation, including missing identity,
             // can disprove the private sample. Never update the reverse path:
@@ -4790,6 +4809,9 @@ impl State {
                 });
             }
             self.report.audio = actual;
+            if let Some(at) = report.audio_route_sampled_at {
+                self.report.audio_route_sampled_at = Some(at);
+            }
             // This proof belongs to the accepted read only. A newer fast or
             // ordinary observation without serial/port cannot inherit it.
             self.report.settings_output = report.settings_output.take().filter(|proof|
@@ -9576,6 +9598,99 @@ mod w28_qam_master_output_tests {
         assert_eq!(s.cached().controls.qam_output_outcome(&newer), Some(QamOutputOutcome::Pending));
         s.replace_qam_audio_invocation(Some(owner()));
         assert_eq!(s.cached().controls.qam_output_outcome(&newer), None);
+    }
+
+    #[test]
+    fn w53_m43h_route_recovery_does_not_publish_an_older_fast_observation() {
+        use audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+
+        for old in [Some(snapshot(1, 25, false)), None] {
+            let mut s = state();
+            s.audio_prefs_override = Some(AudioUiPrefs::default());
+            s.report.audio = Some(snapshot(2, 45, false));
+            // Close/reopen retains only the new QAM invocation. The fast poll
+            // can still finish after a hotplug has removed and restored its sink.
+            s.replace_qam_audio_invocation(Some(owner()));
+            let now = Instant::now();
+            let fast_at = now - Duration::from_millis(30);
+            s.queued.read_levels = true;
+            assert!(s.next_fast().read_levels);
+            let gone_at = now - Duration::from_millis(20);
+            s.complete_job(Job { read_audio: true, ..Job::default() },
+                Report { audio_route_sampled_at: Some(gone_at), ..Report::default() }, None);
+            assert!(s.report.audio.is_none());
+
+            let fresh_at = now - Duration::from_millis(10);
+            let restored = snapshot(2, 63, true);
+            let proof = SettingsOutputWitness {
+                target: SettingsAudioTarget {
+                    server: SettingsAudioServer { cookie: 1, socket_device: 2, socket_inode: 3 },
+                    kind: SettingsAudioKind::Output, index: 2, serial: 42,
+                    name: "fixture-2".into(),
+                },
+                port: Some("synthetic".into()), managed: restored.current.target.clone(),
+                host_epoch: Controls::settings_output_epoch(), observed_at: fresh_at,
+            };
+            s.queued.read_settings_output = true;
+            s.queued.read_audio = true;
+            let (read, ag, lg) = s.next_slow();
+            assert!(read.read_settings_output);
+            s.complete_slow(Report { audio: Some(restored.clone()),
+                audio_route_sampled_at: Some(fresh_at), settings_output: Some(proof.clone()),
+                ..Report::default() }, ag, lg);
+            let generation = s.settings_output_generation;
+            let lease = s.settings_output_lease.clone().unwrap();
+            s.complete_fast(Report { audio: old, audio_route_sampled_at: Some(fast_at),
+                ..Report::default() });
+            assert_eq!(s.report.audio.as_ref(), Some(&restored));
+            assert_eq!(s.report.settings_output.as_ref(), Some(&proof));
+            assert_eq!(s.settings_output_generation, generation);
+            assert!(lease.live());
+            assert_eq!(s.cached().controls.qam_output_levels(), Some((63, true)));
+            assert!(!s.qam_output_busy());
+
+            // A genuinely newer failed attempt must still withdraw the old
+            // proof. An earlier success delivered afterward cannot revive it.
+            s.queued.read_levels = true;
+            assert!(s.next_fast().read_levels);
+            s.complete_job(Job { read_audio: true, ..Job::default() },
+                Report { audio_route_sampled_at: Some(now), ..Report::default() }, None);
+            assert!(!lease.live());
+            s.complete_fast(Report { audio: Some(restored), audio_route_sampled_at: Some(fresh_at),
+                ..Report::default() });
+            assert!(s.report.audio.is_none() && s.report.settings_output.is_none());
+        }
+    }
+
+    #[test]
+    fn w53_m43h_late_output_write_retires_only_its_receipt_and_retry_is_fresh() {
+        let mut s = state();
+        s.audio_prefs_override = Some(AudioUiPrefs::default());
+        let now = Instant::now();
+        let out = output(1);
+        let request = |state: &mut State, before, to| {
+            state.admit_qam_output(state.qam_route_generation, &out, &out, Some((before, false)),
+                Request::Levels { target: out.target.clone(), volume: Some(to), mute: false }, now)
+                .unwrap()
+        };
+        let old = request(&mut s, 25, 35);
+        s.next_fast();
+        s.complete_job(Job { read_audio: true, ..Job::default() },
+            Report { audio: Some(snapshot(1, 48, false)),
+                audio_route_sampled_at: Some(now - Duration::from_millis(10)), ..Report::default() }, None);
+        s.complete_fast(Report { audio: Some(snapshot(1, 35, false)),
+            audio_route_sampled_at: Some(now - Duration::from_millis(20)), ..Report::default() });
+        assert_eq!(s.cached().controls.qam_output_levels(), Some((48, false)));
+        assert_eq!(s.cached().controls.qam_output_outcome(&old), Some(QamOutputOutcome::Stale));
+        assert!(s.queued.read_audio && s.queued.audio.is_none(), "read again without replaying write");
+
+        let fresh = request(&mut s, 48, 55);
+        s.next_fast();
+        s.complete_fast(Report { audio: Some(snapshot(1, 55, false)),
+            audio_route_sampled_at: Some(now), ..Report::default() });
+        assert_eq!(s.cached().controls.qam_output_outcome(&old), None);
+        assert_eq!(s.cached().controls.qam_output_outcome(&fresh), Some(QamOutputOutcome::Confirmed));
+        assert_eq!(s.cached().controls.qam_output_levels(), Some((55, false)));
     }
 
     #[test]

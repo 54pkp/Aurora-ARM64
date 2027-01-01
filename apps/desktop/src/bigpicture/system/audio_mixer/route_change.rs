@@ -1,9 +1,20 @@
-//! Pure continuity checks for the QAM per-app route publication.
+//! Pure continuity checks for audio output and QAM per-app publications.
 //! A logical focus may return after a hotplug, but a gesture may not.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use super::AppAudioStream;
+
+/// A report finishing later is not necessarily a later observation. Failed
+/// reads also establish a floor once accepted: an older success may not
+/// revive a route that a more recent attempt withdrew.
+pub(in crate::bigpicture) fn superseded_output_observation(
+    published: Option<Instant>,
+    incoming: Option<Instant>,
+) -> bool {
+    published.is_some_and(|seen| incoming.is_none_or(|at| at < seen))
+}
 
 /// Per-track continuity loss report for a Pulse publication transition.
 /// `lost_ids` records each previously proved numeric sink-input ID that
@@ -78,6 +89,20 @@ pub(in crate::bigpicture) fn lost_proven_track(prior: &[AppAudioStream], current
 mod tests {
     use super::*;
     use super::super::{PulseStreamReceipt, PulseTrackOwner};
+
+    #[test]
+    fn w53_m43h_output_observation_order_uses_capture_not_delivery() {
+        use std::time::Duration;
+
+        let first = Instant::now();
+        let restored = first + Duration::from_millis(1);
+        assert!(!superseded_output_observation(None, Some(first)));
+        assert!(!superseded_output_observation(None, None));
+        assert!(superseded_output_observation(Some(restored), Some(first)));
+        assert!(superseded_output_observation(Some(restored), None));
+        assert!(!superseded_output_observation(Some(restored), Some(restored)));
+        assert!(!superseded_output_observation(Some(first), Some(restored)));
+    }
 
     fn track(id: &str, serial: u64, sink: u32, sink_serial: u64) -> AppAudioStream {
         AppAudioStream {
