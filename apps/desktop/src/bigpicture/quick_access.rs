@@ -1687,14 +1687,22 @@ impl QamNoticeLivePaint {
     }
 }
 
-fn qam_notice_paint_stamp(app: &crate::app::SteamApp) -> QamNoticePaintStamp {
+fn qam_notice_paint_stamp(
+    app: &crate::app::SteamApp,
+    #[cfg(test)] ctx: &egui::Context,
+) -> QamNoticePaintStamp {
     let shared = app.shared_flags();
     let requested = shared.lock().unwrap_or_else(|e| e.into_inner()).hide_chat_previews;
+    #[cfg(test)]
+    let privacy = m41n_notice::offline_policy(ctx).map_or_else(|| QamChatPrivacy::current(requested),
+        |policy_locked| QamChatPrivacy { requested, policy_locked });
+    #[cfg(not(test))]
+    let privacy = QamChatPrivacy::current(requested);
     QamNoticePaintStamp {
         owner: app.state.steam_id,
         login_epoch: app.state.launch_epoch,
         refresh: app.state.notification_refresh,
-        hidden: QamChatPrivacy::current(requested).hidden(),
+        hidden: privacy.hidden(),
     }
 }
 
@@ -10398,7 +10406,7 @@ fn show_with_geometry(
     });
     let motion_epoch = bp.page_focus_epoch;
     drawer.tab_motion.observe(motion_scope, active_steam_tab, ui.ctx().cumulative_frame_nr(), now);
-    drawer.tab_motion.retire_notice_paint(qam_notice_paint_stamp(f.app));
+    drawer.tab_motion.retire_notice_paint(qam_notice_paint_stamp(f.app, #[cfg(test)] ui.ctx()));
     // Start after any live banner: the rail, outer glass, banners and the
     // scroll masks keep their calibrated coordinates and aren't replayed.
     let tab_paint = drawer.tab_motion.scope.is_some().then(|| {
@@ -11060,7 +11068,7 @@ fn show_with_geometry(
         // A privacy change can be accepted *after* the earlier outgoing
         // shapes were copied into this frame. Retire just that replay span
         // before submission, as well as the underlying reusable snapshot.
-        let current_notice = qam_notice_paint_stamp(f.app);
+        let current_notice = qam_notice_paint_stamp(f.app, #[cfg(test)] ui.ctx());
         let stale_replay = replayed_notice.is_some_and(|stamp| stamp != current_notice);
         let actual_stamp = actual_notice_paint.map(|live| live.stamp);
         let stale_live_notice = actual_stamp.is_some_and(|stamp| stamp != current_notice);
@@ -20865,6 +20873,11 @@ fn steam_notification_rows(
     discussion: &mut Option<help_discussions::host::NotificationDiscussion>,
     painted_notice: &mut Option<QamNoticeLivePaint>,
 ) -> bool {
+    #[cfg(test)]
+    if let Some(policy_locked) = m41n_notice::offline_policy(rows.ui.ctx()) {
+        return steam_notification_rows_with_policy(rows, bp, f, preferences_open, discussion, painted_notice,
+            |requested| QamChatPrivacy { requested, policy_locked });
+    }
     steam_notification_rows_with_policy(rows, bp, f, preferences_open, discussion, painted_notice, QamChatPrivacy::current)
 }
 
@@ -20981,6 +20994,8 @@ fn steam_notification_rows_with_policy(
     let layer = ui.layer_id();
     let paint_start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
     let (next_y, action) = draw(rows.focus, &model, privacy);
+    #[cfg(test)]
+    m41n_notice::observe(ui, clip, rows.focus, action, false);
     let paint_end = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
     rows.y = next_y;
 
@@ -21013,7 +21028,9 @@ fn steam_notification_rows_with_policy(
                 list.mutate_shape(egui::layers::ShapeIdx(i), |e| e.shape = egui::Shape::Noop);
             }
         });
-        let (end, _) = draw(&mut scratch, model, current);
+        let (end, _redraw_action) = draw(&mut scratch, model, current);
+        #[cfg(test)]
+        m41n_notice::observe(ui, clip, &scratch, _redraw_action, true);
         rows.y = end;
     };
     // A newly received snapshot or a changed login scope may paint immediately,
@@ -21136,6 +21153,358 @@ fn steam_notification_rows_with_policy(
         }
     }
 }
+
+#[cfg(test)]
+pub(in crate::bigpicture) mod m41n_notice {
+    use super::*;
+    use super::super::steam_ui::qam::activity::{self, ActivityAction};
+    use egui::{Event, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    use std::{cell::RefCell, sync::Arc};
+
+    const ORIGINAL: u64 = 41001;
+    const REPLACEMENT: u64 = 41002;
+    const APP: u32 = 97101;
+    const NEXT_APP: u32 = 97102;
+    type Contact = (Id, Rect, u64, Option<(TouchDeviceId, TouchId)>);
+    fn row(id: u64) -> Id { Id::unique(("bp-qa-notification", id, 0_usize)) }
+    fn hide() -> Id { qa_id("hide-chat-previews") }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct NativeHit { rect: Rect, intersect: Rect, live: bool, down: bool }
+    struct Draw {
+        scratch: bool, clip: Rect, current: Option<Id>, focus_rect: Option<Rect>,
+        live_focus: Option<Id>, action: Option<ActivityAction>, held: Option<Contact>,
+        // Exactly the native IDs, not Focus::exists or a helper's media callback.
+        hits: [Option<NativeHit>; 2], frame: u64, responses: Vec<(Id, Rect, bool)>,
+    }
+    struct Capture { ctx: egui::Context, target: Id, locked: bool, draws: Vec<Draw>, responses: Vec<(Id, Rect, bool)> }
+    thread_local! { static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) }; }
+    // This receipt collector is opt-in on one test thread and one Context. Unwind
+    // cannot leave a capture armed for a subsequent case on a reused thread.
+    struct FrameCapture(std::marker::PhantomData<std::rc::Rc<()>>);
+    impl FrameCapture {
+        fn arm(ctx: &egui::Context, target: Id, locked: bool) -> Self {
+            CAPTURE.with_borrow_mut(|c| {
+                assert!(c.is_none(), "a nested frame must not replace its observer");
+                *c = Some(Capture { ctx: ctx.clone(), target, locked, draws: vec![], responses: vec![] });
+            });
+            Self(std::marker::PhantomData)
+        }
+        fn draws(&self) -> Vec<Draw> {
+            CAPTURE.with_borrow_mut(|c| std::mem::take(&mut c.as_mut().unwrap().draws))
+        }
+    }
+    impl Drop for FrameCapture {
+        fn drop(&mut self) { CAPTURE.with_borrow_mut(|c| { c.take(); }); }
+    }
+    pub(super) fn offline_policy(ctx: &egui::Context) -> Option<bool> {
+        CAPTURE.with_borrow(|c| c.as_ref().filter(|c| &c.ctx == ctx).map(|c| c.locked))
+    }
+    pub(in crate::bigpicture) fn row_hit(ctx: &egui::Context, id: Id, rect: Rect, has_response: bool) {
+        CAPTURE.with_borrow_mut(|c| {
+            if let Some(c) = c.as_mut().filter(|c| &c.ctx == ctx) { c.responses.push((id, rect, has_response)); }
+        });
+    }
+    pub(super) fn observe(ui: &Ui, clip: Rect, focus: &Focus, action: Option<ActivityAction>, scratch: bool) {
+        CAPTURE.with_borrow_mut(|capture| {
+            let Some(c) = capture.as_mut().filter(|c| &c.ctx == ui.ctx()) else { return };
+            let hits = [c.target, hide()].map(|id| ui.ctx().read_response(id).map(|r| NativeHit {
+                rect: r.rect, intersect: r.interact_rect,
+                live: r.id == id && r.layer_id == ui.layer_id() && r.enabled() && r.sense.senses_click(),
+                down: r.is_pointer_button_down_on(),
+            }));
+            c.draws.push(Draw { scratch, clip: clip.intersect(ui.clip_rect()), current: focus.current,
+                focus_rect: focus.focused().map(|(r, _)| r), live_focus: focus.reader_visible_focus(ui.ctx()),
+                action, held: activity::existing_notice_press(ui), hits, frame: ui.ctx().cumulative_frame_nr(),
+                responses: std::mem::take(&mut c.responses) });
+        });
+    }
+
+    struct OfflineArt(egui::load::SizedTexture);
+    impl egui::load::TextureLoader for OfflineArt {
+        fn id(&self) -> &str { "m41n-synthetic-only" }
+        fn load(&self, _: &egui::Context, _: &str, _: egui::TextureOptions, _: egui::load::SizeHint)
+            -> egui::load::TextureLoadResult { Ok(egui::load::TexturePoll::Ready { texture: self.0 }) }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+    struct Rig {
+        ctx: egui::Context, textures: crate::test_textures::FrameTextures,
+        app: crate::app::SteamApp, bp: BigPicture, time: f64, screen: Rect,
+        rx: tokio::sync::mpsc::UnboundedReceiver<client::Command>, ticket: Arc<()>,
+        target: u64, locked: bool, scale: f32, _art: egui::TextureHandle,
+    }
+    struct Presented {
+        draws: Vec<Draw>, actions: Vec<Action>, flag: bool, commands: usize,
+        settings: (bool, bool), highlights: Vec<Rect>, public_label: bool,
+    }
+    impl Presented {
+        fn live(&self) -> &Draw {
+            assert_eq!(self.draws.iter().filter(|d| !d.scratch).count(), 1);
+            self.draws.iter().find(|d| !d.scratch).unwrap()
+        }
+        fn quiet(&self, hidden: bool) {
+            assert_eq!(self.flag, hidden);
+            assert!(self.actions.is_empty(), "unexpected host dispatch");
+            assert_eq!(self.commands, 0, "synthetic offline command sink must stay empty");
+        }
+        fn exact_hit(&self, n: usize) -> Rect {
+            let d = self.live();
+            let h = d.hits[n].expect("native egui::Response for the exact current ID");
+            assert!(h.live && h.rect.is_positive() && d.clip.contains_rect(h.rect));
+            assert_eq!(h.rect, h.intersect, "a clipped fragment cannot be the tested target");
+            h.rect
+        }
+        fn token(&self, target: u64, rect: Rect, touch: u64) {
+            let d = self.live();
+            assert_eq!(self.exact_hit(0), rect);
+            assert!(d.hits[0].unwrap().down, "real native response owns this down");
+            assert!(d.responses.contains(&(row(target), rect, true)), "that Response reached the card");
+            assert_eq!(d.held, Some((row(target), rect, d.frame, Some((TouchDeviceId(41), TouchId(touch))))));
+            assert!(self.public_label, "the ordinary row must actually be submitted");
+        }
+        fn opened(&self, id: u64, app: u32) {
+            assert_eq!(self.live().action, Some(ActivityAction::OpenNotification { id, index: 0 }));
+            assert!(matches!(self.actions.as_slice(), [Action::Navigate { page, arg: Some(arg) }]
+                if page == "library" && arg == &app.to_string()), "exactly one current ordinary route");
+            assert_eq!(self.commands, 0);
+            assert!(self.flag);
+        }
+    }
+    fn edge(p: egui::Pos2, n: u64, down: bool) -> Vec<Event> {
+        let touch = Event::Touch { device_id: TouchDeviceId(41), id: TouchId(n),
+            phase: if down { TouchPhase::Start } else { TouchPhase::End }, pos: p, force: None };
+        let button = Event::PointerButton { pos: p, button: PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE, pressed: down };
+        if down { vec![touch, Event::PointerMoved(p), button] } else { vec![touch, button, Event::PointerGone] }
+    }
+    impl Rig {
+        fn new(scale: f32, locked: bool) -> Self {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let art = ctx.load_texture("m41n-offline", egui::ColorImage::filled([2, 2], Color32::BLUE),
+                egui::TextureOptions::NEAREST);
+            ctx.add_texture_loader(Arc::new(OfflineArt(egui::load::SizedTexture::from_handle(&art))));
+            let mut app = qam_painter_test_app(&ctx);
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            app.client = client::Client::from_sender(tx);
+            app.registry = extensions::Registry::default();
+            app.prefs.ui_nav_sounds = false;
+            app.prefs.bigpicture_instant_menus = true;
+            app.state.apply(&client::Event::Link(client::Link::Online));
+            app.state.apply(&client::Event::LoggedIn { steam_id: 7, account: "m41n-fixture".into() });
+            app.state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 2 });
+            app.shared_flags().lock().unwrap().hide_chat_previews = false;
+            let mut bp = BigPicture { active: true, ..Default::default() };
+            bp.surface = super::super::PictureSurface::Drawer;
+            bp.skin.set_skin(super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.settings.set_accessibility_for_test(super::super::system::accessibility::AccessibilityConfig {
+                reduced_motion: true, ..Default::default()
+            });
+            let mut rig = Self { ctx, textures: Default::default(), app, bp, time: 1.0,
+                screen: Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 1280.0)), rx,
+                ticket: Arc::new(()), target: ORIGINAL, locked, scale, _art: art };
+            rig.open();
+            rig.publish(1, ORIGINAL, APP);
+            rig
+        }
+        fn open(&mut self) {
+            let mut drawer = QuickAccess::new(self.time - 0.5, Section::Notifications);
+            // The preferences disclosure is already open; every action under test arrives through input().
+            drawer.notification_preferences_open = true;
+            self.bp.quick_access = Some(drawer);
+        }
+        fn publish(&mut self, refresh: u64, id: u64, app_id: u32) {
+            self.target = id;
+            self.app.state.apply(&client::Event::NotificationSnapshot { owner: 7, login_epoch: 2, refresh,
+                ticket: Arc::downgrade(&self.ticket), data: model::Notifications {
+                    items: vec![
+                        model::Notification { id, kind: 7, time: 1_767_225_600, read: true,
+                            app_id: Some(app_id), text: Some("M41N ordinary".into()), ..Default::default() },
+                        model::Notification { id: 41003, kind: 13, time: 1_767_225_599, read: true,
+                            from: Some(76561197960265730), text: Some("M41N private".into()), ..Default::default() },
+                    ], ..Default::default()
+                } });
+        }
+        fn frame(&mut self, key: Option<Press>, events: Vec<Event>) -> Presented {
+            self.time += 0.04;
+            if let Some(key) = key {
+                self.bp.quick_access.as_mut().expect("independent controller input has a real drawer")
+                    .input(&[(key, false)], self.time);
+            }
+            let capture = FrameCapture::arm(&self.ctx, row(self.target), self.locked);
+            let mut actions = Vec::new();
+            let mut out = self.ctx.run_ui(egui::RawInput { screen_rect: Some(self.screen),
+                time: Some(self.time), events, focused: true, ..Default::default() }, |ui| {
+                self.bp.sync_skin_with_ctx(ui.ctx());
+                let mut frame = Frame { app: &mut self.app, actions: &mut actions, t: Theme::daylight(),
+                    s: self.scale, view: self.screen, pad: 0.0, now: self.time, x: false, y: false,
+                    lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                let _ = show_with_geometry(&mut self.bp, ui, &mut frame, self.screen, None, false);
+            });
+            let (highlights, public_label) = self.textures.with_frame(&mut out, |_, output| {
+                let mut highlights = Vec::new();
+                let mut public = false;
+                for entry in &output.shapes {
+                    match &entry.shape {
+                        egui::Shape::Rect(shape) if shape.fill == SpPalette::GREYNEUTRAL_8
+                            && entry.clip_rect.contains_rect(shape.rect) => highlights.push(shape.rect),
+                        egui::Shape::Text(text) if text.opacity_factor > 0.0
+                            && entry.clip_rect.intersects(entry.shape.visual_bounding_rect())
+                            && text.galley.text().contains("M41N ordinary") => public = true,
+                        _ => {}
+                    }
+                }
+                (highlights, public)
+            });
+            let draws = capture.draws();
+            drop(capture);
+            let mut commands = 0;
+            while self.rx.try_recv().is_ok() { commands += 1; }
+            let shared = self.app.shared_flags();
+            let flags = shared.lock().unwrap();
+            Presented { draws, actions, flag: flags.hide_chat_previews, commands,
+                settings: (flags.do_not_disturb, flags.toast_messages), highlights, public_label }
+        }
+        fn idle(&mut self) -> Presented { self.frame(None, vec![]) }
+        fn warm(&mut self) -> Presented {
+            // Registration, then egui's preceding-pass hit target. No timed retries.
+            self.idle().quiet(false);
+            self.idle().quiet(false);
+            let live = self.idle();
+            live.quiet(false);
+            assert!(live.public_label);
+            for n in 0..2 { live.exact_hit(n); }
+            live
+        }
+        fn hold(&mut self, live: &Presented, touch: u64) -> (Rect, egui::Pos2) {
+            let rect = live.exact_hit(0);
+            let p = rect.center();
+            let down = self.frame(None, edge(p, touch, true));
+            down.quiet(live.flag);
+            down.token(self.target, rect, touch);
+            (rect, p)
+        }
+        fn fresh_hide(&mut self, live: &Presented, touch: u64) -> Presented {
+            let rect = live.exact_hit(1);
+            let p = rect.center();
+            let down = self.frame(None, edge(p, touch, true));
+            down.quiet(false);
+            let d = down.live();
+            assert_eq!(d.held, Some((hide(), rect, d.frame, Some((TouchDeviceId(41), TouchId(touch))))));
+            let accepted = self.frame(None, edge(p, touch, false));
+            accepted.quiet(true);
+            assert_eq!(accepted.settings, live.settings, "only the selected preference can change");
+            assert_eq!(accepted.live().action, Some(ActivityAction::ToggleHideChatPreviews));
+            assert_eq!(accepted.draws.len(), 2, "one live draw, one redacted repaint");
+            let scratch = &accepted.draws[1];
+            assert!(scratch.scratch && scratch.action.is_none() && scratch.held.is_none());
+            assert_eq!(accepted.live().live_focus, Some(hide()));
+            assert_eq!((scratch.current, scratch.focus_rect), (Some(hide()), Some(rect)));
+            assert_eq!(scratch.live_focus, None, "logical scratch highlight has no live focus registration");
+            assert!(accepted.highlights.contains(&rect), "submitted toggle keeps its focused fill");
+            assert!(!scratch.responses.is_empty() && scratch.responses.iter().all(|(_, _, hit)| !hit),
+                "none of the actual scratch row handlers received a Response");
+            assert!(scratch.responses.contains(&(hide(), rect, false)));
+            assert!(scratch.responses.contains(&(row(self.target), accepted.exact_hit(0), false)));
+            assert_eq!(scratch.hits, accepted.live().hits, "original IDs, geometry and layers survive");
+            assert_eq!(accepted.exact_hit(0), live.exact_hit(0));
+            accepted
+        }
+    }
+    pub(super) fn run() {
+        // Each positive sequence owns its own real drawer. Never repair a missing hit by seeding Focus.
+        for (controller, scale) in [(false, 1.0), (true, 1.25)] {
+            let mut r = Rig::new(scale, false);
+            let stable = r.warm();
+            let (_, stale) = r.hold(&stable, 1);
+            // A arrives on a different frame, while this verified native contact is still down.
+            let competing = r.frame(Some(Press::A), vec![]);
+            competing.quiet(false);
+            assert_eq!(competing.live().action, None);
+            let retired = r.frame(None, edge(stale, 1, false));
+            retired.quiet(false);
+            assert_eq!((retired.live().action, retired.live().held), (None, None));
+            let accepted = r.fresh_hide(&retired, 2);
+            if controller {
+                // Native D-pad first traverses the page-entry button, then the current ordinary card.
+                let next = r.frame(Some(Press::Move(Dir::Down)), vec![]);
+                next.quiet(true);
+                assert_eq!(next.live().live_focus, Some(qa_id("notifications-page")));
+                let selected = r.frame(Some(Press::Move(Dir::Down)), vec![]);
+                selected.quiet(true);
+                assert_eq!(selected.live().live_focus, Some(row(ORIGINAL)));
+                assert_eq!(selected.live().focus_rect, Some(selected.exact_hit(0)));
+                r.frame(Some(Press::A), vec![]).opened(ORIGINAL, APP);
+            } else {
+                // No intervening neutral frame to rescue missing hit registration after the repaint.
+                let (_, fresh) = r.hold(&accepted, 3);
+                r.frame(None, edge(fresh, 3, false)).opened(ORIGINAL, APP);
+            }
+            r.idle().quiet(true); // no repeated navigation or background read.
+        }
+        let mut locked = Rig::new(1.0, true);
+        let stable = locked.warm();
+        let rect = stable.exact_hit(1);
+        let held = locked.frame(None, edge(rect.center(), 4, true));
+        held.quiet(false);
+        assert_eq!(held.live().held.map(|p| (p.0, p.1, p.3)),
+            Some((hide(), rect, Some((TouchDeviceId(41), TouchId(4))))));
+        let denied = locked.frame(None, edge(rect.center(), 4, false));
+        denied.quiet(false);
+        assert_eq!(denied.live().action, Some(ActivityAction::ToggleHideChatPreviews),
+            "the real activation reached the host; policy, not an unregistered control, denied it");
+        assert_eq!(denied.settings, stable.settings);
+        assert_eq!(denied.draws.len(), 1);
+        assert_eq!(denied.live().held, None);
+
+        // No receipt survives a new service snapshot, even with identical row geometry and login.
+        for (target, app) in [(ORIGINAL, APP), (REPLACEMENT, NEXT_APP)] {
+            let mut r = Rig::new(1.0, false);
+            let stable = r.warm();
+            let (_, p) = r.hold(&stable, 5);
+            r.publish(2, target, app);
+            assert_eq!((r.app.state.steam_id, r.app.state.launch_epoch, r.app.state.notification_refresh),
+                (7, 2, 2));
+            let replaced = r.frame(Some(Press::A), edge(p, 5, false));
+            replaced.quiet(false);
+            assert_eq!((replaced.live().action, replaced.live().held), (None, None));
+            assert_eq!(replaced.settings, stable.settings);
+            let next = r.idle();
+            next.quiet(false);
+            assert_eq!(next.exact_hit(0), stable.exact_hit(0));
+        }
+        let mut r = Rig::new(1.0, false);
+        let stable = r.warm();
+        let (_, p) = r.hold(&stable, 6);
+        r.frame(Some(Press::B), vec![]).quiet(false);
+        assert!(r.bp.quick_access.as_ref().is_none_or(|d| d.closing.is_some()), "real Back owns close");
+        // Keep the native finger physically held through close and re-entry. A release over an empty
+        // drawer would be a vacuous negative: first prove the replacement row is live at the same point.
+        r.idle().quiet(false);
+        assert!(r.bp.quick_access.is_none(), "instant reduced-motion close has really completed");
+        r.open();
+        let reopened = r.warm();
+        assert_eq!(reopened.exact_hit(0).center(), p);
+        assert_eq!(reopened.live().held, None, "the replacement did not mint a receipt for the old down");
+        let late = r.frame(Some(Press::A), edge(p, 6, false));
+        late.quiet(false);
+        assert_eq!((late.live().action, late.live().held), (None, None));
+    }
+}
+
+#[test]
+fn m41n_native_notice_accepted_repaint_and_independent_next_inputs() {
+    const NAME: &str = "m41n_native_notice_accepted_repaint_and_independent_next_inputs";
+    if !qam_painter_test_child(NAME) { return; }
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+    m41n_notice::run();
+    println!("W53_QAM_PAINTER_OK:{NAME}");
+}
+
 
 #[test]
 fn w53_native_qam_hide_preview_repaints_commit_and_retires_old_contact() {
