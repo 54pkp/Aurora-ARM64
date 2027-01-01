@@ -2067,7 +2067,8 @@ impl Host {
             scale: rows.s,
         };
         let frame = rows.ui.ctx().cumulative_frame_nr();
-        let batch = rows.ui.input(|input| touch::collect(&mut next, &mut wheel, frame, input, surface));
+        let options = rows.ui.ctx().options(|o| o.input_options);
+        let batch = rows.ui.input(|input| touch::collect(&mut next, &mut wheel, frame, input, options, surface));
         // Never enqueue only the beginning of a batch. Keep one slot for
         // cancelling a captured contact if the renderer is falling behind.
         let reserve = usize::from(next.is_some());
@@ -2089,13 +2090,20 @@ impl Host {
         for (kind, [x, y]) in batch.events {
             self.page_best_effort("pointer", json!({"kind":kind,"x":x,"y":y}));
         }
-        if let Some(([x, y], delta)) = batch.wheel
-            && self.actions.as_ref().map_or(0, mpsc::Sender::capacity) > reserve
-        {
-            self.page_best_effort("pointer", json!({"kind":"wheel","x":x,"y":y,"delta":delta}));
-            if self.actions.is_some() {
+        match batch.wheel {
+            Some(([x, y], delta)) => {
+                // Do not carry the remainder of a delta the page did not accept.
+                if self.actions.as_ref().map_or(0, mpsc::Sender::capacity) > reserve
+                    && self.page_best_effort("pointer", json!({"kind":"wheel","x":x,"y":y,"delta":delta}))
+                {
+                    self.wheel = wheel;
+                }
+            }
+            None if self.actions.is_some() => {
+                // A raw trackpad Start can establish the scroll without moving.
                 self.wheel = wheel;
             }
+            None => {}
         }
     }
 
@@ -3878,6 +3886,13 @@ mod tests {
                     Event::PointerMoved(pos),
                     Event::MouseWheel {
                         unit: MouseWheelUnit::Point,
+                        delta: vec2(0., 0.),
+                        phase: TouchPhase::Start,
+                        source: MouseWheelSource::Trackpad,
+                        modifiers: Default::default(),
+                    },
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
                         delta: vec2(0., 14.),
                         phase: TouchPhase::Move,
                         source: MouseWheelSource::Trackpad,
@@ -3887,8 +3902,6 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(raw, |ui| {
-                // Pin the synthetic smooth delta so this tests routing, not egui's timing.
-                ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0., 14.));
                 h.point(
                     &DrawerRows {
                         ui,
