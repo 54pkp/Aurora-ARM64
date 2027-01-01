@@ -260,7 +260,7 @@ impl LibraryCapsuleItem {
     /// this derived makes existing external struct literals source-compatible
     /// and prevents a cached card from carrying a number across account changes.
     pub(crate) fn family_copy_count(&self, state: Option<&client::state::State>) -> usize {
-        if self.soundtrack || self.app_id == 0 { return 0; }
+        if self.app_id == 0 { return 0; }
         state.and_then(|state| client::family::inspect(state, self.app_id).copy_counts())
             .map_or(0, |(_, total)| total)
     }
@@ -16974,7 +16974,7 @@ mod tests {
         });
         assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, Some(2));
         game.soundtrack = true;
-        assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, None);
+        assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, Some(2));
         game.soundtrack = false;
         state.apply(&client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
         assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, None,
@@ -16985,6 +16985,109 @@ mod tests {
         assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, Some(2));
         state.apply(&client::Event::LoggedIn { steam_id: 9, account: "other".into() });
         assert_eq!(game.family_copy_count(Some(&state)), 0);
+    }
+
+    #[test]
+    fn m42w_library_soundtrack_copy_badge_requires_live_album_app_id_in_both_paint_passes() {
+        let parent = sample_games().remove(0);
+        let released = LibraryCapsuleItem {
+            app_id: parent.app_id + 20,
+            soundtrack: true,
+            installed: true,
+            ..parent.clone()
+        };
+        let album_two = released.clone();
+        let album_three = LibraryCapsuleItem { app_id: released.app_id + 1, ..released.clone() };
+        let album_one = LibraryCapsuleItem { app_id: released.app_id + 2, ..released.clone() };
+        let parent_only = LibraryCapsuleItem { app_id: released.app_id + 3, ..released };
+        let mut state = client::state::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::Apps(vec![model::OwnedApp {
+            app_id: parent_only.app_id,
+            kind: "music".into(),
+            parent: Some(parent.app_id),
+            ..Default::default()
+        }]));
+        let shared = |app_id, owners| model::SharedApp { app_id, owners, ..Default::default() };
+        state.apply(&client::Event::Family {
+            steam_id: 7,
+            result: Ok(model::FamilyStatus {
+                role: model::FamilyRole::Adult,
+                family: Some(model::Family {
+                    id: 42,
+                    shared_available: true,
+                    members: [7, 8, 9].into_iter().map(|steam_id| model::FamilyMember {
+                        steam_id, role: model::FamilyRole::Adult, ..Default::default()
+                    }).collect(),
+                    shared: vec![
+                        shared(parent.app_id, vec![7, 8, 9]),
+                        shared(album_two.app_id, vec![8, 9]),
+                        shared(album_three.app_id, vec![7, 8, 9]),
+                        shared(album_one.app_id, vec![8]),
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        });
+        let report = client::Event::FamilyRunningApps {
+            steam_id: 7,
+            family_id: 42,
+            apps: [&parent, &album_two, &album_three, &album_one].into_iter().map(|item|
+                model::FamilyRunningApp { app_id: item.app_id, playing_members: vec![] }
+            ).collect(),
+        };
+        let paint = |item: &LibraryCapsuleItem, state: Option<&client::state::State>, expected: Option<u8>| {
+            let badges = live_card_badges(state, item);
+            assert_eq!(badges.standard.group_count, expected, "AppID {}", item.app_id);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0));
+            let card = Rect::from_min_size(pos2(40.0, 70.0), vec2(180.0, 180.0));
+            let ctx = egui::Context::default();
+            for focused in [false, true] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    gallery_paint::paint_library_card_decorations_with_download(
+                        ui.painter(), card, 1.0,
+                        gallery_paint::RecentCardDecor {
+                            focused, rim: None, badges: badges.standard, date: None, reserve_date_strip: false,
+                        },
+                        None, badges.demo, badges.download, focused,
+                    );
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                let shapes = flatten_clipped_shapes(&out.shapes);
+                let center = card.left_bottom() + vec2(15.75, -15.75);
+                assert_eq!(shapes.iter().filter(|shape| matches!(shape, egui::Shape::Circle(c)
+                    if c.center.distance(center) < 0.1 && (c.radius - 11.75).abs() < 0.1)).count(),
+                    usize::from(expected.is_some()), "square AppID {} focused={focused}", item.app_id);
+                if let Some(count) = expected {
+                    assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+                        if text.galley.text() == count.to_string())));
+                }
+            }
+        };
+        paint(&album_two, None, None);
+        state.apply(&report);
+        paint(&album_two, Some(&state), None);
+        state.apply(&client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+        paint(&album_two, Some(&state), None);
+        state.apply(&report);
+        assert_eq!(live_card_badges(Some(&state), &parent).standard.group_count, Some(3));
+        paint(&parent_only, Some(&state), None);
+        paint(&album_two, Some(&state), Some(2));
+        paint(&album_three, Some(&state), Some(3));
+        paint(&album_one, Some(&state), None);
+        state.apply(&client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+        paint(&album_two, Some(&state), None);
+        state.apply(&report);
+        paint(&album_two, Some(&state), Some(2));
+        state.apply(&client::Event::Link(client::Link::Offline));
+        paint(&album_two, Some(&state), None);
+        state.apply(&client::Event::LoggedIn { steam_id: 9, account: "other".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::InventoryAccess { owner: 9, key: std::sync::Arc::new(()) });
+        state.apply(&report);
+        paint(&album_two, Some(&state), None);
     }
 
     #[test]
