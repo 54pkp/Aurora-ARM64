@@ -1122,12 +1122,13 @@ fn review_source_current(state: &State, id: AppId, dir: &std::path::Path, report
 }
 
 // This is a point-in-time restore measurement, not a transfer, quota, or
-// permission result. Missing or stale review proof does not imply low space.
+// permission result. The limiting volume can hold staged files or rollback
+// copies, so do not attribute it to the drive of the current installation.
 fn low_space_label(report: &model::CloudReport) -> Option<&'static str> {
     (!report.conflicts.is_empty() && report.errors.is_empty() && !report.review_changed
         && report.downloaded == 0 && report.uploaded == 0
         && report.restore_space().is_some_and(model::RestoreSpace::insufficient))
-        .then(|| t!("Not enough free space on this drive."))
+        .then(|| t!("Not enough disk space"))
 }
 
 fn current_low_space(state: &State, id: AppId, turn: u64) -> Option<&'static str> {
@@ -1149,13 +1150,10 @@ fn current_low_space_for_copy(
         return None;
     }
     let label = current_low_space(state, id, turn)?;
-    if let Some(local) = local {
-        let dir = crate::offline_ui::cloud_review_install(state, local, id)?;
-        if !state.cloud.get(&id).is_some_and(|report| review_source_current(state, id, &dir, report)) {
-            return None;
-        }
-    }
-    Some(label)
+    let dir = crate::offline_ui::cloud_review_install(state, local?, id)?;
+    state.cloud.get(&id)
+        .filter(|report| review_source_current(state, id, &dir, report))
+        .map(|_| label)
 }
 
 fn review_conflict_row(
@@ -2708,7 +2706,7 @@ mod tests {
             conflicts: vec![model::CloudConflict { name: "fixture".into(), ..Default::default() }],
             ..Default::default()
         };
-        let low = t!("Not enough free space on this drive.");
+        let low = t!("Not enough disk space");
         for (space, expected) in [(Measured { required: 2, available: 1 }, Some(low)),
             (Measured { required: 2, available: 2 }, None), (Unknown, None)] {
             report.bind_restore_space(space);
@@ -2934,6 +2932,38 @@ mod tests {
     }
 
     #[test]
+    fn m42i_large_space_uses_exact_bytes_and_a_localized_neutral_label() {
+        use model::RestoreSpace::{Measured, Unknown};
+
+        // Both numbers round to the same human-readable size. The read-only
+        // status must still distinguish a one-byte deficit from an exact fit.
+        let required = (1u64 << 60) + 257;
+        for (lang, shortage, conflicts) in [
+            (i18n::Lang::English, "Not enough disk space", "Conflicts found"),
+            (i18n::Lang::SimplifiedChinese, "磁盘空间不足", "发现冲突"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                for (space, label) in [
+                    (Measured { required, available: required - 1 }, shortage),
+                    (Measured { required, available: required }, conflicts),
+                    (Unknown, conflicts),
+                ] {
+                    let mut report = model::CloudReport {
+                        app_id: 41,
+                        review: Some(Arc::new(())),
+                        conflicts: vec![model::CloudConflict { name: "synthetic.sav".into(), ..Default::default() }],
+                        ..Default::default()
+                    };
+                    report.bind_restore_space(space);
+                    let progress = check_progress(72, 0., 1., false, Some(&report));
+                    assert_eq!(progress, CheckProgress::Review { request: 72, label });
+                    assert_eq!(progress.expected(), None, "space status must never construct a transfer action");
+                }
+            });
+        }
+    }
+
+    #[test]
     fn w52_m28e_cross_volume_late_low_space_degrades_without_auto_action_or_wrong_drive_claim() {
         use model::RestoreSpace::{Measured, Unknown};
 
@@ -2959,7 +2989,7 @@ mod tests {
             ..Default::default()
         };
         report.bind_restore_space(Measured { required: 768, available: 512 });
-        assert_eq!(low_space_label(&report), Some(t!("Not enough free space on this drive.")));
+        assert_eq!(low_space_label(&report), Some(t!("Not enough disk space")));
         let mut exact = report.clone();
         exact.bind_restore_space(Measured { required: 768, available: 768 });
         assert_eq!(low_space_label(&exact), None);
@@ -2990,8 +3020,10 @@ mod tests {
         local.games.push(copy.clone());
         assert_eq!(
             current_low_space_for_copy(&state, Some(&local), id, turn, Some(CheckProgress::Idle)),
-            if client::STANDALONE_ARM { None } else { Some(t!("Not enough free space on this drive.")) }
+            if client::STANDALONE_ARM { None } else { Some(t!("Not enough disk space")) }
         );
+
+        assert_eq!(current_low_space_for_copy(&state, None, id, turn, None), None);
 
         // Cross-volume late reply: if the installed copy switched (NewCopy), do not attribute
         // the old volume's shortage to the new drive and degrade the review row to read-only.
@@ -3018,7 +3050,7 @@ mod tests {
         crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
             assert_eq!(
                 low_space_label(state.cloud.get(&id).unwrap()),
-                Some("此驱动器的可用空间不足。")
+                Some("磁盘空间不足")
             );
             assert!(matches!(
                 review_conflict_row(true, false, id, Some(turn), true, switched, |_| panic!("no action")),
