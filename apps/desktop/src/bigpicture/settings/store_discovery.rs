@@ -139,6 +139,7 @@ struct AccountPending {
 enum AccountEditor {
     #[default]
     Idle,
+    OpenOnly { deadline: Instant },
     AwaitBlur { deadline: Instant },
     AwaitReturn,
 }
@@ -632,10 +633,14 @@ fn account_editor_clicked(view: &mut Active, browser_queued: bool, now: Instant)
     view.account_values = None;
     view.notice = Notice::Idle;
     if !browser_queued { view.editor_lease = Arc::new(()); }
-    view.account_editor = if browser_queued && view.pane.account_readback() {
+    view.account_editor = if !browser_queued {
+        AccountEditor::Idle // copy requires an explicit subsequent refresh
+    } else if view.pane.account_readback() {
         AccountEditor::AwaitBlur { deadline: now + MAX_REQUEST }
     } else {
-        AccountEditor::Idle // copy requires an explicit subsequent refresh
+        // Mature is a browser handoff only. Bound an unstarted worker just
+        // as for a readback pane, but never infer a read from focus changes.
+        AccountEditor::OpenOnly { deadline: now + MAX_REQUEST }
     };
     view.revision = view.revision.saturating_add(1);
     view.ctx.request_repaint();
@@ -645,7 +650,9 @@ fn account_editor_clicked(view: &mut Active, browser_queued: bool, now: Instant)
 // write receipt. A much later unrelated blur cannot redeem the opener.
 fn account_editor_foreground(state: &mut AccountEditor, focused: bool, now: Instant) -> EditorStep {
     match (*state, focused) {
-        (AccountEditor::AwaitBlur { deadline }, _) if now >= deadline => {
+        (AccountEditor::AwaitBlur { deadline } | AccountEditor::OpenOnly { deadline }, _)
+            if now >= deadline =>
+        {
             *state = AccountEditor::Idle;
             EditorStep::Retire
         }
@@ -664,7 +671,9 @@ fn account_editor_foreground(state: &mut AccountEditor, focused: bool, now: Inst
 fn account_editor_readback_due(view: &mut Active, focused: bool, now: Instant) -> bool {
     match account_editor_foreground(&mut view.account_editor, focused, now) {
         EditorStep::Wait => {
-            if let AccountEditor::AwaitBlur { deadline } = view.account_editor {
+            if let AccountEditor::AwaitBlur { deadline } | AccountEditor::OpenOnly { deadline } =
+                view.account_editor
+            {
                 view.ctx.request_repaint_after(deadline.saturating_duration_since(now));
             }
             false
@@ -1021,17 +1030,23 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
         let active=state.as_mut()?;
         active.frame=active.ctx.cumulative_frame_nr();active.pass=active.ctx.cumulative_pass_nr();
         poll(active);
-        if active.pane.account_readback() {
+        if active.pane.official_editor() {
             let now = Instant::now();
-            observe_account_preference_change(active, f.app.state.store_preferences_revision, now);
-            poll_account(active,Instant::now);
+            let has_readback = active.pane.account_readback();
+            if has_readback {
+                observe_account_preference_change(active, f.app.state.store_preferences_revision, now);
+                poll_account(active,Instant::now);
+            }
             let focused = crate::bigpicture::handoff::focused(&active.ctx);
-            if account_editor_readback_due(active, focused, now) {
-                request_account(active,&f.app.client);
-            } else if focused && active.account_editor == AccountEditor::Idle {
-                if let Some(due) = active.account_refresh.deadline() {
-                    if now >= due { request_account(active,&f.app.client); }
-                    else { active.ctx.request_repaint_after(due.saturating_duration_since(now)); }
+            let editor_returned = account_editor_readback_due(active, focused, now);
+            if has_readback {
+                if editor_returned {
+                    request_account(active,&f.app.client);
+                } else if focused && active.account_editor == AccountEditor::Idle {
+                    if let Some(due) = active.account_refresh.deadline() {
+                        if now >= due { request_account(active,&f.app.client); }
+                        else { active.ctx.request_repaint_after(due.saturating_duration_since(now)); }
+                    }
                 }
             }
         }
@@ -1686,6 +1701,53 @@ mod tests {
             assert!(rows.iter().any(|r| matches!(r, Row::Button { key, label, .. }
                 if key.ends_with("account-refresh") && label == action)));
             assert!(rows.iter().all(|r| !matches!(r, Row::Toggle{..})));
+        }
+    }
+
+    #[test]
+    fn m42l_mature_browser_handoff_expires_and_never_supplies_readback() {
+        let now = Instant::now();
+        let scope = exclusion_scope();
+        let mut view = queue_fixture(scope, Pane::Mature, 7);
+        let mut queued = std::sync::Weak::new();
+        assert!(try_account_editor_handoff(&mut view, now, |lease| {
+            queued = lease.clone();
+            true
+        }));
+        assert!(queued.upgrade().is_some());
+        let deadline = now + MAX_REQUEST;
+        assert_eq!(view.account_editor, AccountEditor::OpenOnly { deadline });
+        let revision = view.revision;
+        assert!(!try_account_editor_handoff(&mut view, now, |_| false));
+        assert_eq!(view.revision, revision);
+        assert!(queued.upgrade().is_some());
+        // The focus cycle is not proof of a completed read for Mature.
+        assert!(!account_editor_readback_due(&mut view, false, now));
+        assert!(!account_editor_readback_due(&mut view, true, now));
+        assert!(view.account_pending.is_none() && view.account_values.is_none());
+        assert!(queued.upgrade().is_some());
+        assert!(!account_editor_readback_due(&mut view, true, deadline));
+        assert!(queued.upgrade().is_none(), "a delayed unopened browser loses its lease");
+        assert_eq!(view.account_editor, AccountEditor::Idle);
+        assert_eq!(view.notice, Notice::Idle);
+
+        // New input is independent; replacing the visit or login revokes
+        // the new pending opener, including same-account relogin.
+        for next in [
+            None,
+            Some(Scope { visit: scope.visit + 1, ..scope }),
+            Some(Scope { login: scope.login + 1, ..scope }),
+            Some(Scope { owner: Some(99), ..scope }),
+        ] {
+            let mut panel = Some(queue_fixture(scope, Pane::Mature, 8));
+            let mut newer = std::sync::Weak::new();
+            assert!(try_account_editor_handoff(panel.as_mut().unwrap(), deadline, |lease| {
+                newer = lease.clone();
+                true
+            }));
+            assert!(newer.upgrade().is_some());
+            drop(take_retired_panel(&mut panel, next));
+            assert!(panel.is_none() && newer.upgrade().is_none());
         }
     }
 
