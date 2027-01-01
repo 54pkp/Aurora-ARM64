@@ -2747,28 +2747,34 @@ fn compatibility_rows_from_catalog(scope: Option<CompatCatalogScope>, show_all: 
             _ => t!("Saved Proton is unavailable"),
         };
         reason.to_owned()
-    } else if projected.is_empty() && saved.is_none() {
-        if show_all == Some(false) && !global_tool_choices(tools, None, true, arm64, registered).is_empty() {
-            t!("Turn on Show all to see more compatibility tools.").to_owned()
-        } else {
-            t!("No installed Proton versions found.").to_owned()
-        }
-    } else if show_all == Some(true) {
-        // Only eligible tool IDs go into the interactive list. Architecture
-        // exclusions are recognizable on the card, without a selectable proxy.
-        let mut excluded = tools.iter().filter(|tool| matches!(
-            named_compat_tool_eligibility(tools, &tool.name, arm64),
-            Err(CompatToolEligibilityError::IncompatibleArchitecture),
-        ));
-        excluded.next().map(|tool| {
-            let name = compatibility_catalog_label(tool);
-            if excluded.next().is_some() {
-                t!("{name} and other tools are not compatible with this device.", name = name).to_owned()
+    } else {
+        // The picker is a projection of eligible registrations, not the
+        // installation inventory. Explain known exclusions before an empty
+        // picker falls back to the no-installation message.
+        let incompatible = if show_all == Some(true) {
+            let mut excluded = tools.iter().filter(|tool| matches!(
+                named_compat_tool_eligibility(tools, &tool.name, arm64),
+                Err(CompatToolEligibilityError::IncompatibleArchitecture),
+            ));
+            excluded.next().map(|tool| {
+                let name = compatibility_catalog_label(tool);
+                if excluded.next().is_some() {
+                    t!("{name} and other tools are not compatible with this device.", name = name).to_owned()
+                } else {
+                    t!("{name} is not compatible with this device.", name = name).to_owned()
+                }
+            })
+        } else { None };
+        if let Some(reason) = incompatible {
+            reason
+        } else if projected.is_empty() && saved.is_none() {
+            if show_all == Some(false) && !all.is_empty() {
+                t!("Turn on Show all to see more compatibility tools.").to_owned()
             } else {
-                t!("{name} is not compatible with this device.", name = name).to_owned()
+                t!("No installed Proton versions found.").to_owned()
             }
-        }).unwrap_or_default()
-    } else { String::new() };
+        } else { String::new() }
+    };
     let step = if let Some(catalog)=catalog.filter(|_|enabled && (!projected.is_empty() || saved.is_some())){
         // Opaque catalog sequence binds this actual presentation, not a path,
         // command, argument list or other private installation information.
@@ -2904,7 +2910,7 @@ fn w53_global_compat_default_scope_and_duplicate_arm_builds_are_readable() {
     let dirs = root.join("compatibilitytools.d");
     std::fs::create_dir_all(root.join("steamapps")).unwrap();
     let common = "Synthetic Proton common version title ".repeat(4);
-    let make = |folder: &str, name: &str, title: &str| {
+    let make = |dirs: &std::path::Path, folder: &str, name: &str, title: &str, machine: u16| {
         let dir = dirs.join(folder);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("compatibilitytool.vdf"), format!(
@@ -2913,7 +2919,7 @@ fn w53_global_compat_default_scope_and_duplicate_arm_builds_are_readable() {
         let mut elf = vec![0u8; 120];
         elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         elf[16..18].copy_from_slice(&3u16.to_le_bytes());
-        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&machine.to_le_bytes());
         elf[20..24].copy_from_slice(&1u32.to_le_bytes());
         elf[32..40].copy_from_slice(&64u64.to_le_bytes());
         elf[52..54].copy_from_slice(&64u16.to_le_bytes());
@@ -2925,12 +2931,12 @@ fn w53_global_compat_default_scope_and_duplicate_arm_builds_are_readable() {
     };
     let first = "fixture-arm64-v1";
     let second = "fixture-arm64-v2";
-    make("private-path-a", first, &format!("{common} v1"));
-    make("private-path-b", second, &format!("{common} v2"));
+    make(&dirs, "private-path-a", first, &format!("{common} v1"), 183);
+    make(&dirs, "private-path-b", second, &format!("{common} v2"), 183);
     // Documented aliases with different physical registrations must stay
     // ambiguous and never gain an interactive row through label handling.
-    make("alias-one", "proton_11-arm64", "Alias one");
-    make("alias-two", "4628740", "Alias two");
+    make(&dirs, "alias-one", "proton_11-arm64", "Alias one", 183);
+    make(&dirs, "alias-two", "4628740", "Alias two", 183);
     let registry = global_compat_catalog_from_root(root, [dirs.clone()]);
     let (one, _) = registry.eligible_registration(first, true).unwrap();
     let (two, _) = registry.eligible_registration(second, true).unwrap();
@@ -2939,6 +2945,86 @@ fn w53_global_compat_default_scope_and_duplicate_arm_builds_are_readable() {
     assert_eq!(confirm_global_tool(&registry, &registry, two, true).as_deref(), Some(second));
     assert_eq!(registry.eligible_registration("4628740", true).unwrap_err(), CompatToolEligibilityError::Ambiguous);
     assert!(registry.eligible_registration("proton_11-arm64", true).is_err());
+
+    // Separate, caller-owned roots: one real x86-64 registration versus
+    // no registration at all. Neither directory is an installed Steam root.
+    let x86_fixture = tempfile::tempdir().unwrap();
+    let x86_root = x86_fixture.path();
+    let x86_dirs = x86_root.join("compatibilitytools.d");
+    std::fs::create_dir_all(x86_root.join("steamapps")).unwrap();
+    let x86_key = "fixture-x86-only";
+    let x86_title = "Synthetic x86 Proton";
+    make(&x86_dirs, "x86-only", x86_key, x86_title, 62);
+    let x86 = global_compat_catalog_from_root(x86_root, [x86_dirs]);
+    assert_eq!(x86.tools.len(), 1);
+    assert!(x86.eligible_registration(x86_key, false).is_ok());
+    assert_eq!(x86.eligible_registration(x86_key, true).unwrap_err(),
+        CompatToolEligibilityError::IncompatibleArchitecture);
+
+    let empty_fixture = tempfile::tempdir().unwrap();
+    let empty_root = empty_fixture.path();
+    let empty_dirs = empty_root.join("compatibilitytools.d");
+    std::fs::create_dir_all(empty_root.join("steamapps")).unwrap();
+    std::fs::create_dir_all(&empty_dirs).unwrap();
+    let empty = global_compat_catalog_from_root(empty_root, [empty_dirs]);
+    assert!(empty.tools.is_empty());
+
+    let cellar_fixture = tempfile::tempdir().unwrap();
+    let cellar_root = cellar_fixture.path();
+    let cellar_dirs = cellar_root.join("wine-cellar");
+    std::fs::create_dir_all(cellar_root.join("steamapps")).unwrap();
+    let cellar_key = "fixture-cellar";
+    make(&cellar_dirs, "arm64-tool", cellar_key, "Synthetic Cellar Proton", 183);
+    let cellar = global_compat_catalog_from_root(cellar_root, [cellar_dirs]);
+    let (cellar_tool, _) = cellar.eligible_registration(cellar_key, true).unwrap();
+    assert_eq!(cellar_tool.origin, client::runtime_config::CompatToolOrigin::WineCellar);
+
+    crate::builtin::with_language(i18n::Lang::English, || {
+        let scope = (17, 11, 2, 3);
+        for (catalog, expected) in [
+            (x86, format!("{x86_title} is not compatible with this device.")),
+            (empty, "No installed Proton versions found.".into()),
+        ] {
+            let owner = CompatCatalogOwner { scope, show_all: true, saved: None };
+            let snapshot = CompatCatalog { owner, at: Instant::now(), sequence: 40, registry: catalog };
+            let rows = compatibility_rows_from_catalog(Some(scope), Some(true), None, Some(snapshot), true);
+            let Some(Row::Choice { label, note, value, step, .. }) = rows.into_iter()
+                .find(|row| matches!(row, Row::Choice { key, .. } if key == "compat-tool"))
+                else { panic!("global default tool row missing") };
+            assert_eq!(value, "Automatic");
+            assert_eq!(note, expected);
+            assert!(step.menu.is_none(), "there must be no selectable compatibility option");
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(COMPATIBILITY, 0.0);
+            let source = Id::unique(("bp-set-row", COMPATIBILITY, "compat-tool"));
+            let mut activation = Some(step);
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                if let Some(step) = activation.take() {
+                    route_listed_setting_row(&mut bp, ui.ctx(), source, &label, &value, true, true, step);
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert!(!bp.settings.listed_dropdown.is_open(),
+                "activation without a picker must not yield a selection or save");
+        }
+        for show_all in [false, true] {
+            let owner = CompatCatalogOwner { scope, show_all, saved: None };
+            let snapshot = CompatCatalog { owner, at: Instant::now(), sequence: 41, registry: cellar.clone() };
+            let rows = compatibility_rows_from_catalog(Some(scope), Some(show_all), None, Some(snapshot), true);
+            let Some(Row::Choice { note, step, .. }) = rows.into_iter()
+                .find(|row| matches!(row, Row::Choice { key, .. } if key == "compat-tool"))
+                else { panic!("global default tool row missing") };
+            if show_all {
+                let menu = step.menu.expect("Show all reveals the eligible ARM64 Cellar installation");
+                assert_eq!(menu.entries.len(), 2);
+                assert!(menu.entries.iter().any(|(key, _)| key == &format!("tool:41:{cellar_key}")));
+            } else {
+                assert!(step.menu.is_none(), "Cellar remains hidden when Show all is off");
+                assert_eq!(note, "Turn on Show all to see more compatibility tools.");
+            }
+        }
+    });
 
     for (lang, fallback) in [
         (i18n::Lang::English, "Default compatibility tool:"),
