@@ -6987,6 +6987,77 @@ mod row_renderer {
         }
 
         #[test]
+        fn m40i_network_name_keeps_horizontal_ink_inside_a_scrolled_text_lane() {
+            use crate::bigpicture::system::net_diag::WifiBand;
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut a = ap("02:00:00:00:00:01", WifiSecurity::Wpa2, Some(42), true);
+            a.ssid = "Synthetic tailWordWithoutAnyOrdinaryBreaksAcrossTheHardLane".into();
+            a.band = WifiBand::Ghz24;
+            let mut b = ap("02:00:00:00:00:02", WifiSecurity::Wpa2, Some(66), false);
+            b.ssid = a.ssid.clone();
+            b.band = WifiBand::Ghz5;
+            let name = a.ssid.clone();
+            let peer = internet_peer("net-wifi-ap-0-02:00:00:00:00:01", &[a,b],
+                true, true, true, true).unwrap();
+            let width = 240.0;
+            let scale = 1.5;
+            let u = internet_peer_scale(width, scale);
+            let (inset, check, room) = internet_peer_text_room(width, u, Some(peer));
+            // A long name at large text scale can exceed the viewport. Full ink
+            // belongs to the row, while its on-screen clip must follow the parent.
+            let viewport = Rect::from_min_size(pos2(4.375, 4.625), vec2(width, 160.0));
+            for dpr in [0.875_f32, 1.0, 1.42, 1.5, 2.0] {
+                for progress in [0.0, 0.5, 1.0] {
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0))),
+                        ..Default::default()
+                    };
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpr);
+                    let mut observed = None;
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let p = ui.painter().with_clip_rect(viewport);
+                        let galley = internet_peer_text(&p, &name, Some(peer),
+                            w::font(16.0 * scale * 1.5), Color32::WHITE, room);
+                        let height = hard_row_text_bounds(&galley).height() + 18.0 * scale;
+                        assert!(height > viewport.height() && !galley.elided);
+                        let top = viewport.top() - progress * (height - viewport.height());
+                        let lane = Rect::from_min_size(pos2(viewport.left() + inset + check, top),
+                            vec2(room, height));
+                        let origin = hard_row_text_origin(&galley, lane, false);
+                        p.with_clip_rect(lane.intersect(p.clip_rect())).galley(origin, galley, Color32::WHITE);
+                        observed = Some(lane);
+                    });
+                    textures.with_frame(&mut out, |_, out| {
+                        let lane = observed.unwrap();
+                        assert_eq!(out.pixels_per_point, dpr);
+                        let caption = format!("{name}\n2.4 GHz");
+                        let shape = out.shapes.iter().find(|s| matches!(&s.shape,
+                            egui::Shape::Text(t) if t.galley.job.text == caption)).expect("painted band");
+                        assert_eq!(shape.clip_rect, lane.intersect(viewport));
+                        assert!(shape.clip_rect.height() >= viewport.height() - 0.001);
+                        assert!(shape.clip_rect.left() >= viewport.left() + check);
+                        assert!(shape.clip_rect.right() <= viewport.right() - 56.0 * u);
+                        let egui::Shape::Text(t) = &shape.shape else { unreachable!() };
+                        assert!(lane.contains_rect(hard_row_text_bounds(&t.galley).translate(t.pos.to_vec2())));
+                        let mut visible = false;
+                        for primitive in ctx.tessellate(vec![shape.clone()], dpr) {
+                            assert_eq!(primitive.clip_rect, shape.clip_rect);
+                            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                                for vertex in &mesh.vertices {
+                                    assert!(vertex.pos.x >= lane.left() && vertex.pos.x <= lane.right());
+                                    visible |= shape.clip_rect.contains(vertex.pos);
+                                }
+                            }
+                        }
+                        assert!(visible, "the viewport must contain caption ink");
+                    });
+                }
+            }
+        }
+
+        #[test]
         fn w47_internet_peer_distinguishes_unknown_security_and_fits_a_narrow_rail() {
             let scan = [ap("02:00:00:00:00:01", WifiSecurity::Unknown, Some(101), false)];
             assert_eq!(
