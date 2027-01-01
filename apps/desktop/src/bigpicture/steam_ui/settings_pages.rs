@@ -15395,33 +15395,80 @@ mod m29zm_reveal_tests {
                         bp.skin.set_skin(ActiveSkin::SteamGameMode);
                         bp.open_settings_at(section, now);
                         let id = nav_id(section);
-                        let mut frame = |bp: &mut BigPicture, confirm: bool, right: bool| {
+                        assert_eq!(bp.page(), Page::Settings, "private Settings visit admitted");
+                        let visit = bp.page_focus_epoch;
+                        bp.focus.current = Some(id);
+                        let mut frame = |bp: &mut BigPicture, confirm: bool, right: bool,
+                            focused: bool, replay: bool| {
                             now += 1.0/120.0;
                             let mut accepted = (false,false);
-                            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
-                                focused: true, time: Some(now), ..Default::default() }, |ui| {
+                            let mut registered = None;
+                            let mut whole = None;
+                            let mut passes = 0;
+                            let mut admitted_passes = 0;
+                            // The physical input batch belongs to this frame, not
+                            // to each paint pass. Preserve any unexpected admission
+                            // even if a later retained pass returns (false,false).
+                            let mut input = Some((confirm, right));
+                            let mut raw = egui::RawInput { screen_rect: Some(screen),
+                                focused, time: Some(now), ..Default::default() };
+                            let root = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+                            root.focused = Some(focused);
+                            root.native_pixels_per_point = Some(1.0);
+                            let mut out = ctx.run_ui(raw, |ui| {
+                                passes += 1;
+                                if replay && ui.ctx().current_pass_index() == 0 {
+                                    ui.ctx().request_discard("rail clipped input replay witness");
+                                }
+                                let (confirm, right) = input.take().unwrap_or((false,false));
                                 let mut actions = Vec::new();
                                 let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
                                     s: scale, view, pad: 24.0, now, x:false,y:false,lt:false,rt:false,
                                     lb:false,rb:false,start:false,stick_scroll:0.0 };
                                 let list = SettingsPageLayout::active_sections(bp, true, true);
-                                bp.focus.current = Some(id);
                                 bp.focus.begin(ui, right.then_some(Dir::Right), confirm);
-                                // The actual host restores the source before drawing on Right.
-                                if right { bp.focus.redirect_direction(id); }
+                                // Match the host: only the arbitrated Right
+                                // direction from an actually registered rail
+                                // source can be redirected into its own row.
+                                let right_source = if bp.focus.last_dir == Some(Dir::Right) {
+                                    bp.focus.direction_source().and_then(|(source, place)|
+                                        (source == id && place == crate::bigpicture::focus::Place::Bar)
+                                            .then_some(source))
+                                } else { None };
+                                if let Some(source) = right_source { bp.focus.redirect_direction(source); }
                                 let (_,_,a,r) = gap1a::rail::draw(bp,ui,&f,Some(layout),layout.list.top(),
-                                    &list,true,false,true,false,right.then_some(id));
-                                accepted = (a,r);
+                                    &list,true,false,true,false,right_source);
+                                accepted.0 |= a;
+                                accepted.1 |= r;
+                                admitted_passes += usize::from(a || r);
                                 bp.focus.end(&[id],id);
+                                registered = bp.focus.focused().filter(|(_, place)|
+                                    *place == crate::bigpicture::focus::Place::Bar).map(|(r, _)| r);
+                                whole = bp.focus.reader_visible_focus(ui.ctx());
                                 assert!(actions.is_empty());
                             });
                             crate::test_textures::finish_frame(&ctx,&mut out);
-                            accepted
+                            assert_eq!(bp.page_focus_epoch, visit);
+                            assert_eq!(bp.settings.section, section);
+                            assert_eq!(bp.focus.current, Some(id));
+                            if replay { assert!(passes >= 2, "same input frame actually repainted"); }
+                            assert!(admitted_passes <= 1, "one physical batch may enter only once");
+                            (accepted, registered, whole)
                         };
                         for (a,right) in [(true,false),(false,true),(true,true)] {
-                            // Register the previous focus geometry before positioning the
-                            // synthetic wheel. The incoming edge sees a real clipped row.
-                            frame(&mut bp,false,false);
+                            // A fresh visit clears Focus geometry and arms restore_reveal.
+                            // In the animated case a single neutral pass from scroll=0
+                            // does not necessarily paint the selected far-tail row whole.
+                            // First establish the intended ordinary (not restore-pending)
+                            // rail focus with a measured whole row, then simulate a wheel
+                            // moving exactly that admitted row partly out of the aperture.
+                            let whole_offset = (slot.top - (layout.list.height() - slot.height) * 0.5).max(0.0);
+                            bp.scroller("nav").pos = whole_offset;
+                            bp.scroller("nav").target = whole_offset;
+                            let (neutral, painted, fully_registered) = frame(&mut bp,false,false,true,false);
+                            assert_eq!(neutral,(false,false));
+                            assert_eq!(fully_registered, Some(id), "previous actual whole row {section}");
+                            assert!(layout.list.contains_rect(painted.expect("actual selected rail row")));
                             bp.settings.nav_paused = Some(id);
                             let offset = if section == APPEARANCE { slot.top + h * 0.8 }
                                 else { (slot.top - layout.list.height() + h * 0.4).max(0.0) };
@@ -15430,15 +15477,31 @@ mod m29zm_reveal_tests {
                             let prior = super::settings_paint::rail_row(
                                 layout.rail, layout.list.top() + (slot.top - offset), slot.height);
                             assert!(prior.intersects(layout.list) && !layout.list.contains_rect(prior));
-                            assert_eq!(frame(&mut bp,a,right),(false,false),
+                            // Inactive window cannot lend its input to this same row.
+                            // Use the real focused gate, not a synthetic owner bypass.
+                            assert_eq!(frame(&mut bp,a,right,false,false).0,(false,false));
+                            assert_eq!(bp.settings.nav_paused,Some(id));
+                            let pre_input = super::settings_paint::rail_row(
+                                layout.rail, layout.list.top() + (slot.top - bp.scroller("nav").pos), slot.height);
+                            assert!(pre_input.intersects(layout.list) && !layout.list.contains_rect(pre_input));
+
+                            // Force the default second paint for one real clipped
+                            // A+Right input, especially when reduced motion snaps
+                            // the row whole during the first response. No result
+                            // from either pass may be overwritten or admitted.
+                            assert_eq!(frame(&mut bp,a,right,true,a&&right).0,(false,false),
                                 "clipped section {section}, instant={instant}, A={a}, Right={right}");
                             assert_eq!(bp.settings.nav_paused,None);
                             // The retarget must place its exact row inside the aperture.
                             let target = bp.scroller("nav").target;
                             bp.scroller("nav").pos = target;
-                            assert_eq!(frame(&mut bp,false,false),(false,false));
-                            let accepted = frame(&mut bp,a,right);
+                            let (neutral, painted, whole) = frame(&mut bp,false,false,true,false);
+                            assert_eq!(neutral,(false,false));
+                            assert_eq!(whole,Some(id));
+                            assert!(layout.list.contains_rect(painted.expect("revealed exact row")));
+                            let (accepted, _, whole) = frame(&mut bp,a,right,true,false);
                             assert!(accepted.0 || accepted.1, "fresh whole row edge: {section}");
+                            assert_eq!(whole,Some(id));
                             assert_eq!(bp.focus.current,Some(id));
                         }
                     }
