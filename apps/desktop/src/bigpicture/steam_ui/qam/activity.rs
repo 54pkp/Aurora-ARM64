@@ -1085,6 +1085,17 @@ struct NoticePress {
     touch: Option<(egui::TouchDeviceId, egui::TouchId)>,
 }
 
+// Inspect the receipt already created by the real drawer. Never register a widget,
+// synthesize a press or acquire the Context again inside its data lock.
+#[cfg(test)]
+pub(in crate::bigpicture) fn existing_notice_press(ui: &Ui)
+    -> Option<(Id, Rect, u64, Option<(egui::TouchDeviceId, egui::TouchId)>)>
+{
+    let key = activity_press_key(ui, ActivityPressDomain::Notice);
+    ui.ctx().data(|data| data.get_temp::<NoticePress>(key))
+        .map(|held| (held.id, held.rect, held.frame, held.touch))
+}
+
 #[derive(Default)]
 struct NoticeContact {
     press: Option<egui::Pos2>,
@@ -1164,6 +1175,10 @@ fn activity_pointer_allows(
     let ctx = ui.ctx();
     let frame = ctx.cumulative_frame_nr();
     let key = activity_press_key(ui, domain);
+    #[cfg(test)]
+    if matches!(domain, ActivityPressDomain::Notice) {
+        crate::bigpicture::quick_access::m41n_notice::row_hit(ctx, id, rect, response.is_some());
+    }
     let (input, down) =
         ui.input(|i| (NoticeContact::from_events(&i.events, rect), i.pointer.primary_down()));
     let clicked = response.is_some_and(|r| r.clicked());
