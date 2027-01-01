@@ -99,13 +99,173 @@ fn retire_web_for_quote_retry(cache: &WebCache, used: &Arc<Web>) -> bool {
     }
 }
 
+
+// An actor owns the only live full-quote slot for one item and wallet
+// generation. Replacing/removing that owner retires the worker before the
+// next attempt or wallet event. The five-second UI Retry delay is not a TTL.
+#[derive(Debug)]
+pub(crate) struct MarketQuoteOwner {
+    state: Arc<std::sync::Mutex<MarketQuoteState>>,
+}
+
+#[derive(Debug)]
+struct MarketQuoteState {
+    currency: i32,
+    live: bool,
+    published: bool,
+    rules: Option<model::fees::Rules>,
+}
+
+#[derive(Clone)]
+pub(crate) struct MarketQuoteAttempt {
+    state: Arc<std::sync::Mutex<MarketQuoteState>>,
+}
+
+impl MarketQuoteOwner {
+    pub(crate) fn new(currency: i32) -> Self {
+        Self { state: Arc::new(std::sync::Mutex::new(MarketQuoteState {
+            currency, live: true, published: false, rules: None,
+        })) }
+    }
+
+    pub(crate) fn attempt(&self) -> MarketQuoteAttempt {
+        MarketQuoteAttempt { state: self.state.clone() }
+    }
+
+    pub(crate) fn rules(&self, currency: Option<i32>) -> Option<model::fees::Rules> {
+        let state = self.state.lock().ok()?;
+        if !state.live || !state.published || currency != Some(state.currency) { return None; }
+        state.rules
+    }
+}
+
+impl Drop for MarketQuoteOwner {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.live = false;
+        state.rules = None;
+    }
+}
+
+impl MarketQuoteAttempt {
+    // Guard synchronous side effects, not Web I/O. Old attempts cannot
+    // consume/mark the shared Web retry state on a later valid quote.
+    fn while_pending<T>(&self, apply: impl FnOnce() -> T) -> Option<T> {
+        let state = self.state.lock().ok()?;
+        if !state.live || state.published { return None; }
+        Some(apply())
+    }
+
+    // The same guard protects both the fee evidence and synchronous FIFO
+    // enqueue, so an old success/error cannot pass a check then publish
+    // after replacement. Only the complete current response is accepted.
+    pub(crate) fn publish(
+        self, result: Result<model::MarketPrice, String>,
+        enqueue: impl FnOnce(Result<model::MarketPrice, String>),
+    ) -> bool {
+        let Ok(mut state) = self.state.lock() else { return false; };
+        if !state.live || state.published { return false; }
+        state.rules = result.as_ref().ok().and_then(|quote|
+            quote.fee_rules.filter(|_| quote.currency == state.currency));
+        state.published = true;
+        enqueue(result);
+        true
+    }
+}
+
+fn pending_quote<T>(attempt: Option<&MarketQuoteAttempt>, apply: impl FnOnce() -> T) -> Option<T> {
+    match attempt {
+        Some(attempt) => attempt.while_pending(apply),
+        None => Some(apply()),
+    }
+}
+
+#[cfg(test)]
+mod market_quote_publication_tests {
+    use super::*;
+
+    fn quote(currency: i32, minimum: u64) -> Result<model::MarketPrice, String> {
+        Ok(model::MarketPrice {
+            currency, fee_rules: Some(model::fees::Rules { minimum, ..Default::default() }),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn same_item_replacement_revokes_old_success_and_error_before_fee_or_event() {
+        let old = MarketQuoteOwner::new(23);
+        let old_worker = old.attempt();
+        let duplicate = old_worker.clone();
+        drop(old);
+        let new = MarketQuoteOwner::new(23);
+        assert!(new.rules(Some(23)).is_none());
+        let mut count = 0;
+        assert!(new.attempt().publish(quote(23, 9), |_| count += 1));
+        assert!(!old_worker.publish(quote(23, 7), |_| count += 1));
+        assert!(!duplicate.publish(Err("obsolete".into()), |_| count += 1));
+        assert_eq!(count, 1);
+        assert_eq!(new.rules(Some(23)).unwrap().minimum, 9);
+    }
+
+    #[test]
+    fn current_error_or_other_currency_never_installs_fee_rules() {
+        let current = MarketQuoteOwner::new(23);
+        assert!(current.attempt().publish(Err("current error".into()), |r| assert!(r.is_err())));
+        assert!(current.rules(Some(23)).is_none());
+        let current = MarketQuoteOwner::new(23);
+        assert!(current.attempt().publish(quote(24, 7), |_| {}));
+        assert!(current.rules(Some(23)).is_none());
+        assert!(current.rules(Some(24)).is_none());
+    }
+
+    #[test]
+    fn one_terminal_and_pending_side_effects_expire_with_ownership() {
+        let current = MarketQuoteOwner::new(23);
+        let attempt = current.attempt();
+        assert_eq!(attempt.while_pending(|| 5), Some(5));
+        let once = attempt.clone();
+        assert!(once.publish(quote(23, 9), |_| {}));
+        assert_eq!(attempt.while_pending(|| panic!("duplicate side effect")), None::<()>);
+        assert!(!attempt.clone().publish(Err("duplicate".into()), |_| panic!("duplicate terminal")));
+        assert!(current.rules(Some(24)).is_none());
+        drop(current);
+        assert_eq!(attempt.while_pending(|| panic!("retired side effect")), None::<()>);
+        assert!(!attempt.publish(quote(23, 7), |_| panic!("retired terminal")));
+    }
+
+    #[test]
+    fn publication_holds_the_same_lease_lock_through_event_enqueue() {
+        let owner = MarketQuoteOwner::new(23);
+        let worker = owner.attempt();
+        let probe = worker.clone();
+        assert!(worker.publish(quote(23, 3), |_| {
+            assert!(matches!(probe.state.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        }));
+        assert_eq!(owner.rules(Some(23)).unwrap().minimum, 3);
+    }
+
+    #[test]
+    fn retired_pending_owner_rejects_cache_effects_without_retiring_other_item() {
+        let a = MarketQuoteOwner::new(23);
+        let b = MarketQuoteOwner::new(23);
+        let stale = a.attempt();
+        let current = b.attempt();
+        drop(a);
+        assert_eq!(pending_quote(Some(&stale), || panic!("stale cache mutation")), None::<()>);
+        assert_eq!(pending_quote(Some(&current), || 7), Some(7));
+        assert_eq!(pending_quote(None, || 8), Some(8));
+        assert!(current.publish(quote(23, 12), |_| {}));
+        assert_eq!(b.rules(Some(23)).unwrap().minimum, 12);
+    }
+}
+
 // One UI preview owns at most one full market quote. Retry session acquisition
 // before the quote, never a fee rejection after the quote has started. In
 // particular, an authoritative wallet rejection must not be replaced by fees
 // from a second Web session while retaining the first one's buyer prices.
 pub(crate) async fn one_market_price_attempt<R, RFut, Q, QFut>(
     cache: &WebCache, initial: Result<Arc<Web>, String>, full: bool,
-    explicit_retry: bool, retry_web: R, fetch_quote: Q,
+    explicit_retry: bool, attempt: Option<&MarketQuoteAttempt>, retry_web: R, fetch_quote: Q,
 ) -> Result<model::MarketPrice, String>
 where
     R: FnOnce() -> RFut,
@@ -115,9 +275,10 @@ where
 {
     // An automatic full read never consumes the failure marker. When the
     // Web has already been renewed, the marker cannot retire its replacement.
-    let renew = full && (initial.is_err() || (explicit_retry
-        && initial.as_ref().is_ok_and(|used| retire_web_for_quote_retry(cache, used))));
+    let renew = full && pending_quote(attempt, || initial.is_err() || (explicit_retry
+        && initial.as_ref().is_ok_and(|used| retire_web_for_quote_retry(cache, used)))).unwrap_or(false);
     let web = if renew { retry_web().await.ok() } else { initial.ok() };
+    if pending_quote(attempt, || ()).is_none() { return Err("Market quote superseded".into()); }
     let result = fetch_quote(web.clone()).await;
     // Mark a failed current generation for an explicit Retry, but do not
     // invalidate the cache during this quote or an automatic read.
@@ -127,7 +288,7 @@ where
             && !e.contains("Nobody is selling"),
     };
     if refresh_next && let Some(used) = &web {
-        mark_web_for_quote_retry(cache, used);
+        let _ = pending_quote(attempt, || mark_web_for_quote_retry(cache, used));
     }
     result
 }
@@ -3783,7 +3944,7 @@ mod tests {
         let quote_count = &quotes;
         let old_ref = &old;
         let result = super::one_market_price_attempt(
-            &cache, Ok(old.clone()), true, false,
+            &cache, Ok(old.clone()), true, false, None,
             || async {
                 acquisitions.set(acquisitions.get() + 1);
                 Ok(n0708_fixture_web())
@@ -3807,7 +3968,7 @@ mod tests {
         // Painting/selecting another item and doing its automatic full
         // read does not retire the marked Web or retry the previous quote.
         let automatic = super::one_market_price_attempt(
-            &cache, Ok(old.clone()), true, false,
+            &cache, Ok(old.clone()), true, false, None,
             || async {
                 acquisitions.set(acquisitions.get() + 1);
                 Err("automatic read must not renew".into())
@@ -3828,7 +3989,7 @@ mod tests {
         let rules = model::fees::Rules::default();
         let fresh_ref = &fresh;
         let next = super::one_market_price_attempt(
-            &cache, Ok(old.clone()), true, true,
+            &cache, Ok(old.clone()), true, true, None,
             || async {
                 acquisitions.set(acquisitions.get() + 1);
                 let mut slot = cache.state.lock().unwrap();
@@ -3862,7 +4023,7 @@ mod tests {
         let newer_ref = &newer;
         let cache_ref = &cache;
         let result = super::one_market_price_attempt(
-            &cache, Err("synthetic acquisition failed".into()), true, false,
+            &cache, Err("synthetic acquisition failed".into()), true, false, None,
             || async {
                 acquisitions.set(acquisitions.get() + 1);
                 cache.state.lock().unwrap().cached = Some((acquired.clone(), std::time::Instant::now()));
@@ -3887,7 +4048,7 @@ mod tests {
         // generation when a user clicks Retry. Rate limiting creates no marker.
         cache.state.lock().unwrap().retry_after_quote = Some(std::sync::Arc::downgrade(&acquired));
         let limited = super::one_market_price_attempt(
-            &cache, Ok(newer.clone()), true, true,
+            &cache, Ok(newer.clone()), true, true, None,
             || async {
                 acquisitions.set(acquisitions.get() + 1);
                 Err("unexpected acquisition".into())
@@ -3906,7 +4067,7 @@ mod tests {
         // even a current mark.
         super::mark_web_for_quote_retry(&cache, &newer);
         let public = super::one_market_price_attempt(
-            &cache, Ok(newer.clone()), false, true,
+            &cache, Ok(newer.clone()), false, true, None,
             || async {
                 acquisitions.set(acquisitions.get() + 1);
                 Err("unexpected acquisition".into())

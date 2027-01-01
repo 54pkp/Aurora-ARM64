@@ -288,9 +288,14 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
         v.empty_return = None;
     }
     v.drawn_frame = Some(frame);
-    if stick_scrolling {
-        // Frame stick scroll owns the viewport, including while the filtered
-        // catalog is empty or an installation refresh has parked the child.
+    let manual_scroll = stick_scrolling || ui.input(|i| {
+        i.smooth_scroll_delta != Vec2::ZERO
+            || i.raw.events.iter().any(|event| matches!(event,
+                egui::Event::MouseWheel { delta, .. } if *delta != Vec2::ZERO))
+    });
+    if manual_scroll {
+        // Manual scroll owns the viewport, including on the frame a
+        // download parks the child. A later idle frame must not undo it.
         v.painted_order = None;
         v.empty_return = None;
         v.suspended_child = None;
@@ -501,7 +506,7 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
             && !bp.pin_modal_open() && !bp.is_lock_screen_active()
             && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open() && bp.active;
         if !loaded || !rows_actionable || review || blocked || !exposed
-            || v.editor.is_some() || contact_or_navigation || stick_scrolling || reanchor
+            || v.editor.is_some() || contact_or_navigation || manual_scroll || reanchor
             || (controls_visible && !clear)
         {
             v.empty_return = None;
@@ -537,7 +542,7 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
             v.suspended_child = None;
             next_focus = Some(anchor_target.map(|child| dlc_payload_row_id(app, child)).unwrap_or(field));
         } else {
-            v.suspended_child = (transient_lock && !stick_scrolling).then_some(anchor_target).flatten();
+            v.suspended_child = (transient_lock && !manual_scroll).then_some(anchor_target).flatten();
             next_focus = Some(field);
         }
     } else if !stable {
@@ -553,12 +558,12 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
             // Only a known, still-present child behind a temporary busy gate
             // can be restored. Removal, an unverified copy, and complete loss
             // of the catalog go to a real control or the tab.
-            v.suspended_child = (transient_lock && !stick_scrolling).then_some(visible_child).flatten();
+            v.suspended_child = (transient_lock && !manual_scroll).then_some(visible_child).flatten();
             next_focus = Some(if controls_visible { field } else { GamePropertiesTab::Dlc.id() });
         }
     } else if let Some(child) = v.suspended_child {
         let (new_pointer, contact) = ui.input(|i| (
-            i.pointer.primary_pressed() || i.smooth_scroll_delta != Vec2::ZERO,
+            i.pointer.primary_pressed(),
             i.pointer.primary_down() || i.pointer.primary_released(),
         ));
         let keep = interactive && (transient_lock || rows_actionable)
@@ -1222,6 +1227,97 @@ mod tests{
         assert_eq!(bp.focus.current, Some(row_id));
     }
 
+
+
+    #[test]
+    fn w53_m48p_dlc_lock_entry_respects_manual_wheel_scroll() {
+        let parent = 420;
+        let child = 421;
+        let owner = Some(7);
+        let epoch = 2;
+        let rows = [
+            (child, "Pack Alpha Long ".repeat(20)),
+            (422, "Pack Beta Long ".repeat(18)),
+        ];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(980.0, 720.0));
+        let clip = Rect::from_min_max(pos2(60.0, 30.0), pos2(920.0, 640.0));
+
+        for wheel in [Vec2::ZERO, vec2(0.0, -72.0)] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.open(Page::GameManage(parent), 0.0);
+            bp.manage.property_tab = GamePropertiesTab::Dlc;
+            let scope = binding(&bp, owner, epoch).unwrap();
+            let field = field_id(scope);
+            let target = dlc_payload_row_id(parent, child);
+            bp.focus.current = Some(target);
+            {
+                let h = handle(&ctx);
+                let mut v = h.lock().unwrap();
+                v.scope = Some(scope);
+                v.query = "Pack".into();
+                v.sort = Sort::DiskDesc;
+            }
+            for frame in 0..3 {
+                let busy = frame == 1;
+                let sizes = if frame < 2 { [Some(4096), Some(1024)] }
+                    else { [Some(4096), Some(8192)] };
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen), time: Some(f64::from(frame) / 60.0),
+                    focused: true, ..Default::default()
+                };
+                let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+                viewport.focused = Some(true);
+                viewport.native_pixels_per_point = Some(1.42);
+                if busy {
+                    raw.events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point, delta: wheel,
+                        phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut out = ctx.run_ui(raw, |ui| {
+                    bp.focus.begin(ui, None, false);
+                    let mut y = 52.0;
+                    let proj = draw_inner(&mut bp, ui, epoch, &ui::Theme::default(),
+                        f64::from(frame) / 60.0, i18n::Lang::English, parent, owner,
+                        true, &rows, &sizes, false, true, !busy, busy,
+                        clip, 90.0, &mut y, 640.0, 1.5, false);
+                    // Use current projection indices rather than assuming that
+                    // the first presented row retains its former AppId.
+                    if !busy {
+                        for (rank, &index) in proj.indices.iter().enumerate() {
+                            let id = dlc_payload_row_id(parent, rows[index].0);
+                            let rect = Rect::from_min_size(pos2(90.0, y + rank as f32 * 84.0),
+                                vec2(640.0, 72.0));
+                            let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+                            assert!(!hit.activated);
+                        }
+                    }
+                    bp.focus.end(&[field], field);
+                    assert_eq!(proj.status, Status::Available);
+                    assert_eq!(proj.indices.as_ref(), if frame < 2 { &[0, 1] } else { &[1, 0] });
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                let h = handle(&ctx);
+                let v = h.lock().unwrap();
+                assert_eq!(v.anchor, Some(child), "manual scroll must keep the explicit Clear anchor");
+                assert_eq!(v.query, "Pack");
+                if busy {
+                    assert_eq!(bp.focus.current, Some(field));
+                    assert!(!bp.focus.exists(target));
+                    assert_eq!(v.suspended_child, (wheel == Vec2::ZERO).then_some(child),
+                        "real wheel on the lock-entry frame must not arm deferred row restoration");
+                }
+                if frame == 2 {
+                    assert_eq!(bp.focus.current, Some(if wheel == Vec2::ZERO { target } else { field }));
+                    assert_eq!(v.suspended_child, None);
+                }
+            }
+        }
+    }
 
     #[test]
     fn w53_dlc_sort_cycles_without_a_child_or_during_download_lock() {

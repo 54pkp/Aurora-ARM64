@@ -717,4 +717,155 @@ mod tests {
         assert_eq!(published.finish_phase(), SaveJobPhase::Finished);
         assert!(!published.request_cancel());
     }
+
+    #[test]
+    fn m48p_cancelled_replay_does_not_hold_the_successor_manual_terminal_or_tail() {
+        use super::super::{
+            proved_replay_spans, record_scoped_save_receipt, select_replay_span,
+            AsyncSaveStatus, ClosedReplaySegment, PublicationPermit, RecordingScope,
+            ReplayLedger, ReplayReadTicket, ReplaySegmentSave, TrimSourceStamp,
+        };
+        use std::{
+            path::PathBuf,
+            sync::{Arc, Mutex, mpsc},
+            time::{Duration, Instant, SystemTime},
+        };
+
+        const OLD: u64 = 41;
+        const MANUAL: u64 = 42;
+        const REPLAY: u64 = 43;
+        let original = RecordingScope {
+            account: 1, app_id: 2, session: 3, output: "fixture".into(),
+        };
+        let current = RecordingScope { session: 4, ..original.clone() };
+        let jobs = Mutex::new(AsyncSaveStatus::default());
+        let now = Instant::now();
+        let ring = |name: &str| {
+            let ring = Arc::new(ReplayLedger::new(PathBuf::from(name), name.into()));
+            {
+                let mut state = ring.state.lock().unwrap();
+                let stamp = TrimSourceStamp {
+                    len: 1,
+                    modified: SystemTime::UNIX_EPOCH,
+                    #[cfg(unix)]
+                    unix: (0, 0, 0, 0),
+                };
+                state.closed.extend([
+                    ClosedReplaySegment {
+                        seq: 13, start_ms: 0, end_ms: 28_000, path: "head".into(),
+                        stamp, closed_at: now,
+                    },
+                    ClosedReplaySegment {
+                        seq: 14, start_ms: 28_000, end_ms: 29_999, path: "tail".into(),
+                        stamp, closed_at: now,
+                    },
+                ]);
+                state.origin = Some((now, SystemTime::UNIX_EPOCH));
+                state.last_frame = Some(now);
+                state.source_pts = Some((1, 30_000_000_001));
+                state.accepted_source_ms.extend((0..30_000).step_by(100));
+                state.accepted_source_ms.extend([29_980, 30_000]);
+                state.latest_ms = 30_000;
+                state.last_end = Some(29_999);
+                state.next_seq = 15;
+            }
+            ring
+        };
+        let old_ring = ring("old");
+        let new_ring = ring("replacement");
+        let old_read = old_ring.admit_at(30, now).unwrap();
+        let add = |id, scope: &RecordingScope, read: Option<Arc<ReplayReadTicket>>| {
+            let permit = PublicationPermit::new().for_managed_save();
+            let mut state = jobs.lock().unwrap();
+            if let Some(read) = read {
+                assert_eq!(state.check_replay_admission(scope, &read, &permit), Ok(()));
+                state.replay_reads.insert(id, read);
+            }
+            state.in_flight += 1;
+            state.scoped_pending.insert(id, scope.clone());
+            state.save_permits.insert(id, permit.clone());
+            permit
+        };
+        let old = add(OLD, &original, old_read.ticket.clone());
+        let old_control = old.4.as_ref().unwrap();
+        let (release, wait) = mpsc::channel::<()>();
+        let old_claim = ReplaySegmentSave::claim(&old_ring, 14).unwrap();
+        old_control.attach_worker(std::thread::spawn(move || {
+            let _ = wait.recv();
+            drop(old_claim);
+            drop(old_read);
+        }));
+        assert!(old.try_cancel_save_job());
+        old_ring.stop_source();
+        jobs.lock().unwrap().revoke_replays_for_scope(&original);
+
+        let manual = add(MANUAL, &current, None);
+        let manual_path = PathBuf::from("synthetic-manual.mp4");
+        let replay_path = PathBuf::from("synthetic-replay.mp4");
+        let manual_receipt = |scope: &RecordingScope, result| {
+            record_scoped_save_receipt(
+                &jobs, MANUAL, Some(scope.app_id), Some(manual_path.clone()),
+                Some(scope.clone()), result, Some(45_000), None,
+            );
+        };
+        manual_receipt(&original, Err("retired save"));
+        assert!(jobs.lock().unwrap().completed.is_empty());
+        assert_eq!(manual.publish(|| Ok(())), Ok(())); // in-memory claim only
+
+        let old_receipt = |result| record_scoped_save_receipt(
+            &jobs, OLD, Some(original.app_id), Some(replay_path.clone()),
+            Some(original.clone()), result, Some(30_000), None,
+        );
+        old_receipt(Err("closed after cancellation"));
+        manual_receipt(&current, Ok(Some(manual_path.clone())));
+        {
+            let state = jobs.lock().unwrap();
+            assert!(!state.delivery_ready(OLD), "still-running cancelled worker cannot deliver");
+            assert!(state.delivery_ready(MANUAL));
+            assert!(state.has_active_save() && state.scope_has_pending_save(&original));
+            assert!(!state.scope_has_pending_save(&current));
+            assert_eq!(state.completed[&MANUAL].result, Ok(manual_path));
+            assert_eq!(state.completed[&MANUAL].duration_ms, Some(45_000));
+        }
+
+        let new_read = new_ring.admit_at(30, now).unwrap();
+        assert_eq!((new_read.begin, new_read.end), (0, 30_000));
+        assert_eq!(new_read.coverage.as_ref().unwrap().pts_ms.last(), Some(&29_980));
+        {
+            let state = new_ring.state.lock().unwrap();
+            assert_eq!(state.closed.back().unwrap().end_ms, 29_999);
+            let fragments = select_replay_span(&proved_replay_spans(&state), 0, 30_000)
+                .unwrap().expect("successor's proved exclusive edge must retain the final frame");
+            assert_eq!((fragments.last().unwrap().seq, fragments.last().unwrap().end_ms), (14, 30_000));
+        }
+        let new = add(REPLAY, &current, new_read.ticket.clone());
+        let mut claim = ReplaySegmentSave::claim(&new_ring, 14).unwrap();
+        assert_eq!(new.publish(|| { claim.mark_linked(); Ok(()) }), Ok(()));
+        drop(claim);
+        record_scoped_save_receipt(
+            &jobs, REPLAY, Some(current.app_id), Some(replay_path.clone()),
+            Some(current), Ok(Some(replay_path.clone())), Some(30_000), None,
+        );
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !old_control.worker_exited() {
+            assert!(Instant::now() < deadline, "original synthetic worker did not exit");
+            std::thread::yield_now();
+        }
+        old_receipt(Ok(Some(replay_path.clone()))); // repeated old terminal, not new evidence
+        let state = jobs.lock().unwrap();
+        assert!(state.delivery_ready(OLD));
+        assert_eq!(state.completed[&OLD].result, Err(USER_CANCELLED));
+        assert_eq!(state.completed[&OLD].duration_ms, None);
+        assert_eq!(state.completed[&REPLAY].result, Ok(replay_path.clone()));
+        assert_eq!(state.completed[&REPLAY].duration_ms, Some(30_000));
+        assert_eq!(state.last_completed_clip, Some(replay_path));
+        assert_eq!(state.pending_delivery.iter().map(|receipt| receipt.job_id).collect::<Vec<_>>(),
+            [OLD, MANUAL, REPLAY]);
+        assert!(state.replay_reads.is_empty() && state.scoped_pending.is_empty());
+        assert_eq!(old_ring.state.lock().unwrap().readers, 0);
+        assert!(old_ring.state.lock().unwrap().saved_replay_segments.is_empty());
+        assert!(new_ring.state.lock().unwrap().saved_replay_segments.contains(&14));
+    }
 }

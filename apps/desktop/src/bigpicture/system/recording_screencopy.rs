@@ -3861,6 +3861,99 @@ mod tests{
     }
 
     #[test]
+    fn w53_m48r_late_stride_frame_does_not_advance_the_completed_video_timeline() -> Result<()> {
+        // Match the capture loop: descriptor ordering is distinct from the
+        // last completed packet. No producer/hardware or codec is opened.
+        let start = 9_000_000_000;
+        let tight = Spec { format: XR24, width: 2, height: 2, stride: 8 };
+        let padded = Spec { stride: 12, ..tight };
+        let mut order = FrameOrder::default();
+        let mut scratch = FrameScratch::default();
+        let mut bytes = Vec::new();
+        let mut completed = 0;
+        let mut previous_ms = None;
+        let mut frames = 0;
+        for (seq, offset, spec, tag, late) in [
+            (1, 0, tight, 1, false),
+            (2, 33_333_333, tight, 2, false),
+            (3, 83_333_333, padded, 9, true),
+            (5, 183_333_333, padded, 3, false),
+        ] {
+            let pts = start + offset;
+            let size = order.admitted_size(Some(tight), spec, (7, seq, seq, pts))?;
+            let observed = pts + if late { FRESH_NS + 1 } else { 0 };
+            let read = scratch.read_current(size, completed, pts, || {
+                with_fresh_video(pts, || Ok(observed), || Ok(()))
+            }, |dst| {
+                assert!(!late, "stale descriptor reached its snapshot read");
+                dst.fill(0xee);
+                dst[..8].fill(tag);
+                dst[spec.stride as usize..spec.stride as usize + 8].fill(tag + 10);
+                Ok(())
+            });
+            if late {
+                assert!(matches!(read, Err(SnapshotReadError::Gate(e))
+                    if e.kind() == io::ErrorKind::TimedOut));
+                assert_eq!(scratch.0.capacity(), 0);
+                assert_eq!((completed, previous_ms, frames),
+                    (start + 33_333_333, Some(33), 2));
+                continue;
+            }
+            read.unwrap();
+            let ms = relative_pts(start, pts, previous_ms)?;
+            let prefix = packet_prefix(ms, spec.row()? * spec.height as usize);
+            let mut partial = false;
+            assert!(write_packet_chunks(
+                [prefix.as_slice()].into_iter().chain(spec.payload(scratch.pixels())?),
+                &mut partial, |data, _| {
+                    // A short write cannot add row padding or another packet.
+                    let count = data.len().min(3);
+                    bytes.extend_from_slice(&data[..count]);
+                    Ok(PipeWriteAttempt::Written(count))
+                },
+            )?);
+            assert!(partial);
+            completed = pts;
+            previous_ms = Some(ms);
+            frames += 1;
+        }
+
+        // The skipped/absent frames did not get duplicated to fit nominal FPS.
+        // Decode the actual bytes with the module's existing Matroska reader.
+        let mut stream = bytes.as_slice();
+        for (ms, tag) in [(0, 1), (33, 2), (183, 3)] {
+            let cluster = mkv_next(&mut stream)?.unwrap();
+            assert_eq!(cluster.id, 0x1f43b675);
+            let mut body = cluster.body;
+            let timecode = mkv_next(&mut body)?.unwrap();
+            assert_eq!(timecode.id, 0xe7);
+            assert_eq!(mkv_uint(timecode.body)?, ms);
+            let block = mkv_next(&mut body)?.unwrap();
+            assert_eq!(block.id, 0xa3);
+            assert_eq!(&block.body[..4], &[0x81, 0, 0, 0x80]);
+            assert_eq!(&block.body[4..], [vec![tag; 8], vec![tag + 10; 8]].concat());
+            assert!(body.is_empty());
+        }
+        assert!(stream.is_empty());
+        assert_eq!(frames, 3);
+
+        // A descriptor can be new, well-sized and fresh in isolation while
+        // arriving beyond the last completed packet's continuity horizon.
+        let pts = completed + FRESH_NS + 1;
+        let size = order.admitted_size(Some(tight), padded, (7, 6, 6, pts))?;
+        let result = scratch.read_current(size, completed, pts, || {
+            panic!("broken timeline reached freshness/read admission");
+        }, |_| panic!("broken timeline reached its snapshot read"));
+        let Err(SnapshotReadError::Surface(err)) = result else {
+            panic!("expected a terminal surface gap");
+        };
+        assert_eq!(scratch.0.capacity(), 0);
+        assert_eq!(capture_end(Err(err), true, true, true).unwrap_err().to_string(),
+            "source video timeline interrupted");
+        Ok(())
+    }
+
+    #[test]
     fn ui_w12_recording_rejects_foreign_epoch_replay_and_out_of_order_timestamp(){
         let mut order=FrameOrder::default();
         assert!(!order.accept(0,1,1,1));

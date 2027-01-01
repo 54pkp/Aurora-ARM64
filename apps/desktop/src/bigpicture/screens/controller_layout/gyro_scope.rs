@@ -1079,4 +1079,121 @@ mod tests {
         assert_eq!(cfg.gyro_behavior, GyroBehaviorMode::Off);
     }
 
+
+    #[test]
+    fn m48p_manual_gate_cancel_then_off_leaves_other_game_and_set_bindings_intact() {
+        let app = 42;
+        let manual: BindingChoice = serde_json::from_value(serde_json::json!({"Custom":"1".repeat(32)})).unwrap();
+        let scope = serde_json::json!({
+            "scope_version": 2, "owner": 76561197960265735_u64, "account": 7,
+            "login_epoch": 3, "game": app, "choice": manual,
+            "layout_sha256": "a".repeat(64), "copy_sha256": "b".repeat(64),
+            "device": {"backend":"SDL3","id":"sdl-fixture","generation":7,"epoch":"fixture",
+                       "vendor":1,"product":2,"gyro_source":"imu-a"},
+            "gyro_set_version": 1, "set": "Foot", "index": 0,
+            "gyro_layer": "Focus", "gyro_layer_index": 2,
+        });
+        let mut sibling = scope.clone();
+        sibling["set"] = "Drive".into();
+        sibling["index"] = 1.into();
+        let mut foreign_game = scope.clone();
+        foreign_game["game"] = 43.into();
+        let mut foreign_layout = scope.clone();
+        foreign_layout["layout_sha256"] = "c".repeat(64).into();
+        let mut replacement = scope.clone();
+        replacement["device"]["gyro_source"] = "imu-b".into();
+        let caps = GyroEditorCapabilities {
+            output: GyroOutputCapability::NativePad,
+            activation: GyroActivationCapabilities {
+                trackpad_touch: GyroActivationCapability::Supported, ..Default::default()
+            },
+        };
+        let lost = GyroEditorCapabilities {
+            activation: GyroActivationCapabilities {
+                trackpad_touch: GyroActivationCapability::Missing, ..caps.activation
+            },
+            ..caps
+        };
+        let empty = ScopedAxisTuning::default();
+        let original = ScopedAxisTuning {
+            gyro_mode: ScopedGyroMode::AsMouse,
+            gyro_gate: Some(ScopedGyroGate {
+                activation: GyroActivation::ButtonHold, button_mask: activation_buttons()[0].1,
+            }),
+            gyro_mouse_response: ScopedGyroResponse {
+                sensitivity_pct: Some(137), deadzone_deg_s: Some(6),
+            },
+            ..empty
+        };
+        let new_gate = ScopedAxisTuning {
+            gyro_gate: Some(ScopedGyroGate {
+                activation: GyroActivation::StickTouch, button_mask: 0,
+            }),
+            ..original
+        };
+        let mut cfg = GameControllerConfig {
+            gyro_behavior: GyroBehaviorMode::AsRightStick, ..Default::default()
+        };
+        for target in [&scope, &sibling, &foreign_layout] {
+            assert!(NativeAxisGroup::set(app, &mut cfg.native_axes, target, empty, original));
+        }
+        let mut other_game = vec![];
+        assert!(NativeAxisGroup::set(43, &mut other_game, &foreign_game, empty, original));
+        let initial = cfg.native_axes.clone();
+
+        let mut review = ActivationReview::default();
+        assert!(review.stage_candidate(&scope, original, new_gate, caps, true, false, 20));
+        assert_eq!(review.save_candidate_for(&scope, original, caps, true, false, 20), None);
+        assert_eq!(review.save_candidate_for(&scope, original, caps, true, false, 21), Some(new_gate));
+        for other in [&sibling, &foreign_layout, &foreign_game, &replacement] {
+            assert_eq!(review.save_candidate_for(other, original, caps, true, false, 21), None);
+        }
+        assert_eq!(review.save_candidate_for(&scope, original, lost, true, false, 21), None);
+        assert!(!review.project(&scope, original, vec![],
+            choices_for(original, lost, true, GyroBehaviorMode::Off), true)
+            .intents.contains(&Some(ActivationPick::Save)));
+        assert!(client::pads::gyro_source_review_pending(&cfg.native_axes, &replacement));
+
+        let visit = Visit { owner: 7, game: app, opened: 1 };
+        let origin = ReviewOrigin::Card(2, "drop", 0);
+        let mut picker = Picker {
+            view: View::ConfigChoice,
+            config_review: Some(ConfigReview {
+                kind: ReviewKind::Gyro, origin, scope: visit, saved: manual,
+                revision: 0, expected: cfg.clone(), devices: vec![], document: None,
+                sets: None, native_scope: None, endpoint: None, axis_ticket: None,
+                native_epochs: (0, 0, 0), virtual_pref: None, deadzone: DeadzoneReadback::Unavailable,
+                trigger_committed: false, gyro_activation: review,
+            }),
+            ..Default::default()
+        };
+        assert!(picker.back());
+        assert!(picker.config_review.is_none() && picker.view == View::Browse);
+        assert_eq!(picker.config_return.unwrap().id(visit, picker.epoch), origin.id(visit, picker.epoch));
+        assert_eq!(cfg.native_axes, initial);
+        assert_eq!(ActivationReview::default().save_candidate_for(
+            &scope, original, caps, true, false, 22), None);
+
+        // Save a *fresh* proposal, then turn Off after that gate becomes unavailable.
+        let mut fresh = ActivationReview::default();
+        assert!(fresh.stage_candidate(&scope, original, new_gate, caps, true, false, 23));
+        let saved = fresh.save_candidate_for(&scope, original, caps, true, false, 24).unwrap();
+        assert!(NativeAxisGroup::set(app, &mut cfg.native_axes, &scope, original, saved));
+        let off = choices_for(saved, lost, true, GyroBehaviorMode::AsRightStick)
+            .into_iter().find(|(caption, _)| caption == GyroBehaviorMode::Off.label()).unwrap().1.unwrap();
+        assert_eq!(off, ScopedAxisTuning { gyro_mode: ScopedGyroMode::Off, ..saved });
+        assert!(!NativeAxisGroup::set(app, &mut cfg.native_axes, &scope, original, off));
+        assert!(NativeAxisGroup::set(app, &mut cfg.native_axes, &scope, saved, off));
+        assert_eq!(fresh.save_candidate_for(&scope, off, caps, true, false, 25), None);
+        let wire = serde_json::to_vec(&cfg.native_axes).unwrap();
+        let loaded: Vec<NativeAxisGroup> = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(NativeAxisGroup::desired(app, &loaded, &scope), Some(off));
+        for other in [&sibling, &foreign_layout] {
+            assert_eq!(NativeAxisGroup::desired(app, &loaded, other), Some(original));
+        }
+        assert_eq!(NativeAxisGroup::desired(43, &other_game, &foreign_game), Some(original));
+        assert_eq!(cfg.gyro_behavior, GyroBehaviorMode::AsRightStick);
+        assert_eq!(overview_saved_label(GyroBehaviorMode::Off, &scope, &cfg, app), GyroBehaviorMode::Off.label());
+    }
+
 }

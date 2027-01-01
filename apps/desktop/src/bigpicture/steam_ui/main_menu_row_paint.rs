@@ -545,6 +545,75 @@ mod dark_tint_tests {
     use super::*;
     use crate::test_textures::FrameTextures;
 
+
+    #[test]
+    fn w53_compact_running_card_and_commands_keep_separate_ink() {
+        let first = "超长前台游戏名称 Long foreground game ".repeat(24);
+        let second = "Другой длинный заголовок Background becomes foreground ".repeat(24);
+        for (dpr, s, pane_width) in [(1.0_f32, 1.0_f32, 230.0_f32), (1.42, 2.70, 158.0), (1.50, 2.85, 143.0)] {
+            let ctx = egui::Context::default();
+            super::super::install_main_menu_test_fonts(&ctx);
+            let mut textures = FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(2.0 * pane_width + 24.0, 640.0));
+            for (title, commands) in [
+                (Some(first.as_str()), &["Resume game", "Exit game"][..]),
+                (Some(second.as_str()), &["Resume game", "Exit game"][..]),
+                (Some(second.as_str()), &["Exiting game..."][..]),
+                (None, &[][..]),
+            ] {
+                let card = Rect::from_min_size(pos2(12.0, 36.0), vec2(pane_width, 48.0 * s));
+                let mut control_rows = Vec::new();
+                let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                let mut output = ctx.run_ui(input, |ui| {
+                    if let Some(title) = title {
+                        paint_main_menu_row_face(
+                            &ui.painter().with_clip_rect(card), card, MenuPane::Root, s,
+                            title, icons::CARET_RIGHT, icons::PLAY, false, false, MenuTitle::SteamGame,
+                            true, 1.0, false, 1.1, |_| true,
+                        );
+                    }
+                    let mut y = card.top();
+                    for label in commands {
+                        let height = running_control_row_height(ui.painter(), pane_width, s, label, 48.0 * s, screen.height());
+                        let rect = Rect::from_min_size(pos2(card.right(), y), vec2(pane_width, height));
+                        control_rows.push(rect);
+                        paint_main_menu_row_face(
+                            &ui.painter().with_clip_rect(rect), rect, MenuPane::RunningControls, s,
+                            label, "", icons::PLAY, *label == "Exit game", false, MenuTitle::Ordinary,
+                            true, 1.0, false, 1.1, |_| true,
+                        );
+                        y += height;
+                    }
+                });
+                textures.finish(&mut output);
+                assert!((output.pixels_per_point - dpr).abs() < 0.001);
+                let shape = |label: &str| output.shapes.iter().find_map(|sh| match &sh.shape {
+                    Shape::Text(t) if t.galley.job.text == label => Some((sh.clip_rect, t)),
+                    _ => None,
+                });
+                for old in [&first, &second] {
+                    assert_eq!(shape(old).is_some(), title == Some(old.as_str()));
+                }
+                if let Some(title) = title {
+                    let (clip, glyph) = shape(title).expect("current game title");
+                    let (caret_clip, caret) = shape(icons::CARET_RIGHT).expect("current game disclosure");
+                    assert!(glyph.galley.elided && glyph.galley.rows.len() == 1);
+                    assert!(card.contains_rect(clip) && card.contains_rect(caret_clip));
+                    assert!(clip.right() + 1.0 / dpr <= caret.pos.x);
+                }
+                for label in ["Resume game", "Exit game", "Exiting game..."] {
+                    assert_eq!(shape(label).is_some(), commands.contains(&label));
+                }
+                for (&label, row) in commands.iter().zip(control_rows) {
+                    let (clip, glyph) = shape(label).expect("current running control");
+                    assert!(row.contains_rect(clip) && clip.left() >= card.right());
+                    assert!(glyph.galley.size().y <= row.height() && glyph.galley.size().x > 0.0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn w41_squeezed_running_title_keeps_icon_visible_text_and_caret() {
         let ctx=egui::Context::default();

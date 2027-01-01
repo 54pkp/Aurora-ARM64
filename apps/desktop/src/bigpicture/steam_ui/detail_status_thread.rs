@@ -8,7 +8,7 @@ use client::{DetailFriendThreadVisit, HomeFriendThreadAccess, HomeFriendThreadPe
 use client::feed::{FriendThreadComment, FriendThreadCursor, FriendThreadReadError};
 use egui::{Color32, Context, Id, Rect, Ui, pos2, vec2};
 use model::detail_social::AppUserNewsEvent;
-use std::{collections::HashSet, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, Mutex}, time::Duration};
 use i18n::t;
 use ui::widgets as w;
 
@@ -449,6 +449,20 @@ fn parent_view(parent: Option<(Scroller, f32)>, scale: Option<f32>, opener: Opti
     position.pos = saved.pos;
     position.target = saved.target;
     (position, tab)
+}
+
+// Navigation writes the retiring reader's focus into the hidden parent's memory.
+// Only replace that exact entry. A missing or revised source may restore inert
+// coordinates and the Activity tab, not the no-longer-present Comments opener.
+fn repair_inactive_parent(
+    memory: &mut HashMap<String, Id>, scroll: &mut HashMap<String, Scroller>,
+    key: &str, last_focus: Option<Id>, parent: (Scroller, f32), opener: Option<Id>, tab: Id,
+) {
+    let Some(last_focus) = last_focus else { return; };
+    let Some(remembered) = memory.get_mut(key).filter(|id| **id == last_focus) else { return; };
+    let (position, focus) = parent_view(Some(parent), None, opener, tab);
+    *remembered = focus;
+    scroll.insert(format!("{key}/page"), position);
 }
 
 fn can_append(rows: &[FriendThreadComment], next: &[FriendThreadComment]) -> bool {
@@ -950,14 +964,15 @@ pub(super) fn retire_elsewhere(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> O
         bp.focus.moved = true;
         bp.recording_fresh_a = false;
         f.lb = false; f.rb = false; f.start = false;
-    } else if reader.origin.owner_current(f.app) && current_source(&reader, f.app)
+    } else if reader.origin.owner_current(f.app)
+        && bp.page() != Page::Game(reader.origin.nav.app)
         && bp.stack.contains(&Page::Game(reader.origin.nav.app))
-        && reader.last_focus.is_some_and(|id| bp.memory.get(&reader.parent_key) == Some(&id))
     {
-        // Navigation that left the detail page remembered only the retired
-        // reader focus. Restore just that exact saved parent, not another page.
-        bp.memory.insert(reader.parent_key.clone(), reader.origin.focus());
-        bp.scroll.insert(format!("{}/page", reader.parent_key), reader.parent_scroll);
+        // Do not rewrite a newly opened visit of this same AppID, even
+        // if it happens to share the parent key.
+        let opener = current_source(&reader, f.app).then(|| reader.origin.focus());
+        repair_inactive_parent(&mut bp.memory, &mut bp.scroll, &reader.parent_key, reader.last_focus,
+            (reader.parent_scroll, reader.parent_scale), opener, reader.origin.nav.tab.id());
     }
     reader.fail(Stage::Unavailable);
     let key = key(ctx);
@@ -2586,6 +2601,78 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m48p_deleted_status_and_app_switch_restore_only_ancestor_activity() {
+        for scale in [1.0_f32, 1.5] {
+            for deleted in [false, true] {
+                let ctx = Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                let mut textures = crate::test_textures::FrameTextures::default();
+                with_reader_env(&ctx, 42, |app, bp, origin, _| {
+                    let draft = "synthetic multiline draft\\nnot published";
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    app.client = client::Client::from_sender(tx);
+                    let (stored, _) = install_synthetic_reader(&ctx, app, origin, scale, draft, true, true);
+                    let parent_key = bp.page_state_key();
+                    let parent_scroll_key = format!("{parent_key}/page");
+                    let old_focus = origin.screen().with(("thread-action-card", "reply"));
+                    {
+                        let mut reader = stored.lock().unwrap();
+                        reader.parent_key = parent_key.clone();
+                        reader.parent_scroll.pos = 108.0 * scale;
+                        reader.parent_scroll.target = 120.0 * scale;
+                        reader.last_focus = Some(old_focus);
+                        assert!(current_source(&reader, app));
+                    }
+                    bp.focus.current = Some(old_focus);
+                    bp.scroller("page").pos = 485.0 * scale;
+                    bp.scroller("page").target = 495.0 * scale;
+                    // The normal navigation path must save the actual old reader
+                    // focus; do not inject the ancestor's memory after opening B.
+                    bp.open(Page::Game(99), 2.0);
+                    assert_eq!(bp.memory.get(&parent_key), Some(&old_focus));
+                    assert!(bp.stack.contains(&Page::Game(42)));
+                    let next_focus = Id::new("other-app-selection");
+                    bp.focus.current = Some(next_focus);
+                    bp.scroller("page").pos = 9.0;
+                    bp.scroller("page").target = 19.0;
+                    if deleted {
+                        let Some(client::Command::LoadAppUserNews { read, .. }) =
+                            app.state.refresh_app_user_news(42, origin.nav.language)
+                        else { panic!("expected synthetic detail news refresh"); };
+                        app.state.apply(&client::Event::DetailUserNews { read, result: Ok(vec![]) });
+                        assert!(origin.source(&app.state).is_none());
+                    }
+                    let view = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
+                    let mut raw = RawInput { screen_rect: Some(view), focused: true, time: Some(2.0),
+                        ..Default::default() };
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let mut actions = Vec::new();
+                        let mut frame = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                            s: scale, view, pad: 24.0, now: 2.0, x: false, y: false, lb: false,
+                            rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                        assert!(retire_elsewhere(bp, ui, &mut frame).is_none());
+                        assert!(actions.is_empty());
+                    });
+                    textures.finish(&mut out);
+                    assert!(saved(&ctx).is_none());
+                    let final_reader = stored.lock().unwrap();
+                    assert!(final_reader.actions.draft.is_empty() && final_reader.actions.editor.is_none());
+                    assert!(!final_reader.actions.sending && final_reader.actions.pending.is_none());
+                    let expected = if deleted { DetailTab::Activity.id() } else { origin.focus() };
+                    assert_eq!(bp.memory.get(&parent_key), Some(&expected));
+                    let parent = bp.scroll.get(&parent_scroll_key).unwrap();
+                    assert_eq!((parent.pos, parent.target), (108.0 * scale, 120.0 * scale));
+                    assert_eq!(bp.focus.current, Some(next_focus));
+                    let next = bp.scroller("page");
+                    assert_eq!((next.pos, next.target), (9.0, 19.0));
+                    assert!(rx.try_recv().is_err());
+                });
+            }
+        }
+    }
 
     #[test]
     fn m43k_detail_editor_back_requires_current_escape_or_pad_edge() {

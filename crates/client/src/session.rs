@@ -9375,7 +9375,7 @@ struct Online {
     web: crate::market::OwnedWebCache,
     // Replace the cell at request time. A stale async reply can fill only its old cell.
     sale_assets: HashMap<(AppId, u64), SaleAssetSnapshot>,
-    sale_rules: HashMap<(AppId, String), std::sync::Arc<std::sync::OnceLock<model::fees::Rules>>>,
+    sale_rules: HashMap<(AppId, String), crate::market::MarketQuoteOwner>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     collection_epoch: Option<(u64, login_events::LoginEvents)>,
     // A reconnect can retain the login and app while replacing the connection.
@@ -20084,35 +20084,45 @@ impl Online {
         if self.link != Link::Online || self.wallet_currency != Some(currency) {
             return;
         }
-        let evidence = full.then(|| {
-            let cell = std::sync::Arc::new(std::sync::OnceLock::new());
-            self.sale_rules.insert((app_id, hash_name.clone()), cell.clone());
-            cell
+        let attempt = full.then(|| {
+            let key = (app_id, hash_name.clone());
+            // Retire the old owner before dispatching this read, even for the
+            // same item/currency. Currency changes and disconnect already
+            // clear the owner map before replacing the login-scoped sink.
+            self.sale_rules.remove(&key);
+            let owner = crate::market::MarketQuoteOwner::new(currency);
+            let attempt = owner.attempt();
+            self.sale_rules.insert(key, owner);
+            attempt
         });
         let (conn, me, refresh, cache) = (self.conn.clone(), self.me, self.refresh_token.clone(), self.web.clone());
         self.with_web(&scope.events, move |web, sink| async move {
             let hash = &hash_name;
             let country_code = &country;
             let result = crate::market::one_market_price_attempt(
-                &cache, web, full, retry_web,
+                &cache, web, full, retry_web, attempt.as_ref(),
                 || async { crate::market::web(&conn, me, &refresh, &cache).await },
                 |web| async move {
                     crate::market::price(web.as_deref(), app_id, hash, currency, country_code, full).await
                 },
             ).await;
-            if let (Some(cell), Ok(quote)) = (evidence, &result) {
-                if let Some(rules) = quote.fee_rules.filter(|_| quote.currency == currency) { let _ = cell.set(rules); }
+            if let Some(attempt) = attempt {
+                attempt.publish(result, |result| sink(Event::MarketPrice { app_id, hash_name, full, result }));
+            } else {
+                // Overviews have their existing independent reducer and can
+                // neither acquire nor replace full-quote fee evidence.
+                sink(Event::MarketPrice { app_id, hash_name, full, result });
             }
-            sink(Event::MarketPrice { app_id, hash_name, full, result });
         });
     }
 
     fn sell_item(&mut self, app_id: AppId, context_id: u64, asset_id: u64, amount: u64, receive: u64, sink: &Sink) {
         let permitted = self.sale_assets.get(&(app_id, context_id)).and_then(|cell| cell.get())
             .and_then(|assets| assets.get(&asset_id)).is_some_and(|(name, item_rate, available)| {
-                let rules = self.sale_rules.get(&(app_id, name.clone())).and_then(|cell| cell.get());
+                let rules = self.sale_rules.get(&(app_id, name.clone()))
+                    .and_then(|owner| owner.rules(self.wallet_currency));
                 amount > 0 && amount <= *available && receive > 0 && receive <= i32::MAX as u64
-                    && crate::market::wallet_fee_rate(self.wallet_currency, rules, *item_rate).is_ok()
+                    && crate::market::wallet_fee_rate(self.wallet_currency, rules.as_ref(), *item_rate).is_ok()
             });
         if !permitted {
             sink(Event::ItemListed { app_id, context_id, asset_id, result: Err("Current market fee quote unavailable".into()) });

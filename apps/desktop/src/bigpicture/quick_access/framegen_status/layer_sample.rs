@@ -17,6 +17,13 @@ impl LegacyLayerLaunches {
         }
     }
 
+    /// A fresh revision-bearing receipt proves this slot can carry ownership.
+    /// A later revisionless writer cannot downgrade that proof, even if the
+    /// sampler missed the prior process or recreates its output scope.
+    pub(super) fn require_versioned(&mut self, app: u32) {
+        self.0.insert(app, None);
+    }
+
     pub(super) fn allows(&self, (app, revision): (u32, u64)) -> bool {
         self.0.get(&app).copied().flatten() == Some(revision)
     }

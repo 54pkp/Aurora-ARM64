@@ -118,7 +118,12 @@ impl Timeline {
             // The frontier can arrive after capture armed a new scope. Lose
             // this history, never an unrelated replacement's first receipt.
             history.discard_ticket(source);
+            // Losing the scope mapping does not undo a validated observation
+            // of an empty queue. Keep that evidence for a subsequent clock
+            // loss; otherwise it can replay the unsubmitted pre-gap suffix.
+            let queue_end = self.queue_end;
             self.reset();
+            self.queue_end = queue_end;
         }
     }
 
@@ -3030,5 +3035,76 @@ mod tests {
         assert_eq!(next.sequence, fresh.sequence + 1);
         assert!(out[..FRAME].iter().all(|&v| v == 0.0));
         assert!(out[FRAME..].iter().all(|&v| v == -0.25));
+    }
+
+    #[test]
+    fn m48p_clock_gap_after_stale_scope_publish_cuts_old_pcm_but_keeps_recovery() {
+        use super::super::{Pull, Signal};
+
+        let signal = Signal::default();
+        let source = PresentedQueue::new();
+        let old = scope(14);
+        let resumed = scope(15);
+        assert!(signal.verify() && source.attach_once() && source.arm_scope(old));
+        let mut player = Playout::new(0);
+        let base = PcmTime::now();
+        signal.arm_pcm_watch(base);
+        let submit = |p: &mut Playout, ms, pcm: &mut [i16], pull: &mut Pull| {
+            let t = at(base, ms);
+            p.sync_epoch(&signal);
+            let mut chunk = p.staged.fill_checked(pull, &signal, &source, p.epoch, true, pcm, || t);
+            p.prepare_submit(&signal, &source, t, &mut chunk, pcm);
+            assert!(chunk.media_ok && chunk.contiguous);
+            assert!(p.complete_submit(&signal, &source, &chunk, pcm, pcm.len() / 2,
+                NS + ms * 1_000_000, t).unwrap());
+        };
+        let graph = |p: &mut Playout, ms, queued| {
+            let t = at(base, ms);
+            let mut c = report(ms);
+            c.delay = 0;
+            c.buffered = 0;
+            c.queued = queued;
+            p.observe_clock(Some((c, t, t)), &source);
+        };
+
+        let mut loud: Pull = Box::new(|o| o.fill(0.5));
+        let n = FRAME + 256;
+        let mut old_pcm = [0i16; (FRAME + 256) * 2];
+        submit(&mut player, 0, &mut old_pcm, &mut loud);
+        assert_eq!(player.staged.cursor, 256);
+        assert_eq!(player.stable_samples, 256);
+        graph(&mut player, 10, 960);
+        graph(&mut player, 20, 480);
+        assert_eq!(player.clock.presented.unwrap().frontier, (n - 480) as u64);
+
+        // The validated end and a rejected reference are independent:
+        // capture can rearm just before the actual device queue reaches zero.
+        assert!(source.arm_scope(resumed));
+        let fresh = source.begin_window().unwrap();
+        graph(&mut player, 30, 0);
+        assert!(player.history.ticket.is_none());
+        let mut out = [f32::NAN; PLAYED_WINDOW];
+        assert!(source.try_copy(resumed, at(base, 30), &mut out).is_none());
+        player.observe_clock(None, &source); // no new buffer accepted, still the same end
+        assert_eq!(player.staged.cursor, FRAME, "clock loss replayed a pre-gap suffix");
+        assert_eq!(player.stable_samples, 0);
+        assert!(source.begin_window().unwrap().same_scope(fresh));
+
+        // Recovery uses new muted PCM, not the old stream's overlap/partial credit.
+        let mut silent: Pull = Box::new(|_| {});
+        let count = PLAYED_WINDOW + 128;
+        let mut pcm = [1i16; (PLAYED_WINDOW + 128) * 2];
+        submit(&mut player, 35, &mut pcm, &mut silent);
+        assert!(pcm.iter().all(|&v| v == 0));
+        assert_eq!(player.history.start, n as u64);
+        assert_eq!(player.accepted, (n + count) as u64);
+        graph(&mut player, 45, 128);
+        assert!(source.try_copy(resumed, at(base, 45), &mut out).is_none());
+        graph(&mut player, 58, 128);
+        assert!(source.try_copy(old, at(base, 58), &mut out).is_none());
+        let receipt = source.try_copy(resumed, at(base, 58), &mut out).unwrap();
+        assert_eq!(out, [0.0; PLAYED_WINDOW]);
+        assert!(source.receipt_current(resumed, receipt.sequence));
+        assert!(source.try_copy(resumed, at(base, 58), &mut out).is_none());
     }
 }

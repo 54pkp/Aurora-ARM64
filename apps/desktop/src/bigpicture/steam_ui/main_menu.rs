@@ -2666,6 +2666,66 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn w53_game_pane_return_rebinds_only_current_launch_and_never_reuses_receipts() {
+        let library = main_menu_item_id("library");
+        let opener = running_game_item_id();
+        let resume = main_menu_item_id("resume-game");
+        let exit = main_menu_item_id("stop");
+        let rect = Rect::from_min_size(pos2(120.0, 36.0), vec2(122.0, 46.0));
+        let row = |id, target| MainMenuRow {
+            id, target, icon: "", label: String::new(), end_mark: "", active_route: false, danger: false,
+        };
+        let a = RunningRootOwner { owner: 1, login: 2, account: None, playing_revision: 7, app: Some(42), shortcut: None };
+        let b = RunningRootOwner { playing_revision: 8, app: Some(43), ..a };
+        let idle = RunningRootOwner { playing_revision: 9, app: None, ..b };
+        let a_frame = MenuPresentation {
+            frame: 1, scope: MainMenuScope { owner: a.owner, login: a.login, playing_revision: a.playing_revision, page: 4, account: a.account },
+            viewport: egui::ViewportId::ROOT, running: Some((42, true, true, false)), shortcut: None,
+            right_pane: true, in_game_drawer: true,
+        };
+        let b_frame = MenuPresentation {
+            frame: 2, scope: MainMenuScope { playing_revision: b.playing_revision, ..a_frame.scope },
+            running: Some((43, true, true, false)), ..a_frame
+        };
+        let mut selection = MainMenuSelection::default();
+        let mut focus = Focus::default();
+        focus.current = Some(opener);
+        assert!(!selection.observe_running_root(a, &mut focus, library));
+        {
+            let mut first = selection.observe(a_frame, true, true);
+            assert_eq!(first.presented(&row(resume, MainMenuTarget::ResumeGame(42)), rect, true), (false, false));
+            assert_eq!(first.presented(&row(exit, MainMenuTarget::ExitGame(42)), rect, true), (false, false));
+        }
+        selection.publish(a_frame, true, false);
+        {
+            let mut switched = selection.observe(b_frame, true, true);
+            // Permanent IDs and matching rectangles do not make old game actions current.
+            assert_eq!(switched.presented(&row(resume, MainMenuTarget::ResumeGame(43)), rect, true), (false, false));
+            assert_eq!(switched.presented(&row(exit, MainMenuTarget::ExitGame(43)), rect, true), (false, false));
+        }
+        selection.publish(b_frame, true, false);
+        {
+            let mut same = selection.observe(MenuPresentation { frame: 3, ..b_frame }, true, true);
+            assert_eq!(same.presented(&row(resume, MainMenuTarget::ResumeGame(43)), rect, true), (true, false));
+            assert_eq!(same.presented(&row(exit, MainMenuTarget::ExitGame(43)), rect, true), (true, false));
+        }
+        // Model Menu::set_view's presentation reset on B, then give the
+        // painted root the old opener (same logical ID for every Steam app).
+        selection.clear();
+        assert!(!selection.observe_running_root(a, &mut focus, library));
+        assert_eq!(focus.current, Some(opener));
+        assert!(selection.observe_running_root(b, &mut focus, library));
+        assert_eq!(focus.current, Some(library));
+        assert!(focus.moved && !focus.by_pointer);
+        assert!(selection.observe_running_root(idle, &mut focus, library));
+        assert!(!selection.root_focus_known(opener));
+        assert_eq!(focus.current, Some(library));
+        assert!(!selection.native_footer_row_available(resume));
+        assert!(!selection.native_footer_row_available(exit));
+    }
+
     #[test]
     fn m28c_fenced_return_from_running_pane_hands_off_immediately_on_exit_or_switch() {
         let root = running_game_item_id();

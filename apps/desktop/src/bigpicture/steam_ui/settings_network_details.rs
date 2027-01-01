@@ -4024,6 +4024,129 @@ mod tests {
     }
 
     #[test]
+    fn m48p_network_leaf_wired_to_addressless_wifi_to_ipv6_retires_old_paint() {
+        use crate::bigpicture::system::net_diag::EthernetRoutes;
+        use egui::{Pos2, Shape, vec2};
+        let ssid = "公共图书馆访客无线";
+        let dns = (1..=8)
+            .map(|n| format!("2001:db8:deaf:abcf:1234:5678:9abc:{n}"))
+            .collect::<Vec<_>>();
+        let old_dns = vec!["198.51.100.53".to_owned()];
+        let eth = EthernetReadback {
+            status: EthernetStatus::Connected,
+            routes: Some(EthernetRoutes {
+                device: Some("eth-fixture".into()),
+                ipv4: "198.51.100.40/24".into(),
+                gateway4: "198.51.100.1".into(),
+                ipv6: None,
+                gateway6: None,
+                dns: old_dns.clone(),
+                dns_report_complete: true,
+                link_rate_kbps: Some(1_000_000),
+                reachability: EthernetReachability::Full,
+            }),
+        };
+        let ipv6 = CachedIpv6 {
+            address: Some(("2001:db8::d00d".parse().unwrap(), 64)),
+            gateway: Some("fe80::1".parse().unwrap()),
+            device: Some("wlan-fixture"),
+        };
+
+        for (dpr, scale, pct) in [(1.0, 1.0, 100), (1.42, 1.42, 142), (1.5, 1.5, 150)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            settings_paint::publish_native_text_scale(&ctx, pct);
+            let pane = Rect::from_min_size(pos2(50.0, 20.0), vec2(176.0, 126.0));
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+            let input = || {
+                let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point =
+                    Some(dpr);
+                raw
+            };
+            let mut nav = Navigation::default();
+            assert!(nav.enter(true, Some(7), 54.0, 61.0));
+            nav.bind_visit((4, 9));
+            for step in 0..4 {
+                let active_wifi = step != 0;
+                let wifi = CachedNetwork {
+                    link: if active_wifi { Link::Connected } else { Link::Unknown },
+                    status_label: None,
+                    observed_ssid: active_wifi.then_some(ssid),
+                    cache_active_ssid: active_wifi.then_some(ssid),
+                    cache_unsettled: false,
+                    address_receipt_current: step == 2,
+                    addresses: Some(CachedAddresses { ipv4: "", gateway: "", dns: &dns }),
+                    clock_status: None,
+                };
+                let mut out = ctx.run_ui(input(), |ui| {
+                    let scroll = nav.scroll_body(ui, pane, true, 18.0);
+                    assert!(scroll.interactive);
+                    assert_eq!(scroll.delta, if step == 0 { 0.0 } else { 18.0 },
+                        "the first paint cannot consume a previous visit's input");
+                    assert!(scroll.drag.is_none());
+                    let layout = prepare_network_details(
+                        ui, pane, pane.x_range(), scale, &wifi, Some(ipv6),
+                        (step == 0).then_some(&eth), None, None, None, false,
+                    );
+                    let row = |key| layout.rows.iter().find(|(r, _, _)| r.key == key).unwrap();
+                    assert_eq!(row("ipv4").0.value, t!("Unknown"));
+                    assert_eq!(row("gw").0.value, t!("Unknown"));
+                    let (name, name_layout, name_rect) = row("ssid");
+                    assert_eq!(name.value.as_str(), if step == 2 { ssid } else { t!("Unknown") });
+                    assert_eq!(name_layout.value.job.text, name.value);
+                    assert!(!name_layout.value.elided);
+                    assert!(name_layout.value.rect.width() <= name_rect.width() - 2.0 * name_layout.inset + 1.0);
+                    assert_eq!(row("ipv6").0.value.as_str(),
+                        if step == 2 { "2001:db8::d00d/64" } else { t!("Unknown") });
+                    assert_eq!(row("gw6").0.value.as_str(),
+                        if step == 2 { "fe80::1%wlan-fixture" } else { t!("Unknown") });
+                    if step == 0 {
+                        assert_eq!(row("wired-ipv4").0.value, "198.51.100.40/24");
+                        assert_eq!(row("wired-dns").0.value, "198.51.100.53");
+                    } else {
+                        assert!(layout.rows.iter().all(|(r, _, _)| !r.key.starts_with("wired-")));
+                    }
+                    let (r, measured, bounds) = row("dns");
+                    assert_eq!(r.value, if step == 2 { dns.join(", ") } else { t!("Unknown").to_owned() });
+                    assert_eq!(measured.value.job.text, r.value);
+                    assert!(!measured.value.elided);
+                    assert!(measured.value.rect.width() <= bounds.width() - 2.0 * measured.inset + 1.0,
+                        "DNS exceeded the padded width at DPR {dpr}");
+                    if step == 2 {
+                        assert!(measured.value.rows.len() >= 8);
+                        let mut offset = bounds.top();
+                        let tail = bounds.bottom() - pane.height();
+                        for _ in 0..32 {
+                            let origin = pane.top() - offset;
+                            let top = bounds.translate(vec2(0.0, origin));
+                            match readout_page_scroll(top, pane, origin, measured.page_overlap()) {
+                                Some(next) => {
+                                    assert!(next > offset && next <= tail + 0.5);
+                                    offset = next;
+                                }
+                                None => break,
+                            }
+                        }
+                        assert!((offset - tail).abs() <= 0.5, "the final DNS line was not reached");
+                    }
+                    let rect = bounds.translate(vec2(0.0, pane.top() - bounds.top()));
+                    let painter = ui.painter().with_clip_rect(pane);
+                    measured.paint(&painter, rect);
+                    assert!(nav.current_visit((4, 9)));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Text(s)
+                    if s.galley.job.text == (if step == 2 { dns.join(", ") } else { t!("Unknown").to_owned() })
+                        && shape.clip_rect == pane)));
+            }
+            let back = nav.back().expect("original Internet row and scroll restored");
+            assert_eq!(back, ReturnFocus { row: entry_id(), row_index: Some(7), scroll: 54.0, scroll_target: 61.0 });
+            assert!(!nav.is_open());
+        }
+    }
+
+    #[test]
     fn m29p_ethernet_reads_portal_limited_and_full_from_selected_port() {
         use crate::bigpicture::system::net_diag::{
             EthernetWitness, ethernet_samples, project_ethernet,

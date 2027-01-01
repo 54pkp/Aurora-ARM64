@@ -1145,6 +1145,12 @@ impl StandaloneHudSampler {
                     && report.fresh_at(*stamp, wall, now)
             });
         let layer = self.report_lifetime.read(sample, launch, now, wall, observed_until);
+        #[cfg(any(test, target_os = "linux"))]
+        if let Some((report, _)) = layer
+            && !report.legacy && report.sample_window.is_some()
+        {
+            self.legacy_launches.require_versioned(launch.0);
+        }
         let advancing = self.counter.observe(layer.and_then(|(report, _)|
             sample.map(|(stamp, _)| (stamp, report))));
         let recovered = self.clock_recovery.accept(
@@ -1455,6 +1461,79 @@ mod standalone_tests {
         assert_eq!(read(&mut hud, b, 10, 10, rates_a(Some(100))), blank);
         assert_eq!(read(&mut hud, b, 10, 10, rates_b(Some(7))), native_b(None));
         assert_eq!(read(&mut hud, b, 11, 11, rates_b(Some(8))), native_b(Some(8)));
+    }
+
+    #[test]
+    fn first_visible_hud_cannot_downgrade_a_verified_producer_after_output_loss() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+
+        let wall = UNIX_EPOCH + Duration::from_secs(100);
+        let mono = Instant::now();
+        let sec = Duration::from_secs;
+        // No earlier draw of this AppID: the prior process could have run
+        // with the HUD off. The shared status filename is not process evidence.
+        let current = (7, 4);
+        let mut hud = StandaloneHudSampler::default();
+        let select = |hud: &mut StandaloneHudSampler, tick, scope: Option<(Launch, u64)>| {
+            let (launch, generation) = scope.map_or((None, None), |(l, g)| (Some(l), Some(g)));
+            hud.select_scope(launch, generation, StandaloneRead::ReportOnly,
+                wall + sec(tick), mono + sec(tick));
+        };
+        let read = |hud: &mut StandaloneHudSampler, active: Launch, generation, tick, fields: &str| {
+            let stamp = wall + sec(tick);
+            let at = mono + sec(tick);
+            let raw = format!(r#"{{"app_id":"{}","fg_active":true{fields}}}"#, active.0);
+            hud.observed = Some(Observed {
+                launch: active, output_generation: Some(generation), at, direct: None,
+                layer: parse_current_file(raw.as_bytes(), active, hud.scope_started.unwrap(), stamp, stamp)
+                    .and_then(|r| r.seal_sample(stamp, stamp, at)).map(|r| (stamp, r)),
+            });
+            let (metrics, layer, _) = hud.readout_at(active, at, stamp);
+            (layer.and_then(|r| r.native_mfps), metrics.output_fps, metrics.generated)
+        };
+        let blank = (None, None, None);
+        select(&mut hud, 0, Some((current, 4)));
+        assert_eq!(read(&mut hud, current, 3, 1,
+            r#","launch_revision":4,"output_fps":160,"actual_gen_frames":80"#), blank,
+            "a versioned result from the wrong output must not retire first-launch compatibility");
+        assert_eq!(read(&mut hud, current, 4, 2,
+            r#","launch_revision":3,"output_fps":190,"actual_gen_frames":90"#), blank);
+        assert_eq!(read(&mut hud, current, 4, 3,
+            r#","native_fps":41.3,"output_fps":81.7,"actual_gen_frames":8"#),
+            (Some(41_300), Some(81.7), None), "a legacy-only first observation still works");
+        assert_eq!(read(&mut hud, current, 4, 4,
+            r#","native_fps":41.3,"output_fps":82.1,"actual_gen_frames":9"#),
+            (Some(41_300), Some(82.1), Some(9)));
+        assert_eq!(read(&mut hud, current, 4, 5,
+            r#","launch_revision":4,"native_fps":56.7,"output_fps":111.3,"actual_gen_frames":12"#),
+            (Some(56_700), Some(111.3), None));
+
+        // Refresh-rate/output generation changes while the layer is absent.
+        select(&mut hud, 6, None);
+        select(&mut hud, 7, Some((current, 5)));
+        assert_eq!(read(&mut hud, current, 5, 8, ""), blank);
+        let late_one = read(&mut hud, current, 5, 9,
+            r#","native_fps":40,"output_fps":160,"actual_gen_frames":400"#);
+        let late_two = read(&mut hud, current, 5, 10,
+            r#","native_fps":40,"output_fps":161,"actual_gen_frames":401"#);
+        assert_eq!((late_one, late_two), (blank, blank),
+            "two fresh mtimes cannot prove which instance wrote a versionless slot after a versioned receipt");
+        assert_eq!(read(&mut hud, current, 5, 11,
+            r#","launch_revision":4,"native_fps":0,"output_fps":10000,"actual_gen_frames":"bad""#),
+            (Some(0), None, None));
+        assert_eq!(read(&mut hud, current, 5, 12,
+            r#","launch_revision":4,"native_fps":52.5,"output_fps":101.1,"actual_gen_frames":10"#),
+            (Some(52_500), Some(101.1), None), "first recovered receipt does not prove an increment");
+        assert_eq!(read(&mut hud, current, 5, 13,
+            r#","launch_revision":4,"native_fps":52.5,"output_fps":103.1,"actual_gen_frames":11"#),
+            (Some(52_500), Some(103.1), Some(11)));
+        let next = (7, 6);
+        select(&mut hud, 14, Some((next, 5)));
+        assert_eq!(read(&mut hud, next, 5, 15,
+            r#","launch_revision":4,"output_fps":180,"actual_gen_frames":402"#), blank);
+        assert_eq!(read(&mut hud, next, 5, 16,
+            r#","launch_revision":6,"output_fps":97.3,"actual_gen_frames":1"#),
+            (None, Some(97.3), None));
     }
 
     #[test]

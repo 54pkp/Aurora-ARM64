@@ -529,4 +529,99 @@ mod tests {
         assert_eq!(frame(&mut second, 201, replacement, motion(201, [0.0, -20.0, 0.0]), false, center, center), center);
         assert_eq!(frame(&mut second, 202, replacement, motion(202, [0.0, -20.0, 0.0]), true, center, center), x(0.18));
     }
+
+    #[test]
+    fn m48p_calibration_and_reverse_gate_share_the_fresh_motion_boundary() {
+        use crate::pads::gyro::{
+            sdl_motion_frame, AimStream, FreshSdlRates, GyroActivation, GyroBehavior, GyroBias,
+            GyroConfig, GyroOrientation, GyroOutput, GyroTriggerState, MotionClock, TimedRate,
+        };
+        use crate::pads::LiveInput;
+
+        let setup = |activation, mask| GyroConfig {
+            behavior: GyroBehavior::AsRightStick,
+            orientation: GyroOrientation::HandheldPortrait,
+            activation, activation_button_mask: mask,
+            deadzone_deg_s: 5.0, sensitivity: 1.0, stick_full_scale_deg_s: 100.0,
+            ..Default::default()
+        };
+        let previous = setup(GyroActivation::ButtonHold, 0x1000);
+        let current = setup(GyroActivation::ButtonNotHeld, 0x2000);
+        let bias = |x, y| GyroBias { calibrated: true, offset_deg_s: [x, y, 0.0] };
+        let mut aim = AimStream::default();
+        let mut readings = FreshSdlRates::default();
+        let (mut floor, mut released) = (None, true);
+        let zero = [0, 0];
+        let t0 = Instant::now();
+        let mut frame = |aim: &mut AimStream, config: GyroConfig, tick, raw_buttons,
+                         observed: bool, axes, sample: Option<(u64, [f32; 3])>| {
+            let now = t0 + Duration::from_millis(tick);
+            let expired = readings.expire(now);
+            // An invalid/absent sensor observation retires held motion, but
+            // does not let the same timed packet renew its original age.
+            if !observed {
+                readings.discard();
+                aim.retire_live();
+            }
+            let fresh = sample.is_some_and(|(ns, rate)| {
+                let rad_s = rate.map(f32::to_radians);
+                let (_, rate) = sdl_motion_frame(false, [0.0; 3], true, rad_s).unwrap();
+                readings.accept(TimedRate {
+                    clock: MotionClock::SdlDevice,
+                    ns: ns * 1_000_000,
+                    degrees_per_second: rate.map(f32::to_degrees),
+                }, now)
+            });
+            let interrupted = expired | readings.take_discontinuity() | readings.take_clock_change();
+            if interrupted { aim.retire_live(); }
+
+            let report = observed.then(|| readings.current_report(now)).flatten();
+            let trigger = GyroTriggerState::from_live_input(
+                &LiveInput { raw_buttons, ..Default::default() },
+                false, if observed { config.activation_button_mask } else { 0 },
+            );
+            let admitted = aim.admit_scoped_live(report.is_some(), !interrupted && observed, fresh, trigger);
+            let permitted = allow_native_right(
+                &mut floor, &mut released, axes, axes, report.map(|(_, at)| at), now,
+            );
+            let projection = if admitted && permitted {
+                match aim.gamepad(report.map(|(rate, _)| rate.degrees_per_second), trigger) {
+                    Some(GyroOutput::RightStick { x, y }) =>
+                        Some([(x * 32767.0).round() as i16, (y * 32767.0).round() as i16]),
+                    other => panic!("live calibrated stick projection expected, got {other:?}"),
+                }
+            } else {
+                None
+            };
+            finish_read(axes, now, now, Duration::from_millis(20), projection).unwrap()
+        };
+        let diagonal = |x: f32, y: f32| [(x * 32767.0).round() as i16, (y * 32767.0).round() as i16];
+
+        assert!(aim.configure(42, Some(previous), bias(1.0, -1.0)));
+        let old_rate = [13.0, -17.0, 0.0]; // corrected [12,-16], mag=20; x*=.75,y*=.75.
+        assert_eq!(frame(&mut aim, previous, 1, 0x1000, true, zero, Some((1, old_rate))), zero);
+        assert_eq!(frame(&mut aim, previous, 2, 0x1000, true, zero, Some((2, old_rate))), diagonal(0.09, -0.12));
+
+        // Change the calibration when the new reverse gate first observes
+        // release. Neither the still-live old tuple nor an identical replay
+        // may acquire the new scope. The calibrated rest must stay centered.
+        assert!(aim.configure(42, Some(current), bias(-4.0, 3.0)));
+        assert_eq!(frame(&mut aim, current, 3, 0, true, zero, Some((2, old_rate))), zero);
+        assert_eq!(frame(&mut aim, current, 4, 0, true, zero, Some((4, [-4.0, 3.0, 0.0]))), zero);
+        let outside = [-16.0, 19.0, 0.0]; // corrected [-12,16], symmetric direction.
+        assert_eq!(frame(&mut aim, current, 5, 0, true, zero, Some((5, outside))), diagonal(-0.09, 0.12));
+
+        // Explicit interruption is shorter than either timeout. The same
+        // report cannot return; even the first *new* large sample only anchors.
+        assert_eq!(frame(&mut aim, current, 6, 0, false, zero, None), zero);
+        assert_eq!(frame(&mut aim, current, 7, 0, true, zero, Some((5, outside))), zero);
+        assert_eq!(frame(&mut aim, current, 8, 0, true, zero, Some((8, outside))), zero);
+        assert_eq!(frame(&mut aim, current, 9, 0, true, zero, Some((9, [-2.0, 1.0, 0.0]))), zero);
+        assert_eq!(frame(&mut aim, current, 10, 0, true, zero, Some((10, outside))), diagonal(-0.09, 0.12));
+        assert_eq!(frame(&mut aim, current, 11, 0, true, [0, -73], Some((11, outside))), [0, -73]);
+        assert_eq!(frame(&mut aim, current, 12, 0, true, zero, Some((12, outside))), zero);
+        assert_eq!(frame(&mut aim, current, 13, 0, true, zero, Some((12, outside))), zero);
+        assert_eq!(frame(&mut aim, current, 14, 0, true, zero, Some((14, outside))), diagonal(-0.09, 0.12));
+        assert_eq!(frame(&mut aim, current, 15, 0x2000, true, zero, Some((15, outside))), zero);
+    }
 }

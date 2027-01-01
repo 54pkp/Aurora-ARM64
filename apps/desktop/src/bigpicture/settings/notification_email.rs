@@ -1754,4 +1754,142 @@ mod tests {
         textures.finish(&mut output);
         assert!(current_handle(&ctx).is_none());assert!(hold.unwrap().lock().unwrap().is_none());
     }
+
+    #[test]
+    fn w53_m48p_bottom_matrix_scope_failure_and_partial_readback() {
+        use crate::bigpicture::steam_ui::settings_paint;
+        use egui::{Color32, FontId, Pos2, Rect, Vec2};
+        let bottom = OPTIONS[OPTIONS.len()-1];
+        let global = OPTIONS[0];
+        let source = row_id(bottom.key);
+        let was = Face::Toggle { value: Some(true), enabled: true };
+        let missing = Face::Toggle { value: None, enabled: false };
+        for dpr in [1.0, 1.42, 1.5] {
+            for scenario in ["same-source", "new-connection", "new-login", "new-visit", "scrolled-off", "user-moved"] {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let base = stamp().scope;
+                let clip = Rect::from_min_max(Pos2::new(12.0,16.0),Pos2::new(438.0,348.0));
+                let scale = dpr;
+                let row = Rect::from_min_max(Pos2::new(clip.left()+4.0,clip.bottom()-50.0*scale),clip.max);
+                let geom = settings_paint::account_email_matrix_geometry(row,scale).unwrap();
+                let last = geom.cells[0];
+                assert!(geom.cells[1..].iter().all(|cell| !cell.intersects(last)));
+                let retry_rect = last.translate(Vec2::new(0.0,-52.0));
+                let mut run = |paint: &mut dyn FnMut(&egui::Ui, Stamp)| {
+                    let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(470.0,380.0))),
+                        ..egui::RawInput::default() };
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(dpr);
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let s=Stamp{scope:base,frame:ui.ctx().cumulative_frame_nr(),pass:ui.ctx().cumulative_pass_nr()};
+                        paint(ui,s);
+                    });
+                    textures.finish(&mut out);
+                };
+                let draw = |ui: &egui::Ui,s:Stamp,key:&'static str,face:Face,rect:Rect,clip:Rect| {
+                    let painter=ui.painter().with_clip_rect(clip);
+                    if let Face::Toggle { value, enabled } = face {
+                        let ink = settings_paint::paint_account_notification_checkbox(&painter,rect,value == Some(true),enabled,scale);
+                        assert!(rect.contains_rect(ink));
+                    } else {
+                        painter.rect_filled(rect,2.0,Color32::DARK_GRAY);
+                        painter.text(rect.center(),egui::Align2::CENTER_CENTER,"Retry",FontId::proportional(12.0),Color32::WHITE);
+                    }
+                    record_painted(s,ui.ctx(),HitProof{key,face,rect},clip,true)
+                };
+                for seen in [false,true] {
+                    run(&mut |ui,s| {
+                        let ctx=ui.ctx();
+                        assert!((ctx.pixels_per_point()-dpr).abs()<0.001);
+                        register_retirement(ctx);
+                        if !seen {
+                            let handle=Arc::new(Mutex::new(Some(View{seen:s,watch:None,review:None,
+                                discard:None,pending:None,notice:None,recovery_row:None,
+                                failed:None,confirmed:None,last_confirmed:None})));
+                            let id=handle_key(ctx);
+                            ctx.data_mut(|d|d.insert_temp(id,handle));
+                        }
+                        let plan=plan_key(ctx);
+                        ctx.data_mut(|d|d.insert_temp(plan,Plan{stamp:s,rows:vec![(global.key,was),(bottom.key,was)],
+                            read:Some(ReadFace::Ready),passive_failure:None}));
+                        assert_eq!(matrix_value(ctx,bottom.key),Some(true));
+                        assert_eq!(matrix_value(ctx,OPTIONS[OPTIONS.len()-2].key),None);
+                        assert_eq!(draw(ui,s,bottom.key,was,last,clip),seen);
+                    });
+                }
+                let new_scope=Scope{
+                    connection:base.connection+(scenario=="new-connection") as u64,
+                    login:base.login+(scenario=="new-login") as u64,
+                    visit:base.visit+(scenario=="new-visit") as u64,..base
+                };
+                let unchanged=new_scope==base;
+                let expected_retry=scenario=="same-source";
+                let focus=Some(if scenario=="user-moved"{Id::unique("other-user-focus")}else{source});
+                let failed=|s|Plan{stamp:s,rows:vec![(global.key,missing),(bottom.key,missing),(RETRY,Face::Retry)],
+                    read:Some(ReadFace::Unavailable),passive_failure:Some(Error::ReadUnavailable)};
+                run(&mut |ui,s| {
+                    let ctx=ui.ctx();
+                    let current=Stamp{scope:new_scope,..s};
+                    let plan=plan_key(ctx);
+                    ctx.data_mut(|d|d.insert_temp(plan,failed(current)));
+                    assert_eq!(matrix_value(ctx,bottom.key),None);
+                    assert_eq!(matrix_value(ctx,global.key),None);
+                    prepare_passive_retry(ctx,current,focus,scenario=="user-moved",true);
+                    let cut=if scenario=="scrolled-off"{last.translate(Vec2::new(0.0,12.0))}else{last};
+                    assert!(!draw(ui,current,bottom.key,missing,cut,clip));
+                    assert_eq!(current_hit(ctx,current,bottom.key).is_some(),scenario!="scrolled-off");
+                    assert_ne!(pointer_face(current,bottom.key,missing),pointer_face(s,bottom.key,was));
+                    if !unchanged {
+                        let stale=FocusReturn{scope:base,row:bottom,after:ReturnAfter::Write};
+                        assert!(!return_owned(stale,current,Some(row_id(OPEN))));
+                        assert_ne!(pointer_face(current,bottom.key,was),pointer_face(s,bottom.key,was));
+                    }
+                    assert_eq!(matches!(passive_retry_landing(ctx,current,focus,false),
+                        Some(ReentryAnchor::Reveal(id)) if id==row_id(RETRY)),expected_retry);
+                });
+                for second in [false,true] {
+                    run(&mut |ui,s| {
+                        let ctx=ui.ctx();
+                        let current=Stamp{scope:new_scope,..s};
+                        let plan=plan_key(ctx);
+                        ctx.data_mut(|d|d.insert_temp(plan,failed(current)));
+                        prepare_passive_retry(ctx,current,focus,false,false);
+                        assert_eq!(draw(ui,current,RETRY,Face::Retry,retry_rect,clip),second);
+                        assert_eq!(matches!(passive_retry_landing(ctx,current,focus,false),
+                            Some(ReentryAnchor::Focus(id)) if id==row_id(RETRY)),expected_retry&&!second);
+                    });
+                }
+                run(&mut |ui,s| {
+                    let ctx=ui.ctx();
+                    let current=Stamp{scope:new_scope,..s};
+                    let plan=plan_key(ctx);
+                    ctx.data_mut(|d|d.insert_temp(plan,Plan{stamp:current,rows:vec![(global.key,was),(bottom.key,missing)],
+                        read:Some(ReadFace::Ready),passive_failure:None}));
+                    assert_eq!(matrix_value(ctx,bottom.key),None);
+                    assert_eq!(matrix_value(ctx,global.key),Some(true));
+                    assert_eq!(shown_value(bottom.option,Some(false),None,Some(true)),None);
+                    let intent=FocusReturn{scope:base,row:bottom,after:ReturnAfter::Reload};
+                    assert_eq!(return_destination(intent,Some(ReadFace::Ready),false,unchanged,face(ctx,bottom.key),None),
+                        ReturnDestination::Stay);
+                });
+                run(&mut |ui,s| {
+                    let ctx=ui.ctx();
+                    let current=Stamp{scope:new_scope,..s};
+                    let plan=plan_key(ctx);
+                    let resumed=Face::Toggle{value:Some(false),enabled:true};
+                    ctx.data_mut(|d|d.insert_temp(plan,Plan{stamp:current,rows:vec![(global.key,was),(bottom.key,resumed)],
+                        read:Some(ReadFace::Ready),passive_failure:None}));
+                    assert!(!draw(ui,current,bottom.key,resumed,last,clip));
+                    let waiting = Some(row_id(OPEN));
+                    let intent=FocusReturn{scope:base,row:bottom,after:ReturnAfter::Reload};
+                    let restored=return_owned(intent,current,waiting)
+                        && return_destination(intent,Some(ReadFace::Ready),false,true,face(ctx,bottom.key),None)
+                            == ReturnDestination::Focus(bottom.key);
+                    assert_eq!(restored,unchanged);
+                    assert_eq!(matrix_value(ctx,bottom.key),Some(false));
+                    assert_eq!(matrix_value(ctx,OPTIONS[OPTIONS.len()-2].key),None);
+                });
+            }
+        }
+    }
 }
