@@ -1554,8 +1554,8 @@ mod tests {
                     motion.finish(ui, false);
                 }
             });
-            let id = hero.as_ref().unwrap().id();
             textures.with_frame(&mut output, |resident, frame| {
+                let id = hero.as_ref().unwrap().id();
                 assert_eq!(resident.image(id).unwrap().pixels[0], Color32::DARK_BLUE);
                 let mut backdrop = frame.shapes.iter().filter_map(|c| match &c.shape {
                     Shape::Mesh(m) if m.texture_id == id => {
