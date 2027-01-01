@@ -1552,6 +1552,52 @@ mod tests {
     }
 
     #[test]
+    fn m49u_cancel_then_same_app_new_job_never_uses_retired_rate_witness() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
+
+        let status = DownloadStatus {
+            app_id: 41, phase: Phase::Downloading, downloaded: 30, download_total: 100,
+            disk_done: 20, disk_total: 100, speed: 123, disk_speed: 77, ..Default::default()
+        };
+        let old = NativeTransfer {
+            owner: 7, login_epoch: 12, app: 41, job: 9,
+            metrics: transfer_readback(&status, true, None),
+            cancellable: true, pausable: true, resumable: false,
+        };
+        let mut frame = NativeQueueFrame {
+            worker: Some((41, 9)), current: Some(old), upcoming: vec![],
+            queue_published: true, catalog_ready: true, last_result: None,
+        };
+        let ready = SnapshotMode::Ready;
+        assert_eq!(current_worker_readback(&frame, 7, 12, ready, true, |_| Some((123, 77))),
+            Some(old.metrics));
+
+        // Cancellation retires the worker. Its retained current publication
+        // cannot consult throughput while idle or borrow a replacement ticket.
+        frame.worker = None;
+        assert!(current_worker_readback(&frame, 7, 12, ready, true,
+            |_| panic!("idle consulted a retired throughput witness")).is_none());
+        frame.worker = Some((41, 10));
+        assert!(current_worker_readback(&frame, 7, 12, ready, true,
+            |_| panic!("same AppID accepted the old job")).is_none());
+
+        let status = DownloadStatus {
+            downloaded: 11, disk_done: 2, speed: 211, disk_speed: 88, ..status
+        };
+        let new = NativeTransfer { job: 10, metrics: transfer_readback(&status, true, None), ..old };
+        frame.current = Some(new);
+        let stale = current_worker_readback(&frame, 7, 12, ready, true, |job| {
+            assert_eq!(job.job, 10);
+            Some((123, 77))
+        }).unwrap();
+        assert_eq!((stale.network_bps, stale.disk_bps, stale.eta_seconds), (0, 0, None));
+        assert_eq!((stale.network, stale.disk), (new.metrics.network, new.metrics.disk));
+        assert_ne!(stale.network, old.metrics.network);
+        assert_eq!(current_worker_readback(&frame, 7, 12, ready, true, |_| Some((211, 88))),
+            Some(new.metrics));
+    }
+
+    #[test]
     fn w52_m12r_shared_rates_keep_paused_amounts_even_with_matching_stale_speeds() {
         let status = DownloadStatus {
             app_id: 41, phase: Phase::Downloading, downloaded: 30, download_total: 100,

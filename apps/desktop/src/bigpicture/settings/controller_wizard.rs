@@ -752,4 +752,52 @@ mod tests {
         assert_eq!(capture.take(at(28)), Some(b_rate));
         assert_eq!(capture.take(at(28)), None);
     }
+
+    #[test]
+    fn m49w_wizard_deadline_retires_an_unconsumed_fresh_sample_on_read() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let deadline = start + MOTION_CAPTURE_TIMEOUT;
+        let just_before = deadline - Duration::from_nanos(1);
+        let mut capture = MotionCapture::default();
+        let rate = [0.02, -0.01, 0.03];
+        assert!(capture.start(Some(gyro_report(31, 1, start)), start));
+        // Keep the same sensor alive for the whole attempt without
+        // resting long enough for the transport freshness window to expire.
+        for n in 1..100 {
+            let at = start + Duration::from_millis(100 * n);
+            capture.publish_scoped(Some(gyro_report(31, n + 1, at)), true, rate, at);
+            assert_eq!(capture.take(at), Some(rate));
+        }
+        let last = gyro_report(31, 101, just_before);
+        capture.publish_scoped(Some(last), true, rate, just_before);
+        assert_eq!(capture.remaining_at(just_before), Some(Duration::from_nanos(1)));
+        assert_eq!(capture.clone().take(just_before), Some(rate));
+        assert!(last.is_fresh_at(deadline));
+
+        // No next sensor publication is needed to retire the pending sample:
+        // repaint/consume at the absolute boundary must not offer a bias sample.
+        assert_eq!(capture.take(deadline), None);
+        assert_eq!(capture.failure_at(deadline), Some(MotionFailure::TimedOut));
+        assert_eq!(capture.remaining_at(deadline), None);
+        assert!(!capture.started());
+
+        let restart = deadline + Duration::from_millis(1);
+        let baseline = gyro_report(31, 102, restart);
+        capture.publish_scoped(Some(baseline), true, rate, restart);
+        assert_eq!(capture.failure_at(restart), Some(MotionFailure::TimedOut));
+        assert_eq!(capture.take(restart), None);
+        assert!(!capture.start(None, restart)); // no report cannot begin a new attempt
+        assert_eq!(capture.take(restart), None);
+
+        assert!(capture.start(Some(baseline), restart));
+        capture.publish_scoped(Some(last), true, rate, restart);
+        assert_eq!(capture.take(restart), None);
+        let observed = restart + Duration::from_millis(1);
+        let new_rate = [-0.02, 0.01, -0.03];
+        capture.publish_scoped(Some(gyro_report(31, 103, observed)), true, new_rate, observed);
+        assert_eq!(capture.take(observed), Some(new_rate));
+        assert_eq!(capture.take(observed), None);
+    }
 }

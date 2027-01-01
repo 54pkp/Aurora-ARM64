@@ -5163,8 +5163,8 @@ pub struct Library {
     /// Manual update requests dispatched in the current frame window so
     /// multi-copy "Update all" preserves the actor's per-AppID single-writer queue.
     update_dispatch_inflight: HashMap<AppId, (SteamId, u64, u64, PathBuf)>,
-    /// Games whose cloud usage was looked up this session.
-    cloud_checked: BTreeSet<AppId>,
+    /// Display-only anchor of the last closed cloud Properties visit.
+    cloud_return: Option<cloud_browser::ReturnView>,
     /// A right-click menu choice, applied after the frame's drawing.
     menu_request: Option<(AppId, MenuAct)>,
     /// Games to put on the desktop once installed, with their library folder.
@@ -5487,6 +5487,11 @@ impl Extension for Library {
                 p.dlc_snapshot = None;
             }
         }
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. }
+            | client::Event::Link(_) | client::Event::LaunchEpoch { .. }) {
+            self.cloud_return = None;
+        }
         if let Some(p) = &mut self.props {
             match event {
                 client::Event::PropertiesFilesResult(receipt) =>
@@ -5512,7 +5517,7 @@ impl Extension for Library {
             self.reader = None;
             self.news_selection = None;
             self.cloud_hold = None;
-            self.cloud_checked.clear();
+            self.cloud_return = None;
             self.clear_plugin_shortcuts();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
@@ -6236,7 +6241,7 @@ impl Library {
             ("uninstall", Some(g)) => self.open_classic_uninstall(ctx,&g),
             ("verify", Some(g)) => self.start_verify(ctx, &g),
             ("update", Some(g)) => self.queue_install(ctx, id, Some(g.library.clone())),
-            ("props", _) => self.props = Some(props::Props { app: id, tab: props::PropTab::General, ..Default::default() }),
+            ("props", _) => self.open_cloud_scoped_properties(ctx.state, id, props::PropTab::General),
             ("news", _) => self.reader = Some(Reader { app: id, index: 0 }),
             ("reviews", _) => {
                 let name = ctx.state.app_name(id).unwrap_or_default().to_string();
@@ -7207,7 +7212,7 @@ impl Library {
                 if music {
                     ctx.toast(soundtrack_notice());
                 } else {
-                    self.props = Some(props::Props { app: id, tab: props::PropTab::General, ..Default::default() });
+                    self.open_cloud_scoped_properties(ctx.state, id, props::PropTab::General);
                 }
             }
             MenuAct::ToggleCollection(i) => {
@@ -8878,6 +8883,7 @@ impl Library {
         self.menu_request = None;
         self.install_dialog = None;
         self.storage_dialog = None;
+        self.cloud_return = None;
         self.props = None;
         self.retire_family_requests();
         self.cancel_shortcut_dialogs();
@@ -10541,7 +10547,7 @@ impl Library {
                             self.bump_collections_rev();
                         }
                         if w::icon_button(ui, t, icons::GEAR, t!("Properties…"), false, 0).clicked() {
-                            self.props = Some(props::Props { app: id, tab: props::PropTab::General, ..Default::default() });
+                            self.open_cloud_scoped_properties(ctx.state, id, props::PropTab::General);
                         }
                         let more = w::icon_button(ui, t, icons::DOTS, t!("Manage"), false, 0);
                         egui::Popup::menu(&more).width(240.0).show(|ui| self.manage_menu(ui, t, ctx, id, installed.as_ref()));
@@ -10722,7 +10728,7 @@ impl Library {
             #[cfg(not(windows))]
             proton_submenu(ui, t, ctx, id);
             if item(ui, icons::SLIDERS, t!("Properties…"), t.text) {
-                self.props = Some(props::Props { app: id, tab: props::PropTab::General, ..Default::default() });
+                self.open_cloud_scoped_properties(ctx.state, id, props::PropTab::General);
             }
         }
         if item(ui, icons::INFO, t!("Get help with this game"), t.text) {
@@ -10827,7 +10833,7 @@ impl Library {
                     ui.label(w::text(t!("{n} items · {size}", n = items.len(), size = ui::bytes(total)), 13.5, t.text));
                     ui.horizontal(|ui| {
                         if w::button(ui, t, None, t!("Manage"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                            self.props = Some(props::Props { app: id, tab: props::PropTab::Workshop, ..Default::default() });
+                            self.open_cloud_scoped_properties(ctx.state, id, props::PropTab::Workshop);
                         }
                         if w::button(ui, t, None, t!("Browse the Workshop"), w::Kind::Ghost, w::Size::Sm).clicked() {
                             ctx.navigate("workshop", Some(id.to_string()));

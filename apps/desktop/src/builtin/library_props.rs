@@ -1620,6 +1620,24 @@ impl Library {
         }
     }
 
+    fn remember_cloud_return(&mut self, state: &client::State) {
+        if let Some(p) = self.props.as_ref().filter(|p| p.tab == PropTab::General) {
+            self.cloud_return = p.browser.return_view(state);
+        }
+    }
+
+    pub(super) fn open_cloud_scoped_properties(&mut self, state: &client::State, app: AppId, tab: PropTab) {
+        if self.props.as_ref().is_some_and(|p| p.app != app) {
+            self.cloud_return = None;
+        } else {
+            self.remember_cloud_return(state);
+        }
+        if self.cloud_return.as_ref().is_some_and(|v| !v.matches_app(app)) {
+            self.cloud_return = None;
+        }
+        self.props = Some(Props { app, tab, ..Default::default() });
+    }
+
     pub(super) fn properties_window(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(app_id) = self.props.as_ref().map(|p| p.app) else { return };
         let name = ctx.state.app_name(app_id).map(String::from).or_else(|| ctx.local.games.iter().find(|g| g.app_id == app_id).map(|g| g.name.clone())).unwrap_or_default();
@@ -1647,6 +1665,9 @@ impl Library {
                     for (tab, label) in TABS {
                         let r = ui.add(egui::Button::selectable(current == tab, w::text_medium(i18n::tr_dyn(label), 14.0, t.text)).min_size(vec2(ui.available_width(), 34.0)));
                         if r.clicked() {
+                            if current == PropTab::General && current != tab {
+                                self.remember_cloud_return(ctx.state);
+                            }
                             if let Some(p) = &mut self.props {
                                 if p.tab != tab {
                                     if p.tab == PropTab::Notes && p.notes.dirty
@@ -1708,6 +1729,7 @@ impl Library {
             {
                 let _ = p.notes.flush_save(&store);
             }
+            self.remember_cloud_return(ctx.state);
             self.props = None;
         }
     }
@@ -1720,6 +1742,7 @@ impl Library {
     #[allow(clippy::too_many_arguments)]
     fn tab_cloud(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, name: &str, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
         if owned.and_then(|o| o.cloud.as_ref()).is_none() {
+            self.cloud_return = None;
             if let Some(p) = &mut self.props {
                 p.browser = Default::default();
                 p.cloud_view.reset();
@@ -1835,6 +1858,7 @@ impl Library {
         if let Some(g) = installed.filter(|_| !changed && !sync_clicked) {
             self.cloud_file_list(ui, t, ctx, app, &g.install_dir);
         } else if let Some(p) = &mut self.props {
+            self.cloud_return = None;
             p.browser = Default::default();
             p.cloud_view.reset();
         }
@@ -1882,9 +1906,9 @@ impl Library {
         let busy = self.is_app_busy(ctx, app) || state.launching == Some(app) || state.restoring.is_some()
             || self.cloud_hold.as_ref().is_some_and(|h| h.app == app);
         let enabled = self.cloud_enabled(app);
-        let auto = enabled && !self.cloud_checked.contains(&app);
         let Some(props) = self.props.as_mut() else { return };
         if app == 0 || props.app != app {
+            self.cloud_return = None;
             props.browser = Default::default();
             props.cloud_view.reset();
             return;
@@ -1894,12 +1918,14 @@ impl Library {
         #[cfg(test)]
         cloud_view.begin_test_frame();
         if !enabled && live {
+            self.cloud_return = None;
             *browser = Default::default();
             cloud_view.reset();
             ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
             return;
         }
         if !live {
+            self.cloud_return = None;
             *browser = Default::default();
             cloud_view.reset();
             ui.label(w::text(t!("Cloud files are unavailable offline."), 12.5, t.text_dim));
@@ -1928,9 +1954,10 @@ impl Library {
         let refresh = ui.add_enabled_ui(focused, |ui| {
             w::button(ui, t, Some(icons::REFRESH), t!("Refresh cloud files"), w::Kind::Ghost, w::Size::Sm).clicked()
         }).inner;
+        let auto = enabled && browser.needs_browse();
         if focused && (auto || refresh) {
+            browser.restore_return_view(state, self.cloud_return.take());
             if let Some(command) = browser.browse(now) {
-                self.cloud_checked.insert(app);
                 cloud_view.clear_detail();
                 ctx.send(command);
                 ui.ctx().request_repaint();
@@ -4179,6 +4206,69 @@ mod cloud_quota_tests {
         ]
     }
 
+
+    #[test]
+    fn m50e_cloud_properties_reopen_dispatches_one_new_read_and_restores_only_display() {
+        use super::PropTab;
+        let state = fixture(4096);
+        let dir = std::path::Path::new("/synthetic/return-properties");
+        let now = std::time::Instant::now();
+        let rows = ["prefix//one", "prefix/two"].map(|raw| model::CloudFile {
+            raw: raw.into(), name: raw.replace("//", "/"), ..Default::default()
+        }).to_vec();
+        let gui = egui::Context::default();
+        ui::install_fonts(&gui);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let theme = ui::Theme::daylight();
+        let local = local::LocalState::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut lib = super::Library::default();
+        let mut draw = |lib: &mut super::Library| {
+            let mut out = gui.run_ui(cloud_raw_input(screen, 1.0, vec![]), |ui| {
+                let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+                lib.cloud_file_list_at(ui, &theme, &mut ctx, APP, dir, 1);
+            });
+            textures.finish(&mut out);
+        };
+        lib.open_cloud_scoped_properties(&state, APP, PropTab::General);
+        draw(&mut lib);
+        let client::Command::BrowsePropertiesFiles(first) = rx.try_recv().expect("first visible visit reads") else {
+            panic!("expected Browse")
+        };
+        assert!(rx.try_recv().is_err());
+        {
+            let b = &mut lib.props.as_mut().unwrap().browser;
+            b.receive_test_remote(&state, &first, &rows, now);
+            b.toggle_remote();
+            b.remember_remote_row(&rows[0]);
+        }
+        lib.remember_cloud_return(&state);
+        lib.props = None;
+        lib.open_cloud_scoped_properties(&state, APP, PropTab::General);
+        draw(&mut lib);
+        let client::Command::BrowsePropertiesFiles(fresh) = rx.try_recv().expect("return needs a fresh read") else {
+            panic!("expected Browse")
+        };
+        assert_ne!(first.number(), fresh.number());
+        draw(&mut lib);
+        assert!(rx.try_recv().is_err(), "no duplicate auto Browse during pending receipt");
+        let b = &mut lib.props.as_mut().unwrap().browser;
+        b.receive_test_remote(&state, &first, &rows, now);
+        assert!(b.remote_rows().is_none());
+        let mut reordered = rows.clone();
+        reordered.swap(0, 1);
+        b.receive_test_remote(&state, &fresh, &reordered, now);
+        assert_eq!(b.take_remote_scroll(), Some(1));
+        assert!(b.take_remote_scroll().is_none() && b.selection.is_none());
+        assert!(b.list_identity().is_none());
+        assert!(!b.management_current(&state, now));
+    }
+
+
     fn setup_cloud_browser_visit(
         gui: &egui::Context,
         textures: &mut crate::test_textures::FrameTextures,
@@ -4199,7 +4289,6 @@ mod cloud_quota_tests {
             tab: super::PropTab::General,
             ..Default::default()
         });
-        lib.cloud_checked.insert(APP);
         let theme = ui::Theme::daylight();
         let local = local::LocalState::default();
         let mut registry = extensions::Registry::default();
@@ -4210,6 +4299,12 @@ mod cloud_quota_tests {
         // Frame 0 binds the visible browser visit without dispatching a Check.
         let mut out = gui.run_ui(cloud_raw_input(screen, scale, vec![]), |ui| {
             let mut ctx = extensions::Ctx::new(state, &local, &theme, scale, &client, &mut registry, &mut actions);
+            let frame = ui.ctx().cumulative_frame_nr();
+            let focused = ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused)
+                && i.viewport().minimized != Some(true));
+            let browser = &mut lib.props.as_mut().unwrap().browser;
+            browser.bind_current(ctx.state, APP, dir, frame, focused);
+            browser.request(std::time::Instant::now());
             lib.cloud_file_list_at(ui, &theme, &mut ctx, APP, dir, now_unix);
         });
         textures.finish(&mut out);

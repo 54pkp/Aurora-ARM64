@@ -1468,6 +1468,91 @@
             assert_eq!(installed_known_bytes(InstalledDiskState::Ready, 0), None);
         }
 
+
+        #[test]
+        fn m49u_installed_review_does_not_follow_completed_move_to_reordered_library() {
+            use std::path::PathBuf;
+
+            let source = PathBuf::from("/run/media/fixture/EG8Y7/First");
+            let dest = PathBuf::from("/run/media/fixture/EG8Y7/Second");
+            let spare = PathBuf::from("/fixture/internal");
+            let install = InstalledCopy {
+                account: 7, login_epoch: 11, app: 42, visit: (3, 5),
+                library: source.clone(), folder: source.join("steamapps/common/fixture"),
+                bytes: 4096, updated: Some(9), state: model::InstallState::Installed,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                volume: None,
+            };
+            let old_report = local::storage_breakdown::MovePreflightReport {
+                app_id: install.app, source_library: source.clone(), target_library: dest.clone(),
+                game_bytes: 4096, margin_bytes: 1024, required_bytes: 5120, available_bytes: 8192,
+            };
+            let inventory = [source.clone(), dest.clone(), spare.clone()];
+            let targets = [dest.clone(), spare.clone()];
+            let keys = |copy: &InstalledCopy, rev, scan, paired| {
+                let id = Id::new((copy.account, copy.login_epoch, copy.app, copy.visit,
+                    &copy.library, &copy.folder, copy.bytes, copy.updated,
+                    std::mem::discriminant(&copy.state)));
+                installed_copy_input_keys(id, (rev, scan, paired), "en", "english")
+            };
+            let review = |key| installed_move_input(key, true, "en", "english");
+            let ready = InstalledDiskState::Ready;
+            let idle = InstalledScanState::Idle;
+            let old_scope = (install.account, install.login_epoch, 10);
+            let mut volumes = InstalledVolumePairs::new(old_scope);
+            assert!(volumes.observe(old_scope, &source, &Some(1), true));
+            assert!(volumes.observe(old_scope, &dest, &Some(2), true));
+            let (old_input, old_picker) = keys(&install, 10_u64, idle, true);
+            let shown = review(old_input);
+            assert!(installed_move_review_current(shown, shown, &old_report, install.app, &source, &targets));
+
+            // A fully sampled move has not yet published the new installation.
+            assert_eq!(installed_inventory_size(4096, InstalledWorkState::Moving(Some((4096, 4096))), idle), None);
+            let pending = InstalledScanState::Requested;
+            let (scanning, same_picker) = keys(&install, 10_u64, pending, true);
+            assert_eq!(same_picker, old_picker); // native picker owns its own live rows
+            assert!(!installed_move_review_current(shown, review(scanning), &old_report, install.app, &source, &targets));
+            let unknown = installed_inventory_size(4096, InstalledWorkState::Idle, pending);
+            assert_eq!(unknown, None);
+            assert_eq!(installed_storage_caption(ready, unknown, &inventory, &source),
+                t!("{size} on {drive}", size = t!("Unknown"),
+                    drive = installed_source_caption(&inventory, &source).unwrap()));
+
+            // The destination vanishes / reappears before the inventory revision advances.
+            assert!(!volumes.observe(old_scope, &dest, &None, true));
+            assert!(!volumes.observe(old_scope, &dest, &Some(22), true));
+            assert!(!installed_move_review_current(shown, shown, &old_report, install.app, &source, &[spare.clone()]));
+
+            // The new scan attests B. The same names and app ID do not let the
+            // old report become a B-to-C confirmation or retain A's space.
+            let current = InstalledCopy {
+                library: dest.clone(), folder: dest.join("steamapps/common/fixture"),
+                updated: Some(12), ..install.clone()
+            };
+            let new_scope = (current.account, current.login_epoch, 11);
+            assert!(volumes.observe(new_scope, &dest, &Some(22), true));
+            let reordered = [dest.clone(), spare.clone(), source.clone()];
+            let live_targets = [spare.clone(), source.clone()];
+            let (new_input, new_picker) = keys(&current, 11_u64, idle, true);
+            assert!(installed_panel_scope_changed(&install, &current, old_picker != new_picker,
+                Some(&targets), &live_targets));
+            let size = installed_inventory_size(current.bytes, InstalledWorkState::Idle, idle);
+            assert_eq!(size, Some(current.bytes));
+            let current_caption = installed_source_caption(&reordered, &dest).unwrap();
+            assert_ne!(current_caption, installed_source_caption(&reordered, &source).unwrap());
+            assert_eq!(installed_storage_caption(ready, size, &reordered, &dest),
+                t!("{size} on {drive}", size = ui::bytes(current.bytes), drive = current_caption));
+            let fresh = review(new_input);
+            assert!(!installed_move_review_current(fresh, fresh, &old_report, current.app, &dest, &live_targets));
+            let new_report = local::storage_breakdown::MovePreflightReport {
+                source_library: dest.clone(), target_library: spare,
+                available_bytes: 6144, ..old_report
+            };
+            assert!(installed_move_review_current(fresh, fresh, &new_report, current.app, &dest, &live_targets));
+            assert!(!installed_move_review_current(fresh, review(keys(&current, 12_u64, idle, true).0),
+                &new_report, current.app, &dest, &live_targets));
+        }
+
         #[cfg(test)]
         #[test]
         fn m30n_installed_first_visit_rejects_replaced_volume_before_inventory_publication() {

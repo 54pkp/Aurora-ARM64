@@ -162,8 +162,8 @@ pub(super) fn show(ui:&mut Ui,t:&Theme,preview:&mut Preview,back:bool,confirm:bo
                 if active{
                     preview.last_paint=Some((frame,ui.clip_rect().contains_rect(back.rect).then_some(back.rect),ui.clip_rect().contains_rect(open.rect).then_some(open.rect)));
                 }
-                if preview.external_focused && horizontal.is_some(){open.request_focus();}
-                if !preview.external_focused && horizontal.is_some(){back.request_focus();}
+                if armed && preview.external_focused && horizontal.is_some(){open.request_focus();}
+                if armed && !preview.external_focused && horizontal.is_some(){back.request_focus();}
             });
         });
         ui.add_space(12.0);
@@ -759,4 +759,72 @@ fn w53_points_detail_reentry_does_not_reuse_old_art_or_confirmation() {
     assert!(matches!(choice, Choice::Stay));
     assert!(painted_a && !requested.is_empty() && requested.iter().all(|uri| uri == A));
     assert!(!reopened.external_focused);
+}
+
+#[test]
+fn m49x_covered_points_detail_leaves_focus_with_cover_and_rearms_current_item() {
+    fn has_text(shape: &egui::Shape, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text() == text,
+            egui::Shape::Vec(parts) => parts.iter().any(|s| has_text(s, text)),
+            _ => false,
+        }
+    }
+    for lang in [i18n::Lang::English, i18n::Lang::French, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || {
+            let gui = egui::Context::default();
+            ui::install_fonts(&gui);
+            let theme = Theme::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let a = RewardItem { defid: 41, app_id: 440, class: class::BACKGROUND,
+                name: "Original item".into(), ..Default::default() };
+            let b = RewardItem { defid: 42, app_id: 730, class: class::BACKGROUND,
+                name: "Remplacement / 新奖励".into(),
+                description: "Un aperçu de remplacement avec un texte très long, sans image. 新奖励没有图片。".repeat(9),
+                ..Default::default() };
+            let mut draw = |p: &mut Preview, active, neutral, direction, confirm, back, wide| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO,
+                        vec2(if wide { 680.0 } else { 480.0 }, 720.0))),
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point =
+                    Some(if wide { 1.0 } else { 1.5 });
+                let mut result = Choice::Stay;
+                let mut cover = None;
+                let mut out = gui.run_ui(input, |ui| {
+                    if !active {
+                        let host = ui.button("Synthetic covering control");
+                        host.request_focus();
+                        cover = Some(host.id);
+                    }
+                    result = show(ui, &theme, p, back, confirm, direction, active, neutral,
+                        PointRewardReadback::Unknown, None);
+                });
+                textures.finish(&mut out);
+                let missing = out.shapes.iter().any(|s| has_text(&s.shape, t!("Preview unavailable")));
+                (result, gui.memory(|m| m.focused()), cover, missing)
+            };
+            let mut first = Preview::new(&a, 7).unwrap();
+            assert!(matches!(draw(&mut first, true, true, None, false, false, true).0, Choice::Stay));
+            assert!(matches!(draw(&mut first, true, false, Some(1), false, false, true).0, Choice::Stay));
+            assert!(first.external_focused);
+            let (choice, focus, cover, _) = draw(&mut first, false, false, Some(-1), true, false, true);
+            assert!(matches!(choice, Choice::Stay));
+            assert_eq!(focus, cover, "covered preview must not claim focus on a direction edge");
+            assert!(!first.current(8, &[&b]));
+
+            let mut current = Preview::new(&b, 8).unwrap();
+            let (choice, _, _, missing) = draw(&mut current, true, false, Some(1), true, false, false);
+            assert!(matches!(choice, Choice::Stay));
+            assert!(!current.external_focused && missing, "only B's unavailable artwork, no inherited focus");
+            assert!(matches!(draw(&mut current, true, true, None, false, false, false).0, Choice::Stay));
+            assert!(matches!(draw(&mut current, true, false, Some(1), false, false, false).0, Choice::Stay));
+            assert!(current.external_focused);
+            assert!(matches!(draw(&mut current, true, false, None, true, false, false).0,
+                Choice::OpenShop(url) if url.ends_with("/app/730")));
+            let (choice, _, _, missing) = draw(&mut current, true, false, None, true, true, false);
+            assert!(matches!(choice, Choice::Back) && !missing, "B wins before painting or opening a link");
+        });
+    }
 }

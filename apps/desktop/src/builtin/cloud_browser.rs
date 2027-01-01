@@ -56,6 +56,7 @@ pub(crate) struct Browser {
     scope: Option<(u64, u32, PathBuf)>,
     phase: Phase,
     bound_epoch:Option<u64>,
+    bound_account: Option<String>,
     last_turn:u64,
     checking_stamp:Option<client::state::CloudReadoutStamp>,
     listed_stamp:Option<client::state::CloudReadoutStamp>,
@@ -142,6 +143,21 @@ impl RefreshAnchor {
         let idx = matches.next()?;
         matches.next().is_none().then_some(idx)
     }
+}
+
+/// One closed Properties visit's display-only position. No receipt, command
+/// ticket, report, selection, or confirmation survives a parent return.
+pub(super) struct ReturnView {
+    owner: u64,
+    epoch: u64,
+    account: String,
+    app: u32,
+    dir: PathBuf,
+    anchor: RefreshAnchor,
+}
+
+impl ReturnView {
+    pub(super) fn matches_app(&self, app: u32) -> bool { self.app == app }
 }
 
 /// Navigation only. It cannot carry a selection, focus or command across turns.
@@ -267,6 +283,44 @@ fn same_turn(a: client::state::CloudReadoutStamp, b: client::state::CloudReadout
 }
 
 impl Browser {
+    pub(super) fn needs_browse(&self) -> bool {
+        self.remote.is_none() && matches!(self.phase, Phase::Idle) && !self.submitted
+    }
+
+    pub(super) fn return_view(&self, state: &client::State) -> Option<ReturnView> {
+        let (owner, app, dir) = self.scope.as_ref()?;
+        let epoch = self.bound_epoch?;
+        if *owner != state.steam_id || epoch != state.launch_epoch
+            || self.bound_account.as_deref() != Some(state.account.as_str())
+            || !crate::offline_ui::cloud_live(state) { return None; }
+        let anchor = if self.open && state.cloud.get(app).is_some_and(|r| self.listed_current(state, r)) {
+            self.visible_row.clone()
+        } else {
+            let r = self.remote.as_ref()?;
+            if !r.expanded { return None; }
+            let anchor = r.anchor.as_ref()?;
+            anchor.unique_file_index(r.rows.as_ref()?.as_slice())?;
+            Some(anchor.clone())
+        }?;
+        Some(ReturnView { owner: *owner, epoch, account: state.account.clone(),
+            app: *app, dir: dir.clone(), anchor })
+    }
+
+    // Consume once after binding the new visit, before a new Browse command.
+    // The fresh receipt must uniquely contain the raw key before scrolling.
+    pub(super) fn restore_return_view(&mut self, state: &client::State, view: Option<ReturnView>) {
+        let Some(view) = view else { return };
+        if self.focused && self.needs_browse()
+            && self.scope.as_ref().is_some_and(|(o,a,d)| (*o,*a,d) == (view.owner,view.app,&view.dir))
+            && self.bound_epoch == Some(view.epoch) && state.steam_id == view.owner
+            && state.launch_epoch == view.epoch && state.account == view.account
+            && self.bound_account.as_deref() == Some(state.account.as_str())
+            && crate::offline_ui::cloud_live(state) {
+            self.visible_row = Some(view.anchor);
+            self.open = true;
+        }
+    }
+
     pub(super) fn browse(&mut self, now: Instant) -> Option<client::Command> {
         let (owner, app, _) = self.scope.as_ref()?;
         if !self.focused { return None; }
@@ -309,7 +363,8 @@ impl Browser {
 
     fn remote_receipt(&mut self, state: &client::State, ticket: &client::cloud::BrowseTicket,
         files: &Option<std::sync::Arc<Vec<model::CloudFile>>>, now: Instant) {
-        if !self.focused || !crate::offline_ui::cloud_live(state) { return; }
+        if !self.focused || !crate::offline_ui::cloud_live(state)
+            || self.bound_account.as_deref() != Some(state.account.as_str()) { return; }
         let Some((owner, app, _)) = self.scope.as_ref() else { return };
         let Some(r) = self.remote.as_mut() else { return };
         if *owner == state.steam_id && self.bound_epoch == Some(state.launch_epoch)
@@ -446,7 +501,8 @@ impl Browser {
             *self = Self::default();
             return;
         }
-        let new_visit = self.bound_epoch != Some(epoch)
+        let new_visit = !focused || !self.focused || self.bound_epoch != Some(epoch)
+            || self.bound_account.as_deref() != Some(state.account.as_str())
             || !self.scope.as_ref().is_some_and(|(o,a,d)| (*o,*a,d.as_path()) == (owner,app,dir))
             || self.frame.is_none_or(|last| frame < last || frame - last > 1);
         if new_visit {
@@ -455,6 +511,7 @@ impl Browser {
         self.bind(owner, app, dir, frame, focused);
         if new_visit {
             self.bound_epoch = Some(epoch);
+            self.bound_account = Some(state.account.clone());
             // The previously admitted turn belongs to an earlier view. Only
             // a later accepted begin can pair with this view's next request.
             self.last_turn = state.cloud_pending_readout_stamp(app)
@@ -798,6 +855,243 @@ impl Browser {
 mod tests {
     use super::*;
 
+    #[test]
+    fn m49s_returned_cloud_browser_anchors_only_its_fresh_directory_listing() {
+        use client::{Command, Link, State, state::Phase as Login};
+
+        let mut state = State::default();
+        state.phase = Login::LoggedIn;
+        state.link = Link::Online;
+        state.steam_id = 1;
+        state.account = "fixture-a".into();
+        state.launch_epoch = 2;
+
+        let mut b = Browser::default();
+        let now = Instant::now();
+        let a = Path::new("/synthetic/app-a");
+        let b_dir = Path::new("/synthetic/app-b");
+        let sibling = Path::new("/synthetic/app-a-other-directory");
+        let report = sample();
+        let rows = report.files.clone();
+
+        b.bind_current(&state, 10, a, 1, true);
+        let Command::BrowsePropertiesFiles(first) = b.browse(now).unwrap() else { unreachable!() };
+        b.receive_test_remote(&state, &first, &rows, now);
+        b.toggle_remote();
+        b.remember_remote_row(&rows[0]);
+        let Command::BrowsePropertiesFiles(old_a) = b.browse(now).unwrap() else { unreachable!() };
+
+        b.bind_current(&state, 20, b_dir, 2, true);
+        let Command::BrowsePropertiesFiles(old_b) = b.browse(now).unwrap() else { unreachable!() };
+        b.bind_current(&state, 10, sibling, 3, true);
+        let Command::BrowsePropertiesFiles(old_dir) = b.browse(now).unwrap() else { unreachable!() };
+        b.bind_current(&state, 10, a, 4, true);
+        let Command::BrowsePropertiesFiles(returned) = b.browse(now).unwrap() else { unreachable!() };
+
+        for stale in [&old_a, &old_b, &old_dir] {
+            b.receive_test_remote(&state, stale, &rows, now);
+            b.remote_receipt(&state, stale, &None, now);
+            assert!(b.remote_rows().is_none() && !b.remote_failed());
+            assert!(b.remote_wait(now).is_some());
+        }
+        b.receive_test_remote(&state, &returned, &rows, now);
+        assert_eq!(b.remote_rows().unwrap().0, returned.number());
+        assert!(b.list_identity().is_none() && b.selection.is_none());
+        let _ = b.take_remote_scroll();
+        b.toggle_remote();
+        b.remember_remote_row(&rows[0]);
+
+        let Command::BrowsePropertiesFiles(refresh) = b.browse(now).unwrap() else { unreachable!() };
+        let mut reordered = rows.clone();
+        reordered.swap(0, 1);
+        reordered[1].size += 5;
+        b.receive_test_remote(&state, &refresh, &reordered, now);
+        let (_, expanded, fresh_rows) = b.remote_rows().unwrap();
+        assert!(expanded);
+        let index = b.take_remote_scroll().expect("keep the freshly selected display anchor");
+        assert_eq!(index, 1);
+        assert_eq!(fresh_rows[index].raw, rows[0].raw);
+        assert_eq!(fresh_rows[index].size, rows[0].size + 5);
+        assert!(b.take_remote_scroll().is_none(), "the scroll request is consumed once");
+
+        // Even a delayed failure must not turn the newly displayed result back
+        // into a retry or mint any action from a display-only row.
+        b.remote_receipt(&state, &returned, &None, now);
+        assert_eq!(b.remote_rows().unwrap().0, refresh.number());
+        assert!(!b.remote_failed() && b.list_identity().is_none() && b.selection.is_none());
+        assert!(b.confirm(&report, 5).is_none());
+    }
+
+    #[test]
+    fn m50e_closed_props_returns_only_a_fresh_raw_display_anchor() {
+        use client::{Command, Link, State, state::Phase as Login};
+        fn signed(owner: u64, epoch: u64, account: &str) -> State {
+            let mut s = State::default();
+            s.phase = Login::LoggedIn;
+            s.link = Link::Online;
+            s.steam_id = owner;
+            s.launch_epoch = epoch;
+            s.account = account.into();
+            s
+        }
+        fn begin(b: &mut Browser, now: Instant) -> client::cloud::BrowseTicket {
+            assert!(b.needs_browse());
+            let Command::BrowsePropertiesFiles(t) = b.browse(now).unwrap() else { panic!("not Browse") };
+            assert!(!b.needs_browse());
+            t
+        }
+        let now = Instant::now();
+        let source = Path::new("/synthetic/return-a");
+        let sibling = Path::new("/synthetic/return-b");
+        let report = sample();
+        let rows = report.files.clone();
+        let state = signed(1,2,"fixture-a");
+        let old = || {
+            let mut original = Browser::default();
+            original.bind_current(&state, 10, source, 1, true);
+            let ticket = begin(&mut original, now);
+            original.receive_test_remote(&state, &ticket, &rows, now);
+            original.toggle_remote();
+            original.remember_remote_row(&rows[0]);
+            let anchor = original.return_view(&state).expect("closed view has only display position");
+            (ticket, anchor)
+        };
+        let (prior, anchor) = old();
+        let mut returned = Browser::default();
+        returned.bind_current(&state, 10, source, 3, true);
+        returned.restore_return_view(&state, Some(anchor));
+        assert!(returned.remote_rows().is_none() && returned.selection.is_none());
+        let fresh = begin(&mut returned, now);
+        assert_ne!(prior.number(), fresh.number());
+        returned.receive_test_remote(&state, &prior, &rows, now);
+        returned.remote_receipt(&state, &prior, &None, now);
+        assert!(returned.remote_rows().is_none() && returned.remote_wait(now).is_some());
+        assert!(returned.take_remote_scroll().is_none());
+        assert!(returned.confirm(&report, 5).is_none());
+        let mut reordered = rows.clone();
+        reordered.swap(0,1);
+        reordered[1].size += 19;
+        returned.receive_test_remote(&state, &fresh, &reordered, now);
+        let (n, expanded, read) = returned.remote_rows().unwrap();
+        assert_eq!(n, fresh.number());
+        assert!(expanded);
+        assert_eq!(returned.take_remote_scroll(), Some(1));
+        assert_eq!(read[1].raw, rows[0].raw);
+        assert!(returned.take_remote_scroll().is_none());
+        assert!(returned.list_identity().is_none() && returned.selection.is_none());
+        assert!(returned.confirm(&report, 5).is_none());
+        assert!(!returned.management_current(&state, now));
+        for (owner, epoch, account, app, dir) in [
+            (2, 2, "fixture-a", 10, source),
+            (1, 3, "fixture-a", 10, source),
+            (1, 2, "fixture-b", 10, source),
+            (1, 2, "fixture-a", 11, source),
+            (1, 2, "fixture-a", 10, sibling),
+        ] {
+            let (prior, anchor) = old();
+            let target = signed(owner, epoch, account);
+            let mut other = Browser::default();
+            other.bind_current(&target, app, dir, 3, true);
+            other.restore_return_view(&target, Some(anchor));
+            let fresh = begin(&mut other, now);
+            other.receive_test_remote(&target, &prior, &rows, now);
+            assert!(other.remote_rows().is_none());
+            other.receive_test_remote(&target, &fresh, &rows, now);
+            let (_, expanded, _) = other.remote_rows().unwrap();
+            assert!(!expanded);
+            assert!(other.take_remote_scroll().is_none() && other.selection.is_none());
+            assert!(other.confirm(&report, 5).is_none());
+        }
+        // Even in the same scope, a failed, missing or ambiguous receipt is
+        // not evidence of the previous raw position.
+        for variant in 0..3 {
+            let (_, anchor) = old();
+            let mut other = Browser::default();
+            other.bind_current(&state, 10, source, 3, true);
+            other.restore_return_view(&state, Some(anchor));
+            let f = begin(&mut other, now);
+            let mut data = rows.clone();
+            if variant == 0 {
+                other.remote_receipt(&state, &f, &None, now);
+                assert!(other.remote_failed());
+            } else {
+                if variant == 1 { data.remove(0); }
+                if variant == 2 { data.push(rows[0].clone()); }
+                other.receive_test_remote(&state, &f, &data, now);
+            }
+            assert!(other.take_remote_scroll().is_none() && other.selection.is_none());
+            assert!(other.confirm(&report, 5).is_none());
+            assert!(!other.needs_browse(), "failed or ambiguous reply must not auto-loop");
+        }
+    }
+
+    #[test]
+    fn m50e_fresh_focus_return_retires_inflight_remote_ticket() {
+        use client::{Command, Link, State, state::Phase as Login};
+        let mut state = State::default();
+        state.phase = Login::LoggedIn;
+        state.link = Link::Online;
+        state.steam_id = 1;
+        state.launch_epoch = 7;
+        state.account = "fixture-focus".into();
+        let now = Instant::now();
+        let path = Path::new("/synthetic/return-focus");
+        let rows = sample().files;
+        let mut b = Browser::default();
+        b.bind_current(&state, 10, path, 1, true);
+        assert!(b.needs_browse());
+        let Command::BrowsePropertiesFiles(old) = b.browse(now).unwrap() else { panic!() };
+        b.bind_current(&state, 10, path, 2, false);
+        b.receive_test_remote(&state, &old, &rows, now);
+        assert!(b.remote_rows().is_none());
+        b.bind_current(&state, 10, path, 3, true);
+        assert!(b.needs_browse());
+        let Command::BrowsePropertiesFiles(new) = b.browse(now).unwrap() else { panic!() };
+        b.receive_test_remote(&state, &old, &rows, now);
+        assert!(b.remote_rows().is_none());
+        b.receive_test_remote(&state, &new, &rows, now);
+        assert_eq!(b.remote_rows().unwrap().0, new.number());
+        assert!(!b.needs_browse() && b.list_identity().is_none() && b.selection.is_none());
+    }
+
+
+    #[test]
+    fn m50e_account_text_rebind_cannot_relabel_an_old_view_or_receipt() {
+        use client::{Command, Link, State, state::Phase as Login};
+        let mut state = State::default();
+        state.phase = Login::LoggedIn;
+        state.link = Link::Online;
+        state.steam_id = 1;
+        state.launch_epoch = 2;
+        state.account = "fixture-a".into();
+        let now = Instant::now();
+        let path = Path::new("/synthetic/return-account");
+        let rows = sample().files;
+        let mut b = Browser::default();
+        b.bind_current(&state, 10, path, 1, true);
+        let Command::BrowsePropertiesFiles(first) = b.browse(now).unwrap() else { panic!() };
+        b.receive_test_remote(&state, &first, &rows, now);
+        b.toggle_remote();
+        b.remember_remote_row(&rows[0]);
+        assert!(b.return_view(&state).is_some());
+        state.account = "fixture-b".into();
+        assert!(b.return_view(&state).is_none(), "cannot stamp a prior account as current");
+        b.bind_current(&state, 10, path, 2, true);
+        assert!(b.needs_browse());
+        let Command::BrowsePropertiesFiles(second) = b.browse(now).unwrap() else { panic!() };
+        state.account = "fixture-c".into();
+        b.receive_test_remote(&state, &second, &rows, now);
+        assert!(b.remote_rows().is_none(), "old account receipt cannot publish before next bind");
+        b.bind_current(&state, 10, path, 3, true);
+        assert!(b.needs_browse());
+        let Command::BrowsePropertiesFiles(third) = b.browse(now).unwrap() else { panic!() };
+        b.receive_test_remote(&state, &second, &rows, now);
+        assert!(b.remote_rows().is_none());
+        b.receive_test_remote(&state, &third, &rows, now);
+        assert_eq!(b.remote_rows().unwrap().0, third.number());
+    }
+
+
     fn sample() -> model::CloudReport {
         model::CloudReport {
             app_id: 10, finished: 1337, cloud_files: 2,
@@ -845,7 +1139,15 @@ mod tests {
     fn selected() -> Browser {
         let mut b = Browser::default();
         let now = Instant::now();
-        b.bind(1, 10, Path::new("/a"), 4, true);
+        // Synthetic managed fixture still binds the same authenticated
+        // owner/epoch; preserve all original receipt and review assertions.
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 1;
+        state.launch_epoch = 1;
+        state.account = "fixture".into();
+        b.bind_current(&state, 10, Path::new("/a"), 4, true);
         b.request(now);
         let start=stamp(1,1,false);
         b.start_with_stamp(start,now);

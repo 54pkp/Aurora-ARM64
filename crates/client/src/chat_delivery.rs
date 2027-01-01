@@ -609,6 +609,74 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_same_room_number_in_other_group_keeps_attempts_separate() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let owner = 5;
+        let room = 8;
+        let body = "same synthetic draft";
+        let target = |group| Target::Group { group, room };
+        let attempt = |group| {
+            let cmd = Command::SendGroupMessage { group_id: group, chat_id: room, text: body.into() };
+            Attempt::new(owner, Target::for_text(&cmd), || {})
+        };
+        let reply = |group_id, from, ordinal| Event::GroupMessage(model::GroupMessage {
+            group_id, chat_id: room, from, time: 42, ordinal, text: body.into(),
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: Vec::new(), mentioned_me: false, media: Vec::new(),
+        });
+
+        let retired_window = Window::new();
+        let (old, old_receipt) = attempt(7);
+        let retired = retired_window.sink(Some(old), owner, true, &output).unwrap();
+        let (queued, queued_receipt) = attempt(7);
+        retired_window.disconnect(&output);
+        assert!(matches!(rx.try_recv(), Ok(Event::ChatTextUnconfirmed)));
+        assert_eq!(old_receipt.status(), Status::Unconfirmed);
+        let live_window = Window::new();
+        assert!(live_window.sink(Some(queued), owner, true, &output).is_none());
+        assert_eq!(queued_receipt.status(), Status::Unconfirmed);
+
+        // The user switched to another group with the same room number and
+        // independently sent the same text. Nothing from A can settle B.
+        let (other, other_receipt) = attempt(9);
+        let other = live_window.sink(Some(other), owner, true, &output).unwrap();
+        assert!(old_receipt.matches(owner, target(7)));
+        assert!(!old_receipt.matches(owner, target(9)));
+        assert!(other_receipt.matches(owner, target(9)));
+        retired(reply(7, owner, 1));
+        retired(reply(7, owner, 1));
+        other(reply(7, owner, 1));
+        other(reply(9, owner + 1, 2));
+        assert_eq!(other_receipt.status(), Status::Pending);
+        assert_eq!(old_receipt.status(), Status::Unconfirmed);
+        assert!(rx.try_recv().is_err());
+
+        other(reply(9, owner, 3));
+        other(reply(9, owner, 3));
+        assert_eq!(other_receipt.status(), Status::Accepted);
+        assert!(matches!(rx.try_recv(), Ok(Event::GroupMessage(m))
+            if (m.group_id, m.chat_id, m.ordinal) == (9, room, 3)));
+
+        // Returning to A needs a new explicit send, not a replay of the old one.
+        let (retry, retry_receipt) = attempt(7);
+        let retry = live_window.sink(Some(retry), owner, true, &output).unwrap();
+        assert_ne!(retry_receipt.attempt_id(), old_receipt.attempt_id());
+        retired(reply(7, owner, 1));
+        other(reply(7, owner, 1));
+        retry(reply(9, owner, 3));
+        assert_eq!(retry_receipt.status(), Status::Pending);
+        assert!(rx.try_recv().is_err());
+        retry(reply(7, owner, 4));
+        retry(reply(7, owner, 4));
+        live_window.disconnect(&output);
+        assert_eq!(retry_receipt.status(), Status::Accepted);
+        assert!(matches!(rx.try_recv(), Ok(Event::GroupMessage(m))
+            if (m.group_id, m.chat_id, m.ordinal) == (7, room, 4)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn retired_connection_cannot_publish_an_old_error() {
         let output: Sink = Arc::new(|_| panic!("old callback escaped"));
         let window = Window::new();

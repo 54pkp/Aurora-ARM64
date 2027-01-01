@@ -3965,6 +3965,77 @@ mod tests {
 
 
     #[test]
+    fn m49x_paired_rail_rejects_lost_hit_and_stays_editable_afterwards() {
+        use crate::bigpicture::steam_ui::qam::performance::{
+            paint_performance_slider, paired_performance_row_height,
+        };
+        let title = "Limite de fréquence d’images";
+        let caption = "120 FPS (120 Hz)";
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 420.0));
+        for (s, width) in [(1.0_f32, 240.0), (1.42, 142.0), (1.5, 116.0)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut textures = FrameTextures::default();
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let mut frame = |events, active: bool, clipped: bool| {
+                let mut bar = Rect::NOTHING;
+                let mut grab = Rect::NOTHING;
+                let mut result = (false, false);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    let h = paired_performance_row_height(ui.painter(), width, s, title, caption);
+                    let row = Rect::from_min_size(pos2(screen.right() - width, 8.0), vec2(width, h * s));
+                    let painter = ui.painter().with_clip_rect(row.intersect(screen));
+                    bar = paint_performance_slider(&painter, row, title, caption,
+                        Some(0.5), &[], true, s, None);
+                    let visible = row.intersect(screen);
+                    grab = bar.expand2(vec2(12.0 * s, 15.0 * s)).intersect(visible);
+                    let hit_clip = if clipped {
+                        Rect::from_min_max(grab.center_top(), visible.right_bottom())
+                    } else {
+                        visible
+                    };
+                    let (down, up) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+                    result = visible_selection_pointer(ui, Id::unique("m49x-paired-fps"),
+                        grab, hit_clip, active, up, down && ui.rect_contains_pointer(grab));
+                });
+                textures.finish(&mut out);
+                (bar, grab, result)
+            };
+            let (travel, grab, idle) = frame(vec![], true, false);
+            assert!(travel.is_positive() && grab.contains(travel.center()), "s={s} width={width} travel={travel:?} grab={grab:?}");
+            assert_eq!(idle, (false, false));
+            let center = travel.center();
+            let outside = pos2(screen.right() + 1.0, center.y);
+
+            // A release outside the painted grab cannot be rescued by a
+            // later hover over the thumb in the same raw frame.
+            assert_eq!(frame(vec![egui::Event::PointerMoved(center), button(center, true)], true, false).2,
+                (false, true));
+            assert_eq!(frame(vec![button(outside, false), egui::Event::PointerMoved(center)], true, false).2,
+                (false, false));
+
+            // An entirely clipped side or temporarily inactive caller must
+            // revoke a held hit, even if the rail later becomes visible.
+            for (active, clipped) in [(true, true), (false, false)] {
+                assert_eq!(frame(vec![button(center, true)], true, false).2, (false, true));
+                assert_eq!(frame(vec![], active, clipped).2, (false, false));
+                assert_eq!(frame(vec![button(center, false)], true, false).2, (false, false));
+            }
+
+            // A release-position witness cannot be replaced by post-Up
+            // hover outside the screen. Accept this one fresh hit once.
+            assert_eq!(frame(vec![button(center, true)], true, false).2, (false, true));
+            assert_eq!(frame(vec![button(center, false), egui::Event::PointerMoved(outside)], true, false).2,
+                (true, false));
+            assert_eq!(frame(vec![], true, false).2, (false, false));
+        }
+    }
+
+    #[test]
     fn m49g_qam_full_rail_paints_max_even_when_thumb_travel_is_subpoint() {
         use crate::bigpicture::steam_ui::qam::performance::{
             paint_performance_slider, paired_performance_row_height,

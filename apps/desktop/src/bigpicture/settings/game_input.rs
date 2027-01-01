@@ -851,6 +851,99 @@ mod property_io {
             });
             crate::test_textures::finish_frame(&ctx, &mut output);
         }
+
+        #[test]
+        fn m49x_switch_and_hotplug_retire_a_prepared_override_before_a_fresh_reset() {
+            use EmulatedDevice::{DeckUhid, DualSense, Xbox360, XboxSeries};
+            let ctx = egui::Context::default();
+            let mailbox = SyntheticPolicy::install(&ctx);
+            let (a, b) = (42, 77);
+            let a_old = Scope {
+                visit: egui::Id::new(("fixture-copy", "old-device")),
+                app: a,
+                revision: client::preferences_revision(),
+            };
+            // Downstream app fence must work even if a parent reuses a view key.
+            let b_scope = Scope { app: b, ..a_old };
+            let a_new = Scope {
+                visit: a_old.visit.with("replacement-device"),
+                ..a_old
+            };
+            {
+                let mut state = mailbox.0.lock().unwrap();
+                state.store.global_target = Some(Xbox360);
+                assert!(state.store.set_target(a, DualSense));
+                assert!(state.store.set_target(b, DeckUhid));
+            }
+            let frame = |scope, expected: Option<&Arc<PolicyRead>>, choice| {
+                let mut observation = None;
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let view = view(ui.ctx(), scope, true);
+                    let accepted = match (scope, choice) {
+                        (Some(scope), Some(choice)) => decide(ui.ctx(), scope, expected, Some(choice)),
+                        _ => false,
+                    };
+                    observation = Some((view, accepted));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                observation.unwrap()
+            };
+            let prepare_reset = |scope, read: &Arc<PolicyRead>| {
+                assert!(frame(Some(scope), Some(read), Some(VirtualReviewChoice::Target(None))).1);
+                assert!(frame(Some(scope), None, None).0.saving);
+                let (lease, delivery) = ACTIVE.with(|slot| {
+                    let slot = slot.borrow();
+                    let Phase::Running(pending) = &slot.as_ref().unwrap().phase else {
+                        panic!("reset should be staged");
+                    };
+                    let state = mailbox.0.lock().unwrap();
+                    (pending.lease.clone(), state.pending.as_ref().unwrap().2.clone())
+                });
+                assert!(delivery.try_send(Reply::Prepared).is_ok());
+                assert!(frame(Some(scope), None, None).0.saving);
+                assert_eq!(lease.state.load(Ordering::Acquire), OPEN);
+                (lease, delivery)
+            };
+
+            assert!(frame(Some(a_old), None, None).0.read.is_none());
+            assert!(mailbox.reply(true));
+            let original = frame(Some(a_old), None, None).0.read.unwrap();
+            assert_eq!(original.review.pref.target, Some(DualSense));
+            let (old, old_delivery) = prepare_reset(a_old, &original);
+
+            assert!(frame(Some(b_scope), None, None).0.read.is_none());
+            assert!(!old.claim(Instant::now()), "app switch kept the old prepared permission");
+            assert!(old_delivery.try_send(Reply::Complete(Ok(original.clone()))).is_err());
+            assert!(mailbox.reply(true));
+            let other = frame(Some(b_scope), None, None).0.read.unwrap();
+            assert_eq!((other.review.app_id, other.review.pref.target), (b, Some(DeckUhid)));
+            assert!(!frame(Some(b_scope), Some(&original), Some(VirtualReviewChoice::Target(None))).1);
+
+            assert!(frame(Some(a_old), None, None).0.read.is_none());
+            assert!(mailbox.reply(true));
+            let reopened = frame(Some(a_old), None, None).0.read.unwrap();
+            assert_eq!(reopened.review.pref.target, Some(DualSense));
+            let (hotplug, hotplug_delivery) = prepare_reset(a_old, &reopened);
+            mailbox.replace_device();
+            mailbox.0.lock().unwrap().store.global_target = Some(XboxSeries);
+            assert!(frame(Some(a_new), None, None).0.read.is_none());
+            assert!(!hotplug.claim(Instant::now()), "device replacement kept the old prepared permission");
+            assert!(hotplug_delivery.try_send(Reply::Complete(Ok(reopened.clone()))).is_err());
+            assert!(mailbox.reply(true));
+
+            let fresh = frame(Some(a_new), None, None).0.read.unwrap();
+            assert_eq!(fresh.review.global_target, Some(XboxSeries));
+            assert_eq!(fresh.review.pref.target, Some(DualSense), "cancel must not persist");
+            assert!(!frame(Some(a_new), Some(&reopened), Some(VirtualReviewChoice::Target(None))).1);
+            let (_permit, _delivery) = prepare_reset(a_new, &fresh);
+            assert!(mailbox.reply(true));
+            let saved = frame(Some(a_new), None, None).0.read.unwrap();
+            assert_eq!(saved.review.pref.target, None);
+            assert_eq!(mailbox.0.lock().unwrap().store.resolved_target(a, DeckUhid), XboxSeries);
+            assert_eq!(mailbox.pref_for_test(b).target, Some(DeckUhid));
+            assert_eq!(mailbox.counts(), (3, 4), "reopening must never replay a reset");
+            let _ = frame(None, None, None);
+        }
         #[test]
         fn late_abandoned_and_double_claims_never_consume_a_save() {
             let now=Instant::now();

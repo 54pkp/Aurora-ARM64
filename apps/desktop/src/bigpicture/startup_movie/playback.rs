@@ -574,6 +574,137 @@ mod tests {
     }
 
     #[test]
+    fn m49v_retired_preview_probe_cannot_reopen_cover_or_take_new_visit_focus() {
+        use super::super::{Attempt, Cause, Choice, FrameResult, Prefs, Preview,
+            PreviewReturn, Runtime, Scope};
+        use egui::{Event, Id, Key};
+        for queued_before_cancel in [false, true] {
+            for supported in [false, true] {
+                let at = Instant::now();
+                let scope = Scope { owner: 12, epoch: 4 };
+                let prefs = Prefs { owner: 12, id: 9, shuffle: false, resume: true };
+                let choice = Choice { id: 17, app_id: 10, url: "synthetic.webm".into() };
+                let (player, probe) = Movie::pending_fixture();
+                let mut probe = Some(probe);
+                let mut rt = Runtime {
+                    active: Some(Attempt {
+                        scope, prefs, cause: Cause::Preview(17), at, retiring: false,
+                        retired_preview_origin: None,
+                        preview: Some(Preview {
+                            scope, visit: 8, choice: choice.clone(), prefs, frame: 1,
+                        }),
+                        selected: Some(choice.clone()), source: None, player: Some(player),
+                    }),
+                    ..Default::default()
+                };
+                let wakes = std::cell::Cell::new(0);
+                if queued_before_cancel {
+                    publish_probe_result(probe.take().unwrap(), supported, || wakes.set(wakes.get() + 1));
+                    assert_eq!(wakes.get(), 1);
+                }
+
+                let ctx = Context::default();
+                let mut textures = FrameTextures::default();
+                let key = |key, pressed, repeat| Event::Key {
+                    key, physical_key: Some(key), pressed, repeat, modifiers: Default::default(),
+                };
+                // Selection/settings visit changed while the old cover still owns its
+                // final input frame. Retire real decoder and consume its completion
+                // once, with the old origin (not the newly selected page).
+                let mut closed = ctx.run_ui(egui::RawInput {
+                    focused: true, events: vec![key(Key::Escape, true, false)],
+                    ..Default::default()
+                }, |ui| {
+                    assert!(rt.owns_existing_frame(scope, prefs, Some(9)));
+                    assert_eq!(rt.preview_origin(), Some((scope, 8)));
+                    assert!(rt.active.as_ref().unwrap().player.is_none());
+                    let origin = rt.preview_origin().unwrap();
+                    assert_eq!(rt.finish_if_due(false, at), Some(FrameResult::Completed));
+                    rt.preview_return = PreviewReturn::capture(ui.ctx(), origin.0, origin.1);
+                    assert!(rt.preview_return.is_some());
+                });
+                textures.finish(&mut closed);
+                let fresh_focus = Id::new("m49v-new-visit");
+                let mut next_page = ctx.run_ui(egui::RawInput {
+                    focused: true,
+                    events: vec![key(Key::Escape, false, false), key(Key::Enter, true, false)],
+                    ..Default::default()
+                }, |ui| {
+                    rt.filter_preview_return(ui.ctx(), Some(scope), Some(9));
+                    ui.interact(ui.available_rect_before_wrap(), fresh_focus, Sense::click())
+                        .request_focus();
+                    assert!(ui.ctx().input(|input| input.key_pressed(Key::Enter)));
+                    assert!(rt.preview_return.is_none());
+                    if let Some(late) = probe.take() {
+                        publish_probe_result(late, supported, || wakes.set(wakes.get() + 1));
+                    }
+                    assert_eq!(wakes.get(), usize::from(queued_before_cancel));
+                    assert_eq!(rt.finish_if_due(false, at), None);
+                    assert!(rt.active.is_none());
+                    assert!(rt.failed_sources.is_empty());
+                    assert!(rt.legacy_intro(), "preview retirement must not change startup preference");
+                    assert!(ui.ctx().memory(|memory| memory.has_focus(fresh_focus)));
+                });
+                textures.finish(&mut next_page);
+            }
+        }
+    }
+
+    #[test]
+    fn m49v_cancelled_launch_or_wake_cannot_supply_a_successor_preview_probe() {
+        use super::super::{Attempt, Cause, Choice, FrameResult, Prefs, Preview, Runtime, Scope, LOAD_LIMIT};
+        for cause in [Cause::Launch, Cause::Wake] {
+            for supported in [false, true] {
+                let at = Instant::now();
+                let scope = Scope { owner: 12, epoch: 4 };
+                let prefs = Prefs { owner: 12, id: 9, shuffle: false, resume: true };
+                let choice = Choice { id: 9, app_id: 10, url: "synthetic.webm".into() };
+                let (old, late) = Movie::pending_fixture();
+                let mut rt = Runtime {
+                    active: Some(Attempt {
+                        scope, prefs, cause, at, retiring: false, retired_preview_origin: None,
+                        preview: None, selected: Some(choice.clone()), source: None, player: Some(old),
+                    }),
+                    suppress_legacy: true,
+                    ..Default::default()
+                };
+                assert_eq!(rt.finish_if_due(true, at), Some(FrameResult::Completed));
+                assert!(rt.active.is_none());
+                assert!(!rt.legacy_intro());
+                // The exact same item may be deliberately previewed on the next
+                // page; only that fresh attempt's reply may be received.
+                let (fresh, fresh_probe) = Movie::pending_fixture();
+                let new_at = at + Duration::from_millis(16);
+                rt.active = Some(Attempt {
+                    scope, prefs, cause: Cause::Preview(9), at: new_at, retiring: false,
+                    retired_preview_origin: None,
+                    preview: Some(Preview {
+                        scope, visit: 9, choice: choice.clone(), prefs, frame: 2,
+                    }),
+                    selected: Some(choice), source: None, player: Some(fresh),
+                });
+                let wakes = std::cell::Cell::new(0);
+                publish_probe_result(late, supported, || wakes.set(wakes.get() + 1));
+                assert_eq!(wakes.get(), 0);
+                assert_eq!(rt.finish_if_due(false, new_at + LOAD_LIMIT / 2), None);
+                let active = rt.active.as_mut().unwrap();
+                assert!(active.current(scope, prefs, Some(9)));
+                let player = active.player.as_mut().unwrap();
+                assert_eq!(player.take_probe(), None);
+                assert!(!player.has_presented_frame());
+                publish_probe_result(fresh_probe, true, || wakes.set(wakes.get() + 1));
+                assert_eq!(wakes.get(), 1);
+                assert_eq!(player.take_probe(), Some(true));
+                assert_eq!(rt.finish_if_due(true, new_at + LOAD_LIMIT / 2), Some(FrameResult::Completed));
+                assert_eq!(rt.finish_if_due(false, new_at + LOAD_LIMIT), None);
+                assert!(rt.failed_sources.is_empty());
+                assert!(!rt.legacy_intro(), "no second startup segment after explicit skip");
+            }
+        }
+    }
+
+
+    #[test]
     fn w52_movie_resume_audio_follows_current_cover_and_not_retained_pixels() {
         let options = startup_options();
         assert!(options.autoplay && options.muted && !options.looping);

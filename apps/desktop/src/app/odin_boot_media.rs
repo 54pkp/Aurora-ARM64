@@ -467,4 +467,45 @@ mod tests {
         assert!(!inbox.lock().unwrap().publish(epoch, observed));
         assert!(!rescan_arrivals(&inbox, |_, _| true, |_, _| panic!("both already covered")));
     }
+
+    #[test]
+    fn w53_remount_during_boot_recheck_does_not_spend_another_roots_arrival() {
+        let first = PathBuf::from("/run/media/player/first");
+        let later = PathBuf::from("/run/media/player/later");
+        let mut snapshot = LocalState::default();
+        snapshot.incomplete_scans.extend([first.clone(), later.clone()]);
+        let mut initial = Readiness::new();
+        assert!(initial.update(1, || missing_roots(&snapshot)));
+        let epoch = initial.epoch;
+        assert!(initial.publish(epoch, vec![(first.clone(), Some(7)), (later.clone(), Some(3))]));
+        let inbox = Mutex::new(initial);
+        let mut checked = Vec::new();
+
+        // The worker reports a different mount while ROOT is verifying the
+        // old one. The second root must still make this frame request a reload.
+        assert!(rescan_arrivals(&inbox, |root, generation| {
+            generation == 1 && pending(&snapshot, root)
+        }, |root, id| {
+            checked.push((root.to_path_buf(), *id));
+            if root == first {
+                assert!(inbox.lock().unwrap().publish(epoch, vec![(first.clone(), Some(8))]));
+                false
+            } else {
+                root == later && *id == 3
+            }
+        }));
+        assert_eq!(checked, [(first.clone(), 7), (later.clone(), 3)]);
+
+        // Partial reload covers only later. Reject publication from its old
+        // scope without spending the current first card's unread arrival.
+        snapshot.libraries.push(later);
+        let mut state = inbox.lock().unwrap();
+        assert!(state.update(2, || missing_roots(&snapshot)));
+        assert!(!state.publish(epoch, vec![(first.clone(), Some(7))]));
+        drop(state);
+        assert!(rescan_arrivals(&inbox, |root, generation| {
+            generation == 2 && pending(&snapshot, root)
+        }, |root, id| (root, *id) == (first.as_path(), 8)));
+        assert!(!rescan_arrivals(&inbox, |_, _| true, |_, _| panic!("fresh observation already spent")));
+    }
 }

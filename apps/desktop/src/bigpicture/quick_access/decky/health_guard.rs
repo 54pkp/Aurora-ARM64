@@ -1026,3 +1026,44 @@ mod m46z_outage_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m49w_health_churn_tests {
+    use super::*;
+
+    #[test]
+    fn fault_record_cleanup_preserves_quarantine_and_live_sibling_budget_until_owner_retry() {
+        let mut guard = HealthGuard::new();
+        let start = Instant::now();
+        let paused = "paused renderer";
+        let sibling = "active renderer";
+        for _ in 0..MAX_CRASHES {
+            guard.record_crash_at(paused, start);
+        }
+        // Simulate already-seen plugins that are no longer active when a new
+        // plugin fails mid-load. This takes the real insertion/prune branch.
+        for id in 0..62 {
+            guard.record_crash_at(&format!("expired plugin {id}"), start);
+        }
+        let admission = start + WINDOW + Duration::from_millis(1);
+        for _ in 0..MAX_CRASHES - 1 {
+            assert!(guard.record_crash_at(sibling, admission).can_load());
+        }
+        assert!(guard.record_rpc_timeout_at("new loading plugin", admission).can_load());
+        assert!(!guard.plugins.contains_key("expired plugin 0"));
+        assert_eq!(guard.health_at(paused, admission).crashes_in_window, 0);
+        assert_eq!(
+            guard.health_at(paused, admission).current_quarantine_notice(),
+            Some(QUARANTINE_NOTICE_KEY),
+        );
+        assert!(!guard.can_load(paused));
+        assert!(guard.can_load(sibling));
+        assert!(guard.on_user_retry(paused));
+        assert!(guard.can_load(paused));
+        // A fresh failure on the retried view does not reuse old events, and
+        // retrying it must not forgive the still-live failures of its sibling.
+        assert!(guard.record_crash_at(paused, admission).can_load());
+        assert!(!guard.record_crash_at(sibling, admission).can_load());
+        assert!(guard.can_load("new loading plugin"));
+    }
+}
