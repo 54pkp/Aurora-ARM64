@@ -62,21 +62,21 @@ struct Endpoint {
     // Optional endpoint layout as actually advertised; never infer it from
     // the requested mono/stereo pw-cat format or the device display name.
     layout: ChannelLayout,
-    sink_rate: SinkRate,
-    sink_channels: SinkChannels,
+    endpoint_rate: RawRate,
+    endpoint_channels: RawChannels,
 }
 
 // The endpoint's negotiated raw rate, not EnumFormat, an advertised
 // node.audio.rate, the graph tick rate or our fixed 48 kHz app format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SinkRate {
+enum RawRate {
     #[default]
     Unreported,
     Hz(u32),
     Unusable,
 }
 
-impl SinkRate {
+impl RawRate {
     fn read(info: &Value) -> Self {
         let mut seen = None;
         for row in info["params"]["Format"].as_array().into_iter().flatten() {
@@ -100,14 +100,14 @@ impl SinkRate {
 // Negotiated raw channel count (e.g. BT A2DP 2ch vs HFP 1ch even when a node
 // omits audio.position). Never read EnumFormat capability ranges here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SinkChannels {
+enum RawChannels {
     #[default]
     Unreported,
     Count(u32),
     Unusable,
 }
 
-impl SinkChannels {
+impl RawChannels {
     fn read(info: &Value) -> Self {
         let mut seen = None;
         for row in info["params"]["Format"].as_array().into_iter().flatten() {
@@ -190,22 +190,22 @@ impl ChannelLayout {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct StreamFormat {
-    rate: SinkRate,
-    channels: SinkChannels,
+    rate: RawRate,
+    channels: RawChannels,
     layout: ChannelLayout,
 }
 
 impl StreamFormat {
     fn read(info: &Value) -> Self {
         Self {
-            rate: SinkRate::read(info),
-            channels: SinkChannels::read(info),
+            rate: RawRate::read(info),
+            channels: RawChannels::read(info),
             layout: ChannelLayout::read(info),
         }
     }
 
     fn ambiguous(&self) -> bool {
-        self.rate == SinkRate::Unusable
+        self.rate == RawRate::Unusable
             || self.layout.ambiguous()
             || !self.channels.matches_layout(Some(&self.layout))
     }
@@ -355,9 +355,7 @@ impl Graph {
                                 serial,
                                 client,
                                 direction,
-                                format: if direction == Direction::Output {
-                                    StreamFormat::read(&entry["info"])
-                                } else { StreamFormat::default() },
+                                format: StreamFormat::read(&entry["info"]),
                             });
                         }
                         continue;
@@ -394,12 +392,8 @@ impl Graph {
                         node,
                         direction,
                         layout: ChannelLayout::read(&entry["info"]),
-                        sink_rate: if direction == Direction::Output {
-                            SinkRate::read(&entry["info"])
-                        } else { SinkRate::Unreported },
-                        sink_channels: if direction == Direction::Output {
-                            SinkChannels::read(&entry["info"])
-                        } else { SinkChannels::Unreported },
+                        endpoint_rate: RawRate::read(&entry["info"]),
+                        endpoint_channels: RawChannels::read(&entry["info"]),
                     });
                 }
                 Some("PipeWire:Interface:Metadata")
@@ -684,8 +678,8 @@ impl Drop for MediaAdmission<'_> {
 struct RouteWiring {
     wires: Vec<Wire>,
     layout: Option<ChannelLayout>,
-    sink_rate: SinkRate,
-    sink_channels: SinkChannels,
+    endpoint_rate: RawRate,
+    endpoint_channels: RawChannels,
     stream_format: StreamFormat,
 }
 
@@ -793,33 +787,31 @@ impl Signal {
         let wires = graph.links.iter().filter(|l| l.from == from && l.to == to).map(|l| l.wire);
         let endpoint = graph.endpoints.iter().find(|p| p.direction == direction && p.node == endpoint);
         let layout = endpoint.map(|p| &p.layout);
-        let rate = endpoint.map(|p| p.sink_rate).unwrap_or_default();
-        let channels = endpoint.map(|p| p.sink_channels).unwrap_or_default();
-        let stream_format = if direction == Direction::Output {
-            graph.streams.iter()
-                .find(|s| s.direction == direction && s.node == stream)
-                .map(|s| s.format.clone())
-                .unwrap_or_default()
-        } else {
-            StreamFormat::default()
-        };
+        let rate = endpoint.map(|p| p.endpoint_rate).unwrap_or_default();
+        let channels = endpoint.map(|p| p.endpoint_channels).unwrap_or_default();
+        // The input client can also renegotiate independently of the source.
+        // Pin both ends, not the --channels=1 command or the last device name.
+        let stream_format = graph.streams.iter()
+            .find(|s| s.direction == direction && s.node == stream)
+            .map(|s| s.format.clone())
+            .unwrap_or_default();
         let mut expected = self.route_wiring.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prior) = expected.as_mut() {
             // First positive evidence pins rate and channel count. Once pinned,
             // loss or change cannot bridge old PCM into a newly negotiated route.
-            let rate_ok = (rate == prior.sink_rate
-                || (prior.sink_rate == SinkRate::Unreported && matches!(rate, SinkRate::Hz(_))))
+            let rate_ok = (rate == prior.endpoint_rate
+                || (prior.endpoint_rate == RawRate::Unreported && matches!(rate, RawRate::Hz(_))))
                 && (stream_format.rate == prior.stream_format.rate
-                    || (prior.stream_format.rate == SinkRate::Unreported
-                        && matches!(stream_format.rate, SinkRate::Hz(_))));
+                    || (prior.stream_format.rate == RawRate::Unreported
+                        && matches!(stream_format.rate, RawRate::Hz(_))));
             let channels_ok = channels.matches_layout(layout)
-                && (channels == prior.sink_channels
-                    || (prior.sink_channels == SinkChannels::Unreported
-                        && matches!(channels, SinkChannels::Count(_))))
+                && (channels == prior.endpoint_channels
+                    || (prior.endpoint_channels == RawChannels::Unreported
+                        && matches!(channels, RawChannels::Count(_))))
                 && stream_format.channels.matches_layout(Some(&stream_format.layout))
                 && (stream_format.channels == prior.stream_format.channels
-                    || (prior.stream_format.channels == SinkChannels::Unreported
-                        && matches!(stream_format.channels, SinkChannels::Count(_))));
+                    || (prior.stream_format.channels == RawChannels::Unreported
+                        && matches!(stream_format.channels, RawChannels::Count(_))));
             let layout_ok = !layout.is_some_and(ChannelLayout::ambiguous)
                 && layout == prior.layout.as_ref()
                 && !stream_format.layout.ambiguous()
@@ -827,15 +819,18 @@ impl Signal {
             if !rate_ok || !channels_ok || !layout_ok || !prior.wires.iter().copied().eq(wires) {
                 drop(expected);
                 let reason = if !rate_ok {
-                    "PipeWire playback negotiated sink rate changed or became ambiguous; reopen explicitly".to_owned()
+                    match direction {
+                        Direction::Input => "PipeWire capture negotiated rate changed or became ambiguous; reopen explicitly",
+                        Direction::Output => "PipeWire playback negotiated sink rate changed or became ambiguous; reopen explicitly",
+                    }.to_owned()
                 } else {
                     format!("PipeWire {} port wiring or channel map changed; reopen explicitly", direction.label())
                 };
                 self.fail(reason.clone());
                 return Err(reason);
             }
-            prior.sink_rate = rate;
-            prior.sink_channels = channels;
+            prior.endpoint_rate = rate;
+            prior.endpoint_channels = channels;
             prior.stream_format.rate = stream_format.rate;
             prior.stream_format.channels = stream_format.channels;
         } else {
@@ -843,7 +838,7 @@ impl Signal {
             // An absent channel map is not a fallback or a reason to invent
             // FL/FR. Require separately identifiable wires. During discovery
             // incomplete data remains pending, never proof of recovery.
-            if rate == SinkRate::Unusable
+            if rate == RawRate::Unusable
                 || !channels.matches_layout(layout)
                 || layout.is_some_and(ChannelLayout::ambiguous)
                 || stream_format.ambiguous()
@@ -856,8 +851,8 @@ impl Signal {
             *expected = Some(RouteWiring {
                 wires,
                 layout: layout.cloned(),
-                sink_rate: rate,
-                sink_channels: channels,
+                endpoint_rate: rate,
+                endpoint_channels: channels,
                 stream_format,
             });
         }
@@ -2041,7 +2036,7 @@ mod tests {
         let b = Endpoint {
             device: Device { id: "sink.other".into(), name: a.device.name.clone() },
             serial: 29, node: 19, direction: Direction::Output, layout: ChannelLayout::default(),
-            sink_rate: SinkRate::Unreported, sink_channels: SinkChannels::Unreported,
+            endpoint_rate: RawRate::Unreported, endpoint_channels: RawChannels::Unreported,
         };
         graph.endpoints.push(b.clone());
         graph.clients.push((31, 9001));
@@ -2295,6 +2290,109 @@ mod tests {
             assert_eq!(frames.load(Ordering::Relaxed), 1);
             assert!(!old.signal.verify());
         }
+    }
+
+
+    #[test]
+    fn m44r_source_format_loss_cannot_join_capture_across_default_or_explicit_routes() {
+        use serde_json::json;
+        let mut entries = rebind_fixture(Direction::Input, 12, "mic.usb");
+        let mic = entries.iter().position(|e| number(&e["id"]) == Some(12)).unwrap();
+        let stream = entries.iter().position(|e| number(&e["id"]) == Some(32)).unwrap();
+        // A source need not advertise a position map. Its negotiated channel
+        // count can change without changing its links, serial, or node name.
+        let raw = json!({"mediaType":"audio","mediaSubtype":"raw","channels":2,"rate":48000});
+        entries[mic]["info"]["params"]["Format"] = json!([raw]);
+        entries[stream]["info"]["params"]["Format"] = json!([
+            {"mediaType":"audio","mediaSubtype":"raw","channels":1,"position":["MONO"],"rate":48000}
+        ]);
+        let initial = rebind_graph(&entries);
+        for selection in [None, Some("mic.usb")] {
+            for case in 0..5 {
+                let old = rebind_pipe(&initial, Direction::Input, selection);
+                let mut rows = entries.clone();
+                // Reordering inventory or changing capabilities is not a
+                // renegotiation and must not revoke a current grant.
+                rows[mic]["info"]["params"]["EnumFormat"] = json!([{"channels":8}]);
+                let mut same = rows.clone();
+                same.reverse();
+                old.check_live_graph(&rebind_graph(&same), old.link.unwrap()).unwrap();
+                match case {
+                    0 => rows[mic]["info"]["params"]["Format"][0]["channels"] = json!(1),
+                    1 => rows[mic]["info"]["params"]["Format"] = json!([]),
+                    2 => rows[stream]["info"]["params"]["Format"][0]["position"] = json!(["FC"]),
+                    3 => rows[stream]["info"]["params"]["Format"][0]["channels"] = json!(2),
+                    _ => rows[mic]["info"]["params"]["Format"][0]["rate"] = json!(16000),
+                }
+                let changed = rebind_graph(&rows);
+                let mut calls = 0;
+                let mut reader = std::io::Read::chain(Cursor::new([0x11; 1]), Cursor::new([0x22; FRAME_BYTES]));
+                let mut callback: OnFrame = Box::new(|_| panic!("retired microphone data delivered"));
+                let mut bytes = [0; FRAME_BYTES];
+                let mut pcm = [0.0; FRAME];
+                let keep = capture_one_frame(&mut reader, &mut callback, &old.signal, &mut bytes, &mut pcm, || {
+                    calls += 1;
+                    if calls == 2 { // after the odd first byte, before another read
+                        assert!(old.check_live_graph(&changed, old.link.unwrap()).is_err(), "case {case}, {selection:?}");
+                    }
+                    false
+                }).unwrap();
+                assert!(!keep);
+                assert_eq!(old.signal.pulse.load(Ordering::Relaxed), 0);
+                assert!(old.failure().is_some() && old.route().is_none());
+                // An out-of-order old graph cannot revive the retired pipe.
+                let _ = old.check_live_graph(&initial, old.link.unwrap());
+                assert!(!old.signal.verify());
+            }
+        }
+        // A contradictory graph cannot grant a new capture in the first place.
+        entries[stream]["info"]["params"]["Format"][0]["channels"] = json!(2);
+        let pending = Signal::default();
+        assert!(!pending.check_wiring(&rebind_graph(&entries), Direction::Input, 32, 12).unwrap());
+        assert!(!pending.live());
+    }
+
+    #[test]
+    fn m44r_default_source_restore_does_not_revive_closed_or_muted_capture() {
+        use serde_json::json;
+        let entries = rebind_fixture(Direction::Input, 12, "mic.usb");
+        let initial = rebind_graph(&entries);
+        let follows = rebind_pipe(&initial, Direction::Input, None);
+        let pinned = rebind_pipe(&initial, Direction::Input, Some("mic.usb"));
+        let mut rows = entries.clone();
+        let defaults = rows.iter_mut().find(|e| e["type"] == "PipeWire:Interface:Metadata").unwrap();
+        defaults["metadata"][0]["value"] = json!({"name":"mic.builtin"});
+        let changed = rebind_graph(&rows);
+        assert!(follows.check_live_graph(&changed, follows.link.unwrap()).is_err());
+        pinned.check_live_graph(&changed, pinned.link.unwrap()).unwrap();
+        assert_eq!(pinned.route().unwrap().id, "mic.usb");
+        // The owner revokes this exact activation. Graph proof is never an
+        // unmute or a new grant, even if the original default has returned.
+        pinned.local_input_retirement().unwrap().retire();
+        let mut denied: OnFrame = Box::new(|_| panic!("closed capture callback"));
+        let mut bytes = [0; FRAME_BYTES];
+        let mut pcm = [0.0; FRAME];
+        for old in [&follows, &pinned] {
+            let _ = old.check_live_graph(&initial, old.link.unwrap());
+            assert!(old.route().is_none() && !old.signal.verify());
+            assert!(!capture_one_frame(&mut Cursor::new([0x55; FRAME_BYTES]), &mut denied, &old.signal,
+                &mut bytes, &mut pcm, || false).unwrap());
+            assert_eq!(old.signal.pulse.load(Ordering::Relaxed), 0);
+        }
+        // The separately reopened capture needs its own route witness.
+        // Discard pre-proof PCM and deliver only the fresh complete frame.
+        let fresh = Signal::default();
+        assert!(capture_one_frame(&mut Cursor::new([0x55; FRAME_BYTES]), &mut denied, &fresh,
+            &mut bytes, &mut pcm, || false).unwrap());
+        let chosen = initial.pick(Direction::Input, None).unwrap();
+        let (node, _) = initial.stream_linked(chosen, 9001).unwrap().unwrap();
+        assert!(fresh.check_wiring(&initial, Direction::Input, node, chosen.node).unwrap() && fresh.verify());
+        let mut authorized: OnFrame = Box::new(|frame| {
+            assert!(frame.iter().all(|&s| s == f32::from(0x2323_i16) / 32768.0));
+        });
+        assert!(capture_one_frame(&mut Cursor::new([0x23; FRAME_BYTES]), &mut authorized, &fresh,
+            &mut bytes, &mut pcm, || false).unwrap());
+        assert_eq!(fresh.pulse.load(Ordering::Relaxed), 1);
     }
 
     #[test]
