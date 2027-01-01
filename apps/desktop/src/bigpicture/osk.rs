@@ -6550,7 +6550,7 @@ fn draw_overlay_pass(
             }
             draw_panel(
                 state, panel_ui, t, effective_s, screen, panel, dock_top, key_h, master_h, gap, pad_y, steam_metrics,
-                now, go_label, input, shortcut, deferred_triggers, legacy_trigger_badges, armed, physical_draft, native_extended_competing, passive_offset, assets, picked, scratch,
+                now, go_label, input, shortcut, deferred_triggers, legacy_trigger_badges, armed, physical_draft, native_extended_competing, passive_offset, assets, None, picked, scratch,
             )
         })
         .inner
@@ -6726,10 +6726,18 @@ impl ThemePreviewState {
         false
     }
 
+    #[cfg(test)]
     pub(super) fn paint(
         &mut self, ui: &mut Ui, t: &Theme, screen: Rect, scale: f32,
     ) -> Option<ThemePreviewPaint> {
-        paint_theme_preview_state(ui, t, screen, scale, &mut self.state, true)
+        self.paint_with_focus(ui, t, screen, scale, None)
+    }
+
+    pub(super) fn paint_with_focus(
+        &mut self, ui: &mut Ui, t: &Theme, screen: Rect, scale: f32,
+        focus: Option<(&ThemePreviewPaint, Id)>,
+    ) -> Option<ThemePreviewPaint> {
+        paint_theme_preview_state(ui, t, screen, scale, &mut self.state, true, focus)
     }
 }
 
@@ -6837,12 +6845,23 @@ pub(super) fn paint_theme_preview(
     ui: &mut Ui, t: &Theme, screen: Rect, scale: f32, prefs: &OskPreferences,
 ) -> Option<Rect> {
     let mut preview = ThemePreviewState::make(prefs, false);
-    paint_theme_preview_state(ui, t, screen, scale, &mut preview.state, false)
+    paint_theme_preview_state(ui, t, screen, scale, &mut preview.state, false, None)
         .map(|paint| paint.panel_rect())
+}
+
+/// A passive painter projection only. It cannot register a Focus item,
+/// arm a gesture, or produce a KeyOp.
+#[derive(Clone, Copy)]
+struct ThemePreviewCapFocus {
+    id: Id,
+    rect: Rect,
+    transform: egui::emath::TSTransform,
+    physical_clip: Rect,
 }
 
 fn paint_theme_preview_state(
     ui: &mut Ui, t: &Theme, screen: Rect, scale: f32, state: &mut OskState, interactive: bool,
+    focus: Option<(&ThemePreviewPaint, Id)>,
 ) -> Option<ThemePreviewPaint> {
     if !screen.is_finite() || !screen.is_positive() || !is_steam_skin(ui.ctx()) { return None; }
     // Choose against the actual viewport; apply the OSK preference only once.
@@ -6857,7 +6876,22 @@ fn paint_theme_preview_state(
     } else { (screen, egui::emath::TSTransform::IDENTITY) };
     if !source.is_finite() || !source.is_positive() { return None; }
     let panel = g.panel(source, false);
-    let clip = tr.inverse().mul_rect(screen.intersect(ui.clip_rect())).intersect(source);
+    let physical_clip = screen.intersect(ui.clip_rect());
+    let clip = tr.inverse().mul_rect(physical_clip).intersect(source);
+    let emoji_page = (state.steam_extra_page == SteamExtraPage::Emoji)
+        .then_some((state.steam_emoji_category, state.steam_emoji_page));
+    let focus = focus.and_then(|(previous, id)| {
+        if !interactive || !ui.is_visible() || !ui.is_enabled()
+            || previous.layout != state.current_language()
+            || previous.composition_revision != state.pinyin.revision()
+            || previous.modifiers != (state.shift, state.caps)
+            || previous.emoji_page != emoji_page
+        {
+            return None;
+        }
+        let hit = previous.hits.iter().find(|hit| hit.id == id)?;
+        Some(ThemePreviewCapFocus { id, rect: hit.rect, transform: tr, physical_clip })
+    });
     let mut scratch = OskPassScratch::default();
     let mut render = |ui: &mut Ui| {
         let mut picked = None;
@@ -6866,7 +6900,7 @@ fn paint_theme_preview_state(
         let actions = draw_panel(state, &mut child, t, s, source, panel, false,
             g.key, g.utility, g.row_gap, g.top, Some(g), 0.0, t!("Done"),
             OskInput::default(), None, [false; 2], [true; 2], false, false, false, None, None,
-            &mut picked, &mut scratch);
+            focus, &mut picked, &mut scratch);
         debug_assert!(actions.is_empty() && picked.is_none());
     };
     if factor < 1.0 { ui.with_visual_transform(tr, render); } else { render(ui); }
@@ -6874,7 +6908,6 @@ fn paint_theme_preview_state(
     // the ink, and only completely painted, actionable caps are admitted.
     let hits = if interactive {
         let cap_clip = panel.intersect(clip);
-        let physical_clip = screen.intersect(ui.clip_rect());
         scratch.caps.iter().filter(|cap| complete_cap(cap.rect, cap_clip))
             .filter_map(|cap| {
                 let rect = tr.mul_rect(cap.rect);
@@ -7099,6 +7132,7 @@ fn draw_panel(
     native_extended_competing: bool,
     passive_offset: Option<egui::Vec2>,
     assets: Option<ChatOskAssets<'_>>,
+    preview_focus: Option<ThemePreviewCapFocus>,
     picked: &mut Option<usize>,
     scratch: &mut OskPassScratch,
 ) -> Vec<OverlayAction> {
@@ -7236,6 +7270,7 @@ fn draw_panel(
         clip: panel_ui.clip_rect(),
         surface_clip,
         passive_offset,
+        preview_focus,
     };
     if popup_at_start {
         // Underlying hit responses must not arm while they are covered, even
@@ -7530,7 +7565,7 @@ fn draw_panel(
             let id = emoji_category_id(idx);
             let op = KeyOp::EmojiCategory(idx);
             let hit = cap_scope.focus(&mut state.focus, &panel_ui, id, tab_rect);
-            if hit.focused {
+            if hit.focused || cap_scope.preview_selected(id, tab_rect) {
                 focused_category = Some(idx);
             }
             // Navigation touch is admitted only by its raw contact below;
@@ -9876,9 +9911,18 @@ struct CapScope {
     clip: Rect,
     surface_clip: Rect,
     passive_offset: Option<egui::Vec2>,
+    preview_focus: Option<ThemePreviewCapFocus>,
 }
 
 impl CapScope {
+    fn preview_selected(self, id: Id, rect: Rect) -> bool {
+        self.preview_focus.is_some_and(|focus| {
+            let visible = focus.transform.mul_rect(rect);
+            focus.id == id && focus.rect == visible && complete_cap(rect, self.clip)
+                && focus.physical_clip.contains_rect(visible)
+        })
+    }
+
     fn live(self, rect: Rect) -> bool {
         self.eligible && self.passive_offset.is_none() && complete_cap(rect, self.clip)
     }
@@ -10101,7 +10145,7 @@ fn w14_osk_scroll_and_clip_retire_real_pointer_capture() {
         let mut gesture = (false, false);
         time += 1.0 / 60.0;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, time: Some(time), ..Default::default() }, |ui| {
-            let scope = CapScope { eligible: true, clip, surface_clip: screen, passive_offset: None };
+            let scope = CapScope { eligible: true, clip, surface_clip: screen, passive_offset: None, preview_focus: None };
             focus.begin(ui, None, false);
             let hit = scope.focus(&mut focus, ui, id, cap);
             gesture = scope.pointer_gesture(ui, id, cap, &hit, true);
@@ -10288,6 +10332,9 @@ fn paint_key_cap_with_face(
             Some("L3") => Some(SteamGlyph::L3),
             _ => None,
         };
+        // Do not set Hit::focused or participate in focus/activation at all.
+        // Only feed the shared Steam palette and cap paint.
+        let focused = hit.focused || cap_scope.preview_selected(id, hit_rect);
         let mut effective_colors = *osk_colors;
         if !custom_palette {
             effective_colors.key_secondary_text = Color32::from_white_alpha(STEAM_OSK_SHIFT_LABEL_ALPHA);
@@ -10303,9 +10350,9 @@ fn paint_key_cap_with_face(
                 None
             };
             if let Some(shift_vis) = shift_state {
-                let cap_style = steam_osk_shift_style(shift_vis, hit.focused, ptr_down);
+                let cap_style = steam_osk_shift_style(shift_vis, focused, ptr_down);
                 let _ = (cap_style.bold, cap_style.radius);
-                if hit.focused {
+                if focused {
                     effective_colors.key_focused = cap_style.fill;
                     effective_colors.key_focus_text = cap_style.ink;
                 } else {
@@ -10340,17 +10387,17 @@ fn paint_key_cap_with_face(
             && let Some(delay) = steam_osk::osk_motion_tick(elapsed)
         {
             steam_osk::paint_host_cap_with_shine(
-                &painter, shown, cap, &effective_colors, hit.focused, ptr_down,
+                &painter, shown, cap, &effective_colors, focused, ptr_down,
                 family, swapped, s, Some(elapsed), show_badge,
             );
             ui.ctx().request_repaint_after(delay);
         } else if show_badge {
             steam_osk::paint_host_cap(
-                &painter, shown, cap, &effective_colors, hit.focused, ptr_down, family, swapped, s,
+                &painter, shown, cap, &effective_colors, focused, ptr_down, family, swapped, s,
             );
         } else {
             steam_osk::paint_host_cap_with_shine(
-                &painter, shown, cap, &effective_colors, hit.focused, ptr_down,
+                &painter, shown, cap, &effective_colors, focused, ptr_down,
                 family, swapped, s, None, false,
             );
         }
@@ -19496,7 +19543,7 @@ mod tests {
         let cap_id = Id::unique(("bp-osk-pinyin", 2usize));
         let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(100.0, 44.0));
         let clip = rect.expand(10.0);
-        let scope = CapScope { eligible: true, clip, surface_clip: clip, passive_offset: None };
+        let scope = CapScope { eligible: true, clip, surface_clip: clip, passive_offset: None, preview_focus: None };
         let caps = [RenderedCap { id: cap_id, rect, op: KeyOp::Candidate(0),
             secondary_op: None, secondary_label: None, extended_base: None }];
         let at = rect.center();
