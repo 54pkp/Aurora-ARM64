@@ -5387,32 +5387,41 @@ mod row_renderer {
         row: Rect,
         button: Rect,
         label: std::sync::Arc<egui::Galley>,
+        cta: std::sync::Arc<egui::Galley>,
         inset: f32,
     }
 
     impl RecordingActionRow {
-        fn measure(q: &egui::Painter, at: egui::Pos2, width: f32, u: f32, label: &str,
+        fn measure(q: &egui::Painter, at: egui::Pos2, width: f32, u: f32, label: &str, cta: &str,
             font: egui::FontId, label_ink: Color32) -> Self {
             let inset = 12.0 * u;
+            // Keep the label's existing horizontal budget. A longer CTA
+            // wraps within its own hit target instead of stealing label room.
             let button_w = (160.0 * u).min(width * 0.42).max(1.0);
+            let mut job = egui::text::LayoutJob::simple(
+                cta.to_owned(), font.clone(), Color32::PLACEHOLDER, (button_w - 8.0 * u).max(1.0),
+            );
+            job.wrap.break_anywhere = true;
+            let cta = q.layout_job(job);
+            let button_h = (40.0 * u).max(paint::MIN_HIT_TARGET_PX).max(cta.size().y + 12.0 * u);
             let label_w = (width - button_w - 3.0 * inset).max(1.0);
             let label = layout_wrapped(q, label, font, label_ink, label_w, usize::MAX);
-            let h = (label.size().y + 2.0 * inset).max(64.0 * u).max(paint::MIN_HIT_TARGET_PX);
+            let h = (label.size().y + 2.0 * inset).max(64.0 * u).max(button_h);
             let row = Rect::from_min_size(at, vec2(width, h));
             let button = Rect::from_center_size(pos2(row.right() - inset - button_w / 2.0, row.center().y),
-                vec2(button_w, (40.0 * u).max(paint::MIN_HIT_TARGET_PX).min(h)));
-            Self { row, button, label, inset }
+                vec2(button_w, button_h));
+            Self { row, button, label, cta, inset }
         }
 
-        fn paint(self, q: &egui::Painter, cta: &str, font: egui::FontId, label_ink: Color32,
-            u: f32, disabled: bool, focused: bool) {
+        fn paint(self, q: &egui::Painter, label_ink: Color32, u: f32, disabled: bool, focused: bool) {
             let button = self.button;
             q.rect_filled(button, paint::radius(2.0 * u), if disabled { Color32::from_rgb(30, 33, 38) }
                 else if focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(66, 69, 76) });
             let ink = if disabled { SpPalette::GREYNEUTRAL_11 }
                 else if focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
-            paint::line(q, button.center(), Align2::CENTER_CENTER, cta, font, ink,
-                (button.width() - 8.0 * u).max(1.0));
+            let button_painter = q.with_clip_rect(button.intersect(q.clip_rect()));
+            paint::line_galley(&button_painter, button.center(), Align2::CENTER_CENTER,
+                self.cta.text(), self.cta.clone(), ink);
             let label_h = self.label.size().y;
             q.galley(pos2(self.row.left() + self.inset, self.row.center().y - label_h / 2.0),
                 self.label, label_ink);
@@ -6036,13 +6045,13 @@ mod row_renderer {
                 let information = Rect::from_min_size(pos2(16.0, 24.0 - offset), vec2(width, height));
                 steam_skin_settings::paint_wrapped_settings_info(&painter, information, pad, label, value, u);
                 let layout = RecordingActionRow::measure(&painter, pos2(16.0, information.bottom() + 8.0),
-                    width, u, save.title(RecordingMode::Background), font(16.0), SpPalette::HIGH_EMPHASIS);
+                    width, u, save.title(RecordingMode::Background), save.cta(), font(16.0), SpPalette::HIGH_EMPHASIS);
                 let body = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
                     clip, reveal: std::cell::Cell::new(None) };
                 let edge = if press { body.activate(ui, id, &hit, layout.row, Some(layout.button)) }
                     else { Activation::None };
                 report = Some((information, layout.row, layout.button, wrapped, edge, body.reveal.get()));
-                layout.paint(&painter, save.cta(), font(16.0), SpPalette::HIGH_EMPHASIS, u, false, true);
+                layout.paint(&painter, SpPalette::HIGH_EMPHASIS, u, false, true);
             });
             textures.finish(&mut output);
             let (info, row, button, wrapped, activation, reveal) = report.expect("recording rows drawn");
@@ -6070,6 +6079,56 @@ mod row_renderer {
         assert_eq!(edge, Activation::None, "scrolling into view is not a second press");
         let (_, _, _, _, edge, _, _, _) = frame(clipped, scroll, true);
         assert_eq!(edge, Activation::Confirm);
+    }
+
+    #[test]
+    fn w53_recording_save_cta_uses_complete_localized_galley_at_narrow_width() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0));
+        for lang in [i18n::Lang::English, i18n::Lang::French, i18n::Lang::SimplifiedChinese] {
+            for width in [236.0, 310.0, 440.0] {
+                for text_scale in [1.0, 1.25, 1.5] {
+                    let tr = |key| i18n::tr_for_language(lang, key);
+                    let section = tr("Recording status");
+                    let reason = tr("Recording destination filesystem quota exceeded");
+                    let title = tr("Save recording");
+                    let cta = tr("Save");
+                    let mut report = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let q = ui.painter();
+                        let label_font = egui::FontId::proportional(16.0 * text_scale);
+                        let value_font = egui::FontId::proportional(15.0 * text_scale);
+                        let pad = steam_skin_settings::settings_field_inset(width, 1.0);
+                        let (label, value) = native_wrapped_info(q, section, reason,
+                            label_font.clone(), value_font, width - 2.0 * pad);
+                        let h = SettingsPageLayout::steam_wrapped_info_row_height(label.size().y, value.size().y, 1.0);
+                        let info = Rect::from_min_size(pos2(20.0, 25.0), vec2(width, h));
+                        steam_skin_settings::paint_wrapped_settings_info(q, info, pad, label, value, 1.0);
+                        let action = RecordingActionRow::measure(q, pos2(info.left(), info.bottom() + 8.0),
+                            width, 1.0, title, cta, label_font, SpPalette::HIGH_EMPHASIS);
+                        report = Some((info, action.row, action.button));
+                        action.paint(q, SpPalette::HIGH_EMPHASIS, 1.0, false, true);
+                    });
+                    textures.finish(&mut out);
+                    let (info, row, button) = report.expect("recording summary and action drawn");
+                    let visible = |copy: &str, bounds: Rect| out.shapes.iter().find_map(|clipped| {
+                        let egui::Shape::Text(text) = &clipped.shape else { return None; };
+                        let area = Rect::from_min_size(text.pos, text.galley.size());
+                        (text.galley.job.text == copy && !text.galley.elided
+                            && bounds.expand(0.5).contains_rect(area)
+                            && clipped.clip_rect.expand(0.5).contains_rect(area)).then_some(area)
+                    });
+                    assert!(info.bottom() < row.top() && row.contains_rect(button));
+                    assert!(button.width() >= 44.0 && button.height() >= 44.0);
+                    assert!(visible(reason, info).is_some(), "{lang:?} {width} {text_scale} status");
+                    let label = visible(title, row).expect("complete action label");
+                    assert!(label.right() <= button.left(), "label must not enter the action hit target");
+                    assert!(visible(cta, button).is_some(), "{lang:?} {width} {text_scale} {cta}");
+                }
+            }
+        }
     }
 
     // Check the actual emitted text mesh, not just a clipped logical label.
@@ -10663,7 +10722,7 @@ mod row_renderer {
                                 steam_skin_settings::COLOR_SETTING_DANGER
                             } else { SpPalette::HIGH_EMPHASIS };
                             let layout = RecordingActionRow::measure(&q, pos2(x, y), width, u,
-                                &label, field_label_font.clone(), label_ink);
+                                &label, cta, field_label_font.clone(), label_ink);
                             let rect = layout.row;
                             let button = layout.button;
                             // Only the direct authenticated Manage return may
@@ -10690,7 +10749,7 @@ mod row_renderer {
                                     !skin_overlay && child.is_enabled() && !child.ctx().will_discard(), None, act);
                                 hit.focused
                             };
-                            layout.paint(&q, cta, field_label_font.clone(), label_ink, u, disabled, focused);
+                            layout.paint(&q, label_ink, u, disabled, focused);
                             y = rect.bottom()+row_gap;
                             continue;
                         }
