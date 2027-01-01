@@ -2,7 +2,7 @@
 //! fields depend on its type, so details are picked out by common names.
 
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 // Retain recent preview receipts across reconnects and account switches without
 // changing the inbox snapshot, unread counter, or authority to read any item.
@@ -13,8 +13,17 @@ pub(crate) struct PreviewHistory {
     // One bounded budget for the actor, but a receipt only deduplicates its
     // authenticated owner. No payload is retained for any account.
     order: VecDeque<(model::SteamId, u64)>,
-    seen: HashSet<(model::SteamId, u64)>,
+    seen: HashMap<(model::SteamId, u64), PreviewReceipt>,
 }
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PreviewReceipt {
+    // A popup was already offered, or an authoritative denial consumed it.
+    Consumed,
+    // A dated hidden/expired row can only suppress this version and earlier.
+    SuppressedAt(u32),
+}
+
 
 impl PreviewHistory {
     pub(crate) fn popup_previews(
@@ -38,43 +47,68 @@ impl PreviewHistory {
         if owner == 0 {
             return Vec::new();
         }
-        let not_presentable = |row: &proto::webui::SteamNotificationData| {
-            row.read() || row.hidden()
+        let suppression = |row: &proto::webui::SteamNotificationData| {
+            if row.read() {
+                return Some(PreviewReceipt::Consumed);
+            }
+            let hidden_or_expired = row.hidden()
                 // Missing and zero mean no advertised deadline. A nonzero
                 // wire deadline must have a current time to establish liveness.
                 || row.expiry.filter(|&expiry| expiry != 0)
-                    .is_some_and(|expiry| now.is_none_or(|now| now >= u64::from(expiry)))
+                    .is_some_and(|expiry| now.is_none_or(|now| now >= u64::from(expiry)));
+            hidden_or_expired.then(|| match row.timestamp() {
+                0 => PreviewReceipt::Consumed,
+                timestamp => PreviewReceipt::SuppressedAt(timestamp),
+            })
         };
-        // Explicit suppression of a stable ID wins over an older eligible
-        // duplicate in this push, regardless of wire order. This is *popup*
-        // evidence only, never a command to mark any Feed item read.
-        let suppressed: HashSet<_> = rows.iter()
-            .filter(|row| not_presentable(row))
-            .map(|row| row.notification_id())
-            .filter(|&id| id != 0)
-            .collect();
+        // Compare versions before doing any projection. If the service has
+        // not supplied evidence that one row is newer, explicit suppression
+        // wins the tie. Read and undated suppression are never overturned.
+        let rank = |row: &proto::webui::SteamNotificationData, receipt: Option<PreviewReceipt>| {
+            (receipt == Some(PreviewReceipt::Consumed), row.timestamp(), receipt.is_some())
+        };
+        let mut selected = HashMap::new();
+        for row in rows.iter().filter(|row| row.notification_id() != 0) {
+            let disposition = suppression(row);
+            let entry = selected.entry(row.notification_id()).or_insert((row, disposition));
+            if rank(row, disposition) > rank(entry.0, entry.1) {
+                *entry = (row, disposition);
+            }
+        }
 
         let mut receipts = Vec::new();
-        let mut in_push = HashSet::new();
         let mut previews = Vec::new();
         for row in rows {
             let id = row.notification_id();
-            if id != 0 {
-                let receipt = (owner, id);
+            let row = if id != 0 {
+                // Use the selected payload but keep arrival order between
+                // distinct IDs, including same-second notifications.
+                let Some((row, disposition)) = selected.remove(&id) else { continue; };
+                let key = (owner, id);
                 // Keep the pre-push history intact during projection. A burst
                 // exceeding its bounded budget cannot evict and replay an
                 // earlier receipt or a duplicate in this same wire push.
-                if self.seen.contains(&receipt) || !in_push.insert(id) {
+                match self.seen.get(&key) {
+                    Some(PreviewReceipt::Consumed) => continue,
+                    Some(PreviewReceipt::SuppressedAt(old))
+                        if disposition != Some(PreviewReceipt::Consumed) && row.timestamp() <= *old =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+                receipts.push((key, disposition.unwrap_or(PreviewReceipt::Consumed)));
+                if disposition.is_some() {
                     continue;
                 }
-                receipts.push(receipt);
-                if suppressed.contains(&id) {
-                    continue;
-                }
-            } else if not_presentable(row) {
+                row
+            } else {
                 // Unknown ID supplies no cross-row or cross-push identity.
-                continue;
-            }
+                if suppression(row).is_some() {
+                    continue;
+                }
+                row
+            };
 
             // A scoped explicit zero is authoritative; missing is not an opt-in.
             let targets = row.notification_type.filter(|kind| *kind > 0)
@@ -83,17 +117,19 @@ impl PreviewHistory {
                 previews.push(convert(row));
             }
         }
-        // Archive eligible, disabled, read, hidden and expired receipts alike.
-        // Replaying an old payload after a preference change cannot present it.
-        for receipt in receipts {
-            self.seen.insert(receipt);
-            self.order.push_back(receipt);
-            if self.order.len() > PREVIEW_HISTORY
-                && let Some(oldest) = self.order.pop_front()
-            {
-                self.seen.remove(&oldest);
+        // A presented or preference-disabled version stays consumed. A dated
+        // hide/expiry may be superseded only by a strictly newer wire version.
+        for (key, disposition) in receipts {
+            if self.seen.insert(key, disposition).is_none() {
+                self.order.push_back(key);
+                if self.order.len() > PREVIEW_HISTORY
+                    && let Some(oldest) = self.order.pop_front()
+                {
+                    self.seen.remove(&oldest);
+                }
             }
         }
+
         previews
     }
 }
@@ -396,6 +432,124 @@ mod preview_tests {
         // not turn a positive advertised deadline into an unbounded one.
         assert_eq!(ids(history.popup_previews_at(4, &rows, |_| None, None)), [13, 0]);
         assert!(history.popup_previews_at(3, &[row(10, false), row(11, false)], |_| None, Some(99)).is_empty());
+    }
+
+
+    #[test]
+    fn m45g_newest_live_version_wins_over_stale_hidden_or_expired_rows() {
+        let newest = |id, source| {
+            let mut notice = row(id, false);
+            notice.timestamp = Some(30);
+            notice.body_data = Some(format!(r#"{{"title":"Same text","source_appid":{source}}}"#));
+            notice
+        };
+        let mut hidden = row(7, false);
+        hidden.timestamp = Some(10);
+        hidden.hidden = Some(true);
+        let mut expired = row(8, false);
+        expired.timestamp = Some(10);
+        expired.expiry = Some(100);
+        let mut intermediate = row(7, false);
+        intermediate.timestamp = Some(20);
+        intermediate.body_data = Some(r#"{"title":"Stale text"}"#.into());
+        let ordered = [hidden, expired, intermediate, newest(7, 10), newest(8, 20)];
+
+        let mut reversed = ordered.clone();
+        reversed.reverse();
+        for rows in [ordered, reversed] {
+            let mut history = PreviewHistory::default();
+            let offered = history.popup_previews_at(3, &rows, |_| None, Some(100));
+            let outcomes: Vec<_> = offered.iter().map(|n| (n.id, n.time, n.source_app, n.text.as_deref())).collect();
+            let expected = [(7, 30, Some(10), Some("Same text")), (8, 30, Some(20), Some("Same text"))];
+            assert_eq!(outcomes, if rows[0].notification_id() == 7 { expected } else { [expected[1], expected[0]] });
+            assert!(rows.iter().all(|row| !row.read()), "popup projection cannot mark Feed rows read");
+            assert!(history.popup_previews_at(3, &rows, |_| None, Some(100)).is_empty());
+        }
+    }
+
+    #[test]
+    fn m45g_only_provably_newer_unread_can_clear_hidden_or_expired_receipt() {
+        for hidden in [false, true] {
+            let mut history = PreviewHistory::default();
+            let version = |time| {
+                let mut notice = row(7, false);
+                notice.timestamp = time;
+                notice
+            };
+            let mut retired = version(Some(20));
+            if hidden {
+                retired.hidden = Some(true);
+            } else {
+                retired.expiry = Some(100);
+            }
+            let now = Some(100);
+            assert!(history.popup_previews_at(3, &[retired.clone()], |_| None, now).is_empty());
+            let stale = [version(None), version(Some(10)), version(Some(20))];
+            assert!(history.popup_previews_at(3, &stale, |_| None, now).is_empty());
+            assert_eq!(history.popup_previews_at(4, &[version(Some(20))], |_| None, now)[0].id, 7);
+            let offered = history.popup_previews_at(3, &[version(Some(30))], |_| None, now);
+            assert_eq!(offered.iter().map(|n| (n.id, n.time, n.read)).collect::<Vec<_>>(), [(7, 30, false)]);
+            assert!(history.popup_previews_at(3, &[retired, version(Some(40))], |_| None, now).is_empty());
+            assert_eq!(history.order.len(), 2, "one bounded receipt per owner and ID");
+        }
+    }
+
+    #[test]
+    fn m45g_equal_time_keeps_wire_order_without_replaying_explicit_denials() {
+        let timed = |id| {
+            let mut notice = row(id, false);
+            notice.timestamp = Some(20);
+            notice
+        };
+        let mut hidden = timed(7);
+        hidden.hidden = Some(true);
+        let mut read = timed(8);
+        read.read = Some(true);
+        let mut no_date = timed(9);
+        no_date.timestamp = None;
+        no_date.hidden = Some(true);
+        for rows in [
+            [timed(5), timed(4), timed(7), hidden.clone(), timed(8), read.clone(), timed(9), no_date.clone()],
+            [no_date, timed(9), read, timed(8), hidden, timed(7), timed(4), timed(5)],
+        ] {
+            let ids = |rows: Vec<model::Notification>| rows.into_iter().map(|n| n.id).collect::<Vec<_>>();
+            let mut history = PreviewHistory::default();
+            let allowed = history.popup_previews_at(3, &rows, |_| Some(0x08), Some(100));
+            assert_eq!(ids(allowed), if rows[0].notification_id() == 5 { [5, 4] } else { [4, 5] });
+            let mut denied = PreviewHistory::default();
+            assert!(denied.popup_previews_at(3, &rows, |_| Some(0), Some(100)).is_empty());
+            let newer = |id| {
+                let mut notice = timed(id);
+                notice.timestamp = Some(30);
+                notice
+            };
+            assert!(denied.popup_previews_at(3, &[newer(4), newer(8), newer(9)], |_| Some(0x08), Some(100)).is_empty(),
+                "scoped zero target, read receipt and undated hide remain authoritative");
+            assert_eq!(rows.iter().filter(|row| row.read()).map(|row| row.notification_id()).collect::<Vec<_>>(), [8]);
+        }
+    }
+
+
+    #[test]
+    fn m45g_newer_hidden_or_expired_row_still_suppresses_older_unread() {
+        for hidden in [false, true] {
+            let mut live = row(7, false);
+            live.timestamp = Some(20);
+            let mut later = row(7, false);
+            later.timestamp = Some(30);
+            if hidden {
+                later.hidden = Some(true);
+            } else {
+                later.expiry = Some(100);
+            }
+            for rows in [[live.clone(), later.clone()], [later.clone(), live.clone()]] {
+                let mut history = PreviewHistory::default();
+                let verify_denial = |kind| panic!("suppressed source {kind} reached popup preferences");
+                assert!(history.popup_previews_at(3, &rows, verify_denial, Some(100)).is_empty());
+                assert!(history.popup_previews_at(3, std::slice::from_ref(&live), verify_denial, Some(100)).is_empty());
+                assert!(rows.iter().all(|row| !row.read()));
+            }
+        }
     }
 
 }
