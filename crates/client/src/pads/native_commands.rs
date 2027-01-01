@@ -244,4 +244,105 @@ mod tests {
         assert_eq!(source.sample(&wide, false, at(440)), Targets::default());
         assert!(source.sample(&wide, true, at(500)).has(NativeTarget::A));
     }
+
+    #[test]
+    fn w53_m48o_native_chord_releases_across_scope_and_reversed_frames() {
+        use super::super::{NativeCommandBank, NativeSource, NativeSourceGate};
+        use crate::vpad::VirtualPadState;
+
+        let source = NativeSource::LtSoft;
+        let physical = source.bit();
+        let entries = std::collections::BTreeMap::new();
+        let commands = NativeCommandBank::from([(
+            source,
+            NativeCommandProgram {
+                commands: vec![
+                    NativeCommand {
+                        id: 1,
+                        target: NativeTarget::A,
+                        activator: NativeActivator::LongPress { hold_ms: 250 },
+                        subcommands: vec![NativeTarget::Lt],
+                    },
+                    NativeCommand {
+                        id: 2,
+                        target: NativeTarget::B,
+                        activator: NativeActivator::DoublePress { window_ms: 200 },
+                        subcommands: vec![NativeTarget::Rt],
+                    },
+                ],
+            },
+        )]);
+        let scope_a = serde_json::json!({"fixture_action_set": "first"});
+        let scope_b = serde_json::json!({"fixture_action_set": "second"});
+        let route_a = Some(((1, 2, 3, 4), Some(7), Some((&scope_a, None)), &entries, &commands));
+        let route_b = Some(((1, 2, 3, 4), Some(7), Some((&scope_b, None)), &entries, &commands));
+        let mut gate = NativeSourceGate::default();
+        let start = Instant::now();
+        let mut edges = Vec::new();
+        let mut frame = |ms, second_scope, down, expected: Option<NativeTarget>, edge| {
+            let route = if second_scope { route_b } else { route_a };
+            let output = gate.project_programs(route, if down { physical } else { 0 }, 0,
+                start + Duration::from_millis(ms));
+            let unmapped = VirtualPadState { buttons: NativeTarget::X.mask(), ..Default::default() };
+            let mut written = unmapped;
+            output.apply(&mut written);
+            let chord = match expected {
+                Some(NativeTarget::A) => (NativeTarget::A.mask(), 255, 0),
+                Some(NativeTarget::B) => (NativeTarget::B.mask(), 0, 255),
+                None => (0, 0, 0),
+                _ => unreachable!(),
+            };
+            assert_eq!((written.buttons, written.lt, written.rt),
+                (unmapped.buttons | chord.0, chord.1, chord.2), "output at {ms} ms");
+            let witnesses = gate.introduced_targets(unmapped, written);
+            assert_eq!(witnesses[source as usize], edge, "source edge at {ms} ms");
+            assert_eq!(witnesses.iter().flatten().count(), usize::from(edge.is_some()));
+            edges.extend(edge);
+            // As in the caller's successful-write path, only the written frame
+            // becomes the next frame's previous state.
+            gate.previous = Some(written);
+        };
+        use NativeTarget::{A, B};
+        frame(0, false, false, None, None);
+        frame(10, false, true, None, None);
+        frame(259, false, true, None, None);
+        frame(260, false, true, Some(A), Some(A));
+        frame(260, false, true, Some(A), None);
+        frame(270, false, false, None, None);
+
+        // A long first hold must not arm the following short press.
+        frame(280, false, true, None, None);
+        frame(290, false, false, None, None);
+        frame(290, false, false, None, None);
+        frame(300, false, true, Some(B), Some(B));
+        frame(300, false, true, Some(B), None);
+        frame(310, false, false, None, None);
+        // The second release must not seed an overlapping third press.
+        frame(320, false, true, None, None);
+        frame(330, false, false, None, None);
+        frame(340, false, true, Some(B), Some(B));
+
+        // Same source/device/config, but a different raw action set cancels
+        // the active chord, not merely a pending tap.
+        frame(341, true, true, None, None);
+        frame(500, true, true, None, None);
+        frame(600, true, true, None, None);
+        frame(610, true, false, None, None);
+        frame(620, true, true, None, None);
+        frame(630, true, false, None, None);
+        frame(640, true, true, Some(B), Some(B));
+        frame(650, true, true, Some(B), None);
+
+        // Regress to after the press instant but before the last sample:
+        // the production route clock, not just press age, must neutralize.
+        frame(645, true, true, None, None);
+        frame(646, true, true, None, None);
+        frame(655, true, false, None, None);
+        frame(660, true, true, None, None);
+        frame(670, true, false, None, None);
+        frame(680, true, true, Some(B), Some(B));
+        frame(690, true, false, None, None);
+        frame(690, true, false, None, None);
+        assert_eq!(edges, [A, B, B, B, B]);
+    }
 }

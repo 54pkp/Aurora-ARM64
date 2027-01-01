@@ -15,6 +15,7 @@ use windows::Win32::UI::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(test, derive(Debug))]
 enum Button {
     Key(u16),
     Mouse(u8),
@@ -156,6 +157,26 @@ impl KeyLedger {
     }
 }
 
+// Pure projection from one sampled route. Keep this boundary shared by the
+// worker and the offline release-order tests; no device or OS events here.
+fn scoped_frame(
+    scope: &mut Option<pads::LegacyScope>,
+    gate: &mut pads::LegacyHoldGate,
+    current: Option<(pads::LegacyScope, &LegacyMap, Sample)>,
+) -> (bool, Frame) {
+    let next = current.as_ref().map(|(route, _, _)| *route);
+    let changed = *scope != next;
+    *scope = next;
+    let frame = match current {
+        Some((route, map, sample)) => Frame::from_sample(gate.filter(Some(route), map, sample), map),
+        None => {
+            gate.revoke();
+            Frame::default()
+        }
+    };
+    (changed, frame)
+}
+
 fn run() {
     let mut keys = KeyLedger::default();
     let mut gate = pads::LegacyHoldGate::default();
@@ -166,16 +187,15 @@ fn run() {
         let current = focused_window().and_then(|window|
             pads::synthetic_sample().map(|(seat, generation, map, sample)|
                 ((seat, generation, window), map, sample)));
-        let next = current.as_ref().map(|(route, _, _)| *route);
-        if scope != next {
+        let (scope_changed, frame) = scoped_frame(
+            &mut scope,
+            &mut gate,
+            current.as_ref().map(|(route, map, sample)| (*route, map.as_ref(), *sample)),
+        );
+        if scope_changed {
             wheel.clear();
             motion_remainder = [0.0; 2];
-            scope = next;
         }
-        let frame = match current {
-            Some((route, map, sample)) => Frame::from_sample(gate.filter(Some(route), &map, sample), &map),
-            None => { gate.revoke(); Frame::default() }
-        };
         let send_current = |event| scope.is_some_and(|(seat, generation, window)|
             pads::send_if_legacy_current(seat, generation, || focused_window() == Some(window) && send(event)));
         let settled = keys.project(&frame.buttons, |button, down| {
@@ -280,5 +300,136 @@ mod tests {
         assert_eq!(only_b.wheel, BTreeSet::from([(Control::B, -1)]));
         assert_eq!(both.motion, [0.0, -1.0]);
         assert!(frame(0).buttons.is_empty());
+    }
+
+    fn trigger_buttons() -> LegacyMap {
+        LegacyMap(
+            [
+                (Control::LT, vec![Output::MouseButton(1)]),
+                (Control::RT, vec![Output::MouseButton(1)]),
+                (Control::A, vec![Output::Key(b'F'.into())]),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    }
+
+    fn triggers(lt: u8, rt: u8, a: bool) -> Sample {
+        Sample {
+            pad: Pad {
+                lt,
+                rt,
+                buttons: if a { Control::A.button() } else { 0 },
+                ..Pad::default()
+            },
+            ..Sample::default()
+        }
+    }
+
+    // This recorder deliberately cannot construct INPUT or call any OS APIs.
+    #[derive(Default)]
+    struct Replay {
+        scope: Option<pads::LegacyScope>,
+        gate: pads::LegacyHoldGate,
+        ledger: KeyLedger,
+        received: Vec<(Button, bool)>,
+        delivered: BTreeSet<Button>,
+        release_blocked: bool,
+    }
+
+    impl Replay {
+        fn step(
+            &mut self,
+            current: Option<(pads::LegacyScope, &LegacyMap, Sample)>,
+            delivery: bool,
+        ) -> (bool, bool) {
+            let (changed, frame) = scoped_frame(&mut self.scope, &mut self.gate, current);
+            let settled = self.ledger.project(&frame.buttons, |button, down| {
+                if !delivery || (!down && self.release_blocked) {
+                    return false;
+                }
+                if down {
+                    assert!(self.delivered.insert(button), "duplicate press");
+                } else {
+                    assert!(self.delivered.remove(&button), "unmatched release");
+                }
+                self.received.push((button, down));
+                true
+            });
+            (changed, settled)
+        }
+    }
+
+    #[test]
+    fn w53_trigger_focus_return_pays_mouse_debt_before_same_frame_repress() {
+        let map = trigger_buttons();
+        let scope = (pads::LegacySeat::NativeXInput { slot: 0, connection: 1 }, 10, 20);
+        let current = |sample| Some((scope, &map, sample));
+        let lt = triggers(255, 0, false);
+        let rt_a = triggers(0, 255, true);
+        let neutral = triggers(0, 0, false);
+        let mouse = Button::Mouse(1);
+        let key = Button::Key(b'F'.into());
+        let mut replay = Replay::default();
+        assert_eq!(replay.step(current(neutral), true), (true, true));
+        assert_eq!(replay.step(current(lt), true), (false, true));
+        assert_eq!(replay.step(None, false), (true, false));
+        assert_eq!(replay.step(current(lt), false), (true, false));
+        assert_eq!(replay.step(current(neutral), false), (false, false));
+        assert_eq!(replay.received.as_slice(), [(mouse, true)]);
+        // One sample queues both a new key and the same mouse button. The
+        // pending release must win even though Key sorts before Mouse.
+        replay.release_blocked = true;
+        assert_eq!(replay.step(current(rt_a), true), (false, false));
+        assert_eq!(replay.received.as_slice(), [(mouse, true)]);
+        replay.release_blocked = false;
+        assert_eq!(replay.step(current(rt_a), true), (false, true));
+        assert_eq!(replay.received.as_slice(), [
+            (mouse, true),
+            (mouse, false),
+            (key, true),
+            (mouse, true),
+        ]);
+        assert_eq!(replay.step(current(rt_a), true), (false, true));
+        assert_eq!(replay.received.len(), 4);
+        assert_eq!(replay.step(current(neutral), true), (false, true));
+        assert_eq!(replay.received.as_slice(), [
+            (mouse, true),
+            (mouse, false),
+            (key, true),
+            (mouse, true),
+            (key, false),
+            (mouse, false),
+        ]);
+        assert!(replay.delivered.is_empty());
+        assert!(replay.ledger.held.is_empty() && replay.ledger.release_due.is_empty());
+    }
+
+    #[test]
+    fn w53_trigger_switch_with_same_slot_waits_for_neutral_of_new_connection() {
+        let map = trigger_buttons();
+        let a = (pads::LegacySeat::Shared { slot: 0, device_id: 30, connection: 1 }, 10, 20);
+        let b = (pads::LegacySeat::Shared { slot: 0, device_id: 30, connection: 2 }, 10, 20);
+        let lt = triggers(255, 0, false);
+        let rt = triggers(0, 255, false);
+        let both = triggers(255, 255, false);
+        let neutral = triggers(0, 0, false);
+        let mouse = Button::Mouse(1);
+        let mut replay = Replay::default();
+        assert_eq!(replay.step(Some((a, &map, neutral)), true), (true, true));
+        assert_eq!(replay.step(Some((a, &map, lt)), true), (false, true));
+        assert_eq!(replay.step(Some((b, &map, both)), true), (true, true));
+        assert_eq!(replay.step(Some((b, &map, both)), true), (false, true));
+        assert_eq!(replay.received.as_slice(), [(mouse, true), (mouse, false)]);
+        assert_eq!(replay.step(Some((b, &map, rt)), true), (false, true));
+        assert_eq!(replay.step(Some((b, &map, both)), true), (false, true));
+        // Only the trigger that went neutral and then re-pressed is armed;
+        // it releases even though the other trigger is still masked/held.
+        assert_eq!(replay.step(Some((b, &map, rt)), true), (false, true));
+        assert_eq!(replay.received.as_slice(), [
+            (mouse, true), (mouse, false), (mouse, true), (mouse, false),
+        ]);
+        assert!(replay.delivered.is_empty());
+        assert!(replay.ledger.held.is_empty() && replay.ledger.release_due.is_empty());
     }
 }

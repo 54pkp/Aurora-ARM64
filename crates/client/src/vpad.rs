@@ -115,8 +115,16 @@ impl LinkRecovery {
         self.clear_intent()
     }
 
+    fn revoke_game_signal(&mut self) {
+        // Delayed admissions and the accepted motor both hold clones. Taking
+        // our Arc alone does not retire the capability they already hold.
+        if let Some(signal) = self.owner_signal.take() {
+            signal.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     fn clear_intent(&mut self) -> bool {
-        self.owner_signal = None;
+        self.revoke_game_signal();
         self.feedback_lease = None;
         self.game = None;
         std::mem::take(&mut self.rumbling)
@@ -125,6 +133,12 @@ impl LinkRecovery {
     pub(crate) fn disabled(&mut self) -> bool {
         self.healthy();
         self.stop_rumble()
+    }
+}
+
+impl Drop for LinkRecovery {
+    fn drop(&mut self) {
+        self.revoke_game_signal();
     }
 }
 
@@ -195,6 +209,106 @@ mod link_tests {
         assert_eq!(publish([true; 5], [true; 5]), [Some(0), Some(1), Some(2), Some(3), None]);
         assert_eq!(publish([false, true, true, true, true], [true; 5]), [None, Some(0), Some(1), Some(2), Some(3)]);
     }
+    #[test]
+    fn w53_game_feedback_origin_retires_held_ticket_on_switch_and_fresh_edge() {
+        use std::sync::atomic::Ordering::Acquire;
+        let epoch = (2, 9, 1);
+        let raw = (700, 300);
+        let mut link = LinkRecovery::default();
+        link.game_scope(42, Some((7, 1)));
+        assert!(!link.prepare_game_poll(epoch, true));
+        let (ticket, _, true) = link.observe_game(Some((raw, true)), epoch, |v| v).unwrap() else {
+            panic!("the initial edge must be fresh")
+        };
+        let old = link.owner_signal().unwrap();
+        let old_lease = link.feedback_lease().unwrap();
+        link.game_scope(42, Some((7, 1)));
+        assert_eq!(link.observe_game(Some((raw, false)), epoch, |v| v), Some((ticket, raw, false)));
+        assert!(old.load(Acquire), "same session continues the original ticket");
+
+        link.game_scope(51, Some((8, 1)));
+        assert!(link.prepare_game_poll(epoch, true), "withdraw pending old plays at switch");
+        assert!(!link.prepare_game_poll(epoch, true), "withdrawal is one-shot");
+        assert_eq!(link.game_evidence(ticket), None);
+        assert_eq!(old_lease.strong_count(), 0);
+        assert!(!old.load(Acquire), "a retained late source capability must be revoked");
+        assert_eq!(link.observe_game(Some((raw, false)), epoch, |v| v), None);
+
+        link.game_scope(42, Some((9, 1)));
+        assert!(link.prepare_game_poll(epoch, true));
+        let (new, motors, fresh) = link.observe_game(Some((raw, true)), epoch, |v| v).unwrap();
+        assert_eq!((motors, fresh), (raw, true));
+        assert_ne!(new, ticket);
+        let current = link.owner_signal().unwrap();
+        let (new_edge, _, _) = link.observe_game(Some((raw, true)), epoch, |v| v).unwrap();
+        assert_ne!(new_edge, new);
+        assert_eq!(link.game_motors(new), None);
+        assert!(!current.load(Acquire));
+        let latest = link.owner_signal().unwrap();
+        // A later driver callback on the old signal cannot revoke the new play.
+        old.store(false, std::sync::atomic::Ordering::Release);
+        assert!(latest.load(Acquire));
+        assert!(!link.prepare_game_poll(epoch, true));
+        assert_eq!(link.game_motors(new_edge), Some(raw));
+    }
+
+    #[test]
+    fn w53_game_feedback_zero_failure_and_disconnect_revoke_only_original_origin() {
+        use std::sync::atomic::Ordering::Acquire;
+        let epoch = (4, 0, 3);
+        let raw = (900, 450);
+        let start = || {
+            let mut link = LinkRecovery::default();
+            link.game_scope(42, Some((19, 2)));
+            assert!(!link.prepare_game_poll(epoch, true));
+            let (ticket, _, _) = link.observe_game(Some((raw, true)), epoch, |v| v).unwrap();
+            let signal = link.owner_signal().unwrap();
+            let lease = link.feedback_lease().unwrap();
+            (link, ticket, signal, lease)
+        };
+        let (replacement, replacement_ticket, replacement_signal, replacement_lease) = start();
+        let (mut zero, zero_ticket, zero_signal, zero_lease) = start();
+        assert!(zero.observe_game(Some(((0, 0), true)), epoch, |v| v).is_none());
+        assert_eq!(zero.game_motors(zero_ticket), None);
+        assert_eq!(zero_lease.strong_count(), 0);
+        assert!(!zero_signal.load(Acquire));
+        assert!(!zero.prepare_game_poll(epoch, true), "normal zero is not a route reset");
+
+        let (mut failed, _, failed_signal, failed_lease) = start();
+        assert!(failed.failed(Instant::now()));
+        assert!(failed.prepare_game_poll(epoch, true));
+        assert_eq!(failed_lease.strong_count(), 0);
+        assert!(!failed_signal.load(Acquire));
+
+        assert!(replacement_signal.load(Acquire));
+        assert_eq!(replacement_lease.strong_count(), 1);
+        assert_eq!(replacement.game_motors(replacement_ticket), Some(raw));
+    }
+
+    #[test]
+    fn w53_game_feedback_disconnect_does_not_leave_an_owned_admission() {
+        use std::sync::atomic::Ordering::Acquire;
+        let epoch = (1, 2, 3);
+        let raw = (850, 230);
+        let start = || {
+            let mut link = LinkRecovery::default();
+            link.game_scope(42, Some((4, 1)));
+            assert!(!link.prepare_game_poll(epoch, true));
+            let (ticket, _, _) = link.observe_game(Some((raw, true)), epoch, |v| v).unwrap();
+            let signal = link.owner_signal().unwrap();
+            let lease = link.feedback_lease().unwrap();
+            (link, ticket, signal, lease)
+        };
+        let (replacement, replacement_ticket, replacement_signal, replacement_lease) = start();
+        let (disconnected, _, departed_signal, departed_lease) = start();
+        drop(disconnected);
+        assert_eq!(departed_lease.strong_count(), 0);
+        assert!(!departed_signal.load(Acquire), "same-model replacement cannot inherit the disconnected origin");
+        assert!(replacement_signal.load(Acquire));
+        assert_eq!(replacement_lease.strong_count(), 1);
+        assert_eq!(replacement.game_motors(replacement_ticket), Some(raw));
+    }
+
 }
 
 /// Mouse reports never ride the Xbox/SHM event channel.

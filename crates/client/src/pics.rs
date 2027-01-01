@@ -24,7 +24,8 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 const PREVIOUS_PARSE_VERSION: u32 = if cfg!(target_os = "linux") { 5 } else { 4 };
 const PRE_STEAMOS_PROJECTION_VERSION: u32 = PREVIOUS_PARSE_VERSION + 16;
 const PRE_BETA_MANIFEST_VERSION: u32 = PREVIOUS_PARSE_VERSION + 18;
-const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 20;
+const PRE_DLC_PARENT_VERSION: u32 = PREVIOUS_PARSE_VERSION + 20;
+const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 22;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -725,7 +726,7 @@ fn compatible_cache(mut cache: Cache) -> Option<Cache> {
     }
     matches!(
         cache.parse_version,
-        PARSE_VERSION | PRE_STEAMOS_PROJECTION_VERSION | PRE_BETA_MANIFEST_VERSION
+        PARSE_VERSION | PRE_STEAMOS_PROJECTION_VERSION | PRE_BETA_MANIFEST_VERSION | PRE_DLC_PARENT_VERSION
     )
     .then_some(cache)
 }
@@ -734,15 +735,18 @@ fn compatible_cache(mut cache: Cache) -> Option<Cache> {
 // read, before its category was validated before narrowing, or before zero
 // beta-branch manifests / non-"1" pwdrequired flags were preserved. Those rows
 // cannot be recovered from their cached projection alone.
-// Keep memberships, other classifications and the watermark. Re-read only
-// the previously resolved app bodies once within this refresh; an incomplete
-// result still cannot publish a new checkpoint over the saved library.
-fn take_legacy_steamos_projections(cache: &mut Cache) -> HashSet<AppId> {
-    if !matches!(cache.parse_version, PRE_STEAMOS_PROJECTION_VERSION | PRE_BETA_MANIFEST_VERSION) {
+// Keep memberships, other classifications and the watermark. Re-read the
+// affected app bodies once; an incomplete result still cannot publish a new
+// checkpoint over the saved library. For the prior parser only projected
+// parents may contain a narrowed or ambiguous ID.
+fn take_legacy_app_projections(cache: &mut Cache) -> HashSet<AppId> {
+    let parent_only = cache.parse_version == PRE_DLC_PARENT_VERSION;
+    if !parent_only && !matches!(cache.parse_version, PRE_STEAMOS_PROJECTION_VERSION | PRE_BETA_MANIFEST_VERSION) {
         return HashSet::new();
     }
     cache.parse_version = PARSE_VERSION;
-    cache.apps.iter().map(|app| app.app_id).collect()
+    cache.apps.iter().filter(|app| !parent_only || app.parent.is_some())
+        .map(|app| app.app_id).collect()
 }
 
 fn cache_path(steam_id: model::SteamId) -> std::path::PathBuf {
@@ -1084,13 +1088,13 @@ fn apply_app_metadata_sweep(
     cache.others.retain(|id| !previous.contains(id));
     cache.terminal_rejections.retain(|id| !previous.contains(id));
 
-    let legacy_steamos = take_legacy_steamos_projections(cache);
+    let legacy_projections = take_legacy_app_projections(cache);
     let all_ids: BTreeSet<AppId> = cache.packages.values().flatten().copied().collect();
     let cached_visible: HashSet<AppId> = cache.apps.iter().map(|a| a.app_id).collect();
     let mut dirty = Vec::new();
     for &id in &all_ids {
         let covered = cached_visible.contains(&id) || cache.others.contains(&id);
-        let unchanged = covered && !legacy_steamos.contains(&id)
+        let unchanged = covered && !legacy_projections.contains(&id)
             && cache.app_meta.get(&id).is_some_and(|local| sweep.observed.get(&id) == Some(local));
         if !unchanged {
             dirty.push(id);
@@ -1292,7 +1296,7 @@ fn stale_packages(cache: &mut Cache, licenses: &[(u32, u64)], changed: &HashSet<
 
 /// Forget apps no longer owned and changed ones; the apps to fetch (new or changed).
 fn apps_to_fetch(cache: &mut Cache, changed: &HashSet<AppId>) -> Vec<AppId> {
-    let legacy_steamos = take_legacy_steamos_projections(cache);
+    let legacy_projections = take_legacy_app_projections(cache);
     let ids: BTreeSet<AppId> = cache.packages.values().flatten().copied().collect();
     let known: HashSet<AppId> = cache.apps.iter().map(|a| a.app_id)
         .chain(cache.others.iter().copied())
@@ -1300,7 +1304,7 @@ fn apps_to_fetch(cache: &mut Cache, changed: &HashSet<AppId>) -> Vec<AppId> {
         .chain(cache.terminal_rejections.inline_rejected.iter().copied())
         .collect();
     let fetch: Vec<AppId> = ids.iter().copied()
-        .filter(|id| !known.contains(id) || changed.contains(id) || legacy_steamos.contains(id))
+        .filter(|id| !known.contains(id) || changed.contains(id) || legacy_projections.contains(id))
         .collect();
     let refetch: HashSet<AppId> = fetch.iter().copied().collect();
     cache.apps.retain(|a| ids.contains(&a.app_id) && !refetch.contains(&a.app_id));
@@ -3343,7 +3347,7 @@ fn classify_app_kv_with_policy(id: AppId, kv: &vdf::Obj, language: &str, for_cat
         kind,
         launch,
         icon: common.str("icon").or(common.str("clienticon")).filter(|s| !s.is_empty()).map(String::from),
-        parent: common.u64("parent").map(|p| p as AppId).filter(|p| *p != 0),
+        parent: parse_parent_app(common),
         install_dir: info.path(&["config"]).and_then(|c| c.str("installdir")).unwrap_or_default().to_string(),
         install_script: info.path(&["extended"]).and_then(|e| e.str("installscript")).filter(|s| !s.is_empty()).map(String::from),
         depots: parse_depots(info),
@@ -3372,6 +3376,15 @@ fn classify_app_kv_with_policy(id: AppId, kv: &vdf::Obj, language: &str, for_cat
         steamos_compat: common.obj("steamos_compatibility").and_then(|d| d.u64("category"))
             .filter(|v| *v <= 2).map(|v| v as u8).unwrap_or_default(),
     })
+}
+
+/// A missing or ambiguous parent cannot associate a DLC with a game. Check
+/// the original width before publishing the ID; this is metadata, not ownership.
+fn parse_parent_app(common: &vdf::Obj) -> Option<AppId> {
+    let mut parents = common.iter().filter(|(key, _)| key.eq_ignore_ascii_case("parent"));
+    let (_, value) = parents.next()?;
+    let parent = value.as_str()?.trim().parse::<AppId>().ok()?;
+    (parent != 0 && parents.next().is_none()).then_some(parent)
 }
 
 fn parse_library_logo_anchor(common: &vdf::Obj) -> Option<model::LibraryLogoAnchor> {
@@ -3751,6 +3764,58 @@ fn parse_branches(info: &vdf::Obj) -> Vec<model::Branch> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w53_m48o_dlc_parent_projection_stays_unknown_until_valid_metadata() {
+        const BASE: u32 = 5101;
+        const DLC: u32 = 5202;
+        let parse = |language: &str, parent: &str, catalog| {
+            let text = format!(r#""appinfo" {{ "appid" "{DLC}" "common" {{
+                "name" "Default DLC" "type" "DLC" {parent}
+                "name_localized" {{ "english" "DLC in English" "schinese" "DLC in Chinese" }}
+            }} }}"#);
+            super::parse_app_with_policy(DLC, &text, language, catalog).unwrap()
+        };
+        // Both streaming PICS and the owned-catalog parser share the same projection.
+        for catalog in [true, false] {
+            for language in ["english", "schinese"] {
+                for bad in ["", r#""parent" "0""#, r#""parent" "invalid""#,
+                    r#""parent" { "appid" "5101" }"#,
+                    r#""parent" "4294972397""#,
+                    r#""parent" "5101" "PARENT" "5102""#,
+                ] {
+                    let row = parse(language, bad, catalog);
+                    assert!(row.is_dlc());
+                    assert_eq!(row.parent, None, "{language}: {bad}");
+                }
+                let row = parse(language, r#""parent" " 5101 ""#, catalog);
+                assert_eq!((row.app_id, row.parent), (DLC, Some(BASE)));
+                assert_eq!(row.name, if language == "english" { "DLC in English" } else { "DLC in Chinese" });
+                assert_eq!(parse(language, r#""parent" "4294967295""#, catalog).parent, Some(u32::MAX));
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m48o_previous_parent_projection_refetches_without_touching_membership() {
+        use super::*;
+        let mut cache = Cache {
+            parse_version: PREVIOUS_PARSE_VERSION + 20,
+            change_number: 72,
+            packages: BTreeMap::from([(90, vec![5101, 5202])]),
+            apps: vec![
+                parse_app(5101, r#""appinfo" {"appid" "5101" "common" {"name" "Base" "type" "Game"}}"#).unwrap(),
+                parse_app(5202, r#""appinfo" {"appid" "5202" "common" {"name" "DLC" "type" "DLC" "parent" "5101"}}"#).unwrap(),
+            ],
+            ..Default::default()
+        };
+        cache = compatible_cache(cache).unwrap();
+        assert_eq!(take_legacy_app_projections(&mut cache), HashSet::from([5202]));
+        assert_eq!(cache.change_number, 72);
+        assert_eq!(cache.packages.get(&90), Some(&vec![5101, 5202]));
+        assert_eq!(cache.apps.len(), 2);
+        assert!(take_legacy_app_projections(&mut cache).is_empty());
+    }
+
     #[test]
     fn w112_public_denial_is_explicit_unique_matching_not_ownership_or_unknown() {
         use super::*;

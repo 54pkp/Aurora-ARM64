@@ -330,3 +330,50 @@ fn w52_news_badge_current_scope_new_record_survives_old_reply_and_repeat_keys() 
     assert_eq!(observed[0].activity_record_identity().as_ref(), Some(&keys[0]));
     assert_eq!(observed[0].comment_count(), Some(0));
 }
+
+
+#[test]
+fn w53_activity_mixed_day_boundary_drops_blanks_without_collapsing_unlinked_events() {
+    let multilingual = "旅🙂éЖ".repeat(300);
+    let body = format!("<p>{multilingual}</p><p>跨日 &#x65E5; &amp; fin</p>");
+    let quote = r#"Réponse <a href="https://steamcommunity.com/profiles/76561197960265740/status/999">引用</a>"#;
+    let first = w52_news_fixture_status(Some(190), &body, 0);
+    let duplicate = w52_news_fixture_status(Some(190), "Unexpected replay payload", 9);
+    let other = w52_news_fixture_status(Some(210), &body, 2);
+    let no_source = w52_news_fixture_status(None, quote, 0);
+    let blank = r#"<div class="blotter_block"><div class="blotter_userstatus">
+        <div class="blotter_userstatus_content"><p>&nbsp;</p></div>
+        </div></div>"#;
+    let current_day = w52_news_fixture_day(
+        "1 janv.",
+        &format!("{blank}{first}{no_source}{duplicate}{other}{no_source}{blank}"),
+    );
+    let empty_day = w52_news_fixture_day("31 déc.", blank);
+    let preceding_day = w52_news_fixture_day("30 déc.", &format!("{duplicate}{first}"));
+    let current = w52_news_fixture_page(&format!("{current_day}{empty_day}{preceding_day}"), "?start=70");
+    assert_eq!(current.next, 70);
+    assert_eq!(current.posts.iter().map(|p| (p.when.as_str(), p.time))
+        .collect::<Vec<_>>(), [("1 janv.", 0), ("1 janv.", 0), ("1 janv.", 0),
+            ("1 janv.", 0), ("30 déc.", 0)]);
+    for (i, id, count) in [(0, 190, 0), (2, 210, 2), (4, 190, 9)] {
+        let p = &current.posts[i];
+        assert!(p.url.ends_with(&format!("/status/{id}")));
+        assert_eq!(p.comment_count(), Some(count));
+        assert!(p.activity_record_identity().is_some());
+    }
+    assert_eq!(current.posts[0].text, format!("{multilingual}\n跨日 日 & fin"));
+    assert_eq!(current.posts[0].text, current.posts[2].text);
+    assert_eq!(current.posts[4].text, "Unexpected replay payload");
+    for i in [1, 3] {
+        let post = &current.posts[i];
+        assert_eq!(post.text, "Réponse 引用");
+        assert!(post.url.is_empty());
+        assert!(post.activity_record_identity().is_none());
+        assert!(post.status_thread_source.is_none());
+    }
+    assert_ne!(current.posts[0].activity_record_identity(), current.posts[4].activity_record_identity());
+    let older = w52_news_fixture_page(&preceding_day, "?start=60");
+    assert_eq!(super::older_cursor(current.next, older.next), 60);
+    assert_eq!(older.posts.len(), 1);
+    assert_eq!(older.posts[0].activity_record_identity(), current.posts[4].activity_record_identity());
+}

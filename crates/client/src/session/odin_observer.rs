@@ -1243,6 +1243,144 @@ mod waiter_receipts {
         current(Event::GameStarted { app_id: 7 });
         assert!(matches!(rx.try_recv(), Ok((7, LaunchUpdate::Observed(_)))));
     }
+
+    // Offline: only opaque run tickets enter this replay. Route the accepted
+    // terminal through the same publishers as exit_rx, then reduce the public
+    // event in State. Never cook a GameStopped event directly for a stale run.
+    fn w53_m48o_observe_terminal(
+        stage: &mut crate::State,
+        ledger: &mut super::super::NativePendingLaunches,
+        app: super::AppId,
+        pending: Option<crate::LaunchScope>,
+        current: Option<&Arc<AtomicBool>>,
+        receipt: super::RunUpdate,
+    ) -> Vec<Event> {
+        use super::super::{native_unverified_terminal, publish_game_stopped};
+        use std::sync::atomic::Ordering;
+        let observed = receipt.before_window_exit();
+        let Some(update) = receipt.take_for(app, current, pending.is_some(), stage.playing) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        let requested = current.is_some_and(|flag| flag.load(Ordering::Acquire));
+        if let Some(scope) = pending {
+            let admitted = ledger.take_terminal(app, current, scope, Some(scope.turn), true, true);
+            if let Some(scope) = admitted {
+                native_unverified_terminal(scope, requested, matches!(update, LaunchUpdate::CleanExit),
+                    false, observed, |event| events.push(event));
+            }
+        } else {
+            let terminal = match update {
+                LaunchUpdate::NativeExited(terminal) => Some(terminal),
+                LaunchUpdate::Exited(None) => None,
+                _ => panic!("unexpected post-start observer receipt"),
+            };
+            publish_game_stopped(app, terminal, 7, 9, stage.playing, requested, |event| events.push(event));
+        }
+        for event in &events { stage.apply(event); }
+        events
+    }
+
+    #[test]
+    fn w53_m48o_late_odin_terminal_cannot_replace_retry_stage() {
+        use crate::{LaunchOutcome as O, LaunchPhase as P, LaunchScope, NativeLauncherReason as R};
+        use super::{Edge, ExitEvidence, NativeLauncherTerminal, RunUpdate};
+        use super::super::NativePendingLaunches;
+
+        const A: u32 = 4_000_000_123;
+        const B: u32 = 4_000_000_124;
+        let scope = |app_id, turn| LaunchScope { owner: 7, login_epoch: 9, app_id, turn, phase: P::Spawn };
+        let begin = |s: &mut crate::State, scope: LaunchScope| {
+            s.apply(&Event::LaunchScoped { scope: LaunchScope { phase: P::Prepare, ..scope }, outcome: O::Begun });
+            s.apply(&Event::LaunchScoped { scope, outcome: O::Advanced });
+            s.apply(&Event::GameLaunching { app_id: scope.app_id });
+        };
+        let exact = |s: &crate::State, expected: LaunchScope| {
+            assert_eq!(s.launch_scope, Some(expected));
+            assert_eq!(s.launching, Some(expected.app_id));
+            assert_eq!(s.launch_outcome, Some(O::Advanced));
+            assert!(s.last_error.is_none());
+        };
+        let receipt = |run: &Arc<AtomicBool>, edge| RunUpdate { run: Arc::downgrade(run), edge };
+        let crash = |app_id| Edge::Stopped(Some(NativeLauncherTerminal { owner: 7, epoch: 9, app_id, reason: R::Signal(9) }));
+        let mut stage = crate::State::default();
+        stage.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        stage.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        let mut ledger = NativePendingLaunches::default();
+
+        let first = Arc::new(AtomicBool::new(false));
+        let first_scope = scope(A, 11);
+        begin(&mut stage, first_scope);
+        stage.apply(&Event::LaunchScoped { scope: first_scope, outcome: O::Started });
+        stage.apply(&Event::GameStarted { app_id: A });
+        let second = Arc::new(AtomicBool::new(false));
+        let second_scope = scope(B, 12);
+        begin(&mut stage, second_scope);
+        ledger.bind(second_scope, &second);
+
+        // A genuine terminal may end foreground A; it cannot take B's stage.
+        let events = w53_m48o_observe_terminal(&mut stage, &mut ledger, A, None, Some(&first), receipt(&first, crash(A)));
+        assert!(matches!(events.as_slice(), [
+            Event::NativeLauncherExit { owner: 7, epoch: 9, app_id: A, reason: R::Signal(9) },
+            Event::GameStopped { app_id: A },
+        ]));
+        assert_eq!(stage.playing, None);
+        exact(&stage, second_scope);
+
+        // A retired callback while B is pending does not publish a second stop.
+        assert!(w53_m48o_observe_terminal(&mut stage, &mut ledger, A, None, None,
+            receipt(&first, crash(A))).is_empty());
+        exact(&stage, second_scope);
+
+        let events = w53_m48o_observe_terminal(&mut stage, &mut ledger, B, Some(second_scope),
+            Some(&second), receipt(&second, Edge::Failed(ExitEvidence::Code(127))));
+        assert!(matches!(events.as_slice(), [Event::LaunchScoped { scope, outcome: O::Failed(reason) }]
+            if *scope == second_scope && reason.contains("exit code 127")));
+
+        // Return to A. An old launcher failure, clean close, or confirmed game
+        // crash from the SAME app is still not from this ticket.
+        let third = Arc::new(AtomicBool::new(false));
+        let third_scope = scope(A, 13);
+        begin(&mut stage, third_scope);
+        ledger.bind(third_scope, &third);
+        for edge in [Edge::Failed(ExitEvidence::Code(137)), Edge::Clean, crash(A)] {
+            assert!(w53_m48o_observe_terminal(&mut stage, &mut ledger, A, Some(third_scope),
+                Some(&third), receipt(&first, edge)).is_empty());
+            exact(&stage, third_scope);
+        }
+        // The real CancelLaunch command retires the ledger and publishes the
+        // scoped cancellation before the stopped worker's tail arrives.
+        third.store(true, std::sync::atomic::Ordering::Release);
+        ledger.retire(A);
+        stage.apply(&Event::LaunchScoped { scope: third_scope, outcome: O::Cancelled });
+        assert!(w53_m48o_observe_terminal(&mut stage, &mut ledger, A, Some(third_scope),
+            Some(&third), receipt(&third, Edge::Failed(ExitEvidence::UserStopped))).is_empty());
+        assert_eq!(stage.launch_scope, Some(third_scope));
+        assert_eq!(stage.launch_outcome, Some(O::Cancelled));
+        assert_eq!(stage.launching, None);
+
+        // Cancel A and immediately reopen A with no intervening app change.
+        let retry = Arc::new(AtomicBool::new(false));
+        let retry_scope = scope(A, 14);
+        begin(&mut stage, retry_scope);
+        ledger.bind(retry_scope, &retry);
+        for (old, edge) in [(&first, crash(A)), (&third, Edge::Failed(ExitEvidence::Code(126))),
+            (&third, Edge::Failed(ExitEvidence::UserStopped)), (&third, Edge::Clean)] {
+            assert!(w53_m48o_observe_terminal(&mut stage, &mut ledger, A, Some(retry_scope),
+                Some(&retry), receipt(old, edge)).is_empty());
+            exact(&stage, retry_scope);
+        }
+        // The valid successor still owns its binding and its diagnostic.
+        let events = w53_m48o_observe_terminal(&mut stage, &mut ledger, A, Some(retry_scope),
+            Some(&retry), receipt(&retry, Edge::Failed(ExitEvidence::Code(42))));
+        assert!(matches!(events.as_slice(), [Event::LaunchScoped { scope, outcome: O::Failed(reason) }]
+            if *scope == retry_scope && reason.contains("exit code 42")));
+        assert_eq!(stage.launching, None);
+        assert!(stage.last_error.is_none());
+        assert!(w53_m48o_observe_terminal(&mut stage, &mut ledger, A, Some(retry_scope),
+            Some(&retry), receipt(&retry, Edge::Failed(ExitEvidence::Code(42)))).is_empty());
+    }
+
 }
 
 #[cfg(test)]

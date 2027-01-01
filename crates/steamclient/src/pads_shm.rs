@@ -742,6 +742,82 @@ mod tests {
         assert!(!applied.has_motion);
     }
 
+    // PAD2 readback must not confuse the two axes, or retain a previous
+    // device's processed sample when its seat is reused.
+    #[test]
+    fn w53_calibration_slot_rebind_preserves_axes_and_clears_previous_sample() {
+        let slots: [Slot; SLOTS] = std::array::from_fn(|_| unsafe { std::mem::zeroed() });
+        let primary = PadCalibration::decode("0.250,0.100,0.200,1,2.000,1,1");
+        let replacement = PadCalibration::decode("0.100,0.250,0.300,0,1.000,0,0");
+        assert_eq!(PadCalibration::decode(&primary.encode()), primary);
+        assert_eq!(PadCalibration::decode(&replacement.encode()), replacement);
+        let mut first = State {
+            device_id: 11, packet: 7, family: SLOT_FAMILY_SWITCH_PRO,
+            lx: 0, ly: 6553, rx: -6553, ry: 0,
+            buttons: 0x1000 | GUIDE, lt: u8::MAX, rt: 0, paddles: 3,
+            ..Default::default()
+        };
+        first.set_motion([0.0, 1.0, 0.0], [0.125, -0.25, 0.5]);
+        let processed_first = primary.apply_to_state(first);
+        slots[0].write(Some(processed_first));
+        assert_eq!(seats([false; SLOTS], &[0]), [Some(0), None, None, None]);
+        let observed = slots[0].read().unwrap();
+        assert_eq!((observed.device_id, observed.packet, observed.family), (11, 7, SLOT_FAMILY_SWITCH_PRO));
+        assert_eq!((observed.lx, observed.ly, observed.rx, observed.ry), (0, 0, -3640, 0));
+        assert_eq!((observed.buttons, observed.lt, observed.rt, observed.paddles), (0x2000 | GUIDE, 255, 0, 3));
+        assert_eq!(observed.gyro(), [0.25, -0.5, 1.0]);
+        assert!(observed.calibrated && observed.has_motion);
+
+        let second = State {
+            device_id: 22, packet: 7, family: SLOT_FAMILY_PLAYSTATION,
+            lx: 6553, ly: 0, rx: 0, ry: -6553,
+            buttons: 0x1000, lt: 40, rt: 255,
+            ..Default::default()
+        };
+        let processed_second = replacement.apply_to_state(second);
+        slots[1].write(Some(processed_second));
+        assert_eq!(seats([true, false, false, false], &[0, 1]), [None, Some(0), Some(1), None]);
+        assert_eq!(slots[0].read(), Some(observed), "neighbor remains independent");
+        slots[0].write(None);
+        assert!(slots[0].read().is_none(), "retired sample must not act as neutral input");
+        slots[0].write(Some(processed_second));
+        let rebound = slots[0].read().unwrap();
+        assert_eq!((rebound.device_id, rebound.packet, rebound.family), (22, 7, SLOT_FAMILY_PLAYSTATION));
+        assert_eq!((rebound.lx, rebound.ly, rebound.rx, rebound.ry), (3640, 0, 0, 0));
+        assert_eq!((rebound.buttons, rebound.lt, rebound.rt, rebound.paddles), (0x1000, 0, 255, 0));
+        assert!(rebound.calibrated && !rebound.has_motion);
+        assert_eq!(rebound.accel_bits, [0; 3]);
+        assert_eq!(rebound.gyro_bits, [0; 3]);
+        slots[0].write(Some(replacement.apply_to_state(State { lx: 0, ly: 0, ..second })));
+        let neutral = slots[0].read().unwrap();
+        assert_eq!((neutral.lx, neutral.ly, neutral.rx, neutral.ry), (0, 0, 0, 0));
+        assert_eq!(slots[1].read(), Some(rebound), "updating a seat cannot overwrite another");
+    }
+
+    // Both launcher and Steam Input call the normalized radial function.
+    #[test]
+    fn w53_radial_stick_preserves_threshold_direction_and_full_scale() {
+        for dz in [0.0, 0.10, 0.25, 0.50] {
+            assert_eq!(apply_stick_f32(dz, 0.0, dz), (0.0, 0.0));
+            assert_eq!(apply_stick_f32(0.0, -dz, dz), (0.0, 0.0));
+            for (raw, full) in [
+                ((-1.0, 0.0), (-1.0, 0.0)), ((1.0, 0.0), (1.0, 0.0)),
+                ((0.0, -1.0), (0.0, -1.0)), ((0.0, 1.0), (0.0, 1.0)),
+            ] {
+                assert_eq!(apply_stick_f32(raw.0, raw.1, dz), full);
+            }
+            let (x, y) = apply_stick_f32(-1.0, 1.0, dz);
+            assert!((x + std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+            assert!((y - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        }
+        // Exactly radius 0.5 along a non-axis-aligned direction.
+        let (x, y) = apply_stick_f32(0.3, -0.4, 0.25);
+        assert!((x - 0.2).abs() < 1e-6 && (y + 4.0 / 15.0).abs() < 1e-6);
+        let step = f32::from_bits(0.5_f32.to_bits() + 1);
+        assert!(apply_stick_f32(step, 0.0, 0.5).0 > 0.0);
+        assert_eq!(apply_stick_deadzone(i16::MIN, i16::MAX, 0.0), (i16::MIN, i16::MAX));
+    }
+
     #[test]
     fn family_mask_and_env_helpers() {
         assert!(steam_input_env_enabled(None));

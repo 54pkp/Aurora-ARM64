@@ -323,4 +323,104 @@ mod tests {
         response.extend_from_slice(&[0xa8,1,1]);
         assert!(!decode(&response).unwrap().confirms(&desired));
     }
+
+    #[test]
+    fn m48o_email_two_confirmed_categories_preserve_all_other_wire_values() {
+        // Exercise both sequential orders. Each action has its own independent
+        // self readback; a SET body or empty acknowledgement is not a read.
+        for pair in [
+            [(EmailOption::WishlistSales, true), (EmailOption::PartnerMessages, false)],
+            [(EmailOption::PartnerMessages, false), (EmailOption::WishlistSales, true)],
+        ] {
+            let mut expected = fixture().flags;
+            // Known to the wire, not exposed as editable categories. Non-default
+            // values must survive both complete outbound SET payloads.
+            expected.greenlight_releases = Some(true);
+            expected.next_fest_starts = Some(true);
+            expected.theme_sale_starts = Some(true);
+            let self_read = |flags: &Flags| {
+                let mut bytes = flags.encode_to_vec();
+                bytes.extend_from_slice(&[0xa8, 1, 1]);
+                decode(&bytes).unwrap()
+            };
+            let initial = self_read(&expected);
+            let mut current = initial.clone();
+            for (option, value) in pair {
+                let desired = current.change(option, value).unwrap();
+                match option {
+                    EmailOption::WishlistSales => expected.wishlist_sales = Some(value),
+                    EmailOption::PartnerMessages => expected.partner_messages = Some(value),
+                    _ => unreachable!(),
+                }
+                let sent = desired.encode_to_vec();
+                assert_eq!(Flags::decode(&sent[..]).unwrap(), expected);
+                assert!(decode(&sent).is_none(), "SET state is not self GET evidence");
+                assert!(!current.confirms(&desired), "previous snapshot cannot confirm change");
+                assert!(!initial.confirms(&desired), "initial snapshot cannot confirm either action");
+                current = self_read(&expected);
+                assert!(current.confirms(&desired));
+                assert!(current.change(option, value).is_none(), "same-value retry is not a change");
+            }
+            assert_eq!(current.opted_out(EmailOption::WishlistSales), Some(true));
+            assert_eq!(current.opted_out(EmailOption::PartnerMessages), Some(false));
+        }
+    }
+
+    #[test]
+    fn m48o_email_partial_and_unknown_postreads_never_authorize_another_change() {
+        let starting = fixture();
+        let desired = starting.change(EmailOption::WishlistSales, true).unwrap();
+        assert!(empty_ack(&[]));
+        assert!(decode(&[]).is_none(), "empty SET ack is not a preference snapshot");
+        for (missing_partner, extras, availability) in [
+            (true, &[][..], EmailOptionsAvailability::Incomplete),
+            (false, &[0xb0, 1, 0][..], EmailOptionsAvailability::AdditionalOptionsUnverified),
+            (true, &[0xb0, 1, 0][..], EmailOptionsAvailability::AdditionalOptionsUnverified),
+            (false, &[0x5a, 0][..], EmailOptionsAvailability::AdditionalOptionsUnverified),
+            (true, &[0x52, 0, 0xb0, 1, 0][..], EmailOptionsAvailability::AdditionalOptionsUnverified),
+        ] {
+            let mut returned = desired.clone();
+            if missing_partner {
+                returned.partner_messages = None;
+            }
+            let mut bytes = returned.encode_to_vec();
+            bytes.extend_from_slice(extras);
+            bytes.extend_from_slice(&[0xa8, 1, 1]);
+            let observed = decode(&bytes).unwrap();
+            assert_eq!(observed.opted_out(EmailOption::WishlistSales), Some(true));
+            assert_eq!(observed.opted_out(EmailOption::PartnerMessages),
+                if missing_partner { None } else { Some(true) });
+            assert!(!observed.writable());
+            assert!(!observed.confirms(&desired));
+            assert_eq!(observed.availability(), availability);
+            assert!(observed.change(EmailOption::SeasonalPromo, true).is_none());
+            assert!(observed.change(EmailOption::AllMarketing, true).is_none());
+            // Check the identical optional-field encoding used for a fresh
+            // complete second action, not merely the in-memory flag values.
+            let fresh = {
+                let mut full = desired.encode_to_vec();
+                full.extend_from_slice(&[0xa8, 1, 1]);
+                decode(&full).unwrap()
+            };
+            let next = fresh.change(EmailOption::PartnerMessages, false).unwrap();
+            assert_eq!(Flags::decode(&next.encode_to_vec()[..]).unwrap().partner_messages, Some(false));
+        }
+    }
+
+    #[test]
+    fn m48o_email_matching_selected_rows_do_not_confirm_hidden_flag_drift() {
+        let current = fixture();
+        let desired = current.change(EmailOption::WishlistSales, true).unwrap();
+        for omit_hidden_field in [false, true] {
+            let mut reply = desired.clone();
+            reply.next_fest_starts = if omit_hidden_field { None } else { Some(true) };
+            let mut bytes = reply.encode_to_vec();
+            bytes.extend_from_slice(&[0xa8, 1, 1]);
+            let observed = decode(&bytes).unwrap();
+            assert_eq!(observed.opted_out(EmailOption::WishlistSales), Some(true));
+            assert_eq!(observed.opted_out(EmailOption::PartnerMessages), Some(true));
+            assert_eq!(observed.writable(), !omit_hidden_field);
+            assert!(!observed.confirms(&desired), "hidden-field change is not an exact readback");
+        }
+    }
 }

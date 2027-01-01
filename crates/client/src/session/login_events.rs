@@ -1035,6 +1035,90 @@ fn detached_family_workers_cannot_publish_after_reconnect() {
     assert!(rx.try_recv().is_err());
 }
 
+#[cfg(test)]
+#[test]
+fn m48o_same_account_relogin_retires_family_friends_and_avatar_publications() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let output: Sink = Arc::new(move |event| tx.send(event).unwrap());
+    let owner = 41;
+    let friend = 73;
+    let family = |cooldown| Event::Family {
+        steam_id: owner,
+        result: Ok(model::FamilyStatus {
+            cooldown,
+            ..Default::default()
+        }),
+    };
+    let friends = |relationship| Event::Friends(vec![(friend, relationship)]);
+    let avatar = |hash: &str| {
+        Event::Personas(vec![model::Persona {
+            steam_id: friend,
+            avatar_hash: Some(hash.to_owned()),
+            ..Default::default()
+        }])
+    };
+    let avatar_saved = |result| Event::ProfileSaved {
+        what: model::ProfileSave::Avatar,
+        result,
+    };
+
+    let first = LoginEvents::new(&output);
+    let detached = first.events.clone();
+    // A same-owner transport reconnect retains this source; its callbacks
+    // must not be disabled just because the connection was rebuilt.
+    assert!(same_login(owner, owner));
+    detached(family(11));
+    detached(friends(model::Relationship::Friend));
+    detached(avatar("1111111111111111111111111111111111111111"));
+    assert!(matches!(rx.try_recv(), Ok(Event::Family { steam_id, result: Ok(status) })
+        if steam_id == owner && status.cooldown == 11));
+    assert!(matches!(rx.try_recv(), Ok(Event::Friends(rows))
+        if rows == vec![(friend, model::Relationship::Friend)]));
+    assert!(matches!(rx.try_recv(), Ok(Event::Personas(rows))
+        if rows.len() == 1 && rows[0].steam_id == friend
+            && rows[0].avatar_hash.as_deref() == Some("1111111111111111111111111111111111111111")));
+
+    // A full return drops the old lease even if every visible ID is reused.
+    drop(first);
+    let current = LoginEvents::new(&output);
+    (current.events)(family(22));
+    (current.events)(friends(model::Relationship::Blocked));
+    (current.events)(avatar("2222222222222222222222222222222222222222"));
+    (current.events)(avatar_saved(Ok(())));
+    assert!(matches!(rx.try_recv(), Ok(Event::Family { steam_id, result: Ok(status) })
+        if steam_id == owner && status.cooldown == 22));
+    assert!(matches!(rx.try_recv(), Ok(Event::Friends(rows))
+        if rows == vec![(friend, model::Relationship::Blocked)]));
+    assert!(matches!(rx.try_recv(), Ok(Event::Personas(rows))
+        if rows.len() == 1 && rows[0].steam_id == friend
+            && rows[0].avatar_hash.as_deref() == Some("2222222222222222222222222222222222222222")));
+    assert!(matches!(rx.try_recv(), Ok(Event::ProfileSaved {
+        what: model::ProfileSave::Avatar, result: Ok(()),
+    })));
+
+    // The old source still exists: a live late outcome would replace or
+    // contradict the just-delivered result in each event's consumer.
+    detached(family(11));
+    assert!(rx.try_recv().is_err(), "retired family snapshot reached enqueue");
+    detached(friends(model::Relationship::Friend));
+    assert!(rx.try_recv().is_err(), "retired friends roster reached enqueue");
+    detached(avatar("1111111111111111111111111111111111111111"));
+    assert!(rx.try_recv().is_err(), "retired persona avatar reached enqueue");
+    detached(avatar_saved(Err("synthetic old avatar failure".into())));
+    assert!(rx.try_recv().is_err(), "retired avatar receipt reached enqueue");
+
+    // Do not solve account isolation by closing unrelated storage work.
+    detached(Event::BackupProgress {
+        app_id: 7,
+        done_bytes: 1,
+        total_bytes: 2,
+    });
+    assert!(matches!(rx.try_recv(), Ok(Event::BackupProgress {
+        app_id: 7, done_bytes: 1, total_bytes: 2,
+    })));
+    assert!(rx.try_recv().is_err());
+}
+
 #[test]
 fn profile_batch_retires_old_reads_and_receipts() {
     let (tx, rx) = std::sync::mpsc::channel();

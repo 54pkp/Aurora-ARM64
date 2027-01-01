@@ -71,12 +71,13 @@ pub fn imp(name: &str) -> Option<Fp> {
     }
 }
 
+type Scope = (u32, u64, u64); // app, owner, launch/session epoch
+
 struct Res {
     status: i32,
     items: Vec<InvItem>,
     ticket: Vec<u8>,
-    app: u32,
-    owner: u64,
+    key: Scope,
     time: u32,
 }
 
@@ -86,7 +87,7 @@ struct Inv {
     results: HashMap<i32, Res>,
     definitions: HashMap<u32, DefinitionPreview>,
     promo: Vec<i32>,
-    updates: HashMap<u64, ((u32, u64), Vec<(u64, String, Option<PropValue>)>)>,
+    updates: HashMap<u64, (Scope, Vec<(u64, String, Option<PropValue>)>)>,
 }
 
 static I: LazyLock<Mutex<Inv>> = LazyLock::new(|| Mutex::new(Inv { next: 1, ..Default::default() }));
@@ -96,20 +97,30 @@ fn inv() -> MutexGuard<'static, Inv> {
     I.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn scope() -> Option<(u32, u64)> {
-    let g = lock();
-    g.session.as_ref().map(|s| (s.app_id, s.steam_id)).filter(|(a, u)| *a != 0 && *u != 0)
+fn scope_in(g: &Global) -> Option<Scope> {
+    g.stats_scope().filter(|(app, owner, _)| *app != 0 && *owner != 0)
+}
+
+fn scope() -> Option<Scope> {
+    scope_in(&lock())
 }
 
 impl Inv {
     fn scoped(&self, h: i32) -> Option<&Res> {
         let key = scope()?;
-        self.results.get(&h).filter(|r| (r.app, r.owner) == key)
+        self.results.get(&h).filter(|r| r.key == key)
     }
 
-    fn finish(&mut self, h: i32, expected: (u32, u64), reply: Option<Reply>) -> Option<i32> {
+    fn reserve(&mut self, key: Scope, status: i32, time: u32) -> Option<i32> {
+        let h = self.next;
+        self.next = h.checked_add(1)?;
+        self.results.insert(h, Res { status, items: Vec::new(), ticket: Vec::new(), key, time });
+        Some(h)
+    }
+
+    fn finish(&mut self, h: i32, expected: Scope, reply: Option<Reply>) -> Option<i32> {
         let r = self.results.get_mut(&h)?;
-        if r.status != PENDING || (r.app, r.owner) != expected { return None; }
+        if r.status != PENDING || r.key != expected { return None; }
         match reply {
             Some(Reply::Inventory { eresult: OK, items, ticket }) => {
                 r.status = OK;
@@ -125,21 +136,20 @@ impl Inv {
 }
 
 fn start(out: *mut i32, op: InventoryOp) -> bool {
-    let Some(key) = scope() else { return false };
-    start_scoped(out, op, key)
+    if out.is_null() { return false; }
+    let (h, key) = {
+        let mut i = inv();
+        let g = lock();
+        let Some(key) = scope_in(&g) else { return false };
+        let Some(h) = i.reserve(key, PENDING, 0) else { return false };
+        (h, key)
+    };
+    dispatch(out, h, op, key);
+    true
 }
 
-fn start_scoped(out: *mut i32, op: InventoryOp, key: (u32, u64)) -> bool {
-    if out.is_null() || scope() != Some(key) { return false; }
+fn dispatch(out: *mut i32, h: i32, op: InventoryOp, key: Scope) {
     let full = matches!(op, InventoryOp::All);
-    let h = {
-        let mut i = inv();
-        let h = i.next;
-        let Some(next) = h.checked_add(1) else { return false };
-        i.next = next;
-        i.results.insert(h, Res { status: PENDING, items: Vec::new(), ticket: Vec::new(), app: key.0, owner: key.1, time: 0 });
-        h
-    };
     put(out, h);
     std::thread::spawn(move || {
         if scope() != Some(key) { inv().results.remove(&h); return; }
@@ -148,7 +158,7 @@ fn start_scoped(out: *mut i32, op: InventoryOp, key: (u32, u64)) -> bool {
         // callback, and a retired account/game cannot deliver into its replacement.
         let mut i = inv();
         let mut g = lock();
-        if g.session.as_ref().map(|s| (s.app_id, s.steam_id)) != Some(key) {
+        if scope_in(&g) != Some(key) {
             i.results.remove(&h);
             return;
         }
@@ -162,25 +172,19 @@ fn start_scoped(out: *mut i32, op: InventoryOp, key: (u32, u64)) -> bool {
             g.post(FULL_UPDATE, b.0);
         }
     });
-    true
 }
 
 /// A result made right away (nothing to ask Steam).
 fn ready(out: *mut i32, status: i32) -> bool {
     if out.is_null() { return false; }
-    let Some((app, owner)) = scope() else { return false };
-    let h = {
-        let mut i = inv();
-        let h = i.next;
-        let Some(next) = h.checked_add(1) else { return false };
-        i.next = next;
-        i.results.insert(h, Res { status, items: Vec::new(), ticket: Vec::new(), app, owner, time: now() });
-        h
-    };
+    let mut i = inv();
+    let mut g = lock();
+    let Some(key) = scope_in(&g) else { return false };
+    let Some(h) = i.reserve(key, status, now()) else { return false };
     put(out, h);
     let mut b = Bytes::new(8);
     b.i32(0, h).i32(4, status);
-    lock().post(RESULT_READY, b.0);
+    g.post(RESULT_READY, b.0);
     true
 }
 
@@ -254,7 +258,7 @@ extern "C" fn timestamp(_t: This, h: i32) -> u32 {
 }
 
 extern "C" fn check_owner(_t: This, h: i32, steam_id: u64) -> bool {
-    inv().scoped(h).is_some_and(|r| r.status == OK && r.owner == steam_id)
+    inv().scoped(h).is_some_and(|r| r.status == OK && r.key.1 == steam_id)
 }
 
 extern "C" fn destroy(_t: This, h: i32) {
@@ -544,8 +548,18 @@ extern "C" fn set_float(_t: This, h: u64, item: u64, name: *const c_char, value:
 
 extern "C" fn submit_update(_t: This, h: u64, out: *mut i32) -> bool {
     if out.is_null() { return false; }
-    let Some((key, list)) = inv().updates.remove(&h) else { return false };
-    start_scoped(out, InventoryOp::Modify(list), key)
+    let (result, key, list) = {
+        let mut i = inv();
+        let g = lock();
+        let Some(key) = scope_in(&g) else { return false };
+        if i.updates.get(&h).is_none_or(|(owner, _)| *owner != key) { return false; }
+        // A rejected scope or unavailable result slot cannot consume the edit.
+        let Some(result) = i.reserve(key, PENDING, 0) else { return false };
+        let (_, list) = i.updates.remove(&h).unwrap();
+        (result, key, list)
+    };
+    dispatch(out, result, InventoryOp::Modify(list), key);
+    true
 }
 
 #[cfg(test)]
@@ -651,13 +665,14 @@ mod tests {
 
     #[test]
     fn pending_result_completes_once_within_its_original_scope() {
-        let key = (480, 9);
+        let key = (480, 9, 1);
         let mut i = Inv::default();
-        let pending = || Res { status: PENDING, items: vec![], ticket: vec![], app: key.0, owner: key.1, time: 0 };
+        let pending = || Res { status: PENDING, items: vec![], ticket: vec![], key, time: 0 };
         let response = || Some(Reply::Inventory { eresult: OK, items: vec![InvItem { id: 12, ..Default::default() }], ticket: vec![] });
         i.results.insert(1, pending());
-        assert_eq!(i.finish(1, (481, 9), response()), None);
-        assert_eq!(i.finish(1, (480, 10), response()), None);
+        assert_eq!(i.finish(1, (481, 9, 1), response()), None);
+        assert_eq!(i.finish(1, (480, 10, 1), response()), None);
+        assert_eq!(i.finish(1, (480, 9, 2), response()), None);
         assert_eq!(i.finish(1, key, response()), Some(OK));
         assert_eq!(i.results[&1].items[0].id, 12);
         assert_eq!(i.finish(1, key, response()), None);
@@ -670,9 +685,88 @@ mod tests {
     }
 
     #[test]
+    fn same_owner_new_epoch_hides_old_result_but_does_not_disable_destroy() {
+        use std::ptr::null_mut;
+        let _guard = crate::state::TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (old, epoch) = {
+            let mut g = lock();
+            let old = g.session.replace(crate::protocol::Session { app_id: 480, steam_id: 9, ..Default::default() });
+            let epoch = std::mem::replace(&mut g.stats.session_epoch, 101);
+            (old, epoch)
+        };
+        let mut h = -1;
+        assert!(ready(&mut h, OK));
+        inv().results.get_mut(&h).unwrap().items.push(InvItem {
+            id: 12,
+            props: vec![("origin".into(), "fixture".into())],
+            ..Default::default()
+        });
+        let mut n = 0;
+        assert!(result_property(null_mut(), h, 0, c"origin".as_ptr(), null_mut(), &mut n));
+        assert_eq!(status(null_mut(), h), OK);
+        assert!(check_owner(null_mut(), h, 9));
+        lock().stats.session_epoch = 102;
+        let current = (status(null_mut(), h), check_owner(null_mut(), h, 9),
+                       result_property(null_mut(), h, 0, c"origin".as_ptr(), null_mut(), &mut n));
+        destroy(null_mut(), h);
+        let released = !inv().results.contains_key(&h);
+        let mut new_h = -1;
+        assert!(ready(&mut new_h, 8));
+        let error = status(null_mut(), new_h);
+        destroy(null_mut(), new_h);
+        {
+            let mut g = lock();
+            g.session = old;
+            g.stats.session_epoch = epoch;
+            // Remove only this test's callbacks; unrelated callback producers
+            // do not acquire TEST_SESSION_LOCK.
+            g.queue.retain(|(id, payload)| {
+                *id != RESULT_READY || payload.get(..4).is_none_or(|prefix| {
+                    prefix != h.to_le_bytes() && prefix != new_h.to_le_bytes()
+                })
+            });
+        }
+        assert_eq!(current, (FAIL, false, false));
+        assert!(released && new_h > h);
+        assert_eq!(error, 8);
+    }
+
+    #[test]
+    fn foreign_submit_does_not_take_the_edit_and_new_epoch_cannot_mutate_it() {
+        use std::ptr::null_mut;
+        let _guard = crate::state::TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (old, epoch) = {
+            let mut g = lock();
+            let old = g.session.replace(crate::protocol::Session { app_id: 480, steam_id: 9, ..Default::default() });
+            (old, std::mem::replace(&mut g.stats.session_epoch, 101))
+        };
+        let edit = start_update(null_mut());
+        assert_ne!(edit, 0);
+        assert!(set_int(null_mut(), edit, 12, c"count".as_ptr(), 7));
+        lock().session.as_mut().unwrap().steam_id = 10;
+        let mut out = -59;
+        let foreign = submit_update(null_mut(), edit, &mut out);
+        lock().session.as_mut().unwrap().steam_id = 9;
+        let retained = set_int(null_mut(), edit, 12, c"count".as_ptr(), 8);
+        lock().stats.session_epoch = 102;
+        let stale_change = set_int(null_mut(), edit, 12, c"count".as_ptr(), 9);
+        let stale_submit = submit_update(null_mut(), edit, &mut out);
+        inv().updates.remove(&edit);
+        {
+            let mut g = lock();
+            g.stats.session_epoch = epoch;
+            g.session = old;
+        }
+        assert!(!foreign && retained && !stale_change && !stale_submit);
+        assert_eq!(out, -59);
+    }
+
+
+    #[test]
     fn results_and_properties() {
         let _guard = crate::state::TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let old = lock().session.replace(crate::protocol::Session { app_id: 440, steam_id: 5, ..Default::default() });
+        let key = scope().unwrap();
         let h = 4242;
         inv().results.insert(
             h,
@@ -680,8 +774,7 @@ mod tests {
                 status: OK,
                 items: vec![InvItem { id: 9, def: 100, quantity: 2, flags: 1, props: vec![("origin".into(), "playtime".into()), ("itemdefid".into(), "100".into())] }],
                 ticket: vec![1, 2, 3],
-                app: 440,
-                owner: 5,
+                key,
                 time: 1,
             },
         );

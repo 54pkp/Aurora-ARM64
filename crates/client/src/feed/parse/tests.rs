@@ -518,3 +518,48 @@ fn rejects_non_https_modal_urls() {
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0].url, "");
 }
+
+
+#[test]
+fn w53_explore_interleaved_localized_reviews_keep_exact_source_and_body() {
+    let review = |reference: &str, date: &str, label: &str, body: &str| {
+        format!(r#"<div class="apphub_Card" data-appid="42" {reference}>
+            <div class="apphub_UserReviewCardContent"><div class="title">{label}</div>
+            <div class="apphub_CardTextContent"><div class="date_posted">{date}</div>{body}</div>
+            </div></div>"#)
+    };
+    let link = |owner: u64, suffix: &str| {
+        format!(r#"data-modal-content-url="https://steamcommunity.com/profiles/{owner}/recommended/42{suffix}""#)
+    };
+    let multilingual = "旅🙂éЖ".repeat(260);
+    let body = format!("<p>{multilingual}</p><p>末尾 &#x65E5; &amp; fin</p>");
+    let first = review(&link(BASE_ID + 12, ""), "1 janv.", "不推薦", &body);
+    let replay = review(&link(BASE_ID + 12, "?l=spanish"), "31 déc.", "Recomendado", "Replay");
+    let second = review(&link(BASE_ID + 13, ""), "31 déc.", "Не рекомендую", &body);
+    let empty = review(&link(BASE_ID + 14, ""), "31 déc.", "Не рекомендую", "<p>&nbsp;</p>");
+    let unaddressable = review("", "31 déc.", "不推薦", "Body without resource or preview");
+    let preview_only = r#"<div class="apphub_Card">
+        <img class="apphub_CardContentPreviewImage" src="https://example.invalid/synthetic.png">
+        <div class="apphub_CardContentTitle">引用なし</div></div>"#;
+    let posts = parse_explore(&format!(
+        "{empty}{first}{unaddressable}{preview_only}{replay}{second}{preview_only}"
+    ));
+
+    assert_eq!(posts.iter().map(|p| p.kind).collect::<Vec<_>>(),
+        [PostKind::Review, PostKind::Screenshot, PostKind::Review, PostKind::Screenshot]);
+    for (index, owner, when) in [(0, BASE_ID + 12, "1 janv."), (2, BASE_ID + 13, "31 déc.")] {
+        let post = &posts[index];
+        assert_eq!((post.author, post.app_id, post.recommended, post.when.as_str(), post.time),
+            (owner, 42, Some(false), when, 0));
+        assert_eq!(post.text, format!("{multilingual}\n末尾 日 & fin"));
+        assert!(post.community_record_identity().is_some());
+    }
+    assert_ne!(posts[0].community_record_identity(), posts[2].community_record_identity());
+    for index in [1, 3] {
+        let post = &posts[index];
+        assert_eq!(post.title, "引用なし");
+        assert_eq!(post.images, ["https://example.invalid/synthetic.png"]);
+        assert!(post.url.is_empty());
+        assert!(post.community_record_identity().is_none());
+    }
+}

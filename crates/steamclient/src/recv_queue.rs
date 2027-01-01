@@ -66,3 +66,81 @@ fn enforces_peer_and_process_limits_independently() {
     }
     assert!(!usage.reserve(100, 1));
 }
+
+#[cfg(test)]
+mod release_tests {
+    use super::{Charge, PEER_LIMIT, Queue, USAGE};
+
+    fn charged(peer: u64) -> Option<usize> {
+        let (charge, total, peer_sum) = {
+            let usage = USAGE.lock().unwrap();
+            (usage.peers.get(&peer).copied(), usage.total, usage.peers.values().sum::<usize>())
+        };
+        assert_eq!(total, peer_sum, "process total must equal live peer charges");
+        charge
+    }
+
+    #[test]
+    fn partial_batch_cancellation_releases_only_the_drained_charges() {
+        const PEER: u64 = u64::MAX - 42;
+        const OTHER: u64 = u64::MAX - 43;
+        let overhead = std::mem::size_of::<(u32, Charge)>();
+        let mut inbox = Queue::default();
+        let mut alternate = Queue::default();
+
+        for value in 1_u32..=4 {
+            assert!(inbox.push(PEER, 8, value));
+        }
+        assert!(alternate.push(OTHER, 12, 5_u32));
+
+        let mut cancelled = inbox.drain(1..3);
+        assert_eq!(cancelled.next(), Some(2));
+        assert_eq!(charged(PEER), Some(3 * (8 + overhead)));
+        assert_eq!(alternate.pop_front(), Some(5));
+        assert_eq!(charged(OTHER), None);
+
+        // Dropping a partially consumed cancellation returns unread drained charges too.
+        drop(cancelled);
+        assert_eq!(charged(PEER), Some(2 * (8 + overhead)));
+        assert_eq!(inbox.drain(1..1).count(), 0);
+        assert_eq!(charged(PEER), Some(2 * (8 + overhead)));
+        assert_eq!(inbox.pop_front(), Some(1));
+        assert_eq!(inbox.front(), Some(&4));
+        drop(inbox);
+        assert_eq!(charged(PEER), None);
+    }
+
+    #[test]
+    fn closing_a_queue_reopens_its_peer_budget_without_releasing_other_queues() {
+        const PEER: u64 = u64::MAX - 44;
+        const OTHER: u64 = u64::MAX - 45;
+        let overhead = std::mem::size_of::<(u32, Charge)>();
+        let mut closing = Queue::default();
+        let mut keep = Queue::default();
+        let mut other = Queue::default();
+        let keep_charge = 8 + overhead;
+        let closing_charge = PEER_LIMIT - keep_charge;
+
+        // Large capacities here are accounting values; no datagrams or large buffers exist.
+        assert!(keep.push(PEER, 8, 1_u32));
+        assert!(closing.push(PEER, closing_charge - overhead, 2_u32));
+        assert!(other.push(OTHER, 16, 3_u32));
+        assert_eq!(charged(PEER), Some(PEER_LIMIT));
+        assert!(!keep.push(PEER, 0, 4));
+        assert_eq!(keep.len(), 1);
+        assert_eq!(charged(PEER), Some(PEER_LIMIT));
+
+        drop(closing);
+        assert_eq!(charged(PEER), Some(keep_charge));
+        assert_eq!(charged(OTHER), Some(16 + overhead));
+
+        assert!(keep.push(PEER, closing_charge - overhead, 4));
+        assert_eq!(keep.pop_front(), Some(1));
+        assert_eq!(charged(PEER), Some(closing_charge));
+        assert_eq!(keep.drain(..).collect::<Vec<_>>(), vec![4]);
+        assert_eq!(keep.drain(..).count(), 0);
+        assert_eq!(charged(PEER), None);
+        assert_eq!(other.pop_front(), Some(3));
+        assert_eq!(charged(OTHER), None);
+    }
+}
