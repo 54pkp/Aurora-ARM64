@@ -4,6 +4,27 @@ use super::*;
 use model::voice::{VoiceDuplexReadback, VoiceDuplexScope};
 use std::time::{Duration, Instant, SystemTime};
 
+// Friend routes already apply this check in activity_route_current. Group
+// duplex must also honor contradictory explicit-ID inventory: Devices and
+// Settings are separate actor events, and an old graph sample can still be fresh
+// when the list no longer contains its explicit endpoint. A default selection
+// is not an endpoint ID; its independent graph proof stays authoritative.
+fn group_explicit_route_current(state: &State, call: VoiceCallScope, input: bool) -> bool {
+    if !matches!(call.target, CallTarget::Room { .. }) {
+        return true;
+    }
+    let settings = &state.voice_settings;
+    let Some(id) = (if input { &settings.input } else { &settings.output }).as_deref()
+        else { return true; };
+    match (&state.voice_devices, settings.readback.inventory_revision) {
+        (None, None) => true,
+        (Some((inputs, outputs)), Some(_)) => !id.is_empty()
+            && (if input { inputs } else { outputs }).iter()
+                .filter(|entry| entry.id == id).take(2).count() == 1,
+        _ => false,
+    }
+}
+
 // Independent of the sample clocks: an outstanding edit belongs to the
 // exact, still-admitted input, not to a particular meter frame. An output
 // switch is not an input revocation. No operation is issued here.
@@ -14,6 +35,7 @@ fn current_capture(state: &State, scope: VoiceDuplexScope) -> bool {
         && rb.duplex.is_none_or(|r| r.scope == scope)
         && microphone_permission_current(state, scope.call)
         && activity_route_current(state, scope.call, true)
+        && group_explicit_route_current(state, scope.call, true)
 }
 
 fn observed_at(state: &State, now: Instant, wall: SystemTime) -> Option<VoiceDuplexReadback> {
@@ -107,6 +129,7 @@ fn reference_current(state: &State, read: VoiceDuplexReadback) -> bool {
     // A group does not get an implied presentation reference. Only the same
     // admitted call's output proof is a witness, independent of capture.
     call_playback_readout(state, read.scope.call) == Some(CallPlaybackReadout::Ready)
+        && group_explicit_route_current(state, read.scope.call, false)
 }
 
 fn detail(read: VoiceDuplexReadback, echo: bool, reference_current: bool) -> Option<&'static str> {
@@ -395,6 +418,105 @@ mod tests {
             textures.finish(&mut output);
             assert_eq!(feedback, (Some(t!("Voice settings changed. Review and try again.")), false));
         }
+    }
+
+    #[test]
+    fn m43a_group_duplex_inventory_contradiction_does_not_borrow_late_same_name_proof() {
+        let old = sample();
+        let call = VoiceCallScope {
+            target: CallTarget::Room { group: 11, room: 12 },
+            ..old.scope.call
+        };
+        let read = VoiceDuplexReadback {
+            scope: VoiceDuplexScope { call, ..old.scope },
+            echo_applied: true,
+            ..old
+        };
+        let mut state = friend_fixture(read);
+        state.link = client::Link::Online;
+        state.chat_groups.insert(11, model::ChatGroup {
+            id: 11,
+            rooms: vec![model::ChatRoomChannel {
+                id: 12, voice_allowed: true, ..Default::default()
+            }],
+            ..Default::default()
+        });
+        state.voice_settings.input = Some("old-mic".into());
+        state.voice_settings.output = Some("old-speaker".into());
+        state.voice_settings.output_volume = 1.0;
+        let rb = &mut state.voice_settings.readback;
+        rb.inventory_revision = Some(3);
+        rb.input_device.verified_route = Some((call, "old-mic".into()));
+        rb.output_device.verified_route = Some((call, "old-speaker".into()));
+        let old_settings = state.voice_settings.clone();
+        let publish_settings = |s: &mut State, settings| {
+            s.apply(&client::Event::Voice(model::voice::VoiceEvent::Settings(settings)));
+        };
+        let publish_devices = |s: &mut State, ins: &[&str], outs: &[&str]| {
+            let named = |id: &str| AudioDevice { id: id.into(), name: "Same USB headset".into() };
+            s.apply(&client::Event::Voice(model::voice::VoiceEvent::Devices {
+                inputs: ins.iter().map(|id| named(id)).collect(),
+                outputs: outs.iter().map(|id| named(id)).collect(),
+            }));
+        };
+        let observe = |s: &State, elapsed| observed_at(s,
+            read.sampled_at + elapsed, read.sampled_wall + elapsed);
+        let now = Duration::from_millis(25);
+        publish_devices(&mut state, &["old-mic"], &["old-speaker"]);
+        publish_settings(&mut state, old_settings.clone());
+        let stable = observe(&state, now).expect("same call and exact same devices");
+        assert_eq!(detail(stable, true, reference_current(&state, stable)), Some(t!("Active")));
+
+        for outputs in [&["new-speaker"][..], &["old-speaker", "old-speaker"][..]] {
+            publish_devices(&mut state, &["old-mic"], outputs);
+            // A late settings event can still carry the original graph proof.
+            publish_settings(&mut state, old_settings.clone());
+            let output_lost = observe(&state, now).expect("speaker loss does not revoke capture");
+            assert_eq!(detail(output_lost, false, false), Some(t!("Active")));
+            assert_eq!(detail(output_lost, true, reference_current(&state, output_lost)),
+                Some(t!("Waiting for echo processing")));
+        }
+
+        publish_devices(&mut state, &["new-mic"], &["new-speaker"]);
+        publish_settings(&mut state, old_settings.clone());
+        assert!(observe(&state, now).is_none(), "same caption is not the old input identity");
+        assert!(!change_allowed_at(&state, false, false, read.scope,
+            read.sampled_at + now, read.sampled_wall + now));
+
+        let mut fresh_settings = old_settings.clone();
+        fresh_settings.input = Some("new-mic".into());
+        fresh_settings.output = Some("new-speaker".into());
+        let fresh = VoiceDuplexReadback {
+            scope: VoiceDuplexScope { stream: read.scope.stream + 1, ..read.scope },
+            echo_applied: false,
+            sampled_at: read.sampled_at + Duration::from_millis(10),
+            sampled_wall: read.sampled_wall + Duration::from_millis(10),
+            ..read
+        };
+        let rb = &mut fresh_settings.readback;
+        rb.inventory_revision = Some(4);
+        rb.input_device.verified_route = Some((call, "new-mic".into()));
+        rb.output_device.verified_route = Some((call, "new-speaker".into()));
+        rb.duplex_stream = fresh.scope.stream;
+        rb.duplex = Some(fresh);
+        publish_settings(&mut state, fresh_settings.clone());
+        let current = observe(&state, now).expect("new current input is usable");
+        assert_eq!(current.scope, fresh.scope);
+        assert_eq!(detail(current, true, reference_current(&state, current)),
+            Some(t!("Waiting for echo processing")));
+        fresh_settings.readback.duplex = Some(VoiceDuplexReadback {
+            echo_applied: true,
+            sampled_at: fresh.sampled_at + Duration::from_millis(1),
+            sampled_wall: fresh.sampled_wall + Duration::from_millis(1),
+            ..fresh
+        });
+        publish_settings(&mut state, fresh_settings.clone());
+        let verified = observe(&state, now).expect("active graph with fresh applied receipt");
+        assert_eq!(detail(verified, true, reference_current(&state, verified)), Some(t!("Active")));
+        publish_settings(&mut state, old_settings);
+        assert!(observe(&state, now).is_none(), "late settings cannot pair new proof with retired input");
+        publish_settings(&mut state, fresh_settings);
+        assert!(observe(&state, now).is_some(), "current published graph restores readback");
     }
 
     #[test]
