@@ -104,16 +104,21 @@ pub(in super::super) fn repair_presented_projection(
 }
 
 
-/// Only visible, collapsed custom headers before the selected partition can
-/// witness the same-index placement change. An empty/offline group is absent
-/// from the projected sections, but its collapse state survives publication.
-fn preceding_collapsed_headers(roster: &FriendRoster, custom: &Collapse, partition: Partition) -> Vec<i32> {
-    if !roster.category_prefs.hide_offline_in_categories || custom.scope != roster.revision {
-        return Vec::new();
-    }
+/// Custom sections precede the ordinary list. Even when the selected friend
+/// has the same section and ordinal, preceding headers or expanded row
+/// counts can change its painted position. Names and hidden member counts
+/// do not participate. The new painted rectangle still decides the reveal.
+fn preceding_category_placement(
+    roster: &FriendRoster,
+    custom: &Collapse,
+    partition: Partition,
+) -> Vec<(i32, Option<usize>)> {
     roster.sections.iter().take_while(|section| section.partition() != partition)
         .filter_map(|section| match section.partition() {
-            Partition::Category(id) if section.revision == roster.revision && custom.ids.contains(&id) => Some(id),
+            Partition::Category(id) if section.revision == roster.revision => {
+                let collapsed = custom.scope == roster.revision && custom.ids.contains(&id);
+                Some((id, (!collapsed).then_some(section.members.len())))
+            }
             _ => None,
         }).collect()
 }
@@ -128,7 +133,7 @@ struct PresentedCategoryRow {
     partition: Partition,
     member: u64,
     index: usize,
-    preceding_collapsed: Vec<i32>,
+    preceding_placement: Vec<(i32, Option<usize>)>,
     rect: egui::Rect,
     clip: egui::Rect,
     scroll: (f32, f32),
@@ -210,7 +215,7 @@ impl ReorderFrame {
                 && member_live(section,old.member)
                 && section.row_by_focus.get(&old.id()).is_some_and(|&index|
                     section.members.get(index)==Some(&old.member)
-                        && (index!=old.index || preceding_collapsed_headers(roster,custom,old.partition)!=old.preceding_collapsed))
+                        && (index!=old.index || preceding_category_placement(roster,custom,old.partition)!=old.preceding_placement))
                 && section.members.iter().filter(|&&sid|sid==old.member).count()==1));
         let retired=changed.is_some();
         if retired {
@@ -267,7 +272,7 @@ impl ReorderFrame {
         let Some(revision)=self.revision else{return;};
         self.observed=Some(PresentedCategoryRow{scope:self.scope,owner_login:self.owner_login,revision,
             stamp:self.stamp,frame:self.frame,partition:section.partition(),member,index,
-            preceding_collapsed:preceding_collapsed_headers(roster,custom,section.partition()),rect,clip,
+            preceding_placement:preceding_category_placement(roster,custom,section.partition()),rect,clip,
             scroll:self.scroll,manual:self.manual||bp.focus.by_pointer||bp.focus.moved});
     }
 
@@ -430,13 +435,14 @@ fn m35g_friend_preceding_collapsed_visibility_reveals_same_index_once() {
     use egui::{pos2, vec2, Rect, RawInput, Event, PointerButton, Modifiers};
     let revision=(1,2,3,10);
     let target=23;
-    let groups=[Group{id:2,name:"Same".into(),members:vec![11]},
+    let groups=[Group{id:2,name:"Same".into(),members:vec![11,13]},
         Group{id:514,name:"Same".into(),members:vec![12]},
         Group{id:258,name:"Same".into(),members:(17..35).collect()}];
     let prefs=FriendCategoryPrefs{hide_offline_in_categories:true,hide_categorized_in_main:true};
-    let build=|stamp,revision,a:bool,c:bool| {
+    let build=|stamp,revision,a:bool,c:bool,extra:bool| {
         let members:Vec<_>=std::iter::once(Member{sid:11,offline:Some(!a),game_block:false})
             .chain(std::iter::once(Member{sid:12,offline:Some(!c),game_block:false}))
+            .chain(std::iter::once(Member{sid:13,offline:Some(!extra),game_block:false}))
             .chain((17..35).map(|sid|Member{sid,offline:Some(false),game_block:false})).collect();
         let projection=project(Some(revision),&groups,&members,prefs,true,false);
         let sections=projection.groups.into_iter().map(|group| {
@@ -444,10 +450,8 @@ fn m35g_friend_preceding_collapsed_visibility_reveals_same_index_once() {
             s.category=Some((group.id,group.name));s.bind_revision(revision);s
         }).collect();
         FriendRoster{stamp,owner_login:(revision.0,revision.1),revision:Some(revision),category_prefs:prefs,
-            sections,online:18+usize::from(a)+usize::from(c),total:20,first:None}
+            sections,online:18+usize::from(a)+usize::from(c)+usize::from(extra),total:21,first:None}
     };
-    let mut collapse=Collapse::default();collapse.observe(Some(revision),&groups);
-    assert!(collapse.toggle(2));assert!(collapse.toggle(514));
     let screen=Rect::from_min_size(pos2(0.,0.),vec2(680.,300.));
     let ctx=egui::Context::default();ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
     let mut textures=crate::test_textures::FrameTextures::default();let mut now=1.0;
@@ -455,11 +459,19 @@ fn m35g_friend_preceding_collapsed_visibility_reveals_same_index_once() {
     // visible; 3 changes which same-name header occupies identical space;
     // 4 manual; 5 old pointer; 6 scope revision; 7 occluded; 8 changed clip;
     // 9 unchanged projection; 10 prior row was not fully visible.
-    for case in 0..11 {
+    // 11/12 grow/shrink an expanded previous section without changing the
+    // selected row's ordinal, 13 changes only a collapsed member count, and
+    // 14/15 verify manual scroll and old release during expanded growth.
+    for case in 0..16 {
         for scale in [1.0_f32,1.42,1.5] {
-            let old=build(10,revision,case==1||case==3,false);
+            let expanded = matches!(case, 11 | 12 | 14 | 15);
+            let mut collapse=Collapse::default();collapse.observe(Some(revision),&groups);
+            if !expanded {assert!(collapse.toggle(2));}
+            assert!(collapse.toggle(514));
+            let old=build(10,revision,case==1||case==3||case>=11,false,case==12);
             let live_revision=if case==6{(1,3,4,10)}else{revision};
-            let next=build(11,live_revision,!(case==1||case==3||case==9),case==3);
+            let next=build(11,live_revision,!(case==1||case==3||case==9),case==3,
+                matches!(case, 11 | 13 | 14 | 15));
             let selected=old.sections.last().unwrap().row_id(target);
             let destination=next.sections.last().unwrap().row_id(target);
             let idx=*old.sections.last().unwrap().row_by_focus.get(&selected).unwrap();
@@ -468,10 +480,14 @@ fn m35g_friend_preceding_collapsed_visibility_reveals_same_index_once() {
             let row_h=super::super::super::steam_skin_views::native_friend_row_height(scale,false);
             let pitch=row_h+2.*scale;
             let header_h=(44.*scale).max(super::super::super::paint::MIN_HIT_TARGET_PX);
-            let prefix_extent=header_h+10.*scale;
-            let unscrolled=8.+header_h+4.*scale+idx as f32*pitch
-                +(old.sections.len()-1) as f32*prefix_extent;
-            let desired_top=if case==1{2.}else if case==2||case==3{80.}
+            let prefix_extent: f32 = old.sections[..old.sections.len()-1].iter().map(|section|
+                header_h+4.*scale+if section.collapsed(&Default::default(),&collapse) {
+                    6.*scale
+                } else {
+                    section.members.len() as f32*pitch+12.*scale
+                }).sum();
+            let unscrolled=8.+header_h+4.*scale+idx as f32*pitch+prefix_extent;
+            let desired_top=if case==1||case==12{2.}else if case==2||case==3{80.}
                 else if case==10{screen.bottom()-row_h/2.}else{screen.bottom()-row_h-2.};
             let before=unscrolled-desired_top;
             assert!(before>0.);
@@ -522,13 +538,14 @@ fn m35g_friend_preceding_collapsed_visibility_reveals_same_index_once() {
             };
             for _ in 0..3{let _=draw(&mut bp,&old,scope,true,0.,false,false,vec![]);}
             let point=pos2(90.,desired_top+row_h/2.);
-            if case==5{let _=draw(&mut bp,&old,scope,true,0.,false,false,vec![Event::PointerMoved(point),
+            if matches!(case, 5 | 15){let _=draw(&mut bp,&old,scope,true,0.,false,false,vec![Event::PointerMoved(point),
                 Event::PointerButton{pos:point,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}]);}
-            let events=if case==5{vec![Event::PointerButton{pos:point,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}]}else{vec![]};
-            let (retired,action,scroll,needed,visible)=draw(&mut bp,&next,live_scope,case!=7,if case==4{45.}else{0.},case!=9,case==8,events);
-            assert_eq!(retired,!(case==6||case==7||case==9),"case={case} scale={scale}");
+            let events=if matches!(case, 5 | 15){vec![Event::PointerButton{pos:point,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}]}else{vec![]};
+            let (retired,action,scroll,needed,visible)=draw(&mut bp,&next,live_scope,case!=7,
+                if matches!(case, 4 | 14){45.}else{0.},!matches!(case, 9 | 13),case==8,events);
+            assert_eq!(retired,!matches!(case, 6 | 7 | 9 | 13),"case={case} scale={scale}");
             assert!(action.is_none(),"old A/release never opens");
-            if case==0||case==1 {
+            if matches!(case, 0 | 1 | 11 | 12) {
                 assert!(!visible);assert!((scroll-needed).abs()<0.5);
                 assert!((scroll-before).abs()>0.5);
                 assert_eq!(bp.focus.current,Some(destination));assert!(!bp.focus.moved);
