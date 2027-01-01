@@ -172,15 +172,27 @@ impl Detail {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Reveal {
-    app: AppId,
+    app: Option<AppId>,
     fallback: Node,
 }
 
 impl Reveal {
+    fn retain_member(&mut self, rows: Option<&[AccountHiddenRow]>) {
+        // A later refill cannot revive a card whose membership was lost.
+        self.app = self.app.filter(|app| rows.is_some_and(|rows| rows.iter().any(|row| row.id == *app)));
+        if rows.is_none_or(|rows| rows.is_empty()) {
+            self.fallback = Node::Back;
+        }
+    }
+
     fn target(self, projection: &[&AccountHiddenRow], has_controls: bool) -> Node {
-        if projection.iter().any(|r| r.id == self.app) { Node::Card(self.app) }
-        else if has_controls { self.fallback }
-        else { Node::Back }
+        if let Some(app) = self.app.filter(|app| projection.iter().any(|row| row.id == *app)) {
+            Node::Card(app)
+        } else if has_controls {
+            self.fallback
+        } else {
+            Node::Back
+        }
     }
 }
 
@@ -218,7 +230,7 @@ impl View {
     pub(super) fn close_detail(&mut self, scope: Scope) -> bool {
         if self.scope != Some(scope) { return false; }
         let Some(detail) = self.detail.take() else { return false; };
-        self.reveal = Some(Reveal { app: detail.app, fallback: Node::Back });
+        self.reveal = Some(Reveal { app: Some(detail.app), fallback: Node::Back });
         self.rearm();
         true
     }
@@ -354,9 +366,14 @@ pub(super) fn draw(
     let live = foreground && preview_return_active(ui) && ui.opacity() >= 0.99 && clip.is_positive();
     let frame = ui.ctx().cumulative_frame_nr();
     let (first, ready) = state.begin(frame, live, ui.input(|i| i.pointer.any_down()));
-    if !clip.is_positive() || !s.is_finite() || s <= 0.0 { return (top, Outcome::Stay); }
     let detail_row = state.detail.as_ref().and_then(|detail| detail.row(rows));
     let retired = detail_row.is_none() && state.close_detail(scope);
+    if let Some(reveal) = state.reveal.as_mut() {
+        // Provider/permission loss must retire the pending target even when
+        // the preview is disabled or clipped and cannot restore focus yet.
+        reveal.retain_member(rows);
+    }
+    if !clip.is_positive() || !s.is_finite() || s <= 0.0 { return (top, Outcome::Stay); }
     if retired {
         // No existing modal response can act on the revealed browse view.
         if live { focus.pause_frame(); }
@@ -540,7 +557,7 @@ pub(super) fn draw(
             // actually registered; otherwise go to the named live control.
             let control = action.expect("known filter/sort control");
             state.reveal = projection.iter().find(|r| focus.current == Some(scope.id(Node::Card(r.id))))
-                .map(|r| Reveal { app: r.id, fallback: control });
+                .map(|r| Reveal { app: Some(r.id), fallback: control });
             if action == Some(Node::Filter) { state.filter = state.filter.next(); }
             else { state.sort = state.sort.next(); }
             if state.reveal.is_none() { focus.redirect_direction(scope.id(control)); }
@@ -653,7 +670,7 @@ mod tests {
         assert_ne!(a.id(Node::Card(7)), b.id(Node::Card(7)));
         assert!(!v.close_detail(b));
         assert!(v.close_detail(a));
-        assert_eq!(v.reveal.take(), Some(Reveal { app: 7, fallback: Node::Back }));
+        assert_eq!(v.reveal.take(), Some(Reveal { app: Some(7), fallback: Node::Back }));
         assert!(!v.close_detail(a)); // second Back goes to the real parent
         v.open_fixture(a, 7);
         v.bind(other_account);
@@ -832,6 +849,68 @@ mod tests {
         focus.current = Some(a.id(Node::Sort));
         frame(&ctx, &mut focus, &mut v, b, 4, Some(&[]), false, vec![], true, false);
         assert_eq!(focus.current, Some(a.id(Node::Sort)), "only the current visit may redirect its controls");
+    }
+
+    #[test]
+    fn m42i_hidden_permission_gap_cannot_restore_old_card() {
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut v = View::default();
+        let a = scope(41, 2, 3, 10, PreviewParent::LibraryRoot);
+        let rows = [fixture(7, "Synthetic private title", History::Never)];
+        focus.current = Some(a.id(Node::Card(7)));
+        frame(&ctx, &mut focus, &mut v, a, 1, Some(&rows), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 2, Some(&rows), true, vec![], true, false);
+        let (_, labels) = frame(&ctx, &mut focus, &mut v, a, 3, Some(&rows), false, vec![], true, false);
+        assert!(v.detail_open());
+        assert!(labels.iter().any(|text| text.contains("#7")));
+
+        // The real parent passes no rows and disables input while restricted.
+        let (outcome, labels) = frame(&ctx, &mut focus, &mut v, a, 4, None, true, vec![], false, true);
+        assert_eq!(outcome, Outcome::Stay);
+        assert!(!v.detail_open());
+        assert!(labels.iter().any(|text| text.contains(t!("Unavailable"))));
+        assert!(!labels.iter().any(|text| text.contains("Synthetic private title") || text.contains("#7")));
+        let (outcome, _) = frame(&ctx, &mut focus, &mut v, a, 5, Some(&rows), true, vec![], true, true);
+        assert_eq!(outcome, Outcome::Stay);
+        assert_eq!(focus.current, Some(a.id(Node::Back)), "a restored provider must not revive the old focus target");
+        assert_eq!(v.filter, Filter::All);
+        assert!(!v.detail_open());
+
+        focus.current = Some(a.id(Node::Card(7)));
+        frame(&ctx, &mut focus, &mut v, a, 6, Some(&rows), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 7, Some(&rows), true, vec![], true, false);
+        assert!(v.detail_open(), "a new focused confirmation still opens the now-allowed card");
+    }
+
+    #[test]
+    fn m42i_hidden_last_removal_retires_return_but_normal_back_restores() {
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut v = View::default();
+        let a = scope(41, 2, 3, 10, PreviewParent::LibraryRoot);
+        let rows = [fixture(7, "Synthetic last title", History::Never)];
+        focus.current = Some(a.id(Node::Card(7)));
+        frame(&ctx, &mut focus, &mut v, a, 1, Some(&rows), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 2, Some(&rows), true, vec![], true, false);
+        assert!(v.close_detail(a), "the first native Back only closes the disclosure");
+        focus.pause_frame();
+        let (outcome, _) = frame(&ctx, &mut focus, &mut v, a, 3, Some(&rows), false, vec![], true, false);
+        assert_eq!(outcome, Outcome::Stay);
+        assert_eq!(focus.current, Some(a.id(Node::Card(7))), "ordinary Back still returns to a present card");
+        frame(&ctx, &mut focus, &mut v, a, 4, Some(&rows), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 5, Some(&rows), true, vec![], true, false);
+        assert!(v.detail_open());
+
+        let (outcome, labels) = frame(&ctx, &mut focus, &mut v, a, 6, Some(&[]), true, vec![], true, false);
+        assert_eq!(outcome, Outcome::Stay);
+        assert!(!v.detail_open());
+        assert!(labels.iter().any(|text| text.contains(t!("No hidden games"))));
+        assert!(!labels.iter().any(|text| text.contains("Synthetic last title") || text.contains("#7")));
+        let (outcome, _) = frame(&ctx, &mut focus, &mut v, a, 7, Some(&rows), true, vec![], true, false);
+        assert_eq!(outcome, Outcome::Stay, "the old confirm must not send the user out of the preview");
+        assert_eq!(focus.current, Some(a.id(Node::Back)), "a refill cannot resurrect a retired last-row target");
+        assert!(!v.detail_open());
     }
 
     #[test]
