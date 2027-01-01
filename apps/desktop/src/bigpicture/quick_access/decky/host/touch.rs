@@ -193,6 +193,7 @@ pub(super) struct Surface {
 pub(super) struct WheelWitness {
     frame: u64,
     surface: Surface,
+    native_scale: Option<f32>,
     position: Pos2,
 }
 
@@ -239,7 +240,8 @@ pub(super) fn collect(
     // Do not carry an old down through an unpainted frame or a changed
     // hit map, even when both recorded points still happen to be visible.
     // The drawer can repaint at a different native DPR without moving its
-    // logical rectangle or changing its WebKit texture dimensions.
+    // logical rectangle or changing its WebKit texture dimensions. That
+    // also breaks the origin witness for a previous scroll smoothing tail.
     let native_scale = input.raw.viewports.get(&input.raw.viewport_id)
         .and_then(|viewport| viewport.native_pixels_per_point);
     if contact.as_mut().is_some_and(|c| !c.continues(hit, surface, frame, native_scale)) {
@@ -260,7 +262,7 @@ pub(super) fn collect(
         Event::PointerButton { button: PointerButton::Primary, pos, .. } if hit.contains(*pos)
     ));
     let prior_wheel = previous_wheel.filter(|w| {
-        w.frame.checked_add(1) == Some(frame) && w.surface == surface
+        w.frame.checked_add(1) == Some(frame) && w.surface == surface && w.native_scale == native_scale
     });
     let routed_wheel = point.filter(|&(position, _)| {
         if !live_delta || !scale.is_finite() || scale <= 0.0 {
@@ -284,7 +286,7 @@ pub(super) fn collect(
         out.cancel(contact);
         out.tap = Some(false);
         if let Some((position, p)) = routed_wheel {
-            *wheel = Some(WheelWitness { frame, surface, position });
+            *wheel = Some(WheelWitness { frame, surface, native_scale, position });
             out.wheel = Some((p, hit.page_delta_y(-scroll).clamp(-400.0, 400.0)));
         }
         return out;
@@ -706,6 +708,71 @@ mod tests {
         assert!(step(10, covered_here, vec![wheel_event(10.)], 10.).wheel.is_none());
         let tap = step(11, surface, vec![button(pos.x, pos.y, true), button(pos.x, pos.y, false)], 0.);
         assert_eq!(tap.tap, Some(true));
+    }
+
+
+    #[test]
+    fn m43r_native_dpr_retires_wheel_tail_without_eating_the_fresh_touch() {
+        for (old_dpr, new_dpr) in [(1., 1.25), (1.25, 1.42), (1.42, 1.5), (1.5, 1.)] {
+            let mut fixture = TestUi::default();
+            let rect = Rect::from_min_size(pos2(28., 44.), vec2(500., 400.));
+            let surface = Surface {
+                rect, clip: rect.shrink(10.), cover: None, size: [400, 320], scale: 1.25,
+            };
+            let p = rect.min + vec2(300.25, 250.25) * surface.scale;
+            let edge = pos2(surface.clip.right(), p.y);
+            let mut contact = None;
+            let mut wheel = None;
+            let mut step = |dpr, events, delta| {
+                let mut out = Batch::default();
+                let mut raw = RawInput {
+                    events,
+                    screen_rect: Some(rect.expand(30.)),
+                    ..Default::default()
+                };
+                raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(dpr);
+                let mut frame_output = fixture.ctx.run_ui(raw, |ui| {
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0., delta));
+                    out = ui.input(|i| collect(&mut contact, &mut wheel, frame, i, surface));
+                });
+                fixture.textures.finish(&mut frame_output);
+                out
+            };
+            let seed = step(old_dpr, vec![Event::PointerMoved(p), wheel_event(15.)], 15.);
+            assert_eq!(seed.wheel, Some(([300, 250], -12.)));
+            assert_eq!(step(old_dpr, vec![], 10.).wheel, Some(([300, 250], -8.)));
+
+            // A native DPR change need not move the logical rectangle, clip
+            // or pointer. This old smoothing sample cannot own the new down.
+            let first = step(new_dpr, projected_touch_start(1, 7, p), 5.);
+            assert_eq!(first.wheel, None, "DPR {old_dpr}->{new_dpr}");
+            assert_eq!(first.events, [("down", [300, 250])]);
+            assert_eq!(first.tap, Some(false));
+
+            // An unprojected second finger cannot claim that press. The first
+            // moving to the exclusive clip edge cancels it, even if its
+            // projected release cursor is still over the original button.
+            let retired = step(new_dpr, vec![
+                touch(1, 8, TouchPhase::Start, p),
+                touch(1, 8, TouchPhase::End, p),
+                touch(1, 7, TouchPhase::Move, edge),
+                Event::PointerMoved(edge),
+            ], 3.);
+            assert_eq!(retired.events, [("cancel", [300, 250])]);
+            assert_eq!(retired.tap, Some(false));
+            assert!(step(new_dpr, projected_touch_end(1, 7, edge, p), 2.).events.is_empty());
+
+            let next = step(new_dpr, projected_touch_start(1, 9, p), 1.);
+            assert_eq!(next.events, [("down", [300, 250])]);
+            assert!(next.wheel.is_none());
+            let next = step(new_dpr, projected_touch_end(1, 9, p, p), 0.5);
+            assert_eq!(next.events, [("up", [300, 250])]);
+            assert_eq!(next.tap, Some(true));
+
+            let live = step(new_dpr, vec![Event::PointerMoved(p), wheel_event(15.)], 15.);
+            assert_eq!(live.wheel, Some(([300, 250], -12.)));
+        }
     }
 
     #[test]
