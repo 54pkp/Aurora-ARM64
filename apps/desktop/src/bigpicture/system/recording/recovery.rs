@@ -648,6 +648,152 @@ mod tests {
         assert!(root.join(".old-assets-fixture/recovery-1-7.json").exists());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m42b_cold_recovery_keeps_mixed_progress_and_reclassifies_late_receipt() {
+        use super::super::{RecordingAssetContainer, RecordingAssetReceipt};
+        use std::cell::Cell;
+        use std::ffi::OsString;
+        use std::fs::{self, File, FileTimes, OpenOptions};
+        use std::io::{self, Write};
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::path::Path;
+        use std::time::Duration;
+
+        fn private_file(path: &Path) -> File {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        let assets = root.join(".assets-v1");
+        let fixture_time = SystemTime::UNIX_EPOCH + Duration::from_secs(123_456);
+        let scope = note().scope;
+        let owner = scope.account;
+        let journal = |job: u64| assets.join(format!("recovery-{owner}-{job}.json"));
+        let staged = |job: u64, duration_ms, destination: &Path| {
+            let work = root.join(format!(".replay-{job}"));
+            fs::create_dir(&work).unwrap();
+            fs::set_permissions(&work, fs::Permissions::from_mode(0o700)).unwrap();
+            let stage = work.join("tail.mp4");
+            let file = private_file(&stage);
+            file.set_len(88).unwrap();
+            file.set_times(FileTimes::new().set_modified(fixture_time))
+                .unwrap();
+            let stamp = TrimSourceStamp::read(&stage).unwrap();
+            persist_note(root, &stage, stamp, destination, &scope, job, duration_ms).unwrap();
+            let path = journal(job);
+            let mut cold: Note = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            cold.writer = note().writer;
+            fs::write(&path, serde_json::to_vec(&cold).unwrap()).unwrap();
+            (stage, stamp)
+        };
+
+        let completed = root.join("aurora_replay_17_10_11.mp4");
+        let (completed_stage, _) = staged(11, 1_100, &completed);
+        fs::hard_link(&completed_stage, &completed).unwrap();
+        private_file(&journal(13))
+            .write_all(br#"{"version":1,"writer":"#)
+            .unwrap();
+        let review_target = root.join("aurora_replay_17_10_17.mp4");
+        let (review_stage, _) = staged(17, 1_700, &review_target);
+        let shared_name = root.join("aurora_replay_17_10_19.mp4");
+        let (old_stage, old_stamp) = staged(19, 1_900, &shared_name);
+        let (new_stage, new_stamp) = staged(23, 2_300, &shared_name);
+        fs::hard_link(&new_stage, &shared_name).unwrap();
+        let shared_stamp = TrimSourceStamp::read(&shared_name).unwrap();
+        assert_eq!((shared_stamp.len, shared_stamp.modified), (old_stamp.len, old_stamp.modified));
+        assert!(!shared_stamp.same_file(old_stamp));
+        assert!(shared_stamp.same_file(new_stamp));
+
+        // Freeze the prior directory mtime well away from now so publishing
+        // the late receipt invalidates the cursor even on coarse clocks.
+        File::open(&assets)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(fixture_time))
+            .unwrap();
+
+        // Only iteration order is injected. All reads retain the production
+        // directory witness, file metadata, JSON parsing and receipt checks.
+        let open = || {
+            Some(
+                local::ColdScan::open_with(root, owner, &|| true, |_| {
+                    Ok(Box::new([11_u64, 13, 17, 19, 23].into_iter().map(move |job| {
+                        Ok(OsString::from(format!("recovery-{owner}-{job}.json")))
+                    })))
+                })
+                .unwrap()
+                .unwrap(),
+            )
+        };
+        let witness = |scan: RecordingRecoveryPreview| {
+            (
+                scan.review,
+                scan.unavailable,
+                scan.incomplete,
+                scan.details.map(|d| d.map(|r| (r.job, r.duration_ms, r.bytes))),
+            )
+        };
+        let mut cursor = open();
+        let budget = Cell::new(0);
+        let partial = preview_step(root, owner, &mut cursor, || true, || {
+            let used = budget.get();
+            budget.set(used + 1);
+            used < 2
+        })
+        .unwrap();
+        assert_eq!(
+            witness(partial),
+            (1, 1, true, [Some((11, 1_100, 88)), None, None, None])
+        );
+        let resumed = preview_step(root, owner, &mut cursor, || true, || true).unwrap();
+        assert_eq!(
+            witness(resumed),
+            (3, 2, false, [Some((23, 2_300, 88)), Some((17, 1_700, 88)), Some((11, 1_100, 88)), None])
+        );
+
+        let completed_stamp = TrimSourceStamp::read(&completed).unwrap();
+        let receipt = RecordingAssetReceipt {
+            scope,
+            job_id: 11,
+            path: completed.clone(),
+            duration_ms: 1_100,
+            container: RecordingAssetContainer::Mp4,
+            // The cold reader verifies receipt shape and metadata only.
+            sha256: "0".repeat(64),
+            stamp: completed_stamp,
+        };
+        let receipt_path = assets.join(format!("{owner}-11.json"));
+        serde_json::to_writer(private_file(&receipt_path), &receipt).unwrap();
+
+        // Do not publish old accumulated reviews after an index finishes.
+        assert_eq!(
+            preview_step(root, owner, &mut cursor, || true, || true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(cursor.is_none());
+        let refreshed = preview_step(root, owner, &mut open(), || true, || true).unwrap();
+        assert_eq!(
+            witness(refreshed),
+            (2, 2, false, [Some((23, 2_300, 88)), Some((17, 1_700, 88)), None, None])
+        );
+
+        assert_eq!(TrimSourceStamp::read(&completed).unwrap(), completed_stamp);
+        assert_eq!(TrimSourceStamp::read(&shared_name).unwrap(), shared_stamp);
+        assert!(completed_stage.exists() && review_stage.exists() && old_stage.exists() && new_stage.exists());
+        assert!(!review_target.exists());
+        assert!([11, 13, 17, 19, 23].into_iter().all(|job| journal(job).exists()));
+        assert!(receipt_path.exists());
+    }
+
     #[test]
     fn m28o_recovery_note_and_classify_never_overwrite_existing_media_or_cross_wire_stages() {
         use Candidate::Unavailable;
