@@ -357,7 +357,9 @@ mod delivery {
                 sample_clock.retire();
                 let _ = take_or_clear(false);
                 grant.route_evidence.retire();
-                return Err(grant.error());
+                // finish_ordinary_stop already holds the Current source lock.
+                // Looking up an observed source reason here would relock it.
+                return Err(grant.authority_error());
             }
             if !evidence::fresh(grant.route_evidence.load(), now) {
                 sample_clock.retire();
@@ -1201,6 +1203,10 @@ impl Admission {
         if let Some(reason) = self.source_fence.observed_reason() {
             return denied(reason);
         }
+        self.authority_error()
+    }
+
+    fn authority_error(&self) -> io::Error {
         denied(
             self.fault
                 .lock()
@@ -4444,10 +4450,16 @@ mod tests {
     fn m30q_buffered_audio(scope: Arc<AtomicBool>)
         -> (RecordingAudioReceipt, Arc<ManualPcmFence>, SampleClock, PcmChunks)
     {
+        buffered_audio_with_scope(Arc::new(move || scope.load(Ordering::Acquire)))
+    }
+
+    fn buffered_audio_with_scope(scope: Arc<dyn Fn() -> bool + Send + Sync>)
+        -> (RecordingAudioReceipt, Arc<ManualPcmFence>, SampleClock, PcmChunks)
+    {
         let gate = Arc::new(ManualPcmFence::default());
         let receipt = RecordingAudioReceipt::confirm_with_manual_fence(
             &Scope(1, 7, 8, "synthetic-output"), 2, owner(), true,
-            Arc::new(move || scope.load(Ordering::Acquire)), Some(gate.clone()),
+            scope, Some(gate.clone()),
         ).unwrap();
         let grant = &receipt.0;
         let sample = evidence::sample_route(|| Ok(M30Q_ORIGIN), || Ok(()), || Ok(())).unwrap();
@@ -4461,6 +4473,55 @@ mod tests {
         })).unwrap();
         assert!(matches!(read, PcmRead::Partial));
         (receipt, gate, clock, chunks)
+    }
+
+    #[test]
+    fn w53_m42l_stop_tail_revocation_at_commit_releases_source_and_discards_pcm() {
+        use std::sync::{OnceLock, Weak, mpsc};
+        use std::time::Duration;
+
+        let (discarded, at_discard) = mpsc::channel();
+        let (finished, completion) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let binding = Arc::new(OnceLock::<Weak<Admission>>::new());
+            let original = binding.clone();
+            let allowed = Arc::new(AtomicBool::new(true));
+            let scope = allowed.clone();
+            let (receipt, gate, mut clock, mut chunks) = buffered_audio_with_scope(Arc::new(move || {
+                // Arm only after the synthetic prefix has been read. Withdraw
+                // exactly at the mutex-protected claim, not during verify_with.
+                if let Some(grant) = original.get().and_then(Weak::upgrade)
+                    && matches!(grant.source_fence.state.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+                {
+                    scope.store(false, Ordering::Release);
+                }
+                scope.load(Ordering::Acquire)
+            }));
+            let grant = &receipt.0;
+            assert!(binding.set(Arc::downgrade(grant)).is_ok());
+            let now = Instant::now();
+            assert!(gate.begin_tail(now, now + Duration::from_secs(2)));
+            let mut first_discard = Some(discarded);
+            let result = delivery::finish_stop_tail(
+                grant, 0, &mut clock, || Ok(()), || Ok(M30Q_ORIGIN + 2_000_000),
+                |admit| {
+                    assert!(!admit, "revoked PCM reached the save path");
+                    chunks.clear();
+                    if let Some(signal) = first_discard.take() { signal.send(()).unwrap(); }
+                    Ok(None)
+                },
+            );
+            assert!(!allowed.load(Ordering::Acquire), "withdrawal must reach the protected claim");
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+            assert!(clock.retired && chunks.0.is_empty() && grant.route_evidence.is_retired());
+            assert!(grant.source_fence.state.try_lock().is_ok(), "stop did not release the source");
+            receipt.revoke();
+            finished.send(()).unwrap();
+        });
+        at_discard.recv().expect("stop must discard its real buffered prefix");
+        completion.recv_timeout(Duration::from_secs(2))
+            .expect("authorization rejection deadlocked the stop/save path");
+        worker.join().unwrap();
     }
 
     #[test]
