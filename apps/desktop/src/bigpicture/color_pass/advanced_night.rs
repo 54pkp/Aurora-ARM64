@@ -214,14 +214,27 @@ fn receipt(ctx: &Context, scope: Scope) -> Option<Receipt> {
     ctx.data(|d| d.get_temp::<Receipt>(receipt_key())).filter(|r| scope.follows(r.scope))
 }
 
+// Do not project last frame's capability or grade if the current witness
+// changes while the execution receipt is being read. In particular a same-
+// wake output activation or a managed-to-protected transition is not a
+// confirmation of the old grade in the reopened window.
+fn current_night_receipt(
+    ctx: &Context, mut current: impl FnMut(&Context) -> Option<Scope>,
+) -> Option<(Scope, Option<Receipt>)> {
+    let scope = current(ctx)?;
+    let previous = receipt(ctx, scope);
+    (current(ctx) == Some(scope)).then_some((scope, previous))
+}
+
 pub(crate) fn advanced_night_available(ctx: &Context) -> bool {
-    let Some(scope) = Scope::current(ctx) else { return false };
+    let Some((scope, previous)) = current_night_receipt(ctx, Scope::current) else { return false };
     ctx.data_mut(|d| d.insert_temp(request_key(), scope));
-    receipt(ctx, scope).is_some()
+    previous.is_some()
 }
 
 pub(crate) fn advanced_night_applied(ctx: &Context, tint: NightTint, strength: f32) -> bool {
-    Scope::current(ctx).and_then(|scope| receipt(ctx, scope)).and_then(|r| r.applied)
+    current_night_receipt(ctx, Scope::current).and_then(|(_, previous)| previous)
+        .and_then(|r| r.applied)
         .is_some_and(|pass| pass.tint == tint && pass.strength == strength)
 }
 
@@ -378,6 +391,33 @@ mod tests {
         paint_root_color_pass(&ctx, &ColorPassPlan::Identity, false);
         assert!(receipt(&ctx, next).is_none());
         assert!(ctx.data(|d| d.get_temp::<Scope>(request_key())).is_none());
+    }
+
+    #[test]
+    fn m42v_night_readback_rechecks_output_before_reporting_the_grade() {
+        let ctx = Context::default();
+        let output = ColorOutputIdentity { node: 7, activation: 9 };
+        let first = Scope { frame: 20, screen: Rect::from_min_size(egui::Pos2::ZERO,
+            egui::vec2(80.0, 60.0)), ppp: 1.0, output: (4, Some(output)) };
+        let current = Scope { frame: 21, ..first };
+        let switched = Scope { output: (4, Some(ColorOutputIdentity { activation: 10, ..output })), ..current };
+        let woken = Scope { output: (5, Some(output)), ..current };
+        let old = NightPass { tint: NightTint::default(), strength: 0.5, base: [0; 4] };
+        ctx.data_mut(|d| d.insert_temp(receipt_key(), Receipt { scope: first, applied: Some(old) }));
+
+        let read = |first, last| {
+            let mut scopes = [first, last].into_iter();
+            current_night_receipt(&ctx, |_| scopes.next().unwrap())
+        };
+        assert_eq!(read(Some(current), Some(current)).unwrap().1.unwrap().applied, Some(old));
+        for changed in [Some(switched), Some(woken), None] {
+            assert!(read(Some(current), changed).is_none());
+        }
+        assert!(read(Some(switched), Some(switched)).unwrap().1.is_none());
+        let new = NightPass { strength: 0.75, ..old };
+        ctx.data_mut(|d| d.insert_temp(receipt_key(),
+            Receipt { scope: Scope { frame: first.frame, ..switched }, applied: Some(new) }));
+        assert_eq!(read(Some(switched), Some(switched)).unwrap().1.unwrap().applied, Some(new));
     }
 
     #[test]

@@ -51,16 +51,35 @@ struct ReadScope {
     demo: bool,
 }
 
-// A scoped broker read can complete just before the UI wake changes. Never
-// paint the prior wake's signaling or mapping as if it belonged to this menu.
+// Signaling and mapping are one observation. Recheck their scope before
+// projecting both: a connector, activation, or mapping can change without
+// changing the wake. A normal flip on the same output is not a scope change.
+fn same_color_labels_sample(before: LiveDisplayFeedback, after: LiveDisplayFeedback) -> bool {
+    let target = |sample: LiveDisplayFeedback| {
+        sample.output_flip.map(|flip| (flip.output_node, flip.activation))
+    };
+    let before_color = before.color_observation();
+    let after_color = after.color_observation();
+    target(before) == target(after)
+        && before_color.managed == after_color.managed
+        && before_color.hdr == after_color.hdr
+        && before_color.mapping == after_color.mapping
+}
+
 fn sampled_labels(
     scope: ReadScope,
-    sample: impl FnOnce(u64) -> Option<LiveDisplayFeedback>,
+    mut sample: impl FnMut(u64) -> Option<LiveDisplayFeedback>,
     wake_now: impl FnOnce() -> u64,
-) -> (u64, (String, String)) {
+) -> (u64, (String, String), bool) {
     let receipt = sample(scope.wake);
+    let current = sample(scope.wake);
     let wake = wake_now();
-    (wake, current_color_labels(if wake == scope.wake { receipt } else { None }))
+    let settled = wake == scope.wake && match (receipt, current) {
+        (Some(before), Some(after)) => same_color_labels_sample(before, after),
+        (None, None) => true,
+        _ => false,
+    };
+    (wake, current_color_labels(if settled { current } else { None }), settled)
 }
 
 struct ScopedRead<T> {
@@ -275,7 +294,7 @@ impl Panel {
         qa_caption(rows, t!("Direct scanout and color"));
         let painted_scope = self.poll_check(frame.app.demo, crate::odin_resume::recovery::global_wake_epoch);
         if !frame.app.demo {
-            let (wake, (signaling, mapping)) = sampled_labels(painted_scope,
+            let (wake, (signaling, mapping), settled) = sampled_labels(painted_scope,
                 scoped_color_feedback_for_wake, crate::odin_resume::recovery::global_wake_epoch);
             rows.note(&signaling);
             rows.note(&mapping);
@@ -283,6 +302,9 @@ impl Panel {
                 self.prepare_view(frame.app.demo, wake);
                 rows.ui.ctx().request_repaint();
                 return;
+            }
+            if !settled {
+                rows.ui.ctx().request_repaint();
             }
         }
         if self.pending.is_some() {
@@ -441,12 +463,48 @@ mod tests {
         assert!(panel.summary().is_none() && panel.report().is_none());
         assert_eq!(sampled_labels(reopened, |_| Some(new), || 7).1,
             current_color_labels(Some(new)));
-        let (wake, labels) = sampled_labels(reopened, |_| Some(new), || 8);
+        let (wake, labels, settled) = sampled_labels(reopened, |_| Some(new), || 8);
         assert_eq!(wake, 8);
+        assert!(!settled);
         assert_eq!(labels, current_color_labels(None));
         let fresh = panel.prepare_view(false, 8);
         assert_eq!(sampled_labels(fresh, |_| Some(new), || 8).1,
             current_color_labels(Some(new)));
+    }
+
+    #[test]
+    fn m42v_qam_same_wake_reopen_retires_old_color_labels_but_not_new_flips() {
+        use crate::odin_sway::feedback::{DrmOutputFlip, DsiAppliedMode};
+        let old_flip = DrmOutputFlip { output_node: 1, activation: 7, commit_seq: 22,
+            present_ns: 100, asynchronous: false };
+        let old = LiveDisplayFeedback { managed: true, hdr: Some(false),
+            output_flip: Some(old_flip), ..Default::default() };
+        let replaced = LiveDisplayFeedback {
+            output_flip: Some(DrmOutputFlip { output_node: 2, ..old_flip }), ..old
+        };
+        let hdr = LiveDisplayFeedback { dsi_applied: Some(DsiAppliedMode::Auto), ..replaced };
+        let unconfirmed = LiveDisplayFeedback { managed: true, ..Default::default() };
+        let advanced_flip = LiveDisplayFeedback {
+            output_flip: Some(DrmOutputFlip { commit_seq: 23, present_ns: 110, ..old_flip }), ..old
+        };
+        let mut panel = Panel::default();
+        panel.prepare_view(false, 9);
+        panel.invalidate_at(9);
+        let reopened = panel.prepare_view(false, 9);
+        let paint = |before, after| {
+            let mut reads = [before, after].into_iter();
+            sampled_labels(reopened, |wake| {
+                assert_eq!(wake, 9);
+                reads.next().unwrap()
+            }, || 9)
+        };
+
+        for (before, after) in [(old, replaced), (replaced, hdr), (hdr, unconfirmed)] {
+            assert_eq!(paint(Some(before), Some(after)), (9, current_color_labels(None), false));
+        }
+        assert_eq!(paint(Some(hdr), None), (9, current_color_labels(None), false));
+        assert_eq!(paint(Some(old), Some(advanced_flip)), (9, current_color_labels(Some(old)), true));
+        assert_eq!(paint(Some(hdr), Some(hdr)), (9, current_color_labels(Some(hdr)), true));
     }
 
     #[test]
