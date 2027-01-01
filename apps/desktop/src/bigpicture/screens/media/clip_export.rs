@@ -2234,6 +2234,53 @@ mod tests {
     }
 
     #[test]
+    fn w53_m44b_clip_back_and_reopen_keeps_late_failure_with_original_stamp() {
+        for sent in [Some(Outcome::TargetExists), Some(Outcome::NoSpace), None] {
+            let source = recording_key();
+            let permit = Permit::new();
+            permit.pulse();
+            assert!(permit.claim_at(permit.pulse.load(Ordering::Acquire)));
+            let (tx, rx) = oneshot::channel();
+            let mut stage = Stage::Copying { outcome: rx, allow_link: None };
+
+            // B after claim is not a cancellation. Leaving the view can
+            // transfer only the original receiver, not publication authority.
+            assert_eq!(stage.back_exit(&permit), None);
+            let now = Instant::now();
+            let mut receipt = ClaimedReturn::detach(&source, 11, &permit, &mut stage, false, now)
+                .expect("claimed original still owns its unread result");
+            assert!(matches!(stage, Stage::Finished(Outcome::Cancelled)));
+            assert!(ClaimedReturn::detach(&source, 11, &permit, &mut stage, true, now).is_none());
+            assert!(!permit.claim());
+            assert!(!permit.cancel());
+
+            let mut returned = source.clone();
+            returned.scope.visit += 2;
+            let mut replacement = returned.clone();
+            replacement.stamp.1 += 1;
+            assert_eq!(replacement.path, returned.path);
+            assert_eq!(receipt.status(&returned, 20, now, || true), Some((11, None)));
+            receipt.notice(11, 20); // painting progress must not acknowledge the terminal
+            assert!(receipt.carry(now));
+
+            if let Some(outcome) = sent { tx.send(outcome).unwrap(); } else { drop(tx); }
+            assert_eq!(receipt.status(&replacement, 21, now,
+                || panic!("same path with a different stamp must not read the old job")), None);
+            assert_eq!(receipt.status(&returned, 22, now, || false), None);
+            assert!(matches!(&receipt.outcome, ReturnedOutcome::Waiting(_)),
+                "a buffered terminal remains unread until the original stamp is live again");
+
+            let expected = sent.unwrap_or(Outcome::Unconfirmed);
+            assert_eq!(receipt.status(&returned, 23, now, || true), Some((11, Some(expected))));
+            receipt.notice(12, 23);
+            assert!(receipt.carry(now));
+            receipt.notice(11, 23);
+            assert!(!receipt.carry(now));
+            assert_eq!(receipt.status(&returned, 24, now, || panic!("already shown")), None);
+        }
+    }
+
+    #[test]
     fn w53_m32h_clip_terminal_text_requires_contiguous_visible_coverage() {
         let mut seen = None;
         let id = Id::new("terminal");
