@@ -1089,6 +1089,94 @@ fn w53_dlc_filter_and_thread_reply_keep_pinyin_candidate_atomic_at_limit() {
 
 #[cfg(test)]
 #[test]
+fn w53_m41j_reply_cleared_preedit_cannot_rearm_home_or_detail_after_back() {
+    use crate::bigpicture::{input, steam_skin_switch::ActiveSkin};
+    use crate::test_textures::FrameTextures;
+    use egui::{Event, ImeEvent, Key, Modifiers, RawInput, ViewportId};
+
+    let original = "A\u{754c}e\u{301}B";
+    let selection = osk::ActivityCursor::capture(original, 1, Some(4), false);
+    let accepted = "A\u{65b0}B";
+    let preedit = |s: &str| Event::Ime(ImeEvent::Preedit {text: s.into(), active_range_chars: None});
+    let terminal = |s: &str| vec![Event::Ime(ImeEvent::Commit(s.into())), Event::Text(s.into())];
+
+    for (detail, scale) in [(false, 1.0_f32), (true, 1.5)] {
+        for escape in [false, true] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut textures = FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.sync_skin_with_ctx(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 800.0));
+            let scope = Id::unique(("m41j-reply", detail, escape));
+            let opener = scope.with(("thread-action-card", "reply"));
+            bp.focus.current = Some(opener);
+            let mut reply = Actions::default();
+            reply.draft = original.into();
+            reply.cursor = Some(selection);
+
+            for step in 0..=8 {
+                let now = 1.0 + f64::from(step);
+                let mut events = match step {
+                    2 => vec![preedit("old")],
+                    3 => terminal("cancelled"),
+                    4 => vec![preedit("late"), preedit("")],
+                    5 => terminal("stale"),
+                    6 => vec![preedit("fresh")],
+                    7 => terminal("\u{65b0}"),
+                    _ => vec![],
+                };
+                if step == 3 && escape {
+                    events.push(Event::Key {key: Key::Escape, physical_key: Some(Key::Escape),
+                        pressed: true, repeat: false, modifiers: Modifiers::NONE});
+                }
+                let mut raw = RawInput {screen_rect: Some(bounds), time: Some(now), focused: true,
+                    events, ..Default::default()};
+                let viewport = raw.viewports.entry(ViewportId::ROOT).or_default();
+                viewport.native_pixels_per_point = Some(scale);
+                viewport.focused = Some(true);
+                let mut dock = None;
+                let mut mapped_back = false;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    if step == 0 { reply.open_editor(&ctx, scope); }
+                    let mut presses: Vec<_> = input::keyboard(&ctx, true).into_iter().map(|p| (p, true)).collect();
+                    mapped_back = presses.iter().any(|(p, _)| *p == Press::B);
+                    if step == 3 && !escape { presses.push((Press::B, false)); }
+                    // A mixed terminal/trigger batch never advances the review.
+                    if matches!(step, 3 | 7 | 8) { presses.push((Press::Rt, false)); }
+                    reply.route_editor(&ctx, &mut presses);
+                    reply.draw_reply_frame(&mut bp, ui, bounds, scale, &ui::Theme::default(), now, scope, detail);
+                    dock = osk::painted_keyboard_rect(&ctx);
+                });
+                textures.finish(&mut out);
+
+                let case = format!("detail={detail} escape={escape} step={step}");
+                assert_eq!(mapped_back, step == 3 && escape, "actual Escape-to-Back route: {case}");
+                assert_eq!(reply.draft, if step < 7 { original } else { accepted }, "{case}");
+                assert!(reply.offer.is_none() && reply.pending.is_none() && !reply.sending, "{case}");
+                if (1..=7).contains(&step) {
+                    let dock = dock.expect("current keyboard draw receipt");
+                    let ime = out.platform_output.ime.expect("current visible reply field");
+                    assert!(dock.is_positive() && ime.rect.is_positive() && !dock.intersect(ime.rect).is_positive(), "{case}");
+                    assert!(!ime.should_interrupt_composition, "{case}");
+                    let ed = reply.editor.as_ref().expect("only retire the composition, not the editor");
+                    let expected = if step < 7 { selection } else { osk::ActivityCursor::capture(accepted, 2, None, false) };
+                    assert_eq!(ed.keyboard.activity_cursor(ed.target, &reply.draft), Some(expected), "{case}");
+                    assert_eq!(bp.focus.current, Some(opener), "{case}");
+                } else if step == 8 {
+                    assert!(reply.editor.is_none() && out.platform_output.ime.is_none(), "{case}");
+                    assert_eq!(bp.focus.current, Some(scope.with(("thread-action-card", "prepare"))), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w53_thread_reply_never_edits_until_actual_field_visible() {
     use crate::bigpicture::{osk_prefs::{OskPositionMode, OskPreferences}, steam_skin_switch::ActiveSkin};
     use crate::test_textures::FrameTextures;
