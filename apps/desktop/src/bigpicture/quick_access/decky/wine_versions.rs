@@ -234,6 +234,25 @@ fn witnessed_version<T: PartialEq>(
         && available.iter().any(|known| known == version)
 }
 
+// Focus only: an unconfirmed write may already have changed the saved value,
+// and list order/membership is not carrier identity. Match the still-visible
+// row and compare every other field (including private registration, app and
+// session evidence). The exact snapshot is still required for every save.
+fn same_version_for_focus(
+    previous: &WineVersionSnapshot,
+    refreshed: &WineVersionSnapshot,
+    version: &str,
+    custom_wrapper: Option<bool>,
+) -> bool {
+    if !previous.available.iter().any(|row| row == version) {
+        return false;
+    }
+    let mut identity = previous.clone();
+    identity.current.clone_from(&refreshed.current);
+    identity.available.clone_from(&refreshed.available);
+    witnessed_version(&identity, refreshed, version, &refreshed.available, custom_wrapper)
+}
+
 fn verified_arm64_carrier(host: Option<&str>, available: &[String]) -> bool {
     // The backend only fills available from an inspected ARM64 payload with
     // a registered, explicit host. A display name alone proves neither fact.
@@ -440,9 +459,7 @@ impl Picker {
             }
             ReadFocus::Version { witness, version }
                 if verified_arm64_carrier(snap.host.as_deref(), &snap.available)
-                    && witnessed_version(
-                        witness, snap, version, &snap.available, self.custom_wrapper,
-                    ) =>
+                    && same_version_for_focus(witness, snap, version, self.custom_wrapper) =>
             {
                 let host = snap.host.as_deref().filter(|h| nonblank(h));
                 self.row_id("wine-version-select").with((app, host, version.as_str()))
@@ -1042,7 +1059,61 @@ mod tests {
             assert_eq!(picker.take_read_focus(app), Some(picker.row_id("wine-version-refresh")));
             assert!(picker.take_read_focus(app).is_none());
         }
-        assert_m42n_relabel_and_shortcut_refresh(wine_version_snapshot(app).unwrap(), app);
+        let shown = wine_version_snapshot(app).unwrap();
+        assert_m42n_relabel_and_shortcut_refresh(shown.clone(), app);
+        assert_m43r_readback_focus_uses_unchanged_carrier_not_old_list_or_pin(shown, app);
+    }
+
+    fn assert_m43r_readback_focus_uses_unchanged_carrier_not_old_list_or_pin(
+        mut before: WineVersionSnapshot, app: u32,
+    ) {
+        let version = "11.1-arm64-release-candidate-12345678901234567890.1";
+        let adjacent = "11.1-arm64-release-candidate-12345678901234567890.2";
+        before.host = Some("fixture-arm64-carrier".to_owned());
+        before.available = vec![version.into(), adjacent.into()];
+        before.current = Some(adjacent.into());
+
+        let mut reordered = before.clone();
+        reordered.available.reverse();
+        reordered.current = Some(version.into());
+        let mut removed = reordered.clone();
+        removed.available.retain(|row| row != version);
+        let mut replacement = reordered.clone();
+        replacement.host = Some("another-fixture-arm64-carrier".to_owned());
+
+        let prefs = 123;
+        let now = Instant::now();
+        for (fresh, should_restore) in [(reordered, true), (removed, false), (replacement, false)] {
+            let mut picker = Picker { open: true, custom_wrapper: Some(false), ..Default::default() };
+            picker.publish_read(before.clone(), now, prefs);
+            let old = picker.row_id("wine-version-select").with((app, before.host.as_deref(), version));
+            let (late_tx, late_rx) = mpsc::channel();
+            picker.pending = Some(PendingRead {
+                rx: late_rx, started: now, preferences: prefs, recheck: true,
+            });
+            let (fresh_tx, fresh_rx) = mpsc::channel();
+            picker.refresh_with(
+                Some(ReadFocus::Version { witness: before.clone(), version: version.into() }),
+                || PendingRead::foreground(fresh_rx, now, prefs),
+            );
+            assert!(late_tx.send(Ok(ReadReceipt { snapshot: before.clone(), checked_at: now })).is_err());
+            assert!(picker.take_read_focus(app).is_none());
+            assert_eq!(picker.poll_read(now, prefs), Some(READ_TIMEOUT));
+
+            fresh_tx.send(Ok(ReadReceipt { snapshot: fresh.clone(), checked_at: now })).unwrap();
+            assert_eq!(picker.poll_read(now, prefs), None);
+            assert_eq!(picker.snapshot.as_ref(), Some(&fresh));
+            let new = picker.row_id("wine-version-select").with((app, fresh.host.as_deref(), version));
+            let neighbor = picker.row_id("wine-version-select").with((app, fresh.host.as_deref(), adjacent));
+            assert_ne!(old, new);
+            assert_ne!(neighbor, new);
+            assert_eq!(picker.take_read_focus(app), Some(if should_restore {
+                new
+            } else {
+                picker.row_id("wine-version-refresh")
+            }));
+            assert!(picker.take_read_focus(app).is_none());
+        }
     }
 
     // Exercise the live picker lifecycle with fixture read receipts; archive
