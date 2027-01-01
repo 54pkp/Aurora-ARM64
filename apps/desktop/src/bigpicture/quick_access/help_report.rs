@@ -226,18 +226,48 @@ fn take_report_text(events: &mut Vec<Event>, edit: bool, cancel: bool) -> Vec<Ev
             event if cancel && osk::draft_escape_edge(event) => {
                 captured.push(event.clone());
             }
-            Event::Ime(ImeEvent::Commit(text)) => {
-                if edit { captured.push(Event::Text(text.clone())); }
-            }
-            Event::Key { .. } | Event::Text(_) | Event::Paste(_) => {
+            Event::Key { .. } | Event::Text(_) | Event::Paste(_) | Event::Ime(_) => {
                 if edit { captured.push(event.clone()); }
             }
-            Event::Ime(_) | Event::Copy | Event::Cut => {}
+            Event::Copy | Event::Cut => {}
             _ => return true,
         }
         false
     });
     captured
+}
+
+// Native IME and the in-app candidate strip are independent. Preserve ordinary
+// text and normalize only committed native text, but keep candidate authority
+// for the entire frame, including a terminal event followed by Enter or RT.
+#[allow(deprecated)]
+fn normalize_report_ime(events: &mut Vec<Event>, composing: &mut bool) -> bool {
+    let mut owns_done = *composing;
+    events.retain_mut(|event| {
+        match event {
+            Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                owns_done = true;
+                *composing = !text.is_empty();
+            }
+            Event::Ime(ImeEvent::Commit(text)) => {
+                owns_done = true;
+                *composing = false;
+                *event = Event::Text(std::mem::take(text));
+                return true;
+            }
+            Event::Ime(ImeEvent::Disabled) => {
+                *composing = false;
+            }
+            Event::Ime(ImeEvent::DeleteSurrounding { .. }) => {
+                owns_done = true;
+                *composing = false;
+            }
+            Event::Ime(_) => {}
+            _ => return true,
+        }
+        false
+    });
+    owns_done
 }
 
 fn fresh_report_enter(event: &Event) -> bool {
@@ -271,6 +301,7 @@ struct Editor {
     input: osk::OskInput,
     events: Vec<Event>,
     event_frame: Option<u64>,
+    native_ime_composing: bool,
     // Physical paste/rollback and retiring a keyboard layer own their frame,
     // including later sizing/discarded passes.
     submit_block_frame: Option<u64>,
@@ -293,7 +324,8 @@ impl Editor {
         keyboard.sync_target(egui::Id::unique(("qam-report-editor", scope.account, scope.login, scope.drawer, scope.visit)), &text);
         Self {
             text, keyboard, input: Default::default(), events: Vec::new(),
-            event_frame: None, submit_block_frame: None, back_frame: None, back_pending: false,
+            event_frame: None, native_ime_composing: false, submit_block_frame: None,
+            back_frame: None, back_pending: false,
             opened: frame, first_paint: None, cancel: false,
         }
     }
@@ -445,7 +477,10 @@ impl Editor {
         let mut input = std::mem::take(&mut self.input);
         if !self.accepts_edit(frame) { input = Default::default(); }
         let was_composing = self.keyboard.composing();
-        let events = self.take_events(frame);
+        let mut events = self.take_events(frame);
+        if normalize_report_ime(&mut events, &mut self.native_ime_composing) {
+            self.submit_block_frame = Some(frame);
+        }
         if !events.is_empty() {
             input.rt |= self.edit_captured(ui.ctx(), events);
         }
@@ -1066,6 +1101,79 @@ use crate::test_textures::FrameTextures;
             }
             assert!(!flow.copy_requested());
         }
+    }
+
+    #[test]
+    fn w53_m43r_report_native_ime_does_not_complete_draft() {
+        let mut h = W52ReportLanguage::new();
+        h.allow_chinese(false);
+        let mut flow = Flow::default();
+        flow.observe(Some(scope()), true);
+        assert!(flow.open());
+        flow.restore_draft("Local issue: ".into());
+        h.settle(&mut flow, 1.0);
+
+        let preedit = |text: &str| Event::Ime(ImeEvent::Preedit {
+            text: text.into(), active_range_chars: None,
+        });
+        h.frame(&mut flow, 1.35, vec![preedit("shi")], false, &[]);
+        h.frame(&mut flow, 1.45, vec![key(Key::Enter, false)], false, &[Press::Rt]);
+        assert_eq!(flow.editor.as_ref().expect("candidate owns Done").text, "Local issue: ");
+        assert_eq!(flow.draft(), "Local issue: ");
+
+        let committed = "\u{8bd5}";
+        h.frame(&mut flow, 1.55, vec![release(Key::Enter), preedit(""),
+            Event::Ime(ImeEvent::Commit(committed.into())), key(Key::Enter, false)], false, &[Press::Rt]);
+        assert_eq!(flow.editor.as_ref().expect("commit frame is not Done").text, format!("Local issue: {committed}"));
+        assert_eq!(flow.draft(), "Local issue: ");
+        h.frame(&mut flow, 1.65, vec![key(Key::Enter, true)], false, &[]);
+        assert!(flow.editor_open(), "held candidate Enter does not become a fresh Done");
+        h.frame(&mut flow, 1.75, vec![release(Key::Enter)], false, &[]);
+        h.frame(&mut flow, 1.85, vec![key(Key::Enter, false)], false, &[]);
+        assert!(!flow.editor_open());
+        assert_eq!(flow.draft(), format!("Local issue: {committed}"));
+        assert_eq!(flow.stage, Stage::Editing);
+        assert!(!flow.confirm(20));
+        assert!(flow.review());
+        assert_eq!(flow.stage, Stage::Review);
+        flow.presented(21, true, true, false);
+        assert!(!flow.confirm(21), "a fresh, separately armed review action is still required");
+        assert!(!flow.copy_requested());
+    }
+
+    #[test]
+    fn w53_m43r_report_cover_retires_editor_without_discarding_committed_draft() {
+        let mut h = W52ReportLanguage::new();
+        h.allow_chinese(false);
+        let mut flow = Flow::default();
+        let scope = scope();
+        flow.observe(Some(scope), true);
+        assert!(flow.open());
+        flow.restore_draft("Reviewed local draft".into());
+        h.settle(&mut flow, 2.0);
+        h.frame(&mut flow, 2.35, vec![Event::Ime(ImeEvent::Preedit {
+            text: "ni".into(), active_range_chars: None,
+        })], false, &[]);
+
+        flow.observe(Some(scope), false);
+        assert!(!flow.editor_open());
+        assert!(flow.owns_input(), "occlusion still shields the retired editor");
+        h.frame(&mut flow, 2.45, vec![Event::Ime(ImeEvent::Commit("late".into())),
+            key(Key::Enter, false)], false, &[Press::B, Press::B, Press::Rt]);
+        assert_eq!(flow.stage, Stage::Home);
+        assert_eq!(flow.draft(), "Reviewed local draft");
+
+        flow.observe(Some(scope), true);
+        assert!(flow.open());
+        h.settle(&mut flow, 2.55);
+        let editor = flow.editor.as_ref().unwrap();
+        assert_eq!(editor.text, "Reviewed local draft");
+        assert!(!editor.native_ime_composing, "the new editor does not inherit candidate state");
+        h.frame(&mut flow, 2.90, vec![release(Key::Enter)], false, &[Press::B, Press::B, Press::Rt]);
+        assert!(!flow.editor_open());
+        assert_eq!(flow.stage, Stage::Editing, "repeated Back stays within the retiring editor frame");
+        assert_eq!(flow.draft(), "Reviewed local draft");
+        assert!(!flow.copy_requested());
     }
 
     #[test]
