@@ -683,7 +683,7 @@ pub(crate) struct LibraryModel {
     pub steamos_filter: SteamOsFilter,
     pub controller_full_only: bool,
     pub install_scope: InstallScope,
-    pub selected_tag: Option<String>,
+    pub selected_tags: GenreTags,
     pub gap16_facets: super::super::screens::library_search::Gap16Facets,
     pub gap16_languages: Vec<String>,
     pub available_tags: Vec<String>,
@@ -1135,6 +1135,8 @@ fn record_nested_collection_action(
     }
 }
 
+use crate::bigpicture::screens::library_search::GenreTags;
+
 /// Small, account-visit-scoped filter draft, deliberately excluding game
 /// vectors, artwork, search, sort and all unrelated host view preferences.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1144,7 +1146,7 @@ pub(crate) struct FilterDraft {
     pub steamos_filter: SteamOsFilter,
     pub controller_full_only: bool,
     pub install_scope: InstallScope,
-    pub selected_tag: Option<String>,
+    pub selected_tags: GenreTags,
     pub gap16_facets: super::super::screens::library_search::Gap16Facets,
 }
 
@@ -1154,7 +1156,7 @@ impl FilterDraft {
             ready_only: model.ready_only,
             deck_filter: model.deck_filter, steamos_filter: model.steamos_filter,
             controller_full_only: model.controller_full_only, install_scope: model.install_scope,
-            selected_tag: model.selected_tag.clone(), gap16_facets: model.gap16_facets.clone(),
+            selected_tags: model.selected_tags.clone(), gap16_facets: model.gap16_facets.clone(),
         };
         draft.normalize_categories();
         draft
@@ -1180,7 +1182,7 @@ impl FilterDraft {
             }
             LibraryAction::SetPlayed(value) => self.gap16_facets.played = value,
             LibraryAction::SetFacetLanguage(value) => self.gap16_facets.language = value,
-            LibraryAction::ToggleTag(value) => self.selected_tag = value,
+            LibraryAction::ToggleTag(value) => self.selected_tags.toggle(value),
             LibraryAction::ClearFilters => *self = Self::default(),
             _ => {}
         }
@@ -1307,7 +1309,7 @@ struct FilterValues {
     categories: std::collections::BTreeSet<u32>,
     played: Option<bool>,
     language: Option<String>,
-    tag: Option<String>,
+    tags: GenreTags,
     ready: Option<bool>,
 }
 
@@ -1321,7 +1323,7 @@ impl FilterValues {
             categories: model.gap16_facets.categories.iter().copied().collect(),
             played: model.gap16_facets.played,
             language: model.gap16_facets.language.clone(),
-            tag: model.selected_tag.clone(),
+            tags: model.selected_tags.clone(),
             ready: live.map(|_| model.ready_only),
         }
     }
@@ -1335,7 +1337,7 @@ impl FilterValues {
             categories: Default::default(),
             played: None,
             language: None,
-            tag: None,
+            tags: Default::default(),
             ready: ready.map(|_| false),
         }
     }
@@ -1355,7 +1357,7 @@ impl FilterValues {
             }
             LibraryAction::SetPlayed(value) => self.played = value,
             LibraryAction::SetFacetLanguage(value) => self.language = value,
-            LibraryAction::ToggleTag(value) => self.tag = value,
+            LibraryAction::ToggleTag(value) => self.tags.toggle(value),
             LibraryAction::ToggleReady => {
                 let Some(ready) = self.ready.as_mut() else { return false; };
                 *ready = !*ready;
@@ -1389,8 +1391,13 @@ impl FilterValues {
         if self.language != previous.language {
             out.push(LibraryAction::SetFacetLanguage(self.language.clone()));
         }
-        if self.tag != previous.tag {
-            out.push(LibraryAction::ToggleTag(self.tag.clone()));
+        if self.tags.is_empty() && !previous.tags.is_empty() {
+            out.push(LibraryAction::ToggleTag(None));
+        } else {
+            for tag in previous.tags.iter().filter(|t| !self.tags.contains(t))
+                .chain(self.tags.iter().filter(|t| !previous.tags.contains(t))) {
+                out.push(LibraryAction::ToggleTag(Some(tag.to_owned())));
+            }
         }
         out
     }
@@ -1583,7 +1590,7 @@ impl LibraryFilterDrawerState {
             let exact = FilterDraft {
                 ready_only: selected.ready.unwrap_or(false), deck_filter: selected.deck,
                 steamos_filter: selected.steamos, controller_full_only: selected.controller_full,
-                install_scope: selected.install, selected_tag: selected.tag.clone(), gap16_facets: facets,
+                install_scope: selected.install, selected_tags: selected.tags.clone(), gap16_facets: facets,
             };
             self.batch_filter_draft = None;
             self.filter_batch.clear();
@@ -2130,8 +2137,8 @@ fn drawer_sort_id(mode: LibrarySortMode) -> Id {
 }
 
 fn drawer_tag_id(tag: &str) -> Id {
-    // Same identity rule as selected_tag: a catalog refresh may change its casing.
-    Id::unique(("bp-steam-lib-drawer-tag", tag.to_ascii_lowercase()))
+    // Same identity rule as selected_tags: a catalog refresh may change its casing.
+    Id::unique(("bp-steam-lib-drawer-tag", GenreTags::key(tag)))
 }
 
 /// An active facet must remain individually removable even when inventory
@@ -10423,7 +10430,7 @@ mod tests {
                 "login" => state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 5 }),
                 "visit" => full.filter_scope.as_mut().unwrap().visit += 1,
                 "tab" => full.active_tab = LibraryTab::AllGames,
-                "filter" => full.selected_tag = Some("other committed selection".into()),
+                "filter" => full.selected_tags = "other committed selection".into(),
                 "search" => { full.search_open = true; full.search_query = "synthetic".into(); },
                 "covered" => {
                     cold_library_frame(&ctx, &mut bp, view, 1.0, &empty, &state,
@@ -13495,7 +13502,7 @@ mod tests {
             steamos_filter: SteamOsFilter::All,
             controller_full_only: false,
             install_scope: InstallScope::All,
-            selected_tag: None,
+            selected_tags: Default::default(),
             gap16_facets: Default::default(), gap16_languages: vec![],
             available_tags: vec!["Action".into(), "RPG".into(), "Indie".into()],
             drilled_collection: None,
@@ -14084,7 +14091,7 @@ mod tests {
                 model.can_manage_local_collections = false;
                 model.active_filter_count = if tab == LibraryTab::NonSteam { 1 } else { 2 };
                 model.ready_only = true;
-                model.selected_tag = Some("Synthetic A".into());
+                model.selected_tags = "Synthetic A".into();
                 model.shortcut_view = ShortcutView { scope: ShortcutScope::Added, sort: ShortcutSort::Recent };
                 if tab == LibraryTab::Collections {
                     model.drilled_collection = Some((CollectionKey::AccountStatic {
@@ -14124,7 +14131,7 @@ mod tests {
                     model.shortcut_view.scope = ShortcutScope::Importable;
                     model.shortcut_revision += 1;
                 } else {
-                    model.selected_tag = Some("Synthetic B".into());
+                    model.selected_tags = "Synthetic B".into();
                 }
                 assert_eq!(frame(&mut bp, &model, view.top(), false, vec![button(false)]), None);
                 assert_eq!(frame(&mut bp, &model, view.top(), false, vec![button(true)]), None);
@@ -18708,7 +18715,7 @@ mod tests {
         assert!(drawer.draft_for(&model).is_some());
         drawer.stage_filter(LibraryAction::ToggleTag(Some("RPG".into())));
         model.available_tags.clear();
-        assert_eq!(drawer.draft_for(&model).unwrap().selected_tag.as_deref(), Some("RPG"));
+        assert_eq!(drawer.draft_for(&model).unwrap().selected_tags.iter().collect::<Vec<_>>(), ["RPG"]);
         model.controller_full_only = true;
         assert!(drawer.draft_for(&model).is_none());
         assert_eq!(drawer.finish_filter(true), (None, true));
@@ -21138,7 +21145,7 @@ fn m27a_library_download_ring_compat_controller_focus_zoom_and_no_black_flash() 
         steamos_filter: SteamOsFilter::All,
         controller_full_only: false,
         install_scope: InstallScope::All,
-        selected_tag: None,
+        selected_tags: Default::default(),
         gap16_facets: Default::default(),
         gap16_languages: Vec::new(),
         available_tags: Vec::new(),
@@ -21321,7 +21328,7 @@ fn m27a_library_ultra_long_title_tiny_cells_and_every_scale_keep_valid_click() {
             steamos_filter: SteamOsFilter::All,
             controller_full_only: false,
             install_scope: InstallScope::All,
-            selected_tag: None,
+            selected_tags: Default::default(),
             gap16_facets: Default::default(),
             gap16_languages: Vec::new(),
             available_tags: Vec::new(),
@@ -21623,7 +21630,7 @@ mod m29l_library_facets_tests {
             steamos_filter: SteamOsFilter::All,
             controller_full_only: false,
             install_scope: InstallScope::All,
-            selected_tag: None,
+            selected_tags: Default::default(),
             gap16_facets: Default::default(),
             gap16_languages: Vec::new(),
             available_tags: Vec::new(),

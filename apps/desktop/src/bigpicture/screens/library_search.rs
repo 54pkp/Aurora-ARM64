@@ -288,6 +288,60 @@ pub(crate) struct LibrarySortKey<'a> {
 pub(crate) use client::collections::facets::FacetSteamOs as SteamOsFilter;
 use client::collections::facets::{FacetCompatibility,FacetDeck};
 
+/// Ordered by normalized identity, retaining the picked spelling for an offline drawer.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GenreTags(std::collections::BTreeMap<String, String>);
+
+impl GenreTags {
+    /// Same keyboard composition, Unicode case folding and whitespace rules as
+    /// search_rank::cmp_normalized. A spelling refresh must not change an egui ID.
+    pub(crate) fn key(label: &str) -> String {
+        let mut key = String::with_capacity(label.len());
+        let mut space = false;
+        for ch in crate::bigpicture::search_rank::KeyboardChars::new(label) {
+            if ch.is_whitespace() {
+                space = !key.is_empty();
+            } else {
+                if space { key.push(' '); space = false; }
+                key.extend(ch.to_lowercase());
+            }
+        }
+        key
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.values().map(String::as_str)
+    }
+    pub(crate) fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub(crate) fn len(&self) -> usize { self.0.len() }
+    pub(crate) fn contains(&self, label: &str) -> bool {
+        self.iter().any(|known| crate::bigpicture::search_rank::cmp_normalized(known, label).is_eq())
+    }
+
+    /// Some toggles exactly one identity. Only the All row carries None.
+    pub(crate) fn toggle(&mut self, value: Option<String>) {
+        let Some(raw) = value else { self.0.clear(); return };
+        let key = Self::key(&raw);
+        if !key.is_empty() && self.0.remove(&key).is_none() { self.0.insert(key, raw); }
+    }
+}
+
+impl PartialEq for GenreTags {
+    fn eq(&self, other: &Self) -> bool { self.0.keys().eq(other.0.keys()) }
+}
+impl Eq for GenreTags {}
+impl std::hash::Hash for GenreTags {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.0.len(), state);
+        for key in self.0.keys() { std::hash::Hash::hash(key, state); }
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for GenreTags {
+    fn from(label: &str) -> Self { let mut tags = Self::default(); tags.toggle(Some(label.to_owned())); tags }
+}
+
 /// Multi-facet filter and sort state for the Steam Library Filter & Sort drawer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LibraryFilterState {
@@ -298,7 +352,7 @@ pub(crate) struct LibraryFilterState {
     pub controller_full: bool,
     pub ready_only: bool,
     pub install_scope: LibraryInstallScope,
-    pub genre_tag: Option<String>,
+    pub genre_tags: GenreTags,
     pub sort_mode: LibrarySortMode,
 }
 
@@ -319,7 +373,7 @@ impl LibraryFilterState {
             + usize::from(self.controller_full)
             + usize::from(self.ready_only)
             + usize::from(self.install_scope != LibraryInstallScope::All)
-            + usize::from(self.genre_tag.as_deref().is_some_and(|t| !t.trim().is_empty()))
+            + self.genre_tags.len()
     }
 
     /// Clear all active filter facets while preserving the chosen `sort_mode`.
@@ -331,7 +385,7 @@ impl LibraryFilterState {
         self.controller_full = false;
         self.ready_only = false;
         self.install_scope = LibraryInstallScope::All;
-        self.genre_tag = None;
+        self.genre_tags = Default::default();
     }
 
     /// Pure multi-facet predicate checking whether `entry` satisfies all active filters.
@@ -363,15 +417,9 @@ impl LibraryFilterState {
                 }
             }
         }
-        if let Some(tag) = self.genre_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let matched = entry.genres_and_tags.iter().any(|candidate| {
-                crate::bigpicture::search_rank::cmp_normalized(candidate, tag) == Ordering::Equal
-            });
-            if !matched {
-                return false;
-            }
-        }
-        true
+        self.genre_tags.iter().all(|tag| entry.genres_and_tags.iter().any(|candidate|
+            crate::bigpicture::search_rank::cmp_normalized(candidate, tag) == Ordering::Equal
+        ))
     }
 }
 
@@ -1526,7 +1574,7 @@ mod tests {
         filter.deck_playable_or_verified = true;
         filter.controller_full = true;
         filter.install_scope = LibraryInstallScope::InstalledRemote;
-        filter.genre_tag = Some(" 角色扮演 ".to_string());
+        filter.genre_tags = " 角色扮演 ".into();
         filter.sort_mode = LibrarySortMode::ReviewScore;
         assert_eq!(filter.active_filter_count(), 4);
         assert!(!filter.matches(&verified_local));
@@ -1545,14 +1593,14 @@ mod tests {
         assert!(!filter.matches(&playable_remote));
         assert!(filter.matches(&unsupported_uninstalled));
 
-        // Blank genre_tag does not count as active or filter out entries.
+        // Blank genre_tags does not count as active or filter out entries.
         filter.install_scope = LibraryInstallScope::All;
-        filter.genre_tag = Some("   ".to_string());
+        filter.genre_tags = "   ".into();
         assert_eq!(filter.active_filter_count(), 0);
         assert!(filter.matches(&verified_local));
 
-        // Case-insensitive ASCII genre_tag match.
-        filter.genre_tag = Some("roguelike".to_string());
+        // Case-insensitive ASCII genre_tags match.
+        filter.genre_tags = "roguelike".into();
         assert_eq!(filter.active_filter_count(), 1);
         assert!(filter.matches(&verified_local));
         assert!(!filter.matches(&playable_remote));
@@ -1682,7 +1730,7 @@ mod w27b_filter {
     use super::*;
     #[test]
     fn bilingual_tag_normalization_and_reordered_focus_agree() {
-        let filter = LibraryFilterState { genre_tag: Some("ＲＰＧ 动作".into()), ..Default::default() };
+        let filter = LibraryFilterState { genre_tags: "ＲＰＧ 动作".into(), ..Default::default() };
         assert!(filter.matches(&LibraryFacetEntry { genres_and_tags: &["rpg  动作"], ..Default::default() }));
         assert!(Query::new("dragon's half-life").matches("Dragon’s Half‑Life"));
         let old = [1, 2, 3, 4];

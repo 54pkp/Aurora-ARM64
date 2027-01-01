@@ -514,7 +514,7 @@ fn genre_display_label(tag: &str, lang: i18n::Lang) -> &str {
     }
 }
 
-fn effective_genre_choices<'a>(available: &'a [String], active: Option<&'a str>) -> Vec<(&'a str, bool)> {
+fn effective_genre_choices<'a>(available: &'a [String], active: &'a GenreTags) -> Vec<(&'a str, bool)> {
     use crate::bigpicture::search_rank::cmp_normalized;
     let mut rows = Vec::<(&str, bool)>::with_capacity(MAX_VISIBLE_DRAWER_TAGS);
     for label in available.iter().map(String::as_str) {
@@ -522,12 +522,14 @@ fn effective_genre_choices<'a>(available: &'a [String], active: Option<&'a str>)
         if label.trim().is_empty() || rows.iter().any(|(known, _)| cmp_normalized(known, label).is_eq()) {
             continue;
         }
-        rows.push((label, active.is_some_and(|chosen| cmp_normalized(chosen, label).is_eq())));
+        rows.push((label, active.contains(label)));
     }
-    // Keep an active filter removable even when the refreshed list has lost it
-    // or empty results leave no discovered choices.
-    if let Some(chosen) = active && !rows.iter().any(|(_, checked)| *checked) {
-        if rows.len() == MAX_VISIBLE_DRAWER_TAGS { rows.pop(); }
+    // The catalogue budget bounds suggestions, never the user's removable
+    // selections. Evict only unselected suggestions when retaining missing tags.
+    for chosen in active.iter() {
+        if rows.iter().any(|(label, _)| cmp_normalized(label, chosen).is_eq()) { continue; }
+        if rows.len() >= MAX_VISIBLE_DRAWER_TAGS
+            && let Some(i) = rows.iter().rposition(|(_, checked)| !*checked) { rows.remove(i); }
         rows.push((chosen, true));
     }
     rows
@@ -630,23 +632,22 @@ fn choices_for_language(group: Group, m: &LibraryModel, selection: &FilterValues
         Group::Genre => {
             // As in the grid predicate, whitespace is not an active tag and
             // equivalent tag spellings represent one actual restriction.
-            let active = selection.tag.as_deref().filter(|tag| !tag.trim().is_empty());
+            let active = &selection.tags;
             add(
                 Id::unique("gap16-all-genres"),
                 t!("All", @lang lang),
-                active.is_none(),
+                active.is_empty(),
                 LibraryAction::ToggleTag(None),
             );
             for (tag, on) in effective_genre_choices(&m.available_tags, active) {
                 // An equivalent refreshed label must keep the selected row's
                 // focus identity. Its action is still only "remove this tag".
-                let key = if on { active.unwrap_or(tag) } else { tag };
                 // A retained-only draft is not evidence that this historical
                 // spelling is a current catalogue option. Preserve it verbatim.
                 let label = if m.available_tags.iter().any(|candidate| candidate.as_str() == tag) {
                     genre_display_label(tag, lang)
                 } else { tag };
-                add(drawer_tag_id(key), label, on, LibraryAction::ToggleTag((!on).then(|| tag.to_owned())));
+                add(drawer_tag_id(tag), label, on, LibraryAction::ToggleTag(Some(tag.to_owned())));
             }
         }
     }
@@ -1097,8 +1098,13 @@ pub(super) fn draw(
                 .find(|row| row.checked)
                 .map(|row| row.label.as_str())
                 .unwrap_or(t!("Any"));
+            let selected_count = rows.iter().filter(|row| row.checked).count();
+            let summary;
             let label = if group == Group::Hardware {
                 t!("Controller")
+            } else if group == Group::Genre && selected_count > 1 {
+                summary = format!("{selected} (+{})", selected_count - 1);
+                &summary
             } else {
                 selected
             };
@@ -1617,7 +1623,7 @@ fn checkbox_role(row: &Choice) -> egui::Role {
     // enforces a history predicate, not a persistent radio selection.
     if row.id != drawer_scope_id(InstallScope::InstalledLocal) && matches!(&row.action,
         Some(LibraryAction::SetInstallScope(_) | LibraryAction::SetFacetLanguage(_)
-            | LibraryAction::ToggleTag(_) | LibraryAction::ToggleDeckFilter(_))) {
+            | LibraryAction::ToggleDeckFilter(_))) {
         egui::Role::RadioButton
     } else {
         egui::Role::CheckBox
@@ -1657,7 +1663,7 @@ fn filter_for_draft(draft: &FilterDraft, sort: LibrarySortMode) -> crate::bigpic
         controller_full: draft.controller_full_only,
         ready_only: draft.ready_only,
         install_scope: draft.install_scope,
-        genre_tag: draft.selected_tag.clone(),
+        genre_tags: draft.selected_tags.clone(),
         sort_mode: sort,
     }
 }
@@ -1817,7 +1823,7 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
         controller_full: draft.controller_full_only, install: draft.install_scope,
         categories: draft.gap16_facets.categories.iter().copied().collect(),
         played: draft.gap16_facets.played, language: draft.gap16_facets.language.clone(),
-        tag: draft.selected_tag.clone(), ready: state.draft_ready(),
+        tags: draft.selected_tags.clone(), ready: state.draft_ready(),
     };
     let s=primitives::sanitize_scale(scale);
     let bounds=Rect::from_min_max(pos2(screen.left(),(screen.top()+chrome::header_height(screen,s)).min(screen.bottom())),screen.max).intersect(ui.clip_rect());
@@ -2332,7 +2338,7 @@ mod w40_library_filter_tests {
             sort_mode: LibrarySortMode::Title, explicit_search_sort: None, active_filter_count: 0,
             search_open: false, search_query: String::new(), deck_filter: DeckFilter::Any,
             steamos_filter: SteamOsFilter::All, controller_full_only: false, install_scope: InstallScope::All,
-            selected_tag: None, gap16_facets: Default::default(), gap16_languages: Vec::new(),
+            selected_tags: Default::default(), gap16_facets: Default::default(), gap16_languages: Vec::new(),
             available_tags: Vec::new(),
             drilled_collection: (tab == LibraryTab::Collections).then(|| (
                 CollectionKey::AccountStatic { owner: 41, id: id.into() }, "Same title".into())),
@@ -2392,7 +2398,7 @@ mod w40_library_filter_tests {
         // display table itself for all sixteen known catalogue keys.
         m.available_tags = keys[..10].iter().map(|key| (*key).to_owned()).collect();
         m.available_tags.push(long.clone());
-        m.selected_tag = Some("RPG".into());
+        m.selected_tags = "RPG".into();
         m.sort_mode = LibrarySortMode::Size;
         let selection = FilterValues::from_model(&m, None);
         let en = centered_groups(&m, &selection, English).into_iter()
@@ -2420,7 +2426,7 @@ mod w40_library_filter_tests {
                 assert_eq!(en[index+1].label, *key);
                 assert_eq!(rows[index+1].id, drawer_tag_id(key));
                 assert_eq!(rows[index+1].action,
-                    Some(LibraryAction::ToggleTag((*key != "RPG").then(|| (*key).to_owned()))));
+                    Some(LibraryAction::ToggleTag(Some((*key).to_owned()))));
                 if lang == SimplifiedChinese {
                     assert_ne!(rows[index+1].label, *key, "existing Chinese catalogue label {key}");
                 }
@@ -2463,7 +2469,7 @@ mod w40_library_filter_tests {
         let retained = retained.iter().find(|row| row.id == drawer_tag_id("RPG")).unwrap();
         assert_eq!(retained.label, "RPG", "retained-only historical value remains verbatim");
         assert!(retained.checked);
-        assert_eq!(retained.action, Some(LibraryAction::ToggleTag(None)));
+        assert_eq!(retained.action, Some(LibraryAction::ToggleTag(Some("RPG".into()))));
     }
 
     #[test]
@@ -2482,7 +2488,7 @@ mod w40_library_filter_tests {
             let mut m = model(tab, "");
             m.available_tags = ["Action", "RPG", "Massively Multiplayer", "Animation & Modeling", "Early Access"]
                 .map(str::to_owned).to_vec();
-            m.selected_tag = Some("RPG".into());
+            m.selected_tags = "RPG".into();
             m.sort_mode = LibrarySortMode::Size;
             let mut drawer = LibraryFilterDrawerState::new(1.0);
             drawer.bind_scope(m.filter_scope.unwrap());
@@ -2564,9 +2570,9 @@ mod w40_library_filter_tests {
             assert!(drawer.gap16.live_input.painted.contains_key(&id));
             assert!(!drawer.handle_press(Press::A,time.get()+0.05));
             assert_eq!(frame(&mut drawer,&m,SimplifiedChinese,vec![]).0,(None,false));
-            assert_eq!(drawer.draft_for_live(&m,None).unwrap().selected_tag,None);
+            assert!(drawer.draft_for_live(&m,None).unwrap().selected_tags.is_empty());
             assert_eq!(drawer.finish_filter(false),(None,true));
-            assert_eq!(m.selected_tag.as_deref(),Some("RPG"));
+            assert_eq!(m.selected_tags.iter().collect::<Vec<_>>(), ["RPG"]);
             assert_eq!(m.sort_mode,LibrarySortMode::Size);
 
             // Existing real draft transaction, with localized choices never
@@ -2578,14 +2584,14 @@ mod w40_library_filter_tests {
                 fresh.draft_for_live(&m,None).unwrap();
                 fresh.stage_filter(LibraryAction::ClearFilters);
                 let cleared=fresh.draft_for_live(&m,None).unwrap();
-                assert_eq!(cleared.selected_tag,None);
+                assert!(cleared.selected_tags.is_empty());
                 if apply {
                     assert_eq!(fresh.finish_filter(true),(Some(LibraryAction::ApplyFilters(cleared)),true));
                     assert_eq!(fresh.finish_filter(true),(None,true));
                 } else {
                     assert_eq!(fresh.finish_filter(false),(None,true));
                 }
-                assert_eq!(m.selected_tag.as_deref(),Some("RPG"));
+                assert_eq!(m.selected_tags.iter().collect::<Vec<_>>(), ["RPG"]);
                 assert_eq!(m.sort_mode,LibrarySortMode::Size);
             }
         }
@@ -3506,11 +3512,11 @@ mod w40_library_filter_tests {
             assert_eq!(drawer.draft_for_live(&m, None), Some(draft.clone()),
                 "the retired A cannot clear the recovered tag or apply the draft");
             let rows = choices(Group::Genre, &m, &FilterValues {
-                tag: draft.selected_tag.clone(), ..FilterValues::from_model(&m, None)
+                tags: draft.selected_tags.clone(), ..FilterValues::from_model(&m, None)
             });
             assert_eq!(rows.len(), 2, "only All and the removable draft tag survive");
             assert!(rows.iter().any(|row| row.id == picked_id && row.checked
-                && row.action == Some(LibraryAction::ToggleTag(None))));
+                && row.action == Some(LibraryAction::ToggleTag(Some(picked.into())))));
 
             for _ in 0..3 {
                 drawer.scroll.pos = drawer.scroll.target;
@@ -3520,7 +3526,7 @@ mod w40_library_filter_tests {
             assert!(!drawer.handle_press(Press::A, 2.3));
             frame(&mut drawer, &m);
             let cleared = drawer.draft_for_live(&m, None).unwrap();
-            assert_eq!(cleared.selected_tag, None, "fresh A removes only the absent tag");
+            assert!(cleared.selected_tags.is_empty(), "fresh A removes only the absent tag");
             assert_eq!(cleared.gap16_facets, draft.gap16_facets);
             frame(&mut drawer, &m);
             assert_eq!(drawer.focus.current, Some(Id::unique("gap16-all-genres")));
@@ -3531,7 +3537,7 @@ mod w40_library_filter_tests {
             assert_eq!(drawer.draft_for_live(&m, None), Some(cleared));
             assert!(drawer.handle_press(Press::B, 2.5));
             assert!(!drawer.draft_dirty());
-            assert!(m.selected_tag.is_none() && m.gap16_facets.categories.is_empty());
+            assert!(m.selected_tags.is_empty() && m.gap16_facets.categories.is_empty());
         }
     }
 
@@ -3788,6 +3794,132 @@ mod w40_library_filter_tests {
 
 
     #[test]
+    fn m42d_genre_catalog_budget_never_evicts_a_checked_row() {
+        let catalog: Vec<_> = (0..MAX_VISIBLE_DRAWER_TAGS).map(|n| format!("catalog {n}")).collect();
+        let mut selected = GenreTags::default();
+        selected.toggle(Some(catalog[0].clone()));
+        for n in 0..=MAX_VISIBLE_DRAWER_TAGS { selected.toggle(Some(format!("offline {n}"))); }
+        let rows = effective_genre_choices(&catalog, &selected);
+        assert_eq!(rows.len(), MAX_VISIBLE_DRAWER_TAGS + 2);
+        assert!(rows.iter().all(|(label, on)| *on && selected.contains(label)));
+        for label in selected.iter() {
+            assert!(rows.iter().any(|(row, _)| drawer_tag_id(row) == drawer_tag_id(label)));
+        }
+        let mut reordered = GenreTags::default();
+        for raw in selected.iter().collect::<Vec<_>>().into_iter().rev() {
+            reordered.toggle(Some(format!(" {} ", raw.to_uppercase())));
+        }
+        assert_eq!(selected, reordered, "catalog casing and selection order are not dirty state");
+    }
+
+    #[test]
+    fn m42d_genre_checkboxes_intersect_keep_all_selections_and_clear_transactionally() {
+        use crate::bigpicture::screens::library_search::LibraryFacetEntry;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let long = "Very long cooperative adventure 冒险与合作 ".repeat(8);
+        let model_rows = |m: &LibraryModel, draft: &FilterDraft, lang| {
+            let selection = FilterValues { tags: draft.selected_tags.clone(), ..FilterValues::from_model(m, None) };
+            choices_for_language(Group::Genre, m, &selection, lang)
+        };
+        let begin = |m: &LibraryModel| {
+            let mut drawer = LibraryFilterDrawerState::new(1.0);
+            drawer.bind_scope(m.filter_scope.unwrap());
+            drawer.draft_for_live(m, None).unwrap();
+            drawer
+        };
+        let stage = |drawer: &mut LibraryFilterDrawerState, m: &LibraryModel, key: Id| {
+            let draft = drawer.draft_for_live(m, None).unwrap();
+            let action = model_rows(m, &draft, i18n::Lang::English).into_iter()
+                .find(|row| row.id == key).unwrap().action.unwrap();
+            drawer.stage_filter(action);
+        };
+        for tab in [LibraryTab::AllGames, LibraryTab::Installed] {
+            let mut m = model(tab, "");
+            m.sort_mode = LibrarySortMode::Size;
+            m.available_tags = vec!["RPG".into(), " ｒＰＧ ".into(), long.clone()];
+            let mut drawer = begin(&m);
+            let rpg = drawer_tag_id("RPG");
+            let adventure = drawer_tag_id(&long);
+            let all = Id::unique("gap16-all-genres");
+            assert_eq!(rpg, drawer_tag_id(" ｒＰＧ "));
+            stage(&mut drawer, &m, rpg);
+            stage(&mut drawer, &m, adventure);
+            let two = drawer.draft_for_live(&m, None).unwrap();
+            assert_eq!(pending_facet_count(&two, m.sort_mode), 2);
+            let filter = filter_for_draft(&two, m.sort_mode);
+            assert_eq!(filter.sort_mode, m.sort_mode);
+            let matches = |labels: &[&str]| filter.matches(&LibraryFacetEntry {
+                genres_and_tags: labels, ..Default::default()
+            });
+            assert!(matches(&[long.as_str(), " ｒＰＧ "]));
+            assert!(!matches(&["RPG"]) && !matches(&[&long]) && !matches(&[]));
+            assert!(m.selected_tags.is_empty(), "unapplied checkboxes never change the grid");
+
+            // Catalogue order and spelling change; both selected identities survive.
+            m.available_tags = vec![long.clone(), " ｒＰＧ ".into(), "RPG".into()];
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                let rows = model_rows(&m, &two, lang);
+                assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [all, adventure, rpg]);
+                assert!(!rows[0].checked && rows[1].checked && rows[2].checked);
+                assert!(rows.iter().all(|row| checkbox_role(row) == egui::Role::CheckBox));
+                for scale in [1.0_f32, 1.5] {
+                    let mut geometry = None;
+                    let mut output = ctx.run_ui(Default::default(), |ui| {
+                        let view = Rect::from_min_size(Pos2::ZERO, vec2(220.0, 1200.0));
+                        let min = (29.0 * scale).max(paint::MIN_HIT_TARGET_PX);
+                        let h = checkbox_height(ui.painter(), view, min, scale, &rows[1]);
+                        let layout = FacetCheckboxLayout::new(view, 0.0, h, scale);
+                        let text_h = row_text_height(ui.painter(), layout.label.width(), &rows[1].label, 14.0*scale, 0.0);
+                        wrapped_row_text(ui.painter(), layout.label, &rows[1].label, 14.0*scale, Color32::WHITE);
+                        geometry = Some((h, min, text_h, layout.label.height()));
+                    });
+                    textures.finish(&mut output);
+                    let (h, min, text_h, label_h) = geometry.unwrap();
+                    assert!(h > min && text_h > min && text_h <= label_h + 0.1, "scale {scale}");
+                }
+            }
+            m.available_tags.clear();
+            let rows = model_rows(&m, &two, i18n::Lang::English);
+            assert_eq!(rows.len(), 3);
+            for id in [adventure, rpg] { assert!(rows.iter().any(|r| r.id == id && r.checked)); }
+            stage(&mut drawer, &m, rpg);
+            let one = drawer.draft_for_live(&m, None).unwrap();
+            assert_eq!(pending_facet_count(&one, m.sort_mode), 1);
+            assert!(one.selected_tags.contains(&long) && !one.selected_tags.contains("RPG"));
+            m.available_tags = vec!["ｒＰＧ".into()];
+            stage(&mut drawer, &m, rpg);
+            assert_eq!(drawer.draft_for_live(&m, None).unwrap(), two, "alias is the same selection");
+            let (Some(LibraryAction::ApplyFilters(applied)), true) = drawer.finish_filter(true)
+                else { panic!("expected the exact two-tag draft") };
+            m.active_filter_count = pending_facet_count(&applied, m.sort_mode);
+            m.selected_tags = applied.selected_tags;
+            m.available_tags.clear();
+            let mut all_drawer = begin(&m);
+            stage(&mut all_drawer, &m, all);
+            assert!(all_drawer.draft_for_live(&m, None).unwrap().selected_tags.is_empty());
+            assert!(all_drawer.finish_filter(false).0.is_none());
+            for accept in [false, true] {
+                let mut clear = begin(&m);
+                clear.stage_filter(LibraryAction::ClearFilters);
+                assert_eq!(pending_facet_count(&clear.draft_for_live(&m, None).unwrap(), m.sort_mode), 0);
+                let action = clear.finish_filter(accept).0;
+                if accept {
+                    let Some(LibraryAction::ApplyFilters(cleared)) = action else { panic!("expected clear/apply") };
+                    let final_filter = filter_for_draft(&cleared, m.sort_mode);
+                    assert!(final_filter.genre_tags.is_empty() && final_filter.active_filter_count() == 0);
+                    assert_eq!(final_filter.sort_mode, LibrarySortMode::Size);
+                } else {
+                    assert!(action.is_none());
+                    assert_eq!(m.active_filter_count, 2);
+                    assert!(m.selected_tags.contains(&long) && m.selected_tags.contains("RPG"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w52_m24k_mixed_filters_reorder_empty_remove_clear_and_keep_sort() {
         use crate::bigpicture::screens::library_search::{LibraryFacetEntry, LibrarySortKey};
 
@@ -3822,7 +3954,7 @@ mod w40_library_filter_tests {
             let draft = state.draft_for_live(model, None).unwrap();
             let mut config = FilterValues::from_model(model, None);
             config.categories = draft.gap16_facets.categories.iter().copied().collect();
-            config.tag = draft.selected_tag;
+            config.tags = draft.selected_tags;
             let action = choices(group, model, &config).into_iter()
                 .find(|row| row.id == id).unwrap().action.unwrap();
             state.stage_filter(action);
@@ -3850,20 +3982,20 @@ mod w40_library_filter_tests {
         // Refresh the order and spelling while a long tag is selected.
         m.available_tags = vec!["Other".into(), equivalent.clone(), long.clone()];
         let draft = drawer.draft_for_live(&m, None).unwrap();
-        let selected = FilterValues { tag: draft.selected_tag.clone(), ..FilterValues::from_model(&m, None) };
+        let selected = FilterValues { tags: draft.selected_tags.clone(), ..FilterValues::from_model(&m, None) };
         let genre = choices(Group::Genre, &m, &selected);
         assert_eq!(genre.len(), 3, "All, Other and exactly one equivalent active tag");
         assert_eq!(genre[2].id, id, "refresh cannot relocate focus to an alias identity");
         assert_eq!(genre[2].label, equivalent);
         assert!(genre[2].checked);
-        assert_eq!(genre[2].action, Some(LibraryAction::ToggleTag(None)));
+        assert_eq!(genre[2].action, Some(LibraryAction::ToggleTag(Some(equivalent.clone()))));
         assert_eq!(pending_facet_count(&draft, m.sort_mode), 4);
         assert!(project(&draft).is_empty(), "verified Deck alone is not a positive SteamOS result");
         assert_eq!(project(&FilterDraft::from_model(&m)), [5, 4, 3, 2, 1], "draft is not live");
 
         let applied = take_apply(&mut drawer);
         m.gap16_facets.clone_from(&applied.gap16_facets);
-        m.selected_tag.clone_from(&applied.selected_tag);
+        m.selected_tags.clone_from(&applied.selected_tags);
         m.steamos_filter = applied.steamos_filter;
         m.active_filter_count = pending_facet_count(&applied, m.sort_mode);
         m.available_tags.clear();
@@ -5098,7 +5230,7 @@ mod m29l_library_facets_tests {
             steamos_filter: SteamOsFilter::All,
             controller_full_only: false,
             install_scope: InstallScope::All,
-            selected_tag: None,
+            selected_tags: Default::default(),
             gap16_facets: Default::default(),
             gap16_languages: Vec::new(),
             available_tags: Vec::new(),
@@ -5126,7 +5258,8 @@ mod m29l_library_facets_tests {
         raw_tags.extend(valid_tags.iter().skip(1).cloned());
         let expected: Vec<_> = valid_tags.iter().take(MAX_VISIBLE_DRAWER_TAGS)
             .map(|tag| (tag.as_str(), false)).collect();
-        let chosen = effective_genre_choices(&raw_tags, None);
+        let no_genres = GenreTags::default();
+        let chosen = effective_genre_choices(&raw_tags, &no_genres);
         assert_eq!(chosen.len(), MAX_VISIBLE_DRAWER_TAGS);
         assert_eq!(chosen, expected);
         let overflow = valid_tags.last().expect("one valid genre beyond the cap");
@@ -5148,18 +5281,18 @@ mod m29l_library_facets_tests {
             assert_eq!((&*row.label, row.id, row.checked), (tail, drawer_tag_id(tail), false));
             assert_eq!(row.action, Some(LibraryAction::ToggleTag(Some(tail.to_owned()))));
 
-            m.selected_tag = Some(overflow.clone());
+            m.selected_tags = overflow.as_str().into();
             let retained = choices(Group::Genre, &m, &FilterValues::from_model(&m, None));
             assert_eq!(retained.len(), capped.len());
             let row = retained.last().expect("retained genre outside the visible prefix");
             assert_eq!((&*row.label, row.id, row.checked),
                 (overflow.as_str(), drawer_tag_id(overflow), true));
-            assert_eq!(row.action, Some(LibraryAction::ToggleTag(None)));
+            assert_eq!(row.action, Some(LibraryAction::ToggleTag(Some(overflow.clone()))));
             assert!(!retained.iter().any(|row| row.id == drawer_tag_id(tail)));
 
             m.available_tags = vec!["Sports".into()];
             m.gap16_languages = vec!["thai".into()];
-            m.selected_tag = Some("Racing".into());
+            m.selected_tags = "Racing".into();
             m.gap16_facets.language = Some("japanese".into());
 
             let active = FilterValues::from_model(&m, None);
@@ -5167,7 +5300,7 @@ mod m29l_library_facets_tests {
             assert_eq!(genres.len(), 3, "All + Sports + retained unavailable Racing");
             assert!(genres.iter().any(|r| r.label == "Sports" && !r.checked));
             assert!(genres.iter().any(|r| r.label == "Racing" && r.checked
-                && r.action == Some(LibraryAction::ToggleTag(None))));
+                && r.action == Some(LibraryAction::ToggleTag(Some("Racing".into())))));
 
             let langs = choices(Group::Language, &m, &active);
             assert_eq!(langs.len(), 3, "All languages + thai + retained unavailable japanese");
@@ -5179,7 +5312,7 @@ mod m29l_library_facets_tests {
             m.gap16_languages.clear();
             let unk_genres = choices(Group::Genre, &m, &active);
             assert_eq!(unk_genres.len(), 2);
-            assert!(unk_genres[1].checked && unk_genres[1].action == Some(LibraryAction::ToggleTag(None)));
+            assert!(unk_genres[1].checked && unk_genres[1].action == Some(LibraryAction::ToggleTag(Some("Racing".into()))));
             let unk_langs = choices(Group::Language, &m, &active);
             assert_eq!(unk_langs.len(), 2);
             assert!(unk_langs[1].checked && unk_langs[1].action == Some(LibraryAction::SetFacetLanguage(None)));
@@ -5191,22 +5324,22 @@ mod m29l_library_facets_tests {
             assert!(drawer.draft_for_live(&m, None).is_some());
             drawer.stage_filter(unk_genres[1].action.clone().expect("clear unavailable genre"));
             let genre_cleared = drawer.draft_for_live(&m, None).expect("live draft");
-            assert!(genre_cleared.selected_tag.is_none());
+            assert!(genre_cleared.selected_tags.is_empty());
             assert_eq!(genre_cleared.gap16_facets.language, m.gap16_facets.language);
             drawer.stage_filter(unk_langs[1].action.clone().expect("clear unavailable language"));
             let (Some(LibraryAction::ApplyFilters(applied)), true) = drawer.finish_filter(true)
                 else { panic!("expected one exact filter apply") };
             assert_eq!(drawer.finish_filter(true), (None, true));
-            assert!(applied.selected_tag.is_none() && applied.gap16_facets.language.is_none());
+            assert!(applied.selected_tags.is_empty() && applied.gap16_facets.language.is_none());
             assert_eq!(applied.steamos_filter, m.steamos_filter);
             assert_eq!(applied.install_scope, m.install_scope);
-            assert_eq!(m.selected_tag.as_deref(), Some("Racing"), "draft did not mutate the model");
+            assert_eq!(m.selected_tags.iter().collect::<Vec<_>>(), ["Racing"], "draft did not mutate the model");
             assert_eq!(m.gap16_facets.language.as_deref(), Some("japanese"));
 
             // The accepted clear removes unavailable rows, leaving All plus the live choices.
             m.available_tags = vec!["Sports".into()];
             m.gap16_languages = vec!["thai".into()];
-            m.selected_tag = applied.selected_tag;
+            m.selected_tags = applied.selected_tags;
             m.gap16_facets.language = applied.gap16_facets.language;
             let cleared = FilterValues::from_model(&m, None);
             let genres_after = choices(Group::Genre, &m, &cleared);
@@ -5219,7 +5352,7 @@ mod m29l_library_facets_tests {
 
             // Whitespace-only selections never inject blank facet rows.
             let mut blank_sel = cleared;
-            blank_sel.tag = Some("   ".into());
+            blank_sel.tags = "   ".into();
             blank_sel.language = Some("  ".into());
             assert_eq!(choices(Group::Genre, &m, &blank_sel).len(), 2);
             assert_eq!(choices(Group::Language, &m, &blank_sel).len(), 2);
