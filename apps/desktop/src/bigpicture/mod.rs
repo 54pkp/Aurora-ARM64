@@ -15282,6 +15282,10 @@ impl BigPicture {
             && !steam_ui::game_menus::private_beta_input_fenced(&ctx)
             && !settings::quick_chat_host::fenced(&ctx)
             && self.page_focus_frame_current(&painted_page, painted_focus_epoch);
+        // Share the admitted, manual Library scroll ownership with the
+        // later focus.end reveal. A restored/reassigned focus is not a new
+        // directional navigation edge and must not overwrite this wheel.
+        let mut library_wheel_controls_scroll = false;
         if privacy_restored {
             // Clamp against the parent we just painted. Do not advance or
             // reveal over the saved animation until the following frame.
@@ -15308,6 +15312,13 @@ impl BigPicture {
                     mark_reader_frame(&ctx, "wheel");
                 }
             }
+            let wheel_on_body = wheel != 0.0 && ui.rect_contains_pointer(view) && !page_has_own_scroll;
+            library_wheel_controls_scroll = root_library_wheel_controls_scroll(
+                steam_skin && matches!(painted_page, Page::Tab(Tab::Library))
+                    && ctx.viewport_id() == egui::ViewportId::ROOT
+                    && !overlay_blocks_bg && !osk_active && content.is_enabled(),
+                wheel_on_body, dir.is_some(),
+            );
             let moved = self.focus.moved;
             let focused = self.focus.focused();
             let home_news_anchor = if self.is_steam_home_page() && !osk_active && !overlay_blocks_bg
@@ -15325,7 +15336,7 @@ impl BigPicture {
                 (Some(g), Some(id), Some((r, Place::Page))) => g.edge_delta(sc.target, id, r, detail_step),
                 _ => detail_step,
             };
-            if wheel != 0.0 && ui.rect_contains_pointer(view) && !page_has_own_scroll {
+            if wheel_on_body {
                 sc.target -= wheel;
             }
             if f.stick_scroll != 0.0 && !page_has_own_scroll {
@@ -15335,7 +15346,8 @@ impl BigPicture {
                 let top = field.top() - view.top() + pos;
                 sc.reveal(top, top + field.height(), visible_h, 16.0 * s);
             }
-            if !osk_active && !page_has_own_scroll && let (true, Some((r, Place::Page))) = (moved, focused) {
+            if !library_wheel_controls_scroll && !osk_active && !page_has_own_scroll
+                && let (true, Some((r, Place::Page))) = (moved, focused) {
                 if let (Some(g), Some(id)) = (detail_reveal, focused_id) {
                     g.reveal(sc, id, r);
                 } else {
@@ -15423,7 +15435,7 @@ impl BigPicture {
             {
                 nav_sound::play_input_cue(&ctx, nav_sound::Cue::FocusMove, nav_sounds.allows_playback());
             }
-            if assigned && !self.news_body_unavailable && !privacy_restored
+            if assigned && !library_wheel_controls_scroll && !self.news_body_unavailable && !privacy_restored
                 && let Some((r, Place::Page)) = self.focus.focused()
             {
                 let key = format!("{}/page", self.page_state_key());
@@ -17328,6 +17340,47 @@ fn m34p_top_level_wheel_retires_real_egui_remainder_before_first_fresh_packet() 
     assert!(frame(&ctx, &mut textures, 4.1,
         vec![wheel(Source::Trackpad, Phase::Move, -1.0)], false).0.y < 0.0,
         "missing End cannot disable a later independent gesture");
+}
+
+#[test]
+fn m36t_library_wheel_ownership_uses_real_retired_and_fresh_packets() {
+    use egui::{Event, MouseWheelSource as Source, MouseWheelUnit as Unit, TouchPhase as Phase};
+    fn draw(ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        at: f64, pointer: egui::Pos2, delta: f32, retire: bool) -> (f32, bool)
+    {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0));
+        let body = Rect::from_min_max(pos2(0.0, 80.0), pos2(600.0, 440.0));
+        let mut sample = (0.0, false);
+        let events = vec![Event::PointerMoved(pointer), Event::MouseWheel {
+            unit: Unit::Line, delta: vec2(0.0, delta), modifiers: egui::Modifiers::NONE,
+            phase: Phase::Move, source: Source::Wheel,
+        }];
+        let mut out = ctx.run_ui(egui::RawInput { time: Some(at), screen_rect: Some(screen),
+            focused: true, events, ..Default::default() }, |ui| {
+            if retire { retire_top_level_wheel(ui.ctx()); }
+            let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+            // The exact ROOT outer-scroll pointer/packet condition, using
+            // real egui input rather than injecting a scroll target.
+            sample = (wheel, wheel != 0.0 && ui.rect_contains_pointer(body));
+        });
+        textures.finish(&mut out);
+        sample
+    }
+    let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let inside = pos2(300.0, 240.0);
+    let old = draw(&ctx, &mut textures, 1.0, inside, -12.0, true);
+    assert_eq!(old, (0.0, false));
+    assert!(!root_library_wheel_controls_scroll(true, old.1, false));
+    let fresh = draw(&ctx, &mut textures, 1.016, inside, -1.0, false);
+    assert!(fresh.0 < 0.0 && fresh.1, "fresh actual packet must own the painted outer body");
+    assert!(root_library_wheel_controls_scroll(true, fresh.1, false));
+    assert!(!root_library_wheel_controls_scroll(false, fresh.1, false));
+    assert!(!root_library_wheel_controls_scroll(true, fresh.1, true));
+    let outside = draw(&ctx, &mut textures, 1.032, pos2(300.0, 20.0), -1.0, false);
+    assert!(outside.0 < 0.0);
+    assert!(!outside.1 && !root_library_wheel_controls_scroll(true, outside.1, false));
 }
 
 // Reuse the existing isolated demo lane, including its child-only stack.
@@ -22665,6 +22718,13 @@ mod layout_tests {
     }
 }
 
+// This is only an arbitration of automatic reveal vs already-admitted
+// outer-body wheel input. All return/input/materialization gates run first;
+// real directional navigation retains its focus reveal on a mixed batch.
+fn root_library_wheel_controls_scroll(live_native_library: bool, wheel_on_body: bool, has_direction: bool) -> bool {
+    live_native_library && wheel_on_body && !has_direction
+}
+
 fn qa_reveal_may_snap_to_top(target: f32, top: f32, row_height: f32, view_height: f32, scale: f32) -> bool {
     target < 0.35 * view_height && top + row_height + 24.0 * scale <= view_height
 }
@@ -22685,6 +22745,26 @@ pub(crate) fn qa_state_sync_running_game(state: &client::State, ctx: &egui::Cont
 #[cfg(test)]
 mod w28_reveal_tests {
     use super::qa_reveal_may_snap_to_top as snap;
+    #[test]
+    fn m36t_library_fresh_wheel_preempts_only_passive_reveal() {
+        use super::root_library_wheel_controls_scroll as manual;
+        // These are the two reveal entry points' shared decision. An
+        // actual directional edge, non-Library/covered/retired surface or a
+        // wheel outside the admitted body must not suppress normal reveal.
+        for live in [false, true] {
+            for admitted in [false, true] {
+                assert_eq!(manual(live, admitted, false), live && admitted);
+                assert!(!manual(live, admitted, true));
+            }
+        }
+        // The frozen failure's target would satisfy the existing top-snap
+        // rule even after its genuinely accepted first wheel. The wheel
+        // must win arbitration when there is no explicit direction.
+        let target = 159.49403_f32 - (-14.8);
+        assert!(snap(target, 100.0, 64.0, 600.0, 1.0));
+        assert!(manual(true, true, false));
+    }
+
     #[test]
     fn near_top_snap_keeps_all_of_the_focus_above_footer() {
         assert!(snap(40., 100., 64., 600., 1.));
