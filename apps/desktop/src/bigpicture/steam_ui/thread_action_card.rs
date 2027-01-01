@@ -344,8 +344,8 @@ impl Actions {
             osk::OskInput { back: routed && input.back, ..Default::default() }
         };
         let previous_keyboard = osk::painted_keyboard_rect(ctx);
-        let ops = osk::draw_bounded_overlay(&mut ed.keyboard, &draft, LIMIT,
-            &child, theme, scale, bounds, now, t!("Done"), overlay_input);
+        let ops = osk::draw_bounded_overlay_with_reply_back(&mut ed.keyboard, &draft, LIMIT,
+            &child, theme, scale, bounds, now, t!("Done"), overlay_input, detail && routed && input.back);
         // This context's keyboard receipt is scoped by viewport and paint
         // pass. Never borrow a last-frame estimate or the other layout.
         let keyboard = osk::painted_keyboard_rect(ctx).filter(|_| previous_keyboard.is_none());
