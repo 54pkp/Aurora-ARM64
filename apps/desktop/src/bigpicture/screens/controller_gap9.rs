@@ -112,11 +112,16 @@ pub(super) fn show(
     p.rect_filled(card, 0, Color32::from_rgb(31, 33, 40));
     let available = |c: Command| c.enabled(program.main != R5Button::Unbound, has_override);
     let row_id = |i: usize| key.with(("r5-cmd", i));
-    if !MENU
+    let previous_row = MENU
         .iter()
         .enumerate()
-        .any(|(i, &c)| available(c) && focus.current == Some(row_id(i)))
-    {
+        .find(|(i, _)| focus.current == Some(row_id(*i)));
+    if !previous_row.is_some_and(|(_, &c)| available(c)) {
+        // The old row owned the confirmation in the preceding paint. Repair
+        // focus without borrowing that confirmation for a different command.
+        if previous_row.is_some() {
+            focus.take_press();
+        }
         let idx = MENU
             .get(opener)
             .filter(|&&c| available(c))
@@ -411,6 +416,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn m45e_gap9_retired_command_cannot_confirm_the_rehomed_row() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut focus = Focus::default();
+        let view = Rect::from_min_size(pos2(0., 80.), vec2(1920., 920.));
+        let grid = sheet(view.width(), view.height(), 1.).unwrap();
+        let root = Id::unique("m45e-gap9-retired-row");
+        let sub = Some(root.with(("r5-cmd", 5usize)));
+        let current = R5Program { main: R5Button::Unbound, ..R5Program::default() };
+        let mut draw = |program, has_override, opener, press, events, focused_row: Option<usize>| {
+            let mut result = Outcome::Idle;
+            let mut frame = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(view), events, ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, press);
+                    if let Some(slot) = focused_row { focus.current = Some(root.with(("r5-cmd", slot))); }
+                    result = show(
+                        ui, &mut focus, view, grid, 1., root, RearKey::R5, program,
+                        "Unbound", has_override, opener, true, false,
+                    );
+                },
+            );
+            textures.finish(&mut frame);
+            (result, focus.current)
+        };
+
+        // Each case starts with a row that owned focus while it was enabled.
+        // A separate view/epoch key is not available on this same-view refresh.
+        for (retired, previous, override_before) in [
+            (3usize, R5Program { main: R5Button::A, ..current }, false),
+            (4usize, current, true),
+        ] {
+            let (_, focused) = draw(previous, override_before, retired, false, vec![], Some(retired));
+            assert_eq!(focused, Some(root.with(("r5-cmd", retired))));
+            let (action, focused) = draw(current, false, 5, true, vec![], None);
+            assert!(matches!(action, Outcome::Idle));
+            assert_eq!(focused, sub);
+            let (action, focused) = draw(current, false, 5, true, vec![], None);
+            assert!(matches!(action, Outcome::Edit(5, R5Edit::Open(R5Page::Sub))));
+            assert_eq!(focused, sub);
+        }
+
+        let pt = rect(grid.row(6, 1.), view).center();
+        let edge = |pressed| Event::PointerButton {
+            pos: pt, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let _ = draw(current, false, 5, false, vec![Event::PointerMoved(pt), edge(true)], None);
+        let (action, _) = draw(current, false, 5, false, vec![edge(false)], None);
+        assert!(matches!(action, Outcome::Edit(6, R5Edit::Open(R5Page::Timing))));
+    }
     #[test]
     fn w196_gap9_live_focus_skips_disabled_rows_and_entry_press_does_not_write() {
         let ctx = egui::Context::default();
