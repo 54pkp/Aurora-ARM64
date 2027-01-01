@@ -735,11 +735,14 @@ pub(in crate::bigpicture) mod detail_discovery_probe {
         before: usize,
         after: usize,
         proof: Option<TestOpenProof>,
+        competing_retired: bool,
     }
     struct Tape {
         rx: Receiver,
         sends: Vec<Witness>,
         verified: usize,
+        emitted: usize,
+        retired: usize,
     }
     fn key() -> egui::Id { egui::Id::new("m39l-detail-first-open") }
 
@@ -753,24 +756,35 @@ pub(in crate::bigpicture) mod detail_discovery_probe {
             // receiver for the matrix and put it back on Drop. The closed
             // placeholder is never read; no client sender is replaced or paused.
             let rx = std::mem::replace(original, mpsc::unbounded_channel().1);
-            Self { original, tape: Arc::new(Mutex::new(Tape { rx, sends: vec![], verified: 0 })) }
+            Self { original, tape: Arc::new(Mutex::new(Tape {
+                rx, sends: vec![], verified: 0, emitted: 0, retired: 0,
+            })) }
         }
         pub fn attach(&self, ctx: &egui::Context) {
             let key = key();
             ctx.data_mut(|d| d.insert_temp(key, Arc::downgrade(&self.tape)));
         }
         pub fn verified(&self) -> usize { self.tape.lock().unwrap().verified }
+        pub(super) fn emitted(&self) -> usize { self.tape.lock().unwrap().emitted }
+        pub(super) fn retired(&self) -> usize { self.tape.lock().unwrap().retired }
         pub fn assert_frame_start(&self) {
             let tape = self.tape.lock().unwrap();
             assert!(!tape.rx.is_closed() && tape.rx.is_empty() && tape.sends.is_empty(),
                 "command or witness crossed the frame boundary");
         }
         pub fn check(&self, detail: Option<AppId>, expected: Option<LiveRead>) -> Result<(), &'static str> {
+            self.check_outcome(detail, expected, false)
+        }
+        pub(super) fn check_retired(&self, detail: AppId, expected: LiveRead) -> Result<(), &'static str> {
+            self.check_outcome(Some(detail), Some(expected), true)
+        }
+        fn check_outcome(&self, detail: Option<AppId>, expected: Option<LiveRead>,
+            expect_retired: bool) -> Result<(), &'static str> {
             let mut tape = self.tape.lock().unwrap();
-            let Tape { rx, sends, verified } = &mut *tape;
+            let Tape { rx, sends, verified, emitted, retired } = &mut *tape;
             let positions: Vec<_> = sends.iter().map(|w| (w.read, w.before, w.after)).collect();
             let proof = match sends.as_slice() {
-                [w] => w.proof.as_ref(),
+                [w] if w.competing_retired == expect_retired => w.proof.as_ref(),
                 _ => None,
             };
             verify_frame(detail, expected, &positions, rx.len(), || match rx.try_recv() {
@@ -778,12 +792,17 @@ pub(in crate::bigpicture) mod detail_discovery_probe {
                 Ok(client::Command::LoadFriendsGameplayInfo { app_id }) => Entry::Friends(app_id),
                 Ok(client::Command::LoadAppUserNews { app_id, .. }) => Entry::News(app_id),
                 Ok(command @ client::Command::CompatibilityFeedback(_))
-                    if proof.is_some_and(|p| p.matches(&command)) => Entry::Feedback,
+                    if proof.is_some_and(|p| if expect_retired {
+                        p.matches_retired(&command)
+                    } else { p.matches(&command) }) => Entry::Feedback,
                 Ok(_) => Entry::Other,
                 Err(TryRecvError::Empty) => Entry::Empty,
                 Err(TryRecvError::Disconnected) => Entry::Disconnected,
             })?;
-            if sends.pop().is_some() { *verified += 1; }
+            if sends.pop().is_some() {
+                *emitted += 1;
+                if expect_retired { *retired += 1; } else { *verified += 1; }
+            }
             Ok(())
         }
     }
@@ -795,20 +814,51 @@ pub(in crate::bigpicture) mod detail_discovery_probe {
     }
 
     pub(super) struct Pending(Arc<Mutex<Tape>>, LiveRead, usize, Option<TestOpenProof>);
-    pub(super) fn before(ctx: &egui::Context, scope: Scope, view: &View) -> Option<Pending> {
+    pub(super) fn before(ctx: &egui::Context, scope: Scope, view: &View,
+        command: &client::Command) -> Option<Pending> {
         let key = key();
         let tape = ctx.data(|d| d.get_temp::<Weak<Mutex<Tape>>>(key))?.upgrade()?;
         let read = Read { app: scope.app, owner: scope.owner, login: scope.login,
             launch: scope.launch, visit: scope.visit, viewport: scope.viewport,
             frame: ctx.cumulative_frame_nr() };
         let before = tape.lock().unwrap().rx.len();
-        Some(Pending(tape, read, before, view.test_open_proof(scope.owner, scope.launch, scope.app)))
+        let proof = view.test_open_proof(scope.owner, scope.launch, scope.app)
+            .filter(|p| p.matches(command)); // actually live before enqueue, not inferred at frame end
+        Some(Pending(tape, read, before, proof))
     }
     pub(super) fn after(pending: Option<Pending>) {
         if let Some(Pending(tape, read, before, proof)) = pending {
             let mut tape = tape.lock().unwrap();
             let after = tape.rx.len();
-            tape.sends.push(Witness { read, before, after, proof });
+            tape.sends.push(Witness { read, before, after, proof, competing_retired: false });
+        }
+    }
+
+    // A retirement is only evidence for the *same* enqueued live command
+    // from this actual competing finish, not generic View loss or expiry.
+    pub(super) struct CompetingRetirement(Arc<Mutex<Tape>>, LiveRead);
+    pub(super) fn before_competing(ctx: &egui::Context, scope: Scope, view: &View)
+        -> Option<CompetingRetirement> {
+        let tape = ctx.data(|d| d.get_temp::<Weak<Mutex<Tape>>>(key()))?.upgrade()?;
+        let read = Read { app: scope.app, owner: scope.owner, login: scope.login,
+            launch: scope.launch, visit: scope.visit, viewport: scope.viewport,
+            frame: ctx.cumulative_frame_nr() };
+        let matched = {
+            let inner = tape.lock().unwrap();
+            matches!(inner.sends.as_slice(), [w] if w.read == read
+                && !w.competing_retired
+                && w.before.checked_add(1) == Some(w.after) && w.after <= inner.rx.len()
+                && w.proof.as_ref().is_some_and(|p| p.matches_live_view(view)))
+        };
+        matched.then_some(CompetingRetirement(tape, read))
+    }
+    pub(super) fn after_competing(pending: Option<CompetingRetirement>, finished: bool) {
+        if !finished { return; }
+        if let Some(CompetingRetirement(tape, read)) = pending {
+            let mut inner = tape.lock().unwrap();
+            if let [w] = inner.sends.as_mut_slice() && w.read == read {
+                w.competing_retired = true;
+            }
         }
     }
 
@@ -884,7 +934,7 @@ pub(in crate::bigpicture) mod detail_discovery_probe {
             client.send(if reordered { friends() } else { achievements() });
             if matches!(case, Case::MissingProof) { current.withdraw(); }
             let pending = if matches!(case, Case::NoWitness) { None }
-                else { before(&ctx, scope, &current) };
+                else { before(&ctx, scope, &current, &opening) };
             if matches!(case, Case::OtherRetired) { other.withdraw(); }
             let enqueued = if matches!(case, Case::OtherLive | Case::OtherRetired) {
                 // Wrong payload replaces the current command: same outer
@@ -931,6 +981,63 @@ pub(in crate::bigpicture) mod detail_discovery_probe {
                 assert!(probe.check(None, None).is_err(), "failed frame residual accepted: {case:?}");
                 assert_eq!(probe.verified(), 0);
             }
+        }
+    }
+
+    #[test]
+    fn w53_retired_detail_probe_rejects_unwitnessed_and_substituted_open() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Case { NoEnqueue, Disconnected, NoCompeting, OtherView, OtherVisit, OtherFrame,
+            ForeignPayload, ClaimedRetirementButStillLive }
+
+        #[inline(never)]
+        fn fixture() -> Box<client::State> {
+            let mut s = Box::new(client::State::default());
+            s.steam_id = 71; s.launch_epoch = 9;
+            s.phase = client::state::Phase::LoggedIn; s.link = client::Link::Online;
+            s
+        }
+        let s = fixture();
+        let id = 79011;
+        for case in [Case::NoEnqueue, Case::Disconnected, Case::NoCompeting, Case::OtherView,
+            Case::OtherVisit, Case::OtherFrame, Case::ForeignPayload, Case::ClaimedRetirementButStillLive] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let client = client::Client::from_sender(tx);
+            let probe = Probe::borrow(&mut rx);
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            probe.attach(&ctx);
+            probe.assert_frame_start();
+            let scope = Scope { app: id, owner: 71, login: 3, launch: 9, visit: 17, viewport: ctx.viewport_id() };
+            let read = Read { app: id, owner: 71, login: 3, launch: 9, visit: 17,
+                viewport: ctx.viewport_id(), frame: ctx.cumulative_frame_nr() };
+            let (mut current, opening) = s.open_compatibility_feedback(id).unwrap();
+            let (mut other, foreign) = s.open_compatibility_feedback(id).unwrap();
+            let pending = before(&ctx, scope, &current, &opening);
+            if case == Case::ForeignPayload { client.send(foreign); }
+            else if !matches!(case, Case::NoEnqueue | Case::Disconnected) { client.send(opening); }
+            after(pending);
+            if case == Case::OtherFrame {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+                textures.finish(&mut out);
+                assert_ne!(ctx.cumulative_frame_nr(), read.frame);
+            }
+            let retirement = if case == Case::NoCompeting { None } else {
+                let observed_scope = if case == Case::OtherVisit { Scope { visit: 18, ..scope } } else { scope };
+                let observed_view = if case == Case::OtherView { &other } else { &current };
+                before_competing(&ctx, observed_scope, observed_view)
+            };
+            if matches!(case, Case::NoEnqueue | Case::Disconnected | Case::OtherView | Case::OtherVisit | Case::OtherFrame) {
+                assert!(retirement.is_none(), "unexpected retirement witness {case:?}");
+            }
+            if case != Case::ClaimedRetirementButStillLive { current.withdraw(); }
+            other.withdraw();
+            // False outcome declaration by a negative-only fixture cannot
+            // turn a live, foreign or absent payload into a historical read.
+            after_competing(retirement, true);
+            if case == Case::Disconnected { drop(client); }
+            assert!(probe.check_retired(id, read).is_err(), "invalid retired Open accepted: {case:?}");
+            assert_eq!((probe.emitted(), probe.verified(), probe.retired()), (0, 0, 0));
         }
     }
 
@@ -988,7 +1095,7 @@ pub(super) fn prepare(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, app: AppI
         && let Some((view, command)) = f.app.state.open_compatibility_feedback(app)
     {
         #[cfg(test)]
-        let opening = detail_discovery_probe::before(ui.ctx(), scope, &view);
+        let opening = detail_discovery_probe::before(ui.ctx(), scope, &view, &command);
         bp.detail_compat_feedback = Some(DetailVisit::new(scope, view));
         f.app.client.send(command);
         #[cfg(test)]
@@ -1017,7 +1124,15 @@ pub(super) fn finish(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, allow: boo
     if competing || Scope::current(bp, f.app, ui.ctx(), visit.scope.app) != Some(visit.scope) {
         let same_visit = Scope::detail(bp, f.app, ui.ctx(), visit.scope.app) == Some(visit.scope);
         let interrupted = !competing && same_visit && bp.steam_detail_tab == DetailTab::Activity;
+        #[cfg(test)]
+        let retirement = if competing {
+            visit.view.as_ref().and_then(|view|
+                detail_discovery_probe::before_competing(ui.ctx(), visit.scope, view))
+        } else { None };
         visit.suspend_detail_discovery(same_visit, interrupted);
+        #[cfg(test)]
+        detail_discovery_probe::after_competing(retirement,
+            visit.view.is_none() && visit.detail_discovery == DetailDiscovery::Finished);
         bp.detail_compat_feedback = Some(visit);
         return;
     }
@@ -2246,6 +2361,184 @@ mod tests {
         let stale = Scope { visit: retiring.flow.scope.visit.wrapping_add(1), ..retiring.flow.scope };
         assert!(retiring.recover_initial_discovery(&app.state, Some(stale)).is_none());
         assert!(retiring.flow.view.is_none());
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn w53_detail_first_open_retired_by_start_gear_same_frame_repass() {
+        use super::detail_discovery_probe::{Probe, Read};
+        use super::super::detail::{self, DetailCompatBadge, GameDetailAction, GameDetailModel, PrimaryCtaKind};
+        use crate::bigpicture::{PictureSurface, Tab};
+        use crate::bigpicture::input::Press;
+        const CHILD: &str = "AURORA_M41Z_DETAIL_RETIRE_CHILD";
+        const DONE: &str = "M41Z_REAL_DETAIL_RETIRE_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_detail_first_open_retired_by_start_gear_same_frame_repass");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME",
+                "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+                command.env(key, home.path());
+            }
+            let out = command.output().expect("isolated Detail retirement fixture");
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+                "isolated fixture exited {}: {}\n{}", out.status, String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
+        #[inline(never)]
+        fn fixture_app(ctx: &egui::Context) -> Box<crate::app::SteamApp> {
+            Box::new(crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None))
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap().expect("must never construct live client");
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut app = fixture_app(&ctx);
+        assert!(app.demo);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        let probe = Probe::borrow(&mut rx);
+        probe.attach(&ctx);
+        app.demo = false;
+        app.prefs.ui_nav_sounds = false;
+        let id = 42;
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.steam_id = 1;
+        app.state.launch_epoch = 7;
+        app.state.account = "detail-retire-fixture".into();
+        app.state.link = client::Link::Online;
+        app.state.apps = Some([(id, model::OwnedApp { app_id: id, name: "Synthetic detail".into(),
+            kind: "game".into(), ..Default::default() })].into_iter().collect());
+        let mut bp = boxed_bigpicture();
+        bp.active = true;
+        bp.surface = PictureSurface::Launcher;
+        let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+        bp.sync_skin_with_ctx(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 864.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(960.0, 816.0));
+        let mut warm = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {});
+        textures.finish(&mut warm);
+        let mut frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, start: bool| {
+            probe.assert_frame_start();
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            let model = GameDetailModel {
+                app_id: id, name: "Synthetic Detail".into(), is_soundtrack: false, full_game: None,
+                favorite: false, active_tab: bp.steam_detail_tab, primary_cta: PrimaryCtaKind::Play,
+                exit_problem: None, cloud_status: String::new(), cloud_syncing: false,
+                cloud_requires_attention: false, last_played: String::new(), last_played_unix: None,
+                play_time: String::new(), compat_badge: DetailCompatBadge::Unknown,
+                compat_summary: String::new(), install_launch_preview: None, game_info_features: [false; 3],
+                achievements_unlocked: 0, achievements_total: 0, achievements: Vec::new(), dlc_count: 0,
+                collections: Vec::new(), category_badges: Vec::new(), friends_playing: Vec::new(),
+                activities: Vec::new(), has_media_page: false, has_workshop_page: false,
+                has_community_news_page: false, controller_summary: String::new(),
+                developer_publisher: String::new(), game_info_summary: None,
+            };
+            let expected_owner = app.state.steam_id;
+            let expected_login = app.qam_identity_epochs().0;
+            let expected_launch = app.state.launch_epoch;
+            let expected_visit = bp.page_focus_epoch;
+            let viewport = ctx.viewport_id();
+            let mut actions = Vec::new();
+            let mut passes = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                time: Some(now), ..Default::default() }, |ui| {
+                let pass = ui.ctx().current_pass_index();
+                let painted_frame = ui.ctx().cumulative_frame_nr();
+                let clear = bp.game_gear_menu.is_none();
+                if !clear { ui.disable(); }
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, false);
+                let start_edge = start && pass == 0 && bp.should_route_start_to_page(&Page::Game(id));
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.42, view, pad: 24.0, now, x: false, y: false, lt: false, rt: false,
+                    lb: false, rb: false, start: start_edge, stick_scroll: 0.0 };
+                let (_, chosen) = detail::draw(bp, ui, &mut f, view.top() - 96.0, &model);
+                let activity = DetailTab::Activity.id();
+                bp.focus.end(&[bp.preferred.unwrap_or(activity)], activity);
+                let gear_action = matches!(&chosen, Some(GameDetailAction::OpenGearMenu));
+                let unexpected = chosen.is_some() && !(start_edge && gear_action);
+                if let Some(action @ GameDetailAction::OpenGearMenu) = chosen.filter(|_| start_edge) {
+                    // Actual production local Gear action entry, and no
+                    // other action is dispatched by this offline fixture.
+                    super::super::super::screens::apply_game_detail_action(bp, ui, &mut f, id, action);
+                }
+                let terminal = bp.detail_compat_feedback.as_ref().is_some_and(|v|
+                    v.view.is_none() && v.detail_discovery == DetailDiscovery::Finished);
+                passes.push((pass, painted_frame, clear, start_edge, gear_action, unexpected,
+                    bp.game_gear_menu.is_some(), terminal));
+                if start && pass == 0 {
+                    // Discard only after actual prepare enqueue, competing
+                    // finish, and local Gear dispatch have all occurred.
+                    ui.ctx().request_discard("repaint with actual Gear owner");
+                }
+            });
+            textures.finish(&mut out);
+            assert!(actions.is_empty(), "synthetic Detail must not dispatch unrelated extension actions");
+            assert!(passes.iter().all(|p| !p.5));
+            assert_eq!(bp.page(), Page::Game(id));
+            assert_eq!(bp.page_focus_epoch, expected_visit);
+            let read = Read { app: id, owner: expected_owner, login: expected_login,
+                launch: expected_launch, visit: expected_visit, viewport, frame: passes[0].1 };
+            (passes, read)
+        };
+
+        bp.open(Page::Game(id), 0.0);
+        bp.steam_detail_tab = DetailTab::Activity;
+        let visit = bp.page_focus_epoch;
+        assert!(bp.detail_compat_feedback.is_none());
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+        let (passes, read) = frame(&mut bp, &mut app, true);
+        assert_eq!(passes.len(), 2);
+        assert_eq!(passes[0], (0, read.frame, true, true, true, false, true, true));
+        assert_eq!(passes[1], (1, read.frame, false, false, false, false, true, true));
+        probe.check_retired(id, read).expect("actual emitted exact Open, retired in competing pass 0");
+        assert_eq!((probe.emitted(), probe.verified(), probe.retired()), (1, 0, 1));
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let (covered, _) = frame(&mut bp, &mut app, false);
+        assert_eq!(covered.len(), 1);
+        assert!(covered[0].6 && covered[0].7);
+        probe.check(Some(id), None).expect("covered same visit cannot re-enqueue");
+
+        // Actual root Gear Back action and owner close, same page and visit.
+        assert!(bp.game_gear_menu.as_mut().unwrap().handle_press(Press::B, 2.0));
+        bp.close_game_gear_menu();
+        assert_eq!(bp.page_focus_epoch, visit);
+        let (back, _) = frame(&mut bp, &mut app, false);
+        assert!(back[0].2 && !back[0].6 && back[0].7);
+        probe.check(Some(id), None).expect("same visit Back cannot recover competing initial read");
+        assert_eq!((probe.emitted(), probe.verified(), probe.retired()), (1, 0, 1));
+
+        // Leave and return through actual local navigation. The same app,
+        // same account, but a genuinely new page owner gets one independent
+        // legal Open, not revival of the retired prior one.
+        bp.switch_tab(Tab::Home, 3.0, true);
+        assert_eq!(bp.page(), Page::Tab(Tab::Home));
+        bp.open(Page::Game(id), 3.1);
+        bp.steam_detail_tab = DetailTab::Activity;
+        assert_ne!(bp.page_focus_epoch, visit);
+        app.state.link = client::Link::Offline;
+        let _ = frame(&mut bp, &mut app, false);
+        probe.check(Some(id), None).expect("offline new visit has no certified enqueue");
+        app.state.link = client::Link::Online;
+        let (next, new_read) = frame(&mut bp, &mut app, false);
+        assert!(next[0].2 && !next[0].6 && !next[0].7);
+        assert_ne!(read.visit, new_read.visit);
+        probe.check(Some(id), Some(new_read)).expect("new visit exact live first read");
+        assert_eq!((probe.emitted(), probe.verified(), probe.retired()), (2, 1, 1));
+        let _ = frame(&mut bp, &mut app, false);
+        probe.check(Some(id), None).expect("new visit may emit only once");
+        probe.assert_frame_start();
         println!("{DONE}");
     }
 
