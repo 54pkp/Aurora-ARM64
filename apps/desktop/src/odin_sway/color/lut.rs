@@ -455,6 +455,69 @@ mod tests {
     }
 
     #[test]
+    fn m48y_pq_export_rejects_cube_sizes_and_nonidentity_shaper_without_mutation() {
+        let mut table = Tables::build(100., 650., Method::Uniform).unwrap();
+        let native = table.bytes();
+        let pair = table.dsi650_pq_payloads().unwrap();
+        assert_ne!(pair.1, native[16 * IGC..]);
+        let last = table.cube.pop().unwrap();
+        assert!(table.dsi650_pq_payloads().is_none(), "short cube");
+        table.cube.push(last);
+        table.cube.push(last);
+        assert!(table.dsi650_pq_payloads().is_none(), "oversize cube");
+        table.cube.pop();
+        assert_eq!(table.dsi650_pq_payloads().unwrap(), pair);
+
+        // Full length and all reserved words still zero: an altered
+        // per-channel identity knot must not be labeled the reviewed PQ pair.
+        let center = table.shaper[IGC / 2];
+        table.shaper[IGC / 2][1] -= 0x10001;
+        assert!(table.dsi650_pq_payloads().is_none(), "nonidentity shaper");
+        table.shaper[IGC / 2] = center;
+        assert_eq!(table.dsi650_pq_payloads().unwrap(), pair);
+        assert_eq!(table.bytes(), native, "export must not grade stored native bytes");
+    }
+
+    #[test]
+    fn m48y_simulated_gray_and_primary_edges_stay_finite_and_ordered() {
+        let gray_inputs = [
+            0., f64::from_bits(1), 1. / 4096., 1. / 256.,
+            1. - 1. / 256., 1. - 1. / 4096., f64::from_bits(1.0_f64.to_bits() - 1), 1.,
+        ];
+        for (white, peak) in [(1., 1.), (100., 650.), (1000., 10_000.)] {
+            for method in [Method::Uniform, Method::Neutral] {
+                let table = Tables::build(white, peak, method).unwrap();
+                assert_eq!(table.evaluate([0.; 3]), [0.; 3]);
+                assert_eq!(table.evaluate([1.; 3]), [1.; 3]);
+                let mut prev = [0.; 3];
+                for code in gray_inputs {
+                    let output = table.evaluate([code; 3]);
+                    assert_eq!(output, [output[0]; 3], "gray at {code}, {method:?}");
+                    assert!(output.iter().zip(prev).all(|(&v, p)|
+                        v.is_finite() && (0.0..=1.0).contains(&v) && v + 1e-12 >= p
+                    ));
+                    prev = output;
+                }
+                for channel in 0..3 {
+                    let mut previous = 0.;
+                    for code in [0., 1. / 4096., 0.5, 1. - 1. / 4096., 1.] {
+                        let mut input = [0.; 3];
+                        input[channel] = code;
+                        let mut output = table.evaluate(input);
+                        let primary = output[channel];
+                        output[channel] = 0.;
+                        assert_eq!(output, [0.; 3], "primary {channel} crossed channels");
+                        assert!(primary.is_finite() && (0.0..=1.0).contains(&primary));
+                        assert!(primary + 1e-12 >= previous);
+                        previous = primary;
+                    }
+                    assert_eq!(previous, 1.);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn reference_at_many_sdr_and_panel_levels() {
         // Check the analytic inverse against the forward BT.2446 curve.
         // The original ten-thousand-nit normalization uses a 2.4 gamma.

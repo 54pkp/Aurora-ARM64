@@ -1042,6 +1042,81 @@ mod tests {
     }
 
     #[test]
+    fn multiline_unicode_body_at_byte_limit_survives_reopen_and_rejects_partial_emoji() {
+        let dir = TestDir::new("multiline-unicode-limit");
+        let store = NotesStore::new(dir.path());
+        let title = "攻略 🧩";
+        let original = store.create_note(STEAM_A, APP_CS2, title, "初稿").unwrap();
+        let mut draft = store.load(STEAM_A, APP_CS2).unwrap();
+        let prefix = "\n  第一行 🎮\r\n\r\n第二行\n\n";
+        let suffix = "\n\n最后一行\n🧩";
+        let body = format!(
+            "{prefix}{}{suffix}",
+            "x".repeat(MAX_BODY_BYTES - prefix.len() - suffix.len())
+        );
+        assert_eq!(body.len(), MAX_BODY_BYTES);
+        draft.notes[0].body = body.clone();
+        store.save(&draft).unwrap();
+        let path = store.game_path(STEAM_A, APP_CS2);
+        let accepted_bytes = fs::read(&path).unwrap();
+
+        let reopened = NotesStore::new(dir.path());
+        let mut too_long = reopened.load(STEAM_A, APP_CS2).unwrap();
+        assert_eq!(too_long, draft);
+        assert_eq!(too_long.get(original.id).unwrap().title, title);
+        assert_eq!(too_long.get(original.id).unwrap().body, body);
+
+        // The byte cutoff would now fall inside the final four-byte emoji.
+        // Storage must reject the whole edit, not panic, trim, or save a prefix.
+        too_long.notes[0].body.insert(prefix.len(), 'x');
+        assert!(!too_long.notes[0].body.is_char_boundary(MAX_BODY_BYTES));
+        assert!(matches!(
+            reopened.save(&too_long),
+            Err(NotesError::BodyTooLong { len, max })
+                if len == MAX_BODY_BYTES + 1 && max == MAX_BODY_BYTES
+        ));
+        assert_eq!(fs::read(&path).unwrap(), accepted_bytes);
+        assert_eq!(reopened.load(STEAM_A, APP_CS2).unwrap(), draft);
+    }
+
+    #[test]
+    fn stale_blank_draft_cannot_overwrite_multiline_notes_after_reopen() {
+        let dir = TestDir::new("stale-blank-multiline");
+        let store = NotesStore::new(dir.path());
+        let original = store.create_note(STEAM_A, APP_CS2, "攻略 🧩", "初稿").unwrap();
+        store.set_pinned(STEAM_A, APP_CS2, original.id, true).unwrap();
+        let sibling = store.create_note(STEAM_A, APP_CS2, "旁注", "不要改动 🎮").unwrap();
+        let mut blank = store.load(STEAM_A, APP_CS2).unwrap();
+        let entry = blank.notes.iter_mut().find(|n| n.id == original.id).unwrap();
+        entry.title.clear();
+        entry.body.clear();
+
+        let reopened = NotesStore::new(dir.path());
+        let newer = reopened
+            .update_note(STEAM_A, APP_CS2, original.id, None, Some("起点\n\n  🚀\r\n\r\n终点\n".into()))
+            .unwrap();
+        let path = reopened.game_path(STEAM_A, APP_CS2);
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(reopened.save(&blank), Err(NotesError::StaleDraft)));
+        drop(blank); // A cancelled edit issues no persistence call.
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let fresh = NotesStore::new(dir.path()).load(STEAM_A, APP_CS2).unwrap();
+        assert_eq!(fresh.get(original.id), Some(&newer));
+        assert!(fresh.get(original.id).unwrap().pinned);
+        assert_eq!(fresh.get(sibling.id), Some(&sibling));
+
+        // Blanking an existing note is allowed when deliberately saved
+        // against the current view; it must not delete the note or its sibling.
+        let mut fresh = fresh;
+        let entry = fresh.notes.iter_mut().find(|n| n.id == original.id).unwrap();
+        entry.title.clear();
+        entry.body.clear();
+        store.save(&fresh).unwrap();
+        assert_eq!(store.load(STEAM_A, APP_CS2).unwrap(), fresh);
+        assert_eq!(fresh.len(), 2);
+    }
+
+    #[test]
     fn stale_whole_document_cannot_replace_newer_notes_or_share_a_rebase() {
         let dir = TestDir::new("stale-document");
         let store = NotesStore::new(dir.path());

@@ -39,11 +39,25 @@ struct Grant(Option<(Arc<()>, Instant)>);
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl Grant {
     fn update(&mut self, proven: bool, checked: Instant, now: Instant) {
-        self.0 = (proven
-            && now
-                .checked_duration_since(checked)
-                .is_some_and(|age| age < TTL))
-        .then(|| (Arc::new(()), checked));
+        let fresh = |sample| {
+            now.checked_duration_since(sample)
+                .is_some_and(|age| age < TTL)
+        };
+        if !proven || !fresh(checked) {
+            self.0 = None;
+            return;
+        }
+        // The Tracker retires this grant before a selection changes. On a
+        // successful refresh of the same live connection, keep existing
+        // snapshots usable until their own deadline, not the new sample's.
+        if let Some((_, previous)) = &mut self.0
+            && fresh(*previous)
+            && *previous <= checked
+        {
+            *previous = checked;
+        } else {
+            self.0 = Some((Arc::new(()), checked));
+        }
     }
 
     fn observation(&self, now: Instant) -> Option<SdlOdinSourceObservation> {
@@ -270,6 +284,79 @@ mod tracking {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn m48x_same_endpoint_refresh_preserves_only_the_original_snapshot_lifetime() {
+            use crate::pads::transport_origin::TransportOrigin;
+            let at = Instant::now();
+            let key = (7, 41, 3u64);
+            let mut t = Tracker::default();
+            t.selected = Some(key);
+            t.grant.update(true, at, at);
+            let before = t.grant.observation(at).unwrap();
+
+            let checked = at + Duration::from_secs(1);
+            let published = checked + Duration::from_millis(25);
+            let (tx, rx) = mpsc::channel();
+            tx.send(true).unwrap();
+            t.pending = Some((rx, checked, true));
+            t.last = Some(checked);
+            t.scan(Some(key), published, |_| unreachable!());
+            let refreshed = t.grant.observation(published).unwrap();
+            assert_eq!(
+                local_origin_kind(before.at(published), Some(TransportOrigin::Unknown)),
+                Some(LocalButtonOrigin::OdinHandheld),
+                "a successful probe must not revoke an unexpired snapshot of the same source"
+            );
+            assert!(before.at(at + TTL - Duration::from_millis(1)));
+            assert!(!before.at(at + TTL), "refresh does not renew old snapshots");
+            assert!(refreshed.at(at + TTL));
+            assert_eq!(local_origin_kind(refreshed.at(published), Some(TransportOrigin::Virtual)), None);
+
+            let (tx, rx) = mpsc::channel();
+            tx.send(false).unwrap();
+            let revoked = published + Duration::from_millis(50);
+            t.pending = Some((rx, revoked, true));
+            t.last = Some(revoked);
+            t.scan(Some(key), revoked, |_| unreachable!());
+            assert!(!before.at(revoked));
+            assert!(!refreshed.at(revoked));
+            assert!(t.grant.observation(revoked).is_none());
+        }
+
+        #[test]
+        fn m48x_ambiguous_enumeration_does_not_restore_inflight_proof_when_the_same_key_returns() {
+            let at = Instant::now();
+            let key = (7, 41, 3u64);
+            let mut t = Tracker::default();
+            t.selected = Some(key);
+            t.grant.update(true, at, at);
+            let before = t.grant.observation(at).unwrap();
+            let (old_tx, old_rx) = mpsc::channel();
+            t.pending = Some((old_rx, at, true));
+
+            // The enumeration call passes None when two entries point to the
+            // same source path; losing uniqueness invalidates the old worker.
+            let later = at + Duration::from_millis(500);
+            t.scan(None, later, |_| unreachable!());
+            assert!(!before.at(later));
+            t.scan(Some(key), later, |_| unreachable!());
+            assert!(t.grant.observation(later).is_none());
+            old_tx.send(true).unwrap();
+            t.last = Some(later);
+            t.scan(Some(key), later, |_| unreachable!());
+            assert!(t.grant.observation(later).is_none(), "late answer cannot re-sign the reselected key");
+
+            let (new_tx, new_rx) = mpsc::channel();
+            new_tx.send(true).unwrap();
+            t.pending = Some((new_rx, later, true));
+            t.scan(Some(key), later, |_| unreachable!());
+            let new = t.grant.observation(later).unwrap();
+            assert!(new.at(later));
+            assert!(!before.at(later));
+            t.disconnect(key.0, key.1);
+            assert!(!new.at(later));
+        }
+
         #[test]
         fn w52_sdl_odin_source_disconnect_and_inflight_replug_are_fail_closed() {
             let at = Instant::now();

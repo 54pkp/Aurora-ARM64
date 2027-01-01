@@ -46,32 +46,49 @@ fn inode_lease(file: std::fs::File, maintenance: bool) -> std::io::Result<std::f
 }
 
 pub(super) fn entry(args: &[OsString]) -> Option<i32> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let run = arm::run;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let run = |_| Err("requires Linux ARM64".into());
+
+    entry_with(
+        args,
+        run,
+        |line| println!("{line}"),
+        |line| eprintln!("{line}"),
+    )
+}
+
+// Keep argument, output and exit-status behavior testable without running the
+// Linux maintenance backend or touching a Steam installation.
+fn entry_with(
+    args: &[OsString],
+    run: impl FnOnce(bool) -> Result<(usize, usize, usize), String>,
+    mut stdout: impl FnMut(std::fmt::Arguments<'_>),
+    mut stderr: impl FnMut(std::fmt::Arguments<'_>),
+) -> Option<i32> {
     let apply = match mode(args)? {
         Ok(apply) => apply,
         Err(err) => {
-            eprintln!("{err}");
+            stderr(format_args!("{err}"));
             return Some(2);
         }
     };
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let result = arm::run(apply);
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let result: Result<(usize, usize, usize), String> = Err("requires Linux ARM64".into());
-    Some(match result {
+    Some(match run(apply) {
         Ok((existing, added, missing)) => {
-            println!(
+            stdout(format_args!(
                 "lepton app=3029110 mode={} existing={existing} added={added} missing={missing}",
                 if apply { "apply" } else { "check" }
-            );
+            ));
             if missing == 0 {
                 0
             } else {
-                eprintln!("Lepton repair check found missing links in the reviewed installation. The read-only check did not apply a repair.");
+                stderr(format_args!("Lepton repair check found missing links in the reviewed installation. The read-only check did not apply a repair."));
                 3
             }
         }
         Err(err) => {
-            eprintln!("Lepton maintenance refused or failed: {err}");
+            stderr(format_args!("Lepton maintenance refused or failed: {err}"));
             1
         }
     })
@@ -649,6 +666,82 @@ mod tests {
         ] {
             assert!(matches!(invoke(&args), Some(Err(_))));
         }
+    }
+
+    fn run_check(
+        args: &[&str],
+        run: impl FnOnce(bool) -> Result<(usize, usize, usize), String>,
+    ) -> (Option<i32>, Vec<String>, Vec<String>) {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = entry_with(
+            &args,
+            run,
+            |line| stdout.push(line.to_string()),
+            |line| stderr.push(line.to_string()),
+        );
+        (code, stdout, stderr)
+    }
+
+    #[test]
+    fn w53_lepton_check_retry_uses_only_current_read_only_result() {
+        for failure in [
+            "preflight: process check: operation interrupted",
+            "library: Lepton installation is not complete. Check Downloads for the current transfer or an interrupted install before repairing.",
+            "library: Lepton rootfs identity or link plan changed; no automatic cleanup.",
+        ] {
+            let (code, stdout, stderr) = run_check(&[CMD], |apply| {
+                assert!(!apply, "a check must never apply a repair");
+                Err(failure.into())
+            });
+            assert_eq!(code, Some(1));
+            assert!(
+                stdout.is_empty(),
+                "a refusal must not print readiness counts"
+            );
+            assert_eq!(
+                stderr,
+                [format!("Lepton maintenance refused or failed: {failure}")]
+            );
+
+            let (code, stdout, stderr) = run_check(&[CMD], |apply| {
+                assert!(!apply, "retry must also be read-only");
+                Ok((2, 0, 1))
+            });
+            assert_eq!(code, Some(3));
+            assert_eq!(
+                stdout,
+                ["lepton app=3029110 mode=check existing=2 added=0 missing=1"]
+            );
+            assert_eq!(
+                stderr,
+                ["Lepton repair check found missing links in the reviewed installation. The read-only check did not apply a repair."]
+            );
+        }
+        let (code, stdout, stderr) = run_check(&[CMD], |apply| {
+            assert!(!apply, "a ready check still must be read-only");
+            Ok((3, 0, 0))
+        });
+        assert_eq!(code, Some(0));
+        assert_eq!(
+            stdout,
+            ["lepton app=3029110 mode=check existing=3 added=0 missing=0"]
+        );
+        assert!(
+            stderr.is_empty(),
+            "no stale failure survives a successful check"
+        );
+    }
+
+    #[test]
+    fn w53_unconfirmed_lepton_retry_never_calls_backend() {
+        let (code, stdout, stderr) = run_check(&[CMD, "--apply"], |_| {
+            panic!("an unconfirmed apply must not reach the maintenance backend")
+        });
+        assert_eq!(code, Some(2));
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, [USAGE]);
     }
 }
 

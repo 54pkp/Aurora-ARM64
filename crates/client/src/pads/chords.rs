@@ -1487,6 +1487,124 @@ mod tests {
     }
 
     #[test]
+    fn m48x_guide_repeat_retains_release_owner_across_reentry_and_reset() {
+        use GamepadButton::*;
+        use GuideChordAction::*;
+
+        for snapshots in [false, true] {
+            let mut mask = 0;
+            let mut rec = GuideChordRecognizer::new();
+            let mut edge = |rec: &mut GuideChordRecognizer, button: GamepadButton, down, at| {
+                if !snapshots {
+                    return rec.on_button(button, down, at).into_iter().collect::<Vec<_>>();
+                }
+                if down {
+                    mask |= button.bit();
+                } else {
+                    mask &= !button.bit();
+                }
+                rec.update_xinput_mask(mask, at)
+            };
+
+            assert!(edge(&mut rec, Y, true, 1).is_empty());
+            assert!(edge(&mut rec, Guide, true, 10).is_empty());
+            assert!(!rec.should_swallow_button(Y));
+            assert!(edge(&mut rec, Y, false, 11).is_empty());
+            assert!(!rec.last_event_swallowed());
+            assert_eq!(edge(&mut rec, DpadRight, true, 20), vec![VolumeUp]);
+            assert!(rec.last_event_swallowed());
+            assert!(edge(&mut rec, DpadRight, true, 419).is_empty());
+            assert_eq!(edge(&mut rec, DpadRight, true, 420), vec![VolumeUp]);
+            assert!(rec.tick(420).is_empty(), "same instant cannot repeat twice");
+            assert!(edge(&mut rec, Guide, false, 421).is_empty());
+            assert!(rec.should_swallow_button(DpadRight));
+
+            assert!(edge(&mut rec, Guide, true, 422).is_empty());
+            assert!(edge(&mut rec, DpadRight, true, 423).is_empty());
+            assert!(rec.should_swallow_button(DpadRight), "old gesture owns key-up");
+            assert_eq!(edge(&mut rec, A, true, 424), vec![ToggleQuickAccess]);
+            assert!(edge(&mut rec, A, true, 425).is_empty());
+            assert!(edge(&mut rec, A, false, 426).is_empty());
+            assert!(rec.last_event_swallowed());
+            assert!(edge(&mut rec, DpadRight, false, 427).is_empty());
+            assert!(rec.last_event_swallowed());
+            assert_eq!(edge(&mut rec, DpadRight, true, 428), vec![VolumeUp]);
+
+            // The caller's reset boundary has no key-up. It retires the old
+            // repeater and consumption ownership without changing defaults.
+            rec.reset();
+            assert!(!rec.is_guide_held());
+            assert!(!rec.should_swallow_button(DpadRight));
+            assert!(!rec.last_event_swallowed());
+            assert!(edge(&mut rec, Guide, false, 429).is_empty());
+            assert!(edge(&mut rec, DpadRight, false, 430).is_empty());
+            assert!(rec.tick(828).is_empty());
+            assert!(edge(&mut rec, A, true, 829).is_empty());
+            assert!(!rec.last_event_swallowed());
+            assert!(edge(&mut rec, A, false, 830).is_empty());
+            assert!(!rec.last_event_swallowed());
+            assert!(edge(&mut rec, Guide, true, 831).is_empty());
+            assert_eq!(edge(&mut rec, Guide, false, 832), vec![OpenSteamMenu]);
+        }
+    }
+
+    #[test]
+    fn m48x_guide_long_hold_uses_only_fresh_press_at_exact_boundary() {
+        use GamepadButton::*;
+        use GuideChordAction::*;
+
+        for snapshots in [false, true] {
+            let mut mask = 0;
+            let mut rec = GuideChordRecognizer::new();
+            let mut edge = |rec: &mut GuideChordRecognizer, button: GamepadButton, down, at| {
+                if !snapshots {
+                    return rec.on_button(button, down, at).into_iter().collect::<Vec<_>>();
+                }
+                if down {
+                    mask |= button.bit();
+                } else {
+                    mask &= !button.bit();
+                }
+                rec.update_xinput_mask(mask, at)
+            };
+
+            assert!(edge(&mut rec, Guide, true, 10).is_empty());
+            assert!(edge(&mut rec, B, true, 20).is_empty());
+            assert!(rec.force_close_progress(1_519).is_some_and(|p| p < 1.0));
+            assert!(edge(&mut rec, B, false, 1_520).is_empty());
+            assert!(rec.last_event_swallowed());
+            assert!(rec.force_close_progress(1_520).is_none());
+            assert!(rec.tick(1_520).is_empty(), "released hold cannot mature");
+
+            assert!(edge(&mut rec, B, true, 1_521).is_empty());
+            assert!(edge(&mut rec, Guide, false, 1_522).is_empty());
+            assert!(rec.should_swallow_button(B));
+            assert!(edge(&mut rec, Guide, true, 1_523).is_empty());
+            assert!(edge(&mut rec, B, true, 1_524).is_empty());
+            assert!(edge(&mut rec, Y, true, 1_525).is_empty());
+            assert!(!rec.should_swallow_button(Y));
+            assert!(edge(&mut rec, Y, false, 1_526).is_empty());
+            assert!(!rec.last_event_swallowed());
+            assert!(rec.force_close_progress(1_526).is_none(), "old B must not rearm");
+            assert!(edge(&mut rec, B, false, 1_527).is_empty());
+            assert!(rec.last_event_swallowed());
+            assert!(edge(&mut rec, B, true, 1_528).is_empty());
+            assert!(rec.tick(3_027).is_empty());
+            assert_eq!(rec.tick(3_028), vec![ForceCloseActiveGame]);
+            assert!(edge(&mut rec, B, true, 3_028).is_empty());
+            assert!(rec.tick(3_029).is_empty());
+            assert!(edge(&mut rec, Guide, false, 3_030).is_empty());
+            assert!(edge(&mut rec, B, false, 3_031).is_empty());
+            assert!(rec.last_event_swallowed());
+            assert!(!rec.should_swallow_button(B));
+            assert!(edge(&mut rec, B, true, 3_032).is_empty());
+            assert!(!rec.last_event_swallowed());
+            assert!(edge(&mut rec, B, false, 3_033).is_empty());
+            assert!(!rec.last_event_swallowed());
+        }
+    }
+
+    #[test]
     fn zero_repeat_interval_is_clamped_to_prevent_same_ms_spam() {
         let mut rec = GuideChordRecognizer::with_config(GuideChordConfig {
             repeat_initial_delay_ms: 100,

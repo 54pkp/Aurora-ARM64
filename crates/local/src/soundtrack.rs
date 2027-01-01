@@ -264,7 +264,10 @@ pub fn enumerate_soundtrack_tracks(soundtrack_dir: &Path) -> Result<SoundtrackAl
                 stack.push((path, child_segments, depth + 1));
                 continue;
             }
-            if !meta.is_file() {
+            // The transport cannot play zero-byte files. Advertising one here would
+            // invalidate the whole displayed album instead of just skipping that row.
+            let size_bytes = meta.len();
+            if !meta.is_file() || size_bytes == 0 {
                 continue;
             }
             let Some(format) = AudioFormat::from_path(&path) else {
@@ -295,7 +298,7 @@ pub fn enumerate_soundtrack_tracks(soundtrack_dir: &Path) -> Result<SoundtrackAl
                     format,
                     disc_number,
                     track_number,
-                    size_bytes: meta.len(),
+                    size_bytes,
                 },
             ));
         }
@@ -786,6 +789,50 @@ mod tests {
         assert_eq!(replaced.tracks[0].size_bytes, 11);
         assert_eq!(replaced.tracks[1], initial.tracks[1]);
         assert_eq!(replaced.total_bytes(), 19);
+    }
+
+    #[test]
+    fn skips_zero_byte_tracks_without_collapsing_duplicate_discs() {
+        let tmp = TempDir::new("zero-byte-multi-disc");
+        let ost_dir = tmp.path().join("Lib/steamapps/music/Synthetic OST");
+        let paths = [
+            "CD 10/Track 01.flac",
+            "CD 2/Track 02.flac",
+            "CD 2/Track 01.flac",
+        ];
+        for rel in paths {
+            write_file(&ost_dir.join(rel), b"fixture");
+        }
+        let empty = ost_dir.join("CD 2/Track 03.flac");
+        write_file(&empty, b"");
+
+        let initial = enumerate_soundtrack_tracks(&ost_dir).expect("scan with empty file");
+        let rels = |album: &SoundtrackAlbum| {
+            album.tracks.iter().map(|row| row.relative_path.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(rels(&initial), [paths[2], paths[1], paths[0]]);
+        assert_eq!(initial.tracks[0].title, initial.tracks[2].title);
+        assert_ne!(initial.tracks[0].path, initial.tracks[2].path);
+        assert_eq!(initial.total_bytes(), 21);
+
+        write_file(&empty, b"ready");
+        let filled = enumerate_soundtrack_tracks(&ost_dir).expect("rescan after file fills");
+        assert_eq!(rels(&filled), [paths[2], paths[1], "CD 2/Track 03.flac", paths[0]]);
+        assert_eq!(filled.total_bytes(), 26);
+
+        fs::remove_file(&empty).expect("remove only the synthetic file");
+        let removed = enumerate_soundtrack_tracks(&ost_dir).expect("rescan missing file");
+        assert_eq!(removed.tracks, initial.tracks);
+    }
+
+    #[test]
+    fn zero_byte_only_album_has_no_tracks() {
+        let tmp = TempDir::new("zero-byte-only");
+        let ost_dir = tmp.path().join("Lib/steamapps/music/Synthetic Empty OST");
+        write_file(&ost_dir.join("Disc 1/Track 01.OGG"), b"");
+        let album = enumerate_soundtrack_tracks(&ost_dir).expect("enumerate valid album dir");
+        assert!(album.is_empty());
+        assert_eq!(album.total_bytes(), 0);
     }
 
     #[test]

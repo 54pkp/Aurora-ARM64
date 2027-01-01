@@ -2436,6 +2436,71 @@ mod tests {
 
 
     #[test]
+    fn same_display_title_keeps_each_launch_profile_on_rename_and_refresh() {
+        let row = |app_id, exe: &str, args: &str, icon: &str| Shortcut {
+            name: "Twin.exe".into(),
+            exe: exe.into(),
+            start_dir: "/fixture/games".into(),
+            launch_options: args.into(),
+            icon: icon.into(),
+            app_id,
+            ..Shortcut::default()
+        };
+        let a = row(0x8000_0101, "/fixture/shared", "--profile alpha", "/fixture/a.png");
+        let b = row(0x8000_0102, "/fixture/shared", "--profile beta", "/fixture/b.png");
+        let c = row(0x8000_0103, "/fixture/other", "--profile alpha", "/fixture/c.png");
+
+        let mut doc = ShortcutVdf::empty();
+        for (index, (entry, tag)) in [(&a, "Alpha"), (&b, "Beta"), (&c, "Other")].into_iter().enumerate() {
+            assert_eq!(doc.upsert(entry, &[tag]), Ok(UpsertOutcome::Inserted {
+                index,
+                app_id: entry.app_id,
+            }));
+        }
+        let initial_bytes = doc.to_bytes();
+        let initial_rows = super::parse(&initial_bytes);
+        assert_eq!(initial_rows, [a.clone(), b.clone(), c.clone()]);
+        assert!(initial_rows.iter().all(|entry| entry.display_name() == "Twin"));
+        assert!(!initial_rows[0].same_import(&initial_rows[1]));
+        assert!(!initial_rows[0].same_import(&initial_rows[2]));
+
+        // Simulate an external writer changing only AppName, then reversing
+        // the VDF row order. Neither index nor the old display title is identity.
+        let mut edited = ShortcutVdf::parse_bytes(&initial_bytes).unwrap();
+        edited.entries[0].set_str_field("AppName", "Renamed Twin");
+        edited.entries.reverse();
+        edited.reindex_sequential();
+        let refresh_bytes = edited.to_bytes();
+        let renamed = Shortcut { name: "Renamed Twin".into(), ..a.clone() };
+        let expected = [c.clone(), b.clone(), renamed.clone()];
+        let first_refresh = super::parse(&refresh_bytes);
+        assert_eq!(first_refresh, expected);
+        assert_eq!(super::parse(&refresh_bytes), first_refresh);
+        assert_eq!(a.dedup_key(), first_refresh[2].dedup_key());
+        assert!(!a.same_import(&first_refresh[2]), "an old selection must be revalidated");
+        assert!(b.same_import(&first_refresh[1]));
+        assert!(c.same_import(&first_refresh[0]));
+
+        // An idempotent re-add with the stale title must not rename the edited
+        // row back, overwrite either neighbor, or add a fourth row.
+        let mut refreshed = ShortcutVdf::parse_bytes(&refresh_bytes).unwrap();
+        assert_eq!(refreshed.to_shortcuts(), expected);
+        assert_eq!(refreshed.upsert(&a, &["Alpha"]), Ok(UpsertOutcome::Unchanged {
+            index: 2,
+            app_id: a.app_id,
+        }));
+        assert_eq!(refreshed.upsert(&b, &["Beta"]), Ok(UpsertOutcome::Unchanged {
+            index: 1,
+            app_id: b.app_id,
+        }));
+        assert_eq!(refreshed.dedup(), 0);
+        assert_eq!(refreshed.to_bytes(), refresh_bytes);
+        assert_eq!(refreshed.entries()[0].tags(), ["Other"]);
+        assert_eq!(refreshed.entries()[1].tags(), ["Beta"]);
+        assert_eq!(refreshed.entries()[2].tags(), ["Alpha"]);
+    }
+
+    #[test]
     fn shortcut_sparse_group_add_uses_unoccupied_keys_in_binary_roundtrip() {
         let mut doc = ShortcutVdf::empty();
         let kiosk = sample_chinese_shortcut();

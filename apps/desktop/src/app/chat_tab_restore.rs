@@ -939,4 +939,96 @@ mod tests {
         assert!(next.items(&session, &state, &saved, scope, 1).is_empty());
         assert!(state.group_messages.is_empty());
     }
+
+    #[test]
+    fn m48y_restore_dedupes_same_ids_and_never_transfers_selection_between_owners() {
+        let room = Target::Group(50, 51);
+        let other_room = Target::Group(50, 52);
+        let dm = Target::Friend(51);
+        let mut saved: Saved = serde_json::from_value(serde_json::json!({
+            "accounts": {
+                "11": [
+                    {"Group":[50,51]}, {"Friend":51}, {"Group":[50,51]},
+                    {"Group":[50,52]}, {"Friend":11}, {"Friend":51}
+                ],
+                "12": [{"Group":[50,51]}, {"Group":[50,51]}]
+            }
+        })).unwrap();
+        assert_eq!(saved.entries(11), &[room, dm, other_room]);
+        assert_eq!(saved.entries(12), &[room]);
+
+        let (mut state, mut session) = (State::default(), Session::default());
+        let a = login(&mut session, &mut state, &mut saved, 11, 7);
+        let roster = || Event::ChatGroups(vec![group(9, &[51, 52])]);
+        step(&mut session, &mut state, &mut saved, roster());
+        let mut old = View::request(&session, &state, &saved, a, 1, 1).unwrap();
+        let rows = old.items(&session, &state, &saved, a, 1);
+        // The numeric ID shared with the room does not confer DM authority.
+        assert_eq!(rows.iter().map(|row| row.target).collect::<Vec<_>>(), vec![room, other_room]);
+        let stale = rows[0];
+        assert!(old.permits(&session, &state, &saved, a, 1, stale));
+
+        let b = login(&mut session, &mut state, &mut saved, 12, 8);
+        step(&mut session, &mut state, &mut saved, roster());
+        let fresh_b = View::request(&session, &state, &saved, b, 1, 1).unwrap();
+        let own = fresh_b.items(&session, &state, &saved, b, 1);
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].target, room);
+        assert!(fresh_b.permits(&session, &state, &saved, b, 1, own[0]));
+        assert!(!fresh_b.permits(&session, &state, &saved, b, 1, stale));
+        assert!(!old.close(&session, &state, &mut saved, b, 1, stale));
+
+        let leave = Event::ChatGroupRemoved(50);
+        state.apply(&leave);
+        assert_eq!(session.observe(&state, &leave, &mut saved), vec![room]);
+        step(&mut session, &mut state, &mut saved, roster());
+        assert!(saved.entries(12).is_empty());
+        assert!(!fresh_b.permits(&session, &state, &saved, b, 1, own[0]));
+        assert_eq!(saved.entries(11), &[room, dm, other_room]);
+
+        let a_again = login(&mut session, &mut state, &mut saved, 11, 9);
+        step(&mut session, &mut state, &mut saved, roster());
+        let restored = View::request(&session, &state, &saved, a_again, 1, 1).unwrap();
+        let new_item = restored.items(&session, &state, &saved, a_again, 1)[0];
+        assert_eq!(new_item.target, room);
+        assert!(restored.permits(&session, &state, &saved, a_again, 1, new_item));
+        assert!(!restored.permits(&session, &state, &saved, a_again, 1, stale));
+        assert!(state.chats.is_empty() && state.group_messages.is_empty());
+    }
+
+    #[test]
+    fn m48y_restore_continuous_visit_cannot_rearm_a_withdrawn_selection() {
+        let (mut state, mut session, mut saved) =
+            (State::default(), Session::default(), Saved::default());
+        enable(&mut saved, 11);
+        let scope = login(&mut session, &mut state, &mut saved, 11, 7);
+        let roster = group(9, &[51]);
+        let room = Target::Group(50, 51);
+        step(&mut session, &mut state, &mut saved, Event::ChatGroups(vec![roster.clone()]));
+        let revision = saved.revision();
+        assert!(session.record(&state, &mut saved, scope, revision, room));
+        let revision = saved.revision();
+        let mut old = View::request(&session, &state, &saved, scope, 1, 1).unwrap();
+        let stale = old.items(&session, &state, &saved, scope, 1)[0];
+        assert!(old.permits(&session, &state, &saved, scope, 1, stale));
+
+        // The actor can drain both updates before the next paint. Temporary
+        // ambiguity withdraws authority but must not delete a dormant tab.
+        step(&mut session, &mut state, &mut saved,
+            Event::ChatGroups(vec![roster.clone(), group(9, &[52])]));
+        assert_eq!(saved.entries(11), &[room]);
+        assert!(!old.permits(&session, &state, &saved, scope, 1, stale));
+        step(&mut session, &mut state, &mut saved, Event::ChatGroups(vec![roster]));
+        assert_eq!(saved.revision(), revision);
+        assert!(old.items(&session, &state, &saved, scope, 1).is_empty());
+        assert!(!old.permits(&session, &state, &saved, scope, 1, stale));
+        assert!(!old.close(&session, &state, &mut saved, scope, 1, stale));
+
+        let fresh = View::request(&session, &state, &saved, scope, 1, 2).unwrap();
+        let items = fresh.items(&session, &state, &saved, scope, 1);
+        assert_eq!(items.len(), 1);
+        assert!(items[0] == stale); // same witness, new explicit view
+        assert!(fresh.permits(&session, &state, &saved, scope, 1, items[0]));
+        assert!(state.chats.is_empty() && state.group_messages.is_empty());
+    }
 }

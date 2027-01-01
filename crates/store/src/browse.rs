@@ -5,7 +5,7 @@
 use crate::{Result, StoreClient};
 use model::AppId;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const API: &str = "https://api.steampowered.com";
 const VIDEO: &str = "https://video.akamai.steamstatic.com/store_trailers";
@@ -74,7 +74,7 @@ impl StoreClient {
     pub async fn browse(&self, ids: &[AppId]) -> Result<Vec<BrowseInfo>> {
         let Some(req) = self.browse_request(ids)? else { return Ok(Vec::new()); };
         let resp: Envelope<RawItems> = self.cached_json(req, crate::DETAILS_FOR).await?;
-        Ok(resp.response.store_items.into_iter().map(BrowseInfo::from).collect())
+        Ok(resp.response.into_requested(ids))
     }
 
     /// An explicit retry after a classification omission needs new evidence:
@@ -83,7 +83,7 @@ impl StoreClient {
     pub async fn browse_fresh(&self, ids: &[AppId]) -> Result<Vec<BrowseInfo>> {
         let Some(req) = self.browse_request(ids)? else { return Ok(Vec::new()); };
         let resp: Envelope<RawItems> = req.send().await?.error_for_status()?.json().await?;
-        Ok(resp.response.store_items.into_iter().map(BrowseInfo::from).collect())
+        Ok(resp.response.into_requested(ids))
     }
 
     fn browse_request(&self, ids: &[AppId]) -> Result<Option<reqwest::RequestBuilder>> {
@@ -219,7 +219,23 @@ struct Envelope<T> {
 #[derive(Deserialize)]
 struct RawItems {
     #[serde(default, deserialize_with = "null_default")]
-    store_items: Vec<RawItem>,
+    // An empty position carries no identity, unlike a typed item with
+    // invalid descriptor data, which must still fail decoding.
+    store_items: Vec<Option<RawItem>>,
+}
+
+impl RawItems {
+    fn into_requested(self, ids: &[AppId]) -> Vec<BrowseInfo> {
+        let requested: HashSet<_> = ids.iter().copied().filter(|&id| id != 0).collect();
+        // GetItems hydrates IDs; a missing row supplies no metadata. Do not
+        // collapse duplicate rows here: exact-identity consumers detect them.
+        self.store_items
+            .into_iter()
+            .flatten()
+            .filter(|item| requested.contains(&item.appid))
+            .map(BrowseInfo::from)
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -428,7 +444,7 @@ mod tests {
             {"appid":1,"tagids":null,"trailers":{"highlights":null}},
             {"appid":2,"content_descriptorids":[4],"tagids":[19]}
         ]}"#).unwrap();
-        let rows: Vec<_> = items.store_items.into_iter().map(super::BrowseInfo::from).collect();
+        let rows = items.into_requested(&[1, 2]);
         assert!(rows[0].tags.is_empty() && rows[0].trailers.is_empty());
         assert_eq!(rows[1].content_descriptors, [4]);
         assert_eq!(rows[1].tags, [19]);
@@ -487,5 +503,50 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].url, "https://store.steampowered.com/news/1");
         assert_eq!(parsed[1].url, "");
+    }
+
+    #[test]
+    fn m48z_sparse_browse_batch_preserves_only_requested_real_rows() {
+        let response: super::Envelope<super::RawItems> = serde_json::from_str(r#"{
+            "response":{"store_items":[
+                null, {}, {"appid":0,"tagids":[88]},
+                {"appid":70,"tagids":[99]},
+                {"appid":42,"tagids":null,"content_descriptorids":[4]},
+                {"appid":11,"tagids":[19],"reviews":{"summary_filtered":{
+                    "review_count":12,"percent_positive":75
+                }}}
+            ]}
+        }"#).unwrap();
+        let rows = response.response.into_requested(&[11, 42, 42, 0, 99]);
+        assert_eq!(rows.iter().map(|row| row.app_id).collect::<Vec<_>>(), [42, 11]);
+        assert!(rows[0].tags.is_empty());
+        assert_eq!(rows[0].content_descriptors, [4]);
+        assert_eq!(rows[1].tags, [19]);
+        assert_eq!(rows[1].reviews.as_ref().unwrap().count, 12);
+    }
+
+    #[test]
+    fn m48z_empty_hydration_has_no_rows_and_ambiguity_stays_visible() {
+        let decode = |json: &str| {
+            serde_json::from_str::<super::Envelope<super::RawItems>>(json)
+        };
+        for json in [
+            r#"{"response":{"store_items":[null, {"appid":70}, {}, {"appid":0}]}}"#,
+            r#"{"response":{"store_items":null}}"#,
+            r#"{"response":{}}"#,
+        ] {
+            assert!(decode(json).unwrap().response.into_requested(&[42, 0]).is_empty());
+        }
+        let rows = decode(r#"{"response":{"store_items":[
+            {"appid":42,"content_descriptorids":[4]},
+            {"appid":42,"content_descriptorids":[5]}
+        ]}}"#).unwrap().response.into_requested(&[42]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].content_descriptors, [4]);
+        assert_eq!(rows[1].content_descriptors, [5]);
+        assert!(decode(r#"{"response":{"store_items":[{"appid":42,"content_descriptorids":null}]}}"#).is_err());
+        assert!(decode(r#"{"response":{"store_items":[{"appid":42,"content_descriptorids":"missing"}]}}"#).is_err());
+        assert!(decode(r#"{"response":{"store_items":[{"appid":"42"}]}}"#).is_err());
+        assert!(decode("{}").is_err());
     }
 }

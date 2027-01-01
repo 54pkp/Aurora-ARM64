@@ -1725,6 +1725,93 @@ mod tests {
     }
 
     #[test]
+    fn m48x_catalog_fallback_labels_do_not_select_a_same_named_or_revised_layout() {
+        let mut row = synthetic_layout_detail(80, 42);
+        row.title = Some("Twin layout".into());
+        row.file_description = Some("Twin \t layout\n\u{200e}".into());
+        row.short_description = Some("Camera \t controls".into());
+        row.creator = Some(7);
+        row.hcontent_file = Some(700);
+        row.time_updated = Some(4);
+        let twin = PublishedFileDetails { publishedfileid: Some(81), ..row.clone() };
+        let revised = PublishedFileDetails { time_updated: Some(5), ..row.clone() };
+        let unversioned = PublishedFileDetails { time_updated: None, ..row.clone() };
+
+        let catalogue = page_items(vec![twin.clone(), row.clone()], 42);
+        assert_eq!(catalogue.iter().map(|r| r.id).collect::<Vec<_>>(), [81, 80]);
+        assert!(catalogue.iter().all(|r| r.title == "Twin layout" && r.description == "Camera controls"));
+        let reviewed = catalogue.iter().find(|r| r.id == 80).unwrap();
+        assert!(review_version_matches(reviewed, &row));
+        assert!(!review_version_matches(reviewed, &twin));
+        assert!(!review_version_matches(reviewed, &revised));
+        assert!(!review_version_matches(reviewed, &unversioned));
+
+        let refreshed = page_items(vec![revised.clone(), twin.clone()], 42);
+        assert_eq!(refreshed[0].id, reviewed.id);
+        assert_eq!(refreshed[0].title, reviewed.title);
+        assert_eq!(refreshed[0].description, reviewed.description);
+        assert!(review_version_matches(&refreshed[0], &revised));
+        assert!(!review_version_matches(&refreshed[0], &row));
+        assert!(review_version_matches(&refreshed[1], &twin));
+    }
+
+    #[test]
+    fn m48x_catalog_fallback_cursor_keeps_the_committed_normalized_search_and_sort() {
+        use std::future::{Future, ready};
+        use std::task::{Context, Poll, Waker};
+        fn resolve<T>(future: impl Future<Output = T>) -> T {
+            match std::pin::pin!(future).as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(value) => value,
+                Poll::Pending => panic!("synthetic catalogue response must resolve immediately"),
+            }
+        }
+
+        let committed = CommunityQuery::new("  gyro\u{0000} aim  ", CommunitySort::Recent);
+        let normalized = CommunityQuery::new("gyro aim", CommunitySort::Recent);
+        let primary = QueryMode::KvApp;
+        let alternate = QueryMode::KvAppId;
+        let mut trace = Vec::new();
+        let first = resolve(query_pages_scoped(42, None, &committed, |mode, page| {
+            trace.push((mode, page));
+            let rows = match mode {
+                QueryMode::KvApp => vec![synthetic_layout_detail(80, 73)],
+                QueryMode::KvAppId => vec![synthetic_layout_detail(81, 42)],
+            };
+            ready(synthetic_query_response(120, rows))
+        })).unwrap();
+        assert_eq!(trace, [(primary, 1), (alternate, 1)]);
+        assert_eq!(first.items[0].id, 81);
+        let cursor = first.next.unwrap();
+        for next in [
+            CommunityQuery::new("gyro", CommunitySort::Recent),
+            CommunityQuery::new("gyro aim", CommunitySort::Votes),
+        ] {
+            assert!(resolve(query_pages_scoped(42, Some(cursor.clone()), &next, |_, _| -> std::future::Ready<Result<CPublishedFileQueryFilesResponse, String>> {
+                panic!("changed search or sort cannot dispatch the old fallback cursor");
+            })).is_err());
+        }
+
+        trace.clear();
+        let continued = resolve(query_pages_scoped(42, Some(cursor), &normalized, |mode, page| {
+            trace.push((mode, page));
+            let request = mode.build_scoped_request(42, page, &normalized);
+            assert_eq!(request.search_text.as_deref(), Some("gyro aim"));
+            assert_eq!(request.query_type, Some(1));
+            assert_eq!(request.required_kv_tags[0].key.as_deref(), Some("appid"));
+            let rows = if page == 2 {
+                vec![synthetic_layout_detail(82, 73)]
+            } else {
+                vec![synthetic_layout_detail(83, 42)]
+            };
+            ready(synthetic_query_response(120, rows))
+        })).unwrap();
+        assert_eq!(trace, [(alternate, 2), (alternate, 3)]);
+        assert_eq!(continued.items.iter().map(|r| r.id).collect::<Vec<_>>(), [83]);
+        let next = continued.next.unwrap();
+        assert_eq!((next.mode, next.page, next.query), (alternate, 4, normalized));
+    }
+
+    #[test]
     fn layout_falls_back_to_short_description() {
         let detail = PublishedFileDetails {
             publishedfileid: Some(42),

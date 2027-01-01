@@ -145,10 +145,35 @@ struct Raw {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawResponse {
-    definitions: Option<Vec<RawDef>>,
+    definitions: Option<Vec<RawCatalogDefinition>>,
     #[serde(deserialize_with = "u64_str_or_num")]
     total_count: u64,
     next_cursor: Option<String>,
+}
+
+
+// Read only the visibility discriminator for explicitly inactive rows. Their
+// unrelated legacy fields must not prevent browsing the visible definitions
+// or using the page cursor. Everything else still needs the typed decoder.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawCatalogDefinition {
+    Inactive {
+        #[serde(rename = "active", deserialize_with = "explicit_inactive")]
+        _active: (),
+    },
+    Listing(RawDef),
+}
+
+fn explicit_inactive<'de, D>(d: D) -> std::result::Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if bool::deserialize(d)? {
+        Err(serde::de::Error::custom("not an explicitly inactive reward"))
+    } else {
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -269,7 +294,8 @@ fn page(r: RawResponse) -> RewardPage {
         .definitions
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|d| {
+        .filter_map(|entry| {
+            let RawCatalogDefinition::Listing(d) = entry else { return None; };
             if d.active == Some(false) {
                 return None;
             }
@@ -464,5 +490,57 @@ mod tests {
         assert_eq!(p.items.len(), 1);
         assert_eq!(p.items[0].cost, Some(250));
         assert_eq!(p.items[0].image, "");
+    }
+
+    #[test]
+    fn inactive_malformed_reward_does_not_hide_later_pages_or_visible_siblings() {
+        let raw: Raw = serde_json::from_str(r#"{"response":{
+            "definitions":[
+                {"defid":{"retired":"old"},"active":false,"community_item_data":"old format"},
+                {"appid":440,"defid":7,"community_item_class":14,"active":true},
+                {"appid":440,"defid":7,"community_item_class":14,"active":true},
+                {"appid":440,"defid":7,"community_item_class":14,"active":true,"point_cost":"4"}
+            ],"total_count":"5","next_cursor":" page-2 "
+        }}"#).unwrap();
+        let first = page(raw.response);
+        assert_eq!((first.items.len(), first.total, first.next.as_deref()), (3, 5, Some("page-2")));
+        let first_item = &first.items[0];
+        assert_eq!(first_item.cost, None);
+        assert!(!first_item.quote_invalid);
+        assert_eq!(first_item.community_key(), None, "missing ownership association stays unknown");
+        assert_eq!(first_item, &first.items[1], "exact overlap is still available to caller dedup");
+        assert_eq!(first_item.key(), first.items[2].key());
+        assert_ne!(first_item, &first.items[2], "caller must still see conflicting duplicate");
+        let query = build_reward_query(&[class::AVATAR_FRAME], &[440], first.next.as_deref(), 24, "english");
+        for (key, value) in [("cursor", "page-2"), ("community_item_classes[0]", "14"), ("appids[0]", "440")] {
+            assert!(query.iter().any(|(k, v)| k == key && v == value));
+        }
+        let raw: Raw = serde_json::from_str(r#"{"response":{
+            "definitions":[{"active":false,"community_item_data":17}],
+            "total_count":5,"next_cursor":"page-3"
+        }}"#).unwrap();
+        let empty = page(raw.response);
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.next.as_deref(), Some("page-3"));
+        let raw: Raw = serde_json::from_str(r#"{"response":{
+            "definitions":[{"appid":440,"defid":8,"community_item_class":14,"point_cost":"1"}],
+            "total_count":5,"next_cursor":" "
+        }}"#).unwrap();
+        let last = page(raw.response);
+        assert_eq!((last.items[0].defid, last.total, last.next), (8, 5, None));
+    }
+
+    #[test]
+    fn invalid_or_ambiguous_visible_reward_is_not_treated_as_explicitly_inactive() {
+        for json in [
+            r#"{"response":{"definitions":[{"active":true,"community_item_data":17}]}}"#,
+            r#"{"response":{"definitions":[{"community_item_data":17}]}}"#,
+            r#"{"response":{"definitions":[{"active":"false","community_item_data":17}]}}"#,
+            r#"{"response":{"definitions":[{"active":false,"active":true,"community_item_data":17}]}}"#,
+            r#"{"response":{"definitions":[{"active":true,"active":false}]}}"#,
+            r#"{"response":{"definitions":[{"active":false}],"next_cursor":17}}"#,
+        ] {
+            assert!(serde_json::from_str::<Raw>(json).is_err(), "{json}");
+        }
     }
 }

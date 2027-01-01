@@ -447,6 +447,68 @@ mod w52_cursor_scope_tests {
         assert!(book.offer.as_ref().unwrap().delivered);
     }
 
+
+    #[test]
+    fn m48x_cursor_same_user_key_requires_fresh_delivery_after_fast_side_aba_and_unknown() {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        let now = Instant::now();
+        let (route, mut book) = route_fixture(now);
+
+        // Both cursor sides can point at the same saved user preset. Text
+        // equality does not make a delivery on another side transferable.
+        let options = CursorActionSets {
+            visible: Some("user-preset".into()),
+            hidden: Some("user-preset".into()),
+        };
+        book.demand.as_mut().unwrap().options = options.clone();
+        let observed = Arc::new(AtomicU8::new(1));
+        let source = observed.clone();
+        book.sample.as_mut().unwrap().read = Arc::new(move || {
+            let side = match source.load(Relaxed) {
+                1 => true,
+                2 => false,
+                _ => return None,
+            };
+            Some((side, Duration::from_millis(25)))
+        });
+        let first = book.answer(&route, None, now).unwrap();
+        book.answer(&route, Some(first.serial), now).unwrap();
+        assert!(book.offer.as_ref().unwrap().delivered);
+
+        observed.store(2, Relaxed);
+        let hidden = book.answer(&route, Some(first.serial), now + Duration::from_millis(1)).unwrap();
+        assert_eq!((hidden.visible, hidden.key.as_str()), (false, "user-preset"));
+        assert!(hidden.serial > first.serial);
+        assert!(!book.offer.as_ref().unwrap().delivered);
+
+        observed.store(1, Relaxed);
+        let visible_again = book.answer(&route, Some(first.serial), now + Duration::from_millis(2)).unwrap();
+        assert_eq!((visible_again.visible, visible_again.key.as_str()), (true, "user-preset"));
+        assert!(visible_again.serial > hidden.serial);
+        assert!(!book.offer.as_ref().unwrap().delivered);
+        assert_eq!(book.answer(&route, Some(hidden.serial), now + Duration::from_millis(3)).unwrap().serial,
+            visible_again.serial);
+        assert!(!book.offer.as_ref().unwrap().delivered);
+        book.answer(&route, Some(visible_again.serial), now + Duration::from_millis(3)).unwrap();
+        assert!(book.offer.as_ref().unwrap().delivered);
+
+        observed.store(0, Relaxed);
+        assert!(book.answer(&route, Some(visible_again.serial), now + Duration::from_millis(4)).is_none());
+        assert!(book.offer.is_none());
+        assert_eq!(book.demand.as_ref().unwrap().options, options);
+
+        // Even the identical visible sample on the same route, peer, seat
+        // and lifetime needs a new delivery after the observed Unknown gap.
+        observed.store(1, Relaxed);
+        let resumed = book.answer(&route, Some(visible_again.serial), now + Duration::from_millis(5)).unwrap();
+        assert!(resumed.serial > visible_again.serial);
+        assert_eq!((resumed.visible, resumed.key.as_str()), (true, "user-preset"));
+        assert!(!book.offer.as_ref().unwrap().delivered);
+        book.answer(&route, Some(resumed.serial), now + Duration::from_millis(5)).unwrap();
+        assert!(book.offer.as_ref().unwrap().delivered);
+        assert_eq!(book.demand.as_ref().unwrap().options, options);
+    }
+
     struct Memory {
         raw: RefCell<String>,
         writes: Cell<usize>,

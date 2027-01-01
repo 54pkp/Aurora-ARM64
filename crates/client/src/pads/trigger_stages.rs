@@ -639,4 +639,76 @@ mod tests {
         assert_eq!(at(route_a, 0.40, true, 720), (T::A.mask(), false)); // fresh clock
     }
 
+    use super::super::{
+        ActionDeviceDuration, ActionDeviceInstant, NativeActivator, NativeCommand, NativeCommandBank,
+        NativeCommandProgram, NativeSource as S, NativeSourceGate, NativeTarget as T,
+    };
+
+    #[test]
+    fn m48x_quantized_stage_edges_keep_real_double_and_independent_hold() {
+        // Neighbouring ADC codes at each entry/exit threshold, not separated
+        // samples that would also pass without the hysteresis band.
+        let (soft_in, soft_out) = (8_192, 7_536);
+        let (full_in, full_out) = (29_491, 28_834);
+        let left = S::LtSoft.bit() | S::LtFull.bit();
+        let right = S::RtSoft.bit() | S::RtFull.bit();
+        let scope = serde_json::json!({"device":"synthetic","set":"triggers"});
+        let entries = std::collections::BTreeMap::from([(S::LtSoft, T::A)]);
+        let program = |id, target, activator| NativeCommandProgram {
+            commands: vec![NativeCommand { id, target, activator, subcommands: vec![] }],
+        };
+        let commands = NativeCommandBank::from([
+            (S::LtFull, program(1, T::B, NativeActivator::DoublePress { window_ms: 100 })),
+            (S::RtSoft, program(2, T::X, NativeActivator::LongPress { hold_ms: 150 })),
+        ]);
+        let route = Some(((1, 2, 3, 4), Some(17), Some((&scope, None)), &entries, &commands));
+        let cfg = [config(Mode::SimpleThreshold); 2];
+        let required = digital_required(&entries, &commands);
+        assert_eq!(required, [true; 2]);
+        let mut gate = NativeSourceGate::default();
+        let start = ActionDeviceInstant::now();
+        let mut check = |ms, l, r, before, after, down, blocked, buttons| {
+            let now = start + ActionDeviceDuration::from_millis(ms);
+            let present = physical_presence([false; 2], required, [before, true], [after, true]);
+            let observed = gate.sample_native_sources(
+                route, 0, [l, r], cfg, 0.10, [Default::default(); 2], [None; 2], present, now,
+            );
+            assert_eq!(observed, (down, blocked), "frame {ms}: exact source bits");
+            let mut pad = crate::vpad::VirtualPadState { lt: 61, rt: 117, ..Default::default() };
+            gate.project_programs(route, observed.0, observed.1, now).apply(&mut pad);
+            assert_eq!((pad.buttons, pad.lt, pad.rt), (buttons, 61, 117), "frame {ms}: mapped outputs");
+        };
+        let a = T::A.mask();
+        let b = T::B.mask();
+        let x = T::X.mask();
+        let ls = S::LtSoft.bit();
+        let rs = S::RtSoft.bit();
+        let held = raw(0.42);
+        check(0, 0, 0, true, true, 0, left | right, 0);
+        check(5, soft_in - 1, 0, true, true, 0, 0, 0);
+        check(10, soft_in, held, true, true, ls | rs, 0, a);
+        check(15, soft_out + 1, held, true, true, ls | rs, 0, a);
+        check(20, soft_out, held, true, true, rs, 0, 0);
+        check(25, full_in - 1, held, true, true, ls | rs, 0, a);
+        check(30, full_in, held, true, true, left | rs, 0, a);
+        check(35, full_out + 1, held, true, true, left | rs, 0, a);
+        check(40, full_in, held, true, true, left | rs, 0, a); // chatter is not a second press
+        check(45, full_out, held, true, true, ls | rs, 0, a);
+        check(50, full_in - 1, held, true, true, ls | rs, 0, a);
+        check(55, full_in, held, true, true, left | rs, 0, a | b);
+        check(60, full_out + 1, held, true, true, left | rs, 0, a | b);
+        check(65, full_out, held, true, true, ls | rs, 0, a);
+        check(70, full_in, held, true, true, left | rs, 0, a); // pair does not overlap
+        check(75, full_out, held, true, true, ls | rs, 0, a); // prime a new pair
+        check(80, 0, held, true, false, rs, left, 0);
+        check(85, 0, held, false, true, rs, left, 0);
+        check(90, full_in, held, true, true, rs, left, 0);
+        check(95, 0, held, true, true, rs, left, 0);
+        check(100, full_in, held, true, true, left | rs, 0, a); // retired pair cannot replay
+        check(105, full_out, held, true, true, ls | rs, 0, a);
+        check(110, full_in, held, true, true, left | rs, 0, a | b);
+        check(159, full_out, held, true, true, ls | rs, 0, a);
+        check(160, full_out, held, true, true, ls | rs, 0, a | x);
+        check(161, 0, 0, true, true, 0, 0, 0);
+    }
 }

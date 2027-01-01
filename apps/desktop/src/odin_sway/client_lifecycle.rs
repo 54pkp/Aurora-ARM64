@@ -408,6 +408,72 @@ mod tests {
     }
 
     #[test]
+    fn acknowledged_restart_survives_channel_loss_without_releasing_the_replacement() {
+        let accepted_at = Instant::now();
+        let step = Duration::from_millis(1);
+        let previous = Request { action: Action::Restart, id: 7 };
+        let mut old = State::new(previous.id);
+        assert!(old.mark_ready());
+        assert_eq!(old.rejection(previous), None);
+        old.accept(previous, accepted_at);
+        let cutoff = old.exit_deadline().unwrap();
+        old.lose_channel();
+        assert!(old.ever_ready());
+        assert_eq!(old.rejection(previous), Some("NOT_READY"));
+        assert_eq!(old.exit_deadline(), Some(cutoff));
+        assert_eq!(old.take_pending_on_exit(cutoff - step), Ok(Some(previous)));
+        assert_eq!(old.take_pending_on_exit(cutoff), Ok(None));
+
+        let mut current = State::new(old.next_id);
+        let replay = Request { action: Action::Quit, id: previous.id };
+        let incoming = Request { action: Action::Quit, id: old.next_id };
+        assert_eq!(current.rejection(replay), Some("NOT_READY"));
+        assert!(current.mark_ready());
+        // Replay the retired ID as a different action, not the original
+        // restart. Neither that stale quit nor the old wait can arm this child.
+        assert_eq!(current.rejection(replay), Some("DUPLICATE"));
+        assert_eq!(current.pending(), None);
+        assert_eq!(current.rejection(incoming), None);
+        current.accept(incoming, cutoff);
+        assert_eq!(old.take_pending_on_exit(cutoff + step), Ok(None));
+        assert_eq!(current.take_pending_on_exit(cutoff + step), Ok(Some(incoming)));
+        assert_eq!(current.take_pending_on_exit(cutoff + step), Ok(None));
+    }
+
+    #[test]
+    fn after_channel_loss_expired_quit_cannot_arm_a_replacement() {
+        let accepted_at = Instant::now();
+        let step = Duration::from_millis(1);
+        let old_quit = Request { action: Action::Quit, id: 31 };
+        // Cover both legal orderings with the channel already retired: the
+        // original wait and the timeout compete to consume one exact ticket.
+        for timer_first in [false, true] {
+            let mut old = State::new(old_quit.id);
+            old.mark_ready();
+            assert_eq!(old.rejection(old_quit), None);
+            old.accept(old_quit, accepted_at);
+            let cutoff = old.exit_deadline().unwrap();
+            old.lose_channel();
+            if timer_first {
+                assert_eq!(old.take_pending(), Some(old_quit));
+                assert_eq!(old.take_pending_on_exit(cutoff), Ok(None));
+            } else {
+                assert_eq!(old.take_pending_on_exit(cutoff), Err(old_quit));
+                assert_eq!(old.take_pending(), None);
+            }
+            assert_eq!(old.take_pending_on_exit(cutoff + step), Ok(None));
+
+            let mut current = State::new(old.next_id);
+            assert!(current.mark_ready());
+            assert_eq!(current.rejection(old_quit), Some("DUPLICATE"));
+            assert_eq!(current.exit_deadline(), None);
+            assert!(current.ready);
+            assert!(current.ever_ready());
+            assert_eq!(current.take_pending_on_exit(cutoff + step), Ok(None));
+        }
+    }
+
+    #[test]
     fn request_parser_is_bounded_and_versioned() {
         assert_eq!(parse(b"READY 1"), Some(Message::Ready));
         assert_eq!(parse(b"QUIT 1 1"), Some(Message::Request(Request { action: Action::Quit, id: 1 })));

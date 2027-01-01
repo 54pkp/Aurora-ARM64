@@ -345,4 +345,39 @@ mod tests {
         assert!(!index.matches_row(1, &selected, Some(&selected)));
         assert!(index.matches_row(2, &other, Some(&other)));
     }
+
+    #[test]
+    fn m49b_ready_checks_both_live_install_states_without_rebuilding_raw_identity() {
+        use model::InstallState;
+
+        let primary = game(41, "/external", "steamapps/common/primary");
+        let unchanged = game(42, "/internal", "steamapps/common/other");
+        let games = [primary.clone(), unchanged.clone()];
+        let stamp = Stamp { owner: 81, login: 23, local_rev: 4, apps_rev: 7, games: 2, rows: 2 };
+        let (mut cache, _) = Cached::resolve(None, stamp, &games, &games, &games, |_| false);
+        let original = cache.index();
+        // Manifest flags are one source only. An Installed state isn't a Play
+        // authorization: folder, active job and build checks remain downstream.
+        let cases = [
+            (InstallState::Installed, InstallState::Installed, vec![41, 42]),
+            (InstallState::Downloading, InstallState::Installed, vec![42]),
+            (InstallState::Installed, InstallState::Downloading, vec![42]),
+            (InstallState::UpdateRequired, InstallState::Installed, vec![42]),
+            (InstallState::Installed, InstallState::Unknown, vec![42]),
+            (InstallState::Installed, InstallState::Installed, vec![41, 42]),
+        ];
+        for (row_state, selected_state, expected) in cases {
+            let rows = [InstalledGame { state: row_state, ..primary.clone() }, unchanged.clone()];
+            let selected = [InstalledGame { state: selected_state, ..primary.clone() }, unchanged.clone()];
+            let (next, changed) = Cached::resolve(Some(cache), stamp, &selected, &rows, &rows,
+                |_| panic!("live install state must not force a catalog lookup"));
+            let index = next.index();
+            assert!(!changed && Arc::ptr_eq(&original, &index));
+            let actual: Vec<_> = rows.iter().enumerate()
+                .filter(|(n, row)| index.matches_row(*n, row, index.default_copy(&selected, row.app_id)))
+                .map(|(_, row)| row.app_id).collect();
+            assert_eq!(actual, expected, "row={row_state:?}, selected={selected_state:?}");
+            cache = next;
+        }
+    }
 }

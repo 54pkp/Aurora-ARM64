@@ -294,6 +294,65 @@ mod tests {
     }
 
     #[test]
+    fn classified_missing_file_is_distinct_from_an_unreadable_entry() {
+        // The worker records a genuine NotFound by name. It does not put a
+        // failed read in either the missing or the corrupt list.
+        let mut report = VerifyReport {
+            files: 3,
+            ok: 1,
+            missing: vec!["data/absent".into()],
+            ..Default::default()
+        };
+        assert_eq!(classify(&report), Outcome::Incomplete);
+        assert!(!report.healthy());
+        assert!(repair_files(&report).is_none());
+
+        // A separate, complete receipt with the same named issue can be
+        // reviewed; incomplete work must not expose this partial list.
+        report.ok = 2;
+        assert_eq!(classify(&report), Outcome::NeedsReview(1));
+        assert!(!report.healthy());
+        assert_eq!(repair_files(&report).unwrap(), ["data/absent"]);
+        report.cancelled = true;
+        assert_eq!(classify(&report), Outcome::Cancelled);
+        assert!(!report.healthy());
+        assert!(repair_files(&report).is_none());
+    }
+
+    #[test]
+    fn completed_zero_byte_entry_requires_a_counted_file() {
+        // Each report here can come from a worker with 0 of 0 bytes.
+        // Exact EOF on a real manifest entry is not the same as no entries
+        // in the directory, or an unreadable zero-length entry.
+        let empty = VerifyReport::default();
+        let unreadable = VerifyReport {
+            files: 1,
+            ..Default::default()
+        };
+        let checked = VerifyReport {
+            files: 1,
+            ok: 1,
+            ..Default::default()
+        };
+        for report in [empty, unreadable] {
+            assert_eq!(classify(&report), Outcome::Incomplete);
+            assert!(!report.healthy());
+            assert!(repair_files(&report).is_none());
+        }
+        assert_eq!(classify(&checked), Outcome::Passed);
+        assert!(checked.healthy());
+        assert!(repair_files(&checked).unwrap().is_empty());
+
+        let cancelled = VerifyReport {
+            cancelled: true,
+            ..checked
+        };
+        assert_eq!(classify(&cancelled), Outcome::Cancelled);
+        assert!(!cancelled.healthy());
+        assert!(repair_files(&cancelled).is_none());
+    }
+
+    #[test]
     fn empty_manifest_never_passes_or_produces_repair_files() {
         let empty = VerifyReport::default();
         assert_eq!(classify(&empty), Outcome::Incomplete);

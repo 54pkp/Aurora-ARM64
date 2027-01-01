@@ -157,20 +157,22 @@ mod tests {
         ) {}
     }
 
-    #[test]
-    fn closed_layer_discards_buffered_navigation_press_and_release() {
+    fn local_navigation_fixture(
+        epoch: u64,
+        input_epoch: u64,
+    ) -> (Connection, wayland_client::EventQueue<State>, wayland_client::protocol::wl_registry::WlRegistry,
+          Menu, State, std::sync::mpsc::Receiver<Message>) {
         let (client, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let conn = Connection::from_socket(client).unwrap();
         let queue = conn.new_event_queue::<State>();
         let q = queue.handle();
         let registry = conn.display().get_registry(&q, ());
-        let epoch = 1;
         let menu: Menu = registry.bind(1, 1, &q, epoch);
         let (sender, events) = std::sync::mpsc::channel();
-        let mut state = State {
+        let state = State {
             trace: false, sender, commit_latch: Default::default(),
             repaint: super::super::Wake::new(&egui::Context::default()),
-            phase: WorkerPhase::Active, surface_epoch: epoch, input_epoch: 17,
+            phase: WorkerPhase::Active, surface_epoch: epoch, input_epoch,
             navigation: Route::default(), navigation_first_frame_pending: false,
             first_menu_callback: false, menu_keyboard_entered: Default::default(),
             menu_keyboard_revoked: Default::default(), closed: false, size: Some([640, 480]),
@@ -178,6 +180,14 @@ mod tests {
             placement_outputs: Vec::new(), output_epoch: 1, clock_id: None, shortcut_hud: None,
             shortcut_hud_drawn: false, seat: Default::default(), text: None, clipboard: Default::default(),
         };
+        (conn, queue, registry, menu, state, events)
+    }
+
+    #[test]
+    fn closed_layer_discards_buffered_navigation_press_and_release() {
+        let epoch = 1;
+        let (conn, queue, registry, menu, mut state, events) = local_navigation_fixture(epoch, 17);
+        let q = queue.handle();
         let capture = Arc::new(AtomicBool::new(true));
         let ticket = Navigation::new((1, 42, 3), capture);
         state.navigation.binding = Some((menu.clone(), ticket.clone()));
@@ -229,6 +239,71 @@ mod tests {
         action(&mut state, &next, epoch + 1, Notice::Action { code: 11, state: 1 });
         assert!(matches!(events.try_recv().unwrap(),
             Message::InputStamped(18, Event::Key { key: Key::ArrowDown, pressed: true, .. })));
+    }
+
+    #[test]
+    fn simultaneous_menu_edges_do_not_survive_a_revoked_visit() {
+        let epoch = 21;
+        let (conn, queue, registry, menu, mut state, events) = local_navigation_fixture(epoch, 31);
+        let q = queue.handle();
+        let capture = Arc::new(AtomicBool::new(true));
+        let ticket = Navigation::new((1, 42, 3), Arc::clone(&capture));
+        state.navigation.binding = Some((menu.clone(), ticket.clone()));
+        let dispatch = |state: &mut State, menu: &Menu, epoch: u64, event: Notice| {
+            <State as Dispatch<Menu, u64>>::event(state, menu, event, &epoch, &conn, &q);
+        };
+        let edge = |state: &mut State, menu: &Menu, epoch: u64, code, down| {
+            dispatch(state, menu, epoch, Notice::Action { code, state: down });
+        };
+        let expected = |input_epoch, key, pressed| {
+            assert!(matches!(events.try_recv().unwrap(),
+                Message::InputStamped(stamp, Event::Key {
+                    key: actual, pressed: down, repeat: false, physical_key: None, modifiers,
+                }) if (stamp, actual, down) == (input_epoch, key, pressed)
+                    && modifiers == Modifiers::NONE));
+        };
+        let empty = || assert!(events.try_recv().is_err(), "unexpected navigation edge");
+
+        dispatch(&mut state, &menu, epoch, Notice::Granted);
+        // Home (left drawer) and F2 (quick access) may arrive in one dispatch
+        // batch. Each uses its own held bit; releases do not rearm its sibling.
+        for (code, down) in [(6, 1), (5, 1), (6, 1), (5, 1), (6, 0), (5, 1), (1, 1)] {
+            edge(&mut state, &menu, epoch, code, down);
+        }
+        expected(31, Key::Home, true);
+        expected(31, Key::F2, true);
+        expected(31, Key::Home, false);
+        expected(31, Key::Escape, true);
+        empty();
+
+        // Still Active, neither Closed nor a new epoch: a protocol revocation
+        // must fence all later buffered edges, without erasing grant history.
+        dispatch(&mut state, &menu, epoch, Notice::Revoked);
+        assert!(state.navigation.revoked());
+        assert!(ticket.granted());
+        edge(&mut state, &menu, epoch, 5, 0);
+        edge(&mut state, &menu, epoch, 1, 0);
+        edge(&mut state, &menu, epoch, 2, 1);
+        empty();
+
+        state.navigation.destroy();
+        state.surface_epoch = epoch + 1;
+        state.input_epoch = 32;
+        let next: Menu = registry.bind(2, 1, &q, epoch + 1);
+        state.navigation.binding = Some((next.clone(), Navigation::new((2, 43, 4), capture)));
+        dispatch(&mut state, &next, epoch + 1, Notice::Granted);
+        edge(&mut state, &menu, epoch, 5, 0);
+        edge(&mut state, &menu, epoch + 1, 5, 1);
+        edge(&mut state, &next, epoch, 5, 1);
+        edge(&mut state, &next, epoch + 1, 5, 0);
+        empty();
+        edge(&mut state, &next, epoch + 1, 5, 1);
+        expected(32, Key::F2, true);
+        edge(&mut state, &next, epoch + 1, 5, 0);
+        expected(32, Key::F2, false);
+        edge(&mut state, &next, epoch + 1, 6, 1);
+        expected(32, Key::Home, true);
+        empty();
     }
 
     #[test]

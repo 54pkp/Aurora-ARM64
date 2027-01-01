@@ -341,4 +341,110 @@ mod tests {
         assert_eq!(poll(right_only, &edited, 0), ([0, 0], (right, 0)));
     }
 
+    #[test]
+    fn m48x_saved_dual_axes_preserve_boundary_polarity_and_sparse_precision() {
+        use haptics::StickResponseCurve;
+        let mut tuning = ScopedAxisTuning::default();
+        tuning.left_stick.deadzone_pct = Some(0);
+        tuning.left_stick.curve = Some(StickResponseCurve::Linear);
+        tuning.left_stick.invert_x = true;
+        tuning.right_stick.deadzone_pct = Some(50);
+        tuning.set_stick_gain(NativeStickSide::Left, 25);
+        tuning.set_stick_gain(NativeStickSide::Right, 200);
+        tuning.set_stick_invert_y(NativeStickSide::Right, true);
+
+        let saved = serde_json::to_value(tuning).unwrap();
+        assert_eq!(saved["left_stick"]["deadzone_pct"], 0);
+        assert_eq!(saved["right_stick"]["deadzone_pct"], 50);
+        let decoded: ScopedAxisTuning = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(decoded, tuning);
+        assert_eq!(serde_json::to_value(decoded).unwrap(), saved);
+        assert!(decoded.valid());
+        let mut out_of_range = saved.clone();
+        out_of_range["right_stick"]["deadzone_pct"] = 51.into();
+        assert!(!serde_json::from_value::<ScopedAxisTuning>(out_of_range).unwrap().valid());
+        let mut nonnumeric = saved;
+        nonnumeric["left_stick"]["deadzone_pct"] = "NaN".into();
+        assert!(serde_json::from_value::<ScopedAxisTuning>(nonnumeric).is_err());
+        let mut invalid_gain = decoded;
+        invalid_gain.set_stick_gain(NativeStickSide::Left, 24);
+        assert!(!invalid_gain.valid());
+        invalid_gain.set_stick_gain(NativeStickSide::Left, 201);
+        assert!(!invalid_gain.valid());
+
+        let calibration = PadCalibration::default();
+        let ergonomics = haptics::ControllerErgonomicsProfile::default();
+        let mut gate = StickGate::default();
+        let mut sample = |raw: [i16; 4]| {
+            let q = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            let shaped = |i: usize, dead, profile| {
+                let normalize = |v| (f32::from(v) / 32767.0).clamp(-1.0, 1.0);
+                let (x, y) = apply_stick_ergonomics(
+                    normalize(raw[2 * i]), normalize(raw[2 * i + 1]), dead, profile, None,
+                );
+                [q(x), q(y)]
+            };
+            let [lx, ly] = shaped(0, calibration.left_deadzone, ergonomics.left_stick);
+            let [rx, ry] = shaped(1, calibration.right_deadzone, ergonomics.right_stick);
+            let base = VirtualPadState { lx, ly, rx, ry, buttons: 8, lt: 77, rt: 105 };
+            let mut out = base;
+            gate.project(Some(((1, 2, 3, 4), decoded)), raw, &calibration, &ergonomics,
+                None, 0, &base, &mut out);
+            assert_eq!((out.buttons, out.lt, out.rt), (8, 77, 105));
+            [out.lx, out.ly, out.rx, out.ry]
+        };
+        assert_eq!(sample([i16::MAX, 0, 0, i16::MIN]), [0; 4]); // no release yet
+        assert_eq!(sample([0; 4]), [0; 4]);
+        assert_eq!(sample([i16::MAX, 0, 0, -16383]), [-8191, 0, 0, 0]);
+        let outside = sample([i16::MAX, 0, 0, -16384]);
+        assert_eq!(outside[..3], [-8191, 0, 0]);
+        assert!(outside[3] > 0);
+        assert_eq!(sample([i16::MIN, 0, 0, i16::MIN]), [8191, 0, 0, 32767]);
+        assert_eq!(sample([0; 4]), [0; 4]);
+    }
+
+    #[test]
+    fn m48x_nonfinite_calibration_and_curve_keep_the_same_admitted_axes() {
+        let mut tuning = ScopedAxisTuning::default();
+        tuning.left_stick_gain_pct = 150;
+        tuning.right_stick.invert_x = true;
+        let route = Some(((1, 2, 3, 4), tuning));
+        let normal_calibration = PadCalibration::default();
+        let normal_profile = haptics::ControllerErgonomicsProfile::default();
+        let mut gate = StickGate::default();
+        let mut sample = |raw: [i16; 4], cal: &PadCalibration,
+                          profile: &haptics::ControllerErgonomicsProfile| {
+            let q = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            let sanitized = cal.clamped();
+            let shape = |i: usize, dead, curve| {
+                let (x, y) = apply_stick_ergonomics(f32::from(raw[2 * i]) / 32767.0,
+                    f32::from(raw[2 * i + 1]) / 32767.0, dead, curve, None);
+                [q(x), q(y)]
+            };
+            let [lx, ly] = shape(0, sanitized.left_deadzone, profile.left_stick);
+            let [rx, ry] = shape(1, sanitized.right_deadzone, profile.right_stick);
+            let base = VirtualPadState { lx, ly, rx, ry, ..Default::default() };
+            let mut out = base;
+            gate.project(route, raw, cal, profile, None, 0, &base, &mut out);
+            [out.lx, out.ly, out.rx, out.ry]
+        };
+        assert_eq!(sample([0; 4], &normal_calibration, &normal_profile), [0; 4]);
+        let held = [18000, -9000, -20000, 8000];
+        let nominal = sample(held, &normal_calibration, &normal_profile);
+        assert_eq!(nominal.map(i16::signum), [1, -1, 1, 1]);
+        // Non-finite device data is normalized to the same effective values.
+        // It must not look like a response edit and erase the admitted stroke.
+        for malformed in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let cal = PadCalibration {
+                left_deadzone: malformed, right_deadzone: malformed, ..normal_calibration
+            };
+            let mut profile = normal_profile.clone();
+            profile.left_stick.inner_deadzone = malformed;
+            profile.left_stick.outer_deadzone = malformed;
+            profile.right_stick.anti_deadzone = malformed;
+            assert_eq!(sample(held, &cal, &profile), nominal);
+            assert_eq!(sample([0; 4], &cal, &profile), [0; 4]);
+        }
+        assert_eq!(sample(held, &normal_calibration, &normal_profile), nominal);
+    }
 }

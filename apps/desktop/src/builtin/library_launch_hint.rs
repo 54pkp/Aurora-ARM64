@@ -5,7 +5,8 @@ use i18n::t;
 pub(crate) fn preview(mode: Option<&LaunchMode>) -> String {
     match mode {
         Some(LaunchMode::OfficialSteam { anti_cheat }) => {
-            let name = anti_cheat.trim();
+            let name = clean_hint_label(anti_cheat);
+            let name = name.trim();
             if name.is_empty() || name == "Steam for Linux" {
                 t!("Opening the official Steam client requires confirmation each time.").to_owned()
             } else {
@@ -20,16 +21,28 @@ pub(crate) fn preview(mode: Option<&LaunchMode>) -> String {
         Some(LaunchMode::NoSteam { reason }) => {
             // Only the two descriptions emitted by linux::Plan::describe
             // identify a plan. Never turn an unrecognized error into success.
-            if let Some(tool) = reason.strip_prefix("Runs with ").map(str::trim).filter(|s| !s.is_empty()) {
+            let tool = reason.strip_prefix("Runs with ").map(clean_hint_label);
+            if let Some(tool) = tool.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 t!("{tool} without the Steam client. Launch requirements are checked when you press Play.", tool = tool)
             } else if reason.trim().is_empty() {
                 pending()
             } else {
-                compatibility_failure_hint(reason).unwrap_or_else(|| i18n::tr_dyn(reason))
+                compatibility_failure_hint(reason).unwrap_or_else(|| clean_hint_label(&i18n::tr_dyn(reason)))
             }
         }
         None => pending(),
     }
+}
+
+// Treat untrusted label text consistently on the library and detail routes.
+// Keep letters (including RTL scripts) and joining characters unchanged.
+fn visible_hint_char(c: char) -> bool {
+    !c.is_control() && !matches!(c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn clean_hint_label(label: &str) -> String {
+    label.chars().filter(|&c| visible_hint_char(c)).collect()
 }
 
 /// An update-required current copy has no launch route to advertise. This
@@ -43,8 +56,7 @@ pub(crate) fn detail_update_required_preview() -> String {
 /// failure or a successful launch. Preserve localized known reasons and trim
 /// control/directional formatting from any local opaque diagnostic text.
 pub(crate) fn detail_copy_preview(mode:Option<&LaunchMode>)->String {
-    preview(mode).chars().filter(|c|!c.is_control() && !matches!(c,
-        '\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).take(1024).collect()
+    preview(mode).chars().filter(|&c| visible_hint_char(c)).take(1024).collect()
 }
 
 /// Only known local preflight contracts may select a recovery destination.
@@ -306,4 +318,47 @@ mod tests {
         assert_eq!(detail_copy_preview(None), pending_after_update);
     }
 
+
+    #[test]
+    fn m48y_launch_hint_drops_embedded_direction_controls_on_both_surfaces() {
+        // Arabic/Hebrew letters are real label text; only the injected controls
+        // (including the standalone directional marks) should disappear.
+        let clean = "Fixture-\u{0639}\u{05d0}-\u{7ba1}\u{7406}";
+        let marked = "Fixture-\u{061c}\u{0639}\u{200e}\u{05d0}\u{200f}-\u{202e}\u{7ba1}\u{2069}\u{7406}\u{0000}";
+        for (expected, actual) in [
+            (
+                LaunchMode::OfficialSteam { anti_cheat: clean.into() },
+                LaunchMode::OfficialSteam { anti_cheat: marked.into() },
+            ),
+            (
+                LaunchMode::NoSteam { reason: format!("Runs with {clean}") },
+                LaunchMode::NoSteam { reason: format!("Runs with {marked}") },
+            ),
+            (
+                LaunchMode::NoSteam { reason: format!("Opaque loader error: {clean}") },
+                LaunchMode::NoSteam { reason: format!("Opaque loader error: {marked}") },
+            ),
+        ] {
+            assert_eq!(preview(Some(&actual)), preview(Some(&expected)));
+            assert_eq!(detail_copy_preview(Some(&actual)), detail_copy_preview(Some(&expected)));
+        }
+        let only_marks = LaunchMode::OfficialSteam { anti_cheat: "\u{061c}\u{200f}\u{0000}".into() };
+        assert_eq!(preview(Some(&only_marks)), t!("Opening the official Steam client requires confirmation each time."));
+        let no_tool = LaunchMode::NoSteam { reason: "Runs with \u{200f}".into() };
+        assert_eq!(preview(Some(&no_tool)), i18n::tr_dyn("Runs with "));
+    }
+
+    #[test]
+    fn m48y_detail_drops_marks_before_counting_visible_diagnostic_characters() {
+        let reason = format!("{}{}tail", "\u{061c}\u{200e}\u{200f}\u{2066}\u{202e}\u{0000}".repeat(400), "\u{754c}".repeat(1024));
+        let mode = LaunchMode::NoSteam { reason };
+        let text = detail_copy_preview(Some(&mode));
+        assert_eq!(text.chars().count(), 1024);
+        assert!(text.chars().all(|c| c == '\u{754c}'), "directional marks must not consume the diagnostic's character budget");
+        // Removing formatting after classifying the receipt must not launder an
+        // unknown diagnostic into an apparent successful plan.
+        let unrecognized = LaunchMode::NoSteam { reason: "Runs\u{200f} with Fixture".into() };
+        assert_eq!(preview(Some(&unrecognized)), i18n::tr_dyn("Runs with Fixture"));
+        assert_ne!(preview(Some(&unrecognized)), preview(Some(&LaunchMode::NoSteam { reason: "Runs with Fixture".into() })));
+    }
 }

@@ -571,6 +571,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m48y_late_restricted_duplicate_from_old_language_cannot_replace_new_query() {
+        use SubscribedSearchError as Error;
+        use tokio::sync::oneshot;
+        // Old Russian query already read page 1 and its last page is in
+        // flight. Replace with Japanese page 2, then clear the query while
+        // the old response is still pending. No real connection is used.
+        let generation = Cell::new(42u64);
+        let (sent_second, second_started) = oneshot::channel::<()>();
+        let (release_old, old_reply) = oneshot::channel::<()>();
+        let mut gate = Some((sent_second, old_reply));
+        let mut old_sent = Vec::new();
+        let old = async {
+            let seek = SubscribedSearchRequest { language: "russian", ..request("  пОрТаЛ  ", 2) };
+            search_with(seek, || generation.get() == seek.request_id, |wire| {
+                assert_eq!((wire.steamid, wire.appid, wire.language), (Some(OWNER), Some(APP), Some(8)));
+                assert_eq!(wire.r#type.as_deref(), Some("mysubscriptions"));
+                assert_eq!(wire.excluded_content_descriptors.as_slice(), crate::hub::MATURE);
+                let page = wire.page();
+                old_sent.push(page);
+                let hold = if page == 2 { gate.take() } else { None };
+                async move {
+                    if page == 1 {
+                        return Ok(packet(Some(31), Some(0), rows(1..=30, "ПОРТАЛ")));
+                    }
+                    let (sent, wait) = hold.expect("only old page 2 is held");
+                    sent.send(()).unwrap();
+                    wait.await.unwrap();
+                    // A late duplicate of a raw subscription would be
+                    // Incomplete on a live scan even if it is restricted.
+                    let mut duplicate = detail(30, "ПОРТАЛ");
+                    duplicate.banned = Some(true);
+                    Ok(packet(Some(31), Some(30), vec![duplicate]))
+                }
+            }, ATTEMPT_BUDGET).await
+        };
+        let replacement = async {
+            second_started.await.unwrap();
+            generation.set(43);
+            let seek = SubscribedSearchRequest {
+                request_id: 43, language: "japanese", ..request("　ポータル　", 2)
+            };
+            let mut sent = Vec::new();
+            let fresh = search_with(seek, || generation.get() == seek.request_id, |wire| {
+                assert_eq!((wire.steamid, wire.appid, wire.language), (Some(OWNER), Some(APP), Some(10)));
+                assert_eq!(wire.cache_max_age_seconds, Some(0));
+                assert_eq!(wire.r#type.as_deref(), Some("mysubscriptions"));
+                assert_eq!(wire.excluded_content_descriptors.as_slice(), crate::hub::MATURE);
+                let page = wire.page();
+                sent.push(page);
+                ready(Ok(match page {
+                    1 => packet(Some(32), Some(0), rows(1..=30, "ポータル")),
+                    2 => {
+                        let mut restricted = detail(31, "ポータル");
+                        restricted.visibility = Some(1);
+                        let mut summary = detail(32, "日本語");
+                        summary.short_description = Some("ポータルの説明".into());
+                        packet(Some(32), Some(30), vec![restricted, summary])
+                    }
+                    _ => panic!("new scan must stop at the proven total"),
+                }))
+            }, ATTEMPT_BUDGET).await.unwrap();
+            assert_eq!(sent, [1, 2]);
+            assert_eq!((fresh.request_id, fresh.total, ids(&fresh)), (43, 31, vec![32]));
+            assert_eq!(fresh.items[0].description, "ポータルの説明");
+
+            generation.set(44);
+            let clear = SubscribedSearchRequest {
+                request_id: 44, language: "japanese", ..request("　\t\u{00a0}", 1)
+            };
+            let blank = search_with(clear, || generation.get() == clear.request_id,
+                |_| -> std::future::Ready<Result<CPublishedFileGetUserFilesResponse, Error>> {
+                    panic!("blank search must never dispatch the scan adapter")
+                }, ATTEMPT_BUDGET).await;
+            assert_eq!(blank.unwrap_err(), Error::InvalidRequest);
+            release_old.send(()).unwrap();
+        };
+        let (late, ()) = tokio::join!(old, replacement);
+        assert_eq!(late.unwrap_err(), Error::Retired);
+        assert_eq!(old_sent, [1, 2]);
+
+        // Same restricted duplicate on a *current* query is not ordinary
+        // no-match evidence or a successful deduplication.
+        let current = SubscribedSearchRequest {
+            request_id: 45, language: "russian", ..request("портал", 2)
+        };
+        let mut duplicate = detail(30, "ПОРТАЛ");
+        duplicate.banned = Some(true);
+        let result = scan(current, [
+            Ok(packet(Some(31), Some(0), rows(1..=30, "ПОРТАЛ"))),
+            Ok(packet(Some(31), Some(30), vec![duplicate])),
+        ].into_iter()).await;
+        assert_eq!(result.unwrap_err(), Error::Incomplete);
+    }
+
+    #[tokio::test]
+    async fn m48y_localized_visible_title_summary_and_exact_wire_language() {
+        for (language, wire_language, query, title, summary) in [
+            ("french", 2, "  éCOLE  ", "École", "Une ÉCOLE"),
+            ("russian", 8, "  мОрЕ ", "МОРЕ", "Море у берега"),
+            ("schinese", 6, "　传送门　", "传送门", "传送门说明"),
+            ("japanese", 10, "　ポータル　", "ポータル", "ポータルの説明"),
+        ] {
+            let seek = SubscribedSearchRequest { language, ..request(query, 1) };
+            let mut short = detail(2, "unrelated");
+            short.short_description = Some(summary.into());
+            let mut restricted = detail(3, title);
+            restricted.spoiler_tag = Some(true);
+            let mut long_only = detail(4, "unrelated");
+            long_only.file_description = Some(summary.into());
+            long_only.tags.push(Tag { tag: Some(title.into()), ..Default::default() });
+            let mut sent = 0;
+            let result = search_with(seek, || true, |wire| {
+                sent += 1;
+                assert_eq!((wire.language, wire.steamid, wire.appid), (Some(wire_language), Some(OWNER), Some(APP)));
+                assert_eq!(wire.r#type.as_deref(), Some("mysubscriptions"));
+                ready(Ok(packet(Some(4), Some(0), vec![
+                    detail(1, title), short.clone(), restricted.clone(), long_only.clone(),
+                ])))
+            }, ATTEMPT_BUDGET).await.unwrap();
+            assert_eq!(sent, 1);
+            assert_eq!((result.request_id, result.total, ids(&result)), (42, 2, vec![1, 2]));
+            // Matching keys are internal; preserve exact localized display data.
+            assert_eq!(result.items[0].title, title);
+            assert_eq!(result.items[1].description, summary);
+        }
+    }
+
+    #[tokio::test]
     async fn m27u_subscribed_search_post_unsubscribe_rebase_and_cross_page_duplicate_guard() {
         // After unsubscribing the 31st match, requesting the old page 2 returns
         // the proven total (30) and an empty slice so the UI rebases to page 1.

@@ -226,6 +226,82 @@ mod tests {
     }
 
     #[test]
+    fn w53_m48y_verified_cache_does_not_commit_a_failed_acf_publication() {
+        use std::cell::{Cell, RefCell};
+
+        const COMPLETE: &str = r#""AppState" {
+            "appid" "3029110" "StateFlags" "4" "installdir" "Lepton"
+            "InstalledDepots" { "3029111" { "manifest" "5651209366699977846" } }
+        }"#;
+        let partial = COMPLETE.replace(r#""StateFlags" "4""#, r#""StateFlags" "1048580""#);
+        let current = Cell::new(partial.as_str());
+        let calls = RefCell::new(Vec::new());
+        assert!(installed(current.get().as_bytes()).is_err());
+
+        // A completed cache readback is not a successful publication receipt.
+        let denied = publish_after_evidence(
+            || {
+                calls.borrow_mut().push("first-cache");
+                Ok((DEPOT, GID))
+            },
+            || {
+                calls.borrow_mut().push("failed-acf");
+                Err("acf publication failed")
+            },
+        );
+        assert_eq!(denied, Err("acf publication failed"));
+        assert!(installed(current.get().as_bytes()).is_err());
+        assert_eq!(*calls.borrow(), ["first-cache", "failed-acf"]);
+
+        let retry = publish_after_evidence(
+            || {
+                calls.borrow_mut().push("retry-cache");
+                assert!(installed(current.get().as_bytes()).is_err());
+                Ok((DEPOT, GID))
+            },
+            || {
+                calls.borrow_mut().push("published-acf");
+                current.set(COMPLETE);
+                Ok::<(), &str>(())
+            },
+        );
+        assert_eq!(retry, Ok((DEPOT, GID)));
+        assert_eq!(
+            *calls.borrow(),
+            ["first-cache", "failed-acf", "retry-cache", "published-acf"]
+        );
+        assert!(installed(current.get().as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn w53_m48y_exact_install_gate_rejects_ambiguous_state_and_depot_receipts() {
+        const COMPLETE: &str = r#""AppState" {
+            "appid" "3029110" "StateFlags" "4" "installdir" "Lepton"
+            "InstalledDepots" { "3029111" { "manifest" "5651209366699977846" } }
+        }"#;
+        assert!(installed(COMPLETE.as_bytes()).is_ok());
+        assert_eq!(
+            model::InstallState::from_flags(5),
+            model::InstallState::Installed
+        );
+        for flags in [
+            r#""StateFlags" "5""#,
+            r#""StateFlags" "4" "stateflags" "1048580""#,
+            r#""STATEFLAGS" "1048580" "StateFlags" "4""#,
+        ] {
+            let candidate = COMPLETE.replace(r#""StateFlags" "4""#, flags);
+            assert_eq!(installed(candidate.as_bytes()).unwrap_err(), DENY, "{flags}");
+        }
+        for manifest in [
+            r#""manifest" "5651209366699977846" "MANIFEST" "5651209366699977845""#,
+            r#""MANIFEST" "5651209366699977845" "manifest" "5651209366699977846""#,
+        ] {
+            let candidate = COMPLETE.replace(r#""manifest" "5651209366699977846""#, manifest);
+            assert_eq!(installed(candidate.as_bytes()).unwrap_err(), DENY, "{manifest}");
+        }
+    }
+
+    #[test]
     fn w52_lepton_repair_diagnostics_keep_exact_installed_version_gate() {
         let acf = r#""AppState" { "appid" "3029110" "StateFlags" "4" "installdir" "Lepton"
             "InstalledDepots" { "3029111" { "manifest" "5651209366699977846" } } }"#;

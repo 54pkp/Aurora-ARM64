@@ -46,6 +46,19 @@ impl ActionSetSummary {
                     .all(|k| g.scope.get(*k) == old_base.get(*k)));
             return if related { Err("native binding endpoint not verified") } else { Ok(groups.to_vec()) };
         }
+        // The runtime can still route an old-format bank on this SDL device.
+        // A title edit changes the digest; leaving that bank behind loses its
+        // mapping. A matching legacy device can only block the edit, not
+        // authorize projecting old bindings into the V2 endpoint.
+        if groups.iter().any(|g| g.has_ordinary_bindings()
+            && g.scope.get("scope_version").is_none()
+            && ["account", "game", "choice", "layout_sha256"].iter()
+                .all(|k| g.scope.get(*k) == old_base.get(*k))
+            && g.scope.get("device").is_some_and(|device|
+                same_native_device(&old_base["device"], device)))
+        {
+            return Err("legacy native binding must be preserved");
+        }
         let mut scopes = vec![(old_base.clone(), new_base.clone())];
         for (index, set) in old_sets.iter().enumerate() {
             if set.is_layer || set.name.is_empty()
@@ -284,5 +297,69 @@ mod tests {
         let mut unrelated_scope = b.clone();
         unrelated_scope["layout_sha256"] = layout_sha256(&unrelated).into();
         assert!(ActionSetSummary::title_rename_native_groups(app,&key,"Drive",&old,&unrelated,&a,&unrelated_scope,&groups).is_err());
+    }
+
+    #[test]
+    fn m48x_title_handoff_keeps_current_legacy_bank_without_admitting_old_game() {
+        let mut old = LayoutDocument::automatic();
+        let walk = old.add_action_set("Walk").unwrap();
+        let mut edited = old.clone();
+        edited.rename_action_set(&walk, "Run").unwrap();
+        let owner = 76561197960265735_u64;
+        let choice = BindingChoice::Custom(
+            LayoutId::try_from("12345678901234567890123456789012".to_owned()).unwrap(),
+        );
+        let device = serde_json::json!({"backend":"SDL3","id":"fixture-sdl-device",
+            "generation":1,"epoch":"offline-fixture","vendor":1,"product":2});
+        let base = |game, doc: &LayoutDocument| scoped_native_base(
+            owner, 3, game, &choice, &layout_sha256(doc), Path::new("fixture-copy"), &device,
+        ).unwrap();
+        let old_a = base(42, &old);
+        let new_a = base(42, &edited);
+        let legacy_device = serde_json::json!({"backend":"SDL3","id":"fixture-sdl-device",
+            "slot":0,"vendor":1,"product":2,"transport":"Unknown"});
+        let same_device = |scope: &serde_json::Value| serde_json::json!({
+            "account": scope["account"], "game": scope["game"], "choice": scope["choice"],
+            "layout_sha256": scope["layout_sha256"], "device": legacy_device,
+        });
+        let entry = |scope| NativeBindingGroup {
+            scope, entries: BTreeMap::from([(NativeSource::LtSoft, NativeTarget::X)]),
+            commands: BTreeMap::new(), menus: NativeMenus::new(),
+        };
+        let current = entry(same_device(&old_a));
+        let mut active_set = current.clone();
+        active_set.scope["set"] = walk.clone().into();
+        let (_, sets) = summarize_layout_document(&old);
+        let index = sets.iter().position(|set| set.name == walk).unwrap();
+        active_set.scope["index"] = index.into();
+        assert!(NativeBindingGroup::validate(42, &[current.clone(), active_set.clone()]));
+        for admitted in [current, active_set] {
+            assert_eq!(ActionSetSummary::title_rename_native_groups(
+                42, &walk, "Run", &old, &edited, &old_a, &new_a, &[admitted.clone()],
+            ).unwrap_err(), "legacy native binding must be preserved");
+            assert_eq!(ActionSetSummary::title_rename_native_groups(
+                42, &walk, "Walk", &old, &old, &old_a, &old_a, &[admitted.clone()],
+            ).unwrap(), vec![admitted]);
+        }
+
+        let mut foreign = entry(same_device(&old_a));
+        foreign.scope["device"]["id"] = "another-sdl-device".into();
+        let current_v2 = entry(old_a.clone());
+        let bank = vec![foreign, current_v2.clone()];
+        let next = ActionSetSummary::title_rename_native_groups(
+            42, &walk, "Run", &old, &edited, &old_a, &new_a, &bank,
+        ).unwrap();
+        assert_eq!(&next[..bank.len()], &bank);
+        assert_eq!(next[2], entry(new_a));
+
+        let old_b = base(43, &old);
+        let new_b = base(43, &edited);
+        let delayed_a = entry(same_device(&old_a));
+        assert!(ActionSetSummary::title_rename_native_groups(
+            43, &walk, "Run", &old, &edited, &old_b, &new_b, &[delayed_a],
+        ).is_err());
+        assert_eq!(ActionSetSummary::title_rename_native_groups(
+            43, &walk, "Run", &old, &edited, &old_b, &new_b, &[],
+        ).unwrap(), vec![]);
     }
 }

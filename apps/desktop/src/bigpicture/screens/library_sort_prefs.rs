@@ -53,7 +53,7 @@ pub(super) fn steam_view_key(tab: LibraryTab, collection: Option<&CollectionKey>
     }.to_owned())
 }
 fn scoped_steam_mode(prefs:&Prefs, owner:model::SteamId, view:Option<&str>)->LibrarySortMode {
-    let legacy=prefs.bp_library_sort_readback(owner).unwrap_or_default().steam;
+    let legacy=prefs.bp_library_sort_readback(owner).and_then(|saved| saved.steam).filter(|mode| *mode <= 9);
     // Only a resolved, owner-scoped Steam view has an alphabetical default.
     // No record is not the same as a saved Recent choice (code 1).
     let saved = view.and_then(|key| prefs.bp_library_view_sort(owner, key)).or(legacy);
@@ -669,6 +669,43 @@ mod tests {
             assert_eq!(saved.steam, Some(steam_code(Playtime)));
             assert_eq!(serde_json::to_value(&prefs).unwrap()["bp_library_view_sorts"], disk_views);
             assert_views(&prefs);
+        }
+    }
+
+    #[test]
+    fn m49b_invalid_owner_wide_sort_does_not_override_resolved_view_default() {
+        use CollectionSort::NameDescending;
+        use LibrarySortMode::{Recent, Size, Title};
+
+        let (owner, other) = (model::account_to_steam_id(1), model::account_to_steam_id(2));
+        let all = steam_view_key(LibraryTab::AllGames, None, owner).unwrap();
+        let favorites = steam_view_key(LibraryTab::Favorites, None, owner).unwrap();
+        let group = CollectionKey::AccountStatic { owner, id: "synthetic-shelf".into() };
+        let collection = steam_view_key(LibraryTab::Collections, Some(&group), owner).unwrap();
+
+        let disk = serde_json::json!({
+            "bp_library_sort_readback_by_owner": {
+                (owner.to_string()): {"steam": 255, "nonsteam": 2, "collections": 1},
+                (other.to_string()): {"steam": 1}
+            },
+            "bp_library_view_sorts": {
+                (owner.to_string()): {(favorites.clone()): 3, (collection.clone()): 254}
+            }
+        });
+        let prefs: Prefs = serde_json::from_value(disk).unwrap();
+        let before = serde_json::to_value(&prefs).unwrap();
+
+        for prefs in [&prefs, &serde_json::from_value::<Prefs>(before.clone()).unwrap()] {
+            assert_eq!(scoped_steam_mode(prefs, owner, Some(&all)), Title);
+            assert_eq!(scoped_steam_mode(prefs, owner, Some(&collection)), Title);
+            assert_eq!(scoped_steam_mode(prefs, owner, Some(&favorites)), Size);
+            assert_eq!(scoped_steam_mode(prefs, other, Some(&favorites)), Recent);
+            assert_eq!(scoped_steam_mode(prefs, owner, None), Recent);
+            let saved = prefs.bp_library_sort_readback(owner).unwrap();
+            assert_eq!(saved.steam, Some(255));
+            assert_eq!(nonsteam_mode(saved.nonsteam), ShortcutSort::Recent);
+            assert_eq!(collection_mode(saved.collections), NameDescending);
+            assert_eq!(serde_json::to_value(prefs).unwrap(), before);
         }
     }
 }

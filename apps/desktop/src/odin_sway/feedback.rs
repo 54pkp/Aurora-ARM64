@@ -516,6 +516,18 @@ fn joined_display_observation(before: &Value, after: &Value) -> Option<DisplayOb
     // the OUTPUT event is still in flight. Legacy absence on both sides
     // does not change the existing mode/HDR contract.
     if first_out.get("transform") != second_out.get("transform") { return None; }
+    // A fractional output scale change can precede the OUTPUT event without
+    // changing connector, KMS mode, or presentation activation. Both reads
+    // must agree on that presentation context; only paired legacy omission
+    // can stand in for an explicit finite positive scale.
+    match (first_out.get("scale"), second_out.get("scale")) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            let scale = a.as_f64().filter(|s| s.is_finite() && *s > 0.0)?;
+            if b.as_f64() != Some(scale) { return None; }
+        }
+        _ => return None,
+    }
     let first = observe_physical_output(first_out)?;
     let mut second = observe_physical_output(second_out)?;
     if first.target != second.target || first.hdr != second.hdr { return None; }
@@ -2380,6 +2392,56 @@ mod tests {
         assert!(series.fresh_ring(17, 23, switch + 1, now).is_none());
         let ring = series.fresh_ring(17, 23, switch, now).unwrap();
         assert_eq!((ring.len(), ring.latest()), (1, Some(20.0)));
+    }
+
+    #[test]
+    fn m48y_scale_only_transition_cannot_publish_torn_game_or_output_feedback() {
+        let t = 5_000_000_000_u64;
+        let before_ns = t + 8_000_000;
+        let after_ns = t + 16_000_000;
+        let now = std::time::Instant::now();
+        let mut before = m46z_frame_feedback_output(120_000, 5, 3, 22,
+            &[(1, 11, t), (2, 12, before_ns)]);
+        let mut after = m46z_frame_feedback_output(120_000, 5, 3, 22,
+            &[(1, 11, t), (2, 12, before_ns), (3, 13, after_ns)]);
+        before[0]["scale"] = json!(1);
+        after[0]["scale"] = json!(1.25);
+        assert_eq!(current_output_mode(&before), current_output_mode(&after));
+        assert!(timed_display_observation(&before, &after, before_ns, after_ns, t, now).is_none(),
+            "same connector/mode/activation do not prove a continuous scale context");
+
+        // A new foreground at the settled scale may establish new game
+        // evidence, but may not join the earlier foreground's history.
+        before[0]["scale"] = json!(1.25);
+        after[0]["aurora_game_present_series"]["resource_epoch"] = json!(18);
+        let (joined, _) =
+            timed_display_observation(&before, &after, before_ns, after_ns, t, now).unwrap();
+        assert_eq!(joined.direct_scanout, Some(true));
+        assert!(joined.game_series.is_none());
+        let (fresh, _) =
+            timed_display_observation(&after, &after, after_ns, after_ns, t, now).unwrap();
+        let fresh = fresh.game_series.unwrap();
+        assert!(fresh.fresh_ring(17, 22, t, after_ns).is_none());
+        assert_eq!(fresh.fresh_ring(18, 22, before_ns, after_ns).unwrap().latest(), Some(8.0));
+    }
+
+    #[test]
+    fn m48y_scale_bracket_rejects_missing_or_malformed_witness_but_keeps_legacy() {
+        let legacy = fixture_output("DSI-1", Some(false), 1920, 120_000);
+        assert!(joined_display_observation(&legacy, &legacy).is_some());
+        let mut numeric = legacy.clone();
+        numeric[0]["scale"] = json!(1);
+        let mut real = legacy.clone();
+        real[0]["scale"] = json!(1.0);
+        assert!(joined_display_observation(&numeric, &real).is_some());
+        assert!(joined_display_observation(&legacy, &numeric).is_none());
+        assert!(joined_display_observation(&numeric, &legacy).is_none());
+
+        for bad in [json!(null), json!("1.0"), json!(0), json!(-1.5), json!(true)] {
+            let mut invalid = legacy.clone();
+            invalid[0]["scale"] = bad;
+            assert!(joined_display_observation(&invalid, &invalid).is_none());
+        }
     }
 
     #[test]
