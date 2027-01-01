@@ -1874,6 +1874,113 @@ mod tests {
     }
 
     #[test]
+    fn m44r_burst_roster_short_tail_and_gain_ramps_remain_per_stream() {
+        let start = Instant::now();
+        let tick = Duration::from_millis(20);
+        let mut mixed = Mixer::new(1.0);
+        let mut out = [0.0; FRAME];
+        let feed = |m: &mut Mixer, id, len, value| {
+            m.packet_speaker(id).unwrap().decoded.extend((0..len).map(|_| value));
+        };
+
+        // 8 leaves with unplayed PCM and controls. 7 remains audible through
+        // the entire burst; the retained member's control lease stays live
+        // until its own edit, not just because the roster changes.
+        mixed.set_gain(7, 1.0);
+        mixed.set_gain(8, 2.0);
+        let keep = mixed.bind_member_controls(7);
+        let departed = mixed.bind_member_controls(8);
+        feed(&mut mixed, 7, FRAME, 0.125);
+        feed(&mut mixed, 8, FRAME + FRAME / 2, 0.125);
+        mixed.pull_at(&mut out, start);
+        assert_eq!(out, [0.375; FRAME]);
+        assert_eq!(mixed.speakers[&8].decoded.len(), FRAME / 2);
+        mixed.speakers.get_mut(&8).unwrap().played_through = Some(90);
+        mixed.retain(&[7, 9]);
+        assert!(departed.upgrade().is_none());
+        assert_eq!(mixed.owns_member_controls(7, &keep), Some(true));
+        assert!(mixed.member_controls(8).is_none());
+
+        // The new member's short negative contribution fades to zero
+        // independently of 7's full positive 1 -> 2 gain ramp.
+        mixed.set_gain(7, 2.0);
+        mixed.set_gain(9, 0.5);
+        feed(&mut mixed, 7, FRAME, 0.125);
+        feed(&mut mixed, 9, FRAME / 2, -0.25);
+        mixed.pull_at(&mut out, start + tick);
+        for (i, &sample) in out.iter().enumerate() {
+            let progress = (i + 1) as f32 / FRAME as f32;
+            let fade_frames = FRAME / 20;
+            let remaining = (FRAME / 2).saturating_sub(i + 1);
+            let short_weight = remaining.min(fade_frames) as f32 / fade_frames as f32;
+            let expected = 0.125 * (1.0 + progress) - 0.125 * short_weight;
+            assert!((sample - expected).abs() < 1e-6, "short mix at {i}");
+        }
+        assert_eq!(mixed.talking_at(start + tick), vec![7, 9]);
+        assert_eq!(mixed.speakers[&7].applied_gain, 2.0);
+        assert_eq!(mixed.speakers[&9].applied_gain, 0.0);
+
+        // There is no output tick between the mute and unmute: both an
+        // unplayed tail and packets spanning the cut must remain retired.
+        let packet = pulse_packet();
+        let at = start + tick * 2;
+        feed(&mut mixed, 9, FRAME / 2, -0.75);
+        mixed.push_or_discard(9, 20, &packet, Some(at));
+        mixed.set_muted(9, true);
+        mixed.push_or_discard(9, 21, &packet, Some(at));
+        mixed.set_muted(9, false);
+        for seq in 20..=21 {
+            mixed.push_or_discard(9, seq, &packet, Some(at));
+        }
+        assert_eq!(mixed.speakers[&9].played_through, Some(21));
+        assert!(mixed.speakers[&9].queue.is_empty());
+        assert!(mixed.speakers[&9].decoded.is_empty());
+        mixed.set_gain(7, 0.5);
+        feed(&mut mixed, 7, FRAME, 0.125);
+        mixed.push_or_discard(8, 30, &packet, Some(at));
+        mixed.pull_at(&mut out, at);
+        for (i, &sample) in out.iter().enumerate() {
+            let expected = 0.125 * (2.0 - 1.5 * ((i + 1) as f32 / FRAME as f32));
+            assert!((sample - expected).abs() < 1e-6, "peer-only ramp at {i}");
+        }
+        assert_eq!(mixed.talking_at(at), vec![7]);
+        assert_eq!(mixed.speakers[&8].queue.len(), 1);
+        assert_eq!(mixed.speakers[&8].gain, 1.0);
+
+        // Real synthetic Opus accepted after the cuts must equal the sum of
+        // two fresh independent receivers and the uninterrupted peer.
+        let at = at + tick;
+        let mut eight = Mixer::new(1.0);
+        let mut nine = Mixer::new(1.0);
+        nine.set_gain(9, 0.5);
+        eight.push_or_discard(8, 30, &packet, Some(at - tick));
+        eight.push_or_discard(8, 31, &packet, Some(at));
+        mixed.push_or_discard(8, 31, &packet, Some(at));
+        for seq in 22..=23 {
+            mixed.push_or_discard(9, seq, &packet, Some(at));
+            nine.push_or_discard(9, seq, &packet, Some(at));
+        }
+        let mut a = [0.0; FRAME];
+        let mut b = [0.0; FRAME];
+        for i in 0..2 {
+            let now = at + tick * i;
+            feed(&mut mixed, 7, FRAME, 0.125);
+            mixed.pull_at(&mut out, now);
+            eight.pull_at(&mut a, now);
+            nine.pull_at(&mut b, now);
+            assert!(rms(&a) > 0.0 && rms(&b) > 0.0);
+            for ((&sample, &left), &right) in out.iter().zip(&a).zip(&b) {
+                let expected = 0.0625 + left + right;
+                assert!(expected.abs() <= 0.8, "unclipped fixture");
+                assert!((sample - expected).abs() < 1e-6, "fresh peer mix at tick {i}");
+            }
+        }
+        assert_eq!(mixed.speakers[&8].played_through, Some(31));
+        assert_eq!(mixed.speakers[&9].played_through, Some(23));
+    }
+
+
+    #[test]
     fn w36_gain_ramps_one_frame_but_zero_is_immediate() {
         let mut m = Mixer::new(1.0);
         m.speakers.insert(7, Speaker::new(1.0));
