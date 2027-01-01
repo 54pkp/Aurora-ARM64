@@ -388,6 +388,11 @@ struct MoveReceiptWatermark {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn move_receipt_key(ticket: &client::odin_storage::MoveTicket) -> egui::Id {
+    egui::Id::unique(("bp-manage-move-receipt", ticket.owner(), ticket.login_epoch(), ticket.app()))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn observe_move_receipt(ctx: &egui::Context, key: egui::Id,
     ticket: &client::odin_storage::MoveTicket, sample: ReceiptSample) -> ReceiptReadout {
     ctx.data_mut(|data| {
@@ -487,7 +492,16 @@ fn move_stop_phase_current(phase: local::manage::MovePhase, in_flight: bool, pri
 pub(super) fn move_stop_current(ctx: &egui::Context, snapshot: &client::odin_storage::MoveSnapshot,
     in_flight: bool) -> bool {
     let ticket = &snapshot.ticket;
-    let key = egui::Id::unique(("bp-manage-move-receipt", ticket.owner(), ticket.login_epoch(), ticket.app()));
+    let key = move_receipt_key(ticket);
+    // The review can be the only surface painted when the phase changes.
+    // Keep its non-cancellable observation before the review closes, so a
+    // delayed Copying tick cannot reopen Stop on the return frame.
+    if !snapshot.phase.can_cancel() && ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && let Some(sample) = move_sample(snapshot.phase, move_receipt_stage(snapshot.phase, in_flight), (0, 0))
+    {
+        observe_move_receipt(ctx, key, ticket, sample);
+        return false;
+    }
     let prior = ctx.data(|data| data.get_temp::<MoveReceiptWatermark>(key))
         .filter(|old| old.ticket == *ticket).map(|old| old.receipt.stage);
     move_stop_phase_current(snapshot.phase, in_flight, prior)
@@ -1408,8 +1422,7 @@ pub(super) fn show(
                     // Keep the phase watermark app-wide, but never admit bytes
                     // while we are viewing another copy or an unavailable mount.
                     if active_move_scope != MoveActiveScope::Original { sample.meter = None; }
-                    let key = egui::Id::unique(("bp-manage-move-receipt", state.steam_id, state.launch_epoch, id));
-                    Some(observe_move_receipt(ui.ctx(), key, &snapshot.ticket, sample))
+                    Some(observe_move_receipt(ui.ctx(), move_receipt_key(&snapshot.ticket), &snapshot.ticket, sample))
                 })
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -2849,12 +2862,8 @@ fn w52_m16l_retired_transfer_readout_does_not_follow_another_copy() {
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
-#[test]
-fn w53_m30w_noncancellable_move_phase_releases_focused_stop_row() {
-    use crate::bigpicture::{BigPicture, focus::Place};
+fn move_progress_test_ticket(job: u64) -> client::odin_storage::MoveTicket {
     use client::odin_storage::{MoveTicket, Selection};
-    use egui::{Rect, pos2, vec2};
-    use local::manage::MovePhase;
     use local::odin_storage::LibraryId;
 
     let volume = |root: &str, mount: u64| -> LibraryId {
@@ -2880,7 +2889,125 @@ fn w53_m30w_noncancellable_move_phase_releases_focused_stop_row() {
         volume("/fixture/source", 10),
         volume("/fixture/target", 20),
     ).unwrap();
-    let ticket = MoveTicket::new(10, 3, 42, 9, selection, &source);
+    MoveTicket::new(10, 3, 42, job, selection, &source)
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w53_m42d_stop_review_keeps_phase_floor_until_return_and_forgets_it_for_successor() {
+    use client::Event;
+    use client::odin_storage::{MoveSnapshot, MoveTicket};
+    use local::manage::{MovePhase::*, Progress};
+
+    let ticket = move_progress_test_ticket(9);
+    let successor = move_progress_test_ticket(10);
+    let snapshot = |ticket: &MoveTicket, phase, done_bytes| {
+        let mut snapshot = MoveSnapshot::read(ticket.clone(), &Progress::default());
+        snapshot.phase = phase;
+        snapshot.done_bytes = done_bytes;
+        snapshot.total_bytes = 32;
+        snapshot
+    };
+    let mut state = client::State::default();
+    state.steam_id = ticket.owner();
+    state.launch_epoch = ticket.login_epoch();
+    state.phase = client::state::Phase::LoggedIn;
+    state.account = "fixture".into();
+    let app = ticket.app();
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+
+    // The modal reads Stop before the Properties body paints. Omitting the
+    // body on this frame is essential to reproduce the lost observation.
+    let mut frame = |state: &client::State, body: bool| {
+        let observed = state.move_status(app).unwrap();
+        let active = state.moving.contains_key(&app);
+        let mut allowed = false;
+        let mut readout = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            allowed = move_stop_current(ui.ctx(), observed, active);
+            if body {
+                readout = move_sample(
+                    observed.phase,
+                    move_receipt_stage(observed.phase, active),
+                    (observed.done_bytes, observed.total_bytes),
+                ).map(|sample| observe_move_receipt(
+                    ui.ctx(), move_receipt_key(&observed.ticket), &observed.ticket, sample,
+                ));
+            }
+        });
+        textures.finish(&mut out);
+        (allowed, readout)
+    };
+
+    state.apply(&Event::MoveAccepted(snapshot(&ticket, Preparing, 0)));
+    state.apply(&Event::MoveProgressScoped(snapshot(&ticket, Copying, 8)));
+    let (allowed, readout) = frame(&state, true);
+    assert!(allowed);
+    assert_eq!(readout.unwrap().bytes, Some((8, 32)));
+
+    state.apply(&Event::MoveProgressScoped(snapshot(&ticket, Publishing, 32)));
+    assert!(!frame(&state, false).0, "the review withdraws Stop during publishing");
+    state.apply(&Event::MoveProgressScoped(snapshot(&ticket, Copying, 12)));
+    assert_eq!(state.move_status(app).unwrap().phase, Copying, "the actor still has a delayed same-ticket tick");
+    let (allowed, readout) = frame(&state, true);
+    assert!(!allowed, "the return frame must not restore the old Stop action");
+    let readout = readout.unwrap();
+    assert!(readout.stale_stage);
+    assert_eq!(readout.label, move_phase_label(Publishing));
+    assert_eq!(readout.bytes, None);
+
+    state.apply(&Event::MoveProgressScoped(snapshot(&ticket, CopiedSourceRetained, 32)));
+    assert!(frame(&state, true).0, "the next genuinely cancellable phase is not blocked");
+    state.apply(&Event::MoveProgressScoped(snapshot(&ticket, StopRequested, 32)));
+    assert!(!frame(&state, false).0);
+    state.apply(&Event::MoveProgressScoped(snapshot(&ticket, CopiedSourceRetained, 32)));
+    let (allowed, readout) = frame(&state, true);
+    assert!(!allowed, "a duplicate confirmation after acceptance cannot reopen Stop");
+    let readout = readout.unwrap();
+    assert!(readout.stale_stage);
+    assert_eq!(readout.label, move_phase_label(StopRequested));
+    assert_eq!(readout.bytes, None);
+    state.apply(&Event::MoveProgressScoped(snapshot(&ticket, Cancelled, 32)));
+    assert_eq!(Summary::storage(&state, app), Some(Summary::MoveAwaitingReceipt));
+    let (allowed, readout) = frame(&state, true);
+    assert!(!allowed);
+    let readout = readout.unwrap();
+    assert_eq!(readout.label, move_phase_label(StopRequested));
+    assert_eq!(readout.bytes, None);
+    state.apply(&Event::MoveTerminal { snapshot: snapshot(&ticket, Cancelled, 32), result: Err("fixture stop".into()) });
+    assert!(!state.moving.contains_key(&app));
+
+    state.apply(&Event::MoveAccepted(snapshot(&successor, Preparing, 0)));
+    state.apply(&Event::MoveProgressScoped(snapshot(&successor, Copying, 1)));
+    state.apply(&Event::MoveTerminal {
+        snapshot: snapshot(&ticket, Completed, 32),
+        result: Ok(local::manage::MoveReport {
+            app_id: app,
+            from_library: ticket.source_library().to_path_buf(),
+            to_library: ticket.selection().destination().to_path_buf(),
+            new_install_dir: "/fixture/target/steamapps/common/Title".into(),
+            bytes_moved: 32,
+            files_moved: 1,
+            workshop_moved: false,
+            used_rename: false,
+        }),
+    });
+    state.apply(&Event::MoveProgressScoped(snapshot(&ticket, StopRequested, 32)));
+    assert_eq!(state.move_status(app).unwrap().ticket, successor);
+    let (allowed, readout) = frame(&state, true);
+    assert!(allowed, "same AppId does not share the old ticket's Stop phase floor");
+    assert_eq!(readout.unwrap().bytes, Some((1, 32)));
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w53_m30w_noncancellable_move_phase_releases_focused_stop_row() {
+    use crate::bigpicture::{BigPicture, focus::Place};
+    use egui::{Rect, pos2, vec2};
+    use local::manage::MovePhase;
+
+    let ticket = move_progress_test_ticket(9);
     let stop_id = super::move_ui::stop_row_id(&ticket);
 
     let ctx = egui::Context::default();
@@ -2942,13 +3069,29 @@ fn w53_m30w_noncancellable_move_phase_releases_focused_stop_row() {
             "vanished Stop row focus release must request repaint"
         );
 
-        // Focus on an unrelated row must remain untouched.
-        bp.focus.current = Some(trailing_id);
+        // Reconcile the next real paint instead of assigning a fallback in
+        // the fixture. The trailing control is accessible but cannot replay A.
+        let mut activated = false;
+        let mut accessible = None;
+        let mut unrelated_released = false;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, false);
-            assert!(!release_vanished_stop_focus(&mut bp, ui.ctx(), &ticket));
-            assert_eq!(bp.focus.current, Some(trailing_id));
+            activated = bp.focus.item(ui, trailing_id, trailing_rect, screen, Place::Page).activated;
+            bp.focus.end(&[trailing_id], trailing_id);
+            unrelated_released = release_vanished_stop_focus(&mut bp, ui.ctx(), &ticket);
+            accessible = bp.focus.reader_visible_focus(ui.ctx());
         });
         textures.finish(&mut out);
+        assert!(!unrelated_released, "the real fallback is not the retired Stop row");
+        assert_eq!(bp.focus.current, Some(trailing_id));
+        assert_eq!(accessible, Some(trailing_id));
+        assert!(!activated);
+
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, true);
+            activated = bp.focus.item(ui, trailing_id, trailing_rect, screen, Place::Page).activated;
+        });
+        textures.finish(&mut out);
+        assert!(activated, "a new confirmation can operate the accessible fallback");
     }
 }
