@@ -914,6 +914,40 @@ fn install_row_fully_visible(rect: Rect, clip: Rect) -> bool {
     rect.is_finite() && clip.is_finite() && rect.is_positive() && clip.contains_rect(rect)
 }
 
+// ScrollArea rounds the content origin to pixels. At rest that can place
+// the first row just above the fractional list boundary, so its response is
+// permanently clipped. Align only the unscrolled origin to the list itself.
+// An ancestor clip or a real scroll must still be able to hide the row.
+fn install_location_list(
+    ui: &mut Ui,
+    list_rect: Rect,
+    salt: impl egui::AsIdSalt,
+    mut draw_rows: impl FnMut(&mut Ui, &mut f32),
+) {
+    let list_clip = ui.clip_rect().intersect(list_rect);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+        ui.set_clip_rect(list_clip);
+        egui::ScrollArea::vertical()
+            .id_salt(salt)
+            .max_height(list_rect.height())
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
+            .show_viewport(ui, |ui, viewport| {
+                let origin = ui.min_rect().top();
+                let top = if viewport.top() == 0.0 {
+                    // The child UI also rounds its own clip to the egui grid.
+                    let grid_top = egui::emath::GuiRounding::round_ui(list_rect).top();
+                    origin.max(list_rect.top()).max(grid_top)
+                } else {
+                    origin
+                };
+                let mut bottom = top;
+                draw_rows(ui, &mut bottom);
+                ui.set_min_height((bottom - top).max(0.0));
+            });
+    });
+}
+
 fn steam_install_location_budget(bottom: f32, y: f32, caller_scale: f32) -> f32 {
     // screens::install_page lays out a shortcut row, then fixes the action
     // buttons at the bottom of the same D01 card. Neither belongs to the list.
@@ -1867,21 +1901,7 @@ pub(crate) fn locations(
         };
         if steam_skin && !outer_scroll && list_height > 0.0 {
             let list_rect = Rect::from_min_size(pos2(left, *y), vec2(width, list_height));
-            let list_clip = ui.clip_rect().intersect(list_rect);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
-                ui.set_clip_rect(list_clip);
-                egui::ScrollArea::vertical()
-                    .id_salt(("bp-install-locations", owner, id, review.0, review.1))
-                    .max_height(list_height)
-                    .min_scrolled_height(0.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let top = ui.min_rect().top();
-                        let mut bottom = top;
-                        draw_rows(ui, &mut bottom);
-                        ui.set_min_height((bottom - top).max(0.0));
-                    });
-            });
+            install_location_list(ui, list_rect, ("bp-install-locations", owner, id, review.0, review.1), &mut draw_rows);
             *y = list_rect.bottom() + steam_row_gap;
         } else if !steam_skin || outer_scroll {
             draw_rows(ui, y);
@@ -4478,6 +4498,71 @@ mod tests {
         let only_ost = library_storage_counts(&state, &[ost], Path::new("/card"), sd);
         assert_eq!((only_ost.games, only_ost.soundtracks, only_ost.soundtrack_bytes), (0, 1, 2048));
         assert!(library_storage_breakdown(only_ost).is_some());
+    }
+
+    #[test]
+    fn w53_install_first_location_keeps_exact_hit_after_fractional_layout() {
+        for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let key = Id::unique("install-fractional-first");
+            let list = Rect::from_min_size(pos2(32.0, 439.15216), vec2(420.0, 150.0));
+            let mut previous = None;
+            for step in 0..8 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 720.0))),
+                    time: Some(1.0 + step as f64 * 0.15),
+                    focused: true,
+                    ..Default::default()
+                };
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+                let mut observed = None;
+                let mut out = ctx.run_ui(input, |ui| {
+                    if step == 2 {
+                        let mut clip = ui.clip_rect();
+                        clip.min.y = list.top() + 8.0;
+                        ui.set_clip_rect(clip);
+                    }
+                    install_location_list(ui, list, "fractional-locations", |ui, y| {
+                        let row = Rect::from_min_size(pos2(list.left(), *y), vec2(320.0, 46.0 * scale));
+                        let clip = ui.clip_rect().intersect(list);
+                        let hit = ui.interact(row.intersect(clip), key, egui::Sense::click());
+                        observed = Some((row, clip, hit.rect, hit.interact_rect, hit.enabled()));
+                        *y += 360.0;
+                        if step == 4 {
+                            ui.scroll_with_delta(vec2(0.0, -16.0));
+                        }
+                    });
+                });
+                textures.finish(&mut out);
+                let (row, clip, rect, interact, enabled) = observed.unwrap();
+                let full = install_row_fully_visible(row, clip) && enabled && rect == row && interact == row;
+                match step {
+                    0 | 1 | 3 | 4 => {
+                        assert!(full, "scale={scale} step={step} row={row:?} clip={clip:?}");
+                        let response = ctx.read_response(key).unwrap();
+                        // Between frames read_response may still describe the
+                        // previous pass. A newly exposed row needs a second paint.
+                        if step == 3 {
+                            assert!(response.interact_rect.top() > row.top());
+                        } else {
+                            assert_eq!((response.rect, response.interact_rect), (row, row));
+                        }
+                        if let Some(prior) = previous { assert_eq!(row, prior); }
+                        previous = Some(row);
+                    }
+                    2 => {
+                        assert_eq!(Some(row), previous);
+                        assert!(!full && interact.top() > row.top(), "parent clip must still apply");
+                    }
+                    7 => {
+                        assert!(row.top() < list.top());
+                        assert!(!full && interact.top() > row.top(), "scrolled row must stay clipped");
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     #[test]
