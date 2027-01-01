@@ -69,6 +69,13 @@ pub(super) fn catalog_empty_query_notice(query: &str, matched_rows: usize) -> bo
     query.split_whitespace().next().is_some() && matched_rows == 0
 }
 
+// An empty page for submitted search terms does not attest that this game
+// has no layouts. Only a terminal, unfiltered remote result can say that.
+pub(super) fn community_catalog_empty(page: Option<&NativeCommunityPage>, query: &str) -> bool {
+    query.split_whitespace().next().is_none()
+        && page.is_some_and(|page| page.status == Status::Ready && !page.more && page.rows.is_empty())
+}
+
 pub(super) fn community_empty_notice(
     page: Option<&NativeCommunityPage>, failed_request: Option<bool>, query: &str,
     matched_rows: usize, show_all: bool,
@@ -485,13 +492,19 @@ pub(super) struct ScopedRead<T> {
     token: Arc<()>,
     receiver: Option<std::sync::mpsc::Receiver<Result<T, String>>>,
     started: std::time::Instant,
+    accepts: fn(model::AppId, &T) -> bool,
     pub(super) result: Option<Result<T, String>>,
 }
 impl<T> ScopedRead<T> {
-    fn new(f: &Frame, visit: Visit, device: super::CommunityDevice) -> (Self, ReplyWriter<T>) {
+    fn new(f: &Frame, visit: Visit, device: super::CommunityDevice,
+        accepts: fn(model::AppId, &T) -> bool) -> (Self, ReplyWriter<T>) {
+        Self::new_scoped(LiveBrowse::current_scope(f, visit), device, std::time::Instant::now(), accepts)
+    }
+
+    fn new_scoped(scope: NativeCommunityScope, device: super::CommunityDevice,
+        started: std::time::Instant, accepts: fn(model::AppId, &T) -> bool) -> (Self, ReplyWriter<T>) {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        (Self { scope: LiveBrowse::current_scope(f, visit), device, token: Arc::new(()),
-            receiver: Some(rx), started: std::time::Instant::now(), result: None },
+        (Self { scope, device, token: Arc::new(()), receiver: Some(rx), started, accepts, result: None },
             Arc::new(std::sync::Mutex::new(Some(tx))))
     }
     pub(super) fn current(&self, f: &Frame, visit: Visit, device: Option<&super::CommunityDevice>) -> bool {
@@ -501,11 +514,19 @@ impl<T> ScopedRead<T> {
             && f.app.state.phase == client::state::Phase::LoggedIn
     }
     pub(super) fn poll(&mut self) -> bool {
+        self.poll_at(std::time::Instant::now())
+    }
+
+    fn poll_at(&mut self, now: std::time::Instant) -> bool {
         let Some(rx) = self.receiver.as_ref() else { return false; };
         match rx.try_recv() {
+            Ok(Ok(report)) if !(self.accepts)(self.scope.app, &report) => {
+                self.result = Some(Err("Read unavailable".into()));
+            }
             Ok(value) => self.result = Some(value),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.result = Some(Err("Read unavailable".into())),
-            Err(std::sync::mpsc::TryRecvError::Empty) if self.started.elapsed() < std::time::Duration::from_secs(45) => return false,
+            Err(std::sync::mpsc::TryRecvError::Empty)
+                if now.saturating_duration_since(self.started) < std::time::Duration::from_secs(45) => return false,
             Err(_) => self.result = Some(Err("Read timed out".into())),
         }
         self.receiver = None;
@@ -547,7 +568,7 @@ impl RemoteReview {
                 crate::builtin::settings::NativeCommunityStatus::Ready | crate::builtin::settings::NativeCommunityStatus::Partial)
                     && exact_row(&page.rows, &row)) { return None; }
         let generation = device.5.filter(|g| *g != 0)?;
-        let (read, reply) = ScopedRead::new(f, visit, device.clone());
+        let (read, reply) = ScopedRead::new(f, visit, device.clone(), |_, _| true);
         f.app.client.send(client::Command::ReviewCommunityLayout { owner: visit.owner, epoch: read.scope.login,
             app_id: visit.game, device: (device.0.clone(), generation), visit: Arc::downgrade(&read.token),
             row: row.clone(), reply });
@@ -562,11 +583,20 @@ impl RemoteReview {
         true
     }
 }
+impl ScopedRead<client::InputConfigReport> {
+    fn new_official(scope: NativeCommunityScope, device: super::CommunityDevice, started: std::time::Instant)
+        -> (Self, ReplyWriter<client::InputConfigReport>) {
+        // A foreign report is a failed read, not a successful empty catalog.
+        // Keep genuine empty reports from this app successful.
+        Self::new_scoped(scope, device, started, |app, report| app != 0 && report.app_id == app)
+    }
+}
+
 pub(super) fn begin_official(f: &mut Frame, visit: Visit, device: super::CommunityDevice)
     -> Option<ScopedRead<client::InputConfigReport>> {
     let generation = device.5.filter(|g| *g != 0)?;
     if !f.app.state.online() || f.app.state.account == "demo" || f.app.state.launch_epoch == 0 { return None; }
-    let (read, reply) = ScopedRead::new(f, visit, device.clone());
+    let (read, reply) = ScopedRead::new_official(LiveBrowse::current_scope(f, visit), device.clone(), std::time::Instant::now());
     f.app.client.send(client::Command::ReadOfficialControllerSources { owner: visit.owner, epoch: read.scope.login,
         app_id: visit.game, device: (device.0, generation), visit: Arc::downgrade(&read.token), reply });
     Some(read)
@@ -639,6 +669,14 @@ mod tests {
         let empty = NativeCommunityPage { rows: Arc::new(Vec::new()), ..page };
         assert!(!community_empty_notice(Some(&empty), None, "", 0, false));
         assert!(community_empty_notice(Some(&empty), None, "search terms", 0, true));
+        assert!(community_catalog_empty(Some(&empty), ""));
+        assert!(community_catalog_empty(Some(&empty), " \u{3000} "));
+        assert!(!community_catalog_empty(Some(&empty), "search terms"));
+        assert!(!community_catalog_empty(None, ""));
+        assert!(!community_catalog_empty(Some(&NativeCommunityPage { more: true, ..empty.clone() }), ""));
+        for status in [Status::Idle, Status::Loading, Status::Failed, Status::Partial] {
+            assert!(!community_catalog_empty(Some(&NativeCommunityPage { status, ..empty.clone() }), ""));
+        }
     }
 
     #[test]
@@ -670,6 +708,100 @@ mod tests {
         assert!(!exact_row(&[client::CommunityLayout { author: twin.author, ..row.clone() }], &row));
         assert!(!exact_row(&[row.clone(),row.clone()], &row));
         assert!(!exact_row(&[twin], &row));
+    }
+
+
+    #[test]
+    fn m42d_cancel_retires_pending_review_without_losing_community_opener() {
+        use super::super::{Picker, View};
+        let scope = NativeCommunityScope { owner: 1, app: 9, login: 3, ui_login: 4, visit: 2 };
+        let device = ("fixture".into(), "SDL3", 0x045e, 0x0b12, Some(0), Some(7));
+        let query = client::CommunityQuery::new("Twin", client::CommunitySort::Recent);
+        let catalog = Arc::new(());
+        let catalog_ticket = Arc::downgrade(&catalog);
+        let selected = client::CommunityLayout { id: 42, author: 20, title: "Twin".into(),
+            description: "fixture".into(), controller_type: "controller_xboxone".into(),
+            votes_up: 0, votes_down: 0, sessions: 0, content_handle: Some(55), updated_at: Some(70) };
+        let twin = client::CommunityLayout { id: 43, author: 21, ..selected.clone() };
+        let (review_tx, review_rx) = std::sync::mpsc::sync_channel(1);
+        let review_token = Arc::new(());
+        let retired_review = Arc::downgrade(&review_token);
+        let mut picker = Picker {
+            view: View::CachedCommunity,
+            choose_tab: 3,
+            live_community: Some(LiveBrowse {
+                scope, token: catalog, query: query.clone(), failed_request: None,
+                tail_paint: None, tail_seen: None,
+            }),
+            remote_review: Some(RemoteReview {
+                opener: RemoteOpener {
+                    row: selected.clone(), query, scope, device: device.clone(), show_all: false, scroll: 117.0,
+                },
+                read: ScopedRead {
+                    scope, device: device.clone(), token: review_token, receiver: Some(review_rx),
+                    started: std::time::Instant::now(), accepts: |_, _| true, result: None,
+                },
+                preview: None,
+            }),
+            ..Default::default()
+        };
+        assert!(picker.back());
+        assert!(picker.view == View::Templates && picker.choose_tab == 3);
+        assert!(retired_review.upgrade().is_none());
+        assert!(review_tx.send(Err("late".into())).is_err());
+        assert!(picker.remote_review.is_none() && picker.document.is_none());
+        assert!(catalog_ticket.ptr_eq(&Arc::downgrade(&picker.live_community.as_ref().unwrap().token)));
+
+        let mut page = NativeCommunityPage { rows: Arc::new(vec![twin.clone(), selected.clone()]),
+            status: Status::Ready, more: true, retry_first: false };
+        let returned = picker.return_remote.as_ref().expect("same chooser retained");
+        assert_eq!((returned.row.id, returned.row.author, returned.scroll), (42, 20, 117.0));
+        assert!(returned.exact(Some(&page)), "another author with the same title is not the opener");
+        page.more = false; // accepted empty continuation retains the earlier rows
+        assert!(returned.exact(Some(&page)));
+        assert_eq!(CommunityTail::from_page(&page, Status::Ready, true), Some(CommunityTail::Complete));
+        page.rows = Arc::new(vec![twin, selected.clone(), selected.clone()]);
+        assert!(!returned.exact(Some(&page)), "ambiguous repeated ID does not restore any card");
+        page.rows = Arc::new(vec![]);
+        assert!(!returned.exact(Some(&page)), "a removed card does not restore via title or index");
+
+        picker.switch(View::Browse);
+        assert!(catalog_ticket.upgrade().is_none() && picker.return_remote.is_none());
+    }
+
+    #[test]
+    fn m42d_official_foreign_reply_is_unavailable_empty_reply_is_not_and_retry_is_fresh() {
+        use std::time::{Duration, Instant};
+
+        let scope = NativeCommunityScope { owner: 1, app: 9, login: 3, ui_login: 4, visit: 2 };
+        let device = ("fixture".into(), "SDL3", 0x045e, 0x0b12, Some(0), Some(7));
+        let now = Instant::now();
+        let make = || ScopedRead::new_official(scope, device.clone(), now);
+        let report = |app_id| client::InputConfigReport { app_id, ..Default::default() };
+
+        let (mut foreign, foreign_writer) = make();
+        let foreign_token = Arc::downgrade(&foreign.token);
+        foreign_writer.lock().unwrap().take().unwrap().send(Ok(report(scope.app + 1))).unwrap();
+        assert!(foreign.poll_at(now));
+        assert!(matches!(foreign.result.as_ref(), Some(Err(_))), "foreign report must expose Retry, not an empty result");
+        assert!(!foreign.poll_at(now) && foreign_token.upgrade().is_none());
+
+        let (mut timeout, timeout_writer) = make();
+        let expired = Arc::downgrade(&timeout.token);
+        assert!(!timeout.poll_at(now + Duration::from_secs(44)));
+        assert!(timeout.result.is_none());
+        assert!(timeout.poll_at(now + Duration::from_secs(45)));
+        assert_eq!(timeout.result.as_ref().and_then(|result| result.as_ref().err()).map(String::as_str),
+            Some("Read timed out"));
+        assert!(expired.upgrade().is_none());
+        let (mut retry, writer) = make();
+        assert!(!expired.ptr_eq(&Arc::downgrade(&retry.token)));
+        assert!(timeout_writer.lock().unwrap().take().unwrap().send(Ok(report(scope.app))).is_err());
+        assert!(!retry.poll_at(now));
+        writer.lock().unwrap().take().unwrap().send(Ok(report(scope.app))).unwrap();
+        assert!(retry.poll_at(now));
+        let Some(Ok(current)) = retry.result.as_ref() else { panic!("genuine empty result is successful"); };
+        assert!(official_rows(current, scope.app).is_empty());
     }
 
     #[test]
