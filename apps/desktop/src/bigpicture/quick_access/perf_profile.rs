@@ -5403,6 +5403,87 @@ impl Panel {
         });
     }
 
+    // The switches edit preferences. Only an independent, post-request readback
+    // from this owner and provider can confirm their live effect.
+    fn cpu_profile_controls(
+        &mut self, rows: &mut DrawerRows<'_>, step: Step, active_app: Option<AppId>,
+        state: &client::State, scope_transition: bool, isolated: bool,
+    ) -> bool {
+        if self.steam_basic_view { return false; }
+        let scope = self.store.active_scope(active_app);
+        let owner = self.armada_owner(state, active_app);
+        let wake = super::current_wake_epoch();
+        let observed = self.armada.current_for(owner, Instant::now()).and_then(ArmadaSample::cpu);
+        let before = self.store.active_profile(active_app).cpu_lavd;
+        let (key, label) = cpu_override_row(scope);
+        let item = qa_id(key);
+        qa_caption(rows, t!("CPU scheduling"));
+        let toggle = if observed.is_some() || before.is_some() {
+            let action = qa_toggle(rows, step, item, icons::SLIDERS, label, before.is_some());
+            // The shared switch whitelist already speaks the per-game label.
+            // A global switch must never reuse that game's visible or spoken ID.
+            if scope == ProfileScope::Global && rows.focus.current == Some(item) {
+                super::offer_qam_reader(rows, item, &super::reader_switch(label, before.is_some()));
+            }
+            action
+        } else {
+            super::qa_disabled_perf_toggle(rows, item, icons::SLIDERS, label);
+            None
+        };
+        let lavd = match (before, observed) {
+            (Some(want), Some(_)) => qa_toggle(rows, step, qa_id("perf-cpu-lavd"),
+                icons::SLIDERS, t!("LAVD CPU scheduler"), want),
+            (Some(_), None) => {
+                rows.note(t!("CPU scheduler readback unavailable. You can remove the saved override."));
+                None
+            }
+            _ => None,
+        };
+        let requested = if (toggle.is_some() || lavd.is_some()) && !scope_transition
+            && super::current_wake_epoch() == wake && cpu_edit_frame_is_current(rows, scope) {
+            let fresh = self.armada.current_for(owner, Instant::now()).and_then(ArmadaSample::cpu);
+            cpu_override_after_input(before, toggle, lavd, fresh)
+        } else { before };
+        let changed = before != requested
+            && self.store.update_active(active_app, |p| p.cpu_lavd = requested);
+        let running = state.playing.filter(|&id| id != 0);
+        let live_app = running.filter(|&id| !isolated && Some(id) == active_app);
+        #[cfg(target_os = "linux")]
+        let cpu_ack = live_app.and_then(|app| {
+            let proof = rows.ui.ctx().data(|d| d.get_temp::<ArmadaPublishedTuning>(
+                egui::Id::unique(ARMADA_PUBLISHED_TUNING_KEY)))?.cpu_proof?;
+            let sample = self.armada.current_for(owner, Instant::now())?;
+            (sample.ticket.view == proof.view && sample.cpu.as_ref() == Some(&proof.provider)
+                && sample.read_at >= proof.issued && requested == Some(proof.target))
+                .then_some(())?;
+            armada_power::tuning_results(state.steam_id, state.launch_epoch, app, state.playing_revision)
+                .map(|(_, cpu)| cpu)
+        });
+        #[cfg(not(target_os = "linux"))]
+        let cpu_ack = None;
+        #[cfg(target_os = "linux")]
+        let live_cpu_choice = live_app.and_then(|app|
+            armada_power::live_hardware_selection(state.steam_id, state.launch_epoch,
+                app, state.playing_revision).map(|selection| selection.selected.1));
+        #[cfg(not(target_os = "linux"))]
+        let live_cpu_choice: Option<Option<bool>> = None;
+        let live_owner = live_app.is_some() && self.store.scope_applies_live(scope, running);
+        let cpu_confirmed = cpu_ack == Some(true)
+            && self.armada.current_for(owner, Instant::now()).and_then(ArmadaSample::cpu) == requested;
+        if let Some(note) = cpu_status_note(
+            scope,
+            live_owner,
+            scope_transition,
+            changed,
+            requested,
+            live_cpu_choice,
+            cpu_confirmed,
+        ) {
+            rows.note(note);
+        }
+        changed
+    }
+
     // Keep profile edits on the real store while leaving hardware I/O to the host.
     fn profile_header(
         &mut self, rows: &mut DrawerRows<'_>, mut step: Step, active_app: Option<AppId>,
@@ -6439,6 +6520,7 @@ impl Panel {
             }
 
             if steam_skin {
+                changed |= self.cpu_profile_controls(rows, step, active_app, &f.app.state, scope_transition, isolated);
                 launcher_hud_row(rows, step, f, isolated);
             }
             let current_profile = self.store.active_profile(active_app);
@@ -6499,76 +6581,6 @@ impl Panel {
         if !steam_skin || self.diagnostics_open() {
             if steam_skin {
                 profile_heading(rows, self.store.active_scope(active_app), active_app.is_none(), &f.app.state);
-                let view_owner = self.armada_owner(&f.app.state, active_app);
-                let observed = self.armada.current_for(view_owner, Instant::now()).and_then(ArmadaSample::cpu);
-                let mut requested = self.store.active_profile(active_app).cpu_lavd;
-                let before = requested;
-                if observed.is_some() || requested.is_some() {
-                    if let Some(on) = qa_toggle(rows, step, qa_id("perf-cpu-scheduler-override"), icons::SLIDERS,
-                        t!("Game CPU scheduler override"), requested.is_some()) {
-                        // Removing an old opt-in is safe even if the getter
-                        // temporarily fails. Enabling needs a real original.
-                        if !on {
-                            requested = None;
-                        } else if let Some(fresh) = self.armada.current_for(view_owner, Instant::now())
-                            .and_then(ArmadaSample::cpu)
-                        {
-                            requested = Some(fresh);
-                        }
-                    }
-                } else {
-                    super::qa_disabled_perf_toggle(rows, qa_id("perf-cpu-scheduler-override"),
-                        icons::SLIDERS, t!("Game CPU scheduler override"));
-                }
-                if let Some(want) = requested {
-                    if observed.is_some() {
-                        if let Some(on) = qa_toggle(rows, step, qa_id("perf-cpu-lavd"), icons::SLIDERS,
-                            t!("LAVD CPU scheduler"), want)
-                            && self.armada.current_for(view_owner, Instant::now()).and_then(ArmadaSample::cpu).is_some()
-                        {
-                            requested = Some(on);
-                        }
-                    } else {
-                        rows.note(t!("CPU scheduler readback unavailable. You can remove the game override."));
-                    }
-                }
-                if before != requested {
-                    changed |= self.store.update_active(active_app, |p| p.cpu_lavd = requested);
-                }
-                let running = f.app.state.playing.filter(|&id| id != 0);
-                #[cfg(target_os = "linux")]
-                let cpu_ack = running.filter(|&id| Some(id) == active_app).and_then(|app| {
-                    let proof = rows.ui.ctx().data(|d| d.get_temp::<ArmadaPublishedTuning>(
-                        egui::Id::unique(ARMADA_PUBLISHED_TUNING_KEY)))?.cpu_proof?;
-                    let sample = self.armada.current_for(view_owner, Instant::now())?;
-                    (sample.ticket.view == proof.view && sample.cpu.as_ref() == Some(&proof.provider)
-                        && sample.read_at >= proof.issued && requested == Some(proof.target))
-                        .then_some(())?;
-                    armada_power::tuning_results(f.app.state.steam_id, f.app.state.launch_epoch, app, f.app.state.playing_revision)
-                        .map(|(_, cpu)| cpu)
-                });
-                #[cfg(not(target_os = "linux"))]
-                let cpu_ack = None;
-                #[cfg(target_os = "linux")]
-                let live_cpu_choice = running.filter(|&app| Some(app) == active_app).and_then(|app|
-                    armada_power::live_hardware_selection(f.app.state.steam_id, f.app.state.launch_epoch,
-                        app, f.app.state.playing_revision).map(|selection| selection.selected.1));
-                #[cfg(not(target_os = "linux"))]
-                let live_cpu_choice: Option<Option<bool>> = None;
-                let live_owner = running.is_some() && running == active_app
-                    && self.store.scope_applies_live(self.store.active_scope(active_app), running);
-                let cpu_confirmed = cpu_ack == Some(true)
-                    && self.armada.current_for(view_owner, Instant::now()).and_then(ArmadaSample::cpu) == requested;
-                if let Some(note) = cpu_status_note(
-                    live_owner,
-                    scope_transition,
-                    before != requested,
-                    requested,
-                    live_cpu_choice,
-                    cpu_confirmed,
-                ) {
-                    rows.note(note);
-                }
             }
             #[cfg(target_os = "linux")]
             if !isolated && !live_edit && active_app == live_context.running
@@ -7742,7 +7754,39 @@ fn gpu_status_note(
     }
 }
 
+fn cpu_override_row(scope: ProfileScope) -> (&'static str, &'static str) {
+    match scope {
+        ProfileScope::Global => ("perf-cpu-global-override", t!("Global CPU scheduler override")),
+        ProfileScope::PerGame(_) => ("perf-cpu-scheduler-override", t!("Game CPU scheduler override")),
+    }
+}
+
+// qa_toggle validates the previous painted owner, scope, field and press.
+// Its legacy fallback is not an input witness on the native scheduler rows.
+fn cpu_edit_frame_is_current(rows: &DrawerRows<'_>, scope: ProfileScope) -> bool {
+    let ctx = rows.ui.ctx();
+    let number = ctx.cumulative_frame_nr();
+    let key = super::qam_perf_edit_key();
+    rows.active && rows.ui.is_enabled() && rows.ui.is_visible() && !ctx.will_discard()
+        && ctx.data(|d| d.get_temp::<super::QamPerfEditGate>(key).is_some_and(|gate|
+            gate.used_frame == Some(number) && gate.current.is_some_and(|frame|
+                frame.number == number && frame.boundary.is_none()
+                    && frame.profile.is_some_and(|(app, basic, _)| !basic && app == fps_scope_key(scope)))))
+}
+
+fn cpu_override_after_input(
+    saved: Option<bool>, toggle: Option<bool>, lavd: Option<bool>, fresh: Option<bool>,
+) -> Option<bool> {
+    match toggle {
+        Some(false) => None, // withdrawing the stored override does not require a provider
+        Some(true) if saved.is_none() => fresh, // seed from the getter, never from a default
+        None if saved.is_some() && fresh.is_some() => lavd.or(saved),
+        _ => saved,
+    }
+}
+
 fn cpu_status_note(
+    scope: ProfileScope,
     live_owner: bool,
     scope_transition: bool,
     edited: bool,
@@ -7750,22 +7794,158 @@ fn cpu_status_note(
     live_cpu_choice: Option<Option<bool>>,
     confirmed: bool,
 ) -> Option<&'static str> {
-    if !live_owner {
-        Some(t!("Applies the next time this game starts."))
+    let deferred = || match scope {
+        ProfileScope::Global => t!("Global profile preference; hardware effect not confirmed."),
+        ProfileScope::PerGame(_) => t!("Applies the next time this game starts."),
+    };
+    let no_override = || match scope {
+        ProfileScope::Global => t!("No global CPU scheduler override; system setting is independent."),
+        ProfileScope::PerGame(_) => t!("No game CPU scheduler override; system setting is independent."),
+    };
+    if !live_owner && requested.is_none() {
+        Some(no_override())
+    } else if !live_owner {
+        Some(deferred())
     } else if edited || (scope_transition && (requested.is_some() || live_cpu_choice.flatten().is_some())) {
         // A readable CPU value is not proof that a write was accepted.
         Some(t!("CPU profile selection changed; hardware effect not confirmed."))
     } else if live_cpu_choice.is_some_and(|live| live != requested) {
-        Some(t!("Applies the next time this game starts."))
+        Some(deferred())
     } else if requested.is_some() && !confirmed {
         Some(t!("Hardware did not confirm the requested performance settings."))
     } else if requested.is_none() {
-        Some(t!("No game CPU scheduler override; system setting is independent."))
+        Some(no_override())
     } else {
         None
     }
 }
 
+
+#[cfg(test)]
+mod m42q_cpu_tests {
+    use super::*;
+
+    #[test]
+    fn m42q_cpu_override_uses_actual_store_scope_and_fresh_readback() {
+        let mut store = ProfileStore::default();
+        let (a, b) = (41, 42);
+        assert!(store.set_per_game_enabled(b, true));
+        assert!(store.update_active(Some(b), |p| p.cpu_lavd = Some(true)));
+        let edit = |s: &mut ProfileStore, app, enable, select, fresh| {
+            let next = cpu_override_after_input(s.active_profile(app).cpu_lavd, enable, select, fresh);
+            s.update_active(app, |p| p.cpu_lavd = next)
+        };
+        assert_eq!(cpu_override_row(store.active_scope(None)).1, t!("Global CPU scheduler override"));
+        assert!(!edit(&mut store, None, Some(true), None, None));
+        assert!(edit(&mut store, None, Some(true), Some(true), Some(false))); // seed, don't also take the LAVD edge
+        assert_eq!(store.active_profile(None).cpu_lavd, Some(false));
+        assert_eq!(cpu_override_row(store.active_scope(Some(a))), cpu_override_row(ProfileScope::Global));
+        assert!(edit(&mut store, Some(a), None, Some(true), Some(false)));
+        assert_eq!(store.global.cpu_lavd, Some(true));
+        assert!(store.set_per_game_enabled(a, true));
+        assert_eq!(cpu_override_row(store.active_scope(Some(a))).1, t!("Game CPU scheduler override"));
+        assert!(!edit(&mut store, Some(a), None, Some(false), None)); // expired between paint and edit
+        assert!(edit(&mut store, Some(a), None, Some(false), Some(true)));
+        assert_eq!(store.active_profile(Some(a)).cpu_lavd, Some(false));
+        assert!(edit(&mut store, Some(a), Some(false), None, None));
+        assert!(!edit(&mut store, Some(a), Some(true), None, None));
+        assert_eq!(store.active_profile(Some(a)).cpu_lavd, None);
+        assert_eq!(store.global.cpu_lavd, Some(true));
+        assert_eq!(store.active_profile(Some(b)).cpu_lavd, Some(true));
+    }
+
+    #[test]
+    fn m42q_cpu_saved_value_is_not_a_live_receipt_or_a_game_claim() {
+        let global = ProfileScope::Global;
+        assert_eq!(cpu_status_note(global, false, false, false, None, None, false),
+            Some(t!("No global CPU scheduler override; system setting is independent.")));
+        assert_eq!(cpu_status_note(global, false, false, true, Some(true), None, false),
+            Some(t!("Global profile preference; hardware effect not confirmed.")));
+        assert_eq!(cpu_status_note(global, true, false, false, Some(true), Some(Some(false)), false),
+            Some(t!("Global profile preference; hardware effect not confirmed.")));
+        assert_eq!(cpu_status_note(global, true, false, false, Some(true), Some(Some(true)), false),
+            Some(t!("Hardware did not confirm the requested performance settings.")));
+        assert_eq!(cpu_status_note(global, true, false, false, Some(true), Some(Some(true)), true), None);
+        assert_eq!(cpu_status_note(ProfileScope::PerGame(41), false, false, false, Some(true), None, false),
+            Some(t!("Applies the next time this game starts.")));
+    }
+
+    #[test]
+    fn m42q_advanced_cpu_rows_follow_settled_scope_visit_and_provider() {
+        use crate::bigpicture::{quick_access as qa, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(540.0, 900.0));
+        let mut focus = Focus::default();
+        let mut panel = Panel::default();
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        let a = 41;
+        let b = 42;
+        assert!(panel.store.set_per_game_enabled(b, true));
+        assert!(panel.store.update_active(Some(b), |p| p.cpu_lavd = Some(true)));
+        let global = qa_id("perf-cpu-global-override");
+        let game = qa_id("perf-cpu-scheduler-override");
+        let lavd = qa_id("perf-cpu-lavd");
+        let mut frame = |panel: &mut Panel, state: &client::State, visit: u64, target: Id, delta: i32| {
+            let theme = ui::Theme::daylight();
+            let mut changed = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                focus.current = Some(target);
+                let pending = qa::PendingInput {
+                    dir: match delta { -1 => Some(Dir::Left), 1 => Some(Dir::Right), _ => None },
+                    block_activate: delta != 0, ..Default::default()
+                };
+                qa::begin_qam_perf_edits(ui.ctx(), Id::new((state.playing, visit)), bounds,
+                    qa::QamPerfEditInput::from_pending(&pending, true, Some(target), false));
+                qa::qam_perf_edit_profile(ui.ctx(), panel.store.active_scope(state.playing),
+                    panel.steam_basic_view, panel.diagnostics_open());
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus,
+                    clip: bounds, span: egui::Rangef::new(50.0, 475.0), y: 35.0, s: 1.25,
+                    active: true, place: Place::Page, open_style: true };
+                changed |= panel.cpu_profile_controls(&mut rows, Step { item: Some(target), delta },
+                    state.playing, state, false, true);
+                let _ = qa::end_qam_perf_edits(ui.ctx());
+            });
+            textures.finish(&mut out);
+            (changed, [global, game, lavd].map(|id| focus.exists(id)))
+        };
+        let sample = |panel: &mut Panel, state: &client::State| {
+            let owner = panel.armada_owner(state, state.playing);
+            armada_fixture_panel_sample(panel, owner, ArmadaPowerTelemetry { cpu_lavd: Some(false), ..Default::default() });
+        };
+        sample(&mut panel, &state);
+        panel.steam_basic_view = true;
+        assert_eq!(frame(&mut panel, &state, 1, global, 1), (false, [false; 3]));
+        panel.steam_basic_view = false;
+        assert!(!panel.diagnostics_open());
+        assert_eq!(frame(&mut panel, &state, 1, global, 1), (false, [true, false, false]));
+        assert!(frame(&mut panel, &state, 1, global, 1).0);
+        assert_eq!(panel.store.global.cpu_lavd, Some(false));
+        state.playing = Some(a);
+        sample(&mut panel, &state);
+        assert_eq!(frame(&mut panel, &state, 2, lavd, 1), (false, [true, false, true]));
+        assert!(frame(&mut panel, &state, 2, lavd, 1).0);
+        assert_eq!(panel.store.global.cpu_lavd, Some(true));
+        assert!(panel.store.set_per_game_enabled(a, true));
+        sample(&mut panel, &state);
+        assert_eq!(frame(&mut panel, &state, 2, lavd, -1), (false, [false, true, true]));
+        assert!(!frame(&mut panel, &state, 3, lavd, -1).0, "reopened visit cannot consume the old action");
+        assert!(frame(&mut panel, &state, 3, lavd, -1).0);
+        assert_eq!(panel.store.active_profile(Some(a)).cpu_lavd, Some(false));
+        // A sample can still hold a value but no longer have a CPU provider.
+        panel.armada.sample.as_mut().unwrap().cpu = None;
+        assert_eq!(frame(&mut panel, &state, 3, lavd, 1), (false, [false, true, false]));
+        assert!(frame(&mut panel, &state, 3, game, -1).0, "an old saved override remains removable");
+        assert_eq!(frame(&mut panel, &state, 3, game, 1), (false, [false; 3]));
+        assert_eq!(panel.store.active_profile(Some(a)).cpu_lavd, None);
+        assert_eq!(panel.store.global.cpu_lavd, Some(true));
+        assert_eq!(panel.store.active_profile(Some(b)).cpu_lavd, Some(true));
+    }
+}
 
 #[cfg(test)]
 fn armada_fixture_provider(id: u32) -> ArmadaProvider {
@@ -15899,15 +16079,15 @@ mod m28c_qam_profile_back_tests {
             Some(t!("GPU target confirmed; actual frequency may differ.")),
         );
         assert_eq!(
-            cpu_status_note(true, true, false, Some(false), Some(Some(true)), false),
+            cpu_status_note(ProfileScope::PerGame(game_a), true, true, false, Some(false), Some(Some(true)), false),
             Some(t!("CPU profile selection changed; hardware effect not confirmed.")),
         );
         assert_eq!(
-            cpu_status_note(true, true, false, None, Some(Some(true)), false),
+            cpu_status_note(ProfileScope::PerGame(game_a), true, true, false, None, Some(Some(true)), false),
             Some(t!("CPU profile selection changed; hardware effect not confirmed.")),
         );
         assert_eq!(
-            cpu_status_note(false, true, false, Some(true), None, false),
+            cpu_status_note(ProfileScope::PerGame(game_a), false, true, false, Some(true), None, false),
             Some(t!("Applies the next time this game starts.")),
         );
 
