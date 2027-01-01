@@ -1947,7 +1947,7 @@ pub(super) fn sp_button_with_hit_floor(
     min_hit_points: f32,
 ) -> Hit {
     sp_button_paint(ui, focus, id, rect, clip, icon, label, kind, progress, scale,
-        min_hit_points, 1.0)
+        ButtonTarget::Floor(min_hit_points), 1.0)
 }
 
 /// Keep the existing native button and action icon geometry with independent
@@ -1958,30 +1958,43 @@ pub(crate) fn sp_button_with_text_scale(
     icon: Option<&str>, label: &str, kind: SpButtonKind, scale: f32, text_factor: f32,
 ) -> Hit {
     sp_button_paint(ui, focus, id, rect, clip, icon, label, kind, None, scale,
-        paint::MIN_HIT_TARGET_PX, text_factor)
+        ButtonTarget::Floor(paint::MIN_HIT_TARGET_PX), text_factor)
+}
+
+// Ordinary buttons keep their existing hit floor. Only the Standard modal's
+// Cancel opts into exact current geometry and primary-release ownership.
+enum ButtonTarget {
+    Floor(f32),
+    TerminalUp(Rect),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sp_modal_cancel(
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, target: Rect, clip: Rect,
+    label: &str, scale: f32,
+) -> Hit {
+    sp_button_paint(ui, focus, id, rect, clip, None, label, SpButtonKind::Neutral, None,
+        scale, ButtonTarget::TerminalUp(target), 1.0)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn sp_button_paint(
     ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, icon: Option<&str>,
     label: &str, kind: SpButtonKind, progress: Option<f32>, scale: f32,
-    min_hit_points: f32, text_factor: f32,
+    target: ButtonTarget, text_factor: f32,
 ) -> Hit {
     if !rect_is_finite(rect) {
         return empty_hit();
     }
     let s = sanitize_scale(scale);
-    let min = if min_hit_points.is_finite() && min_hit_points > 0.0 {
-        min_hit_points
-    } else { paint::MIN_HIT_TARGET_PX };
-    let hit_rect = Rect::from_center_size(
-        rect.center(),
-        vec2(
-            rect.width().max(min),
-            rect.height().max(min),
-        ),
-    );
-    let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+    let mut hit = match target {
+        ButtonTarget::TerminalUp(target) => focus.item_with_terminal_up(ui, id, target, clip, Place::Page),
+        ButtonTarget::Floor(points) => {
+            let min = if points.is_finite() && points > 0.0 { points } else { paint::MIN_HIT_TARGET_PX };
+            let hit_rect = Rect::from_center_size(rect.center(), vec2(rect.width().max(min), rect.height().max(min)));
+            focus.item(ui, id, hit_rect, clip, Place::Page)
+        }
+    };
     if let Some(resp) = hit.response.take() {
         hit.response = Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
     }
