@@ -1640,7 +1640,8 @@ impl CompatToolResolution {
 }
 
 fn has_broken_tool_declaration(root: &Path, dirs: &[PathBuf], configured_name: &str) -> bool {
-    let target_id = arm64_alias_app_id(configured_name).or_else(|| configured_name.parse().ok());
+    let arm64_pin = official_arm64_pin_app_id(configured_name);
+    let target_id = arm64_pin.or_else(|| configured_name.parse().ok());
 
     let libs = dedup_dirs(
         std::iter::once(root.to_path_buf())
@@ -1678,14 +1679,22 @@ fn has_broken_tool_declaration(root: &Path, dirs: &[PathBuf], configured_name: &
                     internal.push_str("-arm64");
                 }
             }
-            let matches = internal.eq_ignore_ascii_case(configured_name)
-                || (target_id.is_some() && app_id == target_id);
+            let matches = if let Some(id) = arm64_pin {
+                app_id == Some(id)
+            } else {
+                internal.eq_ignore_ascii_case(configured_name)
+                    || (target_id.is_some() && app_id == target_id)
+            };
             if matches {
                 return true;
             }
         }
     }
 
+    // Unrelated custom registrations are not evidence about a Valve pin.
+    if arm64_pin.is_some() {
+        return false;
+    }
     for base in dirs {
         for e in sorted_dir_entries(base) {
             let folder = e.path();
@@ -1879,7 +1888,8 @@ pub fn tool_for(root: &Path, app: AppId) -> Option<CompatTool> {
     select_tool(tools, mapped.as_ref().map(|(name, _)| name.as_str()), cfg!(target_arch = "aarch64"))
 }
 
-/// Look up the exact registration first, including a user's custom tool.
+/// Look up a compatibility tool by its registration key. Official ARM64 pins
+/// always identify their Valve AppID; ordinary custom names still match exactly.
 pub fn named_tool(root: &Path, name: &str) -> Option<CompatTool> {
     find_tool(&compat_tools(root), name).cloned()
 }
@@ -1910,13 +1920,24 @@ fn arm64_alias_app_id(name: &str) -> Option<AppId> {
     }
 }
 
+fn official_arm64_pin_app_id(name: &str) -> Option<AppId> {
+    arm64_alias_app_id(name).or_else(|| {
+        name.parse::<AppId>().ok()
+            .filter(|id| matches!(*id, PROTON_11_ARM64 | PROTON_EXPERIMENTAL_ARM64))
+    })
+}
+
 fn find_tool<'a>(tools: &'a [CompatTool], name: &str) -> Option<&'a CompatTool> {
     let name = name.trim();
     if name.is_empty() {
         return None;
     }
+    // A same-named registration is not the selected official ARM64 version.
+    if let Some(id) = official_arm64_pin_app_id(name) {
+        return tools.iter().find(|t| t.app_id == Some(id));
+    }
     tools.iter().find(|t| t.name.eq_ignore_ascii_case(name)).or_else(|| {
-        let id = arm64_alias_app_id(name).or_else(|| name.parse().ok())?;
+        let id = name.parse().ok()?;
         tools.iter().find(|t| t.app_id == Some(id))
     })
 }
@@ -1940,8 +1961,14 @@ fn is_auto_proton_candidate(tool: &CompatTool) -> bool {
 }
 
 fn select_tool(tools: Vec<CompatTool>, mapped: Option<&str>, arm64: bool) -> Option<CompatTool> {
-    if let Some(t) = mapped.and_then(|name| find_tool(&tools, name)) {
-        return Some(t.clone());
+    if let Some(name) = mapped {
+        if let Some(tool) = find_tool(&tools, name) {
+            return Some(tool.clone());
+        }
+        // A temporarily absent official ARM64 pin is not automatic selection.
+        if official_arm64_pin_app_id(name.trim()).is_some() {
+            return None;
+        }
     }
     // Only the automatic choice prefers the host architecture and limits itself
     // to Proton-capable Windows tools so Android/native-engine tools (such as
@@ -4424,6 +4451,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+
+    // Every on-disk node here is synthetic. The empty "proton" files exercise
+    // discovery and availability only, and are never executed.
+    #[test]
+    fn m48z_arm64_manual_pin_survives_same_label_library_refresh() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-m48z-pin-{}-{nonce}", std::process::id()));
+        let other = root.join("refreshed-library");
+        let custom = root.join("compatibilitytools.d");
+        let cfg = root.join("config").join("config.vdf");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        let raw = r#""InstallConfigStore" { "Software" { "Valve" { "Steam" {
+            "CompatToolMapping" {
+                "221" { "name" "proton_11_arm64" }
+                "222" { "name" "proton_11" }
+            }
+        } } } }"#;
+        std::fs::write(&cfg, raw).unwrap();
+        let install = |library: &Path, id: AppId| {
+            let apps = library.join("steamapps");
+            let tool = apps.join("common").join(id.to_string());
+            std::fs::create_dir_all(&tool).unwrap();
+            std::fs::write(
+                apps.join(format!("appmanifest_{id}.acf")),
+                format!(r#""AppState" {{ "appid" "{id}" "name" "Proton 11.0" "installdir" "{id}" }}"#),
+            ).unwrap();
+            tool.join("proton")
+        };
+        let x86 = install(&root, PROTON_11);
+        std::fs::write(x86, b"").unwrap();
+        let arm = install(&other, PROTON_11_ARM64);
+        std::fs::write(
+            root.join("steamapps").join("libraryfolders.vdf"),
+            format!(r#""libraryfolders" {{ "1" {{ "path" "{}" }} }}"#,
+                other.to_string_lossy().replace('\\', "/")),
+        ).unwrap();
+
+        // Distinct custom installs may happen to use the internal alias or a
+        // numeric key. Neither is the exact Valve registration selected.
+        for (folder, key) in [("custom-a", "proton_11_arm64"), ("custom-b", "4628740")] {
+            let dir = custom.join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("proton"), b"").unwrap();
+            std::fs::write(
+                dir.join("compatibilitytool.vdf"),
+                format!(r#""compatibilitytools" {{ "compat_tools" {{
+                    "{key}" {{ "install_path" "." "display_name" "Proton 11.0" }}
+                }} }}"#),
+            ).unwrap();
+        }
+
+        let pick = |app, pin| resolve_tool_in(&root, [custom.clone()], app, pin, true);
+        let verify_arm = |result: CompatToolResolution| {
+            assert!(matches!(result, CompatToolResolution::Configured { tool, is_per_game_override: true, .. }
+                if tool.app_id == Some(PROTON_11_ARM64) && tool.is_arm64() && tool.dir == arm.parent().unwrap()));
+        };
+        // A declared-but-not-ready native install must not become a configured
+        // x86/custom choice. A fallback is information only, never a result.
+        let missing = pick(221, None);
+        assert!(missing.resolved_tool().is_none());
+        assert!(matches!(missing.into_result(), Err(CompatResolutionError::MissingConfigured(diag))
+            if diag.reason == MissingToolReason::ExecutableMissing && diag.configured_name == "proton_11_arm64"));
+        assert!(audit_mapped_tools_in(&root, [custom.clone()], true).iter().any(|d| d.app_id == 221));
+        assert!(select_tool(compat_tools_in(&root, [custom.clone()]), Some("proton_11_arm64"), true).is_none());
+
+        std::fs::write(&arm, b"").unwrap();
+        verify_arm(pick(221, None));
+        verify_arm(pick(223, Some("PROTON-11-ARM64")));
+        verify_arm(pick(223, Some("4628740")));
+        assert!(audit_mapped_tools_in(&root, [custom.clone()], true).is_empty());
+        assert_eq!(pick(222, None).resolved_tool().unwrap().app_id, Some(PROTON_11));
+
+        // Refresh observes an absent secondary library entry; it does not
+        // rewrite the saved selection or return the same-label primary copy.
+        std::fs::write(root.join("steamapps").join("libraryfolders.vdf"), r#""libraryfolders" {}"#).unwrap();
+        let missing_again = pick(221, None);
+        assert!(matches!(missing_again.into_result(), Err(CompatResolutionError::MissingConfigured(diag))
+            if diag.reason == MissingToolReason::NotInstalled && diag.configured_name == "proton_11_arm64"));
+        assert_eq!(std::fs::read(cfg).unwrap(), raw.as_bytes());
+    }
+
+    #[test]
+    fn m48z_missing_official_arm64_pin_is_not_an_automatic_choice() {
+        let tools = vec![CompatTool {
+            app_id: Some(PROTON_EXPERIMENTAL),
+            name: "proton_experimental".into(),
+            display: "Proton Experimental".into(),
+            dir: PathBuf::new(),
+            runtime_app: None,
+        }];
+        for key in ["proton_experimental_arm64", "proton-experimental-arm64", "4427310"] {
+            assert!(select_tool(tools.clone(), Some(key), true).is_none(), "{key}");
+        }
+        assert_eq!(
+            select_tool(tools.clone(), Some("proton_experimental"), true).unwrap().app_id,
+            Some(PROTON_EXPERIMENTAL),
+        );
+        // Do not change the existing automatic ordering or host policy.
+        assert_eq!(select_tool(tools, None, true).unwrap().app_id, Some(PROTON_EXPERIMENTAL));
+    }
     /// Reads this machine's Steam install when there is one (no assertions
     /// that depend on what's installed).
     #[test]

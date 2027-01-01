@@ -519,6 +519,14 @@ mod tests {
 
     #[test]
     fn falls_back_and_formats() {
+        // Keep the only test that switches the process locale in one runner.
+        struct RestoreLanguage(Lang);
+        impl Drop for RestoreLanguage {
+            fn drop(&mut self) {
+                set_language(self.0);
+            }
+        }
+        let _restore = RestoreLanguage(language());
         set_language(Lang::English);
         assert_eq!(t!("Sign in"), "Sign in");
         assert_eq!(t!("Playing {game}", game = "Dota 2"), "Playing Dota 2");
@@ -532,6 +540,42 @@ mod tests {
         assert!(t!("Playing {game}", game = "测试游戏").contains("测试游戏"));
         assert_eq!(tr_dyn("Sign in"), t!("Sign in"));
         set_language(Lang::English);
+        // The display-language switch can interleave with text explicitly rendered for an
+        // earlier locale. Exercise the normal t! and plural entry points on already-warm tables.
+        // Long caller-supplied text must survive every switch, including braces that are content.
+        let game = "\u{6f22}\u{5b57}\u{1f3ae}".repeat(1024) + " {n} {game} \u{5c3e}";
+        let absent = PluralForms {
+            one: "{n} device|m48z fixture one",
+            few: "{n} devices|m48z fixture few",
+            many: "{n} devices|m48z fixture many",
+            other: "{n} devices|m48z fixture other",
+        };
+        let cases = [
+            ("ru_RU.UTF-8", Lang::Russian, "Играет в ", 21, "21 файл", "21 devices"),
+            (" zh_Hans-SG.UTF-8 ", Lang::SimplifiedChinese, "正在玩 ",
+                u64::MAX, "18446744073709551615 个文件", "18446744073709551615 devices"),
+            ("fr_FR.UTF-8", Lang::French, "Joue à ", 0, "0 fichier", "0 devices"),
+            ("es-MX", Lang::Spanish, "Jugando a ", 2, "2 archivos", "2 devices"),
+            ("zh-Hant-CN", Lang::English, "Playing ", 1, "1 file", "1 device"),
+            ("zh_CN.UTF-8", Lang::SimplifiedChinese, "正在玩 ", 1, "1 个文件", "1 device"),
+        ];
+        let mut previous = Lang::English;
+        for (code, expected_lang, prefix, n, files, fallback) in cases {
+            set_language(Lang::from_code_or_default(code));
+            assert_eq!(language(), expected_lang, "{code}");
+            let explicit = t!("Playing {game}", @lang previous, game = game.as_str());
+            assert_eq!(explicit, trf_for_language(previous, "Playing {game}", &[("game", game.clone())]));
+            assert_eq!(language(), expected_lang, "explicit previous locale changed {code}");
+            assert_eq!(t!("Playing {game}", game = game.as_str()), format!("{prefix}{game}"), "{code}");
+            assert_eq!(counts::FILES.format(n), files, "{code}");
+            assert_eq!(absent.format(n), fallback, "{code}");
+            assert_eq!(
+                t!("SteamInRust m48z missing {game} / {game}|m48z test", game = game.as_str()),
+                format!("Aurora m48z missing {game} / {game}"),
+                "{code}"
+            );
+            previous = expected_lang;
+        }
     }
 
     #[test]

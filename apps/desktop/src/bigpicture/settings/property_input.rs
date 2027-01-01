@@ -458,6 +458,89 @@ mod property_input_tests {
     }
 
     #[test]
+    fn m49b_controller_rows_do_not_carry_counts_or_policy_between_observations() {
+        use crate::bigpicture::steam_ui::controller::property_readback::{
+            PropertyConnectionIndicator, property_family_state_reason,
+        };
+        use PropertyConnectionIndicator::{Connected, Disconnected, Unknown};
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut steam = pad("same display, independent input", Family::Generic);
+        (steam.vendor_id, steam.product_id, steam.backend) = (0x28de, 0x1102, "SDL3");
+        let complete = DetectionSnapshot {
+            backend: "SDL3",
+            controllers: vec![pad("xbox", Family::Xbox), steam],
+            note: None,
+        };
+        let title_a = PropertyInputPolicy::from_raw(Some(2));
+        let title_b_pending = PropertyInputPolicy::from_raw(None);
+        let title_b_committed = PropertyInputPolicy::from_raw(Some(1));
+        let globals = FamilyToggles {
+            xbox: false, playstation: true, switch_pro: false, generic: false,
+        };
+
+        let readout = |sample: PropertyConnectionSample, time, policy| {
+            let counts = sample.counts_at(time).unwrap_or([None; PROPERTY_INPUT_STATUS_LEN]);
+            (
+                counts.map(PropertyConnectionIndicator::from_count),
+                property_family_state_reason(policy, Family::Xbox, Some(&globals)),
+                property_family_state_reason(policy, Family::PlayStation, Some(&globals)),
+            )
+        };
+        // Other UI tests can change the process-wide locale. Assert the
+        // semantic caption keys without depending on that shared state.
+        let matches_caption = |actual, key| {
+            i18n::Lang::ALL.into_iter().any(|lang| i18n::tr_for_language(lang, key) == actual)
+        };
+        let assert_rows = |sample, time, policy, expected_rows, xbox, ps| {
+            let (rows, xbox_actual, ps_actual) = readout(sample, time, policy);
+            assert_eq!(rows, expected_rows);
+            for ((caption, reason), (expected_caption, expected_reason)) in
+                [(xbox_actual, xbox), (ps_actual, ps)]
+            {
+                assert!(matches_caption(caption, expected_caption), "{caption:?} != {expected_caption:?}");
+                match (reason, expected_reason) {
+                    (Some(actual), Some(key)) => assert!(matches_caption(actual, key), "{actual:?} != {key:?}"),
+                    (None, None) => {}
+                    (actual, expected) => panic!("unexpected reason: {actual:?}, expected {expected:?}"),
+                }
+            }
+        };
+        let disabled = "Disabled";
+        let enabled = "Enabled";
+        let per_game = Some("Per-game");
+        let global = Some("Global settings");
+        let unverified = ("Not verified", None);
+        let observation_a = PropertyConnectionSample::from_producer(None, &complete, at(0));
+        let full_rows = [Connected(1), Disconnected, Disconnected, Disconnected, Connected(1)];
+        assert_rows(observation_a, at(0), title_a,
+            full_rows, (disabled, per_game), (disabled, per_game));
+
+        // The producer can weaken completeness without changing any of the
+        // device identities, even while B has no verified choice of its own.
+        let incomplete = DetectionSnapshot {
+            note: Some("fixture: scan cannot prove absence".into()), ..complete.clone()
+        };
+        let observation_b = PropertyConnectionSample::from_producer(Some(observation_a), &incomplete, at(1));
+        let partial_rows = [Connected(1), Unknown, Unknown, Unknown, Connected(1)];
+        assert_rows(observation_b, at(1), title_b_pending,
+            partial_rows, unverified, unverified);
+        assert_rows(observation_b, at(2), title_b_committed,
+            partial_rows, (disabled, global), (enabled, global));
+
+        // Recovery restores only the connection column; neither a known zero
+        // nor sample expiration changes the current game's verified rule.
+        let recovered = PropertyConnectionSample::from_producer(Some(observation_b), &complete, at(10));
+        assert_rows(recovered, at(909), title_b_committed,
+            full_rows, (disabled, global), (enabled, global));
+        assert_rows(recovered, at(910), title_b_committed,
+            [Unknown; PROPERTY_INPUT_STATUS_LEN], (disabled, global), (enabled, global));
+        assert_rows(recovered, at(910), title_a,
+            [Unknown; PROPERTY_INPUT_STATUS_LEN], (disabled, per_game), (disabled, per_game));
+    }
+
+    #[test]
     fn ui_w13_06_policy_separates_game_override_and_global_family() {
         let global = FamilyToggles { xbox: false, switch_pro: false, generic: false, playstation: true };
         for raw in [0, 1] {

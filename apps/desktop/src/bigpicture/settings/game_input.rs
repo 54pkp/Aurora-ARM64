@@ -767,6 +767,91 @@ mod property_io {
         }
 
         #[test]
+        fn m49b_prepared_save_retires_on_unpainted_frame_and_reloads_current_inheritance() {
+            use EmulatedDevice::{DeckUhid, DualSense, Xbox360, XboxSeries};
+            let ctx = egui::Context::default();
+            let mailbox = SyntheticPolicy::install(&ctx);
+            let game = 42;
+            let sibling = 77;
+            let scope = Scope { visit: egui::Id::new(("game-properties", game)), app: game, revision: 1 };
+            {
+                let mut fixture = mailbox.0.lock().unwrap();
+                fixture.store.global_target = Some(Xbox360);
+                assert!(fixture.store.set_target(sibling, DualSense));
+            }
+
+            let paint = |check: &mut dyn FnMut(View)| {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    check(view(ui.ctx(), Some(scope), true));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+            };
+            let enqueue = |read: &Arc<PolicyRead>, target| {
+                ACTIVE.with(|slot| slot.borrow_mut().as_mut().unwrap()
+                    .enqueue(Some(read), Some(VirtualReviewChoice::Target(target))))
+            };
+            paint(&mut |v| assert!(v.read.is_none() && !v.saving));
+            assert!(mailbox.reply(true));
+            let mut old_read = None;
+            paint(&mut |v| {
+                let read = v.read.unwrap();
+                assert_eq!(read.review.pref.target, None);
+                assert_eq!(read.review.global_target, Some(Xbox360));
+                assert!(enqueue(&read, Some(DeckUhid)));
+                old_read = Some(read);
+            });
+            paint(&mut |v| assert!(v.saving));
+            let old_permit = ACTIVE.with(|slot| {
+                let slot = slot.borrow();
+                let Phase::Running(job) = &slot.as_ref().unwrap().phase else {
+                    panic!("expected first save to be running");
+                };
+                Arc::clone(&job.lease)
+            });
+            {
+                let fixture = mailbox.0.lock().unwrap();
+                assert!(fixture.pending.as_ref().unwrap().2.try_send(Reply::Prepared).is_ok());
+            }
+            paint(&mut |v| assert!(v.saving));
+            assert_eq!(old_permit.state.load(Ordering::Acquire), OPEN,
+                "test must actually exercise a prepared save on a retained pass");
+
+            // Back, a cover or a device-bound panel being dropped can leave a
+            // pass without a Properties call at all, not even view(None).
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            assert!(!old_permit.claim(Instant::now()));
+            assert!(!mailbox.reply(true), "a late success must not mutate the old storage");
+            assert!(ACTIVE.with(|slot| slot.borrow().is_none()));
+            assert_eq!(mailbox.pref_for_test(game).target, None);
+            assert_eq!(mailbox.pref_for_test(sibling).target, Some(DualSense));
+
+            mailbox.0.lock().unwrap().store.global_target = Some(XboxSeries);
+            paint(&mut |v| assert!(v.read.is_none() && !v.saving));
+            assert_eq!(mailbox.counts(), (1, 2), "reopen reads, never resubmits the old write");
+            assert!(mailbox.reply(true));
+            paint(&mut |v| {
+                let read = v.read.unwrap();
+                assert_eq!(read.review.pref.target, None);
+                assert_eq!(read.review.global_target, Some(XboxSeries));
+                assert!(!enqueue(old_read.as_ref().unwrap(), Some(DeckUhid)));
+                assert!(enqueue(&read, Some(Xbox360)));
+            });
+            paint(&mut |v| assert!(v.saving));
+            assert!(mailbox.reply(true));
+            paint(&mut |v| {
+                let read = v.read.unwrap();
+                assert_eq!(read.review.pref.target, Some(Xbox360));
+                assert_eq!(read.review.global_target, Some(XboxSeries));
+            });
+            assert_eq!(mailbox.counts(), (2, 2));
+            assert_eq!(mailbox.pref_for_test(sibling).target, Some(DualSense));
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = view(ui.ctx(), None, false);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+        }
+        #[test]
         fn late_abandoned_and_double_claims_never_consume_a_save() {
             let now=Instant::now();
             let token=Lease::new(now+LIMIT);

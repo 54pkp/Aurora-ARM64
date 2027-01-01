@@ -216,3 +216,66 @@ mod m43m_collection_facets_tests {
         assert_eq!(members(&app, &selected), 0, "all category labels must still match");
     }
 }
+
+#[cfg(test)]
+mod m49b_composed_facets_tests {
+    use super::*;
+
+    #[test]
+    fn removing_one_category_leaves_compatibility_and_install_witnesses_intact() {
+        let row = |app_id, categories, deck, steamos_compat, installed_local, installed_remote| {
+            let app = model::OwnedApp {
+                app_id,
+                categories,
+                deck,
+                steamos_compat,
+                ..Default::default()
+            };
+            let mut facts = catalog_facts(&app);
+            facts.installed_local = installed_local;
+            facts.installed_remote = installed_remote;
+            (app_id, facts)
+        };
+        let rows = [
+            row(10, vec![2, 29, 28, 29], 3, 2, Some(false), Some(false)),
+            row(20, vec![29, 28, 29], 3, 2, Some(false), Some(false)),
+            row(30, vec![2, 29, 28], 3, 255, Some(false), Some(false)),
+            row(40, vec![2, 29, 28], 2, 2, Some(false), Some(false)),
+            row(50, vec![2, 29], 3, 2, Some(false), Some(false)),
+            row(60, vec![2, 29, 28], 3, 2, Some(false), None),
+            row(70, vec![2, 29, 28], 3, 2, Some(false), Some(true)),
+            row(80, vec![2, 28], 3, 2, Some(false), Some(false)),
+        ];
+        let no_language = BTreeSet::new();
+        let install = BTreeSet::from([FacetInstall::NotInstalled]);
+        let compat = Some(FacetCompatibility {
+            controller_full: true,
+            deck: FacetDeck::Verified,
+            steamos: FacetSteamOs::Compatible,
+        });
+        let members = |categories: &_, compat| {
+            rows.iter()
+                .filter(|(_, facts)| {
+                    metadata_matches(3, categories, &no_language, compat, facts)
+                        && install_matches(&install, facts.installed_local, facts.installed_remote)
+                })
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>()
+        };
+
+        let mut categories = [2, 29, 2].into_iter().collect::<BTreeSet<_>>();
+        assert_eq!(categories.len(), 2);
+        assert_eq!(members(&categories, compat), [10]);
+        assert!(categories.remove(&2));
+        assert_eq!(members(&categories, compat), [10, 20]);
+        assert!(!categories.remove(&2));
+        assert!(categories.remove(&29));
+        assert_eq!(members(&categories, compat), [10, 20, 80]);
+
+        // Clear just the Deck condition: SteamOS, full controller, and
+        // the independently witnessed NotInstalled rule still apply.
+        let mut keep_other_conditions = compat.unwrap();
+        keep_other_conditions.deck = FacetDeck::All;
+        assert_eq!(members(&categories, Some(keep_other_conditions)), [10, 20, 40, 80]);
+    }
+}

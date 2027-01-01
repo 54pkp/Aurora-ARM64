@@ -683,8 +683,10 @@ fn measured_clip_bounds_mode<R: std::io::Read + std::io::Seek>(
     }
     fn mp4(r: &mut (impl Read + Seek), mut pos: u64, mut limit: u64) -> Option<(u64, u32)> {
         let mut in_movie = false;
+        let mut movie = None;
         for _ in 0..256 {
-            if pos.checked_add(8)? > limit { break; }
+            if in_movie && pos == limit { return movie; }
+            if pos.checked_add(8)? > limit { return None; }
             r.seek(SeekFrom::Start(pos)).ok()?;
             let size = u32::from_be_bytes(bytes(r)?);
             let kind = bytes::<4>(r)?;
@@ -695,6 +697,7 @@ fn measured_clip_bounds_mode<R: std::io::Read + std::io::Seek>(
             match (&kind, in_movie) {
                 (b"moov", false) => { in_movie = true; limit = end; pos = payload; }
                 (b"mvhd", true) => {
+                    if movie.is_some() { return None; }
                     let version = bytes::<1>(r)?[0];
                     let (offset, count) = match version { 0 => (12, 4), 1 => (20, 8), _ => return None };
                     if payload.checked_add(offset + 4 + count)? > end { return None; }
@@ -710,12 +713,15 @@ fn measured_clip_bounds_mode<R: std::io::Read + std::io::Seek>(
                     if scale == 0 || ticks == 0 { return None; }
                     let ns_ticks = u128::from(ticks) * 1_000_000_000;
                     let scale = u128::from(scale);
-                    return bounds(ns_ticks / scale, ns_ticks % scale != 0);
+                    movie = Some(bounds(ns_ticks / scale, ns_ticks % scale != 0)?);
+                    pos = end;
                 }
                 _ => pos = end,
             }
         }
-        None
+        // Even when the final permitted header ends exactly at moov's end,
+        // a previously seen mvhd is usable only after the complete walk.
+        if in_movie && pos == limit { movie } else { None }
     }
     // A movie-level duration may be the maximum of video and a longer audio
     // track. tkhd duration is in the movie timescale (presentation timeline).
@@ -2433,6 +2439,82 @@ mod tests {
             0x15,0x49,0xa9,0x66,0x8b,0x44,0x89,0x88];
         webm.extend(f64::from_bits(500.0f64.to_bits()-1).to_be_bytes());
         assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&webm)), Some(499));
+    }
+
+
+    #[test]
+    fn m48z_mp4_trim_limits_require_one_complete_movie_clock() {
+        use std::io::Cursor;
+        let box_ = mp4_fixture_box;
+        let mvhd = |ticks: u32| {
+            let mut header = [0; 20];
+            header[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+            header[16..20].copy_from_slice(&ticks.to_be_bytes());
+            box_(b"mvhd", &header)
+        };
+        let short = mvhd(44_999);
+        let long = mvhd(900_000);
+        for children in [
+            [long.as_slice(), short.as_slice()].concat(),
+            [short.as_slice(), long.as_slice()].concat(),
+            [short.as_slice(), short.as_slice()].concat(),
+        ] {
+            let input = box_(b"moov", &children);
+            let mut source = Cursor::new(input.clone());
+            assert_eq!(clip_trim_limit_ms(&mut source), None, "two movie clocks are not a bound");
+            assert_eq!(clip_trim_limit_secs(&mut source), None);
+            assert_eq!(clip_duration_secs(&mut source), None);
+            assert_eq!(source.into_inner(), input);
+        }
+    }
+
+    #[test]
+    fn m48z_mp4_trim_limits_do_not_trust_an_unfinished_movie_walk() {
+        use std::io::Cursor;
+        let box_ = mp4_fixture_box;
+        let mut header = [0; 20];
+        header[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+        header[16..20].copy_from_slice(&45_000u32.to_be_bytes());
+        let mvhd = box_(b"mvhd", &header);
+        let free = box_(b"free", &[]);
+        // The moov and its mvhd each consume one of the 256 headers.
+        let at_budget = [mvhd.as_slice(), &free.repeat(254)].concat();
+        assert_eq!(clip_trim_limit_ms(&mut Cursor::new(box_(b"moov", &at_budget))), Some(500));
+        for tail in [&b"free"[..], &free.repeat(255), &free[..7]] {
+            let input = box_(b"moov", &[mvhd.as_slice(), tail].concat());
+            let mut source = Cursor::new(input.clone());
+            assert_eq!(clip_trim_limit_ms(&mut source), None, "the whole moov must be inspected");
+            assert_eq!(clip_duration_secs(&mut source), None);
+            assert_eq!(source.into_inner(), input);
+        }
+    }
+
+    #[test]
+    fn m48z_mp4_short_synthetic_metadata_never_rounds_trim_up() {
+        use std::io::Cursor;
+        let box_ = mp4_fixture_box;
+        // Sample timing metadata only, no mdat and no decoding. One sample at
+        // roughly 2 fps with a 90 kHz media clock straddles a 500 ms endpoint.
+        for (ticks, limit) in [(44_999u32, 499), (45_000, 500), (45_001, 500)] {
+            let mut header = [0; 20];
+            header[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+            header[16..20].copy_from_slice(&ticks.to_be_bytes());
+            let mut tkhd = [0; 24];
+            tkhd[20..24].copy_from_slice(&ticks.to_be_bytes());
+            let mut hdlr = [0; 12];
+            hdlr[8..12].copy_from_slice(b"vide");
+            let stts = mp4_fixture_words(b"stts", &[0, 1, 1, ticks]);
+            let minf = box_(b"minf", &box_(b"stbl", &stts));
+            let mdia = box_(b"mdia", &[box_(b"mdhd", &header), box_(b"hdlr", &hdlr), minf].concat());
+            let trak = box_(b"trak", &[box_(b"tkhd", &tkhd), mdia].concat());
+            let input = box_(b"moov", &[box_(b"mvhd", &header), trak].concat());
+            let mut source = Cursor::new(input.clone());
+            assert_eq!(clip_trim_limit_ms(&mut source), Some(limit));
+            assert_eq!(clip_trim_limit_secs(&mut source), Some(0));
+            assert_eq!(clip_mp4_video_limit_ms(&mut source), Some(limit));
+            assert_eq!(clip_duration_secs(&mut source), Some(1));
+            assert_eq!(source.into_inner(), input);
+        }
     }
 
     #[test]

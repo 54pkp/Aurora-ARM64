@@ -2730,4 +2730,112 @@ mod tests {
             Err(MovePreflightError::SourceUnavailable(_))
         ));
     }
+
+    #[test]
+    fn m48z_moved_manifest_only_residue_does_not_charge_the_source_library() {
+        let tmp = TempDir::new("m48z-moved-manifest");
+        let src = tmp.path().join("source");
+        let dst = tmp.path().join("destination");
+        let src_apps = src.join("steamapps");
+        let dst_apps = dst.join("steamapps");
+        let manifest = br#""AppState" { "appid" "840" "installdir" "MovedGame" "SizeOnDisk" "900" "StateFlags" "4" "InstalledDepots" { "841" { "manifest" "1" "size" "900" } } }"#;
+        fs::create_dir_all(&src_apps).unwrap();
+        fs::create_dir_all(&dst_apps).unwrap();
+        let source_manifest = src_apps.join("appmanifest_840.acf");
+        fs::write(&source_manifest, manifest).unwrap();
+        fs::write(dst_apps.join("appmanifest_840.acf"), manifest).unwrap();
+        write_bytes(&src_apps.join("common/Unrelated/payload"), 37);
+        write_bytes(&src_apps.join("shadercache/840/residual"), 11);
+        write_bytes(&dst_apps.join("common/MovedGame/payload"), 53);
+        write_bytes(&dst_apps.join("shadercache/840/installed"), 19);
+
+        // The caller supplies the confirmed installed IDs per root, not every
+        // manifest filename. The real scan must not turn the leftover ACF
+        // (or its declared size) into source-library bytes/ownership.
+        let root_device = |apps: &Path| {
+            account_identity(apps, &fs::symlink_metadata(apps).unwrap()).unwrap().0
+        };
+        let device = root_device(&src_apps);
+        assert_eq!(root_device(&dst_apps), device);
+        let mut a = AccountingLedger::new(device);
+        let mut b = AccountingLedger::new(device);
+        let source = detailed_at(&src, &src_apps, &[], &mut a, None);
+        let destination = detailed_at(&dst, &dst_apps, &[840], &mut b, None);
+        assert_eq!(source.breakdown.checked_used_bytes(), Some(37 + 11));
+        assert_eq!(source.orphaned.orphaned_shader_apps, [840]);
+        assert_eq!(source.orphaned.orphaned_shader_bytes, 11);
+        assert!(!source.per_game.contains_key(&840));
+        assert_eq!(destination.breakdown.checked_used_bytes(), Some(53 + 19));
+        assert_eq!(destination.per_game[&840].shader_cache_bytes, 19);
+        assert!(destination.orphaned.orphaned_shader_apps.is_empty());
+
+        let cap = VolumeCapacity::measured(256, 136);
+        let (usage, complete) = fold_volume([(cap, &a, None), (cap, &b, None)]);
+        assert!(complete);
+        assert_eq!(usage.capacity, cap);
+        let categories = usage.categories.unwrap();
+        assert_eq!((categories.games, categories.shaders), (90, 30));
+        assert_eq!(usage.category_fraction(90), Some(90.0 / 256.0));
+        assert_eq!(usage.category_fraction(121), None);
+        // A return move still cannot publish over that same manifest-only residue.
+        let mut moved = sample_game(&dst, 840, 53);
+        moved.install_dir = dst_apps.join("common/MovedGame");
+        assert_eq!(
+            check_destination_vacant(&moved, &src),
+            Err(MovePreflightError::DestinationOccupied(source_manifest.clone())),
+        );
+        assert_eq!(fs::read(&source_manifest).unwrap().as_slice(), &manifest[..]);
+        assert_eq!(fs::metadata(dst_apps.join("common/MovedGame/payload")).unwrap().len(), 53);
+    }
+
+    #[test]
+    fn m48z_same_volume_deduplicates_before_overflow_and_never_guesses_progress() {
+        let mut first = AccountingLedger::new(7);
+        let mut alias = AccountingLedger::new(7);
+        let mut extra = AccountingLedger::new(7);
+        let mut shaders = AccountingLedger::new(7);
+        let shared = synthetic_id(7, 1);
+        assert!(first.add(shared, 0, u64::MAX - 1));
+        assert!(alias.add(shared, 0, u64::MAX - 1));
+        assert!(extra.add(synthetic_id(7, 2), 0, 2));
+        assert!(shaders.add(synthetic_id(7, 3), 2, 1));
+        let full = VolumeCapacity::measured(u64::MAX, 0);
+        let reserved = VolumeCapacity::measured(u64::MAX, 1);
+
+        // Both roots independently see the same object. Deduplicate before
+        // addition; no per-app ownership attestation survives the alias.
+        let (known, complete) = fold_volume([(full, &first, None), (reserved, &alias, None)]);
+        assert!(!complete);
+        assert_eq!(known.capacity, reserved);
+        assert_eq!(known.categories.unwrap().games, u64::MAX - 1);
+        let fraction = known.category_fraction(u64::MAX - 1).unwrap();
+        assert!((0.0..=1.0).contains(&fraction));
+        assert_eq!(known.category_fraction(u64::MAX), None);
+
+        // One distinct byte fits in the full observation, but cannot fit in
+        // physical used space after the later observation reports one free.
+        let (exact, complete) = fold_volume([(full, &first, None), (full, &shaders, None)]);
+        assert!(complete);
+        assert_eq!(exact.category_fraction(u64::MAX), Some(1.0));
+        for observations in [
+            [(full, &first, None), (full, &extra, None)],
+            [(full, &extra, None), (full, &first, None)],
+            [(full, &first, None), (reserved, &shaders, None)],
+        ] {
+            let (usage, complete) = fold_volume(observations);
+            assert!(!complete);
+            assert!(usage.capacity.is_some());
+            assert_eq!(usage.categories, None);
+            assert_eq!(usage.category_fraction(0), None);
+        }
+        for observations in [
+            [(full, &first, None), (None, &alias, None)],
+            [(None, &alias, None), (full, &first, None)],
+        ] {
+            let (usage, complete) = fold_volume(observations);
+            assert!(!complete);
+            assert_eq!(usage, VolumeStorageUsage::default());
+            assert_eq!(usage.category_fraction(0), None);
+        }
+    }
 }

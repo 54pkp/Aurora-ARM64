@@ -41,4 +41,252 @@ mod tests {
             assert!(show_remove(detail, true, local, steam));
         } } }
     }
+
+    #[test]
+    fn m49b_detail_gear_switch_paints_only_current_title_and_favorite_status() {
+        use super::super::{
+            GameGearMenuModel, GameGearMenuState, GearMenuView, M36pGearLocalResponse,
+            draw_gear_menu, gear_row_id, m36p_gear_local_response_key,
+        };
+        use egui::{RawInput, Rect, Shape, ViewportId, emath::GuiRounding, pos2, vec2};
+
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let a = GameGearMenuModel {
+                detail_gear: true,
+                gap6_keyboard_play: None,
+                host: None,
+                storage: None,
+                app_id: 410_001,
+                title: format!("Alpha {}", "long synthetic title ".repeat(16))
+                    .trim_end()
+                    .to_owned(),
+                is_soundtrack: false,
+                installed: true,
+                favorite: true,
+                hidden: false,
+                private: Some(false),
+                can_open_controller: true,
+                can_manage_controller_defaults: true,
+                can_reset_controller_defaults: true,
+                can_move_install: false,
+                has_multiple_copies: false,
+                can_manage_local_collections: true,
+                local_collections: vec![],
+                steam_account: 1,
+                steam_static_rows: vec![],
+                steam_read_only_collections: vec![],
+            };
+            let b = GameGearMenuModel {
+                app_id: 410_002,
+                title: format!("Beta {}", "different synthetic title ".repeat(16))
+                    .trim_end()
+                    .to_owned(),
+                favorite: false,
+                ..a.clone()
+            };
+            let original_status = "从收藏夹中移除";
+            let next_status = "添加至收藏夹";
+            let capture = m36p_gear_local_response_key();
+            let mut time = 1.0;
+            let mut draw =
+                |state: &mut GameGearMenuState, model: &GameGearMenuModel, width: f32| {
+                    time += 0.1;
+                    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 850.0));
+                    let mut raw = RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        ..Default::default()
+                    };
+                    raw.viewports
+                        .get_mut(&ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(1.42);
+                    super::super::super::settings_paint::publish_native_text_scale(&ctx, 150);
+                    ctx.data_mut(|d| d.insert_temp(capture, Vec::<M36pGearLocalResponse>::new()));
+                    let mut action = (None, false);
+                    let mut frame = ctx.run_ui(raw, |ui| {
+                        action = draw_gear_menu(state, ui, screen, 1.0, time, 0.0, model);
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut frame);
+                    let rows = ctx
+                        .data(|d| d.get_temp::<Vec<M36pGearLocalResponse>>(capture))
+                        .unwrap();
+                    (frame, action, rows)
+                };
+
+            let mut old = GameGearMenuState::new(a.app_id, 0.0);
+            let aid = gear_row_id(a.app_id, GearMenuView::Root, "favorite", 0);
+            let bid = gear_row_id(b.app_id, GearMenuView::Root, "favorite", 0);
+            let context_action = |model: &GameGearMenuModel| {
+                gear_row_id(model.app_id, GearMenuView::Root, "manage", 0)
+            };
+            let inspect = |frame: &egui::FullOutput,
+                           rows: &[M36pGearLocalResponse],
+                           active: &GameGearMenuModel,
+                           previous: &GameGearMenuModel,
+                           on: &str,
+                           off: &str,
+                           current_id,
+                           stale_id| {
+                let text = |needle: &str| {
+                    frame.shapes.iter().find_map(|item| match &item.shape {
+                        Shape::Text(t) if t.galley.text() == needle => Some((item.clip_rect, t)),
+                        _ => None,
+                    })
+                };
+                let (clip, title) =
+                    text(&active.title).expect("the current game title must be painted");
+                assert!(!title.galley.elided);
+                assert!(text(&previous.title).is_none());
+                assert!(
+                    text(off).is_none(),
+                    "the previous game's favorite status must not leak"
+                );
+                let (_, status) = text(on).expect("current game's favorite status");
+                let current = rows
+                    .iter()
+                    .find(|r| r.id == current_id)
+                    .expect("current favorite entry");
+                let manage = rows
+                    .iter()
+                    .find(|r| r.id == context_action(active))
+                    .expect("current Manage entry");
+                assert!(current.interact_rect.is_positive() && manage.interact_rect.is_positive());
+                assert!(
+                    rows.iter()
+                        .all(|r| r.id != stale_id && r.id != context_action(previous))
+                );
+
+                let ink = |t: &egui::epaint::TextShape| {
+                    t.galley
+                        .mesh_bounds
+                        .translate(t.pos.round_to_pixels(frame.pixels_per_point).to_vec2())
+                };
+                let title_ink = ink(title);
+                assert!(title_ink.is_positive() && clip.expand(0.001).contains_rect(title_ink));
+                assert!(
+                    current
+                        .interact_rect
+                        .expand(0.001)
+                        .contains_rect(ink(status))
+                );
+                assert!(!current.interact_rect.intersect(title_ink).is_positive());
+                assert!(!manage.interact_rect.intersect(title_ink).is_positive());
+            };
+
+            let (frame, event, rows) = draw(&mut old, &a, 780.0);
+            assert_eq!(event, (None, false));
+            inspect(
+                &frame,
+                &rows,
+                &a,
+                &b,
+                original_status,
+                next_status,
+                aid,
+                bid,
+            );
+
+            // Just changing the current game with the old gear visit in hand
+            // must retire it before it can paint or register interactive rows.
+            let (retired, event, rows) = draw(&mut old, &b, 448.0);
+            assert_eq!(event, (None, true));
+            assert!(
+                retired
+                    .shapes
+                    .iter()
+                    .all(|item| !matches!(&item.shape, Shape::Text(t)
+                if t.galley.text() == a.title || t.galley.text() == original_status))
+            );
+            assert!(rows.is_empty());
+
+            let mut fresh = GameGearMenuState::new(b.app_id, 0.0);
+            let (frame, event, rows) = draw(&mut fresh, &b, 448.0);
+            assert_eq!(event, (None, false));
+            inspect(
+                &frame,
+                &rows,
+                &b,
+                &a,
+                next_status,
+                original_status,
+                bid,
+                aid,
+            );
+
+            let mut reopened = GameGearMenuState::new(a.app_id, 0.0);
+            let (frame, event, rows) = draw(&mut reopened, &a, 448.0);
+            assert_eq!(event, (None, false));
+            inspect(
+                &frame,
+                &rows,
+                &a,
+                &b,
+                original_status,
+                next_status,
+                aid,
+                bid,
+            );
+        });
+    }
+
+    #[test]
+    fn m49b_detail_gear_caption_ink_stays_out_of_narrow_action_lane_after_switch() {
+        use super::super::gear_manage_paint::paint_bounded_label;
+        use egui::{
+            Align2, Color32, FontId, RawInput, Rect, Shape, ViewportId, emath::GuiRounding, pos2,
+        };
+        let ctx = egui::Context::default();
+        let alpha = "Alpha narrow title with long descenders ".repeat(12);
+        let beta = "Beta distinct title with narrow wrapping ".repeat(12);
+        let action = Rect::from_min_max(pos2(6.0, 40.0), pos2(154.0, 84.0));
+        let action_id = egui::Id::unique("m49b-protected-gear-action");
+        for (title, other, width, dpr) in [
+            (&alpha, &beta, 148.0, 1.0),
+            (&beta, &alpha, 91.0, 1.42),
+            (&alpha, &beta, 91.0, 1.42),
+        ] {
+            let cell = Rect::from_min_max(pos2(6.3, 4.2), pos2(6.3 + width, 38.0));
+            let mut raw = RawInput::default();
+            raw.viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(dpr);
+            let mut out = ctx.run_ui(raw, |ui| {
+                paint_bounded_label(
+                    ui.painter(),
+                    cell,
+                    Align2::CENTER_CENTER,
+                    title,
+                    FontId::proportional(27.0),
+                    Color32::WHITE,
+                );
+                ui.interact(action, action_id, egui::Sense::click());
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let hit = crate::test_textures::last_pass_widget(&ctx, action_id)
+                .expect("the action must be registered in the completed pass");
+            assert_eq!(hit.interact_rect, action);
+            let mut paints = out.shapes.iter().filter_map(|item| match &item.shape {
+                Shape::Text(text) => Some((item.clip_rect, text)),
+                _ => None,
+            });
+            let (clip, text) = paints
+                .next()
+                .expect("a readable current caption is required");
+            assert_eq!(text.galley.text(), title);
+            assert!(!text.galley.elided);
+            assert!(paints.all(|(_, t)| t.galley.text() != other));
+            let ink = text
+                .galley
+                .mesh_bounds
+                .translate(text.pos.round_to_pixels(dpr).to_vec2());
+            assert!(ink.is_positive() && cell.expand(0.001).contains_rect(ink));
+            assert!(!action.intersect(ink).is_positive() && !action.intersect(clip).is_positive());
+        }
+    }
 }

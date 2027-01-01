@@ -280,6 +280,7 @@ impl Selection {
     }
 
     pub fn selected(from: LibraryId, to: LibraryId) -> Result<Self, StorageError> {
+        distinct(from.root(), to.root())?;
         distinct(from.canonical_root(), to.canonical_root())?;
         Ok(Self { from, to })
     }
@@ -807,5 +808,92 @@ mod move_stop_ticket_tests {
         assert_ne!(MoveTicket::new(10, 3, 42, 10, selection, &source), ticket);
         source.last_updated = Some(2);
         assert!(!ticket.matches_source(&source));
+    }
+}
+
+#[cfg(test)]
+mod m48y_storage_selection_tests {
+    use super::*;
+
+    fn library(root: &Path, canonical: &Path, point: &Path, mount: u64) -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root": root, "canonical": canonical, "boot": "fixture-boot",
+            "mount": mount, "unique_mount": mount, "mount_point": point,
+            "device": 17, "root_inode": mount + 1, "apps_inode": mount + 2,
+            "apps_device": 17
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn reviewed_library_paths_reject_duplicate_and_nested_requested_aliases() {
+        let base = Path::new(if cfg!(windows) { "X:/" } else { "/" }).join("fixture");
+        let source_mount = base.join("first");
+        let target_mount = base.join("second");
+        let requested = base.join("Library");
+        let source = library(&requested, &source_mount.join("Steam"), &source_mount, 10);
+
+        // A display path cannot be both endpoints, even when two observations
+        // captured different canonical volumes or a child alias.
+        for alias in [requested.clone(), requested.join("Child")] {
+            let target = library(&alias, &target_mount.join("Steam"), &target_mount, 20);
+            assert_eq!(Selection::selected(source.clone(), target.clone()), Err(StorageError::Occupied));
+            assert_eq!(Selection::selected(target, source.clone()), Err(StorageError::Occupied));
+        }
+
+        let other = base.join("LibraryOther"); // Same text prefix, not the same path.
+        let canonical_alias = library(&other, source.canonical_root(), &source_mount, 10);
+        assert_eq!(Selection::selected(source.clone(), canonical_alias), Err(StorageError::Occupied));
+
+        for (point, mount) in [(&source_mount, 10), (&target_mount, 20)] {
+            let canonical = point.join("SteamOther");
+            let selection = Selection::selected(source.clone(), library(&other, &canonical, point, mount)).unwrap();
+            assert_eq!(selection.destination_requested(), other);
+            assert_eq!(selection.destination(), canonical);
+        }
+    }
+
+    #[test]
+    fn terminal_capacity_keeps_unknown_distinct_from_measured_zero_across_steps() {
+        use std::sync::atomic::Ordering;
+
+        let base = Path::new(if cfg!(windows) { "X:/" } else { "/" }).join("fixture");
+        let from = base.join("from");
+        let to = base.join("to");
+        let source = model::InstalledGame {
+            app_id: 42, name: "Fixture".into(),
+            install_dir: from.join("steamapps/common/fixture"), library: from.clone(),
+            size_on_disk: 80, last_updated: Some(1), last_update_bytes: None,
+            last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        let selection = Selection::selected(library(&from, &from, &from, 10), library(&to, &to, &to, 20)).unwrap();
+        let old = MoveTicket::new(10, 3, 42, 9, selection.clone(), &source);
+        let retry = MoveTicket::new(10, 3, 42, 10, selection, &source);
+        let progress = Progress::default();
+        progress.done_bytes.store(0, Ordering::Relaxed);
+        progress.total_bytes.store(80, Ordering::Relaxed);
+
+        let unknown = odin_storage::Space::measured(0, 0).unwrap_err();
+        let zero = odin_storage::Space::measured(0, 4096).unwrap().require_peak(Some(80)).unwrap_err();
+        let shortage = odin_storage::Space::measured(79, 4096).unwrap().require_peak(Some(80)).unwrap_err();
+        let observed = |ticket, step, reason| {
+            MoveSnapshot::terminal(
+                ticket,
+                &progress,
+                Some(&MoveFailure::from(checked_move_storage_failure(step, reason))),
+            )
+        };
+        let failed = observed(old.clone(), MoveStep::Copy(80), unknown);
+        assert_eq!((failed.phase, failed.storage_failure()), (MovePhase::Failed, Some(StorageError::SpaceUnknown)));
+        for step in [MoveStep::Prepare, MoveStep::Copy(0), MoveStep::Renamed, MoveStep::Copied] {
+            assert_eq!(observed(retry.clone(), step, zero).storage_failure(), Some(StorageError::Full));
+        }
+        let measured = observed(retry.clone(), MoveStep::Copy(80), zero);
+        assert_eq!(measured.storage_failure(), Some(StorageError::Insufficient { required: 80, available: 0 }));
+        assert_eq!(observed(retry.clone(), MoveStep::Copy(80), shortage).storage_failure(),
+            Some(StorageError::Insufficient { required: 80, available: 79 }));
+        assert_eq!((measured.ticket.job(), measured.done_bytes, measured.total_bytes), (10, 0, 80));
+        assert_eq!((failed.ticket.job(), failed.storage_failure()), (9, Some(StorageError::SpaceUnknown)));
+        assert_eq!(MoveSnapshot::terminal(retry, &progress, None).storage_failure(), None);
     }
 }

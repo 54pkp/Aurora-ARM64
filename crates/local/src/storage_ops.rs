@@ -1496,6 +1496,100 @@ mod tests {
     }
 
     #[test]
+    fn cross_drive_recheck_reports_live_capacity_and_keeps_original_selection() {
+        let source = internal_drive(100, 60);
+        let selected = sd_drive(100, 50, true, true);
+        let original = GameStorageEntry {
+            app_id: 42,
+            name: "Synthetic original".into(),
+            drive_id: source.id.clone(),
+            base_bytes: 10 * GIB,
+            shader_cache_bytes: 0,
+            compatdata_bytes: 0,
+            workshop_bytes: 0,
+            dlc_bytes: 0,
+        };
+        let required = 11 * GIB;
+        let preview = plan_game_move(&original, &source, &selected);
+        assert!(preview.is_allowed());
+        assert_eq!(preview.required_bytes, required);
+
+        let recheck = |measured: &StorageDriveInfo| {
+            let check = recheck_destination_before_commit(
+                DestinationCommitKind::CrossDriveMove,
+                original.app_id,
+                original.total_bytes(),
+                Some((&original, &source)),
+                &selected,
+                LiveDestinationObservation {
+                    drive: Some(measured),
+                    resolved_mount_point: Some(&selected.mount_point),
+                    is_symlink_redirect: false,
+                    internal_root: Some(&source.mount_point),
+                },
+            );
+            assert_eq!(check.app_id, original.app_id);
+            assert_eq!(check.preserved_source_drive_id.as_deref(), Some(source.id.as_str()));
+            assert_eq!(check.preserved_selected_drive_id, selected.id);
+            assert_eq!(check.preserved_selected_mount_point, selected.mount_point);
+            assert!(check.silent_fallback_forbidden);
+            assert!(check.preserves_local_saves);
+            assert!(check.steam_vdf_untouched);
+            check
+        };
+
+        // The free counter can be stale across a capacity change. Never let
+        // an optimistic counter on the same card obscure the measured limit.
+        let mut live = selected.clone();
+        live.total_bytes = required - 1;
+        let shrunk = recheck(&live);
+        assert!(!shrunk.is_allowed());
+        assert_eq!(shrunk.required_bytes, required);
+        assert_eq!(shrunk.available_bytes, required - 1);
+        assert_eq!(
+            shrunk.rejection,
+            Some(DestinationCommitRejection::InsufficientSpace {
+                drive_id: selected.id.clone(),
+                kind: selected.kind,
+                required_bytes: required,
+                available_bytes: required - 1,
+                shortfall_bytes: 1,
+            })
+        );
+
+        live.total_bytes = 0;
+        let unmeasured = recheck(&live);
+        assert!(!unmeasured.is_allowed());
+        assert_eq!(
+            unmeasured.rejection,
+            Some(DestinationCommitRejection::CapacityUnknown {
+                drive_id: selected.id.clone(),
+            })
+        );
+
+        live.total_bytes = required;
+        live.available_bytes = 0;
+        let full = recheck(&live);
+        assert!(!full.is_allowed());
+        assert_eq!(
+            full.rejection,
+            Some(DestinationCommitRejection::InsufficientSpace {
+                drive_id: selected.id.clone(),
+                kind: selected.kind,
+                required_bytes: required,
+                available_bytes: 0,
+                shortfall_bytes: required,
+            })
+        );
+
+        live.available_bytes = required;
+        let recovered = recheck(&live);
+        assert!(recovered.is_allowed());
+        assert_eq!(recovered.available_bytes, required);
+        assert_eq!(recovered.required_bytes, required);
+    }
+
+    #[test]
     fn move_preflight_enforces_minimum_512_mib_headroom_for_small_games() {
         let src = internal_drive(512, 200);
         let small_game = GameStorageEntry {

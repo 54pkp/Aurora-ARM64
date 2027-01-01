@@ -1442,28 +1442,35 @@ fn verify_and_sync_part(path: &Path, entry: &FileEntry, progress: &Progress) -> 
     Ok(())
 }
 
-/// Atomically promote `path.sirpart` to `path` within the same parent directory.
-/// On Unix (internal NVMe/UFS and removable microSD filesystems), `rename(2)`
-/// replaces `path` atomically without first unlinking any existing file; any
-/// filesystem error (`EXDEV`, `ENOSPC`, `EROFS`, `EIO`) propagates intact as
-/// [`Error::Io`].
+/// Promote a verified sibling stage with a *single* replacement. Isolating
+/// the two operations lets the disk-full case be tested without filling a disk.
 fn finish_file(path: &Path) -> Result<()> {
-    let part = part_path(path);
-    ensure_not_symlink(&part)?;
-    ensure_not_symlink(path)?;
+    finish_file_with(path, check_promotion_paths, |part, target| fs::rename(part, target))
+}
+
+fn check_promotion_paths(part: &Path, target: &Path) -> Result<()> {
+    ensure_not_symlink(part)?;
+    ensure_not_symlink(target)?;
     #[cfg(windows)]
     {
-        // Verify the staged `.sirpart` exists before unlinking any existing destination
-        // so a missing source never removes an already-verified target file.
-        let part_meta = fs::symlink_metadata(&part)?;
+        let part_meta = fs::symlink_metadata(part)?;
         if is_symlink_or_reparse(&part_meta) {
             return Err(Error::Format(format!("refusing symlink target: {}", part.display())));
         }
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
     }
-    fs::rename(&part, path)?;
+    Ok(())
+}
+
+fn finish_file_with(
+    target: &Path,
+    check: impl FnOnce(&Path, &Path) -> Result<()>,
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let part = part_path(target);
+    check(&part, target)?;
+    // std::fs::rename supports replacement on Windows too. Removing target
+    // first loses the known-good version on a full disk or a sharing error.
+    replace(&part, target)?;
     Ok(())
 }
 
@@ -1784,6 +1791,45 @@ mod security_tests {
         let res = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await;
         assert!(res.is_err(), "empty SHA must not skip verification");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn w53_m48z_late_disk_full_keeps_old_game_and_stage_until_new_attempt() {
+        // Model names and sizes only. No host files, large allocation or install.
+        let target = Path::new("game-a/content.pak");
+        let stage = part_path(target);
+        let other = part_path(Path::new("game-b/content.pak"));
+        let mut files = HashMap::from([
+            (target.to_owned(), (7_u64 << 30, "installed")),
+            (stage.clone(), (8_u64 << 30, "verified")),
+            (other.clone(), (8_u64 << 30, "other game")),
+        ]);
+        let before = files.clone();
+        let check = |src: &Path, dst: &Path| {
+            assert_eq!((src, dst), (stage.as_path(), target));
+            Ok(())
+        };
+        let err = finish_file_with(target, check, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        }).unwrap_err();
+        assert!(matches!(err, Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull));
+        assert_eq!(files, before);
+
+        let cancelled = finish_file_with(target, |_, _| Err(Error::Cancelled), |_, _| {
+            panic!("a cancelled check must not publish")
+        });
+        assert!(matches!(cancelled, Err(Error::Cancelled)));
+        assert_eq!(files, before);
+
+        // Only a fresh attempt with a successful replacement changes the game.
+        finish_file_with(target, check, |src, dst| {
+            let verified = files.remove(src).unwrap();
+            assert_eq!(files.insert(dst.to_owned(), verified), Some((7_u64 << 30, "installed")));
+            Ok(())
+        }).unwrap();
+        assert_eq!(files.get(target), Some(&(8_u64 << 30, "verified")));
+        assert!(!files.contains_key(&stage));
+        assert_eq!(files.get(&other), before.get(&other));
     }
 
     #[test]

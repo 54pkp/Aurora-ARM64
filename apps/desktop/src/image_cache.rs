@@ -3873,6 +3873,134 @@ mod tests {
     }
 
     #[test]
+    fn m48y_evicted_ready_generation_cannot_lend_stale_cover_or_overwrite_same_url() {
+        fn png(color: [u8; 3]) -> Bytes {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(3, 5, image::Rgb(color))
+                .write_to(&mut out, image::ImageFormat::Png).unwrap();
+            Bytes::from(out.into_inner())
+        }
+        let uri = "https://example.invalid/m48y-cover-evict";
+        let cached = format!("{CACHED_ART_PREFIX}{uri}");
+        let fallback = "https://example.invalid/m48y-cover-evict-fallback";
+        let path = std::env::temp_dir().join("m48y-cover-evict-synthetic-owner");
+        let old_bytes = png([240, 20, 30]);
+        let replacement = png([10, 210, 35]);
+        let cached_bytes = png([15, 60, 230]);
+        let mut initial = HashMap::new();
+        let now = std::time::Instant::now();
+        initial.insert(uri.into(), Entry::Ready(old_bytes.clone(), None, now,
+            ArtworkHeader::inspect(&old_bytes)));
+        initial.insert(cached.clone(), Entry::Ready(cached_bytes.clone(), None, now,
+            ArtworkHeader::inspect(&cached_bytes)));
+        let map = Arc::new(Mutex::new(initial));
+        let live = LiveLoads::default();
+        let old_ticket = FetchTicket::register(&live, uri, Some(path.clone()));
+        let local_ticket = FetchTicket::register(&live, &cached, None);
+        let (cloned, old_read_ready) = std::sync::mpsc::channel();
+        let (resume, replacement_ready) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let reader_map = Arc::clone(&map);
+            let reader_ticket = Arc::clone(&old_ticket);
+            let reader_path = path.clone();
+            let stale = scope.spawn(move || {
+                // Real loader policy: clone Ready bytes before the header
+                // check. Pause this read exactly at that generation boundary.
+                load_first_art_checked(&[uri.into(), fallback.into()], |source| {
+                    assert_eq!(source, uri, "never fall through to another URL on stale generation");
+                    let bytes = {
+                        let state = lock_unpoisoned(&reader_map);
+                        let Some(Entry::Ready(bytes, _, _, _)) = state.get(source)
+                            else { panic!("expected old ready snapshot") };
+                        bytes.clone()
+                    };
+                    cloned.send(()).unwrap();
+                    replacement_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(!reader_ticket.active());
+                    // In-memory fake destination callback only. No disk I/O.
+                    assert_eq!(reader_ticket.commit_disk(&reader_path, ||
+                        panic!("retired ticket cannot overwrite the new source")), None::<()>);
+                    Ok(BytesPoll::Ready { bytes, mime: None, size: None })
+                }, |source, bytes| ready_art_header(&lock_unpoisoned(&reader_map), source, bytes)
+                    .map(|header| header.accepts("library_600x900.jpg")))
+            });
+            old_read_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Byte/entry pressure removes the exact normal source while
+            // the old read still owns an Arc; the cached-only variant is a
+            // separate key and remains protected as the current keep URI.
+            {
+                let mut state = lock_unpoisoned(&map);
+                evict_ready_lru(&mut state, Some(&cached), MAX_READY_BYTES, 1);
+                assert!(!state.contains_key(uri));
+                assert!(matches!(state.get(&cached), Some(Entry::Ready(bytes, _, _, _))
+                    if std::ptr::eq(bytes.as_ref(), cached_bytes.as_ref())));
+            }
+            let current = FetchTicket::register(&live, uri, Some(path.clone()));
+            assert!(local_ticket.active());
+            assert!(current.active() && !old_ticket.active());
+            assert_eq!(local_ticket.commit_disk(&path, || panic!("cache-only cannot write disk")), None::<()>);
+            let mut committed = 0;
+            assert_eq!(current.commit_disk(&path, || committed = 1), Some(()));
+            assert_eq!(committed, 1);
+            {
+                let mut state = lock_unpoisoned(&map);
+                insert_cache_entry(&mut state, &mut OversizeCache::default(), uri.into(),
+                    Entry::Ready(replacement.clone(), None, now, ArtworkHeader::inspect(&replacement)), now);
+            }
+            resume.send(()).unwrap();
+            assert!(matches!(stale.join().unwrap().unwrap(), BytesPoll::Pending { .. }));
+            // The next fresh visible lookup can recover the new encoded
+            // image; the stale completion neither poisons it nor makes a
+            // permanent blank, and the cached-only snapshot is independent.
+            let actual = load_first_art_checked(&[uri.into(), fallback.into()], |source| {
+                assert_eq!(source, uri);
+                let state = lock_unpoisoned(&map);
+                let Some(Entry::Ready(bytes, _, _, _)) = state.get(source) else { panic!("replacement missing") };
+                Ok(BytesPoll::Ready { bytes: bytes.clone(), mime: None, size: None })
+            }, |source, bytes| ready_art_header(&lock_unpoisoned(&map), source, bytes)
+                .map(|header| header.accepts("library_600x900.jpg"))).unwrap();
+            assert!(matches!(actual, BytesPoll::Ready { bytes, .. }
+                if std::ptr::eq(bytes.as_ref(), replacement.as_ref())));
+            assert!(ready_art_header(&lock_unpoisoned(&map), uri, &old_bytes).is_none());
+            drop(old_ticket);
+            assert!(current.active());
+        });
+    }
+
+    #[test]
+    fn m48y_transient_retry_and_cached_only_negative_have_distinct_lru_lifetimes() {
+        let now = std::time::Instant::now() + FRESH_FOR;
+        let uri = "https://example.invalid/m48y-retry";
+        let cached = format!("{CACHED_ART_PREFIX}{uri}");
+        let mut map = HashMap::new();
+        let mut memo = OversizeCache::default();
+        let failed = |disk_cached| Entry::Failed { err: "synthetic failure".into(),
+            at: now - FAILED_TTL, disk_cached };
+        map.insert(uri.into(), failed(false));
+        map.insert(cached.clone(), failed(true));
+        for n in 0..MAX_FAILED_ENTRIES-2 {
+            map.insert(format!("synthetic:old-{n}"), failed(false));
+        }
+        // Pressure purges expired transient entries but not a fresh
+        // persistent negative observation from the other exact namespace.
+        insert_cache_entry(&mut map, &mut memo, "synthetic:new".into(),
+            Entry::Failed { err: "new transient".into(), at: now, disk_cached: false }, now);
+        assert!(!map.contains_key(uri), "expired normal source must be eligible to re-admit");
+        assert!(matches!(map.get(&cached), Some(Entry::Failed {disk_cached:true,..})));
+        assert_eq!(map.len(), 2);
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(3, 5).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let bytes = Bytes::from(png.into_inner());
+        insert_cache_entry(&mut map, &mut memo, uri.into(),
+            Entry::Ready(bytes.clone(), None, now, ArtworkHeader::inspect(&bytes)), now);
+        assert!(ready_art_header(&map, uri, &bytes).unwrap().accepts("library_600x900.jpg"));
+        assert!(ready_art_header(&map, &cached, &bytes).is_none());
+        assert!(matches!(map.get(&cached), Some(Entry::Failed {disk_cached:true,..})));
+    }
+
+    #[test]
     fn trim_for_game_launch_bumps_generation_and_clears_bytes_loader() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let ctx = egui::Context::default();
