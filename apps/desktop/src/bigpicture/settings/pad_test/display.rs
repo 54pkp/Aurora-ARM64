@@ -2089,6 +2089,172 @@ mod tests {
     }
 
     #[test]
+    fn w53_pad_matrix_keeps_dual_axis_readings_and_back_while_retiring_old_paddles() {
+        use super::super::TestOrigin;
+        use client::{ConnectionKind, ControllerFamily, DetectedController};
+        use std::time::{Duration, Instant};
+
+        let measured = client::pads::PadTestObservation {
+            axes: [Some(true); 6],
+            ..Default::default()
+        };
+        let mut pad = DetectedController {
+            id: "fixture-pad-matrix".into(),
+            name: "Synthetic pad".into(),
+            backend: "SDL3",
+            family: ControllerFamily::Xbox,
+            vendor_id: 0x045e,
+            product_id: 0x02ea,
+            connection: ConnectionKind::Wired,
+            slot: None,
+            battery_percent: None,
+            has_rumble: false,
+            has_gyro: false,
+            live: LiveInput { pad_test: measured.clone(), ..Default::default() },
+        };
+        let chosen = Device::from(&pad);
+        let fixture_view = |generation| View {
+            host: Some(TestOrigin::ExistingRoot),
+            generation: Some(generation),
+            ..View::default()
+        };
+        let now = Instant::now();
+        let at = |frame| now + Duration::from_millis(frame * 16);
+        let mut view = fixture_view(41);
+        let ingest = |view: &mut View, pad, tick| {
+            view.ingest_pads_with_generation(&chosen, std::slice::from_ref(pad), false, at(tick),
+                |_| Some(41));
+        };
+        ingest(&mut view, &pad, 0);
+        pad.live = LiveInput {
+            pad_test: measured.clone(),
+            raw_lx: 0.73, raw_ly: -0.36, lx: 0.54, ly: -0.27,
+            raw_rx: -0.68, raw_ry: 0.49, rx: -0.47, ry: 0.31,
+            raw_lt: 0.91, lt: 0.81, raw_rt: 0.62, rt: 0.52,
+            paddles: [true; 4],
+            ..Default::default()
+        };
+        ingest(&mut view, &pad, 1);
+        let all_down = view.clone();
+        pad.live.paddles = [false, true, false, true];
+        ingest(&mut view, &pad, 2);
+        let partly_released = view.clone();
+        pad.live = LiveInput { pad_test: measured, ..Default::default() };
+        ingest(&mut view, &pad, 3);
+        let released = view.clone();
+
+        // Unplug directly from the held report; no final neutral publication
+        // is required to retire the live matrix or the tested history.
+        let mut lost = all_down.clone();
+        lost.ingest_pads_with_generation(&chosen, &[], false, at(2), |_| None);
+        assert!(lost.disconnected && lost.live.is_none() && lost.seen.0 == 0);
+        pad.live.paddles[0] = true;
+        let mut replaced = lost.clone();
+        replaced.ingest_pads_with_generation(&chosen, std::slice::from_ref(&pad), false, at(3),
+            |_| Some(42));
+        assert!(replaced.disconnected && replaced.live.is_none() && replaced.seen.0 == 0);
+        // A fresh visit admits the replacement, without credit for held-on-entry P1.
+        let mut reopened = fixture_view(42);
+        reopened.ingest_pads_with_generation(&chosen, std::slice::from_ref(&pad), false, at(4),
+            |_| Some(42));
+        assert!(reopened.live.is_some() && !reopened.disconnected && reopened.seen.0 == 0);
+
+        let active_values = [
+            (true, "X +0.73    Y -0.36".to_owned()),
+            (true, "X +0.54    Y -0.27".to_owned()),
+            (true, format_trigger_pair(0.91, 0.81)),
+            (false, "X -0.68    Y +0.49".to_owned()),
+            (false, "X -0.47    Y +0.31".to_owned()),
+            (false, format_trigger_pair(0.62, 0.52)),
+        ];
+        let back = t!("Hold {button} to return", button = "B");
+        let theme = Theme::default();
+        for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
+            for zoom in [1.42_f32, 1.5] {
+                let ctx = test_context();
+                crate::bigpicture::steam_skin_switch::publish_active_skin(&ctx, skin);
+                let mut textures = FrameTextures::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280. / zoom, 720. / zoom));
+                let accent = if crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&ctx) {
+                    steam_skin_settings::COLOR_ACCENT
+                } else {
+                    theme.accent
+                };
+                for (frame, live_active, pressed, exists) in [
+                    (&all_down, true, [true; 4], true),
+                    (&partly_released, true, [false, true, false, true], true),
+                    (&released, false, [false; 4], true),
+                    (&lost, false, [false; 4], false),
+                    (&replaced, false, [false; 4], false),
+                    (&reopened, false, [true, false, false, false], true),
+                ] {
+                    let mut caps = [Rect::NOTHING; 4];
+                    let mut draw_result = (false, false, false);
+                    let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        if let Some((_, origin, scale)) = visual_canvas(ui.max_rect(), ui.clip_rect()) {
+                            caps = std::array::from_fn(|i| Rect::from_center_size(
+                                origin + vec2(487. + 60. * i as f32, 454.) * scale,
+                                vec2(53., 44.) * scale,
+                            ));
+                        }
+                        draw_result = draw_with_gyro(ui, &theme, zoom, &chosen, frame,
+                            PadCalibration::default(), false, false, None);
+                    });
+                    textures.finish(&mut out);
+                    assert_eq!(draw_result, (false, false, false));
+                    let close = ctx.read_response(Id::unique("close-controller-test")).unwrap().rect;
+                    assert!(screen.contains_rect(close));
+                    let text = |expected: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == expected => {
+                            let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                            Some((shape.clip_rect, bounds, t.galley.elided))
+                        }
+                        _ => None,
+                    });
+                    let (clip, bounds, elided) = text(&back).expect("the physical Back hint stays readable");
+                    assert!(!elided && clip.expand(0.5).contains_rect(bounds));
+                    assert!(close.expand(0.5).contains_rect(bounds));
+                    for ((cap, expected_pressed), label) in caps.into_iter().zip(pressed).zip(["P1", "P2", "P3", "P4"]) {
+                        let fill = out.shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(r) if r.rect == cap => Some(r.fill),
+                            _ => None,
+                        });
+                        assert_eq!(fill.is_some(), exists, "{label}: skin={skin:?} zoom={zoom}");
+                        assert_eq!(fill == Some(accent), expected_pressed, "{label}: skin={skin:?} zoom={zoom}");
+                        let label_text = text(label);
+                        assert_eq!(label_text.is_some(), exists);
+                        if let Some((clip, bounds, elided)) = label_text {
+                            assert!(!elided && clip.expand(0.5).contains_rect(bounds));
+                            assert!(cap.expand(0.5).contains_rect(bounds), "misplaced {label}");
+                        }
+                    }
+                    for (left, value) in &active_values {
+                        if live_active {
+                            let (clip, bounds, elided) = text(value).unwrap_or_else(|| panic!("missing {value}"));
+                            assert!(!elided && clip.expand(0.5).contains_rect(bounds));
+                            if *left {
+                                assert!(bounds.right() <= caps[0].left());
+                            } else {
+                                assert!(bounds.left() >= caps[3].right());
+                            }
+                            assert!(!bounds.intersects(close));
+                        } else {
+                            assert!(text(value).is_none(), "the previous snapshot still draws {value}");
+                        }
+                    }
+                    if exists && !live_active {
+                        assert!(text("X +0.00    Y +0.00").is_some());
+                        assert!(text(&format_trigger_pair(0., 0.)).is_some());
+                    }
+                    if !exists {
+                        assert!(text(t!("Controller disconnected. Return to settings and select it again.")).is_some());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn draw_stays_finite_and_in_bounds_with_nan_and_out_of_range_inputs() {
         let ctx = test_context();
         let mut textures = FrameTextures::default();
