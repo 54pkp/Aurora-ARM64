@@ -4,6 +4,41 @@ use client::pads::{GyroActivationCapability, GyroEditorCapabilities, ScopedGyroG
 use client::pads::gyro::{GyroActivation, activation_buttons};
 use super::super::controller_view::activation_label;
 
+// A calibration connection proof is independent of the editor visit that
+// authorized its capture. A valid sensor cannot finish a retired editor.
+#[derive(Clone, Copy)]
+pub(super) struct CalibrationLease {
+    visit: Visit,
+    epoch: u64,
+    stamp: (u64, u64, u64, u64),
+}
+
+impl CalibrationLease {
+    pub(super) fn new(visit: Visit, epoch: u64, stamp: (u64, u64, u64, u64)) -> Self {
+        Self { visit, epoch, stamp }
+    }
+
+    pub(super) fn current(
+        self, visit: Visit, epoch: u64, stamp: (u64, u64, u64, u64),
+    ) -> bool {
+        self.visit == visit && self.epoch == epoch && self.stamp == stamp
+    }
+
+    pub(super) fn retain_current(
+        lease: &mut Option<Self>, visit: Visit, epoch: u64,
+        stamp: (u64, u64, u64, u64), endpoint_current: bool,
+    ) -> bool {
+        let current = endpoint_current && lease.is_some_and(|lease| lease.current(visit, epoch, stamp));
+        if !current { *lease = None; }
+        current
+    }
+}
+
+pub(super) fn calibration_stamp(f: &Frame, id: AppId) -> (u64, u64, u64, u64) {
+    (f.app.state.launch_epoch, f.app.qam_identity_epochs().0,
+        client::preferences_revision(), client::ActionSetSummary::selection_revision(id))
+}
+
 pub(super) fn scope_for_document(base:serde_json::Value, doc:&LayoutDocument, cfg:&GameControllerConfig)->Option<serde_json::Value>{
     let (_,sets)=client::parse_vdf_summary(&doc.write());
     let mut identities=cfg.action_set_history.clone();
@@ -318,6 +353,48 @@ fn can_write_choice(saved: ScopedAxisTuning, next: ScopedAxisTuning, caps: GyroE
 mod tests {
     use super::*;
     use client::pads::{GyroActivationCapabilities,GyroOutputCapability};
+    #[test]
+    fn m43b_calibration_lease_requires_same_visit_picker_and_edit_revisions() {
+        let visit = Visit { owner: 7, game: 42, opened: 1 };
+        let stamps = (10, 20, 30, 40);
+        let old = CalibrationLease::new(visit, 2, stamps);
+        assert!(old.current(visit, 2, stamps));
+        for changed in [(11, 20, 30, 40), (10, 21, 30, 40), (10, 20, 31, 40), (10, 20, 30, 41)] {
+            assert!(!old.current(visit, 2, changed));
+        }
+        assert!(!old.current(Visit { owner: 8, ..visit }, 2, stamps));
+        assert!(!old.current(Visit { game: 43, ..visit }, 2, stamps));
+        assert!(!old.current(Visit { opened: 2, ..visit }, 2, stamps));
+        // Same account, source, and action set after close/reopen or even
+        // same-count reconnect: the picker epoch is new.
+        assert!(!old.current(visit, 3, stamps));
+        let fresh = CalibrationLease::new(visit, 3, stamps);
+        assert!(fresh.current(visit, 3, stamps));
+        assert!(!fresh.current(visit, 2, stamps));
+    }
+
+    #[test]
+    fn m43b_calibration_retired_owner_never_reauthenticates_a_late_readback() {
+        let visit = Visit { owner: 7, game: 42, opened: 1 };
+        let stamp = (10, 20, 30, 40);
+        let base = CalibrationLease::new(visit, 2, stamp);
+        for (rekey, revisions, exact_source) in [
+            (2, (10, 20, 30, 41), true), // action set handoff, same connection
+            (3, stamp, true),          // same-count reconnect: roster/picker changes
+            (2, stamp, false),         // missing, ambiguous, or replaced IMU
+        ] {
+            let mut lease = Some(base);
+            assert!(CalibrationLease::retain_current(&mut lease, visit, 2, stamp, true));
+            assert!(!CalibrationLease::retain_current(&mut lease, visit, rekey, revisions, exact_source));
+            assert!(lease.is_none());
+            assert!(!CalibrationLease::retain_current(&mut lease, visit, 2, stamp, true),
+                "a returning old source cannot renew this closed owner");
+            let fresh_visit = Visit { opened: 2, ..visit };
+            let mut fresh = Some(CalibrationLease::new(fresh_visit, 3, stamp));
+            assert!(CalibrationLease::retain_current(&mut fresh, fresh_visit, 3, stamp, true));
+        }
+    }
+
     #[test]
     fn w52_scoped_gyro_trackpad_caption_keeps_gate_and_capabilities() {
         let stored = serde_json::json!({"activation": "StickTouch", "button_mask": 0});
