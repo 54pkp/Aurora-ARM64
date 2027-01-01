@@ -145,7 +145,17 @@ fn restore_projected(
     {
         emit_failure();
     }
-    let Some(who) = who else { return };
+    let Some(who) = who else {
+        // A temporarily unverified visit must not paint a different tab with
+        // the last tab's cached sort. Retire only the projection: a still
+        // verified login can use its local preferences offline, and a later
+        // verified visit reads the saved sort again without writing anything.
+        view.steam_sort_view = None;
+        view.explicit_search_sort = None;
+        view.steam_filter.sort_mode = LibrarySortMode::default();
+        view.shortcut_view.sort = ShortcutSort::default();
+        return;
+    };
     let saved=prefs.bp_library_sort_readback(who).unwrap_or_default();
     let key=steam_view_key(bp.steam_library_tab,bp.steam_library_collection.as_ref().map(|(key,_)|key),who);
     if view.steam_sort_view!=key {
@@ -490,6 +500,98 @@ mod tests {
         }
         assert_eq!(scoped_steam_mode(&reopened,owner,None),Sort::Recent);
     }
+
+    #[test]
+    fn m43q_unverified_view_does_not_inherit_previous_tab_and_reopens_saved_sort() {
+        use LibrarySortMode::{Recent, Size};
+
+        let owner = model::account_to_steam_id(1);
+        let all = steam_view_key(LibraryTab::AllGames, None, owner).unwrap();
+        let favorites = steam_view_key(LibraryTab::Favorites, None, owner).unwrap();
+        let mut prefs = Prefs::default();
+        assert_eq!(persisted_choice(&mut prefs, owner, Some(all.clone()), Choice::Steam(Size)), Some(true));
+        assert_eq!(persisted_choice(&mut prefs, owner, Some(favorites.clone()), Choice::Steam(Recent)), Some(true));
+        assert_eq!(persisted_choice(&mut prefs, owner, None, Choice::NonSteam(ShortcutSort::Alphabetical)), Some(true));
+        prefs.m34d_fixture_settle_sort_save(owner, true);
+        let original = serde_json::to_value(&prefs).unwrap();
+
+        let mut bp = BigPicture::default();
+        let mut view = LibraryView { owner, ..Default::default() };
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut project = |bp: &mut BigPicture, view: &mut LibraryView, prefs: &mut Prefs, who| {
+            let mut notified = false;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                restore_projected(bp, ui, prefs, who, None, view, || { notified = true; });
+            });
+            textures.finish(&mut out);
+            assert!(!notified);
+        };
+
+        bp.steam_library_tab = LibraryTab::AllGames;
+        project(&mut bp, &mut view, &mut prefs, Some(owner));
+        assert_eq!(view.steam_sort_view.as_deref(), Some(all.as_str()));
+        assert_eq!(view.steam_filter.sort_mode, Size);
+        assert_eq!(view.shortcut_view.sort, ShortcutSort::Alphabetical);
+
+        bp.steam_library_tab = LibraryTab::Favorites;
+        project(&mut bp, &mut view, &mut prefs, None);
+        assert_eq!(view.steam_sort_view, None);
+        assert_eq!(view.steam_filter.sort_mode, LibrarySortMode::default());
+        assert_eq!(view.shortcut_view.sort, ShortcutSort::default());
+
+        project(&mut bp, &mut view, &mut prefs, Some(owner));
+        assert_eq!(view.steam_sort_view.as_deref(), Some(favorites.as_str()));
+        assert_eq!(view.steam_filter.sort_mode, Recent);
+        bp.steam_library_tab = LibraryTab::AllGames;
+        project(&mut bp, &mut view, &mut prefs, Some(owner));
+        assert_eq!(view.steam_filter.sort_mode, Size);
+        assert_eq!(serde_json::to_value(&prefs).unwrap(), original);
+    }
+
+    #[test]
+    fn m43q_recreated_collection_and_recovered_readback_keep_independent_sorts() {
+        use crate::bigpicture::steam_ui::library::CollectionIndex;
+        use LibrarySortMode::{AddedDate, Playtime, Recent, Size, Title};
+
+        let owner = model::account_to_steam_id(1);
+        let retired = CollectionKey::LocalGroup { owner, id: 17 };
+        let replacement = CollectionKey::LocalGroup { owner, id: 18 };
+        let key = |collection: &CollectionKey| steam_view_key(LibraryTab::Collections, Some(collection), owner).unwrap();
+        let retired_key = key(&retired);
+        let favorite_key = steam_view_key(LibraryTab::Favorites, None, owner).unwrap();
+        let mut prefs = Prefs::default();
+        assert!(admit(&mut prefs, owner, Choice::Steam(Playtime)));
+        assert_eq!(persisted_choice(&mut prefs, owner, Some(retired_key.clone()), Choice::Steam(Size)), Some(true));
+        assert_eq!(persisted_choice(&mut prefs, owner, Some(favorite_key.clone()), Choice::Steam(AddedDate)), Some(true));
+        prefs.m34d_fixture_settle_sort_save(owner, true);
+        let before = serde_json::to_value(&prefs).unwrap();
+
+        let label = "Same shelf name".to_owned();
+        let mut collections = CollectionIndex::default();
+        collections.insert(replacement.clone(), label.clone(), [1, 2].into_iter().collect(), true);
+        assert!(collections.resolve(Some(&(retired, label.clone())), owner).is_none());
+        let (opened, _) = collections.resolve(Some(&(replacement, label)), owner).unwrap();
+        let opened_key = key(&opened);
+        assert_ne!(opened_key, retired_key);
+        assert_eq!(scoped_steam_mode(&prefs, owner, Some(&opened_key)), Playtime);
+        assert_eq!(prefs.bp_library_view_sort(owner, &opened_key), None);
+
+        assert_eq!(persisted_choice(&mut prefs, owner, Some(opened_key.clone()), Choice::Steam(Recent)), Some(true));
+        assert_eq!(scoped_steam_mode(&prefs, owner, Some(&opened_key)), Recent);
+        prefs.m34d_fixture_settle_sort_save(owner, false);
+        assert_eq!(scoped_steam_mode(&prefs, owner, Some(&opened_key)), Playtime);
+        assert_eq!(serde_json::to_value(&prefs).unwrap(), before);
+
+        assert_eq!(persisted_choice(&mut prefs, owner, Some(opened_key.clone()), Choice::Steam(Title)), Some(true));
+        prefs.m34d_fixture_settle_sort_save(owner, true);
+        let reopened: Prefs = serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        assert_eq!(scoped_steam_mode(&reopened, owner, Some(&opened_key)), Title);
+        assert_eq!(scoped_steam_mode(&reopened, owner, Some(&favorite_key)), AddedDate);
+        assert_eq!(scoped_steam_mode(&reopened, owner, Some(&retired_key)), Size);
+        assert_eq!(reopened.bp_library_sort_readback(owner).unwrap().steam, Some(steam_code(Playtime)));
+    }
+
 
     #[test]
     fn w52_library_sort_modes_roundtrip_same_owner_not_other_and_invalid_defaults() {
