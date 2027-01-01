@@ -693,7 +693,10 @@ pub(super) fn consume_pad_wake(ctx: &Context, press: Press) -> bool {
         let pending_back = saver.pending_preview_back(press);
         if !saver.owns_visible_or_draining_input() && !pending_back { return false; }
         saver.wake = true;
-        if ordinary(press) && !pending_back { saver.fence.begin(); }
+        // Keep an admitted pending-preview Back and later edges in this
+        // ROOT drain together. A ConfirmDown release can activate a menu
+        // before intercept_native gets a chance to retire the preview.
+        if ordinary(press) { saver.fence.begin(); }
         d.insert_temp(state_id(), saver);
         ordinary(press)
     });
@@ -2138,6 +2141,81 @@ mod tests {
         assert!(!ordinary(Press::Guide));
         assert!(!ordinary(Press::VolumeMute));
         assert!(!ordinary(Press::ForceQuitPrompt));
+    }
+
+
+    #[test]
+    fn m45e_pending_preview_back_quarantines_the_rest_of_the_root_pad_batch() {
+        let now = Instant::now();
+        let ctx = Context::default();
+        let ticket = PreviewRequest {
+            frame: 10,
+            origin: PreviewVisit::new(42, 1, 2, 3),
+            opener: Id::new("m45e-saver-preview"),
+            sources: None,
+        };
+        ctx.data_mut(|d| {
+            d.insert_temp(state_id(), Saver {
+                preview_ticket: Some(ticket),
+                ..Saver::default()
+            });
+        });
+        assert!(!consume_pad_wake(&ctx, Press::A), "the opener is still unowned");
+        assert!(!consume_pad_confirm_wake(&ctx, false));
+        assert!(consume_pad_wake(&ctx, Press::B));
+        assert!(consume_pad_wake(&ctx, Press::B), "queued Back repeat");
+        // ROOT drains the whole batch before intercept_native runs. A genuine
+        // ConfirmDown/tap here would otherwise reach menu/OSK release handling.
+        assert!(consume_pad_confirm_wake(&ctx, true), "same-drain release is owned");
+        assert!(consume_pad_wake(&ctx, Press::A), "same-drain ordinary press is owned");
+        assert!(!consume_pad_wake(&ctx, Press::Guide), "system route is unchanged");
+
+        let mut saver = ctx.data(|d| d.get_temp::<Saver>(state_id())).unwrap();
+        saver.retire_cover_for_pending_back(11, now);
+        assert!(saver.drain_wake(11, now, false), "same-frame repaint is not neutral");
+        ctx.data_mut(|d| d.insert_temp(state_id(), saver));
+        assert!(consume_pad_confirm_wake(&ctx, false), "producer cancellation is not a tap");
+        assert!(consume_pad_wake(&ctx, Press::B), "late Back repeat remains owned");
+        let mut saver = ctx.data(|d| d.get_temp::<Saver>(state_id())).unwrap();
+        assert!(saver.drain_wake(12, now, saver.wake));
+        assert!(saver.drain_wake(13, now, false), "first neutral frame");
+        assert!(!saver.drain_wake(14, now, false));
+        ctx.data_mut(|d| d.insert_temp(state_id(), saver));
+        assert!(!consume_pad_wake(&ctx, Press::A), "fresh independent selection is delivered");
+        assert!(!consume_pad_confirm_wake(&ctx, true));
+    }
+
+    #[test]
+    fn m45e_preview_cancel_fence_survives_root_replacement_before_paint() {
+        let now = Instant::now();
+        let ctx = Context::default();
+        let ticket = PreviewRequest {
+            frame: 10,
+            origin: PreviewVisit::new(42, 1, 2, 3),
+            opener: Id::new("m45e-replaced-saver-preview"),
+            sources: None,
+        };
+        ctx.data_mut(|d| {
+            d.insert_temp(state_id(), Saver {
+                preview_ticket: Some(ticket),
+                ..Saver::default()
+            });
+        });
+        assert!(consume_pad_wake(&ctx, Press::B));
+        let mut saver = ctx.data(|d| d.get_temp::<Saver>(state_id())).unwrap();
+        let (swallow, _) = saver.retire_replaced_root(11, now, saver.wake);
+        assert!(swallow, "ROOT replacement cannot expose the admitted Back");
+        assert!(saver.preview_ticket.is_none());
+        assert!(saver.drain_wake(11, now, false));
+        ctx.data_mut(|d| d.insert_temp(state_id(), saver));
+        assert!(consume_pad_confirm_wake(&ctx, false), "retired controller contract");
+        assert!(consume_pad_confirm_wake(&ctx, true), "a queued real release stays owned");
+        let mut saver = ctx.data(|d| d.get_temp::<Saver>(state_id())).unwrap();
+        assert!(saver.drain_wake(12, now, saver.wake));
+        assert!(saver.drain_wake(13, now, false));
+        assert!(!saver.drain_wake(14, now, false));
+        ctx.data_mut(|d| d.insert_temp(state_id(), saver));
+        assert!(!consume_pad_confirm_wake(&ctx, true), "fresh tap after neutral");
     }
 
     #[test]
