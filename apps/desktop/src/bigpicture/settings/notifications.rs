@@ -5965,7 +5965,7 @@ mod w53_m29i_keyboard_visit_tests {
                 SettingsPageLayout::draw_columns(bp, ui, &mut frame, true, scale);
                 bp.focus.end(&[nav_id(KEYBOARD)], crate::bigpicture::top_search_id());
                 footer = bp.focus.current.and_then(|id|
-                    rails::read(cx, id, bp.page_focus_epoch, bp.page_since.to_bits()));
+                    rails::read(ui.ctx(), id, bp.page_focus_epoch, bp.page_since.to_bits()));
             });
             textures.finish(&mut out);
             assert!(actions.is_empty(), "navigation and Back must not enqueue an action");

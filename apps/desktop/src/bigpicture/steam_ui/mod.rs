@@ -28,6 +28,13 @@ mod detail_body_paint;
 mod library_backplate_paint;
 mod library_material_paint;
 mod main_menu_row_paint;
+
+// The same painter tests also run in the standalone headless crate.
+#[cfg(test)]
+fn install_main_menu_test_fonts(ctx: &egui::Context) {
+    ui::install_fonts_for_theme(ctx, false, ui::WeightPreset::Balanced, None);
+}
+
 mod tab_band_paint;
 mod footer_wash;
 pub(crate) mod game_menus;

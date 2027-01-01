@@ -655,7 +655,7 @@ mod dark_tint_tests {
     #[test]
     fn m42m_measured_drawer_rows_keep_a_visible_second_line_and_original_marks() {
         let ctx = egui::Context::default();
-        ui::install_fonts_for_theme(&ctx, false, ui::WeightPreset::Balanced, None);
+        super::super::install_main_menu_test_fonts(&ctx);
         let mut textures = FrameTextures::default();
         let label = "Northern Trek\nNightfall";
         for s in [1.0_f32, 1.42, 1.5] {

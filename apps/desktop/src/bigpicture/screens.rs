@@ -19975,7 +19975,8 @@ mod m30zp_screens_anchor_tests {
     fn w53_cold_clear_real_applied_focus_handoff_preserves_sort_and_retires_old_input() {
         isolated_process("w53_cold_clear_real_applied_focus_handoff_preserves_sort_and_retires_old_input",
             None, |_, app, commands| {
-            use super::super::steam_ui::library::{self, FilterDraft, LibraryAction};
+            use std::collections::{BTreeSet, HashMap};
+            use super::super::steam_ui::library::{self, FilterDraft, LibraryAction, LibraryTab};
             use library_search::LibrarySortMode as Sort;
             use super::super::focus::Dir;
 
