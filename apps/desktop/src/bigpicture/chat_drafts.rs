@@ -1480,6 +1480,20 @@ impl Drafts {
     }
 
     pub(super) fn suspend(&mut self, caret: usize) {
+        // A newly selected conversation can go straight to the unavailable
+        // view before its composer binds the shared OSK caret. In that case
+        // the raw offset still belongs to the previous editor (or its reset).
+        let caret = if self.reader_needs_paint || self.navigation_blocked
+            || self.reader.is_some_and(|reader| {
+                reader.owner != self.owner || Some(reader.target) != self.target
+            })
+        {
+            self.caret
+                .filter(|mark| mark.revision == DraftCaret::revision(&self.text))
+                .map_or_else(|| self.text.chars().count(), |mark| mark.scalar)
+        } else {
+            caret
+        };
         self.cancel_confirmation();
         self.sanitized_caret = None;
         self.reader_needs_paint |= self.reader.take().is_some(); // A reappearing room needs a new visible reader.
@@ -2167,6 +2181,64 @@ mod tests {
         assert!(d.accepts_picker_edge(target, 24));
         assert_eq!(d.text, "synthetic draft");
         assert!(d.pending.is_none());
+    }
+
+    #[test]
+    fn m43f_unavailable_return_keeps_only_the_exact_parked_editor_offset() {
+        let friend = Friend(12);
+        let first = Group(12, 34);
+        let second = Group(13, 34); // Same room number in another group.
+        let mut d = Drafts::default();
+        d.bind(1);
+        for (target, text, caret) in [
+            (first, "甲\r\n乙丙丁", 3),
+            (second, "另一个频道", 4),
+            (friend, "私聊", 1),
+        ] {
+            assert!(d.try_select(Some(target)));
+            d.text = text.into();
+            d.remember_caret(target, caret);
+        }
+        d.observe_reader_frame(ReaderView {
+            target: friend, owner: 1, login: 5, epoch: 10, visit: 7, online: true,
+        }, 10, false);
+
+        // Navigation restores the exact text/mark, but the old editor is
+        // still the latest painted reader when the destination is absent.
+        assert!(d.try_select(Some(first)));
+        assert_eq!(d.text, "甲\n乙丙丁");
+        d.suspend(0); // Shared OSK was reset before the room could paint.
+        assert!(d.has(first));
+        assert!(d.text.is_empty());
+        d.text = "隐藏输入".into();
+        d.suspend(3);
+        assert_eq!(d.resume(), Some(2));
+        assert_eq!(d.text, "甲\n乙丙丁");
+        assert!(d.pending.is_none());
+
+        assert!(d.try_select(Some(second)));
+        d.suspend(0);
+        assert_eq!(d.resume(), Some(4));
+        assert_eq!(d.text, "另一个频道");
+        assert!(d.try_select(Some(friend)));
+        assert_eq!(d.composer_caret(friend), 1);
+        assert_eq!(d.text, "私聊");
+    }
+
+    #[test]
+    fn m43f_unavailable_live_editor_uses_fresh_offset_not_parked_hint() {
+        let room = Group(12, 34);
+        let mut d = Drafts::default();
+        d.bind(1);
+        assert!(d.try_select(Some(room)));
+        d.text = "同一频道".into();
+        d.remember_caret(room, 3);
+        d.observe_reader_frame(ReaderView {
+            target: room, owner: 1, login: 5, epoch: 10, visit: 8, online: true,
+        }, 10, false);
+        d.suspend(1);
+        assert_eq!(d.resume(), Some(1));
+        assert_eq!(d.text, "同一频道");
     }
 
     #[test]
