@@ -354,6 +354,101 @@ fn w15_voice_projection_keeps_current_call_and_incoming_separate() {
     assert!(!projection.contains(VoiceNoticeKey::Incoming(VoiceSessionScope{account:7,epoch:11})));
 }
 
+// The standalone painter has no desktop input router. This test exercises the
+// real desktop Focus::item on the same frames that paint the shared rail.
+#[cfg(test)]
+mod library_rail_focus_tests {
+    use super::glyphs::SteamGlyph;
+    use super::library_backplate_paint::{
+        RailTab, RecentRailCategory, library_rail_test_context, paint_library_rail,
+    };
+    use crate::bigpicture::{focus::{Dir, Focus, Place}, paint::GlyphFamily};
+    use egui::{Color32, Pos2, Rect, pos2, vec2};
+
+    #[test]
+    fn m44a_library_rail_paints_only_final_focus_after_pointer_release() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let tabs = [
+            RailTab { category: RecentRailCategory::Installed, label: "Installed", count: Some(7) },
+            RailTab { category: RecentRailCategory::Favorites, label: "Favorites", count: Some(3) },
+        ];
+        let ids = [egui::Id::new("m44a-installed"), egui::Id::new("m44a-favorites")];
+
+        for (clip, reduced_motion) in [
+            (screen, false),
+            (Rect::from_min_max(pos2(530.0, 40.0), pos2(735.0, 98.0)), true),
+        ] {
+            for destination in [1, 0] {
+                let ctx = library_rail_test_context();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut focus = Focus::default();
+                focus.current = Some(ids[destination]);
+                let mut time = 0.0;
+                let mut frame = |events: Vec<egui::Event>, dir| {
+                    time += 0.02;
+                    let mut registrations = Vec::new();
+                    let mut activations = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(time), events,
+                        ..Default::default()
+                    }, |ui| {
+                        focus.begin(ui, dir, false);
+                        paint_library_rail(
+                            &ui.painter().with_clip_rect(clip), Pos2::ZERO, 1.0, &tabs, 0,
+                            0, GlyphFamily::SteamDeck, [SteamGlyph::Lb, SteamGlyph::Rb],
+                            (!reduced_motion).then_some(egui::Id::new("m44a-live-rail")), false,
+                            |idx, hit, rail_clip| {
+                                let response = focus.item(ui, ids[idx], hit, rail_clip, Place::Page);
+                                registrations.push((idx, hit, rail_clip));
+                                if response.activated {
+                                    activations.push(idx);
+                                }
+                                response.focused
+                            },
+                        );
+                    });
+                    textures.finish(&mut out);
+                    let boards = |fill| out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(r) if r.fill == fill && r.rect.height() == 34.0 => Some(r.rect.center()),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    (registrations, activations, boards(Color32::WHITE),
+                        boards(Color32::from_white_alpha(38)), focus.current)
+                };
+
+                let (geometry, _, _, _, _) = frame(vec![], None);
+                assert_eq!(geometry.iter().map(|(idx, _, _)| *idx).collect::<Vec<_>>(), [0, 1]);
+                let point = geometry[destination].1.intersect(geometry[destination].2).center();
+                let direction = if destination == 1 { Dir::Left } else { Dir::Right };
+                // Park the pointer at the target while the controller owns the opposite label.
+                let (_, _, before, _, focused) = frame(vec![egui::Event::PointerMoved(point)], Some(direction));
+                assert_eq!(focused, Some(ids[1 - destination]));
+                assert_eq!(before, [geometry[1 - destination].1.center()]);
+                let button = |pressed| egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let (_, down, _, _, _) = frame(vec![button(true)], None);
+                assert!(down.is_empty());
+                let (registered, acted, white, gray, final_focus) = frame(vec![button(false)], None);
+                assert_eq!(registered, geometry, "one registration per unchanged hit");
+                assert_eq!(acted, [destination]);
+                assert_eq!(final_focus, Some(ids[destination]));
+                assert_eq!(white, [geometry[destination].1.center()]);
+                if destination == 1 {
+                    assert_eq!(gray, [geometry[0].1.center()], "logical selection stays gray");
+                } else {
+                    assert!(gray.is_empty());
+                }
+                let (idle, replay, white, _, _) = frame(vec![], None);
+                assert_eq!(idle, geometry);
+                assert!(replay.is_empty());
+                assert_eq!(white, [geometry[destination].1.center()]);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod w08_voice_route_tests {
     use super::*;
