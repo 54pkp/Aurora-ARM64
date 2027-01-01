@@ -485,7 +485,7 @@ fn chord_caption_stop_geometry(
     (first, extra)
 }
 
-fn retire_chord_read_stop(ui: &Ui, focus: &mut Focus, next: Id) {
+fn retire_help_read_stop(ui: &Ui, focus: &mut Focus, next: Id) {
     // A currently focused reading stop can disappear while covered. Its
     // confirm edge or held pointer must not be transferred to the real Back
     // control (or to a different destination) when the page is shown again.
@@ -506,6 +506,27 @@ fn keyboard_help_lines() -> impl Iterator<Item = (&'static str, String)> {
             (egui::Key::Escape, Press::B) => Some(("help-key-back", format!("Esc · {}", t!("Back")))),
             _ => None,
         })
+}
+
+#[derive(Clone, Copy)]
+enum HelpReadStop {
+    Keyboard(Id),
+    Chord(Id),
+}
+
+impl HelpReadStop {
+    fn keyboard_redirect(
+        self, keyboard: bool, old: Id, exists: impl Fn(Id) -> bool,
+    ) -> Option<Id> {
+        let Self::Keyboard(first) = self else { return None; };
+        if !keyboard {
+            // A mapped keyboard hint has no equivalent controller chord.
+            return Some(guide_row_id("help-detail-back"));
+        }
+        // Reflow removed the continuation. Keep its mapped key, not the
+        // different row that happens to lie nearest the old geometry.
+        (!exists(old) && exists(first)).then_some(first)
+    }
 }
 
 /// Content-only renderer. Returns the end of its viewport content, never an
@@ -561,32 +582,31 @@ fn draw_help_sheet(
     let inner_w = (width - 2.0 * pad).max(1.0);
     let active = active && ui.is_enabled() && ui.is_visible() && !ui.is_sizing_pass()
         && !ui.ctx().will_discard() && clip.is_positive();
-    let stop_key = ui.id().with("qam-help-controller-caption-stops");
+    let stop_key = ui.id().with("qam-help-caption-stops").with(ui.ctx().viewport_id());
     let original_focus = focus.current;
-    let continued_chord = if active {
-        let view = ui.ctx().viewport_id();
-        let key = stop_key.with(view);
+    let previous_stop = if active {
         ui.ctx().data(|d| {
-            d.get_temp::<Vec<(Id, Id)>>(key)
+            d.get_temp::<Vec<(Id, HelpReadStop)>>(stop_key)
                 .and_then(|old| old.into_iter().find(|(part, _)| Some(*part) == original_focus))
                 .map(|(_, row)| row)
         })
     } else {
         None
     };
+    let continued_chord = match previous_stop {
+        Some(HelpReadStop::Chord(row)) => Some(row),
+        _ => None,
+    };
     let focused_chord = continued_chord.or(original_focus);
-    let mut continuations = Vec::new();
+    let back = guide_row_id("help-detail-back");
     if model.family == GlyphFamily::Keyboard {
         if active && focused_chord.is_some_and(|id| {
             id == guide_row_id(SAVE_CLIP_UNAVAILABLE)
                 || rows(model).iter().any(|row| id == guide_row_id(row.key))
         }) {
-            retire_chord_read_stop(ui, focus, guide_row_id("help-detail-back"));
+            retire_help_read_stop(ui, focus, back);
         }
-        if active {
-            let key = stop_key.with(ui.ctx().viewport_id());
-            ui.ctx().data_mut(|d| d.insert_temp(key, continuations));
-        }
+        let mut stops = Vec::new();
         // The real mapper owns the labels, and the real Back is still the
         // only button. Register measured text independently of paint clipping
         // so keyboard Up/Down can reveal it without granting Select.
@@ -594,8 +614,13 @@ fn draw_help_sheet(
             let label = help_label(&body, &line, inner_w, s);
             let rect = Rect::from_min_size(pos2(span.min, y), vec2(width, label.size().y + 10.0 * s));
             let origin = pos2(span.min + pad, y + 5.0 * s) - label.rect.min.to_vec2();
-            for (start, top, bottom) in keyboard_reveal_pages(&label, clip.height()) {
+            let pages = keyboard_reveal_pages(&label, clip.height());
+            let first = pages.first().map(|&(start, _, _)| guide_row_id(key).with(start));
+            for (start, top, bottom) in pages {
                 let id = guide_row_id(key).with(start);
+                if let Some(first) = first {
+                    stops.push((id, HelpReadStop::Keyboard(first)));
+                }
                 let anchor = Rect::from_min_max(
                     pos2(span.min, origin.y + top),
                     pos2(end_x, origin.y + bottom),
@@ -617,8 +642,24 @@ fn draw_help_sheet(
             }
             y = rect.bottom();
         }
+        if active {
+            if focus.current == original_focus
+                && let Some((stop, old)) = previous_stop.zip(original_focus)
+                && let Some(next) = stop.keyboard_redirect(true, old, |id| focus.exists(id))
+            {
+                retire_help_read_stop(ui, focus, next);
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(stop_key, stops));
+        }
         return y;
     }
+    if let Some((stop, old)) = previous_stop.zip(original_focus)
+        && let Some(next) = stop.keyboard_redirect(false, old, |_| false)
+    {
+        // Do not transfer the retired hint's confirm or touch to Back.
+        retire_help_read_stop(ui, focus, next);
+    }
+    let mut continuations = Vec::new();
     let chord = guide_row_id(SAVE_CLIP_CHORD);
     let unavailable = guide_row_id(SAVE_CLIP_UNAVAILABLE);
     if active {
@@ -630,7 +671,7 @@ fn draw_help_sheet(
             (chord, unavailable)
         };
         if focused_chord == Some(retired) {
-            retire_chord_read_stop(ui, focus, next);
+            retire_help_read_stop(ui, focus, next);
         }
     }
 
@@ -645,7 +686,7 @@ fn draw_help_sheet(
     }) {
         // A layout collision or lost page capability can also retire a
         // focused continuation. Restore the real Back control, not an orphan.
-        retire_chord_read_stop(ui, focus, guide_row_id("help-detail-back"));
+        retire_help_read_stop(ui, focus, guide_row_id("help-detail-back"));
     }
     for row in current_rows {
         if !row.enabled {
@@ -778,10 +819,12 @@ fn draw_help_sheet(
         {
             // Reflow can make the extra reading stop unnecessary; keep the
             // logical chord, not an old coordinate or disabled input target.
-            retire_chord_read_stop(ui, focus, row);
+            retire_help_read_stop(ui, focus, row);
         }
-        let key = stop_key.with(ui.ctx().viewport_id());
-        ui.ctx().data_mut(|d| d.insert_temp(key, continuations));
+        let stops = continuations.into_iter()
+            .map(|(part, row)| (part, HelpReadStop::Chord(row)))
+            .collect::<Vec<_>>();
+        ui.ctx().data_mut(|d| d.insert_temp(stop_key, stops));
     }
     y
 }
@@ -808,6 +851,38 @@ mod tests {
             assert!(keyboard_reveal_pages(&hint, 0.0).is_empty());
         });
         textures.finish(&mut out);
+    }
+
+    #[test]
+    fn w53_m43p_keyboard_read_stop_redirect_tracks_the_real_wrapped_pages() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut measured = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let layout = |size, width| ui.painter().layout(
+                "F2 — Quick Access".into(), egui::FontId::proportional(size),
+                egui::Color32::WHITE, width,
+            );
+            let narrow = layout(32.0, 80.0);
+            let wide = layout(16.0, 280.0);
+            measured = Some((keyboard_reveal_pages(&narrow, 55.0),
+                keyboard_reveal_pages(&wide, 200.0)));
+        });
+        textures.finish(&mut out);
+        let (narrow, wide) = measured.expect("measured the caption");
+        assert!(narrow.len() > 1);
+        assert_eq!(wide.len(), 1);
+        let row = guide_row_id("help-key-quick-access");
+        let first = row.with(wide[0].0);
+        let old = row.with(narrow[1].0);
+        let stop = HelpReadStop::Keyboard(first);
+        assert_ne!(old, first);
+        assert_eq!(stop.keyboard_redirect(true, old, |id| id == old || id == first), None);
+        assert_eq!(stop.keyboard_redirect(true, old, |id| id == first), Some(first));
+        assert_eq!(stop.keyboard_redirect(true, old, |_| false), None);
+        assert_eq!(stop.keyboard_redirect(false, old, |_| false),
+            Some(guide_row_id("help-detail-back")));
+        assert_eq!(HelpReadStop::Chord(first).keyboard_redirect(false, old, |_| false), None);
     }
 
     fn full() -> HelpModel {
@@ -1728,6 +1803,106 @@ mod tests {
             assert_eq!(current, Some(back), "retire the exact obsolete caption continuation");
             let (returned, _, _, _, _, _) = frame(&mut focus, &model, true, false, None, true);
             assert!(returned, "a fresh confirm on the actual Back control still works");
+        });
+    }
+
+    #[test]
+    fn w53_m43p_help_keeps_keyboard_hint_on_reflow_and_retires_it_on_pad_return() {
+        use super::super::super::super::focus::Dir;
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let theme = ui::Theme::daylight();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 440.0));
+        let narrow = Rect::from_min_size(pos2(370.0, 25.0), vec2(66.0, 90.0));
+        let wide = Rect::from_min_size(narrow.min, vec2(310.0, 320.0));
+        let back = guide_row_id("help-detail-back");
+        let esc = guide_row_id("help-key-back").with(0usize);
+        let f2 = guide_row_id("help-key-quick-access").with(0usize);
+
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let mut focus = Focus::default();
+            focus.current = Some(back);
+            let mut keyboard = full();
+            keyboard.family = GlyphFamily::Keyboard;
+            let mut pad = keyboard;
+            pad.family = GlyphFamily::Nintendo;
+            let mut time = 1.0;
+            let mut frame = |focus: &mut Focus, model: &HelpModel, clip: Rect, s, dir, press| {
+                time += 0.1;
+                let mut receipt = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, time: Some(time),
+                    ..Default::default()
+                }, |ui| {
+                    let mut body = ui.new_child(egui::UiBuilder::new()
+                        .id_salt("m43p-help-route-return").max_rect(clip));
+                    body.set_clip_rect(clip);
+                    focus.begin_drawer(&body, dir, press, |_| false, false);
+                    let mut rows = super::super::DrawerRows {
+                        ui: &body, theme: &theme, focus, clip, span: clip.x_range(),
+                        y: clip.top(), s, active: true, place: Place::Page, open_style: true,
+                    };
+                    let (activated, full) = draw_action(&mut rows, back, "Back", true, ActionStyle {
+                        min_height: 44.0, gap: 12.0, font: 18.0, pad_x: 7.0,
+                        pad_y: 4.0, radius: 2.0, emphasize_focus: false,
+                    });
+                    draw_qam_help(rows.ui, rows.focus, rows.clip, rows.span, rows.y, rows.s,
+                        rows.active, rows.place, model, true);
+                    // Check the explicit route before Focus::end may pick a
+                    // generic geometry fallback for a retired ID.
+                    let selected = rows.focus.current;
+                    let geometry = rows.focus.focused().map(|(rect, _)| rect);
+                    let passive = rows.focus.reader_visible_focus(ui.ctx()).is_none();
+                    let unclaimed = rows.focus.take_press();
+                    rows.focus.end(&[back], back);
+                    receipt = Some((activated, full, selected, geometry, passive, unclaimed));
+                });
+                textures.finish(&mut out);
+                receipt.expect("painted a Help pass")
+            };
+
+            let land = frame(&mut focus, &keyboard, narrow, 2.0, None, false);
+            assert!(!land.0 && land.1 && land.2 == Some(back));
+            let first = frame(&mut focus, &keyboard, narrow, 2.0, Some(Dir::Down), false);
+            assert_eq!(first.2, Some(esc));
+
+            // Navigate how the real drawer does, using last-pass reading order.
+            // Reach F2, then a distinct page in that same wrapped hint.
+            let mut visited = Vec::new();
+            let mut first_f2 = None;
+            let continuation = (0..32).find_map(|_| {
+                let moved = frame(&mut focus, &keyboard, narrow, 2.0, Some(Dir::Down), false);
+                let id = moved.2.expect("a Help read stop");
+                assert!(!moved.0 && moved.4);
+                assert!(!visited.contains(&id));
+                visited.push(id);
+                if let Some(first_f2) = first_f2 {
+                    let next = moved.3.expect("continuation has geometry");
+                    assert!(next.top() > first_f2 && next.height() <= narrow.height());
+                    Some(id)
+                } else {
+                    if id == f2 {
+                        first_f2 = Some(moved.3.expect("F2 has geometry").top());
+                    }
+                    None
+                }
+            }).expect("narrow high-scale F2 caption has a second page");
+            assert_ne!(continuation, f2);
+            let held = frame(&mut focus, &keyboard, narrow, 2.0, None, true);
+            assert_eq!((held.0, held.2, held.4, held.5), (false, Some(continuation), true, false));
+
+            let resized = frame(&mut focus, &keyboard, wide, 1.0, None, true);
+            assert_eq!((resized.0, resized.2, resized.4, resized.5), (false, Some(f2), true, false));
+            assert!(wide.contains_rect(resized.3.expect("resized hint has geometry")));
+
+            let replug = frame(&mut focus, &pad, wide, 1.0, None, true);
+            assert_eq!((replug.0, replug.2, replug.5), (false, Some(back), false));
+            assert!(wide.contains_rect(replug.3.expect("the actual Back is registered")));
+            let neutral = frame(&mut focus, &pad, wide, 1.0, None, false);
+            assert!(!neutral.0 && neutral.1 && neutral.2 == Some(back));
+            assert!(frame(&mut focus, &pad, wide, 1.0, None, true).0);
         });
     }
 
