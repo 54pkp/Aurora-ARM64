@@ -778,6 +778,18 @@ pub(super) fn read_live_wifi(mut command: impl FnMut(&str, &[&str]) -> Option<St
     resolve_wifi(status.as_deref(), rfkill.as_deref(), active.as_deref())
 }
 
+// An unrelated rfkill row is not evidence that the Wi-Fi adapter is absent.
+// Require a successful, nonempty device inventory with no Wi-Fi entry at all;
+// an unfamiliar Wi-Fi state is still a Wi-Fi device, not a known disconnect.
+fn nm_inventory_excludes_wifi(text: &str) -> bool {
+    let mut rows = text.lines().map(str::trim).filter(|line| !line.is_empty()).peekable();
+    rows.peek().is_some() && rows.all(|row| {
+        row.split_once(':').is_some_and(|(kind, state)| {
+            !kind.is_empty() && kind != "wifi" && !state.is_empty() && !state.contains(':')
+        })
+    })
+}
+
 /// Combine read-only `nmcli` status, optional `rfkill`, and optional cached
 /// active AP info to distinguish connected (with SSID/signal), connecting,
 /// disconnected, rfkill/airplane blocked, adapter unavailable, and telemetry
@@ -810,13 +822,78 @@ pub(super) fn resolve_wifi(
                     WifiDetails { ssid: None, signal: None, airplane_mode, rfkill_blocked: true },
                 );
             }
-            RfkillState::None if rf.any && nm == Wifi::Unknown => {
+            RfkillState::None if rf.any && nm == Wifi::Unknown
+                && nm_status.is_some_and(nm_inventory_excludes_wifi) => {
                 return (Wifi::Unavailable, WifiDetails::default());
             }
             RfkillState::Unblocked | RfkillState::None => {}
         }
     }
     (nm, WifiDetails::default())
+}
+
+#[cfg(test)]
+mod m42i_radio_readout_tests {
+    use super::*;
+
+    // Replay the real provider, with responses only for the original passive commands.
+    fn sample(status: Option<&str>, rf: Option<&str>, active: Option<&str>) -> (Wifi, WifiDetails) {
+        let mut calls = Vec::new();
+        let result = read_live_wifi(|tool, args| {
+            calls.push(tool.to_owned());
+            match (tool, args) {
+                ("/usr/bin/nmcli", ["--wait", "1", "--colors", "no", "-t", "-f",
+                    "TYPE,STATE", "device", "status"]) => status.map(str::to_owned),
+                ("/usr/bin/nmcli", ["--wait", "1", "--colors", "no", "-t", "-f",
+                    "ACTIVE,SSID,SIGNAL", "dev", "wifi", "list", "--rescan", "no"]) => active.map(str::to_owned),
+                ("rfkill", ["-n", "-o", "TYPE,SOFT,HARD"]) => rf.map(str::to_owned),
+                _ => panic!("unexpected command in passive Wi-Fi readback"),
+            }
+        });
+        assert_eq!(calls.len(), 2);
+        result
+    }
+
+    #[test]
+    fn m42i_radio_missing_nm_inventory_is_not_disconnected() {
+        let other_radio = Some("bluetooth unblocked unblocked");
+        let mut sys = SystemStatus::default();
+        for status in [None, Some(""), Some("wifi:unmanaged"), Some("malformed"),
+            Some("ethernet:connected\nwifi:unmanaged"), Some("ethernet:connected\nwifi:")] {
+            (sys.health.wifi, sys.health.wifi_details) = sample(status, other_radio, None);
+            assert_eq!(sys.health.wifi, Wifi::Unknown, "{status:?}");
+            assert_eq!(sys.header_wifi_association(), (None, false));
+            assert_eq!(sys.header_wifi_readback(), (None, false));
+        }
+        // Preserve corroborated absence, a real disconnect, and a WLAN hardware block.
+        for (status, rf, expected) in [
+            (Some("ethernet:connected\nloopback:connected (externally)"), other_radio, Wifi::Unavailable),
+            (Some("wifi:disconnected"), other_radio, Wifi::Disconnected),
+            (None, Some("wlan unblocked blocked"), Wifi::Unavailable),
+        ] {
+            (sys.health.wifi, sys.health.wifi_details) = sample(status, rf, None);
+            assert_eq!(sys.health.wifi, expected);
+            assert_eq!(sys.header_wifi_association(), (Some(false), false));
+            assert_eq!(sys.header_wifi_readback(), (None, true));
+        }
+    }
+
+    #[test]
+    fn m42i_radio_link_without_a_current_ap_measurement_borrows_no_strength() {
+        let mut sys = SystemStatus::default();
+        for (active, name, strength) in [
+            (Some("yes:First:81"), Some("First"), Some(81)),
+            (Some("no:First:81\nyes:Second:--"), Some("Second"), None),
+            (None, None, None),
+            (Some("no:First:81\nyes:Second:23"), Some("Second"), Some(23)),
+        ] {
+            (sys.health.wifi, sys.health.wifi_details) =
+                sample(Some("wifi:connected"), None, active);
+            assert_eq!(sys.health.wifi_details.ssid.as_deref(), name);
+            assert_eq!(sys.header_wifi_association(), (Some(true), false));
+            assert_eq!(sys.header_wifi_readback(), (strength, false));
+        }
+    }
 }
 
 pub(super) fn parse_bluetooth_power(text: &str) -> BluetoothPower {
