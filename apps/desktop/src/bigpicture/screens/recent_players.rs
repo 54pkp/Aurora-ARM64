@@ -135,12 +135,25 @@ pub(super) fn classify_state(state: &client::State, rows: &[RecentPlayerRow]) ->
     }
 }
 
+#[derive(Clone, Copy)]
+struct RowsLayout {
+    first: f32,
+    pitch: f32,
+}
+
+impl RowsLayout {
+    fn top(self, index: usize) -> f32 {
+        self.first + index as f32 * self.pitch
+    }
+}
+
 #[derive(Clone)]
 struct ReturnOrigin {
     owner: Option<model::SteamId>,
     launch_epoch: u64,
     steam_id: model::SteamId,
     prior_order: Vec<model::SteamId>,
+    opener_top: f32,
     scroll_pos: f32,
     scroll_target: f32,
 }
@@ -194,6 +207,29 @@ fn nearest_live_neighbor(
     None
 }
 
+impl ReturnOrigin {
+    fn destination(&self, live_ids: &[model::SteamId]) -> Option<usize> {
+        let live_index = |id| live_ids.iter().position(|&live| live == id);
+        live_index(self.steam_id)
+            .or_else(|| nearest_live_neighbor(&self.prior_order, live_ids, self.steam_id)
+                .and_then(live_index))
+            // A same-session replacement page can contain no old IDs at all.
+            // Keep a nearby current row, not whichever label happens to match.
+            .or_else(|| (!live_ids.is_empty()).then(|| {
+                self.prior_order.iter().position(|&id| id == self.steam_id)
+                    .unwrap_or_default().min(live_ids.len() - 1)
+            }))
+    }
+
+    fn scroll_at(&self, current_row_top: f32) -> (f32, f32) {
+        // Move the viewport with the identity, including a newly inserted or
+        // removed notice/refresh row. The root still clamps against live bounds.
+        let delta = current_row_top - self.opener_top;
+        (self.scroll_pos + delta, self.scroll_target + delta)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn open_profile(
     bp: &mut BigPicture,
     ctx: &egui::Context,
@@ -202,13 +238,18 @@ fn open_profile(
     launch_epoch: u64,
     steam_id: model::SteamId,
     prior_order: Vec<model::SteamId>,
+    layout: RowsLayout,
 ) {
+    let Some(index) = prior_order.iter().position(|&id| id == steam_id) else {
+        return;
+    };
     let sc = bp.scroller("page");
     let origin = ReturnOrigin {
         owner,
         launch_epoch,
         steam_id,
         prior_order,
+        opener_top: layout.top(index),
         scroll_pos: sc.pos,
         scroll_target: sc.target,
     };
@@ -225,6 +266,7 @@ fn restore_return(
     owner: Option<model::SteamId>,
     launch_epoch: u64,
     live_ids: &[model::SteamId],
+    layout: RowsLayout,
 ) -> bool {
     if !ui.is_enabled()
         || !super::super::handoff::focused(ui.ctx())
@@ -247,25 +289,19 @@ fn restore_return(
         return false;
     }
     let same_session = origin.owner == owner && origin.launch_epoch == launch_epoch;
-    if same_session && live_ids.contains(&origin.steam_id) {
+    let index = same_session.then(|| origin.destination(live_ids)).flatten();
+    if let Some(index) = index {
+        let (pos, target) = origin.scroll_at(layout.top(index));
         let sc = bp.scroller("page");
-        sc.pos = origin.scroll_pos;
-        sc.target = origin.scroll_target;
-        bp.focus.current = Some(opener);
-        bp.focus.by_pointer = false;
-        bp.focus.take_press();
-        bp.focus.retire_drawer_pointer_for_repaint();
-        return true;
+        sc.pos = pos;
+        sc.target = target;
     }
-    let dest = if same_session {
-        nearest_live_neighbor(&origin.prior_order, live_ids, origin.steam_id).map(row_id)
-    } else {
-        None
-    }
-    .unwrap_or_else(tab_id);
+    let dest = index.map(|index| row_id(live_ids[index])).unwrap_or_else(tab_id);
     bp.focus.current = Some(dest);
     bp.focus.by_pointer = false;
-    bp.focus.moved = true;
+    if dest != opener {
+        bp.focus.moved = true;
+    }
     bp.focus.take_press();
     bp.focus.retire_drawer_pointer_for_repaint();
     true
@@ -360,7 +396,43 @@ pub(super) fn draw(
     let live_ids: Vec<model::SteamId> = rows.iter().map(|r| r.steam_id).collect();
     let list_state = classify_state(&f.app.state, &rows);
 
-    let returned = restore_return(bp, ui, owner, launch_epoch, &live_ids);
+    let desc_rect = Rect::from_min_size(
+        pos2(f_left, sy),
+        vec2(f_width, (24.0 * vs).max(18.0)),
+    );
+    sy = desc_rect.bottom() + 8.0 * vs;
+    let show_refresh = f.app.state.online();
+    let refresh_rect = show_refresh.then(|| {
+        let rect = Rect::from_min_size(
+            pos2(f_left, sy),
+            vec2(f_width, (44.0 * vs).max(paint::MIN_HIT_TARGET_PX)),
+        );
+        sy = rect.bottom() + 8.0 * vs;
+        rect
+    });
+    let error = f.app.state.recent_players.as_ref()
+        .and_then(|result| result.as_ref().err())
+        .filter(|_| !rows.is_empty())
+        .map(|err| {
+            let rect = Rect::from_min_size(
+                pos2(f_left, sy),
+                vec2(f_width, (26.0 * vs).max(20.0)),
+            );
+            sy = rect.bottom() + 6.0 * vs;
+            (err.as_str(), rect)
+        });
+    let row_h = (56.0 * vs).max(paint::MIN_HIT_TARGET_PX);
+    let pitch = row_h + 4.0 * vs;
+    let layout = RowsLayout { first: sy - top, pitch };
+    let painted_pos = f.view.top() - top;
+    let returned = restore_return(bp, ui, owner, launch_epoch, &live_ids, layout);
+    if returned && bp.scroller("page").pos != painted_pos {
+        // The parent headers are already drawn at painted_pos. Let the native
+        // page scroller repaint the whole projection together; do not use an
+        // old-body rectangle for a second reveal on this inhibited pass.
+        bp.focus.moved = false;
+        ui.ctx().request_repaint();
+    }
     let repaired = repair_live_refresh(bp, ui, owner, launch_epoch, &live_ids, returned);
     let retired = returned || repaired;
 
@@ -375,8 +447,6 @@ pub(super) fn draw(
     let mut gate = friend_categories::InputGate::begin(ui, input_scope, presentable, !retired);
 
     // Subtitle line (truncated cleanly on narrow zh-CN 1.42 / fr 1.5 viewports).
-    let desc_h = (24.0 * vs).max(18.0);
-    let desc_rect = Rect::from_min_size(pos2(f_left, sy), vec2(f_width, desc_h));
     if desc_rect.intersect(clip).is_positive() {
         paint::line(
             &ui.painter().with_clip_rect(desc_rect.intersect(clip)),
@@ -388,13 +458,9 @@ pub(super) fn draw(
             f_width.max(1.0),
         );
     }
-    sy = desc_rect.bottom() + 8.0 * vs;
 
     // Read-only Refresh action row when online.
-    let show_refresh = f.app.state.online();
-    if show_refresh {
-        let refresh_h = (44.0 * vs).max(paint::MIN_HIT_TARGET_PX);
-        let refresh_rect = Rect::from_min_size(pos2(f_left, sy), vec2(f_width, refresh_h));
+    if let Some(refresh_rect) = refresh_rect {
         let r_id = refresh_id();
         let hit = if active {
             bp.focus.item(ui, r_id, refresh_rect, clip, Place::Page)
@@ -437,16 +503,11 @@ pub(super) fn draw(
                 (refresh_rect.width() - 28.0 * vs).max(1.0),
             );
         }
-        sy = refresh_rect.bottom() + 8.0 * vs;
     }
 
     // If session_coplay rows exist but the remote recent_players load failed,
     // keep showing the session rows and display a compact error notice above them.
-    if !rows.is_empty()
-        && let Some(Err(err)) = &f.app.state.recent_players
-    {
-        let err_h = (26.0 * vs).max(20.0);
-        let err_rect = Rect::from_min_size(pos2(f_left, sy), vec2(f_width, err_h));
+    if let Some((err, err_rect)) = error {
         if err_rect.intersect(clip).is_positive() {
             paint::line(
                 &ui.painter().with_clip_rect(err_rect.intersect(clip)),
@@ -458,7 +519,6 @@ pub(super) fn draw(
                 f_width.max(1.0),
             );
         }
-        sy = err_rect.bottom() + 6.0 * vs;
     }
 
     if rows.is_empty() {
@@ -511,8 +571,6 @@ pub(super) fn draw(
         return (sy - top).max(f.view.height());
     }
 
-    let row_h = (56.0 * vs).max(paint::MIN_HIT_TARGET_PX);
-    let pitch = row_h + 4.0 * vs;
     let focus_idx = bp
         .focus
         .current
@@ -617,7 +675,7 @@ pub(super) fn draw(
 
     gate.finish(ui);
     if let Some(steam_id) = opened {
-        open_profile(bp, ui.ctx(), f.now, owner, launch_epoch, steam_id, live_ids);
+        open_profile(bp, ui.ctx(), f.now, owner, launch_epoch, steam_id, live_ids, layout);
     }
     sy += rows.len() as f32 * pitch;
     sy - top + 20.0 * vs
@@ -626,6 +684,8 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_LAYOUT: RowsLayout = RowsLayout { first: 64.0, pitch: 60.0 };
 
     #[test]
     fn w53_recent_players_retire_return_on_tab_exit() {
@@ -638,7 +698,7 @@ mod tests {
 
         bp.switch_tab(Tab::Friends, 0.1, true);
         bp.focus.current = Some(row_id(steam_id));
-        open_profile(&mut bp, &ctx, 1.0, owner, 3, steam_id, vec![steam_id]);
+        open_profile(&mut bp, &ctx, 1.0, owner, 3, steam_id, vec![steam_id], TEST_LAYOUT);
         assert_eq!(bp.page(), Page::Profile(steam_id));
         bp.back(2.0);
         assert_eq!(bp.page(), Page::Tab(Tab::Friends));
@@ -677,7 +737,7 @@ mod tests {
                             .is_some(),
                     );
                     if tab == Tab::Friends && !retained {
-                        assert!(!restore_return(&mut bp, ui, owner, 3, &[steam_id]));
+                        assert!(!restore_return(&mut bp, ui, owner, 3, &[steam_id], TEST_LAYOUT));
                     }
                 },
             );
@@ -753,6 +813,122 @@ mod tests {
             assert!(page.target > 0.0);
             assert_eq!(*reveal.get_or_insert(page.target), page.target);
             page.pos = page.target;
+        }
+    }
+
+    #[test]
+    fn w53_recent_players_profile_return_reprojects_the_live_identity_and_retires_a() {
+        use client::{Event, RecentPlayersReadTicket};
+
+        let owner = 76561198000000200;
+        let epoch = 7;
+        let ids: Vec<_> = (1..=12).map(|n| owner + n).collect();
+        let opening = ids[7];
+        let mut reordered = ids.clone();
+        reordered.rotate_left(4);
+        let mut removed = reordered.clone();
+        removed.retain(|&id| id != opening);
+        let replaced: Vec<_> = (21..=32).map(|n| owner + n).collect();
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 190.0));
+        let old_layout = RowsLayout { first: 150.0, pitch: 90.0 };
+        // Availability can remove the Refresh row independently of a reordered
+        // result. This is the row layout of the newly rendered current visit.
+        let new_layout = RowsLayout { first: 72.0, pitch: 90.0 };
+        let original_y = 64.0;
+
+        for (next, expected) in [
+            (reordered, Some(opening)),
+            (removed, Some(ids[8])),
+            (replaced.clone(), Some(replaced[7])),
+            (Vec::new(), None),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            let mut state = client::State::default();
+            state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture-owner".into() });
+            state.apply(&Event::LaunchEpoch { owner, epoch });
+            state.apply(&Event::Link(client::Link::Online));
+            let live = |ids: &[model::SteamId]| ids.iter().copied().map(|steam_id| model::RecentPlayer {
+                steam_id, name: "Same name".into(), ..Default::default()
+            }).collect();
+            let first = RecentPlayersReadTicket { owner, epoch, ordinal: 1 };
+            state.apply(&Event::RecentPlayersStarted { ticket: first });
+            state.apply(&Event::RecentPlayers { ticket: first, result: Ok(live(&ids)) });
+            let prior_order = collect_rows(&state).into_iter().map(|row| row.steam_id).collect();
+            let original = old_layout.top(7) - original_y;
+            bp.switch_tab(Tab::Friends, 0.1, true);
+            ctx.data_mut(|d| d.insert_temp(Id::unique("bp-friends-steam-tab"), 2usize));
+            bp.focus.current = Some(row_id(opening));
+            bp.scroller("page").pos = original;
+            bp.scroller("page").target = original + 5.0;
+            open_profile(&mut bp, &ctx, 1.0, Some(owner), epoch, opening, prior_order, old_layout);
+            assert_eq!(bp.page(), Page::Profile(opening));
+
+            let late = RecentPlayersReadTicket { ordinal: 2, ..first };
+            let newest = RecentPlayersReadTicket { ordinal: 3, ..first };
+            for ticket in [late, newest] {
+                state.apply(&Event::RecentPlayersStarted { ticket });
+            }
+            state.apply(&Event::RecentPlayers { ticket: newest, result: Ok(live(&next)) });
+            state.apply(&Event::RecentPlayers { ticket: late, result: Err("late page".into()) });
+            if expected.is_none() {
+                state.apply(&Event::Link(client::Link::Offline));
+                assert!(!state.online());
+            }
+            let live_ids: Vec<_> = collect_rows(&state).into_iter().map(|row| row.steam_id).collect();
+            assert_eq!(live_ids, next);
+            bp.back(2.0);
+            assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+            let raw = || egui::RawInput { screen_rect: Some(narrow), focused: true, ..Default::default() };
+            let mut restored = None;
+            let mut out = ctx.run_ui(raw(), |ui| {
+                bp.focus.begin(ui, None, true);
+                let returned = restore_return(&mut bp, ui, Some(owner), epoch, &live_ids, new_layout);
+                let sc = bp.scroller("page");
+                restored = Some((returned, sc.pos, sc.target, bp.focus.take_press()));
+            });
+            textures.finish(&mut out);
+            let (returned, pos, target, carried_a) = restored.expect("one retained return pass");
+            assert!(returned && !carried_a);
+            assert_eq!(bp.focus.current, Some(expected.map(row_id).unwrap_or_else(tab_id)));
+            if let Some(expected) = expected {
+                let i = live_ids.iter().position(|&id| id == expected).unwrap();
+                assert_eq!(new_layout.top(i) - pos, original_y);
+                assert_eq!(target - pos, 5.0);
+                assert!(friend_window(live_ids.len(), new_layout.first - pos,
+                    84.0, new_layout.pitch, narrow, true, Some(i)).contains(&i));
+                assert!(narrow.contains_rect(Rect::from_min_size(
+                    pos2(12.0, new_layout.top(i) - pos), vec2(328.0, 84.0))));
+            } else {
+                assert_eq!(classify_state(&state, &[]), ListState::Empty);
+            }
+
+            // Any later recovery or rapid same-name update may not resurrect
+            // the consumed origin or perform a second scroll projection.
+            state.apply(&Event::Link(client::Link::Online));
+            let resumed_epoch = if expected.is_none() {
+                // The real State reducer requires a new epoch after reconnect.
+                state.apply(&Event::LaunchEpoch { owner, epoch: epoch + 1 });
+                epoch + 1
+            } else {
+                epoch
+            };
+            let recovered = RecentPlayersReadTicket { epoch: resumed_epoch, ordinal: 4, ..first };
+            state.apply(&Event::RecentPlayersStarted { ticket: recovered });
+            state.apply(&Event::RecentPlayers { ticket: recovered, result: Ok(live(&ids)) });
+            let recovered_ids: Vec<_> = collect_rows(&state).into_iter().map(|row| row.steam_id).collect();
+            assert_eq!(recovered_ids, ids);
+            let mut second_return = None;
+            let mut out = ctx.run_ui(raw(), |ui| {
+                bp.focus.begin(ui, None, false);
+                second_return = Some(restore_return(&mut bp, ui, Some(owner), resumed_epoch,
+                    &recovered_ids, old_layout));
+            });
+            textures.finish(&mut out);
+            assert_eq!(second_return, Some(false));
+            assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (pos, target));
         }
     }
 
@@ -863,7 +1039,7 @@ mod tests {
             }, |ui| {
                 if ui.ctx().current_pass_index() != 0 { return; }
                 bp.focus.begin(ui, dir, press);
-                let returned = restore_return(bp, ui, owner, 3, &live_ids);
+                let returned = restore_return(bp, ui, owner, 3, &live_ids, TEST_LAYOUT);
                 let scope = Id::new(("native-recent-players-visit", owner, 3u64, bp.page_focus_epoch, bp.in_game()));
                 let mut gate = friend_categories::InputGate::begin(ui, scope, true, !returned);
                 let clip = ui.clip_rect();
@@ -883,7 +1059,7 @@ mod tests {
         assert_eq!(row_frame(&mut bp, None, false), (false, None, None));
         let (_, opened, _) = row_frame(&mut bp, None, true);
         assert_eq!(opened, Some(sid_b));
-        open_profile(&mut bp, &ctx, 1.0, owner, 3, opened.unwrap(), live_ids.clone());
+        open_profile(&mut bp, &ctx, 1.0, owner, 3, opened.unwrap(), live_ids.clone(), TEST_LAYOUT);
         assert_eq!(bp.page(), Page::Profile(sid_b));
 
         bp.back(2.0);
@@ -904,7 +1080,7 @@ mod tests {
 
         // 4) Refresh removes sid_b while on Profile -> B falls back to real neighbor sid_c,
         //    and retires any just-pressed A so it cannot activate sid_c.
-        open_profile(&mut bp, &ctx, 3.0, owner, 3, sid_b, live_ids.clone());
+        open_profile(&mut bp, &ctx, 3.0, owner, 3, sid_b, live_ids.clone(), TEST_LAYOUT);
         assert_eq!(bp.page(), Page::Profile(sid_b));
         bp.back(4.0);
         let shrunk_ids = vec![sid_a, sid_c];
@@ -919,7 +1095,7 @@ mod tests {
                     return;
                 }
                 bp.focus.begin(ui, None, true);
-                assert!(restore_return(&mut bp, ui, owner, 3, &shrunk_ids));
+                assert!(restore_return(&mut bp, ui, owner, 3, &shrunk_ids, TEST_LAYOUT));
                 assert!(!bp.focus.take_press(), "a retired row cannot activate its replacement");
                 assert_eq!(bp.focus.current, Some(row_id(sid_c)));
                 assert!(bp.focus.moved);
@@ -928,7 +1104,7 @@ mod tests {
         textures.finish(&mut out);
 
         // 5) Refresh empties the list -> falls back to Players tab_id().
-        open_profile(&mut bp, &ctx, 5.0, owner, 3, sid_c, shrunk_ids);
+        open_profile(&mut bp, &ctx, 5.0, owner, 3, sid_c, shrunk_ids, TEST_LAYOUT);
         bp.back(6.0);
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -941,7 +1117,7 @@ mod tests {
                     return;
                 }
                 bp.focus.begin(ui, None, true);
-                assert!(restore_return(&mut bp, ui, owner, 3, &[]));
+                assert!(restore_return(&mut bp, ui, owner, 3, &[], TEST_LAYOUT));
                 assert!(!bp.focus.take_press(), "the tab fallback must not inherit A");
                 assert_eq!(bp.focus.current, Some(tab_id()));
                 assert!(bp.focus.moved);
