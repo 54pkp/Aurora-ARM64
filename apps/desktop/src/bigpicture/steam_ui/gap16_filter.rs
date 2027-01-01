@@ -67,6 +67,7 @@ pub(super) struct Navigation {
     footer_front_frame: Option<u64>,
     manual_scroll: bool,
     scroll_extent: Option<(Rect, f32)>,
+    painted_layout: Option<(Rect, FilterUnits, f32)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1255,6 +1256,26 @@ pub(super) fn draw(
     (action, false)
 }
 
+/// CSS geometry and type are independent. ROOT already resolved Auto/Manual
+/// (and egui already converted the screen to points); neither is another zoom
+/// multiplier. Only typography receives the native text preference.
+#[derive(Clone, Copy, PartialEq)]
+struct FilterUnits { css: f32, text: f32 }
+
+impl From<f32> for FilterUnits {
+    fn from(css: f32) -> Self { Self { css, text: css } }
+}
+
+impl FilterUnits {
+    fn for_sheet(ui: &Ui, frame: f32) -> Self {
+        let css = chrome::root_launcher_glass_scale(ui.ctx())
+            .unwrap_or_else(|| primitives::sanitize_scale(frame));
+        let text = super::super::settings_paint::text_scale_factor(
+            super::super::settings_paint::native_text_scale_pct(ui.ctx()));
+        Self { css, text: css * text }
+    }
+}
+
 /// Preserve the centered W09 sheet, with the existing flat group/facet forms.
 /// Changes stay in a small draft; one explicit Apply yields one scoped action.
 fn row_text_height(p: &Painter, width: f32, text: &str, size: f32, margin: f32) -> f32 {
@@ -1452,13 +1473,14 @@ impl SteamosRadioTap {
 
 fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus,
     tap: &mut SteamosRadioTap, viewport: Rect,
-    y: f32, row_h: f32, s: f32, normal: Color32, mode: SteamOsFilter, label: &str,
+    y: f32, row_h: f32, units: impl Into<FilterUnits>, normal: Color32, mode: SteamOsFilter, label: &str,
     desc: &str, chosen: bool, blocked: bool, live_input: Option<&mut FilterDrawerInput>) -> (Rect, bool) {
+    let FilterUnits { css: s, text: t } = units.into();
     let columns = SteamosRowColumns::new(viewport.width(), s);
-    let title = filter_text_block(p, label, w::font(16.0 * s), 24.0 * s,
+    let title = filter_text_block(p, label, w::font(16.0 * t), 24.0 * t,
         columns.text_width(), Color32::PLACEHOLDER);
     let description = (chosen && !desc.is_empty()).then(|| filter_text_block(
-        p, desc, w::font(14.0 * s), 21.0 * s, columns.text_width(), Color32::PLACEHOLDER,
+        p, desc, w::font(14.0 * t), 21.0 * t, columns.text_width(), Color32::PLACEHOLDER,
     ));
     let block_h = title.size().y + description.as_ref().map_or(0.0, |galley| galley.size().y);
     let height = row_h.max(block_h + 16.0 * s);
@@ -1516,17 +1538,18 @@ fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus,
     (r, activated && !chosen)
 }
 
-fn deck_disclosure_rows(p: &Painter, viewport: Rect, y: f32, radio_h: f32, s: f32,
+fn deck_disclosure_rows(p: &Painter, viewport: Rect, y: f32, radio_h: f32, units: impl Into<FilterUnits>,
     title: &str, description: &str) -> (Rect, Rect, Rect)
 {
-    let left = (12.0 * s).min(viewport.width() * 0.15);
+    let FilterUnits { css: s, text: t } = units.into();
+    let left = (16.0 * s).min(viewport.width() * 0.15);
     let right = (8.0 * s).min(viewport.width() * 0.10);
     let x0 = viewport.left() + left;
     let x1 = viewport.right() - right;
     let width = x1 - x0;
-    let title_h = (32.0 * s).max(row_text_height(p, width, title, 16.0 * s, 8.0 * s));
+    let title_h = (32.0 * s).max(row_text_height(p, width, title, 16.0 * t, 8.0 * s));
     let desc_h = (radio_h + 21.0 * s - title_h)
-        .max(row_text_height(p, width, description, 14.0 * s, 6.0 * s));
+        .max(row_text_height(p, width, description, 14.0 * t, 6.0 * s));
     let split = y + title_h;
     let bottom = split + desc_h;
     let row = Rect::from_min_max(pos2(viewport.left(), y), pos2(viewport.right(), bottom));
@@ -1560,9 +1583,10 @@ impl FacetCheckboxLayout {
     }
 }
 
-fn checkbox_height(p: &Painter, viewport: Rect, row_h: f32, scale: f32, row: &Choice) -> f32 {
+fn checkbox_height(p: &Painter, viewport: Rect, row_h: f32, units: impl Into<FilterUnits>, row: &Choice) -> f32 {
+    let FilterUnits { css: scale, text: t } = units.into();
     let layout = FacetCheckboxLayout::new(viewport, viewport.top(), row_h, scale);
-    row_h.max(row_text_height(p, layout.label.width(), &row.label, 14.0 * scale, 6.0 * scale))
+    row_h.max(row_text_height(p, layout.label.width(), &row.label, 14.0 * t, 6.0 * scale))
 }
 
 fn centered_groups(m: &LibraryModel, selection: &FilterValues, lang: i18n::Lang)
@@ -1591,9 +1615,10 @@ fn centered_groups(m: &LibraryModel, selection: &FilterValues, lang: i18n::Lang)
     }).filter(|(_, rows)| !rows.is_empty()).collect()
 }
 
-fn inline_installed_summary(p: &Painter, viewport: Rect, y: f32, s: f32, ink: Color32) -> f32 {
+fn inline_installed_summary(p: &Painter, viewport: Rect, y: f32, units: FilterUnits, ink: Color32) -> f32 {
+    let FilterUnits { css: s, text: t } = units;
     let label = InstallScope::InstalledLocal.localized_label();
-    let h = (29.0*s).max(row_text_height(p, viewport.width()-28.0*s, label, 14.0*s, 4.0*s));
+    let h = (29.0*s).max(row_text_height(p, viewport.width()-28.0*s, label, 14.0*t, 4.0*s));
     let center = pos2(viewport.left()+11.0*s, y+h*0.5);
     let stroke=Stroke::new(1.6*s,ink);
     p.line_segment([center+vec2(-5.0,0.0)*s,center+vec2(-1.5,4.0)*s],stroke);
@@ -1631,7 +1656,8 @@ fn checkbox_role(row: &Choice) -> egui::Role {
 }
 
 fn draw_checkbox(state: &mut LibraryFilterDrawerState, body: &Ui, p: &Painter,
-    viewport: Rect, y: f32, h: f32, s: f32, normal: Color32, row: &Choice, blocked: bool) -> bool {
+    viewport: Rect, y: f32, h: f32, units: impl Into<FilterUnits>, normal: Color32, row: &Choice, blocked: bool) -> bool {
+    let FilterUnits { css: s, text: t } = units.into();
     let FacetCheckboxLayout { row: r, label, unit } = FacetCheckboxLayout::new(viewport, y, h, s);
     let role = checkbox_role(row);
     let (_, activated) = state.gap16.live_input.control_meaning(body, &mut state.focus, row.id, r, viewport,
@@ -1642,7 +1668,7 @@ fn draw_checkbox(state: &mut LibraryFilterDrawerState, body: &Ui, p: &Painter,
     let u=(16.0*unit/30.0).min(r.height()/32.0);
     check(p,Rect::from_center_size(pos2(r.left()+20.0*unit,checkbox_center_y(r,s)),vec2(30.0*u,30.0*u)),
         row.checked,u,focused,row.action.is_some());
-    wrapped_row_text(&p.with_clip_rect(label), label, &row.label, 14.0*s,
+    wrapped_row_text(&p.with_clip_rect(label), label, &row.label, 14.0*t,
         if focused{FOCUS}else{normal});
     activated
 }
@@ -1825,11 +1851,14 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
         played: draft.gap16_facets.played, language: draft.gap16_facets.language.clone(),
         tags: draft.selected_tags.clone(), ready: state.draft_ready(),
     };
-    let s=primitives::sanitize_scale(scale);
+    let units = FilterUnits::for_sheet(ui, scale);
+    let FilterUnits { css: s, text: t } = units;
     let bounds=Rect::from_min_max(pos2(screen.left(),(screen.top()+chrome::header_height(screen,s)).min(screen.bottom())),screen.max).intersect(ui.clip_rect());
     if !bounds.is_positive(){return (None,false);}
     let width=(screen.width()*0.488).max((376.0*s).min(bounds.width()*0.92)).min(bounds.width()*0.94);
-    let top=(screen.top()+screen.height()*0.084).max(bounds.top());
+    // screen ends at the persistent footer. The top margin is taken from
+    // the full window, not the already-shortened scroll area.
+    let top=(screen.top()+ui.ctx().content_rect().height()*0.084).max(bounds.top());
     let panel=Rect::from_min_max(pos2(bounds.center().x-width*0.5,top),pos2(bounds.center().x+width*0.5,bounds.bottom()));
     if !panel.is_positive(){return (None,false);}
     let first=steamos_filter_id(selection.steamos);
@@ -1872,6 +1901,13 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
         }
         if state.scroll.pos != old_pos { ui.ctx().request_repaint(); }
     }
+    // A settled frame can immediately follow a final sub-point scroll step,
+    // or a font/scale change can leave one row's rectangle unchanged. Retire
+    // the old contact in either case, without stealing a new pad direction.
+    let painted = (viewport, units, state.scroll.pos.max(0.0));
+    let layout_changed = first_pass && state.gap16.painted_layout.replace(painted)
+        .is_some_and(|previous| previous != painted);
+    if layout_changed { state.gap16.live_input.retire_layer(); }
     let dialog_receipt = library_dialog_contrast(ui);
     let dialog_high = dialog_receipt.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
     let shell = if !dialog_high && crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx()) {
@@ -1885,7 +1921,7 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
         // survives an inner Back/disclosure transition, but that old contact
         // must not cancel the new layer or discard the entire draft.
         let tap = &mut state.gap16.live_input.outside_tap;
-        if !active || opening || suppress_input || touch.blocks_tap
+        if !active || opening || suppress_input || touch.blocks_tap || layout_changed
             || state.press || state.dir.is_some()
         {
             tap.armed = false;
@@ -1904,7 +1940,7 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
     p.rect_filled(panel,CornerRadius::ZERO,Color32::from_rgb(16,22,29));
     let row_h=(29.0*s).max(paint::MIN_HIT_TARGET_PX);
     let radio_h=(40.0*s).max(paint::MIN_HIT_TARGET_PX);
-    let footer_h=(40.0*s).max(paint::MIN_HIT_TARGET_PX);
+    let footer_h=(40.0*s).max(24.0*t+12.0*s).max(paint::MIN_HIT_TARGET_PX);
     let body=menu::clipped_child(ui,viewport,viewport);
     let paintp=body.painter().with_clip_rect(viewport);
     // Input from the first wheel frame arrives before the scroller has
@@ -1999,9 +2035,9 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
     let edit = state.gap16.edit;
     let step_direction = dir.filter(|_| !blocked && !manual_wheel);
     state.focus.begin_drawer(&body,step_direction,
-        !blocked&&!scroll_in_motion&&!manual_wheel&&raw_dir.is_none()&&press,
+        !blocked&&!layout_changed&&!scroll_in_motion&&!manual_wheel&&raw_dir.is_none()&&press,
         |id| Navigation::pad_skips(edit, &groups, id), false);
-    if manual_wheel || touch.blocks_tap || reconcile || locale_changed {
+    if manual_wheel || touch.blocks_tap || reconcile || locale_changed || layout_changed {
         // Keep clipped hit geometry registered for the next fresh tap,
         // but do not let this frame claim a click or its focus cue.
         state.focus.retire_drawer_pointer_for_repaint();
@@ -2021,11 +2057,11 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
     let moved_by_pad = step_direction.is_some() && state.focus.moved;
     // Directions still navigate while revealing a target; an old A/pointer
     // edge must not authorize a partially animated tail or facet.
-    blocked |= scroll_in_motion || manual_wheel;
+    blocked |= scroll_in_motion || manual_wheel || layout_changed;
     let pad_current = state.focus.current;
     let scroll=state.scroll.pos.max(0.0);
     let start=viewport.top()-scroll;
-    let mut y=start+12.0*s;
+    let mut y=start+13.0*s;
     let gap=6.0*s;
     let high=is_high_contrast_ctx(ui.ctx());
     let normal=if high{Color32::WHITE}else{INK};
@@ -2035,8 +2071,8 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
     let lang = i18n::language();
     let text_width = filter_intro_width(viewport, s);
     let title = t!("Library filters|library-filter");
-    let title_galley = filter_text_block(&paintp, title, w::font_bold(26.0 * s),
-        32.5 * s, text_width, Color32::WHITE);
+    let title_galley = filter_text_block(&paintp, title, w::font_bold(26.0 * t),
+        32.5 * t, text_width, Color32::WHITE);
     let title = paint::line_galley(&paintp, pos2(viewport.left(), y), Align2::LEFT_TOP,
         title, title_galley, Color32::WHITE);
     y = title.bottom() + 5.0 * s;
@@ -2045,16 +2081,16 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
     let hint = filter_shortcut_copy(lang).replace("{key}", FILTER_HINT_OBJECT);
     let hint_family=live_filter_hint(ui,m);
     let intro_ink=if high { Color32::WHITE } else { Color32::from_rgb(184,188,191) };
-    let intro=layout_filter_intro(&paintp,text_width,s,&info_label,
+    let intro=layout_filter_intro(&paintp,text_width,t,&info_label,
         hint_family.map(|family|(family,hint.as_str())),intro_ink);
-    let info=paint_filter_intro(&paintp,pos2(viewport.left(),y),intro,s,intro_ink);
+    let info=paint_filter_intro(&paintp,pos2(viewport.left(),y),intro,t,intro_ink);
     y=info.bottom()+4.0*s;
     let [heading,compatible,untested,all]=steamos_filter_labels(lang);
-    let heading_galley = filter_text_block(&paintp, heading, w::font(16.0 * s),
-        24.0 * s, text_width, normal);
+    let heading_galley = filter_text_block(&paintp, heading, w::font(16.0 * t),
+        24.0 * t, text_width, normal);
     let heading = paint::line_galley(&paintp, pos2(viewport.left(), y), Align2::LEFT_TOP,
         heading, heading_galley, normal);
-    y = heading.bottom() + 2.0 * s;
+    y = heading.bottom();
     for (index, (mode, label)) in SteamOsFilter::MODES.into_iter().zip([compatible,untested,all]).enumerate() {
         let chosen=selection.steamos==mode;
         let desc=match mode{
@@ -2063,7 +2099,7 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
             SteamOsFilter::All=>t!("Show all games, including those that may not run well on SteamOS."),
         };
         let (r, activated) = draw_steamos_filter_row(&body, &paintp, &mut state.focus,
-            &mut state.gap16.steamos_taps[index], viewport, y, radio_h, s, normal, mode, label, desc, chosen,
+            &mut state.gap16.steamos_taps[index], viewport, y, radio_h, units, normal, mode, label, desc, chosen,
             blocked, Some(&mut state.gap16.live_input));
         if activated&&action.is_none(){
             action=Some(LibraryAction::SetSteamOsFilter(mode));
@@ -2081,32 +2117,32 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
     let deck_a11y = deck_selected.map_or_else(|| deck_label.to_string(),
         |row| format!("{deck_label}: {}", row.label));
     let (deck, deck_title, deck_details) =
-        deck_disclosure_rows(&paintp, viewport, y, radio_h, s, deck_label, &deck_desc);
+        deck_disclosure_rows(&paintp, viewport, y, radio_h, units, deck_label, &deck_desc);
     let deck_id = deck_options_id();
     let (_, toggle_advanced) = state.gap16.live_input.control(&body, &mut state.focus, deck_id,
         deck, viewport, blocked, |focus| Some(button(&body, focus, deck_id, deck, viewport, &deck_a11y)));
     let deck_focused = state.focus.current == Some(deck_id);
     paintp.rect_filled(deck, CornerRadius::ZERO,
         if deck_focused { Color32::WHITE } else { SpPalette::GREYNEUTRAL_6 });
-    wrapped_row_text(&paintp.with_clip_rect(deck_title), deck_title, deck_label, 16.0*s,
+    wrapped_row_text(&paintp.with_clip_rect(deck_title), deck_title, deck_label, 16.0*t,
         if deck_focused { FOCUS } else { normal });
-    wrapped_row_text(&paintp.with_clip_rect(deck_details), deck_details, &deck_desc, 14.0*s,
+    wrapped_row_text(&paintp.with_clip_rect(deck_details), deck_details, &deck_desc, 14.0*t,
         if deck_focused { if high { SpPalette::FOCUS_INK } else { FOCUS } }
         else if high { normal } else { MUTED });
-    y=deck.bottom()+gap;
+    y=deck.bottom()+4.0*s;
     if scope_hint_for(m.active_tab,selection.install)==Some(InstallScope::InstalledLocal) {
-        y=inline_installed_summary(&paintp,viewport,y,s,normal)+gap;
+        y=inline_installed_summary(&paintp,viewport,y,units,normal)+4.0*s;
     }
     if state.gap16.advanced {
         for row in deck_options {
-            let h=checkbox_height(&paintp,viewport,row_h,s,&row);
-            if draw_checkbox(state,&body,&paintp,viewport,y,h,s,normal,&row,blocked)&&action.is_none(){action=row.action;}
+            let h=checkbox_height(&paintp,viewport,row_h,units,&row);
+            if draw_checkbox(state,&body,&paintp,viewport,y,h,units,normal,&row,blocked)&&action.is_none(){action=row.action;}
             y+=h+2.0*s;
         }
     }
     for (group,rows) in &groups {
-        let header_h=(42.0*s).max(row_text_height(&paintp,viewport.width()-32.0*s,group.title(),18.0*s,12.0*s));
-        let heights: Vec<_>=rows.iter().map(|row|checkbox_height(&paintp,viewport,row_h,s,row)).collect();
+        let header_h=(42.0*s).max(row_text_height(&paintp,viewport.width()-32.0*s,group.title(),18.0*t,12.0*s));
+        let heights: Vec<_>=rows.iter().map(|row|checkbox_height(&paintp,viewport,row_h,units,row)).collect();
         let h=header_h+heights.iter().map(|h|*h+2.0*s).sum::<f32>()+8.0*s;
         let panel_group=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),h));
         let group_id = group.id();
@@ -2119,13 +2155,13 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
         let group_focused = state.focus.current == Some(group_id);
         if group_focused {paintp.rect_filled(heading,CornerRadius::ZERO,Color32::WHITE);}
         wrapped_row_text(&paintp,Rect::from_min_max(heading.min+vec2(16.0*s,0.0),pos2((heading.right()-16.0*s).max(heading.left()+17.0*s),heading.bottom())),
-            group.title(),18.0*s,if group_focused{FOCUS}else{Color32::WHITE});
+            group.title(),18.0*t,if group_focused{FOCUS}else{Color32::WHITE});
         if activate_group && enter_group.is_none() {
             enter_group=state.gap16.choice_anchor(*group,rows).map(|id|(*group,id));
         }
         y+=header_h;
         for (row,h) in rows.iter().zip(heights) {
-            if draw_checkbox(state,&body,&paintp,viewport,y,h,s,normal,row,blocked)&&action.is_none(){
+            if draw_checkbox(state,&body,&paintp,viewport,y,h,units,normal,row,blocked)&&action.is_none(){
                 action=row.action.clone();
                 // Actual accepted contact on a visible child, or A in the
                 // admitted group, not mere pointer hover or traversal.
@@ -2136,15 +2172,15 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
         y=panel_group.bottom()+gap;
     }
     let count_label = t!("Filters ({n})", n = pending_facet_count(&draft, m.sort_mode));
-    let count_h = row_text_height(&paintp, viewport.width(), &count_label, 15.0*s, 8.0*s).max(26.0*s);
+    let count_h = row_text_height(&paintp, viewport.width(), &count_label, 15.0*t, 8.0*s).max(26.0*s);
     wrapped_row_text(&paintp, Rect::from_min_size(pos2(viewport.left(), y),
-        vec2(viewport.width(), count_h)), &count_label, 15.0*s, normal);
+        vec2(viewport.width(), count_h)), &count_label, 15.0*t, normal);
     y += count_h + gap;
-    let clear=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),row_h));
+    let clear=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),row_h.max(24.0*t+6.0*s)));
     let clear_id = drawer_clear_filters_id();
     let (_, activate_clear) = state.gap16.live_input.control(&body, &mut state.focus, clear_id,
         clear, viewport, blocked, |focus| Some(primitives::sp_row_action(&body, focus, clear_id,
-            clear, viewport, t!("Clear filters"), None, None, false, s)));
+            clear, viewport, t!("Clear filters"), None, None, false, t)));
     if activate_clear && action.is_none() { action = Some(LibraryAction::ClearFilters); }
     y=clear.bottom()+12.0*s;
 
@@ -2160,7 +2196,7 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
         let label = if prepared.is_some() { std::borrow::Cow::Borrowed(dynamic_save_label()) }
             else { std::borrow::Cow::Owned(format!("{} · {}", dynamic_save_label(), t!("Unavailable"))) };
         let label = label.as_ref();
-        let h = row_h.max(row_text_height(&paintp, viewport.width() - 28.0*s, label, 15.0*s, 8.0*s));
+        let h = row_h.max(row_text_height(&paintp, viewport.width() - 28.0*s, label, 15.0*t, 8.0*s));
         let save = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), h));
         let id = Id::unique("bp-filter-save-dynamic");
         let (_, activated) = state.gap16.live_input.control(&body, &mut state.focus, id, save,
@@ -2171,7 +2207,7 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
             if focused { Color32::WHITE } else { SpPalette::GREYNEUTRAL_6 });
         let text_rect = Rect::from_min_max(save.min + vec2(12.0*s, 0.0),
             pos2((save.right() - 12.0*s).max(save.left() + 13.0*s), save.bottom()));
-        wrapped_row_text(&paintp, text_rect, label, 15.0*s,
+        wrapped_row_text(&paintp, text_rect, label, 15.0*t,
             if focused { FOCUS } else if prepared.is_some() { normal } else { MUTED });
         y = save.bottom() + 12.0*s;
         if activated { prepared } else { None }
@@ -2181,17 +2217,17 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
     // the official first viewport or receive a click before being revealed.
     let (cancel,apply)=scroll_tail_buttons(viewport,y,footer_h,gap);
     let (_, activate_cancel) = state.gap16.live_input.control(&body, &mut state.focus, cancel_id(),
-        cancel, viewport, blocked, |focus| Some(primitives::sp_button(&body, focus, cancel_id(), cancel,
-            viewport, None, t!("Cancel"), SpButtonKind::Neutral, None, s)));
+        cancel, viewport, blocked, |focus| Some(primitives::sp_button_with_text_scale(&body, focus, cancel_id(), cancel,
+            viewport, None, t!("Cancel"), SpButtonKind::Neutral, s, t/s)));
     let dirty=state.draft_dirty();
     let apply_id = centered_apply_id();
     let activate_apply=if dirty {
         state.gap16.live_input.control(&body, &mut state.focus, apply_id, apply, viewport, blocked,
-            |focus| Some(primitives::sp_button(&body, focus, apply_id, apply, viewport, None,
-                t!("Apply"), SpButtonKind::Neutral, None, s))).1
+            |focus| Some(primitives::sp_button_with_text_scale(&body, focus, apply_id, apply, viewport, None,
+                t!("Apply"), SpButtonKind::Neutral, s, t/s))).1
     } else {
         paintp.rect_filled(apply,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_6);
-        wrapped_row_text(&paintp,apply.shrink(8.0*s),t!("Apply"),16.0*s,MUTED);
+        wrapped_row_text(&paintp,apply.shrink(8.0*s),t!("Apply"),16.0*t,MUTED);
         let visible=apply.intersect(viewport);
         if visible.is_positive(){body.interact(visible,centered_apply_id(),egui::Sense::hover()).widget_info(||
             egui::WidgetInfo::labeled(egui::Role::Button,false,t!("Apply")));}
@@ -3204,6 +3240,89 @@ mod w40_library_filter_tests {
         settled(&mut drawer, Group::Genre.id());
         assert!(!drawer.draft_dirty());
         assert_eq!(m.sort_mode, LibrarySortMode::Title);
+    }
+
+    #[test]
+    fn m44a_filter_root_units_paint_type_and_radio_once() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference::{Auto, Manual};
+        use crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale;
+        let title = t!("Library filters|library-filter");
+        for ppp in [1.0_f32, 1.42] {
+            for (mode, picture, css_px) in [
+                (Auto { restore: 1.25 }, 1.0, 1.42),
+                (Manual(1.25), 1.25, 1.25), (Manual(1.5), 1.5, 1.5),
+            ] {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)/ppp);
+                let view = Rect::from_min_max(screen.min, screen.max - vec2(0.0, 58.0/ppp));
+                let m = model(LibraryTab::Installed, "");
+                let ctx = egui::Context::default();
+                let mut fonts = egui::FontDefinitions::default();
+                let family = fonts.families[&egui::FontFamily::Proportional].clone();
+                for name in ["bold", "medium", "semibold"] {
+                    fonts.families.insert(egui::FontFamily::Name(name.into()), family.clone());
+                }
+                ctx.set_fonts(fonts);
+                let mut cache = crate::test_textures::FrameTextures::default();
+                let mut drawer = LibraryFilterDrawerState::new(0.0);
+                drawer.bind_scope(m.filter_scope.unwrap());
+                for pct in [100_u8, 125, 150] {
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(ppp);
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        chrome::publish_root_launcher_geometry_with_text(ui.ctx(), screen, Some(mode),
+                            picture/ppp, f32::from(pct)/100.0);
+                        publish_native_text_scale(ui.ctx(), pct);
+                        draw_centered_live(&mut drawer, ui, view, picture/ppp, &m);
+                    });
+                    cache.finish(&mut out);
+                    let title_size=out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text==title =>
+                            Some(text.galley.job.sections[0].format.font_id.size),
+                        _=>None,
+                    }).expect("painted filter title")*ppp;
+                    assert!((title_size-26.0*css_px*f32::from(pct)/100.0).abs()<0.05);
+                    let radio=out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Circle(c) if c.fill==CHECK =>Some(c),
+                        _=>None,
+                    }).expect("painted selected SteamOS radio");
+                    assert!((radio.radius*ppp-8.0*css_px).abs()<0.05, "text size does not zoom controls");
+                    assert!(drawer.gap16.live_input.painted[&steamos_filter_id(SteamOsFilter::All)].0
+                        .rect.contains(radio.center));
+                    assert!(!drawer.draft_dirty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m44a_filter_last_fractional_scroll_retires_old_release_only() {
+        let m=model(LibraryTab::Installed,"");
+        let mut drawer=LibraryFilterDrawerState::new(0.0);
+        drawer.bind_scope(m.filter_scope.unwrap());
+        let mut frames=W53FilterFrames::new(vec2(1920.0,1080.0));
+        let mut fonts=egui::FontDefinitions::default();
+        let family=fonts.families[&egui::FontFamily::Proportional].clone();
+        for name in ["bold","medium","semibold"] {
+            fonts.families.insert(egui::FontFamily::Name(name.into()),family.clone());
+        }
+        frames.ctx.set_fonts(fonts);
+        let id=steamos_filter_id(SteamOsFilter::Compatible);
+        for _ in 0..3 { assert_eq!(frames.draw(&mut drawer,&m,1.0,vec![]),(None,false)); }
+        let pt=drawer.gap16.live_input.painted[&id].0.rect.center();
+        let edge=|pressed| vec![egui::Event::PointerMoved(pt), w53_primary(pt,pressed)];
+        frames.draw(&mut drawer,&m,1.0,vec![egui::Event::PointerMoved(pt)]);
+        frames.draw(&mut drawer,&m,1.0,edge(true));
+        // The previous paint was at zero. The scroller has just reached its
+        // target before this pass; a sub-point displacement still ends contact.
+        drawer.gap16.manual_scroll=true;
+        drawer.scroll.pos=0.25;
+        drawer.scroll.target=0.25;
+        assert_eq!(frames.draw(&mut drawer,&m,1.0,edge(false)),(None,false));
+        assert!(!drawer.draft_dirty());
+        frames.draw(&mut drawer,&m,1.0,vec![]);
+        frames.draw(&mut drawer,&m,1.0,edge(true));
+        assert_eq!(frames.draw(&mut drawer,&m,1.0,edge(false)),(None,false));
+        assert_eq!(drawer.draft_for_live(&m,None).unwrap().steamos_filter,SteamOsFilter::Compatible);
     }
 
     struct W53FilterFrames {
