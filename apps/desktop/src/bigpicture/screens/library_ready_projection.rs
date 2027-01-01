@@ -97,17 +97,25 @@ impl RawIndex {
             }
         }
 
-        let mut seen = HashMap::with_capacity(rows.len());
+        // Native selected-copy launch rejects a second row for this AppID
+        // that shares either the library root or the install directory. A
+        // non-Installed conflicting row still invalidates the identity.
+        let mut by_library = HashMap::with_capacity(rows.len());
+        let mut by_install_dir = HashMap::with_capacity(rows.len());
         let mut unique = vec![true; rows.len()];
         for (index, row) in rows.iter().enumerate() {
-            let key = (row.app_id, row.library.as_path(), row.install_dir.as_path());
-            match seen.entry(key) {
-                Entry::Vacant(entry) => {
-                    entry.insert(index);
-                }
-                Entry::Occupied(entry) => {
-                    unique[*entry.get()] = false;
-                    unique[index] = false;
+            for entry in [
+                by_library.entry((row.app_id, row.library.as_path())),
+                by_install_dir.entry((row.app_id, row.install_dir.as_path())),
+            ] {
+                match entry {
+                    Entry::Vacant(entry) => {
+                        entry.insert(index);
+                    }
+                    Entry::Occupied(entry) => {
+                        unique[*entry.get()] = false;
+                        unique[index] = false;
+                    }
                 }
             }
         }
@@ -292,5 +300,49 @@ mod tests {
         pending.state = model::InstallState::UpdateRequired;
         assert!(!after_disk.matches_row(42, &copies[42], Some(&pending)));
         assert!(after_disk.is_music(7) && after_disk.is_music(10));
+    }
+
+
+    #[test]
+    fn m46q_ready_same_library_conflict_waits_for_unambiguous_reinstall() {
+        let selected = game(41, "/main", "steamapps/common/current");
+        let mut overlap = game(41, "/main", "steamapps/common/stale");
+        overlap.state = model::InstallState::Downloading;
+        let other = game(42, "/main", "steamapps/common/stale");
+        let games = [selected.clone(), other.clone()];
+        let rows = [selected.clone(), overlap.clone(), other.clone()];
+        let stamp = Stamp { owner: 71, login: 19, local_rev: 7, apps_rev: 12, games: 2, rows: 3 };
+        let (cache, _) = Cached::resolve(None, stamp, &games, &rows, &rows, |_| false);
+        let before = cache.index();
+        assert!(!before.matches_row(0, &selected, before.default_copy(&games, 41)));
+        assert!(!before.matches_row(1, &overlap, Some(&overlap)));
+        assert!(before.matches_row(2, &other, Some(&other)));
+
+        // The next same-sized publication has only a genuinely distinct copy.
+        let peer = game(41, "/other", "steamapps/common/current");
+        let fresh_rows = [selected.clone(), peer.clone(), other.clone()];
+        let (cache, changed) = Cached::resolve(Some(cache), Stamp { local_rev: 8, ..stamp },
+            &games, &fresh_rows, &fresh_rows, |_| false);
+        assert!(changed);
+        let ready = cache.index();
+        assert!(ready.matches_row(0, &selected, ready.default_copy(&games, 41)));
+        assert!(ready.matches_row(1, &peer, Some(&peer)));
+        assert!(!ready.matches_row(0, &selected, Some(&peer)));
+        let pending = InstalledGame { state: model::InstallState::UpdateRequired, ..selected.clone() };
+        assert!(!ready.matches_row(0, &selected, Some(&pending)));
+        assert!(!ready.matches_row(0, &selected, None));
+    }
+
+    #[test]
+    fn m46q_ready_same_install_dir_conflict_does_not_select_either_root() {
+        let selected = game(41, "/main", "steamapps/common/a");
+        let mut overlap = game(41, "/other", "steamapps/common/b");
+        overlap.install_dir = selected.install_dir.clone();
+        let other = game(42, "/main", "steamapps/common/a");
+        let rows = [overlap.clone(), selected.clone(), other.clone()];
+        let index = Index::new(&rows, &rows, &rows, |_| false);
+        assert!(!index.matches_row(0, &overlap, Some(&overlap)));
+        assert!(!index.matches_row(1, &selected, Some(&selected)));
+        assert!(index.matches_row(2, &other, Some(&other)));
     }
 }

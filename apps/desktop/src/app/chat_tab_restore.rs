@@ -173,10 +173,16 @@ fn definite_text_grant(g: &model::ChatGroup) -> Option<bool> {
 struct GroupEvidence {
     joined: u32,
     grant: Option<bool>,
+    // Comparison only: an ambiguous full list cannot grant or revoke a tab,
+    // but the next unique list still has to match the last known membership.
+    last_joined: u32,
 }
 impl GroupEvidence {
     fn raw(g: &model::ChatGroup) -> Self {
-        Self { joined: g.time_joined, grant: definite_text_grant(g) }
+        Self { joined: g.time_joined, grant: definite_text_grant(g), last_joined: g.time_joined }
+    }
+    fn unknown(last_joined: u32) -> Self {
+        Self { joined: 0, grant: None, last_joined }
     }
 }
 
@@ -281,13 +287,15 @@ impl Session {
             Event::ChatGroups(list) => {
                 let previous = std::mem::take(&mut self.members);
                 let mut seen = BTreeSet::new();
+                let duplicates: BTreeSet<_> = list.iter().map(|raw| raw.id)
+                    .filter(|id| !seen.insert(*id)).collect();
                 for raw in list.iter().filter(|g| g.id != 0) {
-                    if !seen.insert(raw.id) {
-                        self.members.insert(raw.id, GroupEvidence { joined: 0, grant: None });
+                    let last_joined = previous.get(&raw.id).map_or(0, |old| old.last_joined);
+                    if duplicates.contains(&raw.id) {
+                        self.members.insert(raw.id, GroupEvidence::unknown(last_joined));
                         continue;
                     }
-                    if raw.time_joined != 0 && previous.get(&raw.id).is_some_and(|old|
-                        old.joined != 0 && old.joined != raw.time_joined) {
+                    if raw.time_joined != 0 && last_joined != 0 && last_joined != raw.time_joined {
                         saved.prune(scope.owner, |target| !matches!(target, Target::Group(g, _) if g == raw.id));
                     }
                     self.members.insert(raw.id, GroupEvidence::raw(raw));
@@ -303,7 +311,7 @@ impl Session {
                     if raw.time_joined != 0 && old.joined != 0 && raw.time_joined != old.joined {
                         // State also retires its room roster on this change;
                         // wait for a new authenticated complete list.
-                        *old = GroupEvidence { joined: 0, grant: None };
+                        *old = GroupEvidence::unknown(0);
                         saved.prune(scope.owner, |target| !matches!(target, Target::Group(g, _) if g == raw.id));
                     } else if raw.full_loaded && raw.time_joined != 0 && old.joined == raw.time_joined {
                         *old = GroupEvidence::raw(raw);
@@ -846,5 +854,89 @@ mod tests {
         assert_eq!(fresh.items(&session, &state, &saved, scope, 2).iter()
             .map(|item| item.target).collect::<Vec<_>>(), vec![other]);
         assert!(state.group_messages.is_empty()); // snapshot never opened or loaded any chat
+    }
+
+    #[test]
+    fn m46q_duplicate_group_snapshot_does_not_retire_current_reader_by_row_order() {
+        let current = Target::Group(50, 51);
+        let sibling = Target::Group(60, 51);
+        for reversed in [false, true] {
+            let (mut state, mut session, mut saved) =
+                (State::default(), Session::default(), Saved::default());
+            enable(&mut saved, 11);
+            let scope = login(&mut session, &mut state, &mut saved, 11, 7);
+            let original = group(9, &[51, 52]);
+            let mut other = group(12, &[51]);
+            other.id = 60;
+            step(&mut session, &mut state, &mut saved,
+                Event::ChatGroups(vec![original.clone(), other.clone()]));
+            for target in [sibling, current] {
+                let rev = saved.revision();
+                assert!(session.record(&state, &mut saved, scope, rev, target));
+            }
+            let pos = ReaderPosition { pos: 42.0, anchors: [None; 4] };
+            session.remember_reader(&state, &saved, current, Some(pos));
+            let old_view = View::request(&session, &state, &saved, scope, 1, 1).unwrap();
+            let old_item = old_view.items(&session, &state, &saved, scope, 1)[0];
+            assert_eq!(old_item.target, current);
+            assert_eq!(session.reader_position(&state, &saved, current), Some(pos));
+
+            let misleading = group(10, &[52]);
+            let mut rows = vec![misleading, original.clone()];
+            if reversed { rows.reverse(); }
+            rows.insert(1, other.clone());
+            let duplicated = Event::ChatGroups(rows);
+            state.apply(&duplicated);
+            assert!(!state.group_text_roster.contains_key(&50));
+            assert!(session.observe(&state, &duplicated, &mut saved).is_empty(),
+                "ambiguous roster must not permanently remove the active local bookmark");
+            assert_eq!(saved.entries(11), &[current, sibling]);
+            assert!(session.has_dormant_reader(&state, &saved, current));
+            assert_eq!(session.reader_position(&state, &saved, current), None);
+            assert!(!old_view.permits(&session, &state, &saved, scope, 1, old_item));
+            let unknown = View::request(&session, &state, &saved, scope, 1, 2).unwrap();
+            assert_eq!(unknown.items(&session, &state, &saved, scope, 1).iter()
+                .map(|item| item.target).collect::<Vec<_>>(), vec![sibling]);
+
+            let mut reordered = original;
+            reordered.rooms.reverse();
+            step(&mut session, &mut state, &mut saved,
+                Event::ChatGroups(vec![other, reordered]));
+            assert_eq!(session.reader_position(&state, &saved, current), Some(pos));
+            assert!(!unknown.permits(&session, &state, &saved, scope, 1, old_item));
+            let fresh = View::request(&session, &state, &saved, scope, 1, 3).unwrap();
+            assert_eq!(fresh.items(&session, &state, &saved, scope, 1).iter()
+                .map(|item| item.target).collect::<Vec<_>>(), vec![current, sibling]);
+            assert!(state.group_messages.is_empty());
+        }
+    }
+
+    #[test]
+    fn m46q_unique_join_change_after_duplicate_retires_cold_bookmark() {
+        let (mut state, mut session, mut saved) =
+            (State::default(), Session::default(), Saved::default());
+        enable(&mut saved, 11);
+        let scope = login(&mut session, &mut state, &mut saved, 11, 7);
+        let prior = Target::Group(50, 51);
+        let rev = saved.revision();
+        assert!(saved.record(11, rev, prior)); // persisted local ID; no reader this launch
+        let original = group(9, &[51]);
+        let changed = group(10, &[51]);
+        step(&mut session, &mut state, &mut saved, Event::ChatGroups(vec![original.clone()]));
+        let first = View::request(&session, &state, &saved, scope, 1, 1).unwrap();
+        assert_eq!(first.items(&session, &state, &saved, scope, 1).len(), 1);
+        step(&mut session, &mut state, &mut saved,
+            Event::ChatGroups(vec![original, changed.clone()]));
+        assert_eq!(saved.entries(11), &[prior]);
+        let uncertain = View::request(&session, &state, &saved, scope, 1, 2).unwrap();
+        assert!(uncertain.items(&session, &state, &saved, scope, 1).is_empty());
+
+        let rejoined = Event::ChatGroups(vec![changed]);
+        state.apply(&rejoined);
+        assert_eq!(session.observe(&state, &rejoined, &mut saved), vec![prior]);
+        assert!(saved.entries(11).is_empty());
+        let next = View::request(&session, &state, &saved, scope, 1, 3).unwrap();
+        assert!(next.items(&session, &state, &saved, scope, 1).is_empty());
+        assert!(state.group_messages.is_empty());
     }
 }

@@ -974,6 +974,7 @@ fn reconcile_picker_focus(
 struct UnavailableRowLayout {
     rect: Rect,
     text_rect: Rect,
+    // Primary galley only; text_rect includes the optional detail below.
     line_count: usize,
     next_y: f32,
 }
@@ -999,16 +1000,35 @@ fn paint_unavailable_tool_rows(
     let row_gap = (step - min_height).max(0.0);
     for row in rows {
         let text = format!("{} - {}", row.label, row.reason);
-        let galley = paint::wrapped_galley(ui.painter(), &text, font.clone(), fg, text_w, 2);
-        let text_size = galley.size();
-        let line_count = galley.rows.len();
+        let layout = |text: &str, rows| {
+            paint::wrapped_galley(ui.painter(), text, font.clone(), fg, text_w, rows)
+        };
+        let compact = layout(&text, 2);
+        // Keep the two-line primary row. If it cannot fit the explanation,
+        // give that explanation its own read-only detail below the name.
+        let (main, detail) = if compact.elided {
+            (layout(&row.label, 2), Some(layout(row.reason, usize::MAX)))
+        } else {
+            (compact, None)
+        };
+        let mut text_size = main.size();
+        let line_count = main.rows.len();
+        let detail_gap = 2.0 * scale;
+        if let Some(detail) = &detail {
+            text_size.x = text_size.x.max(detail.size().x);
+            text_size.y += detail_gap + detail.size().y;
+        }
         let row_h = min_height.max(text_size.y + 2.0 * pad_y);
         let rect = Rect::from_min_size(pos2(x, *y), vec2(width, row_h));
         let text_y = *y + ((row_h - text_size.y) * 0.5).max(pad_y);
         let text_pos = pos2(x + pad_x, text_y);
         let text_rect = Rect::from_min_size(text_pos, text_size);
         let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-        p.galley(text_pos, galley, fg);
+        let detail_y = text_y + main.size().y + detail_gap;
+        p.galley(text_pos, main, fg);
+        if let Some(detail) = detail {
+            p.galley(pos2(text_pos.x, detail_y), detail, fg);
+        }
         *y += row_h + row_gap;
         layouts.push(UnavailableRowLayout {
             rect,
@@ -3226,6 +3246,40 @@ mod tests {
                     assert!(out.viewport_output.values().any(|vp| vp.repaint_delay == std::time::Duration::ZERO));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn m46q_long_unavailable_tool_keeps_reason_visible() {
+        for (width, scale) in [(220.0, 1.0), (220.0, 1.42), (220.0, 1.5)] {
+            let ctx = egui::Context::default();
+            let mut y = 10.0;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 500.0))),
+                ..Default::default()
+            }, |ui| {
+                let layouts = paint_unavailable_tool_rows(ui, 12.0, &mut y, width,
+                    52.0 * scale, 58.0 * scale, scale,
+                    vec![
+                        UnavailableToolRow { label: format!("Tool {}", "WideRuntime ".repeat(8)),
+                            reason: "Not verified for ARM64" },
+                        UnavailableToolRow { label: "Short tool".into(), reason: "Unavailable" },
+                    ]);
+                assert_eq!(layouts.len(), 2);
+                assert!(layouts[0].text_rect.min.y >= layouts[0].rect.min.y + 10.0 * scale - 0.01);
+                assert!(layouts[0].text_rect.max.y <= layouts[0].rect.max.y - 10.0 * scale + 0.01);
+                assert!(layouts[0].next_y <= layouts[1].rect.top());
+            });
+            let painted: Vec<String> = output.shapes.iter().filter_map(|s| {
+                if let egui::epaint::Shape::Text(t) = &s.shape {
+                    Some(t.galley.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).collect::<String>())
+                } else { None }
+            }).collect();
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            assert!(painted.iter().any(|text| text.contains("Tool")), "{painted:?}");
+            assert!(painted.iter().any(|text| text.replace(' ', "").contains("NotverifiedforARM64")),
+                "the recovery reason must survive a long runtime label: {painted:?}");
+            assert!(painted.iter().any(|text| text == "Short tool - Unavailable"), "{painted:?}");
         }
     }
 

@@ -975,6 +975,104 @@ mod tests{
     }
 
     #[test]
+    fn w53_m46q_same_friend_rapid_room_revisit_does_not_restore_old_result_or_intent() {
+        use crate::test_textures::FrameTextures;
+        use super::super::{DrawerRows, Focus, Place, Theme};
+
+        let (visit, mut state, first, choices) = invite_picker_fixture();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(cmd_tx);
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let theme = Theme::daylight();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let open = activity::lobby_action_id(Action::Open);
+        let online = activity::lobby_action_id(Action::Online);
+        let alice = activity::lobby_action_id(Action::Choose(20));
+        let friends = super::super::qa_id("friends-page");
+        let mut focus = Focus::default();
+        let mut time = 1.0;
+        let (old_pending, old_reply) = test_support::TestPending::pair(first, 20);
+        assert!(old_reply.handoff());
+        let mut picker = Picker {
+            scope: Some(first),
+            stage: Stage::Submitting(20, PendingInvite::Test(old_pending)),
+            ..Default::default()
+        };
+        assert_eq!(picker.back().unwrap().focus, online);
+        let mut step = |picker: &mut Picker, focus: &mut Focus, state: &State,
+                        scope: Scope, pressed: bool, admit: bool| {
+            time += 0.02;
+            let mut nav = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), focused: true,
+                    ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, pressed);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus, clip: screen, span: screen.x_range(),
+                        y: 30.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+                    };
+                    nav = picker.show(&mut rows, state, &client, visit, Some(scope),
+                        &choices, "FixtureGame", 0.0, admit, admit && !pressed).1.map(|n| n.focus);
+                },
+            );
+            textures.finish(&mut out);
+            let texts: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect();
+            (nav, texts)
+        };
+
+        focus.current = Some(online);
+        let (_, old_texts) = step(&mut picker, &mut focus, &state, first, false, true);
+        assert!(old_texts.iter().any(|text| text.contains(t!("Submitting invitation"))));
+        assert!(!focus.exists(alice), "the in-flight result still owns the old row");
+
+        state.game_lobby = Some(56);
+        let second = Scope { lobby: 56, ..first };
+        let (nav, switched) = step(&mut picker, &mut focus, &state, second, true, false);
+        assert_eq!(nav, Some(friends));
+        assert!(!switched.iter().any(|text| text.contains(t!("Submitting invitation"))));
+        assert!(picker.returned_submission.is_none() && !picker.is_open());
+
+        old_reply.finish(LobbyInviteResult::Finished(LobbyInviteStatus::TransportSubmitted));
+        state.game_lobby = Some(first.lobby);
+        focus.current = Some(open);
+        let (nav, revisited) = step(&mut picker, &mut focus, &state, first, true, true);
+        assert_eq!(nav, Some(friends));
+        assert!(!picker.is_open() && picker.returned_submission.is_none());
+        assert!(!revisited.iter().any(|text|
+            text.contains(status_label(LobbyInviteStatus::TransportSubmitted))));
+
+        let (nav, _) = step(&mut picker, &mut focus, &state, first, true, true);
+        assert!(nav.is_none() && !picker.is_open(), "held input must not reopen the picker");
+        let _ = step(&mut picker, &mut focus, &state, first, false, true);
+        let (nav, _) = step(&mut picker, &mut focus, &state, first, true, true);
+        assert_eq!(nav, Some(online));
+        assert!(matches!(picker.stage, Stage::Choose));
+
+        picker.prepare_rejection = Some(test_support::PrepareRejection::new(20));
+        // The host applies the fresh branch's queued focus after its first paint.
+        focus.current = Some(online);
+        let (nav, _) = step(&mut picker, &mut focus, &state, first, false, true);
+        assert_eq!(nav, Some(online));
+        assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(), 0);
+        focus.current = Some(alice);
+        let (_, ready) = step(&mut picker, &mut focus, &state, first, false, true);
+        assert!(focus.exists(alice));
+        assert!(!ready.iter().any(|text|
+            text.contains(status_label(LobbyInviteStatus::TransportSubmitted))));
+        let (nav, _) = step(&mut picker, &mut focus, &state, first, true, true);
+        assert_eq!(nav, Some(activity::lobby_action_id(Action::Back)));
+        assert!(matches!(picker.stage, Stage::Result(20, LobbyInviteStatus::QueueRejected)));
+        assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(), 1);
+        assert!(cmd_rx.try_recv().is_err(), "the fake fixture must emit zero actor commands");
+    }
+
+    #[test]
     fn m43r_lobby_label_continuity_needs_neutral_after_a_held_swap() {
         let a = Action::Choose(20);
         let b = Action::Choose(21);

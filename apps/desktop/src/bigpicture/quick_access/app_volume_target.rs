@@ -7961,6 +7961,82 @@ use crate::test_textures::FrameTextures;
     }
 
     #[test]
+    fn w53_m46q_same_name_peer_keeps_exact_row_when_other_app_reappears() {
+        let app_a = m42m_twin("41", 9, 500, 38);
+        let mut app_b = m42m_twin("42", 11, 601, 62);
+        app_b.app_id = Some(43);
+        app_b.secure_pid = Some(20);
+        let b_receipt = app_b.pulse_receipt.as_mut().unwrap();
+        b_receipt.game = Some(43);
+        b_receipt.process_pid = Some(20);
+        b_receipt.secure_pid = Some(20);
+        b_receipt.track_owner.as_mut().unwrap().process_start = 733;
+        let initial_rows = [app_a.clone(), app_b.clone()];
+        let initial = w37_live_game(&initial_rows);
+        let a = select_stream(None, initial, &initial_rows[0]).unwrap();
+        let b = select_stream(None, initial, &initial_rows[1]).unwrap();
+        assert_eq!(initial_rows[0].app_name, initial_rows[1].app_name);
+        assert_eq!(initial_rows[0].binary_name, initial_rows[1].binary_name);
+        assert_ne!(a.row_id(), b.row_id());
+        let labels = mixer_track_labels(&active_tracks(initial));
+        assert!(labels[0].starts_with("1/2"));
+        assert!(labels[1].starts_with("2/2"));
+
+        let still_rows = [app_b.clone()];
+        let still_live = w37_live_game(&still_rows);
+        let b_alone = select_stream(None, still_live, &still_rows[0]).unwrap();
+        assert_eq!(mixer_track_labels(&active_tracks(still_live))[0], app_b.app_name.as_str());
+        assert_eq!(b_alone.row_id(), b.row_id(), "a changing ordinal is not a new focus ID");
+
+        let mut returned_a = app_a;
+        returned_a.secure_pid = Some(21);
+        returned_a.volume_pct = 44;
+        let a_receipt = returned_a.pulse_receipt.as_mut().unwrap();
+        a_receipt.serial += 1_000;
+        a_receipt.process_pid = Some(21);
+        a_receipt.secure_pid = Some(21);
+        a_receipt.track_owner.as_mut().unwrap().process_start = 734;
+
+        // The backend list order and one process change, but the other app's
+        // receipt and its painted percentage are still the same.
+        let returned_rows = [app_b, returned_a];
+        let returned = w37_live_game(&returned_rows);
+        let ordered = active_tracks(returned);
+        assert_eq!(ordered[0].stream_id, "41");
+        assert_eq!(ordered[1].stream_id, "42");
+        assert_eq!(mixer_track_labels(&ordered), labels);
+        let b_returned = select_stream(None, returned, ordered[1]).unwrap();
+        let a_returned = select_stream(None, returned, ordered[0]).unwrap();
+        assert_eq!(b_returned.row_id(), b.row_id());
+        assert_ne!(a_returned.row_id(), a.row_id());
+        assert_ne!(a_returned.row_id(), b.row_id());
+
+        let touch = |pressed, down, released, captured| Gesture::Pointer { pressed, down, released, captured };
+        let mut a_gate = Gate::default();
+        let mut b_gate = Gate::default();
+        assert!(a_gate.reduce(1, Some(&a), touch(false, false, false, false), false, None).is_none());
+        assert!(b_gate.reduce(1, Some(&b), touch(false, false, false, false), false, None).is_none());
+        let mut old = a_gate.reduce(2, Some(&a), touch(true, true, false, true), false, Some(49)).unwrap();
+        old.gain_basis = Some(GainBasis { painted: 38, mute: Some(false), relative: false });
+        assert_eq!(old.authorize(initial), Some(("41", TrackChange::Volume(49))));
+        assert!(b_gate.reduce(2, Some(&b), touch(true, true, false, false), false, Some(49)).is_none());
+
+        assert!(a_gate.reduce(3, None, touch(false, true, false, false), false, None).is_none());
+        assert!(!old.active());
+        assert!(b_gate.reduce(3, Some(&b_alone), touch(false, true, false, true), false, Some(49)).is_none());
+        assert!(a_gate.reduce(4, Some(&a_returned), touch(false, false, true, true), false, Some(50)).is_none());
+        assert!(b_gate.reduce(4, Some(&b_returned), touch(false, false, true, true), false, Some(50)).is_none());
+        assert!(old.authorize(returned).is_none());
+
+        let mut current = a_gate.reduce(5, Some(&a_returned), touch(true, true, false, true), false, Some(51)).unwrap();
+        current.gain_basis = Some(GainBasis { painted: 44, mute: Some(false), relative: false });
+        assert_eq!(current.authorize(returned), Some(("41", TrackChange::Volume(51))));
+        assert!(current.authorize(initial).is_none());
+        assert!(b_gate.reduce(5, Some(&b_returned), touch(true, true, false, false), false, Some(51)).is_none());
+        assert_eq!(b_returned.verified_stream(returned).unwrap().observed_pulse_volume(), Some(62));
+    }
+
+    #[test]
     fn w53_mixer_unconfirmed_readback_keeps_scoped_terminal_note() {
         let sinks = format!("{W15_SINK}Sink #11\n\tProperties:\n\t\tobject.serial = \"602\"\n");
         let observe = |raw: &str| {

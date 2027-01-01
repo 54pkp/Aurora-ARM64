@@ -1009,14 +1009,18 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
             }),
         ));
     }
-    let (label, note) = if client::STANDALONE_ARM {
-        let note = if s.schedule && s.schedule_from == s.schedule_to {
-            t!("Equal hours block all new automatic updates.")
-        } else {
-            t!("Local time. Existing downloads continue. No scheduled wake.")
-        };
-        (t!("Queue automatic updates only between"), note)
-    } else { (t!("Only auto-update games between"), "") };
+    let label = if client::STANDALONE_ARM {
+        t!("Queue automatic updates only between")
+    } else {
+        t!("Only auto-update games between")
+    };
+    let note = if s.schedule && s.schedule_from == s.schedule_to {
+        t!("Equal hours block all new automatic updates.")
+    } else if client::STANDALONE_ARM {
+        t!("Local time. Existing downloads continue. No scheduled wake.")
+    } else {
+        ""
+    };
     out.push(toggle("dl-schedule", label, note, s.schedule, scoped_download_edit(scope, DownloadEdit::ScheduleEnabled { enabled: s.schedule, from: s.schedule_from, to: s.schedule_to })));
     if s.schedule {
         out.push(choice(
@@ -1619,6 +1623,37 @@ mod extension_availability_tests {
             assert!(choice.is_none());
         }
         assert_eq!((settings.schedule_from, settings.schedule_to), (23, 6));
+    }
+
+    #[test]
+    fn m46q_download_schedule_equal_window_explains_closed_admission() {
+        let base = DownloadSettings {
+            schedule: true, schedule_from: 23, schedule_to: 23, ..Default::default()
+        };
+        for (enabled, stop_hour) in [(true, 23), (false, 23), (true, 6)] {
+            let settings = DownloadSettings { schedule: enabled, schedule_to: stop_hour, ..base.clone() };
+            let scope = DownloadScope::next(None, 17, true, 9)
+                .with_preference_origin(Some(DownloadPreferenceOrigin::from_settings(&settings)));
+            let mut rows = Vec::new();
+            append_extension_download_rows(&mut rows, DownloadSnapshot {
+                settings: settings.clone(), regions: Vec::new(), status: RegionProbeStatus::Empty,
+                view: scope, catalog_request: None,
+            }, Some(scope), false);
+            let (on, note) = rows.iter().find_map(|row| match row {
+                Row::Toggle { key, note, on, .. } if key == "dl-schedule" => Some((*on, note)),
+                _ => None,
+            }).expect("the current schedule row");
+            let closed = enabled && stop_hour == 23;
+            assert_eq!(on, enabled);
+            assert_eq!(note == t!("Equal hours block all new automatic updates."), closed);
+            for (id, expected, time) in [("dl-from", 23, "23:00"), ("dl-to", stop_hour, if closed { "23:00" } else { "06:00" })] {
+                let endpoint = rows.iter().find_map(|row| match row {
+                    Row::Choice { key, value, step, .. } if key == id => Some((value.as_str(), step.menu.as_ref().and_then(|it| it.selected))),
+                    _ => None,
+                });
+                assert_eq!(endpoint, enabled.then_some((time, Some(expected as usize))), "{id}");
+            }
+        }
     }
 
     #[test]

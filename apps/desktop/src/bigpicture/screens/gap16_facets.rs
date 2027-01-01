@@ -223,4 +223,117 @@ mod tests {
         assert!(unknown.catalog_matches(&[], &["FOO_BAR".into()]));
         assert!(!unknown.catalog_matches(&[], &["foo bar".into()]));
     }
+
+    #[test]
+    fn m46q_favorites_and_hidden_refresh_keep_facet_counts_and_clear_consistent() {
+        use crate::bigpicture::screens::library_search::{LibraryFilterState, LibrarySortMode};
+        use crate::bigpicture::screens::{
+            SteamLibraryFacetMember, matches_steam_library_filter, steam_library_catalog_facets,
+        };
+        use crate::bigpicture::steam_ui::library::LibraryTab;
+        use std::collections::BTreeSet;
+
+        let game = |app_id, categories, genres, denied| model::OwnedApp {
+            app_id,
+            name: "Same synthetic game name".into(),
+            categories,
+            genres,
+            supported_languages: vec!["koreana".into()],
+            denied_languages: denied,
+            ..Default::default()
+        };
+        let games = [
+            game(10, vec![2, 29], vec![1, 23], vec![]),
+            game(20, vec![2, 29], vec![1, 23], vec![]),
+            game(30, vec![2, 29], vec![1, 23], vec!["KO".into()]),
+            game(40, vec![2], vec![1, 23], vec![]),
+            game(50, vec![2, 29], vec![1], vec![]),
+            game(60, vec![2, 29], vec![1, 23], vec![]),
+        ];
+
+        // Fixture supplies only membership snapshots and known history.
+        // Use the real parent-tab, catalog/tag and play-history predicates.
+        let cards = |tab,
+                     favorites: &BTreeSet<_>,
+                     hidden: &BTreeSet<_>,
+                     filters: &LibraryFilterState| {
+            games
+                .iter()
+                .filter_map(|app| {
+                    let id = app.app_id;
+                    if hidden.contains(&id) {
+                        return None;
+                    }
+                    let member = SteamLibraryFacetMember {
+                        favorite: favorites.contains(&id),
+                        ..Default::default()
+                    };
+                    (steam_library_catalog_facets(tab, id, member, None).genres
+                        && matches_steam_library_filter(filters, false, Some(app), false, false)
+                        && filters
+                            .extra
+                            .history_matches((id != 60).then_some(15), None, false))
+                    .then_some(id)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut filter = LibraryFilterState {
+            sort_mode: LibrarySortMode::Recent,
+            ..Default::default()
+        };
+        filter.extra.categories = vec![2, 29, 2]; // Duplicate legacy declaration.
+        filter.extra.language = Some(" korean ".into());
+        filter.extra.played = Some(true);
+        filter.genre_tags.toggle(Some("action".into()));
+        filter.genre_tags.toggle(Some("indie".into()));
+        let mut favorites = BTreeSet::from([10, 30, 40, 50]);
+        let mut hidden = BTreeSet::new();
+        let current =
+            |favorites: &BTreeSet<_>, hidden: &BTreeSet<_>, filter: &LibraryFilterState| {
+                cards(LibraryTab::Favorites, favorites, hidden, filter)
+            };
+
+        assert_eq!(filter.active_filter_count(), 6);
+        assert_eq!(
+            cards(LibraryTab::AllGames, &favorites, &hidden, &filter),
+            [10, 20]
+        );
+        assert_eq!(current(&favorites, &hidden, &filter), [10]);
+
+        // A hidden favorite cannot be counted as a hit. Fav/unfav while
+        // hidden or outside the tab must not mutate the active selection.
+        hidden.insert(10);
+        assert!(current(&favorites, &hidden, &filter).is_empty());
+        favorites.insert(20);
+        assert_eq!(current(&favorites, &hidden, &filter), [20]);
+        favorites.remove(&10);
+        hidden.remove(&10);
+        assert_eq!(current(&favorites, &hidden, &filter), [20]);
+        assert_eq!(filter.active_filter_count(), 6);
+
+        // Removing a duplicate category means removing that checkbox once;
+        // case/whitespace-equivalent tags also toggle exactly one condition.
+        filter.extra.toggle_category(2);
+        assert_eq!(filter.extra.categories.as_slice(), &[29]);
+        assert_eq!(filter.active_filter_count(), 5);
+        filter.extra.toggle_category(29);
+        assert_eq!(filter.active_filter_count(), 4);
+        assert_eq!(current(&favorites, &hidden, &filter), [20, 40]);
+        filter.genre_tags.toggle(Some("  INDIE ".into()));
+        assert_eq!(filter.active_filter_count(), 3);
+        assert_eq!(current(&favorites, &hidden, &filter), [20, 40, 50]);
+
+        hidden.extend([20, 40, 50]);
+        assert!(current(&favorites, &hidden, &filter).is_empty());
+        assert_eq!(filter.active_filter_count(), 3); // Conditions, not hits.
+        filter.clear_filters();
+        assert_eq!(filter.active_filter_count(), 0);
+        assert_eq!(filter.sort_mode, LibrarySortMode::Recent);
+        assert_eq!(current(&favorites, &hidden, &filter), [30]);
+        assert_eq!(
+            cards(LibraryTab::AllGames, &favorites, &hidden, &filter),
+            [10, 30, 60]
+        );
+    }
 }

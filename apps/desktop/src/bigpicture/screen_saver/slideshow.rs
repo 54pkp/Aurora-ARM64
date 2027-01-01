@@ -22,6 +22,10 @@ impl Candidate {
     fn same_art(&self, other: &Self) -> bool {
         self.app == other.app && self.source == other.source
     }
+
+    fn updates(&self, current: &Self) -> bool {
+        self.app != current.app || (self.same_art(current) && self.uri != current.uri)
+    }
 }
 
 /// The saver uses the same current-account personal history categories as
@@ -110,22 +114,43 @@ impl Slideshow {
             || (output_proven && next.iter().any(|choice| choice.same_art(&art.candidate)));
         let retire_current = self.current.as_ref().is_some_and(|art| !allowed(art));
         let retire_outgoing = self.outgoing.as_ref().is_some_and(|art| !allowed(art));
+        if retire_outgoing {
+            self.outgoing = None;
+        }
         if retire_current {
-            self.current = None;
-            self.outgoing = None;
-            self.switch_at = now;
-        } else if retire_outgoing {
-            self.outgoing = None;
+            self.recover_frame(now);
         }
         // Re-evaluate authority even on identical next variants: the live
         // output proof can disappear while a previous bucket is retained.
         if self.sources == next && !retire_current { return; }
-        let replacement = self.current.as_ref().and_then(|art| next.iter().position(|choice|
-            choice.same_art(&art.candidate) && *choice != art.candidate));
         self.sources = next;
-        self.cursor = replacement.unwrap_or(0);
-        if replacement.is_some() { self.switch_at = now; }
+        self.reanchor(now);
         self.reset_round(now);
+    }
+
+    // Rebase by artwork identity rather than replaying the head after a reorder.
+    // Live output-variant changes retain the existing immediate replacement.
+    fn reanchor(&mut self, now: Instant) {
+        self.cursor = 0;
+        if let Some(art) = &self.current {
+            if let Some(index) = self.sources.iter().position(|choice|
+                choice.same_art(&art.candidate) && *choice != art.candidate)
+            {
+                self.cursor = index;
+                self.switch_at = now;
+            } else if let Some(index) = self.sources.iter().position(|choice| *choice == art.candidate) {
+                self.cursor = (index + 1) % self.sources.len();
+            }
+        }
+    }
+
+    fn recover_frame(&mut self, now: Instant) {
+        // Only a frame still belonging to the live transition can fall back
+        // to full opacity. The caller checks authorization or cache residency;
+        // tick and paint both recheck residency before the frame can draw.
+        self.current = self.outgoing.take()
+            .filter(|_| now.saturating_duration_since(self.changed_at) < FADE);
+        self.switch_at = if self.current.is_some() { now + HOLD } else { now };
     }
 
     pub fn has_art(&self) -> bool { self.current.is_some() }
@@ -165,19 +190,27 @@ impl Slideshow {
     fn tick_with(&mut self, ctx: &Context, now: Instant, reduced: bool, automatic: bool,
         try_load: impl FnOnce(&str) -> Option<TexturePoll>,
     ) {
-        // Do not pin an evicted texture or blindly repaint its stale ID.
-        if self.current.as_ref().is_some_and(|a| !a.retained(ctx)) {
-            self.current = None;
-            self.outgoing = None;
-            self.reset_round(now);
-        }
-        if reduced || now.saturating_duration_since(self.changed_at) >= FADE
+        if now.saturating_duration_since(self.changed_at) >= FADE
             || self.outgoing.as_ref().is_some_and(|a| !a.retained(ctx))
         { self.outgoing = None; }
-        if self.current.is_some() && now < self.switch_at {
-            ctx.request_repaint_after(self.switch_at.saturating_duration_since(now));
+        // Do not pin an evicted texture or blindly repaint its stale ID.
+        if self.current.as_ref().is_some_and(|a| !a.retained(ctx)) {
+            self.recover_frame(now);
+            if self.has_art() { self.reanchor(now); }
+            self.reset_round(now);
+        }
+        if reduced { self.outgoing = None; }
+        if let Some(current) = &self.current {
+            // A singleton can finish its fade but needs neither a rotation
+            // deadline nor a probe. Live source/safety checks still run above us.
             if self.outgoing.is_some() { ctx.request_repaint_after(Duration::from_millis(33)); }
-            return;
+            if !self.sources.iter().any(|choice| choice.updates(&current.candidate)) {
+                return;
+            }
+            if now < self.switch_at {
+                ctx.request_repaint_after(self.switch_at.saturating_duration_since(now));
+                return;
+            }
         }
         if self.exhausted {
             if self.current.is_none() { return; }
@@ -207,7 +240,7 @@ impl Slideshow {
         let choice = self.sources[self.cursor].clone();
         let replacement = self.current.as_ref().is_some_and(|art|
             art.candidate.same_art(&choice) && art.candidate.uri != choice.uri);
-        if !replacement && self.current.as_ref().is_some_and(|art| art.candidate.app == choice.app) {
+        if self.current.as_ref().is_some_and(|art| !choice.updates(&art.candidate)) {
             self.advance(now);
             ctx.request_repaint_after(PROBE_STEP);
             return;
@@ -702,5 +735,147 @@ mod tests {
         assert!(art.uri.starts_with(crate::image_cache::CACHED_ART_PREFIX));
         let state = Slideshow::new(vec![art], Instant::now());
         assert!(!state.has_art()); // A URI or a pending load never confers visibility.
+    }
+
+    #[derive(Default)]
+    struct ReturnArtLoader {
+        assets: std::sync::Mutex<std::collections::HashMap<String, TexturePoll>>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl egui::load::TextureLoader for ReturnArtLoader {
+        fn id(&self) -> &str { "m46q-saver-return-offline" }
+        fn load(&self, _: &Context, uri: &str, _: TextureOptions, _: SizeHint)
+            -> egui::load::TextureLoadResult
+        {
+            self.calls.lock().unwrap().push(uri.to_owned());
+            self.assets.lock().unwrap().get(uri).copied()
+                .ok_or_else(|| egui::load::LoadError::Loading("synthetic unavailable artwork".into()))
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    struct ReturnRig {
+        ctx: Context,
+        loader: std::sync::Arc<ReturnArtLoader>,
+        art: [(Candidate, egui::TextureHandle); 3],
+    }
+
+    impl ReturnRig {
+        fn new() -> Self {
+            let ctx = Context::default();
+            let loader = std::sync::Arc::new(ReturnArtLoader::default());
+            ctx.add_texture_loader(loader.clone());
+            let art = std::array::from_fn(|i| {
+                let choice = candidate(i as AppId + 1, &format!("https://fixture.invalid/return-{i}.png"),
+                    egui::vec2(640.0, 360.0)).unwrap();
+                let texture = ctx.load_texture(&choice.uri, egui::ColorImage::filled([3, 2],
+                    [Color32::RED, Color32::GREEN, Color32::BLUE][i]), TextureOptions::LINEAR);
+                loader.assets.lock().unwrap().insert(choice.uri.clone(),
+                    TexturePoll::Ready { texture: SizedTexture::from_handle(&texture) });
+                (choice, texture)
+            });
+            Self { ctx, loader, art }
+        }
+
+        fn sources(&self, order: &[usize]) -> Vec<Candidate> {
+            order.iter().map(|&i| self.art[i].0.clone()).collect()
+        }
+
+        fn frame(&self, slides: &mut Slideshow, at: Instant, order: &[usize], reduced: bool)
+            -> Vec<egui::TextureId>
+        {
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
+            let mut drawn = false;
+            let mut output = self.ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                slides.reconcile_sources(self.sources(order), at, true);
+                slides.tick(&self.ctx, at, reduced, true);
+                drawn = slides.paint(ui, rect, at, reduced);
+            });
+            crate::test_textures::finish_frame(&self.ctx, &mut output);
+            let meshes: Vec<_> = self.ctx.tessellate(output.shapes, output.pixels_per_point).into_iter()
+                .filter_map(|shape| match shape.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) if !mesh.indices.is_empty()
+                        && self.art.iter().any(|(_, handle)| handle.id() == mesh.texture_id)
+                        => Some(mesh.texture_id),
+                    _ => None,
+                }).collect();
+            assert_eq!(drawn, !meshes.is_empty());
+            meshes
+        }
+    }
+
+    #[test]
+    fn m46q_reorder_uses_successor_of_visible_art_not_list_head() {
+        let rig = ReturnRig::new();
+        let now = Instant::now();
+        let mut slides = Slideshow::new(rig.sources(&[0, 1, 2]), now);
+        assert_eq!(rig.frame(&mut slides, now, &[0, 1, 2], true), [rig.art[0].1.id()]);
+        let order = &[1, 0, 2];
+        assert_eq!(rig.frame(&mut slides, now + HOLD / 2, order, true), [rig.art[0].1.id()]);
+        assert_eq!(rig.frame(&mut slides, now + HOLD, order, true), [rig.art[2].1.id()],
+            "the visible artwork anchors the next turn in the new order");
+    }
+
+    #[test]
+    fn m46q_singleton_is_idle_and_rotation_resumes_with_fresh_hold() {
+        let rig = ReturnRig::new();
+        let now = Instant::now();
+        let mut slides = Slideshow::new(rig.sources(&[0, 1]), now);
+        assert_eq!(rig.frame(&mut slides, now, &[0, 1], true), [rig.art[0].1.id()]);
+        for elapsed in [HOLD / 2, HOLD, HOLD + PROBE_STEP, HOLD * 4] {
+            assert_eq!(rig.frame(&mut slides, now + elapsed, &[0], true), [rig.art[0].1.id()]);
+            assert_eq!(slides.attempted, 0, "the only visible artwork must not consume a probe round");
+            assert!(slides.round_at.is_none(), "singletons must not start a probe clock");
+            assert!(!slides.exhausted, "singletons are not failed probe rounds");
+            assert_eq!(slides.switch_at, now + HOLD, "no revolving HOLD deadline");
+        }
+        assert_eq!(rig.loader.calls.lock().unwrap().as_slice(), &[rig.art[0].0.uri.clone()]);
+        let resumed = now + HOLD * 4;
+        assert_eq!(rig.frame(&mut slides, resumed, &[0, 1, 2], true), [rig.art[1].1.id()]);
+        assert_eq!(rig.frame(&mut slides, resumed + HOLD - PROBE_STEP, &[0, 1, 2], true),
+            [rig.art[1].1.id()], "elapsed idle holds cannot become catch-up slides");
+        assert_eq!(rig.frame(&mut slides, resumed + HOLD, &[0, 1, 2], true), [rig.art[2].1.id()]);
+    }
+
+    #[test]
+    fn m46q_revoked_current_uses_only_a_live_authorized_outgoing_frame() {
+        let rig = ReturnRig::new();
+        let now = Instant::now();
+        let mut slides = Slideshow::new(rig.sources(&[0, 1, 2]), now);
+        let a = rig.art[0].1.id();
+        let b = rig.art[1].1.id();
+        let c = rig.art[2].1.id();
+        assert_eq!(rig.frame(&mut slides, now, &[0, 1, 2], false), [a]);
+        let switched = now + HOLD;
+        assert_eq!(rig.frame(&mut slides, switched, &[0, 1, 2], false), [a, b]);
+        let interrupted = switched + FADE / 2;
+        assert_eq!(rig.frame(&mut slides, interrupted, &[0, 1, 2], false), [a, b]);
+        let mut expired = slides.clone();
+        let mut all_revoked = slides.clone();
+        let mut wrong_owner = slides.clone();
+
+        rig.loader.assets.lock().unwrap().insert(rig.art[2].0.uri.clone(), TexturePoll::Pending { size: None });
+        // A still-present texture owned by another URI is not retainable.
+        // Its ID and the revoked artwork must not be submitted to the painter.
+        assert_eq!(rig.frame(&mut slides, interrupted, &[2, 0], false), [a],
+            "the last still-authorized visible frame is safe; do not draw the revoked frame or go blank");
+        wrong_owner.current.as_mut().unwrap().texture.id = c;
+        assert_eq!(rig.frame(&mut wrong_owner, interrupted, &[0, 1, 2], false), [a]);
+        rig.loader.assets.lock().unwrap().insert(rig.art[2].0.uri.clone(),
+            TexturePoll::Ready { texture: SizedTexture::from_handle(&rig.art[2].1) });
+        assert_eq!(rig.frame(&mut slides, interrupted + HOLD - PROBE_STEP, &[2, 0], true), [a]);
+        assert_eq!(rig.frame(&mut slides, interrupted + HOLD, &[2, 0], true), [c]);
+
+        rig.loader.assets.lock().unwrap().remove(&rig.art[2].0.uri);
+        assert!(rig.frame(&mut expired, switched + FADE, &[2, 0], false).is_empty(),
+            "the previous frame cannot be resurrected after the crossfade has elapsed");
+        assert!(rig.frame(&mut all_revoked, interrupted, &[2], false).is_empty(),
+            "a revoked outgoing frame must never be reused");
+        assert!(rig.frame(&mut all_revoked, interrupted + PROBE_STEP, &[], true).is_empty(),
+            "losing all authorization returns to ordinary ROOT paint");
+        assert!(all_revoked.exhausted_without_art());
     }
 }

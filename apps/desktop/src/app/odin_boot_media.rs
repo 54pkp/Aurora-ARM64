@@ -102,6 +102,34 @@ fn rescan_needed<I>(
     batch.into_iter().any(|(root, id)| still_missing(&root) && recheck(&root, &id))
 }
 
+fn rescan_arrivals<I: Clone + Eq>(
+    inbox: &Mutex<Readiness<I>>,
+    mut still_missing: impl FnMut(&Path, u64) -> bool,
+    mut recheck: impl FnMut(&Path, &I) -> bool,
+) -> bool {
+    let Ok(mut state) = inbox.lock() else { return false };
+    let (epoch, generation, batch) = (state.epoch, state.generation, state.take());
+    drop(state);
+    rescan_needed(batch, |root| still_missing(root, generation), |root, id| {
+        let verified = recheck(root, id);
+        let Ok(mut state) = inbox.lock() else { return false };
+        if state.epoch != epoch {
+            return false;
+        }
+        let Some(current) = state.arrivals.get_mut(root) else { return false };
+        if &current.id != id || !current.present || current.unread {
+            // A newer mount or removal owns the mailbox now.
+            return false;
+        }
+        if !verified {
+            // Only a fresh, positive worker observation may retry this ID.
+            current.present = false;
+            current.unread = true;
+        }
+        verified
+    })
+}
+
 pub(super) struct Watch {
     steam_root: PathBuf,
     deadline: Instant,
@@ -215,14 +243,11 @@ impl Watch {
 
     pub(super) fn arrived(&self, s: &LocalState) -> bool {
         if self.retired || self.steam_root != s.steam_root { return false; }
-        let Ok(mut inbox) = self.inbox.lock() else { return false };
-        // The subscription owns the freshest same-root inventory. Do not
-        // consume a valid arrival against an older snapshot after UI wake.
-        let latest_generation = inbox.generation;
-        let batch = inbox.take();
-        drop(inbox);
-        rescan_needed(batch, |root| s.scanned_volume_gen < latest_generation || pending(s, root), |root, id|
-            id.root() == root && odin_storage::recheck(root, Some(id)).is_ok())
+        rescan_arrivals(
+            &self.inbox,
+            |root, generation| s.scanned_volume_gen < generation || pending(s, root),
+            |root, id| id.root() == root && odin_storage::recheck(root, Some(id)).is_ok(),
+        )
     }
 }
 
@@ -327,5 +352,42 @@ mod tests {
         assert!(!rescan_needed(batch, |_| false, |_, _| panic!("root no longer pending")));
         assert!(!inbox.observe(card, Some(3)));
         assert!(inbox.take().is_empty());
+    }
+
+    #[test]
+    fn failed_boot_recheck_rearms_only_after_fresh_availability() {
+        let card = PathBuf::from("/run/media/player/card");
+        let mut state = Readiness::new();
+        assert!(state.update(1, || BTreeSet::from([card.clone()])));
+        let epoch = state.epoch;
+        assert!(state.publish(epoch, vec![(card.clone(), Some(7))]));
+        let inbox = Mutex::new(state);
+        assert!(!rescan_arrivals(&inbox, |_, _| true, |root, id| {
+            assert_eq!((root, *id), (card.as_path(), 7));
+            false
+        }));
+        assert!(!rescan_arrivals(&inbox, |_, _| true, |_, _| panic!("no new observation")));
+        assert!(!inbox.lock().unwrap().publish(epoch, vec![(card.clone(), None)]));
+        assert!(inbox.lock().unwrap().publish(epoch, vec![(card.clone(), Some(7))]));
+        assert!(rescan_arrivals(&inbox, |_, _| true, |root, id| root == card && *id == 7));
+        assert!(!inbox.lock().unwrap().publish(epoch, vec![(card, Some(7))]));
+        assert!(!rescan_arrivals(&inbox, |_, _| true, |_, _| panic!("duplicate after success")));
+    }
+
+    #[test]
+    fn boot_recheck_does_not_beat_newer_mount_evidence() {
+        let card = PathBuf::from("/run/media/player/card");
+        let mut state = Readiness::new();
+        assert!(state.update(1, || BTreeSet::from([card.clone()])));
+        let epoch = state.epoch;
+        assert!(state.publish(epoch, vec![(card.clone(), Some(7))]));
+        let inbox = Mutex::new(state);
+        assert!(!rescan_arrivals(&inbox, |_, _| true, |root, id| {
+            assert_eq!((root, *id), (card.as_path(), 7));
+            assert!(inbox.lock().unwrap().publish(epoch, vec![(card.clone(), Some(8))]));
+            true
+        }));
+        assert!(rescan_arrivals(&inbox, |_, _| true, |root, id| root == card && *id == 8));
+        assert!(!rescan_arrivals(&inbox, |_, _| true, |_, _| panic!("already drained")));
     }
 }

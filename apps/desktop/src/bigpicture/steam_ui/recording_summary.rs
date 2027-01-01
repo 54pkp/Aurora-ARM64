@@ -102,10 +102,12 @@ pub(super) fn project_session_summary(
             }
             _ => session_status(source, control.state.as_ref()),
         };
-        // Only the current visible lifecycle receipt may accompany an ongoing
-        // session. Preserve a fresh terminal outcome as its own passive row;
-        // a reentry-only terminal must not resurface after the session is live.
-        let save_result = control.recent.map(save_label).filter(|label| label != &status);
+        // Settings keeps the exact admitted save busy even after its live
+        // notice was retired. Keep that reason beside the capture status,
+        // without reviving a reentry-only terminal or enabling a new save.
+        let save_result = control.recent
+            .or(recent.filter(|state| *state == Recent::Saving))
+            .map(save_label).filter(|label| label != &status);
         return SessionSummary { status, save_result };
     }
     if let Some(recent) = recent {
@@ -544,6 +546,62 @@ mod tests {
         control.recent = None;
         control.mode = RecordingMode::Manual;
         assert_eq!(project(&control, healthy, Some(30_000)).status, t!("Recording"));
+    }
+
+    #[test]
+    fn w53_reentry_busy_keeps_save_feedback_when_current_buffer_is_healthy() {
+        use crate::app::client_lifecycle::{RecordingUiLifecycle, identity};
+        use crate::bigpicture::settings::recording_property_input::{
+            recording_replay_instruction, recording_save_status,
+        };
+        use recording::{RecordingCapabilityReadback as Readback, RecordingReadbackPhase as Phase};
+
+        let scope = recording::RecordingScope { account: 7, app_id: 42, session: 9, output: "fixture".into() };
+        let launch = identity(&scope);
+        let now = std::time::Instant::now();
+        let mut lifecycle = RecordingUiLifecycle::default();
+        lifecycle.bind_session(Some(7), 3, Some(launch));
+        lifecycle.observe(&scope);
+        let source = Some(Readback { phase: Phase::Healthy { started_unix_secs: 10 }, sealed_replay_ms: Some(2_500) });
+        let observe = |lifecycle: &RecordingUiLifecycle, at| {
+            let mut current = idle_control();
+            current.mode = RecordingMode::Background;
+            current.app_id = Some(42);
+            current.state = Some(RecordingState::Recording { started_unix_secs: 10, app_id: Some(42) });
+            current.recent = lifecycle.recent_state_at(Some(launch), at);
+            let reentry = lifecycle.settings_save_reentry(launch, 3, at)
+                .map(|(_, _, state)| (state, recording_save_status(state, None)));
+            let feedback = reentry.as_ref().map(|(state, _)| *state).or(current.recent);
+            (
+                project_session_summary(&current, source,
+                    reentry.as_ref().map(|(state, label)| (*state, label.as_str())), || t!("Off").into()),
+                recording_replay_instruction(current.app_id, current.mode, current.state.as_ref(), source, feedback).is_some(),
+            )
+        };
+        let (initial, offered) = observe(&lifecycle, now);
+        assert_eq!(initial.status, t!("Replay buffer active"));
+        assert!(initial.save_result.is_none() && offered);
+        lifecycle.record_recent_admission(scope.clone(), 8, false);
+        assert_eq!(observe(&lifecycle, now).0.status, t!("Saving recording clip…"));
+        assert_eq!(lifecycle.take_stop_notice(launch, 3), Some((scope.clone(), 8)));
+        assert_eq!(lifecycle.recent_state_at(Some(launch), now), None);
+        assert_eq!(lifecycle.pending_qam_save(launch, 3), None);
+        assert_eq!(lifecycle.settings_save_reentry(launch, 3, now).map(|(_, _, state)| state),
+            Some(RecentRecordingState::Saving));
+        let (busy, offered) = observe(&lifecycle, now);
+        assert!(!offered, "do not offer another save while the original job runs");
+        assert_eq!(busy.status, t!("Replay buffer active"), "capture and export are independent");
+        let reason = RecordingSaveFailure::DestinationFull;
+        assert!(!lifecycle.record_recent_terminal(&scope, 8, Err(reason), now),
+            "the transferred notice must not reappear as a live QAM receipt");
+        let (failed, offered) = observe(&lifecycle, now);
+        assert_eq!(failed.status, t!("Recording"), "known storage failure still blocks replay readiness");
+        assert!(failed.save_result.is_none() && !offered, "do not revive an old terminal in the live summary");
+        let (recovered, offered) = observe(&lifecycle, now + std::time::Duration::from_secs(31));
+        assert_eq!(recovered.status, t!("Replay buffer active"));
+        assert!(recovered.save_result.is_none() && offered);
+        assert_eq!(busy.save_result.as_deref(), Some(t!("Saving recording clip…")),
+            "Settings must explain its blocked shortcut using the exact live save receipt");
     }
 
     #[test]
