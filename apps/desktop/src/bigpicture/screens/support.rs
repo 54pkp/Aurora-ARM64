@@ -723,6 +723,36 @@ fn still_owned(state: &client::State, owner: SteamId, app: AppId) -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerChildStatus {
+    Present,
+    AwaitingCatalog,
+    Retired,
+}
+
+fn picker_child_status(
+    state: &client::State, owner: SteamId, epoch: u64, app: AppId, retired: bool,
+) -> PickerChildStatus {
+    if retired || epoch == 0 || epoch != state.launch_epoch
+        || super::super::identity::viewer(state) != Some(owner)
+    {
+        return PickerChildStatus::Retired;
+    }
+    if still_owned(state, owner, app) {
+        return PickerChildStatus::Present;
+    }
+    // Reconnect can show a same-account cached display list while the new
+    // authoritative readback is pending. Keep only the route, not permission
+    // to use the cached row. A completed catalogue (including empty) is not a wait.
+    let awaiting = state.online() && picker_catalog(state, owner).is_none()
+        && !state.current_catalog_license.as_ref().is_some_and(|proof| {
+            proof.epoch == epoch && proof.owner == owner && proof.apps.is_some()
+        })
+        && state.apps.as_ref().and_then(|apps| apps.get(&app))
+            .is_some_and(|row| eligible_game(state, CatalogProof::Cached, app, row));
+    if awaiting { PickerChildStatus::AwaitingCatalog } else { PickerChildStatus::Retired }
+}
+
 #[derive(Clone, Copy)]
 struct PickedGame {
     id: AppId,
@@ -842,10 +872,14 @@ fn draw_owned_picker_with(
     let back = support_key((owner, None), "back");
     let field = Id::unique(("support-owned-search", owner, epoch, visit));
     let mut restore = None;
-    if let Some(child) = returned && active {
+    let return_status = returning.as_ref().zip(returned).map(|(p, child)| {
+        picker_child_status(state, owner, p.epoch, child.id, child.retired)
+    });
+    if let Some(child) = returned && active && return_status != Some(PickerChildStatus::AwaitingCatalog) {
         fence_picker_input(bp);
-        if returning.as_ref().is_some_and(|p| p.epoch == epoch) && !child.retired && still_owned(state, owner, child.id) {
-            let proof = picker_catalog(state, owner).map_or(CatalogProof::Cached, |(_, proof)| proof);
+        if return_status == Some(PickerChildStatus::Present)
+            && let Some((_, proof)) = picker_catalog(state, owner)
+        {
             let row = picker_row_id(owner, epoch, proof, child.id);
             bp.focus.redirect_direction(row);
             restore = Some((row, child.fraction));
@@ -864,6 +898,12 @@ fn draw_owned_picker_with(
             (canvas.view.width() - 2.0 * canvas.pad).max(1.0), canvas.s, ink, s);
         *y = r.bottom() + 14.0 * canvas.s;
     };
+    if return_status == Some(PickerChildStatus::AwaitingCatalog) {
+        // Do not consume the child's one-shot return or replace its query,
+        // page, or anchor while the current row cannot be reconstructed.
+        text(t!("Not verified for this session"));
+        return false;
+    }
     let Some((_, proof)) = picker_catalog(state, owner) else {
         text(t!("Not verified for this session"));
         picker.painted = None;
@@ -956,7 +996,9 @@ fn draw_owned_picker_with(
     false
 }
 
-fn picker_child_retired(bp: &mut BigPicture, ui: &Ui, state: &client::State, owner: SteamId, app: AppId) -> Option<bool> {
+fn picker_child_route(
+    bp: &mut BigPicture, ui: &Ui, state: &client::State, owner: SteamId, app: AppId,
+) -> Option<(PickerChildStatus, bool)> {
     let key = picker_state_id();
     let mut picker = ui.data(|d| d.get_temp::<OwnedPicker>(key))?;
     if picker.owner != owner || picker.depth + 1 != bp.stack.len() || picker.depth == 0
@@ -965,12 +1007,13 @@ fn picker_child_retired(bp: &mut BigPicture, ui: &Ui, state: &client::State, own
         return None;
     }
     let child = picker.child.as_mut().filter(|c| c.id == app)?;
-    let invalid = child.retired || picker.epoch != state.launch_epoch || !still_owned(state, owner, app);
-    if !invalid { return None; }
-    let first = !child.retired;
-    child.retired = true;
-    ui.data_mut(|d| d.insert_temp(key, picker));
-    Some(first)
+    let status = picker_child_status(state, owner, picker.epoch, app, child.retired);
+    let first = status == PickerChildStatus::Retired && !child.retired;
+    if first {
+        child.retired = true;
+        ui.data_mut(|d| d.insert_temp(key, picker));
+    }
+    Some((status, first))
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner: SteamId, app: Option<AppId>) -> f32 {
@@ -1015,7 +1058,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         bp.support_local_detail_back = None;
         ui.data_mut(|d| d.remove::<detail::GameVisit>(route_id));
     }
-    let opener_present = online && login_epoch != 0 && !bp.in_game();
+    let picker_child = app.and_then(|id| picker_child_route(bp, ui, state, owner, id));
+    let awaiting_catalog = matches!(picker_child, Some((PickerChildStatus::AwaitingCatalog, _)));
+    let opener_present = online && login_epoch != 0 && !bp.in_game() && !awaiting_catalog;
     let allow = opener_present && page_active;
     let frame = ui.ctx().cumulative_frame_nr();
     if !allow || !matches!(bp.support_pending, Some((target, first)) if target == scope && first <= frame) {
@@ -1066,7 +1111,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             ui.ctx().request_repaint();
         }
     }
-    if let Some(first) = app.and_then(|app| picker_child_retired(bp, ui, state, owner, app)) {
+    if let Some((PickerChildStatus::Retired, first)) = picker_child {
         bp.support_pending = None;
         bp.support_local_detail_back = None;
         if first {
@@ -1186,7 +1231,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     );
     bp.preferred = Some(key("back"));
     let returning_picker = app.is_none() && ui.data(|d| d.get_temp::<OwnedPicker>(picker_state_id()))
-        .is_some_and(|p| p.returning(owner, bp.stack.len(), bp.page_focus_epoch));
+        .is_some_and(|p| p.returning(owner, bp.stack.len(), bp.page_focus_epoch)
+            && p.child.is_some_and(|child| picker_child_status(state, owner, p.epoch, child.id, child.retired)
+                != PickerChildStatus::AwaitingCatalog));
     if returning_picker && page_active {
         fence_picker_input(bp);
     }
@@ -1242,7 +1289,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             .map(|v| i18n::tr_dyn(v.label()))
             .unwrap_or_else(|| t!("Unknown").into());
         let install_issue = detail::InstallIssue::project(install, found);
-        let failure = detail::launch_failure(state, owner, id);
+        let failure = (!awaiting_catalog).then(|| detail::launch_failure(state, owner, id)).flatten();
         let panel = detail::Panel {
             scope, epoch: login_epoch, visit: bp.page_focus_epoch,
             install: install_issue, failure: failure.map(|(scope, _)| scope),
@@ -1267,8 +1314,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                 detail::restore_local_focus(bp, key("back"));
             }
         }
-        if !opened && let Some(label) = &topic {
+        if let Some(label) = &topic {
             line(&mut y, label);
+        }
+        if awaiting_catalog {
+            line(&mut y, t!("Not verified for this session"));
         }
         line(&mut y, &format!("{} · {label}", t!("Installed files")));
         if state.playing == Some(id) {
@@ -1281,7 +1331,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                 detail::restore_local_focus(bp, key("local-details"));
             }
             if let Some(saved) = current_detail.filter(|_| opened) {
-                if !saved.current(panel, active_detail, frame) {
+                if !saved.current(panel, active_detail, frame) || !panel.has_content() {
                     line(&mut y, t!("Unavailable"));
                 } else {
                     if let Some((_, raw)) = failure {
@@ -1312,20 +1362,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             if !bp.in_game() && install.is_some_and(complete_manifest) && found.is_none() {
                 line(&mut y, t!("Scanning…"));
             }
-            if active_detail && (install_issue.is_some() || failure.is_some() || current_detail.is_some()) {
+            if active_detail && (panel.has_content() || current_detail.is_some()) {
                 let opener = key("local-details");
-                let (pressed, row) =
-                    detail::control(bp, ui, f, opener, &mut y, icons::INFO, t!("Details"));
+                let label = if panel.has_content() { t!("Details") } else { t!("Unavailable") };
+                let (pressed, row) = detail::control(bp, ui, f, opener, &mut y, icons::INFO, label);
                 if let Some(saved) = returning_local {
                     if let Some(fraction) = saved.opener_fraction
                         && restore_opener_placement(bp, opener, ui.clip_rect(), f.view.top() - top, fraction)
                     {
                         ui.ctx().request_repaint();
                     }
-                } else if pressed && can_act {
-                    let saved = detail::OpenPanel::open(
+                } else if pressed && can_act
+                    && let Some(saved) = detail::OpenPanel::open_nonempty(
                         panel, support_opener_fraction(row, ui.clip_rect()), frame,
-                    );
+                    )
+                {
                     ui.data_mut(|d| d.insert_temp(detail_id, saved));
                     bp.support_local_detail_back = Some((scope, bp.page_focus_epoch, false));
                     bp.focus.take_press();
@@ -1333,19 +1384,50 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                     return y - top + 20.0 * s;
                 }
             }
-            if detail::can_recheck(install, found, bp.in_game()) {
-                let (recheck, _) = detail::control(bp, ui, f, key("local-recheck"), &mut y,
-                    icons::INFO, t!("Recheck install folders"));
-                if recheck && can_act && returning_local.is_none() {
-                    // Use Library's existing local-only scope and fresh
-                    // result cell. An older worker cannot overwrite it.
+            let retry_id = detail_id.with("recheck");
+            let previous_retry = ui.data(|d| d.get_temp::<detail::RetryAnchor>(retry_id));
+            let retry = previous_retry.and_then(|anchor| {
+                anchor.observe(panel, active_detail, frame)
+            });
+            if retry.is_none() && previous_retry.is_some() {
+                ui.data_mut(|d| d.remove::<detail::RetryAnchor>(retry_id));
+            }
+            let paint = detail::RetryPaint::project(install, found, active_detail && !awaiting_catalog);
+            if paint == detail::RetryPaint::Action || retry.is_some() {
+                let retry_row = key("local-recheck");
+                let label = match paint {
+                    detail::RetryPaint::Action => t!("Recheck install folders"),
+                    detail::RetryPaint::Scanning => t!("Scanning…"),
+                    detail::RetryPaint::Unavailable if found == Some(true) && !awaiting_catalog => t!("Installed files"),
+                    detail::RetryPaint::Unavailable => t!("Unavailable"),
+                };
+                let (pressed, row) = detail::control(bp, ui, f, retry_row, &mut y, icons::INFO, label);
+                if pressed && paint == detail::RetryPaint::Action && can_act && returning_local.is_none() {
+                    // Only an explicit repeat after a current, complete negative
+                    // may replace the cell; an old worker cannot publish into it.
                     ui.ctx().data_mut(|d| d.remove::<FolderCheck>(Id::unique("bp-lib-folders")));
-                    detail::restore_local_focus(bp, key("back"));
+                    let anchor = detail::RetryAnchor::new(panel, frame, support_opener_fraction(row, ui.clip_rect()), paint);
+                    ui.data_mut(|d| d.insert_temp(retry_id, anchor));
+                    detail::restore_local_focus(bp, retry_row);
                     ui.ctx().request_repaint();
+                } else if let Some(mut anchor) = retry {
+                    if bp.focus.current == Some(retry_row) {
+                        if anchor.relayout(paint, found) && !bp.focus.moved
+                            && let Some(fraction) = anchor.fraction
+                            && restore_opener_placement(bp, retry_row, ui.clip_rect(), f.view.top() - top, fraction)
+                        {
+                            ui.ctx().request_repaint();
+                        }
+                        ui.data_mut(|d| d.insert_temp(retry_id, anchor));
+                    } else {
+                        ui.data_mut(|d| d.remove::<detail::RetryAnchor>(retry_id));
+                    }
                 }
             }
-            let soundtrack = is_soundtrack_app(state, &f.app.local, id);
-            local_action = local_game_action(id, install, found, soundtrack, bp.in_game());
+            if !awaiting_catalog {
+                let soundtrack = is_soundtrack_app(state, &f.app.local, id);
+                local_action = local_game_action(id, install, found, soundtrack, bp.in_game());
+            }
         }
     } else {
         line(&mut y, t!("Last known settings. Unknown does not mean disabled."));
@@ -1441,6 +1523,35 @@ mod tests {
     use super::*;
     use crate::bigpicture::input::Press;
     use crate::test_textures::FrameTextures;
+
+    #[test]
+    fn w53_m43m_support_child_waits_only_for_same_catalog_and_never_revives_a_retired_route() {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".to_owned() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&client::Event::Link(client::Link::Offline));
+        state.apply(&client::Event::Apps(vec![model::OwnedApp {
+            app_id: 42, name: "Fixture question".to_owned(), kind: "game".to_owned(), ..Default::default()
+        }]));
+        assert_eq!(picker_child_status(&state, 7, 9, 42, false), PickerChildStatus::Present);
+        state.apply(&client::Event::Link(client::Link::Online));
+        assert!(picker_catalog(&state, 7).is_none() && !still_owned(&state, 7, 42));
+        assert_eq!(picker_child_status(&state, 7, 9, 42, false), PickerChildStatus::AwaitingCatalog);
+        assert_eq!(picker_child_status(&state, 7, 8, 42, false), PickerChildStatus::Retired);
+        assert_eq!(picker_child_status(&state, 8, 9, 42, false), PickerChildStatus::Retired);
+        assert_eq!(picker_child_status(&state, 7, 9, 43, false), PickerChildStatus::Retired);
+
+        // Synthetic accepted readbacks in the same session; no network or account IO.
+        state.catalog_license_epoch = 9;
+        let receipt = |turn, contents: &[AppId]| Some(client::CurrentCatalogLicense {
+            owner: 7, epoch: 9, turn, apps: Some(std::sync::Arc::new(contents.iter().copied().collect())),
+        });
+        state.current_catalog_license = receipt(1, &[]);
+        assert_eq!(picker_child_status(&state, 7, 9, 42, false), PickerChildStatus::Retired);
+        state.current_catalog_license = receipt(2, &[42]);
+        assert_eq!(picker_child_status(&state, 7, 9, 42, false), PickerChildStatus::Present);
+        assert_eq!(picker_child_status(&state, 7, 9, 42, true), PickerChildStatus::Retired);
+    }
 
     #[test]
     fn w53_support_owned_uninstalled_game_picker_keeps_scope_and_back_anchor() {
@@ -2302,6 +2413,37 @@ mod tests {
                 assert!(held.child.is_some());
                 assert_eq!(held.query, "alpha");
                 assert_eq!(held.offset, PICKER_PAGE);
+
+                // Active but awaiting authenticated catalogue: the return remains
+                // held rather than falling back or consuming the original anchor.
+                let mut awaiting = make_state(owner, epoch, &all_ids);
+                awaiting.current_catalog_license = None;
+                let mut y_wait = 40.0 * scale;
+                let mut painted_rows = 0;
+                let mut opened = None;
+                let mut out_wait = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                    |ui| {
+                        bp.focus.begin(ui, None, false);
+                        opened = Some(draw_owned_picker_with(
+                            &mut bp, ui, &awaiting, canvas, -120.0, &mut y_wait, owner, true,
+                            &mut |_, _, _| {},
+                            &mut |bp: &mut BigPicture, ui: &Ui, id: Id, y: &mut f32, icon: &str, label: &str, badge: &str| {
+                                painted_rows += 1;
+                                steam_support_row(bp, ui, canvas.view, canvas.pad, canvas.s, id, y, icon, label, badge)
+                            },
+                        ));
+                    },
+                );
+                textures.finish(&mut out_wait);
+                let held = ctx.data(|d| d.get_temp::<OwnedPicker>(picker_state_id())).unwrap();
+                assert_eq!(opened, Some(false));
+                assert_eq!(painted_rows, 0);
+                assert_eq!(held.child.unwrap().id, target_app);
+                assert_eq!(held.query, "alpha");
+                assert_eq!(held.offset, PICKER_PAGE);
+                assert_eq!(bp.focus.current, None);
+                assert_eq!(bp.scroller("page").target, 999.0);
 
                 // 2) Active return frame: consumes receipt, restores query, page offset,
                 // target game row focus, and exact restore_opener_placement scroll target.
