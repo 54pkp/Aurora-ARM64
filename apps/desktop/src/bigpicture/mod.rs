@@ -14904,6 +14904,11 @@ impl BigPicture {
                     self.close_game_gear_menu();
                     ctx.request_repaint();
                 }
+                GearRootBatch::MixedArrow => {
+                    if let Some(gear) = self.game_gear_menu.as_mut() {
+                        gear.mixed_arrow_frame = Some(ctx.cumulative_frame_nr());
+                    }
+                }
                 GearRootBatch::Stay => {}
             }
         } else if self.library_filter_drawer.is_some() {
@@ -17799,6 +17804,7 @@ fn isolate_root_return_batch(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GearRootBatch {
     Stay,
+    MixedArrow,
     Close,
     OpenMenu,
     OpenQuickAccess,
@@ -17814,6 +17820,11 @@ fn route_gear_root_batch(
     }
     if presses.iter().any(|(press, _)| *press == Press::QuickAccess) {
         return GearRootBatch::OpenQuickAccess;
+    }
+    // A horizontal edge is a navigation request on one painted menu level.
+    // Never turn a competing A/B, second direction or repeat into authority.
+    if presses.len() > 1 && presses.iter().any(|(p, _)| matches!(p, Press::Move(Dir::Left | Dir::Right))) {
+        return GearRootBatch::MixedArrow;
     }
     let mut backed = false;
     for &(press, _) in presses {
@@ -17851,6 +17862,10 @@ fn m43g_gear_root_batch_routes_one_back_and_keeps_drawer_and_start_precedence() 
             OpenQuickAccess, vec![], 0),
         (vec![(Press::QuickAccess, false), (Press::B, true), (Press::Guide, false)],
             OpenMenu, vec![], 0),
+        (vec![(Press::Move(Dir::Right), false), (Press::A, false)], MixedArrow, vec![], 0),
+        (vec![(Press::A, false), (Press::Move(Dir::Right), false)], MixedArrow, vec![], 0),
+        (vec![(Press::Move(Dir::Left), false), (Press::B, false)], MixedArrow, vec![], 0),
+        (vec![(Press::B, false), (Press::Move(Dir::Left), false)], MixedArrow, vec![], 0),
         (vec![(Press::A, false), (Press::Move(Dir::Down), false)],
             Stay, vec![Press::A, Press::Move(Dir::Down)], 0),
     ] {
@@ -17941,6 +17956,100 @@ fn m43g_gear_child_batch_returns_to_painted_manage_before_independent_root_back(
         assert_eq!(route_gear_root_batch(&[(Press::B, false)], |p| gear.handle_press(p, 3.0),
             || cues += 1), GearRootBatch::Close);
         assert_eq!(cues, 2);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m45l_gear_arrows_use_only_the_current_visible_parent_and_one_independent_edge() {
+    use steam_ui::game_menus::{draw_gear_menu, GameGearMenuModel, GameGearMenuState, GearMenuView, GearLocalCollectionRow};
+    let model = GameGearMenuModel { detail_gear: true, gap6_keyboard_play: None, host: None,
+        storage: None, app_id: 440, title: "Synthetic gear".into(), is_soundtrack: false,
+        installed: true, favorite: false, hidden: false, private: Some(false), can_open_controller: true,
+        can_manage_controller_defaults: false, can_reset_controller_defaults: false,
+        can_move_install: false, has_multiple_copies: false, can_manage_local_collections: true,
+        local_collections: vec![GearLocalCollectionRow { group_key: 7, name: "Test shelf".into(), count: 1, is_member: true }],
+        steam_account: 42, steam_static_rows: vec![], steam_read_only_collections: vec![] };
+    for (width, height) in [(1920.0, 680.0), (540.0, 680.0), (540.0, 330.0)] {
+        for (key, child) in [("manage", GearMenuView::Manage), ("collections", GearMenuView::AddToCollection),
+            ("remove_collections", GearMenuView::RemoveFromCollection)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut now = 1.0;
+            let mut draw = |gear: &mut GameGearMenuState, model: &GameGearMenuModel, clip: egui::Rect| {
+                now += 0.1;
+                let mut actual = (None, false);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
+                    |ui| { ui.set_clip_rect(clip); actual = draw_gear_menu(gear, ui, screen, 1.0, now, 0.0, model); });
+                textures.finish(&mut out);
+                assert_eq!(actual, (None, false), "no game action or close");
+            };
+            let id = |key: &'static str| Id::unique(("sp-gear-row", model.app_id, GearMenuView::Root as u8, key, 0usize));
+            let parent = id(key);
+            let mut gear = GameGearMenuState::new(model.app_id, 0.0);
+            gear.observe_login(model.steam_account, 1);
+            let route = |g: &mut GameGearMenuState, ps: &[Press]| {
+                let batch: Vec<_> = ps.iter().map(|p| (*p, false)).collect();
+                route_gear_root_batch(&batch, |p| g.handle_press(p, 1.0), || {})
+            };
+            let right = Press::Move(Dir::Right);
+            let left = Press::Move(Dir::Left);
+            gear.focus.current = Some(id("favorite"));
+            draw(&mut gear, &model, screen);
+            route(&mut gear, &[right]); draw(&mut gear, &model, screen);
+            assert_eq!((gear.view, gear.focus.current), (GearMenuView::Root, Some(id("favorite"))));
+            gear.focus.current = Some(parent);
+            if height == 330.0 { gear.scroll.pos = 24.0; gear.scroll.target = 24.0; }
+            draw(&mut gear, &model, screen);
+            let rect = gear.focus.focused().unwrap().0;
+            let clip = egui::Rect::from_min_max(screen.min, egui::pos2(screen.right(), rect.center().y));
+            route(&mut gear, &[right]); draw(&mut gear, &model, clip);
+            assert_eq!(gear.view, GearMenuView::Root, "half row");
+            route(&mut gear, &[right]); draw(&mut gear, &model, screen);
+            assert_eq!(gear.view, GearMenuView::Root, "first paint after stale clip");
+            for ps in [[right, Press::A], [Press::A, right]] {
+                route(&mut gear, &ps); draw(&mut gear, &model, screen);
+                assert_eq!(gear.view, GearMenuView::Root);
+            }
+            if key == "remove_collections" {
+                let mut stale = model.clone();
+                // An empty local backend still has a valid read-only overview.
+                // Retire the displayed arrow by removing the backend capability too.
+                stale.local_collections[0].is_member = false;
+                stale.can_manage_local_collections = false;
+                assert!(!steam_ui::game_menus::build_gear_menu_rows(&stale, GearMenuView::Root)
+                    .iter().any(|r| r.key == "remove_collections"));
+                route(&mut gear, &[right]); draw(&mut gear, &stale, screen);
+                assert_eq!(gear.view, GearMenuView::Root, "retired arrow cannot redirect");
+                assert_ne!(gear.focus.current, Some(parent));
+                gear.focus.current = Some(parent);
+                if height == 330.0 { gear.scroll.pos = 24.0; gear.scroll.target = 24.0; }
+                draw(&mut gear, &model, screen);
+            }
+            let scroll = (gear.scroll.pos, gear.scroll.target);
+            if height == 330.0 { assert!(scroll.0 > 0.0, "must exercise a nonzero parent offset"); }
+            route(&mut gear, &[right]); draw(&mut gear, &model, screen);
+            assert_eq!(gear.view, child);
+            assert!(!gear.take_accepted_confirm(), "direction is not A");
+            draw(&mut gear, &model, screen);
+            for ps in [[left, Press::B], [Press::B, left]] {
+                route(&mut gear, &ps); draw(&mut gear, &model, screen);
+                assert_eq!(gear.view, child);
+            }
+            route(&mut gear, &[left]); draw(&mut gear, &model, screen);
+            assert_eq!((gear.view, gear.focus.current), (GearMenuView::Root, Some(parent)));
+            assert_eq!((gear.scroll.pos, gear.scroll.target), scroll);
+            draw(&mut gear, &model, screen);
+            route(&mut gear, &[Press::A]); draw(&mut gear, &model, screen);
+            assert_eq!(gear.view, child);
+            assert_eq!(route(&mut gear, &[Press::B]), GearRootBatch::Stay);
+            assert_eq!(gear.focus.current, Some(parent));
+            draw(&mut gear, &model, screen);
+            assert_eq!(route(&mut gear, &[Press::B]), GearRootBatch::Close);
+        }
     }
 }
 

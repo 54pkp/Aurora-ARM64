@@ -1888,6 +1888,16 @@ impl GearInputGuard {
     fn continuous(&self, witness: &GearRowWitness) -> bool {
         self.previous.iter().any(|old| old == witness)
     }
+
+    // A pad follows a shelf, not its ordinal. Only its position (not the
+    // aperture, owner, visit, group or requested membership) may change.
+    fn same_shelf_for_pad(&self, w: &GearRowWitness) -> bool {
+        w.view == GearMenuView::AddToCollection && w.row.local_collection_intent.is_some()
+            && self.previous.iter().any(|old| old.owner == w.owner && old.epoch == w.epoch
+                && old.app == w.app && old.view == w.view && old.visit == w.visit
+                && old.id == w.id && old.clip == w.clip
+                && old.row.local_collection_intent == w.row.local_collection_intent)
+    }
 }
 fn gear_full_rect(rect: Rect, clip: Rect) -> bool {
     primitives::rect_is_finite(rect) && primitives::rect_is_finite(clip)
@@ -1918,8 +1928,14 @@ fn gear_properties_navigation(view: GearMenuView, row: &GearMenuRowSpec) -> bool
     view == GearMenuView::Root && row.key == "properties"
 }
 
+fn gear_horizontal_arrow(view: GearMenuView, row: &GearMenuRowSpec) -> bool {
+    view == GearMenuView::Root && row.has_submenu && !row.unavailable
+        && matches!(row.key, "manage" | "collections" | "remove_collections")
+}
+
 fn gear_guarded_row(view: GearMenuView, row: &GearMenuRowSpec) -> bool {
-    row.host_intent.is_some() || view == GearMenuView::Manage || gear_properties_navigation(view, row)
+    (view == GearMenuView::AddToCollection && row.local_collection_intent.is_some())
+        || row.host_intent.is_some() || view == GearMenuView::Manage || gear_properties_navigation(view, row)
         || (view == GearMenuView::Root && matches!(row.key, "favorite" | "manage" | "play_ready"))
 }
 
@@ -1984,6 +2000,7 @@ pub(crate) struct GameGearMenuState {
     pub opened_at: f64,
     pending_dir: Option<Dir>,
     pending_press: bool,
+    pub(crate) mixed_arrow_frame: Option<u64>,
     submenu_back_pending: bool,
     submenu_back_frame: Option<u64>,
     submenu_back_from_manage: bool,
@@ -2078,6 +2095,7 @@ impl GameGearMenuState {
             opened_at: if now.is_finite() { now } else { 0.0 },
             pending_dir: None,
             pending_press: false,
+            mixed_arrow_frame: None,
             submenu_back_pending: false,
             submenu_back_frame: None,
             submenu_back_from_manage: false,
@@ -3104,6 +3122,29 @@ pub(crate) fn draw_gear_menu(
     if std::mem::take(&mut state.submenu_back_pending) {
         state.submenu_back_frame = Some(frame);
     }
+    let text_pct = if !model.is_soundtrack && model.gap6_keyboard_play.is_none()
+        && !backdrop_stamp.is_some_and(|(standard, _)| detail_eligible && standard) {
+        super::settings_paint::native_text_scale_pct(ui.ctx())
+    } else { 100 };
+    let domain = (text_pct, s.to_bits(), ui.ctx().pixels_per_point().to_bits(),
+        ui.ctx().viewport_id(), ui.layer_id(), focus::input_context_id(ui.ctx()));
+    let mixed_arrow = state.mixed_arrow_frame == Some(frame);
+    // Return through the original stack, not spatial Focus. Retire the
+    // entire edge before drawing the restored parent (including re-passes).
+    if !mixed_arrow && state.pending_dir == Some(Dir::Left) && !state.pending_press
+        && state.view != GearMenuView::Root && state.root_return_focus.is_some()
+        && state.input_guard.layout_domain == Some(domain)
+        && state.input_guard.frame.and_then(|f| f.checked_add(1)) == Some(frame)
+        && state.submenu_back_frame != Some(frame) && stick_delta == 0.0
+        && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && ui.memory(|m| m.allows_interaction(ui.layer_id()))
+        && super::super::handoff::focused(ui.ctx()) && !ui.ctx().will_discard()
+        && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.smooth_scroll_delta.y != 0.0
+            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))) {
+        state.pop_submenu();
+        state.submenu_back_pending = false;
+        state.submenu_back_frame = Some(frame);
+    }
     let view = state.view;
     let current = cached_gear_rows_with_privacy(ui, model, view, state.account_privacy_projection);
     let rows = current.rows.as_slice();
@@ -3126,10 +3167,6 @@ pub(crate) fn draw_gear_menu(
         .then(|| cached_gear_rows(ui, model, GearMenuView::Root));
     // A standard QA84 stamp already projects the official geometry into this
     // frame. Non-standard Detail scrims still use their live, independent T.
-    let text_pct = if !model.is_soundtrack && model.gap6_keyboard_play.is_none()
-        && !backdrop_stamp.is_some_and(|(standard, _)| detail_eligible && standard) {
-        super::settings_paint::native_text_scale_pct(ui.ctx())
-    } else { 100 };
     let text_s = s * super::settings_paint::text_scale_factor(text_pct.max(100));
     let enlarged = text_pct > 100;
     let scope_label = t!("Local only", @lang current.language);
@@ -3138,8 +3175,6 @@ pub(crate) fn draw_gear_menu(
             parent_rows.as_ref().map_or(&[], |root| root.rows.as_slice()),
             rows, header_title, scope_label, s, text_s)
     } else { (0.0, 0.0) };
-    let domain = (text_pct, s.to_bits(), ui.ctx().pixels_per_point().to_bits(),
-        ui.ctx().viewport_id(), ui.layer_id(), focus::input_context_id(ui.ctx()));
     if state.input_guard.layout_domain.replace(domain) != Some(domain) {
         state.input_guard.previous.clear();
         state.input_guard.observed.clear();
@@ -3292,7 +3327,8 @@ pub(crate) fn draw_gear_menu(
     let dir = state.pending_dir.take().filter(|_| !input_retired && !collection_selection_retired);
     let press = std::mem::take(&mut state.pending_press) && !input_retired && !collection_selection_retired;
     let fresh_frame = state.input_guard.begin(frame);
-    let local_pointer = matches!(view, GearMenuView::Root | GearMenuView::Manage);
+    let horizontal = dir.is_some_and(|d| matches!(d, Dir::Left | Dir::Right));
+    let local_pointer = matches!(view, GearMenuView::Root | GearMenuView::Manage | GearMenuView::AddToCollection);
     let layer = ui.layer_id();
     let live_surface = ui.is_enabled() && ui.is_visible()
         && ui.memory(|m| m.allows_interaction(layer))
@@ -3314,7 +3350,7 @@ pub(crate) fn draw_gear_menu(
         state.input_guard.drag_blocked = state.scroll.drawer_gesture(ui, &mut state.focus, body_clip, pointer_eligible);
     }
     let drag_blocked = state.input_guard.drag_blocked;
-    if !input_retired && !drag_blocked && modal_chrome.dismissed_outside {
+    if !input_retired && !mixed_arrow && !horizontal && !drag_blocked && modal_chrome.dismissed_outside {
         if side.is_some_and(|(parent, _)| ui.input(|input| {
             input.pointer.interact_pos().is_some_and(|pos| parent.contains(pos))
         })) {
@@ -3327,11 +3363,12 @@ pub(crate) fn draw_gear_menu(
         return (None, true);
     }
     let before_navigation = state.focus.current;
-    state.focus.begin_drawer(ui, dir, press, |_| false, true);
+    state.focus.begin_drawer(ui, dir.filter(|_| !horizontal && !mixed_arrow),
+        press && !horizontal && !mixed_arrow, |_| false, true);
     let navigation_target = (fresh_frame && pointer_eligible && !drag_blocked
         && super::super::nav_sound::verified_focus_move(dir.is_some(), state.focus.moved,
             before_navigation, state.focus.current)).then_some(state.focus.current).flatten();
-    if local_pointer {
+    if local_pointer || horizontal || mixed_arrow {
         // Register geometry and controller edges with shared Focus, but
         // do not let its generic clicked() emit a premature confirm.
         state.focus.suppress_drawer_pointer();
@@ -3394,6 +3431,7 @@ pub(crate) fn draw_gear_menu(
         } else {
             Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h))
         };
+        let arrow = gear_horizontal_arrow(view, row);
         let guarded = gear_guarded_row(view, row);
         let properties_navigation = gear_properties_navigation(view, row);
         let fully_visible = gear_full_rect(rect, body_clip);
@@ -3417,17 +3455,21 @@ pub(crate) fn draw_gear_menu(
         // Properties enters the existing read-only-capable General page. An
         // offline overlay may prove its own current paint, not a login or
         // permission to mutate anything on that page.
-        let witness_owner = observed_login.or_else(|| properties_navigation
+        let witness_owner = observed_login.or_else(|| (properties_navigation || arrow)
             .then_some((model.steam_account, 0)));
-        let witness = witness_owner.filter(|_| gear_row_witness_eligible(
-            pointer_eligible, passive_return, enabled, stationary, drag_blocked,
+        let returning_opener = arrow && state.submenu_back_frame == Some(frame)
+            && state.focus.current == Some(id) && live_surface && ui.opacity() >= 0.99;
+        let opaque = (!arrow && row.local_collection_intent.is_none()) || ui.opacity() >= 0.99;
+        let witness = witness_owner.filter(|_| opaque && gear_row_witness_eligible(
+            pointer_eligible, passive_return || returning_opener, enabled, stationary, drag_blocked,
             !ui.ctx().will_discard(), fully_visible)).map(|(owner, epoch)| GearRowWitness {
                 owner, epoch, app: model.app_id, view, visit: state.visit, id, row: row.clone(),
                 rect, clip: body_clip,
             });
         let continuous = witness.as_ref().is_some_and(|w| state.input_guard.continuous(w));
+        let same_shelf = witness.as_ref().is_some_and(|w| state.input_guard.same_shelf_for_pad(w));
         let mut released = false;
-        if guarded && pointer_eligible && let Some(w) = &witness && continuous {
+        if guarded && !mixed_arrow && !horizontal && pointer_eligible && let Some(w) = &witness && continuous {
             let existing = prior_tap.as_ref().filter(|tap| &tap.witness == w).cloned();
             if fresh_frame {
                 let (down, release) = gear_contact_edges(&events, w, existing);
@@ -3437,10 +3479,10 @@ pub(crate) fn draw_gear_menu(
                 next_tap = existing;
             }
         }
-        if guarded && let Some(w) = witness {
+        if (guarded || arrow) && let Some(w) = witness {
             state.input_guard.observed.push(w);
         }
-        let local_click = clicked && pointer_eligible && !drag_blocked;
+        let local_click = clicked && pointer_eligible && !drag_blocked && !horizontal && !mixed_arrow;
         let row_ready = pointer_eligible && fresh_frame && !state.input_guard.consumed && continuous;
         let confirmed_click = local_click && (!guarded
             || (row_ready && released && !press && dir.is_none()));
@@ -3448,7 +3490,7 @@ pub(crate) fn draw_gear_menu(
             // A projected or retired release cannot move the focus before
             // the same row/contact check that gates the action. Plain hover
             // still follows the mouse when no contact is in progress.
-            if pointer_eligible && !drag_blocked && resp.hovered() && pointer_moved
+            if pointer_eligible && !mixed_arrow && !drag_blocked && resp.hovered() && pointer_moved
                 && (!guarded || !pointer_busy)
                 && !press && dir.is_none() && state.focus.current != Some(id)
             {
@@ -3466,8 +3508,18 @@ pub(crate) fn draw_gear_menu(
         let hit = if enabled { state.focus.item(&body_ui, id, rect, body_clip, Place::Page) }
             else { focus::Hit { focused: false, activated: false, glow: 0.0, response: None } };
         let pad_edge = hit.activated && press && !pointer_busy && !repeat && dir.is_none() && !state.focus.moved;
-        let activated = if guarded {
-            let valid = row_ready && (pad_edge || confirmed_click);
+        let right = dir == Some(Dir::Right) && arrow && row_ready && hit.focused
+            && before_navigation == Some(id) && !press && !pointer_busy && !repeat
+            && !mixed_arrow && ui.opacity() >= 0.99;
+        let activated = if mixed_arrow || horizontal {
+            if right { state.input_guard.consumed = true; next_tap = None; }
+            right
+        } else if guarded {
+            // Root Manage retains its old login requirement for A/touch. Right
+            // is pure visual navigation and never grants a child write receipt.
+            let valid = (observed_login.is_some() || properties_navigation)
+                && ((row_ready && (pad_edge || confirmed_click))
+                    || (fresh_frame && pointer_eligible && !state.input_guard.consumed && same_shelf && pad_edge));
             if !valid && (hit.activated || local_click) && hit.focused {
                 state.focus.by_pointer = false;
                 state.focus.moved = true;
@@ -3813,7 +3865,7 @@ pub(crate) fn draw_gear_menu(
         );
     }
 
-    state.input_guard.tap = if input_retired || close_menu || !pointer_eligible || drag_blocked
+    state.input_guard.tap = if mixed_arrow || input_retired || close_menu || !pointer_eligible || drag_blocked
         || dir.is_some() || press || wheel != 0.0 || stick_delta != 0.0 {
         None
     } else { next_tap };
@@ -25476,6 +25528,7 @@ mod tests {
             let mut state = GameGearMenuState::new(model.app_id, 1.0);
             state.view = view;
             state.focus.current = Some(focused);
+            state.observe_login(model.steam_account, 1);
             assert_eq!(draw_collection_gear_test_frame(&ctx, &mut textures, &mut state, &model, 2.0), (None, false));
 
             // Equal labels and counts are not identities; only the group key is.
@@ -25486,6 +25539,117 @@ mod tests {
                 view == GearMenuView::RemoveFromCollection,
             ));
             assert_eq!(state.focus.current, Some(focused));
+        }
+    }
+
+    #[test]
+    fn tc7_gear_collection_confirm_is_bound_to_the_painted_membership() {
+        for touch in [false, true] {
+            for was_member in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut model = sample_game_gear_model(false, true);
+                model.local_collections[0].is_member = was_member;
+                let view = GearMenuView::AddToCollection;
+                let mut gear = GameGearMenuState::new(model.app_id, 0.0);
+                gear.observe_login(model.steam_account, 1);
+                gear.view = view;
+                let rows = build_gear_menu_rows(&model, view);
+                let (idx, shelf) = rows.iter().enumerate().find(|(_, r)| r.local_collection_intent.is_some()).unwrap();
+                let selected = gear_rendered_row_id(&model, view, shelf, idx);
+                gear.focus.current = Some(selected);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
+                let mut tick = 1.0;
+                let mut draw = |gear: &mut GameGearMenuState, model: &GameGearMenuModel, events: Vec<egui::Event>, clip: Rect| {
+                    tick += 0.1;
+                    let mut result = (None, false);
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(tick), events, ..Default::default()
+                    }, |ui| {
+                        ui.set_clip_rect(clip);
+                        result = draw_gear_menu(gear, ui, screen, 1.0, tick, 0.0, model);
+                    });
+                    textures.finish(&mut out);
+                    result
+                };
+                assert_eq!(draw(&mut gear, &model, vec![], screen), (None, false));
+                assert_eq!(draw(&mut gear, &model, vec![], screen), (None, false));
+                let rect = gear.focus.focused().unwrap().0;
+                let pos = rect.center();
+                let contact = |down: bool| vec![
+                    egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(7),
+                        phase: if down { egui::TouchPhase::Start } else { egui::TouchPhase::End }, pos, force: None },
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, pressed: down, button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE },
+                ];
+                if touch { assert_eq!(draw(&mut gear, &model, contact(true), screen), (None, false)); }
+                model.local_collections[0].is_member = !was_member;
+                if !touch { assert!(!gear.handle_press(Press::A, 2.0)); }
+                assert_eq!(draw(&mut gear, &model, if touch {contact(false)} else {vec![]}, screen),
+                    (None, false), "the old edge must not invert the requested mutation");
+                assert_eq!(gear.focus.current, Some(selected));
+                assert!(!gear.take_accepted_confirm());
+                // A partial row is not evidence for either contact family.
+                let clip = Rect::from_min_max(screen.min, pos2(screen.right(), rect.center().y));
+                if !touch { assert!(!gear.handle_press(Press::A, 2.0)); }
+                assert_eq!(draw(&mut gear, &model, if touch {contact(true)} else {vec![]}, clip), (None, false));
+                assert_eq!(draw(&mut gear, &model, if touch {contact(false)} else {vec![]}, screen), (None, false));
+                assert_eq!(draw(&mut gear, &model, vec![], screen), (None, false));
+                if touch { assert_eq!(draw(&mut gear, &model, contact(true), screen), (None, false)); }
+                else { assert!(!gear.handle_press(Press::A, 3.0)); }
+                assert_eq!(draw(&mut gear, &model, if touch {contact(false)} else {vec![]}, screen), (
+                    Some(GameGearAction::ToggleLocalCollection { app_id: model.app_id, group_key: 7, member: was_member }), false));
+                assert_eq!(draw(&mut gear, &model, vec![], screen), (None, false), "no replay");
+            }
+        }
+    }
+
+    #[test]
+    fn tc7_gear_collection_scope_change_and_read_only_never_emit_a_mutation() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
+        for scenario in ["owner", "epoch", "viewport", "steam"] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut model = sample_game_gear_model(false, true);
+            model.steam_static_rows = vec![("readonly:7".into(), model.local_collections[0].name.clone(), true)];
+            let mut gear = GameGearMenuState::new(model.app_id, 0.0);
+            let view = GearMenuView::AddToCollection;
+            gear.view = view;
+            gear.observe_login(model.steam_account, 1);
+            let rows = build_gear_menu_rows(&model, view);
+            let (idx, target) = rows.iter().enumerate().find(|(_, row)| if scenario == "steam" {
+                row.steam_key.as_deref() == Some("readonly:7")
+            } else { row.local_collection_intent.is_some() }).unwrap();
+            gear.focus.current = Some(gear_rendered_row_id(&model, view, target, idx));
+            let mut now = 2.0;
+            let mut draw = |g: &mut GameGearMenuState, m: &GameGearMenuModel, viewport: egui::ViewportId| {
+                now += 0.1;
+                let mut raw = egui::RawInput { viewport_id: viewport, screen_rect: Some(screen), time: Some(now),
+                    ..Default::default() };
+                raw.viewports.entry(viewport).or_default();
+                let mut result = (None, false);
+                textures.finish(&mut ctx.run_ui(raw, |ui| {
+                    result = draw_gear_menu(g, ui, screen, 1.0, now, 0.0, m);
+                }));
+                result
+            };
+            let root = egui::ViewportId::ROOT;
+            assert_eq!(draw(&mut gear, &model, root), (None, false));
+            assert_eq!(draw(&mut gear, &model, root), (None, false));
+            let viewport = match scenario {
+                "owner" => { model.steam_account += 1; root }
+                "epoch" => { gear.observe_login(model.steam_account, 2); root }
+                "viewport" => egui::ViewportId::from_hash_of("synthetic-other-window"),
+                _ => root,
+            };
+            assert!(!gear.handle_press(Press::A, 3.0));
+            assert_eq!(draw(&mut gear, &model, viewport), (None, matches!(scenario, "owner" | "epoch")));
+            assert!(!gear.take_accepted_confirm());
         }
     }
 
