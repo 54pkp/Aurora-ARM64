@@ -1902,4 +1902,55 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m48k_extended_row_hit_cells_keep_distinct_painted_ink_at_native_dpr() {
+        let variants = ['à', 'á', 'â', 'ã', 'ä', 'å', 'æ', 'ā'];
+        for scale in [1.0_f32, 1.42, 1.5] {
+            for dock_top in [true, false] {
+                let ctx = egui::Context::default();
+                let mut fonts = egui::FontDefinitions::default();
+                fonts.families.insert(w::font_medium(20.0).family,
+                    fonts.families[&egui::FontFamily::Proportional].clone());
+                ctx.set_fonts(fonts);
+                let screen = Rect::from_min_size(pos2(13.25, 27.5), vec2(390.0, 640.0));
+                let clip = screen.shrink(5.0);
+                let anchor = Rect::from_min_size(pos2(clip.right() - 64.0,
+                    if dock_top { clip.top() + 10.5 } else { clip.bottom() - 65.25 }),
+                    vec2(54.0, 44.0));
+                let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                let mut geometry = None;
+                let mut out = ctx.run_ui(input, |ui| {
+                    assert!((ui.ctx().pixels_per_point() - scale).abs() < 1e-5);
+                    geometry = Some(paint_extended_row(&ui.painter().with_clip_rect(clip),
+                        screen, anchor, &variants, 7, scale, dock_top, &OskSkinColors::default()));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                let (row, cells) = geometry.unwrap();
+                assert!(clip.contains_rect(row));
+                assert_eq!(cells.len(), variants.len());
+                for (i, (cell, variant)) in cells.iter().zip(variants).enumerate() {
+                    assert!(cell.is_positive() && row.contains_rect(*cell));
+                    assert_eq!(cells.iter().filter(|c|c.contains(cell.center())).count(),1);
+                    let label = variant.to_string();
+                    let matching: Vec<_> = out.shapes.iter().filter_map(|p| {
+                        let egui::Shape::Text(t) = &p.shape else { return None; };
+                        (t.galley.text() == label).then_some((p.clip_rect,t))
+                    }).collect();
+                    assert_eq!(matching.len(),1,"{scale} {dock_top} {label}");
+                    let (ink_clip,t) = matching[0];
+                    assert_eq!(ink_clip,*cell);
+                    let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    assert!(!t.galley.elided && ink.is_positive() && cell.contains_rect(ink));
+                    if let Some(next) = cells.get(i+1) {
+                        assert!(cell.right() < next.left());
+                        let between = pos2((cell.right() + next.left()) * 0.5, row.center().y);
+                        assert!(!cells.iter().any(|c|c.contains(between)));
+                    }
+                }
+            }
+        }
+    }
+
 }

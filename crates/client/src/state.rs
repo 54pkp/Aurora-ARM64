@@ -2643,7 +2643,7 @@ impl State {
                 if let Some(prev) = self.chat_groups.get(&g.id) {
                     merge_group(&mut merged, prev, false);
                 }
-                if g.time_joined != 0 && self.chat_groups.get(&g.id).is_some_and(|old| old.time_joined != g.time_joined) {
+                if self.chat_groups.get(&g.id).is_some_and(|old| group_membership_changed(g, old)) {
                     self.retain_room_pages(|(gid, _)| *gid != g.id);
                     self.group_text_roster.remove(&g.id); // wait for authenticated GetMy, not a preview
                 } else if g.full_loaded && let Some(rooms) = self.group_text_roster.get_mut(&g.id) {
@@ -5148,7 +5148,17 @@ fn merge_room_activity(ch: &mut model::ChatRoomChannel, old: &model::ChatRoomCha
     advance_group_ack(ch, ack);
 }
 
+fn group_membership_changed(incoming: &ChatGroup, cached: &ChatGroup) -> bool {
+    // A zero join time means an unstamped partial update, not a new turn.
+    incoming.time_joined != 0 && incoming.time_joined != cached.time_joined
+}
+
 fn merge_group(dst: &mut ChatGroup, prev: &ChatGroup, summary_only: bool) {
+    // A confirmed new membership starts with its own rows and permissions.
+    // Even an empty authoritative row may not borrow an old member view.
+    if group_membership_changed(dst, prev) {
+        return;
+    }
     if dst.name.is_empty() && summary_only {
         dst.name = prev.name.clone();
     }
@@ -6740,6 +6750,116 @@ mod group_tests {
         s.apply(&change(7));
         assert!(s.chat_groups[&9].members.is_empty());
         assert_eq!(s.chat_groups[&9].active_member_count, 0);
+    }
+
+    mod m48k_join_change_tests {
+        use super::*;
+
+        fn summary(id: GroupChatId, joined: u32) -> ChatGroup {
+            ChatGroup { id, time_joined: joined, ..Default::default() }
+        }
+
+        fn loaded(id: GroupChatId, joined: u32, account: u32) -> ChatGroup {
+            ChatGroup {
+                members: vec![model::ChatGroupMember {
+                    steam_id: model::account_to_steam_id(account),
+                    account_id: account,
+                    rank: 20,
+                    state: 2,
+                    ..Default::default()
+                }],
+                top_members: vec![model::account_to_steam_id(account)],
+                active_member_count: 501,
+                full_loaded: true,
+                virtualized_members: true,
+                my_rank: 50,
+                my_role_ids: vec![17],
+                default_role_id: 17,
+                role_actions: vec![model::ChatRoleActions {
+                    role_id: 17, can_view_history: true, ..Default::default()
+                }],
+                default_chat_id: 71,
+                rooms: vec![ChatRoomChannel { id: 71, ..Default::default() }],
+                ..summary(id, joined)
+            }
+        }
+
+        fn assert_empty_turn(group: &ChatGroup, joined: u32) {
+            assert_eq!(group.time_joined, joined);
+            assert!(group.members.is_empty());
+            assert!(group.top_members.is_empty());
+            assert_eq!(group.active_member_count, 0);
+            assert!(!group.full_loaded && !group.virtualized_members);
+            assert!(group.my_role_ids.is_empty() && group.role_actions.is_empty());
+            assert_eq!((group.my_rank, group.default_role_id), (0, 0));
+            assert!(group.rooms.is_empty());
+            assert_eq!(group.default_chat_id, 0);
+        }
+
+        #[test]
+        fn m48k_snapshot_rotates_only_the_changed_membership() {
+            let mut s = State::default();
+            s.apply(&Event::ChatGroups(vec![loaded(7, 100, 11), loaded(8, 900, 81)]));
+            s.apply(&Event::ChatGroups(vec![summary(7, 100), summary(8, 900)]));
+            assert_eq!(s.chat_groups[&7].members[0].account_id, 11);
+            assert!(s.chat_groups[&7].full_loaded && s.chat_groups[&7].virtualized_members);
+            s.apply(&Event::ChatGroups(vec![summary(7, 200), summary(8, 900)]));
+            assert_empty_turn(&s.chat_groups[&7], 200);
+            assert_eq!(s.chat_groups[&8].members[0].account_id, 81);
+            assert_eq!(s.chat_groups[&8].active_member_count, 501);
+        }
+
+        #[test]
+        fn m48k_incremental_omission_preserves_the_turn_but_verified_rejoin_does_not() {
+            let mut s = State::default();
+            s.apply(&Event::ChatGroups(vec![loaded(7, 100, 11)]));
+            for joined in [0, 100] {
+                s.apply(&Event::ChatGroupUpdated(summary(7, joined)));
+                assert_eq!(s.chat_groups[&7].time_joined, 100);
+                assert_eq!(s.chat_groups[&7].members[0].account_id, 11);
+                assert_eq!(s.chat_groups[&7].top_members, vec![model::account_to_steam_id(11)]);
+            }
+            // Permissions/roster from the old presentation may not be used
+            // to fill a verified row from a different membership.
+            s.apply(&Event::ChatGroupUpdated(summary(7, 200)));
+            assert_empty_turn(&s.chat_groups[&7], 200);
+            s.apply(&Event::ChatGroupUpdated(loaded(7, 200, 21)));
+            assert_eq!(s.chat_groups[&7].members[0].account_id, 21);
+            s.apply(&Event::ChatGroups(vec![summary(7, 200)]));
+            assert_eq!(s.chat_groups[&7].members[0].account_id, 21);
+        }
+
+        #[test]
+        fn m48k_confirming_preview_uses_only_fresh_rows() {
+            let mut s = State::default();
+            s.apply(&Event::ChatGroupUpdated(loaded(7, 0, 11)));
+            let row = model::ChatGroupMember {
+                steam_id: model::account_to_steam_id(21), account_id: 21, ..Default::default()
+            };
+            s.apply(&Event::ChatGroupUpdated(ChatGroup {
+                members: vec![row], full_loaded: true, ..summary(7, 201)
+            }));
+            let g = &s.chat_groups[&7];
+            assert_eq!((g.time_joined, g.members.len(), g.members[0].account_id), (201, 1, 21));
+            assert!(g.top_members.is_empty());
+            assert!(g.full_loaded && !g.virtualized_members);
+            assert_eq!((g.active_member_count, g.my_rank), (0, 0));
+        }
+
+        #[test]
+        fn m48k_empty_authoritative_roster_has_no_fallback_on_reappearance() {
+            let mut s = State::default();
+            s.apply(&Event::ChatGroups(vec![loaded(7, 100, 11)]));
+            s.apply(&Event::GroupMembersUpdated {
+                group_id: 7, members: vec![], total: Some(0), virtualized: false
+            });
+            assert!(s.chat_groups[&7].members.is_empty());
+            assert_eq!(s.chat_groups[&7].active_member_count, 0);
+            s.apply(&Event::ChatGroups(vec![]));
+            assert!(s.chat_groups.is_empty());
+            s.apply(&Event::ChatGroups(vec![summary(7, 100)]));
+            assert_empty_turn(&s.chat_groups[&7], 100);
+        }
     }
 
     fn joined_history_room(id: GroupChatId, room: ChatRoomId, joined: u32) -> ChatGroup {

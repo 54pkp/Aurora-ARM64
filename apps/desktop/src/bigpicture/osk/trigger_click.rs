@@ -395,3 +395,49 @@ mod tests {
         assert!(unique_targets([Some((a,submit)),Some((b,c))])[0].is_none());
     }
 }
+
+#[cfg(test)]
+mod m48k_transition_tests {
+    use super::*;
+
+    #[test]
+    fn m48k_layer_switch_retires_a_held_side_through_lift_and_repass() {
+        for (held, free) in [(0, 1), (1, 0)] {
+            let at_edge = client::TouchpadFinger { down: true, click: false,
+                x: if held == 0 { 1.0 } else { 0.0 }, y: 0.5 };
+            let moved = client::TouchpadFinger { y: 0.51, ..at_edge };
+            let neutral = client::TouchpadFinger::default();
+            let frame = |n| (ViewportId::ROOT, n);
+            let mut plan = TriggerClick::default();
+            let mut pads = [neutral; 2];
+            pads[held] = at_edge;
+            plan.observe(pads, true);
+            let mut action = [false; 2];
+            action[held] = true;
+            assert_eq!(plan.plan(frame(1), true, action, pads), (action, action));
+
+            // The same physical hold is still present as the new layer
+            // publishes. Its old trigger must not act on a new visible key.
+            plan.retire(pads);
+            pads[free] = moved;
+            plan.observe(pads, true);
+            let mut fresh_only = [false; 2];
+            fresh_only[free] = true;
+            assert_eq!(plan.plan(frame(2), true, [true; 2], pads), (fresh_only, [true; 2]));
+            assert_eq!(plan.plan(frame(2), false, [true; 2], pads), ([false; 2], [true; 2]));
+            assert_eq!(plan.shortcut_badges(frame(2)), [false; 2]);
+
+            // A queued release plus replacement in a single input batch
+            // belongs to the old side. An independent new cap can still act.
+            pads[held] = neutral;
+            plan.observe(pads, true);
+            pads[held] = moved;
+            plan.observe(pads, true);
+            assert_eq!(plan.plan(frame(3), true, [true; 2], pads), (fresh_only, [true; 2]));
+            assert_eq!(plan.plan(frame(4), true, action, pads), (action, action));
+
+            let cap = (Id::unique("current-new-layer"), KeyOp::Action(OverlayAction::Char('x')));
+            assert_eq!(unique_targets([Some(cap); 2]).into_iter().flatten().count(), 1);
+        }
+    }
+}

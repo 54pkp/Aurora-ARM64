@@ -113,6 +113,23 @@ impl Binding {
             && resolve().as_ref() == Some(&self.shortcut)
     }
 
+    // Keep the request's serial separate from the current entry: a delayed
+    // activation can arrive after both the entry and its binding were replaced.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn accepts_request(
+        &self,
+        state: Stop,
+        requested_serial: u64,
+        owner: u64,
+        key: egui::Id,
+        current: RunningShortcut,
+        resolve: impl FnOnce() -> Option<ResolvedShortcutLaunch>,
+    ) -> bool {
+        requested_serial == self.launch.launch_id
+            && state == Stop::Ready
+            && self.matches(owner, key, current, resolve)
+    }
+
     fn command_matches(&self, bytes: &[u8]) -> bool {
         let Some(cmd) = bytes.strip_suffix(&[0]) else { return false };
         let mut argv = cmd.split(|b| *b == 0);
@@ -304,9 +321,7 @@ mod linux {
                 return Err(unavailable());
             }
             let managed = state.lepton_stop.as_mut().ok_or_else(unavailable)?;
-            if managed.serial() != launch_id
-                || managed.state != Stop::Ready
-                || !managed.binding.matches(owner, key, current, || Some(row))
+            if !managed.binding.accepts_request(managed.state, launch_id, owner, key, current, || Some(row))
                 || managed.verified().is_none()
             {
                 return Err(unavailable());
@@ -465,5 +480,104 @@ mod tests {
         assert_eq!(launches.running().len(), 1);
         launches.finished(row.key, launch.launch_id, true);
         assert_eq!(launches.exited, Some(launch.launch_id));
+    }
+
+    fn replay_binding(launch: RunningShortcut, row: &ResolvedShortcutLaunch) -> Binding {
+        // A synthetic bound record; no OS access and no real stop backend.
+        Binding {
+            owner: 7,
+            launch,
+            app: launch.app_id.unwrap(),
+            shortcut: row.clone(),
+            launcher: PathBuf::from("fixture-lepton"),
+            apk: PathBuf::from("fixture.apk"),
+        }
+    }
+
+    #[test]
+    fn w53_lepton_stop_late_request_and_waiter_cannot_retarget_same_app_relaunch() {
+        let (first, row) = sample();
+        let key = row.key;
+        let mut launches = super::super::ShortcutLaunches::default();
+        let old_binding = replay_binding(first, &row);
+        launches.started(key, first);
+        let at = Instant::now();
+        let mut old_stop = Stop::Ready;
+        assert!(old_binding.accepts_request(old_stop, first.launch_id, 7, key, launches.entries[&key],
+            || Some(row.clone())));
+        assert!(old_stop.send_once(at, || true));
+        launches.finished(key, first.launch_id, true);
+        assert_eq!(launches.exited, Some(first.launch_id));
+
+        // Same owner, key, definition, AppID and numeric PID. Only serial
+        // distinguishes the restarted instance.
+        let second = RunningShortcut { launch_id: first.launch_id + 1, ..first };
+        launches.started(key, second);
+        assert_eq!(launches.exited, None);
+        let new_binding = replay_binding(second, &row);
+        let mut new_stop = Stop::Ready;
+        let mut issued = 0;
+        for confirmed in [false, true] {
+            launches.finished(key, first.launch_id, confirmed);
+            assert_eq!(launches.entries[&key].launch_id, second.launch_id);
+            assert_eq!(launches.exited, None);
+            assert!(!new_binding.accepts_request(new_stop, first.launch_id, 7, key, launches.entries[&key],
+                || panic!("stale action must not resolve the replacement row")));
+            assert!(!old_binding.accepts_request(Stop::Ready, first.launch_id, 7, key, launches.entries[&key],
+                || panic!("stale binding must not resolve the replacement row")));
+            assert_eq!(new_stop.confirmation_wait(at), None);
+        }
+
+        let current = launches.entries[&key];
+        assert!(new_binding.accepts_request(new_stop, second.launch_id, 7, key, current, || Some(row.clone())));
+        assert!(new_stop.send_once(at, || { issued += 1; true }));
+        let late = at + STOP_CONFIRMATION_WAIT;
+        assert_eq!(new_stop.confirmation_wait(late), Some(Duration::ZERO));
+        assert!(!new_binding.accepts_request(new_stop, second.launch_id, 7, key, current,
+            || panic!("timed-out duplicate must not resolve the row")));
+        assert!(!new_stop.send_once(late, || panic!("timed-out duplicate must not send")));
+        assert_eq!(issued, 1);
+        assert_eq!(launches.exited, None);
+        launches.finished(key, second.launch_id, true);
+        assert_eq!(launches.exited, Some(second.launch_id));
+    }
+
+    #[test]
+    fn w53_lepton_stop_unconfirmed_close_and_failed_request_do_not_leave_receipts() {
+        let (first, row) = sample();
+        let key = row.key;
+        let mut launches = super::super::ShortcutLaunches::default();
+        let at = Instant::now();
+        launches.started(key, first);
+        let binding = replay_binding(first, &row);
+        let mut stop = Stop::Ready;
+        assert!(!binding.accepts_request(stop, first.launch_id, 8, key, launches.entries[&key],
+            || panic!("other owner must not resolve the row")));
+        assert!(!binding.accepts_request(stop, first.launch_id, 7, key, launches.entries[&key], || None));
+        assert_eq!(stop.confirmation_wait(at), None);
+        assert_eq!(launches.exited, None);
+
+        assert!(binding.accepts_request(stop, first.launch_id, 7, key, launches.entries[&key],
+            || Some(row.clone())));
+        let mut attempted = 0;
+        assert!(!stop.send_once(at, || { attempted += 1; false }));
+        assert!(!binding.accepts_request(stop, first.launch_id, 7, key, launches.entries[&key],
+            || panic!("failed request cannot be retried on this instance")));
+        assert!(!stop.send_once(at, || panic!("failed attempt cannot send twice")));
+        assert_eq!(attempted, 1);
+        assert_eq!(launches.exited, None);
+
+        // An unconfirmed waiter completion is not an exit receipt, even when
+        // it removes the exact original instance. There is no Stop undo API.
+        launches.finished(key, first.launch_id, false);
+        assert!(launches.running().is_empty());
+        assert_eq!(launches.exited, None);
+        let second = RunningShortcut { launch_id: first.launch_id + 1, ..first };
+        launches.started(key, second);
+        let fresh = replay_binding(second, &row);
+        let current = launches.entries[&key];
+        assert!(fresh.accepts_request(Stop::Ready, second.launch_id, 7, key, current, || Some(row.clone())));
+        assert!(!fresh.accepts_request(Stop::Ready, first.launch_id, 7, key, current,
+            || panic!("late action after unconfirmed close must stay retired")));
     }
 }

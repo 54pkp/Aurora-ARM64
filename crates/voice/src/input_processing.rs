@@ -445,6 +445,91 @@ mod duplex_tests {
 
 
     #[test]
+    fn m48k_chained_noise_and_agc_resume_at_split_silence_boundary() {
+        let mut warm = || {
+            let mut filters = DuplexFilters::default();
+            let mut input = InputProcessor::default();
+            input.configure(InputProcessingConfig {
+                noise_gate: NoiseGateLevel::Off, auto_gain_control: true,
+            });
+            let mut learned = false;
+            for hop in 0..40 {
+                let mut pcm = sequence::<FRAME>(18_201 + 57 * hop, 0.48);
+                learned = filters.noise(&mut pcm);
+                input.process(&mut pcm, 1.0);
+            }
+            assert!(learned, "synthetic old source must train the real filter");
+            (filters, input)
+        };
+        let fresh = || {
+            let mut input = InputProcessor::default();
+            input.configure(InputProcessingConfig {
+                noise_gate: NoiseGateLevel::Off, auto_gain_control: true,
+            });
+            (DuplexFilters::default(), input)
+        };
+        let step = |chain: &mut (DuplexFilters, InputProcessor), mut pcm: [f32; FRAME]| {
+            let applied = chain.0.noise(&mut pcm);
+            chain.1.process(&mut pcm, 1.5);
+            assert_eq!(pcm.len(), FRAME);
+            assert!(pcm.iter().all(|x| x.is_finite() && x.abs() <= 0.960_001));
+            (applied, pcm.map(f32::to_bits))
+        };
+
+        for leading in [7, 487, FRAME - 7] {
+            for gap in [FRAME - 1, FRAME, FRAME + 1] {
+                let mut chain = warm();
+                let tail = gap - leading;
+                let mut old = sequence::<FRAME>(77_443, 0.38);
+                old[FRAME - tail..].fill(-0.0);
+                let (_, old_output) = step(&mut chain, old);
+                assert!(old_output[FRAME - tail..].iter().all(|&x| x == (-0.0f32).to_bits()));
+                let mut resumed = sequence::<FRAME>(341_005, 0.030);
+                resumed[..leading].fill(-0.0);
+                let got = step(&mut chain, resumed);
+                assert!(got.1[..leading].iter().all(|&x| x == (-0.0f32).to_bits()));
+                let expected = step(&mut fresh(), resumed);
+                if gap < FRAME {
+                    assert_ne!(got, expected, "short pause must retain source history");
+                } else {
+                    assert_eq!(got, expected, "old filter/gain survived dropout {gap}, leading {leading}");
+                }
+            }
+        }
+
+        for quiet_count in [1, 5, 6] {
+            let mut chain = warm();
+            let tiny = sequence::<FRAME>(77_443, 1e-8);
+            for _ in 0..quiet_count {
+                assert!(!step(&mut chain, tiny).0);
+            }
+            let current = sequence::<FRAME>(941_005, 0.030);
+            let got = step(&mut chain, current);
+            let expected = step(&mut fresh(), current);
+            if quiet_count < 6 {
+                assert!(got.0, "ordinary quiet pause retired the old model");
+                assert_ne!(got, expected);
+            } else {
+                assert_eq!(got, expected, "old filter/gain survived a sustained quiet run");
+            }
+        }
+
+        for damaged in [false, true] {
+            let mut chain = warm();
+            let mut gap = [-0.0; FRAME];
+            if damaged {
+                gap[3] = f32::NAN;
+                gap[FRAME - 1] = f32::INFINITY;
+            }
+            let (applied, bits) = step(&mut chain, gap);
+            assert!(!applied);
+            assert!(bits.into_iter().all(|x| f32::from_bits(x) == 0.0));
+            let current = sequence::<FRAME>(441_005, 0.030);
+            assert_eq!(step(&mut chain, current), step(&mut fresh(), current));
+        }
+    }
+
+    #[test]
     fn w53_m43h_sub_analysis_silence_retires_noise_floor_before_gate() {
         let train = || {
             let mut filters = DuplexFilters::default();

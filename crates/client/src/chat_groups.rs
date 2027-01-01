@@ -29,6 +29,7 @@ struct GroupSubscriptions {
     history_view_order: u64,
     // Authenticated membership identity is distinct from a reused room ID.
     members: BTreeMap<GroupChatId, MemberEpoch>,
+    member_views: BTreeMap<GroupChatId, MemberListView>,
     revision: u64,
     // Supersede invitation reads only for the affected group or a disconnect.
     invite_generation: u64,
@@ -49,6 +50,21 @@ struct VoiceRoomRoster {
     lease: u64,
     version: u64,
     members: Vec<u32>,
+}
+
+// The wire view_id stays stable per group, so a refresh replaces the server's
+// view instead of growing subscriptions. Its echoed client change identifies
+// the particular request, even after reopening the same group or connection.
+struct MemberListView {
+    order: u64,
+    client_change: Option<i32>,
+    server_change: Option<i32>,
+}
+
+fn next_member_view_change() -> Option<i32> {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static NEXT: AtomicI32 = AtomicI32::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1)).ok()
 }
 
 fn next_voice_roster_version() -> u64 {
@@ -430,11 +446,6 @@ impl ActiveGroups {
             && (invitees.is_empty() || s.group_friends.as_ref().is_some_and(|f| invitees.iter().all(|id| f.contains(id))))
             && control.mark_write()
     }
-    fn invalidate_invites(&self, group: GroupChatId) {
-        let mut s = self.state.lock().unwrap();
-        s.revision += 1;
-        s.record_invite_change(group);
-    }
     // Enqueue while holding the same lock that retires membership. Otherwise
     // a check followed by a later sink call can resurrect a removed group.
     fn publish_invite(&self, group: GroupChatId, since: u64, publish: impl FnOnce()) -> bool {
@@ -502,6 +513,9 @@ impl ActiveGroups {
         let mut s = self.state.lock().unwrap();
         if s.retired || s.revision != revision { return false; }
         for (mut group, deny_post) in updates {
+            if s.member_views.get(&group.id).is_some_and(|v| order <= v.order) {
+                continue;
+            }
             if let Some(h) = s.history.get_mut(&group.id) {
                 if order <= h.detail_order { continue; }
                 h.detail_order = order;
@@ -519,12 +533,113 @@ impl ActiveGroups {
                 h.replace(&group.rooms);
                 if changed { s.record_invite_change(group.id); }
             }
+            if !group.virtualized_members && let Some(view) = s.member_views.get_mut(&group.id) {
+                *view = MemberListView { order, client_change: None, server_change: None };
+            }
             // Details may present the current roster only when the existing
             // accepted registry corroborates each exact row in this revision.
             stamp_voice_roster(&mut group.rooms, s.voice_rooms.get(&group.id));
             sink(Event::ChatGroupUpdated(group));
         }
         true
+    }
+
+    fn request_member_view(&self, revision: u64, order: u64, group: GroupChatId,
+        send: impl FnOnce(&CChatRoomUpdateMemberListViewNotification) -> bool) -> bool {
+        let mut s = self.state.lock().unwrap();
+        if s.retired || s.revision != revision || group == 0 || !s.interested.contains(&group)
+            || s.member_views.get(&group).is_some_and(|v| order <= v.order)
+            || s.history.get(&group).is_some_and(|h| order < h.detail_order)
+        {
+            return false;
+        }
+        let Some(change) = next_member_view_change() else { return false; };
+        let request = CChatRoomUpdateMemberListViewNotification {
+            chat_group_id: Some(group),
+            view_id: Some(group),
+            start: Some(0),
+            end: Some(100),
+            client_changenumber: Some(change),
+            ..Default::default()
+        };
+        if !send(&request) { return false; }
+        s.member_views.insert(group, MemberListView {
+            order, client_change: Some(change), server_change: None,
+        });
+        true
+    }
+
+    fn publish_member_view(&self, notification: CChatRoomClientMemberListViewUpdatedNotification,
+        sink: &Sink) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let gid = notification.chat_group_id();
+        if s.retired || gid == 0 || notification.view_id != Some(gid) { return false; }
+        let Some(observed) = notification.view.as_ref() else { return false; };
+        let Some(view) = s.member_views.get_mut(&gid) else { return false; };
+        let (Some(client), Some(server)) = (observed.client_changenumber, observed.server_changenumber) else {
+            return false;
+        };
+        if view.client_change != Some(client) || server < 0
+            || view.server_change.is_some_and(|old| server <= old)
+        {
+            return false;
+        }
+        view.server_change = Some(server);
+        let mut personas = notification.subscribed_personas.iter().map(persona_from_proto).collect::<Vec<_>>();
+        let mut members = Vec::new();
+        for row in &notification.members {
+            let acct = row.accountid();
+            if let Some(p) = &row.persona {
+                personas.push(persona_from_proto(p));
+            }
+            // In MemberListViewEntry, rank is a sorted list index, not a group rank.
+            members.push(ChatGroupMember {
+                steam_id: account_to_steam_id(acct),
+                account_id: acct,
+                rank: 20,
+                state: 2,
+                time_kick_expire: 0,
+                role_ids: Vec::new(),
+            });
+        }
+        // Serialize these readbacks with leave/disconnect/replacement so a
+        // validated old worker cannot enqueue after its group was removed.
+        if !personas.is_empty() {
+            sink(Event::Personas(personas));
+        }
+        if !members.is_empty() {
+            let total = notification.member_summary.as_ref()
+                .map(|sum| (i64::from(sum.ingame()) + i64::from(sum.online()) + i64::from(sum.offline()))
+                    .clamp(0, i64::from(u32::MAX)) as u32);
+            sink(Event::GroupMembersUpdated { group_id: gid, members, total, virtualized: true });
+        }
+        true
+    }
+
+    fn publish_member_summary(&self, group: ChatGroup, sink: &Sink) -> bool {
+        let s = self.state.lock().unwrap();
+        // A summary push has no local request generation. It can update an
+        // exact confirmed membership, but cannot recreate a departed group
+        // or install a new membership before the authoritative GetMy roster.
+        if s.retired || group.id == 0 || group.time_joined == 0
+            || s.members.get(&group.id).is_none_or(|m| m.joined != group.time_joined)
+        {
+            return false;
+        }
+        sink(Event::ChatGroupUpdated(group));
+        true
+    }
+
+    fn begin_group_leave(&self, group: GroupChatId) {
+        // One fence retires member views and the existing invite/text reads
+        // before the asynchronous local leave starts.
+        let mut s = self.state.lock().unwrap();
+        s.revision += 1;
+        s.record_invite_change(group);
+        let revision = s.revision;
+        s.history_barrier.insert(group, revision);
+        s.history.remove(&group);
+        s.member_views.remove(&group);
     }
 
     /// Opening or previewing any group is not proof of membership.
@@ -623,6 +738,7 @@ impl ActiveGroups {
         state.history.clear();
         state.history_barrier.clear();
         state.members.clear();
+        state.member_views.clear();
         state.invite_barriers.clear();
         state.voice_rooms.clear();
         state.group_friends = None;
@@ -732,6 +848,7 @@ impl ActiveGroups {
                 state.history.remove(&group);
                 state.voice_rooms.remove(&group);
                 state.members.remove(&group);
+                state.member_views.remove(&group);
             }
         } else {
             state.invite_generation += 1;
@@ -740,6 +857,7 @@ impl ActiveGroups {
             state.history.clear();
             state.voice_rooms.clear();
             state.members.clear();
+            state.member_views.clear();
         }
         state.changed(&self.changed);
     }
@@ -837,6 +955,9 @@ fn install_roster_checked(active: &ActiveGroups, revision: u64, groups: &[ChatGr
         guard.voice_rooms.insert(group.id, voice_room_leases(&group.rooms, previous, revision));
         guard.members.insert(group.id, key);
     }
+    let mut member_views = std::mem::take(&mut guard.member_views);
+    member_views.retain(|gid, _| guard.members.get(gid).is_some_and(|now| members.get(gid) == Some(now)));
+    guard.member_views = member_views;
     for (&gid, old) in &members {
         if old.joined != 0 && (guard.members.get(&gid) != Some(old) || histories.contains_key(&gid)) {
             guard.record_invite_change(gid);
@@ -860,6 +981,7 @@ fn forget_active(active: &ActiveGroups, id: GroupChatId, invalidate_invites: boo
     guard.history.remove(&id);
     guard.voice_rooms.remove(&id);
     guard.members.remove(&id);
+    guard.member_views.remove(&id);
     guard.changed(&active.changed);
 }
 
@@ -1312,20 +1434,12 @@ async fn activate_groups(
             if !group_transport_current(&conn, me) || !active.publish_details(revision, detail_order, me, updates, &sink) {
                 return;
             }
-            for gid in resp.virtualize_members_chat_group_ids.iter().filter(|gid| subscribed.contains(*gid)) {
-                // Request the first 100 members of virtualized groups (ranked/online first).
-                // Steam expects `client_changenumber >= 1` for an initial view update.
-                let _ = conn.notify_service(
-                    "ChatRoom.UpdateMemberListView#1",
-                    &CChatRoomUpdateMemberListViewNotification {
-                        chat_group_id: Some(*gid),
-                        view_id: Some(*gid),
-                        start: Some(0),
-                        end: Some(100),
-                        client_changenumber: Some(1),
-                        ..Default::default()
-                    },
-                );
+            for gid in virtualized.into_iter().filter(|gid| subscribed.contains(gid)
+                && (requested.is_empty() || requested.contains(gid)))
+            {
+                active.request_member_view(revision, detail_order, gid, |request|
+                    group_transport_current(&conn, me)
+                        && conn.notify_service("ChatRoom.UpdateMemberListView#1", request).is_ok());
             }
             request_personas(&conn, me, need_personas);
         }
@@ -2208,8 +2322,7 @@ pub fn invite_friend(conn: Connection, group_id: GroupChatId, chat_id: Option<Ch
 pub fn leave_group(conn: Connection, active: ActiveGroups, group_id: GroupChatId, sink: Sink) {
     // A leave in progress is not an invitation to read more pages. A later
     // authoritative roster can regrant after a rejected leave, on a new floor.
-    active.invalidate_invites(group_id);
-    active.retire_text_history(group_id);
+    active.begin_group_leave(group_id);
     tokio::spawn(async move {
         let req = CChatRoomLeaveChatRoomGroupRequest { chat_group_id: Some(group_id) };
         match conn.call::<_, CChatRoomLeaveChatRoomGroupResponse>("ChatRoom.LeaveChatRoomGroup#1", &req).await {
@@ -2582,8 +2695,12 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
             active.retire_text_history(gid);
             let g = group_from_summary(summary, n.user_chat_group_state.as_ref());
             let ids = g.top_members.clone();
-            sink(Event::ChatGroupUpdated(g));
-            request_personas(conn, me, ids);
+            if g.id == gid && group_transport_current(conn, me)
+                && p.header.steamid.is_none_or(|id| id == 0 || id == me)
+                && active.publish_member_summary(g, sink)
+            {
+                request_personas(conn, me, ids);
+            }
             // Activate the newly joined group for live messages.
             load_my_groups(conn.clone(), me, active.clone(), sink.clone());
         } else {
@@ -2593,34 +2710,10 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
         active.apply_disconnect(p, group_transport_current(conn, me).then_some(me));
         load_my_groups(conn.clone(), me, active.clone(), sink.clone());
     } else if name.starts_with("ChatRoomClient.NotifyMemberListViewUpdated") {
-        let n: CChatRoomClientMemberListViewUpdatedNotification = p.body()?;
-        let gid = n.chat_group_id();
-        let mut personas = Vec::new();
-        let mut members = Vec::new();
-        for p in &n.subscribed_personas {
-            personas.push(persona_from_proto(p));
-        }
-        for entry in &n.members {
-            let acct = entry.accountid();
-            if let Some(p) = &entry.persona {
-                personas.push(persona_from_proto(p));
-            }
-            // In `MemberListViewEntry`, `rank` is the sorted list index (0..N), not EChatRoomGroupRank.
-            members.push(ChatGroupMember {
-                steam_id: account_to_steam_id(acct),
-                account_id: acct,
-                rank: 20,
-                state: 2,
-                time_kick_expire: 0,
-                role_ids: Vec::new(),
-            });
-        }
-        if !personas.is_empty() {
-            sink(Event::Personas(personas));
-        }
-        if !members.is_empty() {
-            let total = n.member_summary.as_ref().map(|sum| (sum.ingame() + sum.online() + sum.offline()).max(0) as u32);
-            sink(Event::GroupMembersUpdated { group_id: gid, members, total, virtualized: true });
+        if group_transport_current(conn, me)
+            && p.header.steamid.is_none_or(|id| id == 0 || id == me)
+        {
+            active.publish_member_view(p.body()?, sink);
         }
     }
     Ok(())
@@ -3222,5 +3315,229 @@ mod tests {
             avatar_url(&[], "https://tracker.evil.example/pixel.png", 440),
             Some(model::art::header(440))
         );
+    }
+}
+
+
+#[cfg(test)]
+mod m48h_member_view_tests {
+    use super::*;
+    use proto::Message;
+
+    fn group(id: GroupChatId, joined: u32) -> ChatGroup {
+        ChatGroup { id, time_joined: joined, ..Default::default() }
+    }
+
+    fn view(active: &ActiveGroups, revision: u64, order: u64, group: GroupChatId) -> i32 {
+        let mut change = None;
+        assert!(active.request_member_view(revision, order, group, |request| {
+            assert_eq!((request.chat_group_id, request.view_id), (Some(group), Some(group)));
+            assert_eq!((request.start, request.end), (Some(0), Some(100)));
+            change = request.client_changenumber;
+            true
+        }));
+        change.unwrap()
+    }
+
+    fn sink() -> (Sink, Arc<Mutex<Vec<(GroupChatId, Vec<u32>)>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let out = seen.clone();
+        (Arc::new(move |event| {
+            if let Event::GroupMembersUpdated { group_id, members, virtualized: true, .. } = event {
+                out.lock().unwrap().push((group_id, members.iter().map(|m| m.account_id).collect()));
+            }
+        }), seen)
+    }
+
+    fn inbound(active: &ActiveGroups, group: GroupChatId, view: GroupChatId,
+        request: i32, server: i32, account: u32, sink: &Sink) -> bool {
+        use c_chat_room_client_member_list_view_updated_notification::MemberListViewEntry;
+        let n = CChatRoomClientMemberListViewUpdatedNotification {
+            chat_group_id: Some(group),
+            view_id: Some(view),
+            view: Some(CChatRoomMemberListView {
+                client_changenumber: Some(request),
+                server_changenumber: Some(server),
+                ..Default::default()
+            }),
+            members: vec![MemberListViewEntry { accountid: Some(account), ..Default::default() }],
+            ..Default::default()
+        };
+        let bytes = n.encode_to_vec();
+        active.publish_member_view(CChatRoomClientMemberListViewUpdatedNotification::decode(bytes.as_slice()).unwrap(), sink)
+    }
+
+    #[test]
+    fn m48h_rejoined_group_accepts_only_its_new_view_and_preleave_refresh_cannot_install() {
+        let active = ActiveGroups::default();
+        let (sink, seen) = sink();
+        let rev = active.snapshot_revision();
+        assert!(replace_active(&active, rev, &[group(7, 1), group(8, 1)]));
+        let old = view(&active, rev, 1, 7);
+        let other = view(&active, rev, 2, 8);
+        assert!(inbound(&active, 7, 7, old, 8, 11, &sink));
+
+        active.begin_group_leave(7);
+        assert!(!install_roster_checked(&active, rev, &[group(7, 1)], &BTreeSet::from([7]), &BTreeSet::new()));
+        assert!(!inbound(&active, 7, 7, old, 9, 12, &sink));
+        assert!(inbound(&active, 8, 8, other, 4, 21, &sink));
+        remove_active(&active, 7);
+        assert!(!inbound(&active, 7, 7, old, 10, 13, &sink));
+
+        let rejoin = active.snapshot_revision();
+        assert!(replace_active(&active, rejoin, &[group(7, 2), group(8, 1)]));
+        let current = view(&active, rejoin, 3, 7);
+        assert_ne!(old, current);
+        assert!(inbound(&active, 7, 7, current, 1, 31, &sink));
+        assert!(!inbound(&active, 7, 7, old, 100, 14, &sink));
+        assert!(inbound(&active, 8, 8, other, 5, 22, &sink));
+        assert_eq!(*seen.lock().unwrap(), vec![(7, vec![11]), (8, vec![21]), (7, vec![31]), (8, vec![22])]);
+    }
+
+    #[test]
+    fn m48h_failed_request_retains_current_view_but_new_view_rejects_replay_and_wrong_view() {
+        let active = ActiveGroups::default();
+        let (sink, seen) = sink();
+        let rev = active.snapshot_revision();
+        assert!(replace_active(&active, rev, &[group(7, 1)]));
+        let old = view(&active, rev, 1, 7);
+        assert!(inbound(&active, 7, 7, old, 3, 10, &sink));
+        assert!(!active.request_member_view(rev, 2, 7, |_| false));
+        assert!(inbound(&active, 7, 7, old, 4, 11, &sink));
+
+        let current = view(&active, rev, 3, 7);
+        assert!(!active.request_member_view(rev, 2, 7, |_| panic!("old activation issued a new view")));
+        assert!(!inbound(&active, 7, 99, current, 10, 90, &sink));
+        assert!(!inbound(&active, 7, 7, old, 10, 91, &sink));
+        assert!(inbound(&active, 7, 7, current, 2, 20, &sink));
+        assert!(!inbound(&active, 7, 7, current, 1, 92, &sink));
+        assert!(!inbound(&active, 7, 7, current, 2, 93, &sink));
+        assert!(inbound(&active, 7, 7, current, 3, 21, &sink));
+        assert_eq!(*seen.lock().unwrap(), vec![(7, vec![10]), (7, vec![11]), (7, vec![20]), (7, vec![21])]);
+    }
+
+    #[test]
+    fn m48h_scoped_disconnect_and_new_authentication_do_not_share_a_view() {
+        let active = ActiveGroups::default();
+        let (sink, seen) = sink();
+        let rev = active.snapshot_revision();
+        assert!(replace_active(&active, rev, &[group(7, 1), group(8, 1)]));
+        let old = view(&active, rev, 1, 7);
+        let other = view(&active, rev, 2, 8);
+        active.disconnect_rooms(&[7]);
+        assert!(!inbound(&active, 7, 7, old, 1, 11, &sink));
+        assert!(inbound(&active, 8, 8, other, 1, 21, &sink));
+        assert!(!active.request_member_view(rev, 3, 7, |_| panic!("disconnected view sent")));
+
+        let rev = active.snapshot_revision();
+        assert!(replace_active(&active, rev, &[group(7, 1), group(8, 1)]));
+        let reconnected = view(&active, rev, 3, 7);
+        assert!(inbound(&active, 7, 7, reconnected, 1, 31, &sink));
+        active.retire();
+
+        let next = ActiveGroups::default();
+        let rev = next.snapshot_revision();
+        assert!(replace_active(&next, rev, &[group(7, 1)]));
+        let current = view(&next, rev, 4, 7);
+        assert!(inbound(&next, 7, 7, current, 1, 41, &sink));
+        assert!(!inbound(&active, 7, 7, reconnected, 2, 91, &sink));
+        assert!(!inbound(&next, 7, 7, reconnected, 2, 92, &sink));
+        assert_eq!(*seen.lock().unwrap(), vec![(8, vec![21]), (7, vec![31]), (7, vec![41])]);
+    }
+
+    #[test]
+    fn m48h_nonvirtualized_refresh_keeps_current_detail_without_old_virtualized_push() {
+        let active = ActiveGroups::default();
+        let (sink, seen) = sink();
+        let rev = active.snapshot_revision();
+        assert!(replace_active(&active, rev, &[group(7, 1)]));
+        let old = view(&active, rev, 1, 7);
+        assert!(inbound(&active, 7, 7, old, 1, 10, &sink));
+        let detail = ChatGroup { full_loaded: true, virtualized_members: false, ..group(7, 1) };
+        assert!(active.publish_details(rev, 2, 1, vec![(detail, false)], &sink));
+        assert!(!active.request_member_view(rev, 1, 7, |_| panic!("superseded view sent")));
+        assert!(!inbound(&active, 7, 7, old, 2, 91, &sink));
+        let current = view(&active, rev, 3, 7);
+        assert!(inbound(&active, 7, 7, current, 1, 20, &sink));
+        assert_eq!(*seen.lock().unwrap(), vec![(7, vec![10]), (7, vec![20])]);
+    }
+    #[test]
+    fn m48h_unversioned_summary_cannot_restore_a_departed_membership() {
+        let active = ActiveGroups::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let output = seen.clone();
+        let sink: Sink = Arc::new(move |event| {
+            if let Event::ChatGroupUpdated(group) = event {
+                output.lock().unwrap().push((group.id, group.time_joined));
+            }
+        });
+        assert!(replace_active(&active, active.snapshot_revision(), &[group(7, 1), group(8, 1)]));
+        assert!(active.publish_member_summary(group(7, 1), &sink));
+        remove_active(&active, 7);
+        assert!(!active.publish_member_summary(group(7, 1), &sink));
+        assert!(active.publish_member_summary(group(8, 1), &sink));
+        assert!(replace_active(&active, active.snapshot_revision(), &[group(7, 2), group(8, 1)]));
+        assert!(!active.publish_member_summary(group(7, 1), &sink));
+        assert!(!active.publish_member_summary(group(7, 0), &sink));
+        assert!(active.publish_member_summary(group(7, 2), &sink));
+        active.retire();
+        assert!(!active.publish_member_summary(group(7, 2), &sink));
+        assert_eq!(*seen.lock().unwrap(), vec![(7, 1), (8, 1), (7, 2)]);
+    }
+
+
+    #[test]
+    fn m48k_late_same_id_rows_and_empty_snapshot_are_retired_at_reconnect() {
+        let active = ActiveGroups::default();
+        let (sink, seen) = sink();
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let recorded = snapshots.clone();
+        let roster_sink: Sink = Arc::new(move |event| {
+            if let Event::ChatGroups(rows) = event {
+                recorded.lock().unwrap().push(rows.iter().map(|g| (g.id, g.time_joined)).collect::<Vec<_>>());
+            }
+        });
+        let initial = active.snapshot_revision();
+        assert!(replace_active(&active, initial, &[group(7, 100), group(8, 900)]));
+        assert!(active.publish_voice_snapshot(initial, vec![group(7, 100), group(8, 900)], &roster_sink));
+        let old = view(&active, initial, 1, 7);
+        let other = view(&active, initial, 2, 8);
+        assert!(inbound(&active, 7, 7, old, 1, 11, &sink));
+
+        let same = active.snapshot_revision();
+        assert!(replace_active(&active, same, &[group(7, 100), group(8, 900)]));
+        assert!(inbound(&active, 7, 7, old, 2, 12, &sink));
+        let new = active.snapshot_revision();
+        assert!(replace_active(&active, new, &[group(7, 200), group(8, 900)]));
+        assert!(active.publish_voice_snapshot(new, vec![group(7, 200), group(8, 900)], &roster_sink));
+        // No leave/removal event precedes the changed authoritative row.
+        assert!(!inbound(&active, 7, 7, old, 99, 91, &sink));
+        assert!(!active.publish_member_summary(group(7, 100), &sink));
+        assert!(!replace_active(&active, same, &[]));
+        assert!(!active.publish_voice_snapshot(same, vec![], &roster_sink));
+        assert!(!active.publish_voice_snapshot(same, vec![group(7, 100)], &roster_sink));
+        assert!(inbound(&active, 8, 8, other, 1, 81, &sink));
+        let changed = view(&active, new, 3, 7);
+        assert!(inbound(&active, 7, 7, changed, 1, 21, &sink));
+
+        // A confirmed empty list retires both old view tokens.
+        let empty = active.snapshot_revision();
+        assert!(replace_active(&active, empty, &[]));
+        assert!(active.publish_voice_snapshot(empty, vec![], &roster_sink));
+        assert!(!inbound(&active, 7, 7, changed, 2, 92, &sink));
+        assert!(!inbound(&active, 8, 8, other, 2, 93, &sink));
+        active.retire();
+
+        let reconnected = ActiveGroups::default();
+        let fresh = reconnected.snapshot_revision();
+        assert!(replace_active(&reconnected, fresh, &[group(7, 200)]));
+        let current = view(&reconnected, fresh, 4, 7);
+        assert!(!replace_active(&active, empty, &[]));
+        assert!(!active.publish_voice_snapshot(empty, vec![], &roster_sink));
+        assert!(reconnected.publish_voice_snapshot(fresh, vec![group(7, 200)], &roster_sink));
+        assert!(!inbound(&reconnected, 7, 7, changed, 100, 94, &sink));
+        assert!(inbound(&reconnected, 7, 7, current, 1, 31, &sink));
+        assert_eq!(*snapshots.lock().unwrap(), vec![vec![(7, 100), (8, 900)], vec![(7, 200), (8, 900)], vec![], vec![(7, 200)]]);
+        assert_eq!(*seen.lock().unwrap(), vec![(7, vec![11]), (7, vec![12]), (8, vec![81]), (7, vec![21]), (7, vec![31])]);
     }
 }

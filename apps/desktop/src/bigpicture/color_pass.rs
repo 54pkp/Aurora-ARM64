@@ -1469,16 +1469,16 @@ pub(super) mod native_drawer {
             current_native_peer: bool,
         ) {
             self.paint_observed(ui, plan, before, PaintOutput::capture(), current_native_peer, || {
-                crate::odin_resume::recovery::global_wake_epoch() == before.wake
-                    && !live_compositor_supports_ctm()
-                    && !live_output_hdr_active()
-                    && !live_direct_scanout_active()
+                // Clear process latches do not identify an output or prove its SDR mapping.
+                // The passive broker can retire/rebind in the same wake after placement.
+                let latest = PaintOutput::capture();
+                (crate::odin_resume::recovery::global_wake_epoch() == latest.wake).then_some(latest)
             });
         }
 
         fn paint_observed(
             self, ui: &Ui, plan: &ColorPassPlan, before: PaintOutput, current: PaintOutput,
-            current_native_peer: bool, still_allowed: impl FnOnce() -> bool,
+            current_native_peer: bool, final_sample: impl FnOnce() -> Option<PaintOutput>,
         ) {
             // The canonical ROOT plan itself can start a new broker ticket.
             // A newly pending, revoked or changed observation must not color
@@ -1491,7 +1491,7 @@ pub(super) mod native_drawer {
             let Some(tint) = current.visible_tint(plan, current_native_peer) else {
                 return;
             };
-            if still_allowed() {
+            if final_sample() == Some(current) {
                 self.paint_checked(ui, tint);
             } else {
                 ui.ctx().request_repaint();
@@ -1790,6 +1790,68 @@ pub(super) mod native_drawer {
         }
 
         #[test]
+        fn m48k_native_grade_rechecks_the_output_at_mesh_emission() {
+            let first = PaintOutput {
+                wake: 7, evidence: Some(known_composited_sdr()),
+                output: Some(ColorOutputIdentity { node: 3, activation: 1 }),
+                ctm: false, hdr_latched: false, direct_latched: false, tint: None,
+            };
+            let next = PaintOutput {
+                output: Some(ColorOutputIdentity { node: 3, activation: 2 }), ..first
+            };
+            let mapped = PaintOutput { evidence: Some(ColorOutputObservation {
+                mapping: OutputColorMapping::NativePq, ..known_composited_sdr()
+            }), ..next };
+            let warm = evaluate_color_pipeline_for_scanout(
+                &DisplayColorParams { night_mode_enabled: true, night_mode_strength: 0.75,
+                    ..Default::default() }, false, false, false,
+            );
+            let zero = evaluate_color_pipeline_for_scanout(&DisplayColorParams {
+                night_mode_enabled: true, night_mode_strength: 0.0, ..Default::default()
+            }, false, false, false);
+            let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            for (i, (at_placement, last, plan, graded)) in [
+                (first, Some(first), warm, true),
+                (first, Some(next), warm, false), // identical flags; same connector reactivated
+                (next, Some(mapped), warm, false), // HDR mapping before protection latch changed
+                (next, Some(PaintOutput { evidence: None, ..next }), warm, false),
+                (next, None, warm, false), // wake changed during the last sample
+                (mapped, Some(next), warm, false), // don't upgrade an earlier protected placement
+                (next, Some(next), zero, false),
+                (next, Some(next), warm, true), // fresh SDR/strength, exactly one tint
+            ].into_iter().enumerate() {
+                let side = if i % 2 == 0 { Side::Guide } else { Side::Qam };
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(band()),
+                    ..Default::default() }, |ui| {
+                    let starts = [0, 1].map(|_| PaintStart::begin(ui, side).unwrap());
+                    let shell = SpPalette::GREYNEUTRAL_2;
+                    match side {
+                        Side::Guide => { ui.painter().rect_filled(strip(0., 480.), 0, shell); }
+                        Side::Qam => {
+                            ui.painter().rect_filled(strip(1260., 1328.), 0, shell);
+                            ui.painter().rect_filled(strip(1328., 1920.), 0, shell);
+                        }
+                    }
+                    for start in starts {
+                        start.finish(ui, band()).unwrap().paint_observed(ui, &plan,
+                            at_placement.with_plan(&plan), at_placement, true, || last);
+                    }
+                });
+                textures.with_frame(&mut out, |_, out| {
+                    let meshes = out.shapes.iter().filter_map(|s| match &s.shape {
+                        egui::Shape::Mesh(m) => Some(m), _ => None,
+                    }).collect::<Vec<_>>();
+                    assert_eq!(meshes.len(), usize::from(graded), "frame {i}");
+                    if graded {
+                        let tint = at_placement.with_plan(&plan).tint.unwrap();
+                        assert!(meshes[0].vertices.iter().all(|v| v.color == tint));
+                    }
+                });
+            }
+        }
+
+        #[test]
         fn m45e_alternating_drawers_reject_stale_hdr_exit_and_grade_once_on_fresh_sdr() {
             let mut engine = DisplayColorEngine::default();
             engine.settings.apply_preset(ColorPreset::Srgb);
@@ -1855,7 +1917,7 @@ pub(super) mod native_drawer {
                         ui.painter().rect_filled(patch, 0, swatch);
                         for start in [start, repeat] {
                             start.finish(ui, band()).unwrap().paint_observed(
-                                ui, &grade, before, current, true, || final_ok,
+                                ui, &grade, before, current, true, || final_ok.then_some(current),
                             );
                         }
                     },

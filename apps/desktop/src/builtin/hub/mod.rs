@@ -694,6 +694,8 @@ fn hub_banner_columns(banner: Rect, overlay: bool, store_width: Option<f32>) -> 
 }
 
 struct MediaSelection {
+    visit: ReaderVisit,
+    reset_scroll: bool,
     ticket: ReaderTicket,
     entry: hub::PublicMediaEntry,
     anchor: Option<egui::Id>,
@@ -903,17 +905,27 @@ impl HubView {
         self.reader_slots.get(&media_slot(kind)?).map(|(ticket, _, _)| ticket.clone())
     }
 
-    fn media_selection_current(&self, io: &Io) -> bool {
-        let Some(selected) = &self.native_media else { return false };
-        let Some(visit) = io.reader_visit else { return false };
+    fn reconcile_native_media(
+        &mut self, visit: Option<ReaderVisit>, owner: Option<(SteamId, u64)>,
+        language: &str, cache: &hub::Cache,
+    ) {
+        let Some(selected) = &self.native_media else { return };
         let ticket = &selected.ticket;
         let item = &selected.entry;
-        if native_reader_owner(io.state) != Some((ticket.owner, ticket.login_generation))
-            || io.lang() != ticket.language || !media_entry_matches(visit.app, item.kind, item)
-            || !self.observed_media(visit, ticket).is_some_and(|page| page.items.contains(item))
-        { return false; }
-        matches!(io.state.hub.reader(ticket), Some(Ok(ReaderPage::PublicMedia(page)))
-            if page.kind == item.kind && page.items.contains(item))
+        let live = visit.filter(|visit| *visit == selected.visit).is_some_and(|visit| {
+            owner == Some((ticket.owner, ticket.login_generation))
+                && language == ticket.language && media_entry_matches(visit.app, item.kind, item)
+                && self.observed_media(visit, ticket).is_some_and(|observed| {
+                    observed.items.contains(item)
+                        && matches!(cache.reader(ticket), Some(Ok(ReaderPage::PublicMedia(page)))
+                            if page.kind == observed.kind && page.page == observed.page && page.items.contains(item))
+                })
+        });
+        if !live {
+            // A lost receipt is not the Back action: do not arm the old
+            // detail's return target or restore its focus on an empty list.
+            self.native_media = None;
+        }
     }
 
     pub(crate) fn retire_reader_commands(&mut self, commands: &[Command]) {
@@ -948,7 +960,7 @@ impl HubView {
                         visit, ReaderListTarget::All(Some((entry.kind, entry.id))),
                     );
                     self.native_media = Some(MediaSelection {
-                        ticket, entry, anchor: choice.hit.anchor, return_scroll,
+                        visit, reset_scroll: true, ticket, entry, anchor: choice.hit.anchor, return_scroll,
                     });
                     out.focus = Some(None);
                     // Leave independent page receipts intact for back; host
@@ -1306,7 +1318,18 @@ impl HubView {
 
     fn reader_scroll_area(&mut self, ui: &Ui, view: &View, visit: Option<ReaderVisit>) -> egui::ScrollArea {
         let salt=self.reader_scroll_salt(view,visit.is_some());
-        if self.native_media.is_none()
+        if let Some(selected) = self.native_media.as_mut()
+            && selected.reset_scroll && visit == Some(selected.visit)
+            && *view == (View::Hub { app: selected.visit.app, tab: HubTab::All })
+            && ui.is_visible() && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        {
+            // The same item may be selected again after Back or a lost
+            // receipt. Never carry the former detail's offset or inertia
+            // into a fresh opening; the list keeps its own scroll state.
+            let id = ui.make_persistent_id(egui::IdSalt::new(&salt));
+            egui::scroll_area::State::default().store(ui.ctx(), id);
+            selected.reset_scroll = false;
+        } else if self.native_media.is_none()
             && ui.is_visible() && !ui.ctx().will_discard()
             && let (Some(visit), View::Item(id), Some(entry)) = (visit, view, self.native_guide.as_ref())
             && entry.app_id == visit.app && entry.id == *id
@@ -1334,8 +1357,8 @@ impl HubView {
             self.native_media = None;
             self.scroll_to = None;
         }
-        if self.native_media.is_some() && !self.media_selection_current(io) {
-            self.native_media = None;
+        if self.native_media.is_some() {
+            self.reconcile_native_media(io.reader_visit, native_reader_owner(io.state), &io.lang(), &io.state.hub);
         }
         let Some(view) = self.stack.last().cloned() else {
             w::empty(ui, t, icons::USERS, t!("Community"), t!("Open a game's community hub from its library page."));
@@ -1952,6 +1975,137 @@ mod tests {
         assert!(h.observed_media(visit, &art).is_some());
         assert!(h.observed_media(visit, &shot).is_none());
         assert!(!h.apply_reader_choice(visit, ReaderChoice { visit, hit, action: ReaderAction::MediaRetry { ticket: shot } }, |_| false).retire_requests);
+    }
+
+    #[test]
+    fn m48k_native_media_reopen_starts_at_top_without_resetting_the_list() {
+        use egui::{Context, RawInput, Rect, pos2, vec2};
+        let visit = ReaderVisit { app: 42, generation: 10, token: 3 };
+        let (ticket, entry) = media_fixture(visit, FileKind::Screenshots, 1, 71);
+        let view = View::Hub { app: visit.app, tab: HubTab::All };
+        let mut hub = HubView::default();
+        hub.open(view.clone(), true);
+        hub.language = "english";
+        hub.reader_slots.insert(5, (ticket.clone(), std::time::Instant::now(), ReaderLoad::Observed));
+        hub.media_receipts.insert(entry.kind, (ticket.clone(), hub::PublicMediaPage {
+            kind: entry.kind, page: 1, total: 1, items: vec![entry.clone()], incomplete: false,
+        }));
+        let anchor = egui::Id::unique("m48k-selected-community-post");
+        let open = |hub: &mut HubView| {
+            let choice = ReaderChoice { visit, hit: ReaderHit {
+                source: ReaderSource::Confirm, anchor: Some(anchor),
+            }, action: ReaderAction::MediaOpen { ticket: ticket.clone(), entry: entry.clone() }};
+            assert!(hub.apply_reader_choice(visit, choice, |_| true).retire_requests);
+        };
+        let ctx = Context::default();
+        let frame = |hub: &mut HubView, scroll: Option<f32>| {
+            let mut y = 0.0;
+            let mut output = ctx.run_ui(RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(560.0, 240.0))),
+                ..Default::default()
+            }, |ui| {
+                let mut area = hub.reader_scroll_area(ui, &view, Some(visit));
+                if let Some(scroll) = scroll { area = area.vertical_scroll_offset(scroll); }
+                let painted = area.show(ui, |ui| {
+                    ui.label(if hub.native_media.is_some() { "Media Back" } else { "Community list" });
+                    ui.allocate_space(vec2(480.0, 960.0));
+                });
+                y = painted.state.clamped_offset().y;
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            y
+        };
+        assert_eq!(frame(&mut hub, Some(205.0)), 205.0);
+        let list_scope = hub.reader_body_identity();
+        open(&mut hub);
+        let detail_scope = hub.reader_body_identity();
+        assert_ne!(detail_scope, list_scope);
+        assert_eq!(frame(&mut hub, None), 0.0);
+        assert_eq!(frame(&mut hub, Some(176.0)), 176.0);
+        assert_eq!(frame(&mut hub, None), 176.0, "a live detail keeps its scroll");
+        assert_eq!(hub.reader_back(), Some(Some(anchor)));
+        assert_eq!(hub.reader_body_identity(), list_scope);
+        assert_eq!(frame(&mut hub, None), 205.0, "Back leaves the list offset untouched");
+        open(&mut hub);
+        assert_eq!(hub.reader_body_identity(), detail_scope, "the real same-post ID is reused");
+        assert_eq!(frame(&mut hub, None), 0.0, "a new detail cannot inherit the old offset");
+    }
+
+    #[test]
+    fn m48k_native_media_lost_receipt_retires_detail_and_never_reopens_from_a_fresh_empty_page() {
+        let visit = ReaderVisit { app: 42, generation: 10, token: 3 };
+        let (ticket, entry) = media_fixture(visit, FileKind::Screenshots, 1, 71);
+        let owner = Some((ticket.owner, ticket.login_generation));
+        let route = View::Hub { app: visit.app, tab: HubTab::All };
+        let hit = ReaderHit { source: ReaderSource::Confirm,
+            anchor: Some(egui::Id::unique("m48k-lost-community-post")) };
+        let media = hub::PublicMediaPage {
+            kind: entry.kind, page: 1, total: 1, items: vec![entry.clone()], incomplete: false,
+        };
+        let empty = hub::PublicMediaPage { total: 0, items: Vec::new(), ..media.clone() };
+        assert!(empty.genuine_empty());
+        let open = |h: &mut HubView, ticket: ReaderTicket| {
+            h.apply_reader_choice(visit, ReaderChoice {
+                visit, hit, action: ReaderAction::MediaOpen { ticket, entry: entry.clone() },
+            }, |_| true)
+        };
+        let fixture = || {
+            let mut h = HubView::default();
+            h.open(route.clone(), true);
+            h.language = "english";
+            h.reader_slots.insert(5, (ticket.clone(), std::time::Instant::now(), ReaderLoad::Observed));
+            h.media_receipts.insert(entry.kind, (ticket.clone(), media.clone()));
+            let list_body = h.reader_body_identity().unwrap();
+            h.reader_list_position = Some(ReaderListPosition {
+                visit, owner: ticket.owner, language: ticket.language.clone(), body: list_body, offset: 128.0,
+            });
+            assert!(open(&mut h, ticket.clone()).retire_requests);
+            assert_ne!(h.reader_body_identity(), Some(list_body));
+            assert!(h.native_media.as_ref().unwrap().return_scroll.is_some());
+            let mut cache = hub::Cache::default();
+            cache.apply(&hub::Response::Reader { ticket: ticket.clone(), result: Ok(ReaderPage::PublicMedia(media.clone())) });
+            h.reconcile_native_media(Some(visit), owner, "english", &cache);
+            assert!(h.native_media.is_some(), "the exact live article is not closed");
+            (h, cache, list_body)
+        };
+        for (observed_visit, observed_owner) in [
+            (Some(visit), None), // offline / no admitted reader owner
+            (Some(ReaderVisit { app: 43, ..visit }), owner),
+            (Some(ReaderVisit { token: 4, ..visit }), owner),
+        ] {
+            let (mut h, cache, list_body) = fixture();
+            h.reconcile_native_media(observed_visit, observed_owner, "english", &cache);
+            assert!(h.native_media.is_none());
+            assert_eq!(h.reader_body_identity(), Some(list_body));
+            assert!(!h.reader_list_return_pending());
+            assert_eq!(h.reader_back(), None, "no focus return from a lost detail");
+        }
+
+        let (mut h, mut cache, list_body) = fixture();
+        // A reader receipt is terminal for its exact attempt, even if the
+        // next result for that attempt claims an empty page.
+        cache.apply(&hub::Response::Reader { ticket: ticket.clone(), result: Ok(ReaderPage::PublicMedia(empty.clone())) });
+        h.reconcile_native_media(Some(visit), owner, "english", &cache);
+        assert!(h.native_media.is_some(), "a duplicate terminal response is not deletion");
+        // Evict the receipt using real bounded cache admission, then prove
+        // the newly observed empty list cannot supply the retired selection.
+        for attempt in 200..264 {
+            let ticket = ReaderTicket { attempt, ..ticket.clone() };
+            cache.apply(&hub::Response::Reader { ticket, result: Ok(ReaderPage::PublicMedia(empty.clone())) });
+        }
+        assert!(cache.reader(&ticket).is_none());
+        h.reconcile_native_media(Some(visit), owner, "english", &cache);
+        assert!(h.native_media.is_none());
+        assert_eq!(h.reader_body_identity(), Some(list_body));
+        assert_eq!(h.reader_back(), None);
+        let fresh = ReaderTicket { attempt: 400, ..ticket.clone() };
+        cache.apply(&hub::Response::Reader { ticket: fresh.clone(), result: Ok(ReaderPage::PublicMedia(empty.clone())) });
+        h.reader_slots.insert(5, (fresh.clone(), std::time::Instant::now(), ReaderLoad::Observed));
+        h.media_receipts.insert(entry.kind, (fresh.clone(), empty));
+        assert!(h.observed_media(visit, &fresh).unwrap().genuine_empty());
+        assert!(!open(&mut h, ticket).retire_requests);
+        assert!(!open(&mut h, fresh).retire_requests);
+        assert_eq!(h.reader_body_identity(), Some(list_body));
     }
 
     #[test]

@@ -693,7 +693,7 @@ pub(in crate::bigpicture) struct MixerTerminalNote {
     owner: AudioScope,
     visit: Arc<AtomicBool>,
     global_route_revision: u64,
-    request_id: u64,
+    receipt_ceiling: Option<u64>,
     row: TrackNoteIdentity,
     kind: MixerTerminalKind,
     expires_at: Instant,
@@ -709,6 +709,33 @@ impl MixerTerminalNote {
         kind: MixerTerminalKind,
         now: Instant,
     ) -> Option<Self> {
+        Self::with_receipt_ceiling(owner, visit, global_route_revision, Some(request_id), row, kind, now)
+    }
+
+    // No accepted request ID exists for synchronous RejectedStale. Bound
+    // this display-only note to the last actual observed receipt watermark,
+    // never fabricate a successful admission or inherit a different row.
+    pub(in crate::bigpicture) fn refused(
+        owner: AudioScope,
+        visit: Arc<AtomicBool>,
+        global_route_revision: u64,
+        latest_receipt_id: Option<u64>,
+        row: TrackNoteIdentity,
+        now: Instant,
+    ) -> Option<Self> {
+        Self::with_receipt_ceiling(owner, visit, global_route_revision, latest_receipt_id,
+            row, MixerTerminalKind::SourceChanged, now)
+    }
+
+    fn with_receipt_ceiling(
+        owner: AudioScope,
+        visit: Arc<AtomicBool>,
+        global_route_revision: u64,
+        receipt_ceiling: Option<u64>,
+        row: TrackNoteIdentity,
+        kind: MixerTerminalKind,
+        now: Instant,
+    ) -> Option<Self> {
         if owner.account == 0 || owner.login == 0 || !visit.load(Ordering::Acquire) {
             return None;
         }
@@ -716,7 +743,7 @@ impl MixerTerminalNote {
             owner,
             visit,
             global_route_revision,
-            request_id,
+            receipt_ceiling,
             row,
             kind,
             expires_at: now.checked_add(MIXER_TERMINAL_NOTE_TTL)?,
@@ -724,9 +751,26 @@ impl MixerTerminalNote {
     }
 
     #[cfg(test)]
-    pub(in crate::bigpicture) fn request_id(&self) -> u64 { self.request_id }
+    pub(in crate::bigpicture) fn request_id(&self) -> u64 { self.receipt_ceiling.expect("accepted receipt fixture") }
 
     pub(in crate::bigpicture) fn kind(&self) -> MixerTerminalKind { self.kind }
+
+    // This is only text. A multi-row panel must not make an old stream's
+    // terminal error look like the last/new stream's error.
+    pub(super) fn mixer_label(&self, latest: Option<Publication<'_>>) -> String {
+        if let Some(latest) = latest && self.row.matches_publication(latest) {
+            let tracks = active_tracks(latest);
+            if tracks.len() > 1 {
+                let labels = mixer_track_labels(&tracks);
+                if let Some((_, label)) = tracks.into_iter().zip(labels)
+                    .find(|(stream, _)| numeric_id(&stream.stream_id) == Some(self.row.numeric_id))
+                {
+                    return format!("{label}: {}", self.kind.label());
+                }
+            }
+        }
+        self.kind.label().to_owned()
+    }
 
     pub(in crate::bigpicture) fn valid(
         &self,
@@ -742,7 +786,7 @@ impl MixerTerminalNote {
             || global_route_revision != self.global_route_revision
             || !self.visit.load(Ordering::Acquire)
             || !visit.is_some_and(|live| Arc::ptr_eq(live, &self.visit))
-            || latest_receipt_id.is_some_and(|id| id > self.request_id)
+            || latest_receipt_id.is_some_and(|id| self.receipt_ceiling.is_none_or(|ceiling| id > ceiling))
         {
             return false;
         }
@@ -1874,6 +1918,32 @@ struct MissingTrackFocus {
 }
 
 impl MissingTrackFocus {
+    fn replaced_in_process(&self, latest: Publication<'_>) -> bool {
+        if latest.owner != Some(self.owner) || latest.backend != StreamBackend::ObservedPulseSinkInput
+            || latest.streams.iter().any(|stream| numeric_id(&stream.stream_id) == Some(self.numeric_id))
+        {
+            return false;
+        }
+        let Some(old_birth) = self.receipt.secure_process() else { return false };
+        let Some(old_owner) = self.receipt.track_owner else { return false };
+        latest.streams.iter().any(|stream| {
+            let Some(receipt) = stream.pulse_receipt else { return false };
+            let Some(id) = numeric_id(&stream.stream_id) else { return false };
+            id != self.numeric_id && stream.stream_id == id.to_string()
+                && stream.app_identity == self.app_identity
+                && receipt.game == self.receipt.game
+                && stream.app_id == self.receipt.game
+                && stream.secure_pid == self.receipt.secure_pid
+                && receipt.secure_process() == Some(old_birth)
+                && receipt.track_owner.is_some_and(|owner| owner.daemon_cookie == old_owner.daemon_cookie)
+                && receipt.serial != self.receipt.serial
+                && receipt.focus_identity().is_some()
+                && has_label(stream) && !transient_source(stream)
+                && latest.streams.iter().filter(|s| numeric_id(&s.stream_id) == Some(id)).count() == 1
+                && latest.streams.iter().filter(|s| s.pulse_receipt.is_some_and(|r| r.serial == receipt.serial)).count() == 1
+        })
+    }
+
     fn conflicts_with(&self, stream: &AppAudioStream) -> bool {
         if numeric_id(&stream.stream_id) != Some(self.numeric_id) {
             return false;
@@ -1928,8 +1998,16 @@ impl TrackFocusHold {
             || (current==Some(qa_id(&format!("{}:mute",b.row_key()))) && gate.mute_rect.is_some());
         if visible{self.remember(b,current,now);}
     }
+    fn retire_replaced(&mut self, latest: Publication<'_>) -> bool {
+        if self.0.as_ref().is_some_and(|hold| hold.replaced_in_process(latest)) {
+            self.0 = None;
+            return true;
+        }
+        false
+    }
     fn valid_missing(&mut self,current:Option<Id>,latest:Option<Publication<'_>>,now:Instant)->Option<Id>{
         self.prepare(current,now);
+        if latest.is_some_and(|p| self.retire_replaced(p)) { return None; }
         let hold=self.0.as_ref()?;
         if latest.is_some_and(|p|p.owner!=Some(hold.owner) || (p.backend==StreamBackend::ObservedPulseSinkInput
             && p.streams.iter().any(|s|hold.conflicts_with(s)))){
@@ -2127,6 +2205,12 @@ impl Gate {
         if let Some(gate) = gate && gate.owns_local_receipt(intent) {
             gate.clear_gain_pointer();
             gate.clear_mute_pointer();
+            // An old held direction is not an explicit retry. Leave the
+            // exact readback/receipt alive, but require a new direction edge
+            // after the current track's failed gain write.
+            if matches!(intent.change, TrackChange::Volume(_)) {
+                gate.fresh_direction_after_gap = true;
+            }
         }
     }
 
@@ -2413,6 +2497,7 @@ impl Gate {
         let now=Instant::now();
         let mut hold=self.take_focus_hold(rows,now);
         if hold.0.as_ref().is_some_and(|old|old.kind!=BindingKind::Steam(game)){hold.0=None;}
+        if latest.is_some_and(|p| hold.retire_replaced(p)) { self.fresh_direction_after_gap = true; }
         let intent=self.draw_live_game_inner(rows,step,game,latest,usable,pending);
         // The host synchronizes owner/launch and resets this gate before a
         // different visit. Do not hold an ambiguous/other game's anchor.
@@ -2461,6 +2546,7 @@ impl Gate {
         let mut hold=self.take_focus_hold(rows,now);
         if !authority.is_some_and(|a|a.is_live() && hold.0.as_ref().is_none_or(|old|
             old.kind==BindingKind::Shortcut(a.clone()))){hold.0=None;}
+        if latest.is_some_and(|p| hold.retire_replaced(p)) { self.fresh_direction_after_gap = true; }
         let intent=self.draw_live_shortcut_inner(rows,step,authority,latest,usable,pending);
         self.finish_focus_hold(hold,rows,latest,now);
         intent
@@ -3820,6 +3906,11 @@ impl Mixer {
             }
             return None;
         };
+        if self.focus_hold.retire_replaced(latest) {
+            // The old focused control is gone; normal focus fallback may
+            // find a new row, but the old held direction cannot write it.
+            self.fresh_direction_all = true;
+        }
         self.track_births.observe(latest);
         let tracks = active_tracks(latest);
         if tracks.is_empty() {
@@ -4421,6 +4512,57 @@ use crate::test_textures::FrameTextures;
         assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, pointer(false)).is_none());
         assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, pointer(true))
             .is_some_and(|new| new.authorize(latest).is_some_and(|(id, _)| id == "41")));
+    }
+
+    #[test]
+    fn m48b_failed_game_gain_requires_fresh_direction_without_erasing_current_error() {
+        let _witness = SyntheticLaunch::new(w52_observed_launch());
+        let rows = w33_observed(&w37_secure_game_track(41, 74, 19, 38));
+        let latest = w37_live_game(&rows);
+        let id = select(Some(42), latest).unwrap().row_id();
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut focus = Focus::default();
+        let mut gate = Gate::default();
+        let key = |repeat| fixture_direction_key_edge(egui::Key::ArrowRight, repeat);
+        focus.current = Some(id);
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, vec![]).is_none());
+        let sent = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 1, key(false))
+            .expect("initial directed gain intent");
+        assert_eq!(sent.authorize(latest), Some(("41", TrackChange::Volume(43))));
+        let visit = Arc::new(AtomicBool::new(true));
+        let now = Instant::now();
+        let owner = latest.owner.unwrap();
+        let note = MixerTerminalNote::new(owner, visit.clone(), 3, 9, sent.note_identity(),
+            MixerTerminalKind::Unconfirmed, now).unwrap();
+        assert!(gate.owns_receipt(&sent));
+        gate.cancel_receipt_gesture(&sent);
+        assert!(gate.owns_receipt(&sent), "current failed receipt still owns the error");
+        assert!(gate.fresh_direction_after_gap, "failed directional gain must retire the held direction");
+
+        // A host draw clears its terminal note whenever another intent is
+        // emitted. An unchanged readback and stale success must not cause a
+        // repeat write or erase this newer failure.
+        for (delta, events) in [(1, key(true)), (0, vec![]), (1, key(true)), (1, vec![])] {
+            assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, delta, events).is_none(),
+                "held repeat is not a new retry");
+            assert_eq!(focus.current, Some(id));
+            assert!(note.valid(Some(owner), Some(&visit), 3, Some(8), Some(latest), now));
+            assert!(gate.owns_receipt(&sent));
+        }
+        let fresh = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 1, key(false))
+            .expect("new physical direction permits retry");
+        assert_eq!(fresh.authorize(latest), Some(("41", TrackChange::Volume(43))));
+        assert!(!gate.fresh_direction_after_gap);
+
+        // A successor stream is not the earlier request's source, even
+        // though the displayed game and process remain the same.
+        let replacement = w33_observed(&w37_secure_game_track(42, 75, 19, 53));
+        let returned = w37_live_game(&replacement);
+        assert!(fresh.authorize(returned).is_none());
+        assert!(!note.valid(Some(owner), Some(&visit), 3, Some(8), Some(returned), now));
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), returned, 1, key(true)).is_none());
+        assert!(!gate.owns_receipt(&sent));
     }
 
     #[test]
@@ -8034,6 +8176,57 @@ use crate::test_textures::FrameTextures;
         assert!(current.authorize(initial).is_none());
         assert!(b_gate.reduce(5, Some(&b_returned), touch(true, true, false, false), false, Some(51)).is_none());
         assert_eq!(b_returned.verified_stream(returned).unwrap().observed_pulse_volume(), Some(62));
+    }
+
+
+    #[test]
+    fn m48k_refused_and_delayed_notes_follow_exact_row_not_same_process_successor() {
+        let rows = w33_observed(&format!("{}{}", w37_secure_game_track(41, 74, 19, 38),
+            w37_secure_game_track(42, 75, 19, 62)));
+        let latest = w37_live_game(&rows);
+        let owner = latest.owner.unwrap();
+        let target = Intent::mixer_probe_fixture(latest, TrackChange::Volume(43));
+        let visit = Arc::new(AtomicBool::new(true));
+        let now = Instant::now();
+        let (old, peer) = (&rows[0], &rows[1]);
+        assert_eq!(old.observed_pulse_volume(), Some(38));
+        assert_eq!(peer.observed_pulse_volume(), Some(62));
+        let refused = MixerTerminalNote::refused(owner, visit.clone(), 3, None, target.note_identity(), now).unwrap();
+        let delayed = MixerTerminalNote::new(owner, visit.clone(), 3, 9, target.note_identity(),
+            MixerTerminalKind::Unconfirmed, now).unwrap();
+        assert!(refused.valid(Some(owner), Some(&visit), 3, None, Some(latest), now));
+        assert!(!refused.valid(Some(owner), Some(&visit), 3, Some(1), Some(latest), now));
+        assert!(delayed.mixer_label(Some(latest)).starts_with("1/2"));
+        assert!(delayed.valid(Some(owner), Some(&visit), 3, Some(8), None, now));
+        let next_rows = w33_observed(&w37_secure_game_track(42, 75, 19, 62));
+        let next = w37_live_game(&next_rows);
+        assert!(!delayed.valid(Some(owner), Some(&visit), 3, Some(9), Some(next), now));
+        assert!(!refused.valid(Some(owner), Some(&visit), 3, None, Some(next), now));
+        assert_eq!(next_rows[0].observed_pulse_volume(), Some(62));
+        assert!(target.authorize(next).is_none());
+    }
+
+
+    #[test]
+    fn m48k_missing_track_anchor_retires_only_proven_same_process_successor() {
+        let old_rows = w33_observed(&w37_secure_game_track(41, 74, 19, 38));
+        let peer_rows = w33_observed(&w37_secure_game_track(42, 75, 19, 62));
+        let both = w33_observed(&format!("{}{}", w37_secure_game_track(41, 74, 19, 38),
+            w37_secure_game_track(42, 75, 19, 62)));
+        let other = w33_observed(&w37_secure_game_track(43, 76, 20, 80));
+        let latest = w37_live_game(&old_rows);
+        let binding = select_stream(None, latest, &old_rows[0]).unwrap();
+        let id = binding.row_id();
+        let now = Instant::now();
+        let mut hold = TrackFocusHold::default();
+        hold.remember(&binding, Some(id), now);
+        assert_eq!(hold.valid_missing(Some(id), None, now), Some(id));
+        assert_eq!(hold.valid_missing(Some(id), Some(w37_live_game(&both)), now), Some(id));
+        assert_eq!(hold.valid_missing(Some(id), Some(w37_live_game(&other)), now), Some(id));
+        assert_eq!(hold.valid_missing(Some(id), Some(w37_live_game(&peer_rows)), now), None);
+        assert!(hold.0.is_none());
+        assert_eq!(hold.valid_missing(Some(id), Some(latest), now), None);
+        assert_eq!(peer_rows[0].observed_pulse_volume(), Some(62));
     }
 
     #[test]

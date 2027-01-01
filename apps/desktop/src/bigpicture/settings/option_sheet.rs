@@ -146,4 +146,112 @@ mod tests {
             assert!(!applies(section,Id::unique(("bp-set-row",section,key))));
         }
     }
+
+    #[test]
+    fn w53_m48k_device_menu_empty_reorder_and_back_keep_exact_source() {
+        use super::super::{
+            BigPicture, ChoiceOptions, StepAct, capture_settings_dropdown,
+            restore_listed_choice, route_listed_setting_row,
+        };
+        use crate::bigpicture::{Press, steam_skin_switch::ActiveSkin};
+        use egui::{Context, Pos2, RawInput, ViewportId, vec2};
+
+        // The opaque keys are synthetic. No system mixer, backend, preference
+        // write or real device is needed to exercise the presented row owner.
+        for key in ["audio-output-device", "audio-input-source"] {
+            for (dpr, pct) in [(1.0, 100_u8), (1.42, 142), (1.5, 150)] {
+                let ctx = Context::default();
+                ::ui::install_fonts(&ctx);
+                ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
+                let mut bp = BigPicture::default();
+                bp.open_settings_at(AUDIO, 0.0);
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                let owner = Id::unique(("bp-set-row", AUDIO, key));
+                assert!(applies(AUDIO, owner));
+                let other = Id::unique(("bp-set-row", AUDIO, "other-owner"));
+                bp.settings.root_rendered = true;
+                bp.settings.root_row_ids = vec![other, owner];
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 640.0));
+                let pinned = "Pinned endpoint";
+                let initial = [
+                    ("route:default", "Default"),
+                    ("fixture-pinned", pinned),
+                    ("fixture-old", "Same display name"),
+                ];
+                let replacement = [
+                    ("fixture-new", "Same display name"),
+                    ("route:default", "Default"),
+                    ("fixture-pinned", pinned),
+                ];
+                let mut now = 0.0;
+                let mut drive = |bp: &mut BigPicture, entries: Option<&[(&str, &str)]>,
+                    activated: bool, keys: &[Press]| {
+                    now += 0.25;
+                    let mut raw = RawInput { screen_rect: Some(screen), time: Some(now),
+                        focused: true, ..RawInput::default() };
+                    raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpr);
+                    let mut presses: Vec<_> = keys.iter().copied().map(|p| (p, false)).collect();
+                    let mut picked = None;
+                    let mut blocked = false;
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
+                        let input = capture_settings_dropdown(bp, &ctx, &mut presses, true, true);
+                        blocked = input.blocks_background;
+                        let menu = entries.map(|entries| ChoiceOptions {
+                            entries: entries.iter().map(|(k, label)| ((*k).into(), (*label).into())).collect(),
+                            denied: Some(vec![None; entries.len()]),
+                            selected: entries.iter().position(|(k, _)| *k == "fixture-pinned"),
+                        });
+                        let step = StepAct { menu, run: Box::new(|_, _, _, _| panic!("no preference write")) };
+                        route_listed_setting_row(bp, &ctx, owner, "Fixture device", pinned, true, activated, step);
+                        if let Some((section, row, choice)) = bp.settings.listed_dropdown.draw(ui, screen, 1.0, &input, None) {
+                            restore_listed_choice(bp, section, row);
+                            picked = choice.map(|(step, index)| step.menu.unwrap().entries[index].0.clone());
+                        }
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert!(picked.is_none(), "stale or cancelled input cannot select {picked:?}");
+                    if blocked { assert!(presses.is_empty(), "picker must consume the whole input batch"); }
+                    blocked
+                };
+
+                drive(&mut bp, Some(&initial), true, &[]);
+                assert!(bp.settings.listed_dropdown.is_open());
+                assert!(drive(&mut bp, Some(&initial), false, &[]));
+                assert!(drive(&mut bp, None, true, &[Press::B, Press::A]));
+                assert!(!bp.settings.listed_dropdown.is_open(), "no same-frame reopen after B");
+                assert_eq!(bp.settings.last_focus, Some(owner));
+
+                drive(&mut bp, Some(&initial), true, &[]);
+                assert!(bp.settings.listed_dropdown.is_open());
+                assert!(drive(&mut bp, None, false, &[Press::A]));
+                assert!(!bp.settings.listed_dropdown.is_open(), "empty readback retires the presented choices");
+                assert_eq!(bp.settings.last_focus, Some(owner));
+
+                drive(&mut bp, Some(&initial), true, &[]);
+                assert!(bp.settings.listed_dropdown.is_open());
+                assert!(drive(&mut bp, Some(&initial), false, &[]));
+                assert!(drive(&mut bp, Some(&replacement), true, &[Press::B, Press::A]));
+                assert!(!bp.settings.listed_dropdown.is_open(), "live replacement cannot reopen after B");
+                assert_eq!(bp.settings.last_focus, Some(owner));
+
+                drive(&mut bp, Some(&initial), true, &[]);
+                assert!(bp.settings.listed_dropdown.is_open());
+                assert!(drive(&mut bp, Some(&initial), false, &[]));
+                assert!(drive(&mut bp, Some(&replacement), false, &[Press::A]));
+                assert!(!bp.settings.listed_dropdown.is_open(), "a reordered replacement is not the reviewed model");
+                assert_eq!(bp.settings.last_focus, Some(owner));
+
+                drive(&mut bp, Some(&replacement), true, &[]);
+                let (origin, _) = bp.settings.listed_dropdown.opened.as_ref().expect("fresh reopen");
+                assert_eq!(origin.value, pinned);
+                assert_eq!(origin.options.selected, Some(2));
+                assert_eq!(origin.options.entries[2].0, "fixture-pinned");
+                assert!(drive(&mut bp, Some(&replacement), false, &[Press::B]));
+                assert!(!bp.settings.listed_dropdown.is_open());
+                assert_eq!(bp.settings.last_focus, Some(owner));
+            }
+        }
+    }
+
 }

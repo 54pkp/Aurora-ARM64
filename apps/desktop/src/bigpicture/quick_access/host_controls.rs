@@ -1055,6 +1055,25 @@ impl TrackReceipt {
     }
 }
 
+fn refused_track_note(
+    target: &Intent,
+    owner: Option<AudioScope>,
+    visit: Option<&Arc<AtomicBool>>,
+    global_revision: u64,
+    latest_receipt_id: Option<u64>,
+    publication: Option<super::app_volume_target::Publication<'_>>,
+    now: Instant,
+) -> Option<MixerTerminalNote> {
+    let scope = owner?;
+    if target.owner() != owner || !publication.is_some_and(|latest|
+        target.note_identity().matches_publication(latest))
+    {
+        return None;
+    }
+    MixerTerminalNote::refused(scope, Arc::clone(visit?), global_revision,
+        latest_receipt_id, target.note_identity(), now)
+}
+
 fn receipt_terminal_kind(sys: &SystemStatus, request: u64) -> Option<MixerTerminalKind> {
     let receipt = sys.controls.qam_mixer_receipt()
         .filter(|receipt| receipt.request_id() == request)?;
@@ -1693,10 +1712,10 @@ impl Panel {
             self.game_terminal_note = None;
         }
         if let Some(intent) = intent {
-            self.game_terminal_note = None;
             let target = intent.clone();
             let result = bp.system.set_qam_stream_volume_receipted(intent, bp.sys_status.controls.track_route_revision(), &ctx);
             if let Some(request) = result.accepted_request_id() {
+                self.game_terminal_note = None;
                 self.game_mixer_request = Some(TrackReceipt::new(request, target));
                 play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 ctx.request_repaint();
@@ -1704,6 +1723,8 @@ impl Panel {
             }
             if !result.is_busy() {
                 self.app_volume.cancel_receipt_gesture(&target);
+                self.game_terminal_note = refused_track_note(&target, owner, self.audio_visit.as_ref(),
+                    global_rev, latest_receipt_id, publication, now);
             }
             rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
         } else if let Some(req) = self.game_mixer_request.as_ref() {
@@ -1854,10 +1875,10 @@ impl Panel {
             self.per_app_terminal_note = None;
         }
         if let Some(intent) = intent {
-            self.per_app_terminal_note = None;
             let target = intent.clone();
             let result = bp.system.set_qam_stream_volume_receipted(intent, bp.sys_status.controls.track_route_revision(), &ctx);
             if let Some(request) = result.accepted_request_id() {
+                self.per_app_terminal_note = None;
                 self.per_app_mixer_request = Some(TrackReceipt::new(request, target));
                 play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 ctx.request_repaint();
@@ -1865,12 +1886,14 @@ impl Panel {
             }
             if !result.is_busy() {
                 self.mixer.cancel_receipt_gesture(&target);
+                self.per_app_terminal_note = refused_track_note(&target, owner, self.audio_visit.as_ref(),
+                    global_rev, latest_receipt_id, publication, now);
             }
             rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
         } else if let Some(req) = self.per_app_mixer_request.as_ref() {
             Self::note_mixer_receipt(rows, &bp.sys_status, Some(req.request));
         } else if let Some(note) = self.per_app_terminal_note.as_ref() {
-            rows.note(note.kind().label());
+            rows.note(&note.mixer_label(publication));
         }
         false
     }
@@ -2608,10 +2631,10 @@ impl Panel {
             }
             let mut action_claimed = false;
             if let Some(intent) = intent {
-                self.game_terminal_note = None;
                 let target = intent.clone();
                 let result = bp.system.set_qam_stream_volume_receipted(intent, bp.sys_status.controls.track_route_revision(), &ctx);
                 if let Some(request) = result.accepted_request_id() {
+                    self.game_terminal_note = None;
                     self.game_mixer_request = Some(TrackReceipt::new(request, target));
                     action_claimed = true;
                     play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
@@ -2619,6 +2642,8 @@ impl Panel {
                 } else {
                     if !result.is_busy() {
                         self.app_volume.cancel_receipt_gesture(&target);
+                        self.game_terminal_note = refused_track_note(&target, owner, self.audio_visit.as_ref(),
+                            global_rev, latest_receipt_id, publication, now);
                     }
                     rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
                 }

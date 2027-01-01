@@ -1820,12 +1820,20 @@ fn menu_scene_on(
 ) -> Option<MenuFullscreen> {
     let workspace = ws["id"].as_u64()?;
     let mut focused = Vec::new();
-    let mut invalid_fullscreen = false;
-    visit_scene(tree, None, &mut |_, n| {
-        if n["focused"] == true { focused.push(View::from(n)); }
-        invalid_fullscreen |= n["fullscreen_mode"] == 2;
-    });
-    if invalid_fullscreen { return None; }
+    // Global fullscreen belongs to a compositor node, not necessarily a
+    // client leaf. A structural stack can own it while its game's mode is 0.
+    let mut pending = vec![tree];
+    while let Some(n) = pending.pop() {
+        if n["fullscreen_mode"] == 2 { return None; }
+        if n["focused"] == true
+            && (n["pid"].is_u64() || n["shell"].is_string() || n["window"].is_number())
+        {
+            focused.push(View::from(n));
+        }
+        for list in ["nodes", "floating_nodes"] {
+            pending.extend(n[list].as_array().into_iter().flatten());
+        }
+    }
     let mut views = Vec::new();
     scene_all(ws, None, &mut views)?;
     let mut home = None;
@@ -3601,5 +3609,62 @@ mod m48a_wayland_guide_tests {
                 assert!(observe(&successor, MenuPhase::Returned, Some(&original)).is_none());
             }
         }
+    }
+
+    #[test]
+    fn m48k_global_fullscreen_on_a_structural_stack_retires_menu_observation() {
+        fn with_stack(shell: &str, phase: MenuPhase, mode: u8) -> Value {
+            let mut snapshot = tree(shell, phase, 0, 0, 1920, 1080, 0);
+            let ws = &mut snapshot["nodes"][0]["nodes"][0];
+            let children = ws["nodes"].take();
+            ws["focus"] = json!([1219]);
+            ws["nodes"] = json!([{
+                "id": 1219, "type": "con", "layout": "stacked",
+                "fullscreen_mode": mode, "focus": [GAME.id, 1218],
+                "nodes": children, "floating_nodes": []
+            }]);
+            snapshot
+        }
+
+        for shell in ["xdg_shell", "xwayland"] {
+            let before = with_stack(shell, MenuPhase::Before, 0);
+            let original = observe(&before, MenuPhase::Before, None).expect("live full-width game");
+            for phase in [MenuPhase::Before, MenuPhase::Exclusive, MenuPhase::Returned] {
+                let stable = with_stack(shell, phase, 0);
+                assert_eq!(observe(&stable, phase, Some(&original)), Some(original.clone()));
+                let occupied = with_stack(shell, phase, 2);
+                assert!(observe(&occupied, phase, Some(&original)).is_none(),
+                    "{shell} {phase:?}: structural global fullscreen must block a menu scene");
+            }
+
+            let returned = with_stack(shell, MenuPhase::Returned, 0);
+            let reused = |pid| {
+                (pid == GAME.pid).then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", 18))
+            };
+            let ws = super::super::ipc::active_workspace_one(&returned).unwrap();
+            assert!(menu_scene_on(&returned, ws, LAUNCHER, Some(&original), MenuPhase::Returned, reused).is_none(),
+                "{shell}: same container and PID but a new process generation");
+        }
+    }
+
+    #[test]
+    fn m48k_structural_global_fullscreen_in_floating_subtree_blocks_return() {
+        let shell = "xdg_shell";
+        let before = tree(shell, MenuPhase::Before, 0, 0, 1920, 1080, 0);
+        let original = observe(&before, MenuPhase::Before, None).unwrap();
+        let mut returned = tree(shell, MenuPhase::Returned, 0, 0, 1920, 1080, 24);
+        // A second workspace's floating container does not occur on the
+        // remembered root path. Only its global mode makes it obstruct return.
+        returned["nodes"][0]["nodes"].as_array_mut().unwrap().push(json!({
+            "id": 51, "name": "2", "type": "workspace", "nodes": [],
+            "floating_nodes": [{"id": 53, "type": "floating_con", "fullscreen_mode": 0,
+                "nodes": [{"id": 54, "pid": 188, "type": "con", "shell": "xdg_shell",
+                    "focused": false, "visible": false, "fullscreen_mode": 0}]
+            }]
+        }));
+        assert!(observe(&returned, MenuPhase::Returned, Some(&original)).is_some());
+        returned["nodes"][0]["nodes"][1]["floating_nodes"][0]["fullscreen_mode"] = json!(2);
+        assert!(observe(&returned, MenuPhase::Returned, Some(&original)).is_none(),
+            "structural global fullscreen anywhere in the snapshot blocks restoration");
     }
 }

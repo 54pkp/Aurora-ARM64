@@ -821,6 +821,79 @@ mod tests {
     }
 
     #[test]
+    fn m48k_external_hotplug_does_not_transfer_internal_resolution_or_restore() {
+        let fast = mode(1080, 1920, 120_000);
+        let slow = mode(1080, 1920, 60_000);
+        let fallback = mode(720, 1280, 60_000);
+        let other_refresh_only = mode(900, 1600, 120_000);
+        let advertised = [(fast, true), (slow, false), (fallback, false), (other_refresh_only, false)];
+        let mut count = 30;
+        let mut next = || { count += 1; Some(count) };
+        let mut epoch = Epoch::default();
+        let mut client = ClientState::new();
+        let view = |current: Mode, generation, choice| {
+            let (resolutions, preferred) = candidates(current, &advertised);
+            Readback {
+                generation, connector: PANEL.into(), current: Some(current), rotation: "90".into(),
+                identity: Some([7; 32]), resolutions, preferred, choice, ticket: None,
+                phase: Phase::Idle, remaining_ms: 0, detail: String::new(),
+            }
+        };
+
+        assert!(internal_head_scope([(PANEL, Some(true))]));
+        assert_eq!(epoch.refresh(false, false, &mut next), Some(true));
+        let automatic = Choice::Auto;
+        let opening = view(fast, epoch.generation, Some(automatic));
+        client.accept(opening.clone());
+        assert_eq!(client.view_access(client.seen.unwrap(), false), GuardAccess::Observed);
+        assert_eq!(opening.target_for(automatic), Some(fast));
+        assert_eq!(opening.target_for(Choice::Override(fallback.into())), None);
+
+        let review = RequestScope { lifetime: epoch.lifetime, generation: epoch.generation, ticket: 9, restore: false };
+        let owned = OwnedApply { scope: review, head: 41, revision: 6, serial: 18 };
+        let mut order = ApplyOrder::new(17);
+        order.done(18);
+        assert!(owned.permits_restore(epoch, Some(owned), Some(&order), review, 41, 6, 18));
+
+        // With the same resolution, an active external head is still not an internal
+        // panel. Missing or unknown observations also withdraw rather than fall back.
+        for heads in [
+            vec![(PANEL, Some(true)), ("HDMI-A-1", Some(true))],
+            vec![(PANEL, Some(false)), ("HDMI-A-1", Some(true))],
+            vec![(PANEL, Some(true)), ("HDMI-A-1", None)],
+            vec![],
+        ] {
+            assert!(!internal_head_scope(heads));
+        }
+        epoch = Epoch::default(); // InternalGuard::withdraw retires both generations.
+        client.accept(Readback::unavailable("Internal panel identity or exact state unavailable"));
+        assert_eq!(client.view_access(client.seen.unwrap(), false), GuardAccess::ReadbackUnavailable);
+        assert_eq!(client.state.target_for(automatic), None);
+        assert!(!owned.permits_restore(epoch, Some(owned), Some(&order), review, 41, 6, 18));
+
+        // On return, select from the actual current refresh, never the old 120 Hz
+        // observation or the other device. No old policy is synthesized on recovery.
+        assert!(internal_head_scope([(PANEL, Some(true)), ("HDMI-A-1", Some(false))]));
+        assert_eq!(epoch.refresh(false, false, &mut next), Some(true));
+        let recovered = view(slow, epoch.generation, None);
+        client.accept(recovered.clone());
+        assert_ne!(recovered.generation, opening.generation);
+        assert_eq!(client.view_access(client.seen.unwrap(), false), GuardAccess::Observed);
+        assert_eq!(recovered.choice, None);
+        assert_eq!(recovered.target_for(automatic), Some(slow));
+        assert_eq!(recovered.target_for(Choice::Override(fallback.into())), Some(fallback));
+        assert_eq!(recovered.target_for(Choice::Override(other_refresh_only.into())), None);
+        assert!(!owned.permits_restore(epoch, Some(owned), Some(&order), review, 41, 6, 18));
+
+        // Even on the same head, an independent scale/config change retires reviews.
+        let current = RequestScope { lifetime: epoch.lifetime, generation: epoch.generation, ticket: 10, restore: false };
+        assert!(epoch.owns(current));
+        assert_eq!(epoch.refresh(true, false, &mut next), Some(true));
+        assert_eq!(epoch.lifetime, current.lifetime);
+        assert!(!epoch.owns(current));
+    }
+
+    #[test]
     fn w53_m28w_internal_client_state_cancel_revert_and_uncorrelated_poll_fence() {
         let m = mode(1080, 1920, 120_000);
         let native = Resolution::from(m);

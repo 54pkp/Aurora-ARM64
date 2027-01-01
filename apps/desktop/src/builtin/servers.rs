@@ -181,6 +181,7 @@ pub struct Servers {
     internet_loading: bool,
     internet_err: Option<String>,
     lan_loading: bool,
+    lan_has_snapshot: bool,
     filter_app: Option<AppId>,
     search: String,
     map_filter: String,
@@ -233,6 +234,7 @@ impl Default for Servers {
             internet_loading: false,
             internet_err: None,
             lan_loading: false,
+            lan_has_snapshot: false,
             filter_app: None,
             search: String::new(),
             map_filter: String::new(),
@@ -412,6 +414,7 @@ impl Servers {
     fn set_tab(&mut self, tab: ServerTab) {
         if self.tab != tab {
             self.park_selection();
+            self.retire_list_refresh(self.tab);
             self.tab = tab;
             self.retire_tab_rows();
             self.restore_selection = true;
@@ -518,6 +521,38 @@ impl Servers {
         visit.is_none_or(|visit| !self.reset_rows && self.row_visits.values().any(|id| *id == visit))
     }
 
+    fn list_refresh_pending(&self) -> bool {
+        match self.tab {
+            ServerTab::Internet => self.internet_req.is_some(),
+            ServerTab::Lan => self.lan_req.is_some(),
+            _ => false,
+        }
+    }
+
+    // Retire the UI receipt, not the transport. The last accepted snapshot and
+    // continuous row visits survive a cancelled refresh.
+    fn retire_list_refresh(&mut self, tab: ServerTab) {
+        match tab {
+            ServerTab::Internet => {
+                self.internet_req = None;
+                self.internet_loading = false;
+            }
+            ServerTab::Lan => {
+                self.lan_req = None;
+                self.lan_loading = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_lan_reply(&mut self, request_id: u64, servers: &[GameServerEntry]) {
+        if Self::take_list_reply(&mut self.lan_req, request_id) {
+            self.lan_loading = false;
+            self.lan = servers.to_vec();
+            self.lan_has_snapshot = true;
+        }
+    }
+
     fn take_list_reply(pending: &mut Option<u64>, request_id: u64) -> bool {
         if *pending != Some(request_id) {
             return false;
@@ -593,8 +628,16 @@ impl Servers {
         }
     }
 
+    fn has_list_snapshot(&self) -> bool {
+        match self.tab {
+            ServerTab::Internet => self.internet_coverage.is_some(),
+            ServerTab::Lan => self.lan_has_snapshot,
+            _ => true,
+        }
+    }
+
     fn show_list_empty(&self, loading: bool, failed: bool) -> bool {
-        show_empty_rows(loading, failed || self.internet_needs_refresh())
+        self.has_list_snapshot() && show_empty_rows(loading, failed || self.internet_needs_refresh())
     }
 
     fn refresh_tab(&mut self, ctx: &Ctx) {
@@ -713,7 +756,7 @@ impl Servers {
             }
         };
 
-        rows.retain(|row| self.matches_game(row));
+        rows.retain(|row| !row.addr.trim().is_empty() && self.matches_game(row));
         let saved_rows = !matches!(self.tab, ServerTab::Internet | ServerTab::Lan);
         if saved_rows {
             for row in &rows {
@@ -726,10 +769,11 @@ impl Servers {
         self.filter_rows(rows, saved_rows)
     }
 
-    fn filter_rows(&self, mut rows: Vec<GameServerEntry>, saved_rows: bool) -> Vec<BrowserRow> {
+    fn filter_rows(&self, rows: Vec<GameServerEntry>, saved_rows: bool) -> Vec<BrowserRow> {
         let q = self.search.trim().to_ascii_lowercase();
         let m_q = self.map_filter.trim().to_ascii_lowercase();
-        rows.retain(|s| {
+        let mut rows = self.sort_rows(rows);
+        rows.retain(|(key, s)| {
             if !q.is_empty()
                 && !s.name.to_ascii_lowercase().contains(&q)
                 && !s.addr.to_ascii_lowercase().contains(&q)
@@ -741,16 +785,33 @@ impl Servers {
             if !m_q.is_empty() && !s.map.to_ascii_lowercase().contains(&m_q) {
                 return false;
             }
-            let known_info = !saved_rows || self.live_info.contains_key(&ServerRowKey::from(s));
+            let known_info = !saved_rows || self.live_info.contains_key(key);
             self.matches_status(s, known_info)
         });
-
-        self.sort_rows(rows)
+        rows
     }
 
     fn sort_rows(&self, rows: Vec<GameServerEntry>) -> Vec<BrowserRow> {
-        let mut rows: Vec<_> = rows.into_iter().map(|row| (ServerRowKey::from(&row), row)).collect();
+        let mut unique = HashMap::<ServerRowKey, GameServerEntry>::new();
+        for row in rows.into_iter().filter(|row| !row.addr.trim().is_empty()) {
+            unique.entry(ServerRowKey::from(&row)).and_modify(|entry| {
+                // The representative must not depend on the active sort or a
+                // placeholder outranking the responding row. Preserve snapshot
+                // order when both have a latency measurement (or neither does).
+                if entry.ping_ms == 0 && row.ping_ms != 0 {
+                    *entry = row.clone();
+                }
+            }).or_insert(row);
+        }
+        let mut rows: Vec<_> = unique.into_iter().collect();
         rows.sort_by(|(a_key, a), (b_key, b)| {
+            if self.sort == SortCol::Ping {
+                // Zero is rendered as an unknown measurement, not fast latency.
+                let known_first = (a.ping_ms == 0).cmp(&(b.ping_ms == 0));
+                if !known_first.is_eq() {
+                    return known_first;
+                }
+            }
             let ord = match self.sort {
                 SortCol::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
                 SortCol::Game => a.description.to_ascii_lowercase().cmp(&b.description.to_ascii_lowercase()),
@@ -761,9 +822,6 @@ impl Servers {
             (if self.sort_asc { ord } else { ord.reverse() })
                 .then_with(|| a_key.cmp(b_key))
         });
-        // Repeated packets for the same row are not separate focus/selection targets.
-        let mut seen = HashSet::new();
-        rows.retain(|(key, _)| seen.insert(key.clone()));
         rows
     }
 
@@ -993,6 +1051,7 @@ impl Extension for Servers {
                     Some((a, p)) => (a.to_string(), Some(p.to_string())),
                     None => (target.to_string(), None),
                 };
+                self.retire_list_refresh(self.tab);
                 self.retire_tab_rows();
                 self.tab = ServerTab::Favorites;
                 self.inspect_banner = true;
@@ -1020,13 +1079,7 @@ impl Extension for Servers {
         }
         match event {
             Event::GameServerList { request_id, result } => self.apply_internet_reply(*request_id, result),
-            Event::LanServerList { request_id, servers } => {
-                if !Self::take_list_reply(&mut self.lan_req, *request_id) {
-                    return;
-                }
-                self.lan_loading = false;
-                self.lan = servers.clone();
-            }
+            Event::LanServerList { request_id, servers } => self.apply_lan_reply(*request_id, servers),
             Event::BrowserServerPart { request_id, addr, part } => self.apply_browser_part(*request_id, addr, part),
             _ => {}
         }
@@ -1074,6 +1127,13 @@ impl Servers {
                         let refresh = w::button(ui, &t, Some(icons::REFRESH), t!("Refresh"), w::Kind::Primary, w::Size::Sm);
                         if refresh.clicked() {
                             refresh_now = true;
+                        }
+                        if self.list_refresh_pending()
+                            && w::button(ui, &t, Some(icons::X), t!("Cancel"), w::Kind::Secondary, w::Size::Sm).clicked()
+                        {
+                            self.retire_list_refresh(self.tab);
+                            refresh_now = false;
+                            refresh.request_focus();
                         }
                         refresh.id
                     }).inner
@@ -1212,7 +1272,8 @@ impl Servers {
                 }
                 self.visible_row_order = rows.iter().map(|(key, _)| self.row_visits[key]).collect();
                 let failed = self.tab == ServerTab::Internet && self.internet_err.is_some();
-                let restored_visit = self.restore_parked_selection(loading || failed || needs_refresh);
+                let wait_for_snapshot = loading || failed || needs_refresh || !self.has_list_snapshot();
+                let restored_visit = self.restore_parked_selection(wait_for_snapshot);
                 let navigation_visit = prior_focus_index.and_then(|index| {
                     restored_visit.or_else(|| fallback_row_visit(&self.visible_row_order, index))
                 });
@@ -1524,6 +1585,177 @@ mod tests {
             players,
             ..Default::default()
         }
+    }
+
+
+    #[test]
+    fn w53_cancelled_internet_receipt_preserves_snapshot_selection_and_new_request() {
+        let mut page = Servers::default();
+        let stable = GameServerEntry { name: "stable".into(), ping_ms: 45, ..row(42, 27016, 4) };
+        let stale = GameServerEntry { name: "discard".into(), ..row(42, 27017, 99) };
+        let (first, _) = page.begin_internet_request();
+        page.apply_internet_reply(first, &Ok(vec![stable.clone()]));
+        let rows = page.filter_rows(page.internet.clone(), false);
+        page.reconcile_rows(&rows);
+        let key = rows[0].0.clone();
+        let visit = page.row_visits[&key];
+        page.selected = Some((key.clone(), visit));
+        page.last_primary_row = Some(visit);
+        page.begin_details(&stable.addr, Some(visit));
+
+        let (cancelled, _) = page.begin_internet_request();
+        assert!(page.list_refresh_pending() && page.internet_loading);
+        page.retire_list_refresh(ServerTab::Internet);
+        assert!(!page.list_refresh_pending() && !page.internet_loading);
+        page.apply_internet_reply(cancelled, &Ok(vec![stale.clone()]));
+        page.apply_internet_reply(cancelled, &Err("late timeout".into()));
+        assert_eq!(page.internet, vec![stable.clone()]);
+        assert!(page.internet_coverage.is_some() && page.internet_err.is_none());
+        let unchanged = page.filter_rows(page.internet.clone(), false);
+        assert!(page.reconcile_rows(&unchanged).is_empty());
+        assert_eq!(page.selected, Some((key.clone(), visit)));
+        assert_eq!(page.detail_visit, Some(visit));
+        assert_eq!(page.last_primary_row, Some(visit));
+
+        let (retry, _) = page.begin_internet_request();
+        assert!(retry > cancelled);
+        page.apply_internet_reply(cancelled, &Ok(vec![stale.clone()]));
+        assert!(page.list_refresh_pending() && page.internet_loading);
+        let current = GameServerEntry { players: 8, ..stable };
+        page.apply_internet_reply(retry, &Ok(vec![current.clone()]));
+        page.apply_internet_reply(retry, &Ok(vec![stale]));
+        assert!(!page.list_refresh_pending() && !page.internet_loading);
+        assert_eq!(page.internet, vec![current]);
+        let next = page.filter_rows(page.internet.clone(), false);
+        assert!(page.reconcile_rows(&next).is_empty());
+        assert_eq!(page.selected, Some((key, visit)));
+    }
+
+    #[test]
+    fn w53_leave_tab_does_not_accept_late_internet_into_the_old_cache() {
+        let mut page = Servers::default();
+        let first = page.begin_internet_request().0;
+        let accepted = row(42, 27016, 4);
+        page.apply_internet_reply(first, &Ok(vec![accepted.clone()]));
+        let left = page.begin_internet_request().0;
+        page.set_tab(ServerTab::Favorites);
+        page.apply_internet_reply(left, &Ok(vec![row(42, 27017, 9)]));
+        assert_eq!(page.internet, vec![accepted]);
+        assert!(page.internet_req.is_none() && !page.internet_loading);
+        page.set_tab(ServerTab::Internet);
+        let fresh = page.begin_internet_request().0;
+        page.apply_internet_reply(left, &Err("late timeout".into()));
+        assert!(page.internet_loading && page.internet_err.is_none());
+        page.apply_internet_reply(fresh, &Ok(vec![]));
+        assert!(!page.internet_loading && page.internet.is_empty());
+    }
+
+    #[test]
+    fn w53_cancelled_lan_and_later_tab_exit_do_not_replace_cached_rows() {
+        let mut page = Servers::default();
+        page.set_tab(ServerTab::Lan);
+        let cached = row(42, 27015, 2);
+        let stale = row(42, 27017, 99);
+        page.lan = vec![cached.clone()];
+        // Synthetic receipt ids stand in for the commands issued by refresh_tab.
+        page.lan_req = Some(5);
+        page.lan_loading = true;
+        assert!(page.list_refresh_pending());
+        page.retire_list_refresh(ServerTab::Lan);
+        page.apply_lan_reply(5, std::slice::from_ref(&stale));
+        assert_eq!(page.lan, vec![cached.clone()]);
+        assert!(!page.list_refresh_pending() && !page.lan_loading);
+        page.lan_req = Some(6);
+        page.lan_loading = true;
+        page.set_tab(ServerTab::History);
+        page.apply_lan_reply(6, std::slice::from_ref(&stale));
+        assert_eq!(page.lan, vec![cached]);
+        assert!(page.lan_req.is_none() && !page.lan_loading);
+        page.set_tab(ServerTab::Lan);
+        page.lan_req = Some(7);
+        page.lan_loading = true;
+        page.apply_lan_reply(6, std::slice::from_ref(&stale));
+        assert!(page.lan_loading);
+        page.apply_lan_reply(7, std::slice::from_ref(&stale));
+        page.apply_lan_reply(7, &[]);
+        assert_eq!(page.lan, vec![stale]);
+        assert!(!page.lan_loading);
+    }
+
+    #[test]
+    fn w53_incomplete_rows_cannot_compete_with_latency_or_steal_selection() {
+        let mut page = Servers::default();
+        let a = GameServerEntry { name: "real A".into(), ping_ms: 33, ..row(42, 27016, 4) };
+        let b = GameServerEntry { name: "real B".into(), ping_ms: 18, ..row(42, 27017, 2) };
+        let c = row(42, 27018, 0);
+        let placeholder = GameServerEntry { name: "AAA placeholder".into(), players: 99, ping_ms: 0, ..a.clone() };
+        let blank = GameServerEntry { addr: " ".into(), ..a.clone() };
+        let key = ServerRowKey::from(&a);
+        let absent = GameServerEntry { addr: String::new(), ..b.clone() };
+        let all = vec![placeholder.clone(), b.clone(), blank, absent, c.clone(), a.clone()];
+        page.sort = SortCol::Ping;
+        page.sort_asc = true;
+        let first = page.sort_rows(all.clone());
+        assert_eq!(first.iter().map(|(_, row)| row).collect::<Vec<_>>(), vec![&b, &a, &c]);
+        assert!(page.reconcile_rows(&first).is_empty());
+        let visit = page.row_visits[&key];
+        page.selected = Some((key.clone(), visit));
+        page.begin_details(&a.addr, Some(visit));
+
+        page.sort_asc = false;
+        let second = page.sort_rows(all.clone().into_iter().rev().collect());
+        assert_eq!(second.iter().map(|(_, row)| row).collect::<Vec<_>>(), vec![&a, &b, &c]);
+        assert!(page.reconcile_rows(&second).is_empty());
+        page.sort = SortCol::Players;
+        for asc in [false, true] {
+            page.sort_asc = asc;
+            let sorted = page.sort_rows(all.clone());
+            assert_eq!(sorted.iter().find(|(k, _)| k == &key).map(|(_, row)| row), Some(&a));
+            assert!(page.reconcile_rows(&sorted).is_empty());
+            assert_eq!(page.selected, Some((key.clone(), visit)));
+            assert_eq!(page.detail_visit, Some(visit));
+        }
+        let vanished = page.sort_rows(vec![b, c]);
+        assert_eq!(page.reconcile_rows(&vanished), vec![visit]);
+        assert!(page.selected.is_none() && page.details.is_none());
+        let reappeared = page.sort_rows(vec![a, placeholder]);
+        page.reconcile_rows(&reappeared);
+        assert_ne!(page.row_visits[&key], visit);
+        assert!(page.selected.is_none());
+    }
+
+    #[test]
+    fn w53_cancelled_first_refresh_does_not_claim_a_confirmed_empty_snapshot() {
+        let mut page = Servers::default();
+        let old = page.begin_internet_request().0;
+        page.retire_list_refresh(ServerTab::Internet);
+        page.apply_internet_reply(old, &Ok(vec![]));
+        assert!(!page.show_list_empty(false, false));
+        let fresh = page.begin_internet_request().0;
+        page.apply_internet_reply(fresh, &Ok(vec![]));
+        assert!(page.show_list_empty(false, false));
+
+        page.set_tab(ServerTab::Lan);
+        page.lan_req = Some(fresh + 1);
+        page.lan_loading = true;
+        page.retire_list_refresh(ServerTab::Lan);
+        page.apply_lan_reply(fresh + 1, &[]);
+        assert!(!page.show_list_empty(false, false));
+        page.lan_req = Some(fresh + 2);
+        page.lan_loading = true;
+        page.apply_lan_reply(fresh + 2, &[]);
+        assert!(page.show_list_empty(false, false));
+    }
+
+    #[test]
+    fn w53_nonresponding_duplicate_does_not_supply_a_search_match() {
+        let mut page = Servers::default();
+        let known = GameServerEntry { name: "stable".into(), ping_ms: 2, ..row(42, 27016, 7) };
+        let duplicate = GameServerEntry { name: "retired".into(), ping_ms: 0, ..known.clone() };
+        page.search = "retired".into();
+        assert!(page.filter_rows(vec![duplicate.clone(), known.clone()], false).is_empty());
+        page.search = "stable".into();
+        assert_eq!(page.filter_rows(vec![duplicate, known.clone()], false), vec![(ServerRowKey::from(&known), known)]);
     }
 
     #[test]
