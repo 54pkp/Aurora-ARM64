@@ -26997,9 +26997,72 @@ mod m33j_install_entry_tests {
     const OWNER: u64 = 71;
     const LOGIN: u64 = 3;
 
-    fn private_case(run: impl FnOnce()) {
+    const DONE: &str = "M33J-INSTALL-FIXTURE-DONE";
+
+    #[derive(Clone, Copy)]
+    enum InstallCase { Churn, Scrim }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    enum InstallPhase {
+        Child = b'c', Construct = b'h', Constructed = b'H',
+        FindTarget = b't', TargetVisible = b'T', Reprobe = b'p',
+        LatestProbe = b'P', ScrimRelease = b'x', Cancelled = b'X',
+        Reopen = b'r', FreshSubmit = b's',
+    }
+
+    impl InstallCase {
+        fn prefix(self) -> &'static str {
+            match self {
+                Self::Churn => "M38J/install/churn:",
+                Self::Scrim => "M38J/install/scrim:",
+            }
+        }
+
+        // Captured by the private parent; a child abort need not unwind or flush libtest.
+        fn mark(self, phase: InstallPhase) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "{}{}", self.prefix(), phase as u8 as char);
+        }
+
+        fn last_phase(self, stderr: &[u8]) -> Option<InstallPhase> {
+            use InstallPhase::*;
+            const PHASES: &[InstallPhase] = &[Child, Construct, Constructed, FindTarget,
+                TargetVisible, Reprobe, LatestProbe, ScrimRelease, Cancelled, Reopen, FreshSubmit];
+            stderr.split_inclusive(|b| *b == b'\n').rev().find_map(|line| {
+                let line = line.strip_suffix(b"\n")?;
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                let [code] = line.strip_prefix(self.prefix().as_bytes())? else { return None };
+                PHASES.iter().copied().find(|phase| *phase as u8 == *code)
+            })
+        }
+
+        fn require_success(self, out: &std::process::Output) {
+            use std::io::Write as _;
+            // A phase is diagnostic only: neither a marker nor exit 0 replaces the DONE witness.
+            let done = String::from_utf8_lossy(&out.stdout).contains(DONE);
+            if !out.status.success() || !done {
+                // ExitStatus displays the exit code or terminating signal. Never replay child bytes.
+                let _ = writeln!(std::io::stderr().lock(), "{} status={} DONE={} last_phase={:?}",
+                    self.prefix(), out.status, done, self.last_phase(&out.stderr));
+            }
+            assert!(out.status.success() && done, "private install fixture failed");
+        }
+    }
+
+    #[test]
+    fn m38j_install_phase_requires_complete_case_scoped_static_record() {
+        let bytes = b"M38J/install/churn:h\nM38J/install/scrim:x\nM38J/install/churn:T\r\n\
+            M38J/install/churn:?\nnoise M38J/install/churn:s\nM38J/install/churn:suffix\n\
+            M38J/install/churn:s";
+        assert_eq!(InstallCase::Churn.last_phase(bytes), Some(InstallPhase::TargetVisible));
+        assert_eq!(InstallCase::Scrim.last_phase(bytes), Some(InstallPhase::ScrimRelease));
+        assert_eq!(InstallCase::Churn.last_phase(b"M38J/install/churn:?\n"), None);
+        assert_eq!(InstallCase::Churn.last_phase(DONE.as_bytes()), None);
+    }
+
+    fn private_case(case: InstallCase, run: impl FnOnce()) {
         const CHILD: &str = "AURORA_W53_M33J_INSTALL_FIXTURE";
-        const DONE: &str = "M33J-INSTALL-FIXTURE-DONE";
         if std::env::var_os(CHILD).is_none() {
             let home = tempfile::tempdir().unwrap();
             let thread = std::thread::current();
@@ -27011,9 +27074,10 @@ mod m33j_install_entry_tests {
             for key in ["HOME","USERPROFILE","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME",
                 "XDG_DATA_HOME","XDG_CACHE_HOME","STEAM_ROOT"] { child.env(key,home.path()); }
             let out = child.output().unwrap();
-            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            case.require_success(&out);
             return;
         }
+        case.mark(InstallPhase::Child);
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
         struct Reset;
@@ -27131,7 +27195,8 @@ mod m33j_install_entry_tests {
             shapes
         }
         fn neutral(&mut self) { self.frame(false,None,vec![]); }
-        fn select_visible(&mut self) {
+        fn select_visible(&mut self, case: InstallCase) {
+            case.mark(InstallPhase::FindTarget);
             // Start from the actually published current visit/batch, not a
             // remembered path ID or a row position from the previous layout.
             self.neutral();
@@ -27260,6 +27325,7 @@ mod m33j_install_entry_tests {
             assert!(!self.ready());
             // Exactly one fresh affirmative A after the two real visible
             // observations; retain the accepted LibraryId, not just the path.
+            case.mark(InstallPhase::TargetVisible);
             self.frame(true,Some(key),vec![]);
             let _=current_key(self);
             assert_eq!(self.chosen(),target);
@@ -27306,9 +27372,12 @@ mod m33j_install_entry_tests {
 
     #[test]
     fn w53_install_inventory_churn_coalesces_latest_probe_without_retaining_consent() {
-        private_case(||{
+        const CASE: InstallCase = InstallCase::Churn;
+        private_case(CASE, ||{
             for (scale,lang) in [(1.,i18n::Lang::English),(1.42,i18n::Lang::SimplifiedChinese),(1.5,i18n::Lang::English)] {
+                CASE.mark(InstallPhase::Construct);
                 let mut h=Harness::new(scale,lang,false);
+                CASE.mark(InstallPhase::Constructed);
                 let target=PathBuf::from("/__aurora_m33j_mock__/target");
                 let flags: Vec<_>=(0..8).map(|i|PathBuf::from(format!("/__aurora_m33j_mock__/inventory-{i}"))).collect();
                 let snapshot=|i:usize|vec![target.clone(),flags[i].clone()];
@@ -27319,10 +27388,11 @@ mod m33j_install_entry_tests {
                 let mut pending=launcher_fixture::take();
                 assert_eq!(pending.len(),1);
                 assert!(pending.pop().unwrap().publish(rows()));
-                h.select_visible();
+                h.select_visible(CASE);
                 assert_eq!(h.chosen(),target);
                 assert_eq!(h.dispatched(),0);
 
+                CASE.mark(InstallPhase::Reprobe);
                 for i in [1,2] {
                     h.set_inventory(&snapshot(i));
                     h.neutral();
@@ -27354,12 +27424,14 @@ mod m33j_install_entry_tests {
                 assert_eq!(latest[0].choice,target);
                 assert_eq!(latest[0].root,h.app.local.steam_root);
                 assert!(Arc::ptr_eq(&latest[0].rows,&h.picker().rows));
+                CASE.mark(InstallPhase::LatestProbe);
                 pending.append(&mut latest);
                 assert_eq!(pending.len(),2);
 
                 let visit=h.bp.page_focus_epoch;
                 assert!(close_install_visit(&mut h.bp,GAME,visit,5.));
                 assert_eq!(h.bp.stack,vec![Page::Game(GAME)]);
+                CASE.mark(InstallPhase::Reopen);
                 h.bp.open(Page::Install(GAME),6.);
                 h.seed();
                 h.set_inventory(&snapshot(6));
@@ -27383,8 +27455,9 @@ mod m33j_install_entry_tests {
                 h.neutral();
                 assert!(!h.ready());
                 assert_eq!(h.dispatched(),0);
-                h.select_visible();
+                h.select_visible(CASE);
                 let go=h.footer();
+                CASE.mark(InstallPhase::FreshSubmit);
                 for _ in 0..6 {
                     if h.bp.page()!=Page::Install(GAME) { break; }
                     h.frame(true,Some(go),vec![]);
@@ -27399,16 +27472,19 @@ mod m33j_install_entry_tests {
 
     #[test]
     fn w53_install_scrim_cancel_blocks_same_frame_pad_commit_and_single_pop() {
-        private_case(||{
+        const CASE: InstallCase = InstallCase::Scrim;
+        private_case(CASE, ||{
             for (scale,lang,short) in [(1.,i18n::Lang::English,false),(1.42,i18n::Lang::SimplifiedChinese,false),(1.5,i18n::Lang::English,true)] {
+                CASE.mark(InstallPhase::Construct);
                 let mut h=Harness::new(scale,lang,short);
+                CASE.mark(InstallPhase::Constructed);
                 let target=PathBuf::from("/__aurora_m33j_mock__/target");
                 h.set_inventory(&[target.clone()]);
                 h.neutral();
                 let mut jobs=launcher_fixture::take();
                 assert_eq!(jobs.len(),1);
                 assert!(jobs.pop().unwrap().publish(vec![(target.clone(),synthetic_probe(&target,33,64))]));
-                h.select_visible();
+                h.select_visible(CASE);
                 let go=h.footer();
                 // Unpaired outside release must not cancel or submit.
                 let point=h.outside();
@@ -27419,13 +27495,16 @@ mod m33j_install_entry_tests {
                 // receives a real click (the strip is not a Focus item).
                 h.frame(false,Some(go),Harness::touch(point,true));
                 let visited=h.bp.page_focus_epoch;
+                CASE.mark(InstallPhase::ScrimRelease);
                 h.frame(true,Some(go),Harness::touch(point,false));
                 assert_eq!(h.dispatched(),0,"Cancel owns the whole terminating frame");
                 assert_eq!(h.bp.stack,vec![Page::Game(GAME)],"exactly one pop");
+                CASE.mark(InstallPhase::Cancelled);
                 assert!(!close_install_visit(&mut h.bp,GAME,visited,10.));
 
                 // Reopen; actual fresh A is permitted once, only after the
                 // new target and capacity have been independently presented.
+                CASE.mark(InstallPhase::Reopen);
                 h.bp.open(Page::Install(GAME),11.);
                 h.seed();
                 h.neutral();
@@ -27445,6 +27524,7 @@ mod m33j_install_entry_tests {
                 assert!(!h.ready());
                 h.bp.back(12.);
                 assert_eq!(h.bp.stack,vec![Page::Game(GAME)]);
+                CASE.mark(InstallPhase::Reopen);
                 h.bp.open(Page::Install(GAME),13.);
                 h.seed();
                 h.set_inventory(&[target.clone()]);
@@ -27452,10 +27532,11 @@ mod m33j_install_entry_tests {
                 let mut jobs=launcher_fixture::take();
                 assert_eq!(jobs.len(),1);
                 assert!(jobs.pop().unwrap().publish(vec![(target.clone(),synthetic_probe(&target,33,64))]));
-                h.select_visible();
+                h.select_visible(CASE);
                 let go=h.footer();
                 // Repeated physical fresh confirms cannot pop or dispatch a
                 // different visit once the first receipt retired this page.
+                CASE.mark(InstallPhase::FreshSubmit);
                 if scale==1.42 {
                     // The true painted button remains a valid fresh pointer
                     // target, independent of the scrim's retired contact.
