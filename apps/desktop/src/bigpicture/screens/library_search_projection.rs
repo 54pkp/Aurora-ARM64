@@ -544,6 +544,21 @@ impl Visit {
         self.arrival == Some(arrival) && self.owner.as_ref() == Some(owner)
     }
 
+    /// Local OSK focus may survive only the link bit changing. A Store
+    /// permission, language, country, account, visit or edit change is not
+    /// this transition. A relogin has already retired the owner in sync_session.
+    pub(super) fn editor_link_changed(&self, next: &Owner, arrival: u64) -> bool {
+        self.arrival == Some(arrival) && self.owner.as_ref().is_some_and(|old|
+            old.account != 0 && !old.demo && old.online != next.online
+            && old.account == next.account && old.language == next.language
+            && old.country == next.country && old.demo == next.demo
+            && old.store_allowed == next.store_allowed)
+    }
+
+    pub(super) fn editor_edit_is(&self, query: &str, epoch: u64) -> bool {
+        self.query == query && self.edit_epoch == epoch
+    }
+
     /// A blank field after a typed query is a reset, not an editor return
     /// that may carry the prior query's selected result into the idle grid.
     pub(super) fn clears_typed_query(&self, next: &str) -> bool {

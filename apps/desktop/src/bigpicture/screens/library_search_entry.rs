@@ -494,6 +494,8 @@ struct SearchTabExt {
     transition_frame: Option<u64>,
     keyboard_return_pending: bool,
     keyboard_result: Option<(SearchTab, EditorResult)>,
+    keyboard_origin_edit: Option<u64>,
+    keyboard_crossed_link: bool,
     scroll_repaint: Option<(u32, u32)>,
     continuation_focus: Option<StoreContinuationFocus>,
     library_games_count: Option<usize>,
@@ -550,6 +552,34 @@ impl SearchTabExt {
         }
         let selected = if cleared { None } else { visit.editor_result() };
         self.observe_keyboard_result(open, foreground, same_view, selected)
+    }
+
+    // A keyboard hint is paint-only, never permission for an old row key.
+    // Preserve the existing same-view edit behavior. Once the link changes,
+    // only an unchanged edit and an exact Library/shortcut identity may cross.
+    fn observe_keyboard_owner(
+        &mut self, open: bool, foreground: bool, same_view: bool, visit: &Visit,
+        owner: &Owner, query: &str, epoch: u64, arrival: u64,
+    ) -> Option<Option<EditorResult>> {
+        if open && !self.keyboard_return_pending {
+            self.keyboard_origin_edit = Some(epoch);
+            self.keyboard_crossed_link = false;
+        }
+        let link = !same_view && visit.editor_link_changed(owner, arrival);
+        self.keyboard_crossed_link |= link;
+        if (!same_view && !link) || !visit.editor_edit_is(query, epoch) {
+            self.keyboard_origin_edit = None;
+        }
+        let answer = self.observe_keyboard_for_visit(open, foreground, same_view || link, visit, query);
+        if self.keyboard_crossed_link {
+            let original = self.keyboard_origin_edit == Some(epoch);
+            let local = |hint: &EditorResult| original
+                && matches!(hint, EditorResult::App(Source::Library, _) | EditorResult::Shortcut(_));
+            self.keyboard_result = self.keyboard_result.filter(|(_, hint)| local(hint));
+            answer.map(|hint| hint.filter(local))
+        } else {
+            answer
+        }
     }
 
     /// The root captures the page's top before preparing this visit, and
@@ -3672,8 +3702,9 @@ impl Entry {
         } else { focused_grid };
         let prior_focus = bp.focus.current;
         let same_editor_visit = visit.same_editor_visit(&owner, arrival);
-        let keyboard_return = ext.observe_keyboard_for_visit(bp.search_osk_open,
-            owns_editor && !editor_fenced, same_editor_visit, &visit, bp.query.trim());
+        let keyboard_return = ext.observe_keyboard_owner(bp.search_osk_open,
+            owns_editor && !editor_fenced, same_editor_visit, &visit, &owner,
+            bp.query.trim(), prepared_edit_epoch, arrival);
         // The persistent expanded field, not the selected category, owns
         // continuing physical/IME edits even as the result keys are retired.
         let retain_header = owns_editor && prior_focus == Some(top_search_id())
@@ -8631,8 +8662,125 @@ mod w53_search_frames {
                 paint_ime(&mut frames, app, &mut bp, None);
                 assert_eq!(bp.focus.current, Some(expected));
             }
+            // Real empty-field X (nonempty X is Clear), then the first OSK
+            // paint sees a new Link. Exercise the actual page + overlay B
+            // chain, rather than preselecting search_osk_open or a new row.
+            for pct in [100, 150] {
+                for (reconnect, deleted) in [(false, false), (true, false), (true, true)] {
+                    use crate::bigpicture::osk::{OskInput, OverlayAction, draw_overlay};
+                    app.state.link = client::Link::Online;
+                    app.state.country = "CN".into();
+                    app.state.apps = Some([(41, owned(41, "Portal".into()))].into_iter().collect());
+                    app.apps_rev += 1;
+                    let mut bp = BigPicture::default();
+                    bp.active = true;
+                    bp.open(Page::Search, 1.0);
+                    bp.search_osk_open = false;
+                    bp.osk.nav_sounds = false;
+                    let mut frames = Frames::new(pct);
+                    frames.ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
+                        crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
+                    crate::bigpicture::nav_sound::publish_ui_sounds_preference(&frames.ctx, false);
+                    let frame = |frames: &mut Frames, bp: &mut BigPicture, app: &mut crate::app::SteamApp,
+                                 x: bool, back: bool, stale_a: bool| {
+                        let mut actions = Vec::new();
+                        frames.frame(app, bp, stale_a, |bp, ui, f| {
+                            f.x = x;
+                            let top = f.view.top() - bp.scroller("page").pos;
+                            super::super::search(bp, ui, f, top);
+                            if bp.search_osk_open {
+                                actions = draw_overlay(&mut bp.osk, ui, &f.t, f.s,
+                                    ui.clip_rect(), f.now, "Done", OskInput { back, ..Default::default() });
+                                if actions.contains(&OverlayAction::Hide) { bp.close_osk(); }
+                            } else {
+                                bp.focus.end(&[tab_focus_id(SearchTab::All)], top_search_id());
+                            }
+                        });
+                        actions
+                    };
+                    frame(&mut frames, &mut bp, app, false, false, false);
+                    let old = FocusAnchor::Row(frames.visit().key(Source::Library, 41));
+                    bp.focus.current = Some(focus_id(old));
+                    frame(&mut frames, &mut bp, app, false, false, false);
+                    assert_eq!(frames.visit().focus_anchor(), Some(old));
+                    frame(&mut frames, &mut bp, app, true, false, false);
+                    assert!(bp.search_osk_open && bp.query.is_empty());
+                    app.state.link = client::Link::Offline;
+                    frame(&mut frames, &mut bp, app, false, false, false);
+                    if reconnect { app.state.link = client::Link::Online; }
+                    if deleted {
+                        // Still genuine results with the same title: another
+                        // Steam AppID and the seeded non-Steam "Portal" rows.
+                        app.state.apps = Some([(99, owned(99, "Portal".into()))].into_iter().collect());
+                        app.apps_rev += 1;
+                    }
+                    frame(&mut frames, &mut bp, app, false, false, false);
+                    bp.osk.seed_bounded_pinyin_fixture("shi");
+                    let first = frame(&mut frames, &mut bp, app, false, true, false);
+                    assert!(first.is_empty() && bp.search_osk_open && !bp.osk.composing(),
+                        "first B cancels the uncommitted candidate without closing Search");
+                    frame(&mut frames, &mut bp, app, false, false, false);
+                    assert_eq!(frame(&mut frames, &mut bp, app, false, true, false), [OverlayAction::Hide]);
+                    assert!(!bp.search_osk_open);
+                    frames.stale_release = true;
+                    frame(&mut frames, &mut bp, app, false, false, true);
+                    let current = FocusAnchor::Row(frames.visit().key(Source::Library, 41));
+                    assert_ne!(old, current, "old input generation was retired");
+                    let expected = if deleted { tab_focus_id(SearchTab::All) } else { focus_id(current) };
+                    assert_eq!(bp.focus.current, Some(expected), "{pct}% after link change");
+                    assert_eq!(bp.page(), Page::Search, "the close cannot activate any row");
+                    assert!(bp.query.is_empty() && bp.submitted.is_empty());
+                    assert_eq!(bp.osk.caret, 0);
+                    frame(&mut frames, &mut bp, app, false, false, false);
+                    assert_eq!(bp.focus.current, Some(expected));
+                    assert!(!frames.ctx.data(|d| d.get_temp::<SearchTabExt>(ext_key())).unwrap().keyboard_return_pending);
+                }
+            }
         });
     }
+
+    #[test]
+    fn m44m_link_return_never_reuses_store_edit_or_authority() {
+        let owner = Owner {
+            account: 42, language: "english", country: Some("US".into()),
+            online: true, demo: false, store_allowed: true,
+        };
+        for change in 0..7 {
+            let mut visit = Visit::default();
+            visit.sync_session((1, 1));
+            visit.sync(owner.clone(), "typed", 2, 1, false);
+            let source = if change == 0 { Source::Store } else { Source::Library };
+            let original = visit.key(source, 41);
+            assert!(visit.current(original, &owner, "typed", 2));
+            visit.remember_focus(FocusAnchor::Row(original));
+            let mut ext = SearchTabExt::default();
+            let observe = |ext: &mut SearchTabExt, v: &Visit, o: &Owner, query: &str, epoch, arrival, open| {
+                ext.observe_keyboard_owner(open, true, v.same_editor_visit(o, arrival), v,
+                    o, query, epoch, arrival)
+            };
+            assert_eq!(observe(&mut ext, &visit, &owner, "typed", 2, 1, true), None);
+            let offline = Owner { online: false, ..owner.clone() };
+            assert_eq!(observe(&mut ext, &visit, &offline, "typed", 2, 1, true), None);
+            visit.sync(offline, "typed", 2, 1, false);
+            let mut next = owner.clone();
+            let (mut query, mut epoch, mut arrival) = ("typed", 2, 1);
+            match change {
+                0 => {}, // Late Store receipt after reconnect, even for the same app.
+                1 => { query = "other"; epoch = 3; },
+                2 => { epoch = 3; }, // Edited away and back to the same spelling.
+                3 => { next.account += 1; },
+                4 => { visit.sync_session((1, 2)); },
+                5 => { arrival = 2; },
+                _ => { next.store_allowed = false; },
+            }
+            let _ = observe(&mut ext, &visit, &next, query, epoch, arrival, true);
+            visit.sync(next.clone(), query, epoch, arrival, false);
+            assert!(!visit.current(original, &next, query, epoch), "retired key, case {change}");
+            assert!(observe(&mut ext, &visit, &next, query, epoch, arrival, false).flatten().is_none(),
+                "a stale result cannot be projected back, case {change}");
+        }
+    }
+
     fn item(id: AppId) -> store::Item {
         store::Item { app_id: id, name: format!("Synthetic {id}"), header: String::new(),
             large: None, price: Default::default(), windows: false }
