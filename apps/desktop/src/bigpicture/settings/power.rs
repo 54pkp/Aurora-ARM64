@@ -279,6 +279,23 @@ impl PowerPreferenceIo {
         Some(ticket)
     }
 
+    // The visible percentage remains the last accepted preference until the local
+    // save returns. Only this exact visit/source may show the new requested target.
+    fn saving_charge(&self, scope: ChargeScope, saved: PowerPreferenceReadback,
+        now: Instant, frame: u64) -> Option<armada_power::ChargeLimitPolicy> {
+        let ticket = self.pending.as_ref()?;
+        let PowerPreferenceWork::Charge { before, after, scope: origin, .. } = &ticket.work else { return None; };
+        (self.accepts(ticket, now, frame) && scope == *origin && saved.charge == Some(*before))
+            .then_some(*after)
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn charge_contact_epoch(&self, scope: ChargeScope, frame: u64) -> Option<(u64, u64, u64)> {
+        (self.boundary == Some(scope.boundary()) && self.view_live(self.view, frame)
+            && self.pending.is_none() && self.charge_follow.is_none())
+            .then_some((self.view, self.next_id, self.charge_authority))
+    }
+
     fn idle_review_browse_only(&self, now: Instant, frame: u64) -> bool {
         // Input is captured before the page consumes the mailbox. A receipt
         // cannot authorize the confirmation batch that arrived alongside it.
@@ -549,7 +566,17 @@ fn queue_power_edit(f: &Frame, ctx: &egui::Context, gate: ChargeGate, work: Powe
     let ticket = ctx.data_mut(|d| {
         let mut io = d.get_temp::<PowerPreferenceIo>(power_io_key())?;
         if io.boundary != Some(gate.scope.boundary()) || io.pending.is_some() { return None; }
+        let charge = matches!(&work, PowerPreferenceWork::Charge { .. });
+        let journal = if charge { d.get_temp::<ChargeJournal>(journal_key()) } else { None };
+        if journal.as_ref().is_some_and(|j| j.result.is_none()
+            && j.request.ticket == CHARGE_REQUEST.load(std::sync::atomic::Ordering::Acquire)) { return None; }
         let ticket = io.start(work, now)?;
+        // This accepted gesture owns the feedback slot immediately, not after
+        // its asynchronous preference write. A rejected gesture retires nothing.
+        if charge {
+            if journal.is_some_and(|j| j.result.is_some()) { d.remove::<ChargeJournal>(journal_key()); }
+            d.remove::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR));
+        }
         d.insert_temp(power_io_key(), io);
         Some(ticket)
     });
@@ -626,10 +653,10 @@ struct BatterySourceFence {
 
 impl BatterySourceFence {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    fn observe(mut self, source: Option<IdlePowerSource>, requested: Instant) -> Self {
+    fn observe(mut self, source: Option<IdlePowerSource>, published: Instant) -> Self {
         if let Some(source) = source {
             if self.last_known.is_some_and(|prior| prior != source) {
-                self.changed_at = Some(requested);
+                self.changed_at = Some(published);
             }
             self.last_known = Some(source);
         }
@@ -667,9 +694,8 @@ impl ChargePowerObservation {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn observe(previous: Option<Self>, boundary: ChargeScope, requested: Instant, published: Instant,
         source: Option<IdlePowerSource>) -> Self {
-        let battery = previous
-            .filter(|p| p.boundary.wake == boundary.wake)
-            .map_or_else(BatterySourceFence::default, |p| p.battery);
+        let previous_pack_source = previous.filter(|p| p.boundary.wake == boundary.wake);
+        let mut battery = previous_pack_source.map_or_else(BatterySourceFence::default, |p| p.battery);
         let previous = previous.filter(|p| p.boundary == boundary);
         let old = previous.map_or(ChargePowerStamp::default(), |p| p.stamp);
         // A delayed result must not re-open a revision that was already stale
@@ -678,7 +704,14 @@ impl ChargePowerObservation {
         let expired = previous.is_some_and(|p| old.source.is_some()
             && !idle_power_fresh(p.requested, published));
         let revision = if old.source != source || expired { old.revision.wrapping_add(1) } else { old.revision };
-        let battery = battery.observe(source, requested);
+        // A cable can have gone away and come back while its provider had
+        // no usable reading. Equal AC and threshold bits do not revive the
+        // previous pack sample. An uninterrupted same-source refresh is neutral.
+        if source.is_some() && previous_pack_source.is_some_and(|p| p.battery.last_known.is_some()
+            && (p.stamp.source.is_none() || !idle_power_fresh(p.requested, published))) {
+            battery.changed_at = Some(published);
+        }
+        let battery = battery.observe(source, published);
         Self { boundary, requested, stamp: ChargePowerStamp { revision, source }, battery }
     }
 }
@@ -1366,6 +1399,11 @@ fn charge_threshold_scope_id(visit: u64, wake: u64, power_revision: u64, prefere
 pub(super) fn charge_threshold_input_scope(ctx: &egui::Context, visit: u64) -> Option<Id> {
     let gate = ChargeGate::capture(ctx, visit);
     let prefs = preference_readback(ctx)?;
+    // A press cannot survive an edit which starts and fails between paints,
+    // even if the saved percentage and the capability both compare equal.
+    let frame = ctx.cumulative_frame_nr();
+    let epoch = ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key()))?
+        .charge_contact_epoch(gate.scope, frame)?;
     let memo = ctx.data(|d| {
         let ticket = CHARGE_REQUEST.load(std::sync::atomic::Ordering::Acquire);
         d.get_temp::<ChargeProbeMemo>(cap_key()).filter(|m| m.belongs_to(gate.scope, ticket))
@@ -1379,7 +1417,7 @@ pub(super) fn charge_threshold_input_scope(ctx: &egui::Context, visit: u64) -> O
         return None;
     }
     Some(charge_threshold_scope_id(visit, gate.scope.wake, gate.scope.power.revision,
-        prefs.charge_revision, memo.ticket, memo.request, *sampled))
+        prefs.charge_revision, memo.ticket, memo.request, *sampled).with(epoch))
 }
 
 fn charge_threshold_row(saved: Option<armada_power::ChargeLimitPolicy>, enabled: bool, note: &str, step: StepAct) -> Row {
@@ -1924,7 +1962,10 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     out.push(Row::Info { label: t!("Battery").into(),
         value: format!("{} · {}: {source}", display_status.label(locale), t!("Power source")) });
     let mut retry_ticket = None;
-    if following_saved || follow_retired {
+    if let Some(target) = io.saving_charge(charge_scope, prefs, now, ctx.cumulative_frame_nr())
+        .filter(|_| scope_live && confirmed_owner) {
+        out.push(Row::Info { label: t!("Charge limit request").into(), value: charge_pending_description(target) });
+    } else if following_saved || follow_retired {
         let value = if following_saved { ChargeView::Waiting.message() }
             else { t!("Charge limit review expired; effect not confirmed") };
         out.push(Row::Info { label: t!("Charge limit request").into(), value: value.into() });
@@ -3448,6 +3489,13 @@ mod a04_idle_preference_tests {
                 scope: gate.scope, ticket: epoch, request: t(0), running: false,
                 observed: Some((t(0), probe(cap.clone()))),
             });
+            if matches!(case, FollowCase::Same | FollowCase::FailedSave) {
+                d.insert_temp(journal_key(), ChargeJournal {
+                    scope: gate.scope, saved: baseline,
+                    request: armada_power::ChargeRequest { ticket: epoch, before: armada_power::ChargeCapability::for_test(1, 79), policy: eighty },
+                    result: Some(armada_power::ChargeResult::Applied(80)), evidence: Default::default(),
+                });
+            }
             if case == FollowCase::Retry {
                 d.insert_temp(journal_key(), ChargeJournal {
                     scope: gate.scope, saved: baseline,
@@ -3458,7 +3506,17 @@ mod a04_idle_preference_tests {
             }
         });
 
-        follow_frame(ctx, textures, app, bp, t(14_900), secs(14_900), true, Some(case));
+        let before_input = follow_frame(ctx, textures, app, bp, t(14_900), secs(14_900), true, Some(case));
+        if matches!(case, FollowCase::Same | FollowCase::FailedSave) {
+            let old_success = format!("{}: 80%", t!("Charge limit applied"));
+            assert!(has_status(&before_input, &old_success), "old ticket really was visible before input");
+            let during = follow_frame(ctx, textures, app, bp, t(14_910), secs(14_910), true, None);
+            assert!(has_status(&during, &charge_pending_description(desired)));
+            assert!(!has_status(&during, &old_success));
+            assert!(during.iter().any(|r| matches!(r, Row::Choice { key, value, at_end: true, .. }
+                if key == CHARGE_THRESHOLD_ROW_KEY && value == "80%")), "pending is not a saved 81%");
+            assert!(charge_journal(ctx).is_none(), "no old hardware success or speculative hardware dispatch");
+        }
         let edit = ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).unwrap().pending.unwrap();
         let PowerPreferenceWork::Charge { before, after, .. } = &edit.work else { panic!("expected real charge row action"); };
         assert_eq!((*before, *after), (baseline_policy, desired));
@@ -5148,6 +5206,72 @@ mod w16_charge_pref_tests{
                 }
             }
         }
+    }
+
+    #[test]
+    fn m42n_charge_contact_and_pending_target_do_not_cross_a_failed_edit_or_replug() {
+        use armada_power::ChargeLimitPolicy;
+        use IdlePowerSource::{Ac, Battery};
+        let now = Instant::now();
+        let boundary = ChargeScope { visit: 9, wake: 3, input: None, power: ChargePowerStamp::default() };
+        let origin = ChargeScope { power: ChargePowerStamp { revision: 2, source: Some(Ac) }, ..boundary };
+        let old = ChargeLimitPolicy { enabled: true, threshold_pct: 80 };
+        // The released right arrow wins over the simultaneous left repeat,
+        // exactly as in the native range painter; only that chosen edge is saved.
+        let chosen = super::super::system::recording_slider_input_delta(
+            Some(Dir::Left), Some(-1), (false, true), (false, false));
+        assert_eq!(chosen, Some(1));
+        let next = adjust_charge_threshold(old, chosen.unwrap()).unwrap();
+        assert_eq!(next.threshold_pct, 81);
+        let prefs = PowerPreferenceReadback { visit: 9, wake: 3, sampled: now,
+            charge_revision: 4, sleep_revision: 0, charge: Some(old), sleep: None };
+        let mut io = PowerPreferenceIo::default();
+        io.present(Some(boundary), 10);
+        let press = io.charge_contact_epoch(origin, 10).unwrap();
+        let work = PowerPreferenceWork::Charge { before: old, after: next, scope: origin, apply: None };
+        let edit = io.start(work.clone(), now).unwrap();
+        assert!(io.start(work, now).is_none(), "same-frame repeat cannot replace the admitted target");
+        assert_eq!(io.saving_charge(origin, prefs, now, 10), Some(next));
+        for (revision, source) in [(3, Battery), (4, Ac)] {
+            let changed = ChargeScope { power: ChargePowerStamp { revision, source: Some(source) }, ..origin };
+            assert_eq!(io.saving_charge(changed, prefs, now, 10), None);
+        }
+        assert_eq!(io.charge_contact_epoch(origin, 10), None);
+        assert!(io.complete(edit.id, PowerPreferenceResult::Charge { observed: Some(old), saved: false }));
+        assert!(io.take(now, 10).is_some());
+        assert_eq!(io.saving_charge(origin, prefs, now, 10), None);
+        let fresh = io.charge_contact_epoch(origin, 10).unwrap();
+        assert_ne!(press, fresh, "an unchanged readback cannot re-arm a prior touch release");
+        assert_eq!(io.charge_contact_epoch(origin, 11), Some(fresh));
+        assert_eq!(io.charge_contact_epoch(origin, 12), None, "unpainted visit");
+    }
+
+    #[test]
+    fn m42n_charge_pack_recovery_does_not_revive_identical_pre_gap_readings() {
+        use IdlePowerSource::{Ac, Battery};
+        let t = Instant::now();
+        let boundary = ChargeScope { visit: 7, wake: 3, input: None, power: ChargePowerStamp::default() };
+        let observed = |prev, at, src| ChargePowerObservation::observe(prev, boundary, at, at, src);
+        let ac = observed(None, t, Some(Ac));
+        let stable = observed(Some(ac), t + Duration::from_millis(10), Some(Ac));
+        assert!(stable.battery.after_change(Some(t)), "uninterrupted refresh preserves a live pack");
+        let lost = observed(Some(stable), t + Duration::from_millis(20), None);
+        let requested = t + Duration::from_millis(30);
+        let recovered = t + Duration::from_millis(40);
+        let returned = ChargePowerObservation::observe(Some(lost), boundary, requested, recovered, Some(Ac));
+        assert_ne!(returned.stamp, ac.stamp);
+        assert!(returned.battery.matches_source(Some(true)));
+        assert!(!returned.battery.matches_source(Some(false)));
+        assert!(!returned.battery.after_change(Some(t)), "equal AC/threshold after an unknown interval is not the old sample");
+        assert!(!returned.battery.after_change(None));
+        assert!(!returned.battery.after_change(Some(requested)), "a pack from inside the recovery read is not newer than its evidence");
+        assert!(returned.battery.after_change(Some(recovered)));
+        let expired = recovered + IDLE_POWER_MAX_AGE;
+        let resumed = observed(Some(returned), expired, Some(Ac));
+        assert!(!resumed.battery.after_change(Some(recovered)), "silence and an explicit failed observation both break continuity");
+        let unplugged = observed(Some(resumed), expired + Duration::from_millis(10), Some(Battery));
+        assert!(!unplugged.battery.matches_source(Some(true)));
+        assert!(unplugged.battery.matches_source(Some(false)));
     }
 
     #[test]
