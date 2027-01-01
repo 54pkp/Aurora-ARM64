@@ -58,13 +58,30 @@ impl SettingsSaveCancel {
     }
 }
 
+// A Properties page can browse a different game while the original launch
+// remains active. Only the viewed AppID may consume its exact passive receipt.
+fn settings_save_receipt_for_view(
+    lifecycle: &crate::app::client_lifecycle::RecordingUiLifecycle,
+    launch: crate::app::client_lifecycle::RecordingIdentity,
+    game: Option<AppId>,
+    login: u64,
+    now: Instant,
+) -> Option<(&recording::RecordingScope, u64, RecentRecordingState)> {
+    if game.is_some_and(|game| launch.1 != game) {
+        return None;
+    }
+    lifecycle.settings_save_reentry(launch, login, now)
+}
+
 pub(in crate::bigpicture) fn observed_settings_save(
     app: &SteamApp, game: Option<AppId>,
 ) -> Option<SettingsSaveFeedback> {
     if app.recording_private_surface() { return None; }
-    let launch = recording_identity(app).filter(|launch| game.is_none_or(|game| launch.1 == game))?;
+    let launch = recording_identity(app)?;
     let login = app.state.launch_epoch;
-    let (scope, job, state) = app.recording_ui.settings_save_reentry(launch, login, Instant::now())?;
+    let (scope, job, state) = settings_save_receipt_for_view(
+        &app.recording_ui, launch, game, login, Instant::now(),
+    )?;
     let mut cancel = None;
     let busy = matches!(state, RecentRecordingState::Saving);
     // The exact lifecycle receipt proves admission even during a worker-lock
@@ -1258,6 +1275,106 @@ mod tests {
             viewport: egui::ViewportId::ROOT, authority: Id::new((3, 42, 5, "Manual", 8)),
             ticket: 8,
         }
+    }
+
+    #[test]
+    fn w53_m43v_property_save_pending_back_other_app_then_original_terminal() {
+        use crate::app::client_lifecycle::{
+            RecordingSaveFailure, RecordingUiLifecycle,
+            RecentRecordingState::{Failed, Saving},
+        };
+        use crate::bigpicture::system::recording::RecordingScope;
+        use std::time::{Duration, Instant};
+
+        let login = 3;
+        let launch = (7, 42, 5);
+        let scope = RecordingScope {
+            account: launch.0,
+            app_id: launch.1,
+            session: launch.2,
+            output: "fixture-output".into(),
+        };
+        let now = Instant::now();
+        let mut lifecycle = RecordingUiLifecycle::default();
+        lifecycle.bind_session(Some(launch.0), login, Some(launch));
+        lifecycle.observe(&scope);
+        lifecycle.record_recent_admission(scope.clone(), 80, false);
+        let view = |lifecycle: &RecordingUiLifecycle, app, at| {
+            super::settings_save_receipt_for_view(lifecycle, launch, app, login, at)
+                .map(|(scope, job, state)| (scope.app_id, job, state))
+        };
+        assert_eq!(view(&lifecycle, Some(42), now), Some((42, 80, Saving)));
+
+        // B leaves the property view; visiting app 43 does not change the
+        // active launch. Even the current worker receipt is not on its card.
+        assert_eq!(view(&lifecycle, Some(43), now), None);
+        let other_output = RecordingScope { output: "other-output".into(), ..scope.clone() };
+        assert!(!lifecycle.record_recent_terminal(&other_output, 80, Ok(15_000), now));
+        assert!(!lifecycle.record_recent_terminal(&scope, 79, Ok(15_000), now));
+        assert!(lifecycle.record_recent_terminal(
+            &scope, 80, Err(RecordingSaveFailure::DestinationFull), now,
+        ));
+        assert_eq!(view(&lifecycle, Some(43), now), None);
+        assert_eq!(view(&lifecycle, Some(42), now), Some((42, 80, Failed {
+            reason: RecordingSaveFailure::DestinationFull,
+        })));
+        assert_eq!(view(&lifecycle, None, now), view(&lifecycle, Some(42), now));
+        assert_eq!(view(&lifecycle, Some(42), now + Duration::from_secs(30)), None);
+
+        // A newly admitted save on the original launch is independent of
+        // the old terminal, and only its own cancellation may be admitted.
+        lifecycle.record_recent_admission(scope.clone(), 81, false);
+        let old_cancel = super::SettingsSaveCancel { scope: scope.clone(), login, job: 80 };
+        let new_cancel = super::SettingsSaveCancel { scope: scope.clone(), login, job: 81 };
+        assert_ne!(old_cancel.witness(), new_cancel.witness());
+        assert!(!lifecycle.request_qam_save_cancel(launch, login, &scope, 80, || panic!("old job")));
+        assert!(lifecycle.request_qam_save_cancel(launch, login, &scope, 81, || true));
+        assert!(!lifecycle.request_qam_save_cancel(launch, login, &scope, 81, || panic!("repeat")));
+        assert!(!lifecycle.record_recent_terminal(&scope, 80, Ok(15_000), now));
+        assert_eq!(view(&lifecycle, Some(42), now), Some((42, 81, Saving)));
+        assert!(lifecycle.record_recent_terminal(&scope, 81, Err(RecordingSaveFailure::Cancelled), now));
+        assert_eq!(view(&lifecycle, Some(43), now), None);
+        assert_eq!(view(&lifecycle, Some(42), now), Some((42, 81, Failed {
+            reason: RecordingSaveFailure::Cancelled,
+        })));
+        assert!(lifecycle.pending_qam_save(launch, login).is_none());
+    }
+
+    #[test]
+    fn w53_m43v_property_discard_cancel_return_and_fresh_confirm_stay_in_visit() {
+        use super::{PropertyDiscardKey as Key, PropertyDiscardReview as Review};
+        use crate::bigpicture::RecordingUiAction as Root;
+
+        let key = discard_key();
+        let other = Key { launch: (key.owner, 43, key.launch.2), ..key };
+        let reopened = Key { visit: key.visit + 1, focus_epoch: key.focus_epoch + 1, ..key };
+        let geometry = Id::unique("full review geometry");
+        let original = Review::new(key, 10, 1.0, 84.0, 1050.0).unwrap();
+        assert!(original.owns(Some(original.row(false))));
+        assert!(!original.owns(Some(Row::Discard.id(key.app()))));
+
+        let mut first = Some(original);
+        let back = Review::cancel(&mut first, Some(key), 11, 1.1).unwrap();
+        assert!(first.is_none());
+        assert!(back.current(Some(key), 12));
+        // Adjacent-frame timing alone cannot restore the old game's row or
+        // scroll, nor the same row ID if A was left and opened on a new visit.
+        assert!(!back.current(Some(other), 12));
+        assert!(!back.current(Some(reopened), 12));
+        assert_eq!((back.review.origin_scroll, back.review.key.app()), (84.0, 42));
+
+        let mut review = Review::new(reopened, 12, 1.2, 30.0, 1050.0).unwrap();
+        assert!(!review.owns(Some(original.row(false))));
+        assert!(!review.owns(Some(original.row(true))));
+        review.observe(13, true, false, geometry);
+        let mut slot = Some(review);
+        assert_eq!(Review::confirm(&mut slot, Some(reopened), 14, 1.4, geometry, true), None);
+        let mut review = slot.unwrap();
+        review.observe(14, true, true, geometry);
+        let mut slot = Some(review);
+        assert_eq!(Review::confirm(&mut slot, Some(reopened), 15, 1.5, geometry, true),
+            Some(Root::DiscardManual(reopened.ticket)));
+        assert_eq!(Review::confirm(&mut slot, Some(reopened), 15, 1.5, geometry, true), None);
     }
 
     #[test]
