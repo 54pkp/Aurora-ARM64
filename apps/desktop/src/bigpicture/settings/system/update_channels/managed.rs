@@ -445,6 +445,108 @@ mod tests {
         assert_eq!(reads.status(Target::Os).unwrap().peer.instance, 2);
     }
 
+    // Both recoveries return to Beta under the same authority and provider version.
+    // Only a new service instance may start a new revision history.
+    fn managed_timeout_and_outage_recovery(restarted: bool) {
+        let mut reads = Readbacks::default();
+        let mut port = FakePort::default();
+        let (os, client) = (Target::Os, Target::Client);
+        let start = Instant::now();
+        reads.drive(&mut port, start);
+        let original = port.reads[0].clone();
+        let client_original = port.reads[1].clone();
+        let mut old = status(&original, 40, start);
+        old.candidate.value = Some("7.0.1".into());
+        reply(&mut port, &original, old);
+        reply(&mut port, &client_original, status(&client_original, 1, start));
+        reads.drive(&mut port, start);
+        assert_eq!(reads.status(os).unwrap().candidate.value.as_deref(), Some("7.0.1"));
+
+        let refresh = start + REFRESH;
+        reads.drive(&mut port, refresh);
+        let timed_out = port.reads[2].clone();
+        let client_refresh = port.reads[3].clone();
+        reply(&mut port, &client_refresh, status(&client_refresh, 2, refresh));
+        reads.drive(&mut port, refresh);
+
+        let deadline = refresh + TIMEOUT;
+        // Observations look new, but delivery at the ticket deadline is too late.
+        reply(&mut port, &timed_out, status(&timed_out, 41, deadline));
+        reads.drive(&mut port, deadline);
+        assert_eq!(reads.lookup(os), Lookup::TimedOut);
+        assert!(reads.status(os).is_none());
+        assert!(reads.lanes[os.index()].can_recheck(false));
+        assert_eq!(port.reads.len(), 4);
+
+        let outage = deadline + Duration::from_millis(1);
+        port.contacts[os.index()] = Contact::Unavailable(Lookup::ProviderGone);
+        port.replies[os.index()].push_back(Readback::Denied { ticket: timed_out.clone() });
+        reads.drive(&mut port, outage);
+        assert_eq!(reads.lookup(os), Lookup::ProviderGone);
+        assert!(reads.status(os).is_none());
+        assert_eq!(port.reads.len(), 4);
+
+        let recovered_at = outage + Duration::from_millis(1);
+        let mut recovered_peer = original.peer.clone();
+        if restarted {
+            recovered_peer.instance += 1;
+        }
+        port.contacts[os.index()] = Contact::Bound(recovered_peer.clone());
+        reads.drive(&mut port, recovered_at);
+        let recovered = port.reads[4].clone();
+        assert_eq!(recovered.peer, recovered_peer);
+        assert_ne!(recovered.id, timed_out.id);
+        assert_eq!(recovered.issued, recovered_at);
+        assert_eq!(reads.lookup(os), Lookup::Checking);
+        assert!(reads.status(os).is_none());
+
+        // The old owner/ticket can still deliver after the new request is issued.
+        reply(&mut port, &timed_out, status(&timed_out, 42, recovered_at));
+        reads.drive(&mut port, recovered_at);
+        assert_eq!(reads.lookup(os), Lookup::Checking);
+        assert!(reads.status(os).is_none());
+
+        let mut answer = status(&recovered, 1, recovered_at);
+        answer.candidate.value = Some("8.0.0".into());
+        reply(&mut port, &recovered, answer);
+        reads.drive(&mut port, recovered_at);
+        if restarted {
+            let live = reads.status(os).unwrap();
+            assert_eq!(live.peer, recovered_peer);
+            assert_eq!(live.current.value, Some(Channel::Beta));
+            assert_eq!(live.revision, 1);
+            assert_eq!(live.candidate.value.as_deref(), Some("8.0.0"));
+            port.replies[os.index()].push_back(Readback::Denied { ticket: timed_out });
+            reads.drive(&mut port, recovered_at);
+            assert_eq!(reads.status(os).unwrap().candidate.value.as_deref(), Some("8.0.0"));
+        } else {
+            assert_eq!(reads.lookup(os), Lookup::Invalid);
+            assert!(reads.status(os).is_none());
+            assert!(reads.lanes[os.index()].can_recheck(false));
+            let retry_at = recovered_at + RETRY;
+            reads.drive(&mut port, retry_at);
+            let retry = port.reads[5].clone();
+            assert_eq!(retry.peer, recovered_peer);
+            assert_ne!(retry.id, recovered.id);
+            assert_eq!(retry.issued, retry_at);
+            reply(&mut port, &retry, status(&retry, 43, retry_at));
+            reads.drive(&mut port, retry_at);
+            assert_eq!(reads.status(os).map(|s| s.revision), Some(43));
+        }
+        assert_eq!(reads.lookup(os), Lookup::Ready);
+        assert_eq!(reads.status(client).map(|s| s.revision), Some(2));
+    }
+
+    #[test]
+    fn m43n_same_channel_restart_only_adopts_the_new_instances_fresh_readback() {
+        managed_timeout_and_outage_recovery(true);
+    }
+
+    #[test]
+    fn m43n_same_instance_after_outage_rejects_rollback_and_can_retry() {
+        managed_timeout_and_outage_recovery(false);
+    }
+
     #[test]
     fn w14_managed_channels_wrong_version_expiry_decline_and_late_replies_do_not_advance() {
         let mut reads = Readbacks::default();
