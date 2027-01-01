@@ -149,7 +149,7 @@ impl<'a> Comparison<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum RowPriceState {
     Quoted(u64),
     Missing,
@@ -340,6 +340,18 @@ impl PresentedAction {
     }
 }
 
+// This opaque paint witness is not the focus ID or an offer cache. A
+// same-sized quote replacement invalidates the old edge, but not its row.
+fn quote_witness(
+    row: Id, name: &str, price: RowPriceState, free: bool, receipt: Option<DisplayReceipt<'_>>,
+) -> Id {
+    let terms = match receipt {
+        Some(DisplayReceipt::Ready(terms)) => Some((terms.initial, terms.discount)),
+        _ => None,
+    };
+    row.with((name, price, free && price == RowPriceState::Quoted(0), terms))
+}
+
 fn member_offer(row: Id, terms: DisplayTerms<'_>) -> Id {
     row.with((terms.apps, terms.complete))
 }
@@ -438,8 +450,9 @@ struct FocusMemo {
     app: AppId,
     visit: u64,
     ids: Vec<Id>,
-    // Only the displayed input meaning, never money, names or package terms.
+    // Only displayed input meaning and opaque offer IDs, never quote contents.
     actions: Vec<PresentedAction>,
+    quotes: Vec<Id>,
     rects: Vec<Rect>,
     clip: Rect,
     height: f32,
@@ -505,10 +518,12 @@ pub(super) fn pointer_fence(retired: bool, changed: bool, down: bool, pressed: b
     (blocked, (changed && down) || (old && (!released || down)))
 }
 
-fn projection_changed(old: &FocusMemo, ids: &[Id], actions: &[PresentedAction], rects: &[Rect], clip: Rect) -> bool {
+fn projection_changed(old: &FocusMemo, ids: &[Id], actions: &[PresentedAction], quotes: &[Id],
+    rects: &[Rect], clip: Rect) -> bool
+{
     old.ids != ids || old.rects != rects || (!rects.is_empty() && old.clip != clip)
-        || rects.iter().zip(old.actions.iter().zip(actions)).any(|(r, (before, after))|
-            before != after && r.intersect(clip).is_positive())
+        || rects.iter().enumerate().any(|(i, r)| r.intersect(clip).is_positive()
+            && (old.actions.get(i) != actions.get(i) || old.quotes.get(i) != quotes.get(i)))
 }
 
 fn visible_action_at(actions: &[PresentedAction], rects: &[Rect], clip: Rect, index: usize)
@@ -518,7 +533,7 @@ fn visible_action_at(actions: &[PresentedAction], rects: &[Rect], clip: Rect, in
     actions.get(index).copied()
 }
 
-fn focused_action_changed(old: &FocusMemo, ids: &[Id], actions: &[PresentedAction],
+fn focused_action_changed(old: &FocusMemo, ids: &[Id], actions: &[PresentedAction], quotes: &[Id],
     rects: &[Rect], clip: Rect, focus: Option<Id>) -> bool
 {
     let Some(focus) = focus else { return false; };
@@ -526,7 +541,7 @@ fn focused_action_changed(old: &FocusMemo, ids: &[Id], actions: &[PresentedActio
     let Some(current) = ids.iter().position(|id| *id == focus) else { return false; };
     let before = visible_action_at(&old.actions, &old.rects, old.clip, prior);
     let after = visible_action_at(actions, rects, clip, current);
-    after.is_some() && before != after
+    after.is_some() && (before != after || old.quotes.get(prior) != quotes.get(current))
 }
 
 // A catalogue refresh can reorder an existing edition out of the aperture.
@@ -551,14 +566,14 @@ fn reordered_focus_left_clip(
 }
 
 fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
-    ids: Vec<Id>, actions: Vec<PresentedAction>, rects: Vec<Rect>, clip: Rect, app: AppId,
+    ids: Vec<Id>, actions: Vec<PresentedAction>, quotes: Vec<Id>, rects: Vec<Rect>, clip: Rect, app: AppId,
     height: f32, fallback: Id)
 {
     if previous.is_some_and(|old|
-        focused_action_changed(old, &ids, &actions, &rects, clip, bp.focus.current))
+        focused_action_changed(old, &ids, &actions, &quotes, &rects, clip, bp.focus.current))
     {
         // Discard the old A/Enter before any hit is registered. A neighboring
-        // row, unchanged read mode, or unchanged member cursor keeps its edge.
+        // row with the same quote and action keeps its edge.
         // The row remains focused; this is not a return or a scroll command.
         let _ = bp.focus.take_press();
     }
@@ -585,7 +600,7 @@ fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
         retire_strip_input(bp, fallback);
     }
     let changed = route_changed || strip_moved || interrupted
-        || previous.is_some_and(|old| projection_changed(old, &ids, &actions, &rects, clip));
+        || previous.is_some_and(|old| projection_changed(old, &ids, &actions, &quotes, &rects, clip));
     let (blocked, retired_contact) = ui.input(|i| pointer_fence(
         previous.is_some_and(|o| o.retired_contact), changed, i.pointer.primary_down(),
         i.pointer.primary_pressed(), i.pointer.primary_released()));
@@ -593,7 +608,7 @@ fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
         bp.focus.retire_drawer_pointer_for_repaint();
     }
     ui.ctx().data_mut(|d| d.insert_temp(focus_memo_key(), FocusMemo {
-        app, visit: bp.page_focus_epoch, ids, actions, rects, clip, height, retired_contact, interrupted: false,
+        app, visit: bp.page_focus_epoch, ids, actions, quotes, rects, clip, height, retired_contact, interrupted: false,
     }));
 }
 
@@ -682,7 +697,7 @@ fn recover_edition(bp:&mut BigPicture,ui:&Ui,scope:Option<&Scope>,choices:&[(u32
     next
 }
 
-type EditionRow<'a> = (Id, u32, card::Layout, &'a str, PresentedAction);
+type EditionRow<'a> = (Id, u32, card::Layout, &'a str, PresentedAction, Id);
 
 #[cfg(test)]
 fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Option<Id>,
@@ -794,7 +809,8 @@ fn layout_rows_with_evidence<'a, 'r>(p: &egui::Painter, comparison: &Comparison<
                     _ if known => PresentedAction::Read,
                     _ => PresentedAction::Unavailable,
                 };
-                rows.push((id, package.package_id, row, name, action));
+                let witness = quote_witness(id, name, state_kind, comparison.is_free, observation);
+                rows.push((id, package.package_id, row, name, action, witness));
             }
         }
         *y += 10.0 * s;
@@ -1025,7 +1041,7 @@ fn hide_comparison(bp: &mut BigPicture, ui: &Ui, scope: Option<&Scope>, clip: Re
     let key = focus_memo_key();
     let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(key));
     recover_edition(bp, ui, scope, &[]);
-    remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
+    remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
     ui.ctx().data_mut(|d| {
         d.remove::<Id>(key.with("disclosed-name"));
         d.remove::<MemberCursor>(key.with("included-members"));
@@ -1079,24 +1095,25 @@ fn show_comparison<'r>(bp: &mut BigPicture, ui: &Ui, y: &mut f32, state: &client
         paint_fallback(&p, left, width, s, s * text_factor, fallback_reason, i18n::language(), y);
         (Vec::new(), None)
     };
-    member_choice = member_choice.filter(|cursor| rows.iter().any(|(id, _, _, _, action)|
+    member_choice = member_choice.filter(|cursor| rows.iter().any(|(id, _, _, _, action, _)|
         *id == cursor.row && matches!(action, PresentedAction::Members { offer, .. } if *offer == cursor.offer)));
     *y += 12.0 * s;
     // Use the identity of the measured rows, not their index or a second
     // catalogue traversal. Focus, return and the painted projection agree.
-    let choices: Vec<_> = rows.iter().map(|(id, package, _, _, _)| (*package, *id)).collect();
+    let choices: Vec<_> = rows.iter().map(|(id, package, _, _, _, _)| (*package, *id)).collect();
     let mut anchor = None;
     if input_owner {
         anchor = recover_edition(bp, ui, scope, &choices);
-        let ids = rows.iter().map(|(id, _, _, _, _)| *id).collect();
-        let rects = rows.iter().map(|(_, _, row, _, _)| row.rect).collect();
-        let actions = rows.iter().map(|(_, _, _, _, action)| *action).collect();
-        remember_layout(bp, ui, previous.as_ref(), ids, actions, rects, clip, app, *y - start, fallback);
+        let ids = rows.iter().map(|(id, _, _, _, _, _)| *id).collect();
+        let rects = rows.iter().map(|(_, _, row, _, _, _)| row.rect).collect();
+        let actions = rows.iter().map(|(_, _, _, _, action, _)| *action).collect();
+        let quotes = rows.iter().map(|(_, _, _, _, _, quote)| *quote).collect();
+        remember_layout(bp, ui, previous.as_ref(), ids, actions, quotes, rects, clip, app, *y - start, fallback);
     }
     let mut toggled = None;
     let mut inspect = None;
     let mut keep_unavailable = false;
-    for (id, package, row, name, action) in rows {
+    for (id, package, row, name, action, _) in rows {
         let known = action.quoted();
         let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
         if hit.focused {
@@ -1276,7 +1293,7 @@ mod tests {
                 let mut y=12.0;
                 let (rows, _) = layout_rows(ui.painter(), &comparison, None, None, 0.0, 480.0, 1.0, 1.5, &mut y, None);
                 assert_eq!(rows.len(),4);
-                for (_,_,row,_,action) in rows { card::paint(ui.painter(), &row, false, action.quoted(), 1.0); }
+                for (_,_,row,_,action, _) in rows { card::paint(ui.painter(), &row, false, action.quoted(), 1.0); }
             });
             textures.with_frame(&mut out, |_, output| {
                 let amounts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -1456,6 +1473,102 @@ mod tests {
                         assert_eq!(reads, [(1, 7), (63, 7), (65, 8), (126, 8)]);
                     }
                 }
+            });
+        }
+    }
+
+    #[test]
+    fn m43m_edition_equal_size_reprice_retires_old_a_and_touch() {
+        use crate::bigpicture::Page;
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        for (lang, title) in [
+            (i18n::Lang::English, "Regional edition"),
+            (i18n::Lang::SimplifiedChinese, "\u{5730}\u{533a}\u{7248}\u{672c}"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(840.0, 780.0));
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                bp.open(Page::StoreApp(42), 0.0);
+                let state = state();
+                let details = details(42, "USD");
+                let scope = Scope::current(&state, &details, 42, false, 9,
+                    bp.page_focus_epoch, lang.steam_name()).unwrap();
+                let ids = [scope.row_id(7), scope.row_id(8)];
+                let fallback = Id::unique("m43m ordinary Store action");
+                bp.focus.current = Some(ids[0]);
+                let mut tick = 0.0;
+                let mut frame = |bp: &mut BigPicture, amount, events: Vec<Event>, confirm| {
+                    let groups = [EditionGroup { key: None, title: None, packages: vec![
+                        package(7, Some(title), Some((amount, "USD"))),
+                        package(8, Some(title), Some((3300, "USD"))),
+                    ] }];
+                    let comparison = Comparison::from_scoped_reader(scope.clone(), |_, _, _| {
+                        Some(groups.as_slice())
+                    }).unwrap();
+                    tick += 0.1;
+                    let mut inspect = None;
+                    let mut main_activated = false;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(tick), events, focused: true,
+                        ..Default::default()
+                    }, |ui| {
+                        bp.focus.begin(ui, None, confirm);
+                        let clip = ui.clip_rect().intersect(screen);
+                        let mut y = 36.0;
+                        inspect = show_comparison(bp, ui, &mut y, &state, 42, fallback,
+                            Some(&comparison), Some(&scope), EditionCopy::PriceMissing,
+                            ComparisonPaint {
+                                start: 36.0, left: 20.0, width: 510.0, s: 1.0,
+                                text_factor: 1.5, clip,
+                            }, |_| None);
+                        let main = Rect::from_min_size(pos2(20.0, y), egui::vec2(300.0, 56.0));
+                        main_activated = bp.focus.item(ui, fallback, main, clip, Place::Page).activated;
+                        bp.focus.end(&ids, fallback);
+                    });
+                    let labels = textures.with_frame(&mut out, |_, output| {
+                        output.shapes.iter().filter_map(|entry| match &entry.shape {
+                            egui::Shape::Text(shape) if !shape.galley.elided &&
+                                shape.galley.rows.iter().any(|row| !row.glyphs.is_empty()) && entry.clip_rect.is_positive() =>
+                                Some(shape.galley.job.text.clone()),
+                            _ => None,
+                        }).collect::<Vec<_>>()
+                    });
+                    assert!(!main_activated && bp.store_handoff.is_none());
+                    assert!(labels.iter().any(|label| label.contains(&format_minor_units(amount, "USD"))));
+                    let memo = ctx.data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap();
+                    assert_eq!(memo.ids, ids);
+                    assert_eq!(memo.actions, [PresentedAction::Read; 2]);
+                    (inspect, memo.rects)
+                };
+                let (_, initial) = frame(&mut bp, 1100, vec![], false);
+                frame(&mut bp, 1100, vec![], false);
+                let point = initial[0].center();
+                let button = |pressed| Event::PointerButton {
+                    pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                };
+                let contact = |id, phase| Event::Touch {
+                    device_id: TouchDeviceId(43), id: TouchId(id), phase, pos: point, force: None,
+                };
+                let down = |id| vec![contact(id, TouchPhase::Start), Event::PointerMoved(point), button(true)];
+                let up = |id| vec![contact(id, TouchPhase::End), button(false)];
+
+                assert_eq!(frame(&mut bp, 1100, down(1), false).0, None);
+                let (stale_a, repriced) = frame(&mut bp, 2200, vec![], true);
+                assert_eq!(initial, repriced, "price replacement has the same hit geometry");
+                assert_eq!(stale_a, None, "old A must not read the new quote");
+                assert_eq!(frame(&mut bp, 2200, up(1), false).0, None, "same contact retired");
+                assert_eq!(bp.focus.current, Some(ids[0]));
+                assert_eq!(frame(&mut bp, 2200, down(2), false).0, None);
+                assert_eq!(frame(&mut bp, 2200, up(2), false).0, Some(7), "fresh tap reads same package");
+
+                bp.focus.current = Some(ids[1]);
+                assert_eq!(frame(&mut bp, 4400, vec![], true).0, Some(8),
+                    "another offer's replacement must not eat the independent A");
             });
         }
     }
@@ -1707,7 +1820,7 @@ mod tests {
                 assert_eq!(shown,selected);
                 assert!(rows.windows(2).all(|pair| pair[0].2.rect.bottom() < pair[1].2.rect.top()));
                 assert_eq!(rows.iter().map(|r| r.4.quoted()).collect::<Vec<_>>(),[true,true,false]);
-                for (row_id,_,row,_,action) in rows {
+                for (row_id,_,row,_,action, _) in rows {
                     card::paint(&p,&row,row_id==id,action.quoted(),1.0);
                 }
             });
@@ -1766,7 +1879,7 @@ mod tests {
                 assert_eq!(shown, Some(wanted));
                 assert!(rows.windows(2).all(|pair| pair[0].2.rect.bottom() < pair[1].2.rect.top()));
                 assert!(!rows.iter().find(|row| row.1 == 3).unwrap().4.quoted());
-                for (id, _, row, _, action) in rows {
+                for (id, _, row, _, action, _) in rows {
                     card::paint(&p, &row, id == wanted, action.quoted(), view);
                 }
             });
@@ -1791,7 +1904,7 @@ mod tests {
         let fallback = Id::unique("new app action strip");
         bp.focus.current = Some(fallback);
         let clip = Rect::from_min_max(pos2(0.0,0.0),pos2(600.0,400.0));
-        let before = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![], actions: vec![],
+        let before = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![], actions: vec![], quotes: vec![],
             rects: vec![], clip, height: 0.0, retired_contact: false, interrupted: false };
         for (first,activated) in [(true,false),(false,true)] {
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
@@ -1799,7 +1912,7 @@ mod tests {
                 let old = if first { before.clone() } else {
                     ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap()
                 };
-                remember_layout(&mut bp,ui,Some(&old),vec![],vec![],vec![],clip,43,0.0,fallback);
+                remember_layout(&mut bp,ui,Some(&old),vec![],vec![],vec![],vec![],clip,43,0.0,fallback);
                 let r = Rect::from_min_max(pos2(40.0,60.0),pos2(320.0,120.0));
                 assert_eq!(bp.focus.item(ui,fallback,r,clip,Place::Page).activated,activated);
             });
@@ -1846,7 +1959,7 @@ mod tests {
         let fallback = Id::unique("purchase strip fixture");
         let moved = Id::unique("new edition fixture");
         bp.focus.current = Some(old);
-        let previous = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![old], actions: vec![PresentedAction::Read], rects: vec![],
+        let previous = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![old], actions: vec![PresentedAction::Read], quotes: vec![old], rects: vec![],
             clip: Rect::NOTHING, height: 52.0, retired_contact: false, interrupted: false };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             bp.focus.begin(ui, None, true);
@@ -1863,14 +1976,14 @@ mod tests {
         let ids = [Id::unique("standard"), Id::unique("deluxe")];
         let row = |top, bottom| Rect::from_min_max(pos2(12.0, top), pos2(402.0, bottom));
         let clip = row(80.0, 450.0);
-        let before = FocusMemo { app: 42, visit: 7, ids: ids.to_vec(), actions: vec![PresentedAction::Read; 2],
+        let before = FocusMemo { app: 42, visit: 7, ids: ids.to_vec(), actions: vec![PresentedAction::Read; 2], quotes: ids.to_vec(),
             rects: vec![row(96.0, 192.0), row(200.0, 264.0)], clip,
             height: 176.0, retired_contact: false, interrupted: false };
         let after = [row(96.0, 160.0), row(168.0, 264.0)];
-        assert!(!projection_changed(&before, &ids, &[PresentedAction::Read; 2], &before.rects, clip));
-        assert!(projection_changed(&before, &ids, &[PresentedAction::Read; 2], &after, clip));
-        assert!(projection_changed(&before, &ids, &[PresentedAction::Read; 2], &before.rects, row(96.0, 450.0)));
-        assert!(projection_changed(&before, &[ids[1], ids[0]], &[PresentedAction::Read; 2], &before.rects, clip));
+        assert!(!projection_changed(&before, &ids, &[PresentedAction::Read; 2], &ids, &before.rects, clip));
+        assert!(projection_changed(&before, &ids, &[PresentedAction::Read; 2], &ids, &after, clip));
+        assert!(projection_changed(&before, &ids, &[PresentedAction::Read; 2], &ids, &before.rects, row(96.0, 450.0)));
+        assert!(projection_changed(&before, &[ids[1], ids[0]], &[PresentedAction::Read; 2], &ids, &before.rects, clip));
         assert_eq!(pointer_fence(false, true, true, false, false), (true, true));
         assert_eq!(pointer_fence(true, false, true, false, false), (true, true));
         assert_eq!(pointer_fence(true, false, false, false, true), (true, false));
@@ -1917,7 +2030,7 @@ mod tests {
                 ..Default::default() }, |ui| {
                 bp.focus.begin(ui,None,press);
                 let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
-                remember_layout(&mut bp,ui,previous.as_ref(),ids.to_vec(),vec![PresentedAction::Read; 2],rects.to_vec(),
+                remember_layout(&mut bp,ui,previous.as_ref(),ids.to_vec(),vec![PresentedAction::Read; 2],ids.to_vec(),rects.to_vec(),
                     clip,42,200.0,fallback);
                 let mut fired = None;
                 for (id,rect) in ids.iter().zip(rects) {
@@ -1954,7 +2067,7 @@ mod tests {
         let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 450.0));
         let row = |n: usize| Rect::from_min_size(pos2(20.0, 20.0 + n as f32 * 64.0), egui::vec2(260.0, 56.0));
         let previous = FocusMemo { app: 42, visit: bp.page_focus_epoch,
-            ids: vec![a, b, delisted, c], actions: vec![PresentedAction::Read; 4], rects: (0..4).map(row).collect(),
+            ids: vec![a, b, delisted, c], actions: vec![PresentedAction::Read; 4], quotes: vec![a, b, delisted, c], rects: (0..4).map(row).collect(),
             clip, height: 256.0, retired_contact: false, interrupted: false };
         let now = vec![newcomer, c, a, b]; // same height, different ordering, no old SKU
         bp.focus.current = Some(delisted);
@@ -1964,7 +2077,7 @@ mod tests {
                 let old = if first { previous.clone() } else {
                     ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap()
                 };
-                remember_layout(&mut bp, ui, Some(&old), now.clone(), vec![PresentedAction::Read; 4],
+                remember_layout(&mut bp, ui, Some(&old), now.clone(), vec![PresentedAction::Read; 4], now.clone(),
                     (0..4).map(row).collect(), clip, 42, 256.0, buy);
                 assert_eq!(bp.focus.current, Some(b));
                 for (n, &id) in now.iter().enumerate() {
@@ -2000,7 +2113,7 @@ mod tests {
                 bp.focus.begin(ui, None, a);
                 let old = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
                 let action = if known { PresentedAction::Read } else { PresentedAction::Unavailable };
-                remember_layout(&mut bp, ui, old.as_ref(), vec![sku], vec![action],
+                remember_layout(&mut bp, ui, old.as_ref(), vec![sku], vec![action], vec![sku],
                     vec![row], clip, 42, 64.0, buy);
                 assert_eq!(bp.focus.item(ui, sku, row, clip, Place::Page).activated, activate);
                 assert!(!bp.focus.item(ui, buy, row.translate(egui::vec2(0.0, 80.0)),
@@ -2102,11 +2215,11 @@ mod tests {
             let p = ui.painter().with_clip_rect(clip);
             let mut y = 22.0;
             let (rows, _) = layout_rows(&p, &comparison, None, None, 20.0, 440.0, 1.0, 1.5, &mut y,None);
-            let choices: Vec<_> = rows.iter().map(|(id, package, _, _, _)| (*package, *id)).collect();
+            let choices: Vec<_> = rows.iter().map(|(id, package, _, _, _, _)| (*package, *id)).collect();
             assert_eq!(choices, [(1, scope.row_id(1)), (2, sku), (3, scope.row_id(3))]);
             assert_eq!(recover_edition(&mut bp, ui, Some(&scope), &choices), Some(anchor));
             assert_eq!(bp.focus.current, Some(sku));
-            for (id, _, row, _, action) in rows {
+            for (id, _, row, _, action, _) in rows {
                 let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
                 assert!(!hit.activated);
                 assert_eq!(hit.focused, id == sku);
@@ -2156,7 +2269,7 @@ mod tests {
                     interrupt_layout(&mut bp, ui, 42);
                 } else {
                     let old = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
-                    remember_layout(&mut bp, ui, old.as_ref(), vec![sku], vec![PresentedAction::Read], vec![edition], clip, 42,
+                    remember_layout(&mut bp, ui, old.as_ref(), vec![sku], vec![PresentedAction::Read], vec![sku], vec![edition], clip, 42,
                         120.0, fallback);
                     assert!(!bp.focus.item(ui, sku, edition, clip, Place::Page).activated);
                 }
@@ -2379,7 +2492,7 @@ mod tests {
                 let mut y = 22.0;
                 let (rows, _) = layout_rows(ui.painter(), &comparison, None, None, 20.0, 540.0, 1.0, 1.5, &mut y, None);
                 assert_eq!(rows.iter().map(|row| row.4.quoted()).collect::<Vec<_>>(), [true, false, false]);
-                for (_, _, row, _, action) in rows { card::paint(ui.painter(), &row, false, action.quoted(), 1.0); }
+                for (_, _, row, _, action, _) in rows { card::paint(ui.painter(), &row, false, action.quoted(), 1.0); }
             });
             textures.with_frame(&mut out, |_, output| {
                 let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -2729,7 +2842,7 @@ mod tests {
                                 20.0, 620.0, 1.0, 1.5, &mut y, None,
                             );
                             assert_eq!(rows.iter().map(|r| r.4.quoted()).collect::<Vec<_>>(), [false, false]);
-                            for (_, _, row, _, action) in rows {
+                            for (_, _, row, _, action, _) in rows {
                                 card::paint(ui.painter(), &row, false, action.quoted(), 1.0);
                             }
                         },
@@ -2773,7 +2886,7 @@ mod tests {
                                 20.0, 620.0, 1.0, 1.5, &mut y, None,
                             );
                             assert_eq!(rows.iter().map(|r| r.4.quoted()).collect::<Vec<_>>(), [true, true]);
-                            for (_, _, row, _, action) in rows {
+                            for (_, _, row, _, action, _) in rows {
                                 card::paint(ui.painter(), &row, false, action.quoted(), 1.0);
                             }
                         },
