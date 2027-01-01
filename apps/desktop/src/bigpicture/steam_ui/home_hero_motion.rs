@@ -1090,6 +1090,9 @@ pub(super) fn paint(
         && scene.selection.is_some_and(|(selected, _)| selected == app)
         && scene.active.as_ref().is_some_and(|art| art.app == app);
     scene.reanchor_neutral_resume_gap(raw_now, hold, same_visible_resident);
+    // The next sample may be far ahead, but an entry admitted on the last
+    // presented sample still contributed zero pixels on that frame.
+    let last_sample_was_entry = scene.sample_time == Some(scene.transition_at);
     let now = scene.clock_scoped(now, hold || !animate, boundary);
     if !visible || !foreground || boundary_blocked {
         // Revoke the old completion witness before any hold/lease processing.
@@ -1139,6 +1142,14 @@ pub(super) fn paint(
         // an animated exit. Its visible 1.0 pose is also a fresh anchor.
         scene.focus_away_at = (active.app != app).then_some(now);
         scene.clip_reanchor = true;
+    }
+    if moving && last_sample_was_entry
+        && scene.inactive.as_ref().is_some_and(|old| old.app == app && old.retain_for_pass(ctx))
+    {
+        // Direct undo before the first incoming pixel: the outgoing artwork
+        // is still exactly what is on screen. Let the ordinary lease recovery
+        // below restore its frozen pan/clip anchor instead of flashing B first.
+        scene.active = None;
     }
     // A direct reversal may use the retiring game's exact pre-switch pose
     // and (for stills) its resolution bucket. This one-pass candidate does
@@ -2493,6 +2504,144 @@ mod tests {
 
     // Exercise the production painter with scripted cache readiness, not a
     // screenshot or a caller that swaps fake reference textures on focus.
+    #[test]
+    fn m43f_hero_unpainted_entry_reversal_preserves_last_painted_pixels_and_pose() {
+        let (ctx, loader, cards, urls, mut textures) = w28_still_fixture();
+        let size = vec2(640.0, 320.0);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+        let [a, b, c] = urls.map(|url| home_hero_uri(&url, size, ctx.pixels_per_point()));
+        let red = Color32::from_rgb(216, 32, 48);
+        let blue = Color32::from_rgb(24, 64, 220);
+        let set_color = |uri: &str, color| {
+            loader.0.lock().unwrap().insert(uri.to_owned(), Some(std::sync::Arc::new(
+                egui::ColorImage::filled([64, 32], color),
+            )));
+        };
+        set_color(&a, red);
+        loader.set(&b, false);
+        loader.set(&c, false);
+
+        let probe = std::cell::Cell::new([0u8; 3]);
+        let mut draw = |focus, time, animate| {
+            let mut ids = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                time: Some(time), screen_rect: Some(rect), ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(rect);
+                ids.clear();
+                let mut shapes = Vec::new();
+                paint(ui, rect, &cards, Some(focus), None, time, 1.0, true, true,
+                    animate, 1, &mut shapes);
+                for shape in shapes {
+                    if let egui::Shape::Mesh(mesh) = &shape {
+                        ids.push(mesh.texture_id);
+                    }
+                    ui.painter().add(shape);
+                }
+            });
+            textures.with_frame(&mut out, |frame, output| {
+                let mut layers = Vec::new();
+                let mut composite = [0u8; 3];
+                for p in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
+                    if let egui::epaint::Primitive::Mesh(mesh) = p.primitive
+                        && ids.contains(&mesh.texture_id)
+                    {
+                        assert!(!mesh.indices.is_empty());
+                        let image = frame.image(mesh.texture_id).expect("drawn Hero must be resident");
+                        assert_eq!(image.size, [64, 32]);
+                        let texel = image.pixels[16 * 64 + 32]; // solid fixture, independent of UV
+                        // Composite the real triangles at the center of the flat mask band.
+                        let p = rect.center();
+                        let alpha = mesh.indices.chunks_exact(3).find_map(|ix| {
+                            let [a, b, c] = [ix[0], ix[1], ix[2]].map(|i| &mesh.vertices[i as usize]);
+                            let side = |a: egui::Pos2, b: egui::Pos2| {
+                                let d = b - a;
+                                d.x * (p.y - a.y) - d.y * (p.x - a.x)
+                            };
+                            let signs = [side(a.pos, b.pos), side(b.pos, c.pos), side(c.pos, a.pos)];
+                            if signs.iter().any(|s| *s < 0.0) && signs.iter().any(|s| *s > 0.0) {
+                                return None;
+                            }
+                            assert_eq!(a.color.a(), b.color.a());
+                            assert_eq!(a.color.a(), c.color.a());
+                            Some(u16::from(a.color.a()))
+                        }).expect("Hero covers the center sample");
+                        for (channel, src) in composite.iter_mut().zip([texel.r(), texel.g(), texel.b()]) {
+                            *channel = ((u16::from(src) * alpha + u16::from(*channel) * (255 - alpha) + 127) / 255) as u8;
+                        }
+                        layers.push((mesh.texture_id, texel, mesh.vertices));
+                    }
+                }
+                assert_eq!(layers.len(), ids.len(), "all submitted layers must reach the renderer");
+                probe.set(composite);
+                layers
+            })
+        };
+
+        let first = draw(0, 1.0, true);
+        let pushed = draw(0, 26.0, true);
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0].1, red);
+        assert_ne!(pushed[0].2, first[0].2, "keep the 25 s pan");
+        assert_eq!(draw(1, 26.0, true), pushed);
+        set_color(&b, blue);
+        assert_eq!(draw(1, 26.05, true), pushed, "B is admitted but its first sample has no ink");
+
+        let reversed = draw(0, 26.067, true);
+        assert_eq!(reversed.len(), 1, "never show an intermediate B that had no presented pixels");
+        assert_eq!(probe.get(), [red.r(), red.g(), red.b()]);
+        assert_eq!(reversed, pushed, "return to the exact last painted A and its held pose");
+
+        // Once B actually contributed pixels, do not collapse that blend on reversal.
+        assert_eq!(draw(1, 26.067, true), reversed);
+        let blend = draw(1, 26.167, true);
+        assert_eq!(blend.len(), 2);
+        assert_eq!((blend[0].1, blend[1].1), (red, blue));
+        let mixed = probe.get();
+        assert!(mixed[0] > blue.r() && mixed[2] > red.b(), "both textures contribute real ink");
+        assert_eq!(draw(0, 26.167, true), blend);
+        assert_eq!(probe.get(), mixed);
+        // Reduced motion snaps directly to the selected A, not the abandoned B.
+        let snapped = draw(0, 26.18, false);
+        assert_eq!(snapped, first);
+        assert!(draw(2, 26.19, false).is_empty(), "never label A as unloaded C in static mode");
+        let back = draw(0, 26.20, false);
+        assert_eq!(back, snapped);
+        set_color(&c, Color32::GREEN);
+        assert_eq!(draw(0, 26.21, false), back, "late C cannot displace A");
+        let settled_b = draw(1, 26.22, false);
+        assert_eq!(settled_b.len(), 1);
+        assert_eq!(settled_b[0].1, blue);
+        assert_eq!(probe.get(), [blue.r(), blue.g(), blue.b()]);
+    }
+
+    #[test]
+    fn m43f_hero_unpainted_reversal_cannot_restore_a_replaced_exit() {
+        let (ctx, loader, cards, urls, mut textures) = w28_still_fixture();
+        let size = vec2(640.0, 320.0);
+        let [a, b, _] = urls.map(|url| home_hero_uri(&url, size, ctx.pixels_per_point()));
+        loader.set(&a, true);
+        loader.set(&b, true);
+        let mut draw = |focus, time, animate| {
+            paint_stills_with_motion(&ctx, &mut textures, &cards, size, Some(focus), time, animate).1
+        };
+        let original = draw(0, 1.0, true);
+        assert_eq!(original.len(), 1);
+        assert_eq!(draw(1, 9.0, true), original);
+        // B has not contributed any pixels, but the actual outgoing A lease expired.
+        ctx.forget_image(&a);
+        loader.set(&a, false);
+        let held = draw(0, 9.02, true);
+        assert_eq!(held.len(), 1, "use the live B rather than an empty frame");
+        assert_ne!(held[0].0, original[0].0);
+        assert_eq!(held[0].1, 255);
+        loader.set(&a, true);
+        let replacement = draw(0, 9.04, false);
+        assert_eq!(replacement.len(), 1);
+        assert_eq!(replacement[0].1, 255);
+        assert!(![original[0].0, held[0].0].contains(&replacement[0].0));
+    }
+
     #[test]
     fn w36_home_hero_ready_retarget_waits_for_current_blend_and_uses_latest_focus() {
         let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
