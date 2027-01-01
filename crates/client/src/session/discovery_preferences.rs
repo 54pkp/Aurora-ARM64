@@ -872,6 +872,114 @@ mod tests {
         }
     }
 
+
+    #[tokio::test]
+    async fn m48u_failed_confirmation_releases_next_edit_without_reusing_stale_settings() {
+        use std::{pin::pin, sync::Arc};
+
+        struct Wire {
+            kind: i32,
+            answers: Mutex<VecDeque<Result<Snapshot, String>>>,
+            requests: Mutex<Vec<Vec<u8>>>,
+            calls: Mutex<Vec<&'static str>>,
+            after_write: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+        }
+
+        impl StoreWire for Wire {
+            async fn read(&self, kind: i32) -> Result<Snapshot, String> {
+                assert_eq!(kind, self.kind);
+                self.calls.lock().unwrap().push("read");
+                let gate = if self.requests.lock().unwrap().is_empty() {
+                    None
+                } else {
+                    self.after_write.lock().unwrap().take()
+                };
+                if let Some((entered, resume)) = gate {
+                    entered.send(()).unwrap();
+                    resume.await.unwrap();
+                }
+                self.answers.lock().unwrap().pop_front().expect("unexpected GET")
+            }
+
+            async fn change(&self, req: &ChangeRequest) -> Result<(), String> {
+                self.calls.lock().unwrap().push("change");
+                assert_eq!(req.queue_type, Some(self.kind));
+                assert_eq!(req.country_code.as_deref(), Some("JP"));
+                assert_eq!(req.settings_changed, Some(true));
+                assert_eq!(req.rebuild_queue_if_stale, Some(false));
+                self.requests.lock().unwrap().push(req.settings.clone().unwrap());
+                validate_change_ack(&ack(7), 7)
+            }
+        }
+
+        for kind in [0u8, 3] {
+            let lane = QueueReadLane::default();
+            let visit = Arc::new(());
+            let (entered, mut paused) = oneshot::channel();
+            let (resume, wait) = oneshot::channel();
+            let (first_tx, first_rx) = oneshot::channel();
+            let (next_tx, mut next_rx) = oneshot::channel();
+
+            // Both clicks come from the last independently read JP snapshot.
+            let first_preflight = [0x70, 0, 0x68, 0, 0x50, 42, 0xa2, 1, 1, 5];
+            let first_request = [0x70, 1, 0x68, 0, 0x50, 42, 0xa2, 1, 1, 5];
+            let shown = Query::new(kind, None).unwrap()
+                .readback(&settings(&first_preflight), Verification::Read);
+            let first = Query::new(kind, shown.bind_edit(kind, 4, true)).unwrap();
+            let next = Query::new(kind, shown.bind_edit(kind, 3, true)).unwrap();
+            let first_wire = Wire {
+                kind: i32::from(kind),
+                answers: Mutex::new(VecDeque::from([
+                    Ok(settings(&first_preflight)),
+                    Err("synthetic post-write GET failure".into()),
+                ])),
+                requests: Mutex::new(Vec::new()),
+                calls: Mutex::new(Vec::new()),
+                after_write: Mutex::new(Some((entered, wait))),
+            };
+            // The first ACK did not establish what was saved. The next
+            // independent preflight reports the applied DLC value, a changed
+            // server-side excluded tag, and a new opaque preference byte.
+            let next_preflight = [0x70, 1, 0x68, 0, 0x50, 7, 0xa2, 1, 1, 9];
+            let next_request = [0x70, 1, 0x68, 1, 0x50, 7, 0xa2, 1, 1, 9];
+            let next_wire = Wire {
+                kind: i32::from(kind),
+                answers: Mutex::new(VecDeque::from([
+                    Ok(settings(&next_preflight)), Ok(settings(&next_request)),
+                ])),
+                requests: Mutex::new(Vec::new()),
+                calls: Mutex::new(Vec::new()),
+                after_write: Mutex::new(None),
+            };
+            let mut first_pending = pin!(exchange_with_reply(
+                &first_wire, &lane, first, Arc::downgrade(&visit), first_tx, || true,
+            ));
+            poll_pending_once(first_pending.as_mut()).await;
+            paused.try_recv().expect("the separate confirming GET is in flight");
+            let mut next_pending = pin!(exchange_with_reply(
+                &next_wire, &lane, next, Arc::downgrade(&visit), next_tx, || true,
+            ));
+            poll_pending_once(next_pending.as_mut()).await;
+            assert!(next_wire.calls.lock().unwrap().is_empty());
+            assert!(matches!(next_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+
+            resume.send(()).unwrap();
+            first_pending.await;
+            assert_eq!(first_rx.await.unwrap().unwrap_err(), "synthetic post-write GET failure");
+            next_pending.await;
+            let readback = next_rx.await.unwrap().unwrap();
+            assert!(readback.matches_request(kind, Some((3, true))));
+            assert!(!readback.matches_request(kind, Some((4, true))));
+            assert_eq!((readback.verification, readback.values[3], readback.values[4]),
+                (Verification::Matched, Some(true), Some(true)));
+            for (wire, req) in [(&first_wire, first_request), (&next_wire, next_request)] {
+                assert_eq!(wire.calls.lock().unwrap().as_slice(), &["read", "change", "read"]);
+                assert_eq!(wire.requests.lock().unwrap().as_slice(), &[req.to_vec()]);
+                assert!(wire.answers.lock().unwrap().is_empty());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn expired_preflight_cannot_send_or_publish() {
         let query = Query::new(0, Some(displayed(0, jp(), 0, false, true))).unwrap();

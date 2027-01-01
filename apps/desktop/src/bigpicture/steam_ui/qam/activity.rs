@@ -482,6 +482,10 @@ struct PresentedNotice<'a> {
 
 impl<'a> PresentedNotice<'a> {
     fn new(model: &NotificationsModel, item: &'a NotificationRowItem, day: Option<u64>, selectable: bool) -> Self {
+        use crate::bigpicture::screens::chat_invites::QamInviteNotice;
+        // An exact inbox slot proves identity, not a live destination. Keep the
+        // service row/read flag visible, but don't register an unrouteable invite.
+        let selectable = selectable && item.invite_identity != QamInviteNotice::Uncertain.identity();
         Self { day, item, selectable, alias_identity: notice_alias_identity(model, selectable, item) }
     }
 }
@@ -1849,11 +1853,12 @@ pub(crate) fn draw_notifications_in_window(
             return None;
         }
         let selectable = model.owner_epoch.is_some() && window.selectable.contains(&index);
-        let alias_identity = notice_alias_identity(model, selectable, item);
-        if alias_identity.is_some_and(|id| !representatives.insert(id)) { return None; }
+        let mut row = PresentedNotice::new(model, item, None, selectable);
+        if row.alias_identity.is_some_and(|id| !representatives.insert(id)) { return None; }
         #[cfg(test)]
         NOTICE_FRAME_WORK.with(|work| work.borrow_mut().days += 1);
-        Some(PresentedNotice { item, selectable, alias_identity, day: notice_local_day(item.time) })
+        row.day = notice_local_day(item.time);
+        Some(row)
     }).collect();
     draw_presented_notifications(ui, focus, clip, span, start_y, scale, active, place, model,
         &presented, preferences_open, |id| window.source_ids.contains(&id), paint_picture)
@@ -4393,6 +4398,92 @@ mod tests {
         model.items[0].id = 77;
         model.items[0].time = 0;
         assert_eq!(roster(&model).resolve_focus(&previous, current), settings);
+    }
+
+
+    #[test]
+    fn m48r_expired_invite_stays_painted_but_cannot_reenter_focus_or_open() {
+        use crate::bigpicture::screens::chat_invites::QamInviteNotice;
+        use egui::{Event, Modifiers, PointerButton};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let pane = Rect::from_min_max(pos2(40.0, 40.0), pos2(650.0, 640.0));
+        let span = Rangef::new(68.0, 622.0);
+        let title = "Same synthetic notice title";
+        let mut focus = Focus::default();
+        let retired = notice_id(42, 1);
+        let next = notice_id(99, 2);
+        focus.current = Some(retired);
+        let notice = |id, time| model::Notification { id, time, ..Default::default() };
+        let mut inbox = model::Notifications {
+            items: vec![notice(77, 1_767_225_603), notice(42, 1_767_225_602), notice(99, 1_767_225_601)],
+            unread: 3,
+            ..Default::default()
+        };
+        let mut t = 0.0;
+        let mut frame = |focus: &mut Focus, inbox: &model::Notifications, refresh,
+                         expired, confirm, events| {
+            t += 0.1;
+            let window = NoticeWindow::new(Some(inbox));
+            let mut projected = w27_live_notice_fixture();
+            projected.pending_friends = 0;
+            projected.pending_gifts = 0;
+            projected.confirmations = 0;
+            projected.hide_chat_previews = false;
+            projected.unread = inbox.unread;
+            projected.refresh = refresh;
+            projected.items = window.rows().map(|(index, n)| NotificationRowItem {
+                id: n.id, index, time: n.time, read: n.read, is_chat: n.id == 42,
+                invite_identity: if n.id != 42 { None } else if expired {
+                    QamInviteNotice::Uncertain.identity()
+                } else { Some(Id::unique("m48r-fresh-invite")) },
+                preview_text: title.into(), age_label: "synthetic".into(),
+            }).collect();
+            let mut seen = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(t), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, confirm);
+                let (_, action) = draw_notifications_in_window(
+                    ui, focus, pane, span, 50.0, 1.0, true, Place::Page,
+                    &projected, &window, false, |_, _, _, _| {},
+                );
+                seen = Some((action, focus.exists(retired), focus.current, focus.focused()));
+            });
+            let same_titles = out.shapes.iter().filter(|shape| has_text(&shape.shape, title)).count();
+            textures.finish(&mut out);
+            (seen.unwrap(), same_titles)
+        };
+
+        let ((_, registered, _, target), titles) = frame(&mut focus, &inbox, 1, false, false, vec![]);
+        assert!(registered);
+        assert_eq!(titles, 3);
+        let pos = target.unwrap().0.center();
+        let mouse = |pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary,
+            modifiers: Modifiers::NONE };
+        frame(&mut focus, &inbox, 1, false, false, vec![Event::PointerMoved(pos)]);
+        frame(&mut focus, &inbox, 1, false, false, vec![mouse(true)]);
+        inbox.items[0].read = true;
+        inbox.unread = 2;
+        let ((action, registered, current, _), titles) =
+            frame(&mut focus, &inbox, 2, true, true, vec![mouse(false)]);
+        assert_eq!(action, None, "old release/Confirm must not reach a different notice");
+        assert!(!registered, "an expired invite has no current focus or click target");
+        assert_eq!(current, Some(next), "a surviving old neighbor owns focus despite the shared title");
+        assert_eq!(titles, 3, "the exact service row still paints alongside its neighbors");
+
+        frame(&mut focus, &inbox, 2, true, false, vec![Event::PointerMoved(pos)]);
+        frame(&mut focus, &inbox, 2, true, false, vec![mouse(true)]);
+        let ((action, registered, _, _), _) = frame(&mut focus, &inbox, 2, true, false, vec![mouse(false)]);
+        assert_eq!(action, None, "even a fresh click of the painted expired row is display-only");
+        assert!(!registered);
+        focus.current = Some(next);
+        assert_eq!(frame(&mut focus, &inbox, 2, true, true, vec![]).0.0,
+            Some(ActivityAction::OpenNotification { id: 99, index: 2 }));
     }
 
     #[test]

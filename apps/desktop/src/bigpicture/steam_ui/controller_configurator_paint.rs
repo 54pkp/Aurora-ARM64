@@ -2608,12 +2608,35 @@ fn paint_choose_config_backdrop(p: &Painter, view: Rect) {
     p.add(Shape::mesh(mesh));
 }
 
-/// Paint small crisp vector tab icons inside ChooseConfiguration pills (Templates gamepad,
-/// Community globe/piston, Search magnifying glass).
-fn paint_choose_pill_icon(p: &Painter, center: Pos2, idx: usize, ink: Color32, bg: Color32, s: f32) {
+#[derive(Clone, Copy)]
+enum ChoosePillIcon {
+    Templates,
+    Community,
+    Search,
+    Local,
+    Current,
+    Official,
+}
+
+fn choose_pill_icon(tab_count: usize, index: usize) -> ChoosePillIcon {
+    use ChoosePillIcon::*;
+    // The live catalog has five tabs and a separate Search field, whereas
+    // the three-tab reference strip is Templates / Community / Search.
+    match (tab_count, index) {
+        (_, 0) => Templates,
+        (5, 1) => Local,
+        (5, 2) => Current,
+        (5, 3) | (_, 1) => Community,
+        (5, 4) => Official,
+        _ => Search,
+    }
+}
+
+/// Paint a distinct, size-bounded vector cue for the selected tab role.
+fn paint_choose_pill_icon(p: &Painter, center: Pos2, kind: ChoosePillIcon, ink: Color32, bg: Color32, s: f32) {
     let sw = (1.6 * s).max(1.2);
-    match idx {
-        0 => {
+    match kind {
+        ChoosePillIcon::Templates => {
             // Gamepad icon (Templates)
             let body = Rect::from_center_size(center, vec2(20.0 * s, 12.5 * s));
             p.rect_filled(body, primitives::corner_radius(5.0 * s), ink);
@@ -2624,7 +2647,7 @@ fn paint_choose_pill_icon(p: &Painter, center: Pos2, idx: usize, ink: Color32, b
             p.circle_filled(pos2(center.x + 3.8 * s, center.y - 1.5 * s), 1.3 * s, bg);
             p.circle_filled(pos2(center.x + 6.2 * s, center.y + 1.0 * s), 1.3 * s, bg);
         }
-        1 => {
+        ChoosePillIcon::Community => {
             // Community circular badge (Steam piston / community icon)
             let r = 8.5 * s;
             p.circle_filled(center, r, ink);
@@ -2636,7 +2659,26 @@ fn paint_choose_pill_icon(p: &Painter, center: Pos2, idx: usize, ink: Color32, b
             p.circle_filled(wheel, r * 0.30, bg);
             p.circle_filled(wheel, r * 0.16, ink);
         }
-        _ => {
+        ChoosePillIcon::Local => {
+            let at = |x, y| center + vec2(x * s, y * s);
+            p.add(Shape::closed_line(vec![
+                at(-8.0, -6.0), at(-2.0, -6.0), at(0.0, -3.0), at(8.0, -3.0),
+                at(8.0, 6.0), at(-8.0, 6.0),
+            ], Stroke::new(sw, ink)));
+        }
+        ChoosePillIcon::Current => {
+            let at = |x, y| center + vec2(x * s, y * s);
+            p.add(Shape::line(vec![at(-7.0, 0.0), at(-2.5, 4.5), at(7.0, -5.0)],
+                Stroke::new(sw, ink)));
+        }
+        ChoosePillIcon::Official => {
+            let at = |x, y| center + vec2(x * s, y * s);
+            p.add(Shape::closed_line(vec![
+                at(-7.0, -7.0), at(7.0, -7.0), at(7.0, 2.0),
+                at(0.0, 7.0), at(-7.0, 2.0),
+            ], Stroke::new(sw, ink)));
+        }
+        ChoosePillIcon::Search => {
             // Search magnifying glass
             let c = center + vec2(-1.5 * s, -1.5 * s);
             let r = 6.2 * s;
@@ -2707,7 +2749,9 @@ pub(crate) fn paint_choose_config_pill_bar(
         let icon_scale = (icon_lane / icon_space).min(s);
         let icon_center = pos2(rect.left() + pad + 11.0 * icon_scale, rect.center().y);
         if icon_scale > 0.0 {
-            paint_choose_pill_icon(&lane, icon_center, idx, ink, icon_cut_bg, icon_scale);
+            paint_choose_pill_icon(
+                &lane, icon_center, choose_pill_icon(tabs.len(), idx), ink, icon_cut_bg, icon_scale,
+            );
         }
 
         let mut job = LayoutJob::default();
@@ -3165,6 +3209,71 @@ mod tests {
                 assert!(clip.right() <= rect.right() - 36.0);
             } else {
                 assert_eq!(text.galley.rows.len(), 1);
+            }
+        }
+    }
+
+
+    #[test]
+    fn m48s_live_catalog_paints_community_in_its_actual_tab_not_the_legacy_slot() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        for (scale, width) in [(1.0, 928.0), (1.42, 660.0), (1.5, 480.0)] {
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 540.0));
+            for tabs in [
+                &["模板", "本地布局", "当前布局", "社区布局", "官方布局"][..],
+                &["模板", "社区布局", "搜索"][..],
+            ] {
+                let live = tabs.len() == 5;
+                let community = if live { 3 } else { 1 };
+                let mut captured = None;
+                let mut input = egui::RawInput { screen_rect: Some(view), ..Default::default() };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                let mut out = ctx.run_ui(input, |ui| {
+                    captured = Some(paint_choose_config_pill_bar(
+                        ui.painter(), view, scale, tabs, 0, Some(community), paint::GlyphFamily::Xbox,
+                    ));
+                });
+                textures.finish(&mut out);
+                let layout = captured.unwrap();
+                assert_eq!(layout.pill_rects.len(), tabs.len());
+                assert!(layout.lb_rect.right() < layout.pill_rects[0].left());
+                assert!(layout.pill_rects.last().unwrap().right() < layout.rb_rect.left());
+
+                // The community mark has a filled outer disc; the search
+                // glyph instead has an unfilled outer circle. Check the
+                // shapes emitted by the actual painter in each hit lane.
+                for (i, rect) in layout.pill_rects.iter().enumerate() {
+                    let paths: Vec<_> = out.shapes.iter().filter_map(|clipped| {
+                        if clipped.clip_rect != *rect { return None; }
+                        match &clipped.shape {
+                            Shape::Path(path) => Some((path.closed, path.points.len())),
+                            _ => None,
+                        }
+                    }).collect();
+                    let circles: Vec<_> = out.shapes.iter().filter_map(|clipped| {
+                        if clipped.clip_rect != *rect { return None; }
+                        match &clipped.shape {
+                            Shape::Circle(circle) => Some(circle),
+                            _ => None,
+                        }
+                    }).collect();
+                    if i == community {
+                        assert!(circles.iter().any(|c| c.fill != Color32::TRANSPARENT && c.stroke.width == 0.0),
+                            "community icon must be in the community hit slot, tabs={}", tabs.len());
+                        assert!(circles.iter().all(|c| c.fill != Color32::TRANSPARENT));
+                    } else if live && i != 0 {
+                        assert!(circles.is_empty(), "no search or community glyph in lane {i}");
+                        let expected = match i { 1 => (true, 6), 2 => (false, 3), 4 => (true, 5), _ => unreachable!() };
+                        assert!(paths.contains(&expected), "wrong vector role in lane {i}");
+                    } else if !live && i == 2 {
+                        assert!(circles.iter().any(|c| c.fill == Color32::TRANSPARENT && c.stroke.width > 0.0));
+                    }
+                    assert!(out.shapes.iter().any(|shape| match &shape.shape {
+                        Shape::Text(t) => t.galley.job.text == tabs[i] && rect.contains_rect(shape.clip_rect),
+                        _ => false,
+                    }), "label must remain in its original hit slot");
+                }
             }
         }
     }

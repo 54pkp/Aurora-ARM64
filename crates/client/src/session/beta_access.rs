@@ -365,4 +365,57 @@ mod tests {
         assert_eq!(current_recv.try_recv(), Err(oneshot::error::TryRecvError::Closed));
     }
 
+
+    #[test]
+    fn w53_m48u_beta_cancelled_old_target_does_not_spend_the_new_attempt() {
+        let mut gate = BetaAccess::default();
+        gate.last_request = 5;
+        let (old_request, old_reply) =
+            AppBetaRequest::new(7, 11, 42, 6, "synthetic-old".into()).unwrap();
+        let queued_clone = old_request.clone();
+        drop(old_reply); // Back/target switch retired this visit before dispatch.
+        let conn = Connection::closed();
+        conn.set_session(7, 11);
+        gate.submit(old_request, 7, 11, &conn, true, |_| {
+            panic!("a retired edit must not consult the catalog")
+        });
+        assert_eq!(gate.last_request, 5);
+        assert!(gate.running.upgrade().is_none());
+        assert!(queued_clone.take().is_none());
+
+        // The new target is not optimistic: preserve its own terminal reason
+        // even though the stale login header still identifies the same owner.
+        let (next_request, mut next_reply) =
+            AppBetaRequest::new(7, 11, 43, 7, "synthetic-current".into()).unwrap();
+        gate.submit(next_request, 7, 11, &conn, true, |_| {
+            panic!("an offline target must not consult the catalog")
+        });
+        let receipt = next_reply.try_recv().expect("current target terminal receipt");
+        assert_eq!((receipt.owner, receipt.epoch, receipt.app_id, receipt.request_id), (7, 11, 43, 7));
+        assert_eq!(receipt.result, AppBetaResult::SessionChanged);
+        assert_eq!(next_reply.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
+
+    #[test]
+    fn w53_m48u_beta_late_old_denial_is_not_a_result_for_the_new_visit() {
+        let (old, old_recv) =
+            AppBetaRequest::new(7, 11, 42, 6, "synthetic-old".into()).unwrap();
+        let (next, mut next_recv) =
+            AppBetaRequest::new(7, 12, 43, 7, "synthetic-current".into()).unwrap();
+        let old = old.take().expect("original in-flight request");
+        let next = next.take().expect("new in-flight request");
+        drop(old_recv); // The old check was already admitted when the UI left.
+        let denied = decode_metadata(RESPONSE_EMSG, &[0x08, 15]);
+        assert_eq!(denied, AppBetaResult::Rejected);
+        old.complete(denied);
+        assert_eq!(next_recv.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+        let packet = [vec![0x08, 1], field(0x22, &field(0x0a, b"fixture-current"))].concat();
+        let result = decode_metadata(RESPONSE_EMSG, &packet);
+        next.complete(result);
+        let receipt = next_recv.try_recv().expect("new visit response");
+        assert_eq!((receipt.owner, receipt.epoch, receipt.app_id, receipt.request_id), (7, 12, 43, 7));
+        assert_eq!(receipt.result, AppBetaResult::Granted(vec!["fixture-current".into()]));
+        assert_eq!(next_recv.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
 }

@@ -84,18 +84,31 @@ pub(super) fn start(
     qa_request: Option<crate::VerifyQaRequest>,
     tx: UnboundedSender<(AppId, Arc<Progress>, VerifyReport, Option<crate::VerifyQaRequest>)>,
 ) {
-    let app_id = game.app_id;
+    start_worker(game.app_id, progress, sink, qa_request, tx, move |worker| {
+        // Keep the same copy reserved even if the actor drops the task.
+        if !files.matches(&game.install_dir) { return VerifyReport::default(); }
+        verify(&steam_root, &game, &worker, selection).unwrap_or_default()
+    });
+}
+
+// Keep worker identity in every receipt, even after a blocking-task panic.
+// A retired receiver instead cancels the original job without publishing.
+// In-memory tests use this same observer without opening an installed copy.
+fn start_worker(
+    app_id: AppId,
+    progress: Arc<Progress>,
+    sink: Sink,
+    qa_request: Option<crate::VerifyQaRequest>,
+    tx: UnboundedSender<(AppId, Arc<Progress>, VerifyReport, Option<crate::VerifyQaRequest>)>,
+    verify_job: impl FnOnce(Arc<Progress>) -> VerifyReport + Send + 'static,
+) {
     tokio::spawn(async move {
         if tx.is_closed() {
             progress.cancel.store(true, Ordering::Release);
             return;
         }
         let worker = progress.clone();
-        let mut task = tokio::task::spawn_blocking(move || {
-            // Keep the same copy reserved even if the actor drops the task.
-            if !files.matches(&game.install_dir) { return VerifyReport::default(); }
-            verify(&steam_root, &game, &worker, selection).unwrap_or_default()
-        });
+        let mut task = tokio::task::spawn_blocking(move || verify_job(worker));
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -388,6 +401,81 @@ mod tests {
         let partial = finish_with_current_copy(&p, report, false, do_not_probe);
         assert_eq!(classify(&partial), Outcome::Incomplete);
         assert!(partial.missing.is_empty());
+    }
+
+    #[test]
+    fn verify_worker_panic_finishes_then_same_app_retries_with_fresh_progress() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let old = Arc::new(Progress::default());
+            let fresh = Arc::new(Progress::default());
+            let (release, wait) = std::sync::mpsc::channel();
+            let (events, mut samples) = tokio::sync::mpsc::unbounded_channel();
+
+            start_worker(42, old.clone(), Arc::new(move |event| {
+                if let Event::Download(status) = event { let _ = events.send(status); }
+            }), None, tx.clone(), move |_| {
+                wait.recv().unwrap();
+                panic!("synthetic verify worker abort");
+            });
+            let first = tokio::time::timeout(Duration::from_secs(3), samples.recv()).await.unwrap().unwrap();
+            assert_eq!((first.app_id, first.disk_done, first.disk_total), (42, 0, 0));
+            assert!(first.verifying());
+            release.send(()).unwrap();
+            let (app, owner, report, _) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+            assert_eq!(app, 42);
+            assert!(Arc::ptr_eq(&owner, &old) && !Arc::ptr_eq(&owner, &fresh));
+            assert_eq!(classify(&finish(&owner, report, false)), Outcome::Incomplete);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while samples.recv().await.is_some() {}
+            }).await.unwrap();
+
+            start_worker(42, fresh.clone(), Arc::new(|_| {}), None, tx, |worker| {
+                worker.total_bytes.store(8, Ordering::Release);
+                worker.done_bytes.store(8, Ordering::Release);
+                VerifyReport { files: 1, ok: 1, ..Default::default() }
+            });
+            let (app, owner, report, _) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+            assert_eq!(app, 42);
+            assert!(Arc::ptr_eq(&owner, &fresh) && !Arc::ptr_eq(&owner, &old));
+            assert_eq!(classify(&finish(&owner, report, false)), Outcome::Passed);
+            assert!(tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn verify_receiver_close_cancels_original_live_worker_and_stops_its_progress() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (entered, running) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let (stopped, examined) = tokio::sync::oneshot::channel();
+            let (events, mut samples) = tokio::sync::mpsc::unbounded_channel();
+            let old = Arc::new(Progress::default());
+            let fresh = Arc::new(Progress::default());
+
+            start_worker(42, old.clone(), Arc::new(move |event| {
+                if let Event::Download(status) = event { let _ = events.send(status); }
+            }), None, tx, move |worker| {
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+                stopped.send(worker.cancel.load(Ordering::Acquire)).unwrap();
+                VerifyReport { files: 1, ok: 1, ..Default::default() }
+            });
+            tokio::time::timeout(Duration::from_secs(3), running).await.unwrap().unwrap();
+            let first = tokio::time::timeout(Duration::from_secs(3), samples.recv()).await.unwrap().unwrap();
+            assert!(first.verifying());
+            drop(rx);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while samples.recv().await.is_some() {}
+            }).await.unwrap();
+            release.send(()).unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(3), examined).await.unwrap().unwrap());
+            assert!(old.cancel.load(Ordering::Acquire));
+            assert!(!fresh.cancel.load(Ordering::Acquire));
+        });
     }
 
     #[test]

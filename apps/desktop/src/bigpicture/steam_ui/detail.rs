@@ -659,13 +659,29 @@ struct StatusRowPaint {
     frame: u64, binding: Id, clip: Rect, scroll: f32, scale: f32, visible: bool,
 }
 
-fn follow_refreshed_status_row(bp: &mut BigPicture, ui: &Ui, app: AppId, binding: Id, rect: Rect, clip: Rect) {
+fn follow_refreshed_status_row(
+    bp: &mut BigPicture, ui: &Ui, app: AppId, binding: Id, rect: Rect, clip: Rect,
+    page_stick_scrolling: bool,
+) {
+    let Some(view) = detail_reveal(ui.ctx(), &Page::Game(app), bp.page_focus_epoch) else { return; };
+    if status_row_requests_passive_reveal(
+        ui, binding, rect, clip, view.painted_scroll, view.scale, page_stick_scrolling,
+    ) {
+        // The root's existing DetailReveal measures and clamps this exact row.
+        // This requests scrolling only; it never creates an activation.
+        bp.focus.moved = true;
+    }
+}
+
+fn status_row_requests_passive_reveal(
+    ui: &Ui, binding: Id, rect: Rect, clip: Rect, scroll: f32, scale: f32,
+    page_stick_scrolling: bool,
+) -> bool {
     let ctx = ui.ctx();
-    let Some(view) = detail_reveal(ctx, &Page::Game(app), bp.page_focus_epoch) else { return; };
-    if ctx.current_pass_index() != 0 || ctx.will_discard() { return; }
+    if ctx.current_pass_index() != 0 || ctx.will_discard() { return false; }
     let clip = clip.intersect(ui.clip_rect());
     let now = StatusRowPaint { frame: ctx.cumulative_frame_nr(), binding, clip,
-        scroll: view.painted_scroll, scale: view.scale, visible: clip.contains_rect(rect) };
+        scroll, scale, visible: clip.contains_rect(rect) };
     let key = private_ui_id(("detail-focused-status-row-paint", ctx.viewport_id()));
     let displaced = ctx.data_mut(|d| {
         let previous = d.get_temp::<StatusRowPaint>(key);
@@ -674,12 +690,10 @@ fn follow_refreshed_status_row(bp: &mut BigPicture, ui: &Ui, app: AppId, binding
             && p.binding == now.binding && p.clip == now.clip && p.scale == now.scale
             && p.scroll == now.scroll && p.visible && !now.visible)
     });
-    if displaced && ui.input(|i| i.smooth_scroll_delta.y == 0.0 && !i.pointer.any_down()
-        && !i.pointer.any_pressed() && !i.pointer.any_released()) {
-        // The root's existing DetailReveal measures and clamps this exact row.
-        // This requests scrolling only; it never creates an activation.
-        bp.focus.moved = true;
-    }
+    // Keep the paint stamp even during manual scrolling: an already-clipped
+    // row must not pull the viewport back once the stick is released.
+    displaced && !page_stick_scrolling && ui.input(|i| i.smooth_scroll_delta.y == 0.0
+        && !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released())
 }
 
 /// Both surfaces render the same native draft/preview. Post is a separate row
@@ -689,13 +703,14 @@ pub(crate) fn draw_status_composer(
     bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, app_id: Option<AppId>,
     scope: Option<StatusScope>, entry_label: &str, s: f32,
 ) -> (f32, bool) {
-    draw_status_composer_scoped(bp, ui, area, clip, app_id, scope, entry_label, s, true)
+    draw_status_composer_scoped(bp, ui, area, clip, app_id, scope, entry_label, s, true, false)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_status_composer_scoped(
     bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, app_id: Option<AppId>,
     scope: Option<StatusScope>, entry_label: &str, s: f32, interactive: bool,
+    page_stick_scrolling: bool,
 ) -> (f32, bool) {
     let left = area.left();
     let width = area.width();
@@ -760,7 +775,7 @@ fn draw_status_composer_scoped(
             && enabled && interactive && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
             && super::super::handoff::focused(ui.ctx())
         {
-            follow_refreshed_status_row(bp, ui, app, binding, rect, clip);
+            follow_refreshed_status_row(bp, ui, app, binding, rect, clip, page_stick_scrolling);
         }
         if rect.intersects(clip) {
             let focused = hit.focused && enabled;
@@ -7533,7 +7548,7 @@ fn draw_activity_tab_observed(
         if stock_friends_heading { y += 10.0 * s; }
         let (height, opened) = draw_status_composer_scoped(bp, ui,
             Rect::from_min_size(pos2(left,y),vec2(width,1.0)), clip, Some(model.app_id), scope, &label, s,
-            navigation.interactive && action.is_none());
+            navigation.interactive && action.is_none(), navigation.page_stick_scrolling);
         *share = opened;
         y += height;
     }
@@ -9589,6 +9604,68 @@ fn draw_game_info_tab(
 
 #[cfg(test)]
 mod tests {
+    fn w53_status_reflow_paint(
+        ctx: &egui::Context, scale: f32, y: f32, scroll: f32, binding: egui::Id,
+        stick: bool, events: Vec<egui::Event>,
+    ) -> bool {
+        use egui::{Color32, Rect, pos2, vec2};
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(730.0, 460.0));
+        let body = Rect::from_min_max(pos2(32.0, 100.0), pos2(660.0, 385.0));
+        let row = Rect::from_min_size(pos2(50.0, y), vec2(320.0, 38.0 * scale));
+        let mut requested = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            // The pinned strip and the composer body are separate paint lanes.
+            ui.painter().rect_filled(
+                Rect::from_min_max(pos2(32.0, 42.0), pos2(660.0, body.top())),
+                0.0, Color32::BLACK,
+            );
+            ui.painter().with_clip_rect(body).rect_filled(row, 0.0, Color32::WHITE);
+            requested = super::status_row_requests_passive_reveal(ui, binding, row, body, scroll, scale, stick);
+        });
+        crate::test_textures::finish_frame(ctx, &mut out);
+        assert!(out.shapes.iter().any(|shape| shape.clip_rect == body), "body clip not painted");
+        requested
+    }
+
+    #[test]
+    fn w53_activity_reflow_does_not_steal_manual_page_stick_scroll() {
+        for scale in [1.0, 1.42, 1.50] {
+            let ctx = egui::Context::default();
+            let same = egui::Id::unique("same focused Activity composer");
+            assert!(!w53_status_reflow_paint(&ctx, scale, 104.0, 268.0, same, false, vec![]));
+            assert!(!w53_status_reflow_paint(&ctx, scale, 91.0, 268.0, same, true, vec![]),
+                "friends refresh must not override the right-stick scroll target at scale {scale}");
+            assert!(!w53_status_reflow_paint(&ctx, scale, 91.0, 268.0, same, false, vec![]),
+                "releasing the stick must not revive an already clipped row");
+        }
+    }
+
+    #[test]
+    fn w53_activity_reflow_still_reveals_one_stationary_row_with_live_paint_proof() {
+        for scale in [1.0, 1.42, 1.50] {
+            let same = egui::Id::unique("same focused Activity composer");
+            for (previous_y, next_scroll, next_id, mouse_down, expected) in [
+                (104.0, 268.0, same, false, true),
+                (91.0, 268.0, same, false, false),
+                (104.0, 269.0, same, false, false),
+                (104.0, 268.0, same.with("replacement scope"), false, false),
+                (104.0, 268.0, same, true, false),
+            ] {
+                let ctx = egui::Context::default();
+                let events = if mouse_down {
+                    vec![egui::Event::PointerButton {
+                        pos: egui::pos2(60.0, 200.0), button: egui::PointerButton::Primary,
+                        pressed: true, modifiers: egui::Modifiers::NONE,
+                    }]
+                } else { vec![] };
+                assert!(!w53_status_reflow_paint(&ctx, scale, previous_y, 268.0, same, false, vec![]));
+                assert_eq!(w53_status_reflow_paint(&ctx, scale, 91.0, next_scroll, next_id, false, events), expected);
+                assert!(!w53_status_reflow_paint(&ctx, scale, 91.0, next_scroll, next_id, false, vec![]),
+                    "the same displaced row cannot get a second passive reveal");
+            }
+        }
+    }
+
     #[test]
     fn detail_entry_requires_a_fully_presented_current_row_and_cancel_never_executes() {
         for flags in 0u8..32 {

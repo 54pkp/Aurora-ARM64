@@ -891,6 +891,118 @@ mod tests {
     }
 
     #[test]
+    fn w53_home_big_art_two_layer_reflow_keeps_masks_and_live_textures_separate() {
+        let ctx = egui::Context::default();
+        let mut frames = crate::test_textures::FrameTextures::default();
+        let mut back = None;
+        let mut front = None;
+        let mut retired = None;
+
+        // One live Context: a narrow automatic layout, a manual large layout
+        // while the same two sources reverse direction, then the retained
+        // source alone. The caller's poses are inputs here; the material must
+        // neither reset its mask at a clipped edge nor stretch the crop.
+        for (index, (dpr, css, width, height)) in [
+            (1.42, 1.0, 740.5, 490.0),
+            (1.5, 1.5, 620.0, 500.0),
+            (1.42, 1.0, 740.5, 490.0),
+        ].into_iter().enumerate() {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+            let stage = big_art_stage(screen, 0.0, height, css);
+            let clip = Rect::from_min_max(
+                pos2(31.25 * css, stage.height() * 0.113),
+                pos2(width - 27.5 * css, stage.height() * 0.891),
+            );
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point =
+                Some(dpr);
+            if index == 2 {
+                let old: egui::TextureHandle = front.take().unwrap();
+                retired = Some(old.id());
+                drop(old);
+            }
+            let mut expected = Vec::new();
+            let mut output = ctx.run_ui(input, |ui| {
+                let make = |name, size, color| {
+                    ctx.load_texture(name, ColorImage::filled(size, color), egui::TextureOptions::LINEAR)
+                };
+                expected.clear();
+                if index == 0 && back.is_none() {
+                    back = Some(make("big art A", [12, 5], Color32::RED));
+                    front = Some(make("big art B", [15, 6], Color32::BLUE));
+                }
+                let a = back.as_ref().unwrap();
+                let mut ordered = vec![(a, Color32::RED, -17.0 * css)];
+                if let Some(b) = &front {
+                    ordered.push((b, Color32::BLUE, 15.0 * css));
+                    if index == 1 {
+                        ordered.reverse();
+                    }
+                }
+                for (texture, color, offset) in ordered {
+                    let art = stage.expand2(vec2(22.0 * css, 28.0 * css))
+                        .translate(vec2(if index == 1 { -offset } else { offset }, 0.0));
+                    let [w, h] = texture.size();
+                    let pixels = vec2(w as f32, h as f32);
+                    let mesh = big_art_mesh(texture.id(), pixels, art, stage, clip).unwrap();
+                    expected.push((texture.id(), color, art, pixels));
+                    ui.painter().with_clip_rect(clip).add(Shape::mesh(mesh));
+                }
+            });
+            frames.with_frame(&mut output, |resident, output| {
+                assert!((output.pixels_per_point - dpr).abs() < 0.001);
+                if let Some(id) = retired {
+                    assert!(!output.shapes.iter().any(|entry| matches!(&entry.shape,
+                        Shape::Mesh(mesh) if mesh.texture_id == id)));
+                }
+                let actual: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    Shape::Mesh(mesh) if expected.iter().any(|entry| entry.0 == mesh.texture_id) => {
+                        assert_eq!(shape.clip_rect, clip);
+                        Some(mesh)
+                    }
+                    _ => None,
+                }).collect();
+                assert_eq!(actual.len(), expected.len());
+                for (mesh, (id, ink, art, pixels)) in actual.into_iter().zip(&expected) {
+                    assert_eq!(mesh.texture_id, *id, "layers must retain paint order");
+                    let image = resident.image(*id).unwrap();
+                    assert_eq!(image.pixels[0], *ink);
+                    assert_eq!(mesh.calc_bounds(), art.intersect(stage).intersect(clip));
+                    let ratio = art.aspect_ratio() / (pixels.x / pixels.y);
+                    let (u_span, v_span) = (ratio.min(1.0), ratio.recip().min(1.0));
+                    for vertex in &mesh.vertices {
+                        let y = (vertex.pos.y - stage.top()) / stage.height();
+                        let mask = if y < 0.25 {
+                            0.85 + y * 0.6
+                        } else if y > 0.8 {
+                            (1.0 - y) * 5.0
+                        } else {
+                            1.0
+                        };
+                        let alpha = (mask * mask * 255.0).round() as i16;
+                        assert!((i16::from(vertex.color.a()) - alpha).abs() <= 1,
+                            "offset clipping must not reanchor either stage ramp");
+                        let u = (1.0 - u_span) * 0.5
+                            + (vertex.pos.x - art.left()) / art.width() * u_span;
+                        let v = (1.0 - v_span) * 0.5
+                            + (vertex.pos.y - art.top()) / art.height() * v_span;
+                        assert!((vertex.uv - pos2(u, v)).length() < 0.0001,
+                            "offset clipping must preserve each source's cover UV");
+                    }
+                    for pair in mesh.vertices.chunks_exact(4).collect::<Vec<_>>().windows(2) {
+                        let a = pair[0].iter().max_by(|a, b| a.pos.y.total_cmp(&b.pos.y)).unwrap().pos.y;
+                        let b = pair[1].iter().min_by(|a, b| a.pos.y.total_cmp(&b.pos.y)).unwrap().pos.y;
+                        assert_eq!(a, b, "adjacent mask bands must not leave a seam");
+                    }
+                }
+            });
+            if let Some(id) = retired {
+                assert!(frames.image(id).is_none(), "the retired layer must be freed");
+            }
+        }
+    }
+
+    #[test]
     fn captured_carousel_raster_phase_translates_all_cards_without_resize() {
         for dpr in [1.0, 1.42, 2.0] {
             let a = Rect::from_min_size(pos2(26.5,406.0),vec2(480.5,224.5));

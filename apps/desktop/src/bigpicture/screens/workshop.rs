@@ -1401,6 +1401,30 @@ fn description_pages(mut text: &str) -> Vec<&str> {
     pages
 }
 
+// Keep the caption, enabled pager controls, and body on the same presented page.
+// Only the next frame consumes an admitted turn.
+#[allow(clippy::too_many_arguments)]
+fn paint_description_page(
+    ui: &mut Ui, x: f32, y: &mut f32, rw: f32, s: f32, ink: egui::Color32,
+    pages: &[&str], index: usize,
+    pager: impl FnOnce(&mut Ui, &mut f32, usize, usize) -> Option<usize>,
+) -> usize {
+    let mut next = index;
+    let count = pages.len();
+    if count > 1 && let Some(dir) = pager(ui, y, index, count) {
+        next = match dir { 0 => index.saturating_sub(1), _ => (index + 1).min(count - 1) };
+        ui.ctx().request_repaint();
+    }
+    let mut layout = egui::text::LayoutJob::simple(
+        pages[index].to_owned(), w::font(17.0 * s), ink, rw.max(1.0));
+    layout.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(layout);
+    let height = galley.size().y;
+    ui.painter().galley(pos2(x, *y), galley, ink);
+    *y += height + 14.0 * s;
+    next
+}
+
 /// Facts from the public PublishedFile vote counts, not a personal vote or
 /// an inferred Steam star value. The provider collapses absent counts and
 /// zero votes to the same pair, so neither may be reported as a known rating.
@@ -5094,34 +5118,23 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 // The page cursor and focus keys belong to this visit and exact
                 // description; a replaced response or re-entry starts at one.
                 let key = Id::unique(("ws-description", visit, &desc_text));
-                let mut index = bp.workshop.description_page.filter(|(old, _)| *old == key)
+                let index = bp.workshop.description_page.filter(|(old, _)| *old == key)
                     .map_or(0, |(_, page)| page.min(pages.len() - 1));
-                if pages.len() > 1 {
-                    let page = index + 1;
-                    let count = pages.len();
-                    caption(ui, f, &mut y, &t!("Page {page} of {pages}", page = page, pages = count));
-                    let pager = [
-                        (key.with("previous"), Some(icons::CARET_LEFT), t!("Previous"),
-                         if index > 0 { paint::Kind::Secondary } else { paint::Kind::Muted }, QaAction::PreviousPage),
-                        (key.with("next"), Some(icons::CARET_RIGHT), t!("Next"),
-                         if index + 1 < count { paint::Kind::Secondary } else { paint::Kind::Muted }, QaAction::NextPage),
-                    ];
-                    if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager)
-                        && active && !ui.ctx().will_discard() && chosen_dependency.is_none()
-                    {
-                        index = match dir { 0 => index.saturating_sub(1), _ => (index + 1).min(count - 1) };
-                        ui.ctx().request_repaint();
-                    }
-                }
-                bp.workshop.description_page = Some((key, index));
                 let ink = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_11 } else { f.t.text };
-                let mut layout = egui::text::LayoutJob::simple(
-                    pages[index].to_owned(), w::font(17.0 * s), ink, rw.max(1.0));
-                layout.wrap.break_anywhere = true;
-                let galley = ui.painter().layout_job(layout);
-                let height = galley.size().y;
-                ui.painter().galley(pos2(x, y), galley, ink);
-                y += height + 14.0 * s;
+                let next = paint_description_page(ui, x, &mut y, rw, s, ink, &pages, index,
+                    |ui, y, index, count| {
+                        let page = index + 1;
+                        caption(ui, f, y, &t!("Page {page} of {pages}", page = page, pages = count));
+                        let pager = [
+                            (key.with("previous"), Some(icons::CARET_LEFT), t!("Previous"),
+                             if index > 0 { paint::Kind::Secondary } else { paint::Kind::Muted }, QaAction::PreviousPage),
+                            (key.with("next"), Some(icons::CARET_RIGHT), t!("Next"),
+                             if index + 1 < count { paint::Kind::Secondary } else { paint::Kind::Muted }, QaAction::NextPage),
+                        ];
+                        draw_pill_row(bp, ui, f, x, rw, y, &pager).filter(|_| active
+                            && !ui.ctx().will_discard() && chosen_dependency.is_none())
+                    });
+                bp.workshop.description_page = Some((key, next));
             } else {
                 bp.workshop.description_page = None;
             }
@@ -7483,6 +7496,54 @@ mod tests {
             text.split_whitespace().collect::<String>());
         let bounded = clean_description(&"界".repeat(DESCRIPTION_LIMIT + 5));
         assert!(bounded.ends_with('…') && bounded.chars().count() == DESCRIPTION_LIMIT + 1);
+    }
+
+    #[test]
+    fn w53_m48s_description_caption_and_body_use_same_presented_page() {
+        use crate::test_textures::FrameTextures;
+        fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => texts.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => for s in v { collect(s, texts); },
+                _ => {}
+            }
+        }
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let text = format!("{} {}", "First page body. ".repeat(15).trim(), "第二页说明。".repeat(13));
+            let pages = description_pages(&text);
+            assert_eq!(pages.len(), 2);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(650.0, 650.0));
+            let mut index = 0;
+            for (frame, (direction, shown, expected_next)) in [
+                (None, 0, 0), (Some(1), 0, 1), (None, 1, 1), (Some(0), 1, 0),
+                (None, 0, 0), (Some(0), 0, 0),
+            ].into_iter().enumerate() {
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(frame as f64 + 1.0), ..Default::default()
+                }, |ui| {
+                    let mut y = 20.0;
+                    index = paint_description_page(ui, 20.0, &mut y, 370.0, scale,
+                        egui::Color32::WHITE, &pages, index, |ui, y, ordinal, count| {
+                            ui.painter().text(pos2(20.0, *y), egui::Align2::LEFT_TOP,
+                                format!("Page {} of {count}", ordinal + 1),
+                                w::font(19.0 * scale), egui::Color32::WHITE);
+                            *y += 40.0 * scale;
+                            direction
+                        });
+                });
+                textures.with_frame(&mut output, |_, output| {
+                    let mut painted = Vec::new();
+                    for entry in &output.shapes { collect(&entry.shape, &mut painted); }
+                    assert!(painted.contains(&format!("Page {} of 2", shown + 1)));
+                    assert!(painted.iter().any(|label| label == pages[shown]),
+                        "frame {frame}, scale {scale}: the caption and description must agree");
+                    assert!(!painted.iter().any(|label| label == pages[1 - shown]));
+                    assert_eq!(index, expected_next);
+                });
+            }
+        }
     }
 
     #[test]

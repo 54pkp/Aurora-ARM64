@@ -2842,10 +2842,21 @@ fn paint_footer_chrome_with_text(
             | SteamGlyph::KeyCap("Enter" | "Esc" | "Escape" | "Return" | "←/→" | "←" | "→"));
         (min, natural, face)
     }).collect();
-    let keep = footer_flow::retained_hints(inner.width(), item_gap, &measures);
-    let left_count = keep.iter().take_while(|&&index| ordered[index].align_left).count();
-    let visible_measures: Vec<_> = keep.iter().map(|&index| measures[index]).collect();
-    let slots = footer_flow::legend(inner.width(), item_gap, &visible_measures, left_count);
+    // Home LowerTabs paints two physical shoulder actions, but the caption
+    // belongs to both. Never retain an isolated, unlabeled shoulder when the
+    // responsive legend folds an optional item.
+    let shared_pair = ordered.windows(2).position(|pair| {
+        !pair[0].align_left && !pair[1].align_left
+            && pair[0].hint_index.checked_add(1) == Some(pair[1].hint_index)
+            && pair[0].label.is_empty() && !pair[1].label.is_empty()
+            && matches!((glyph_for(pair[0]), glyph_for(pair[1])),
+                (SteamGlyph::Lb, SteamGlyph::Rb)
+                    | (SteamGlyph::KeyCap("Q"), SteamGlyph::KeyCap("E")))
+    }).map(|a| (a, a + 1));
+    let pair_hits = shared_pair.map(|(a, b)| (ordered[a].hint_index, ordered[b].hint_index));
+    let left_count = ordered.iter().take_while(|i| i.align_left).count();
+    let (keep, slots) = footer_flow::legend_with_shared_caption(
+        inner.width(), item_gap, &measures, left_count, shared_pair);
     for (index, (a,b)) in keep.into_iter().zip(slots) {
         let item = ordered[index];
         let (min, natural, _) = measures[index];
@@ -2921,6 +2932,7 @@ fn paint_footer_chrome_with_text(
         }
     }
 
+    footer_flow::retire_partial_shared_hits(&mut hit_rects, pair_hits);
     hit_rects
 }
 
@@ -3041,6 +3053,48 @@ mod footer_flow {
         .collect()
     }
 
+    /// An unlabeled first shoulder and the second shoulder's shared caption
+    /// are one optional visual legend. Reserve the complete caption or fold
+    /// the pair together, keeping the original source indices for touch.
+    pub(super) fn legend_with_shared_caption(
+        w: f32, gap: f32, measures: &[(f32, f32, bool)], left: usize,
+        pair: Option<(usize, usize)>,
+    ) -> (Vec<usize>, Vec<(f32, f32)>) {
+        let mut keep = retained_hints(w, gap, measures);
+        let layout = |keep: &[usize]| {
+            let m: Vec<_> = keep.iter().map(|&i| measures[i]).collect();
+            legend(w, gap, &m, keep.iter().take_while(|&&i| i < left).count())
+        };
+        let mut slots = layout(&keep);
+        if let Some((a, b)) = pair {
+            let first = keep.iter().position(|&i| i == a);
+            let second = keep.iter().position(|&i| i == b);
+            let complete = first.zip(second).is_some_and(|(ai, bi)| {
+                slots.get(ai).zip(slots.get(bi)).is_some_and(|(&(al, ar), &(bl, br))|
+                    ar - al + 0.01 >= measures[a].1 && br - bl + 0.01 >= measures[b].1)
+            });
+            if !complete && (first.is_some() || second.is_some()) {
+                keep.retain(|&i| i != a && i != b);
+                slots = layout(&keep);
+            }
+        }
+        (keep, slots)
+    }
+
+    /// If physical clipping leaves either member without painted ink, the
+    /// other member must not retain an actionable, ambiguous touch target.
+    pub(super) fn retire_partial_shared_hits<T>(
+        hits: &mut Vec<(usize, T)>, pair: Option<(usize, usize)>,
+    ) {
+        if let Some((a, b)) = pair {
+            let first = hits.iter().any(|(i, _)| *i == a);
+            let second = hits.iter().any(|(i, _)| *i == b);
+            if first != second {
+                hits.retain(|(i, _)| *i != a && *i != b);
+            }
+        }
+    }
+
     /// One slot per retained hint. Preserve normal geometry while it fits,
     /// then take space from captions before touching the glyph budget.
     pub(super) fn legend(
@@ -3138,6 +3192,46 @@ mod footer_flow {
             assert_eq!(unit(f32::NAN, 64.0, 44.0), None);
         }
         #[test]
+        fn m48s_shared_shoulder_caption_keeps_both_or_neither() {
+            for s in [1.0_f32, 1.25, 1.5] {
+                // Actual Home LowerTabs order: Menu, LB, RB + shared caption,
+                // Confirm, Back. Vary width at identical text scale.
+                let base = [(30.0, 68.0, false), (34.0, 34.0, false),
+                    (34.0, 168.0, false), (32.0, 92.0, true), (32.0, 100.0, true)];
+                let m: Vec<_> = base.map(|(a,b,c)|(a*s,b*s,c)).to_vec();
+                for w in [230.0, 265.0, 305.0, 400.0, 700.0] {
+                    let (keep, slots) = legend_with_shared_caption(w*s, 16.0*s, &m, 1, Some((1,2)));
+                    assert_eq!(keep.contains(&1), keep.contains(&2), "{s} {w}: {keep:?}");
+                    assert!(keep.contains(&3) && keep.contains(&4));
+                    for (i, &(l,r)) in keep.iter().zip(&slots) {
+                        if *i == 1 || *i == 2 { assert!(r-l+0.01 >= m[*i].1); }
+                    }
+                    assert!(slots.windows(2).all(|x|x[0].1 <= x[1].0+0.01));
+                }
+                let (keep, _) = legend_with_shared_caption(700.0*s, 16.0*s, &m, 1, Some((1,2)));
+                assert_eq!(keep, [0,1,2,3,4]);
+                let (keep, slots) = legend_with_shared_caption(265.0*s,16.0*s,&m,1,None);
+                assert_eq!(keep, retained_hints(265.0*s,16.0*s,&m));
+                let visible: Vec<_> = keep.iter().map(|&i|m[i]).collect();
+                assert_eq!(slots, legend(265.0*s,16.0*s,&visible,keep.iter().take_while(|&&i|i==0).count()));
+            }
+        }
+
+        #[test]
+        fn m48s_shared_shoulder_clipping_retires_only_pair_hit() {
+            for mut hits in [vec![(0,0),(1,1),(3,3),(4,4)], vec![(0,0),(2,2),(3,3),(4,4)]] {
+                retire_partial_shared_hits(&mut hits, Some((1,2)));
+                assert_eq!(hits, [(0,0),(3,3),(4,4)]);
+            }
+            let mut both = vec![(0,0),(1,1),(2,2),(3,3),(4,4)];
+            let original = both.clone();
+            retire_partial_shared_hits(&mut both, Some((1,2)));
+            assert_eq!(both, original);
+            retire_partial_shared_hits(&mut both, None);
+            assert_eq!(both, original);
+        }
+
+        #[test]
         fn w52_compact_footer_keeps_full_confirm_back_before_optional_copy() {
             let m = [(35.0,140.0,false), (40.0,300.0,false),
                 (24.0,55.0,true), (24.0,54.0,true)];
@@ -3223,6 +3317,51 @@ mod footer_flow {
 #[cfg(test)]
 mod chrome_footer_material_tests {
     use super::*;
+
+    #[test]
+    fn m48s_real_footer_shared_caption_and_hit_pair_follow_width_and_input_family() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        super::install_chrome_footer_test_fonts(&ctx);
+        for (family, glyphs) in [
+            (GlyphFamily::Xbox, [SteamGlyph::Steam, SteamGlyph::Lb, SteamGlyph::Rb,
+                SteamGlyph::FaceConfirm, SteamGlyph::FaceBack]),
+            (GlyphFamily::Keyboard, [SteamGlyph::KeyCap("Home"), SteamGlyph::KeyCap("Q"),
+                SteamGlyph::KeyCap("E"), SteamGlyph::KeyCap("Enter"), SteamGlyph::KeyCap("Esc")]),
+        ] {
+            for scale in [1.0, 1.25, 1.5] {
+                for (width, label) in [
+                    (420.0, "Zwischen den Registerkarten wechseln"),
+                    (560.0, "Zwischen den Registerkarten wechseln"),
+                    (920.0, "Zwischen den Registerkarten wechseln"),
+                    (1920.0, "Switch tabs"),
+                ] {
+                    let screen = Rect::from_min_size(pos2(13.0, 7.0), vec2(width, 800.0));
+                    let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - 60.0 * scale), screen.max);
+                    let labels = ["Menu", "", label, "Select", "Back to top"];
+                    let prompts: Vec<_> = glyphs.iter().enumerate().map(|(i, &glyph)| FooterPrompt {
+                        glyph, label: labels[i], align_left: i == 0, flashed: false, hint_index: i,
+                    }).collect();
+                    let mut hits = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        hits = paint_footer_chrome_with_text(ui.painter(), bar, &prompts, family,
+                            scale, false, true, Some(PageChrome::Home), None, 1.25);
+                    });
+                    textures.finish(&mut out);
+                    let first = hits.iter().any(|(i, _)| *i == 1);
+                    let second = hits.iter().any(|(i, _)| *i == 2);
+                    assert_eq!(first, second, "{family:?} {scale} {width}: {hits:?}");
+                    assert!(hits.iter().all(|(_, r)| r.is_positive() && bar.contains_rect(*r)));
+                    assert!(hits.windows(2).all(|p| p[0].1.right() <= p[1].1.left() + 0.01));
+                    if width == 1920.0 {
+                        assert!(first && second);
+                        assert!(hits.iter().any(|(i, _)| *i == 3));
+                        assert!(hits.iter().any(|(i, _)| *i == 4));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn w39_dense_header_measures_whole_readings_inside_their_live_cells() {

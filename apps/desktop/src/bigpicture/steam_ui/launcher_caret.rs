@@ -32,6 +32,8 @@ pub(crate) fn osk_cluster_spans(text: &str) -> Vec<(usize, usize)> {
             0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff |
             // East Asian tone marks and combining kana voicing, including halfwidth.
             0x302a..=0x302f | 0x3099..=0x309a | 0xff9e..=0xff9f |
+            // Supplementary-plane ideographic alternate reading marks (Nôm).
+            0x16ff0..=0x16ff1 |
             0xfe00..=0xfe0f | 0xfe20..=0xfe2f | 0x1f3fb..=0x1f3ff |
             0xe0020..=0xe007f | 0xe0100..=0xe01ef)
     }
@@ -294,6 +296,70 @@ mod tests {
             }
         });
         textures.finish(&mut output);
+    }
+
+    #[test]
+    fn m48s_scrolled_han_reading_mark_is_atomic_next_to_emoji() {
+        use crate::bigpicture::osk::{OskState, delete_after_caret, delete_before_caret};
+
+        let prefix = "Long search draft, ".repeat(12);
+        let start = prefix.chars().count();
+        let end = start + 2;
+        let suffix = "\u{1f469}\u{200d}\u{1f4bb}\u{6587}Z";
+        for mark in ['\u{16ff0}', '\u{16ff1}'] {
+            let query = format!("{prefix}\u{5c71}{mark}{suffix}");
+            assert_eq!(osk_cluster(&query, start, false), Some((start, end)));
+            assert_eq!(osk_cluster(&query, end, true), Some((start, end)));
+            assert_eq!(osk_snap_caret(&query, start + 1), end);
+            assert_eq!(launcher_selection_bounds(&query, end..start + 1), Some(start..end));
+            assert_eq!(osk_cluster(&query, end + 1, false), Some((end, end + 3)));
+            for backwards in [true, false] {
+                let mut editor = OskState::default();
+                let mut edited = query.clone();
+                editor.caret = if backwards { end } else { start };
+                assert!(if backwards {
+                    delete_before_caret(&mut editor, &mut edited, false)
+                } else {
+                    delete_after_caret(&mut editor, &mut edited)
+                });
+                assert_eq!(edited, format!("{prefix}{suffix}"));
+                assert_eq!(editor.caret, start);
+            }
+            for (scale, dpr) in [(1.0, 1.0), (1.25, 1.25), (1.42, 1.42), (1.5, 1.5)] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(dpr);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let galley = ui.painter().layout_no_wrap(
+                        query.clone(), egui::FontId::proportional(18.0 * scale),
+                        egui::Color32::WHITE,
+                    );
+                    let x = |i| galley.pos_from_cursor(egui::text::CCursor::new(i)).min.x;
+                    let clip = egui::Rect::from_min_size(
+                        egui::pos2(80.0, 36.0), egui::vec2(180.0, 40.0) * scale,
+                    );
+                    let stroke = (2.0_f32 * scale).clamp(1.0, 3.0);
+                    let origin = egui::pos2(
+                        visible_single_line_origin(clip.left(), x(query.chars().count()),
+                            clip, stroke, 6.0 * scale),
+                        clip.center().y - galley.size().y * 0.5,
+                    );
+                    assert!(origin.x < clip.left());
+                    for pair in [(start, end), (end, end + 3)] {
+                        for step in 1..16 {
+                            let sample = x(pair.0) + (x(pair.1) - x(pair.0)) * step as f32 / 16.0;
+                            let at = egui::pos2(origin.x + sample, clip.center().y);
+                            assert!(clip.contains(at));
+                            let picked = launcher_caret_from_paint(&query, &galley, origin, at);
+                            assert!([pair.0, pair.1].contains(&picked));
+                        }
+                    }
+                });
+                textures.finish(&mut frame);
+            }
+        }
+        // The mark does not bridge a control or join an adjacent independent emoji.
+        assert_eq!(osk_cluster_spans("\r\u{16ff0}\u{1f642}"), [(0, 1), (1, 2), (2, 3)]);
     }
 
     #[test]
