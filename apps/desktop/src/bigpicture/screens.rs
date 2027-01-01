@@ -19993,7 +19993,12 @@ mod m30zp_screens_anchor_tests {
 
             // No real application, recording, artwork, local data or contact:
             // this is the existing fresh isolated preview profile / fake client.
-            app.demo = true;
+            // isolated_process already supplies a disposable profile, fake client and no HTTP
+            // loader. Demo paint intentionally has no authenticated grid-focus scope.
+            assert!(!app.demo);
+            let root = app.local.steam_root.join("cold-clear-fixture");
+            app.local.libraries = vec![root.clone()];
+            app.local_rev = 1;
             for (case, tab, scale, lang) in [
                 ("accepted", LibraryTab::AllGames, 1.0, i18n::Lang::English),
                 ("accepted", LibraryTab::Installed, 1.25, i18n::Lang::SimplifiedChinese),
@@ -20020,13 +20025,28 @@ mod m30zp_screens_anchor_tests {
                     })).collect());
                     app.local.games = (101..=124).map(|id| model::InstalledGame {
                         app_id:id, name:format!("Fixture {id}"),
-                        install_dir:format!("synthetic/common/{id}").into(),
-                        library:"synthetic".into(), size_on_disk:u64::from(id) * 100,
+                        install_dir:root.join("steamapps").join("common").join(id.to_string()),
+                        library:root.clone(), size_on_disk:u64::from(id) * 100,
                         last_updated:None,last_update_bytes:None,last_played:None,
                         playtime_minutes:None,state:model::InstallState::Installed,
                     }).collect();
                     #[cfg(all(target_os="linux",target_arch="aarch64"))]
                     { app.local.installations=app.local.games.clone(); }
+                    let rows=folder_rows(app);
+                    for row in rows { std::fs::create_dir_all(&row.install_dir).unwrap(); }
+                    let paths=rows.iter().enumerate().map(|(i,row)|
+                        (row.app_id,i,row.install_dir.clone())).collect();
+                    let (valid,outcomes)=folder_path_observations(paths,Default::default(),read_existing_folder_path);
+                    assert_eq!(valid.len(),rows.len());
+                    // One completed installation observation belongs to this visit. Reusing it across
+                    // paints must not relabel an old observation after an owner or login change.
+                    let folders=FolderCheck{probe_stamp:folder_probe_stamp(&app.state,app.demo,
+                        app.local_rev,app.apps_rev,rows),fingerprint:1,folder_observations:Default::default(),
+                        ready:Default::default(),all_ready:Default::default(),
+                        #[cfg(all(target_os="linux",target_arch="aarch64"))]ready_volumes:Default::default(),
+                        home_builds:Default::default(),hash_passes:1};
+                    folders.folder_observations.set(outcomes).unwrap();
+                    folders.ready.set(valid.into_iter().map(|(id,i,_)|(id,i)).collect()).unwrap();
                     let ctx=egui::Context::default();
                     ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
                     ui::install_fonts_with(&ctx, false);
@@ -20067,14 +20087,6 @@ mod m30zp_screens_anchor_tests {
                             }
                             let owner=super::super::identity::viewer(&f.app.state).unwrap_or(0);
                             let (_,current)=load_library_view(bp,&page,owner);
-                            let rows=folder_rows(f.app);
-                            let folders=FolderCheck{folder_observations:Default::default(),
-                                probe_stamp:FolderProbeStamp{steam_id:owner,local_rev:f.app.local_rev,launch_epoch:f.app.state.launch_epoch,
-                                    demo:true,apps_rev:f.app.apps_rev,apps_len:Some(24),rows_ptr:rows.as_ptr() as usize,rows_len:rows.len()},
-                                fingerprint:1,ready:Default::default(),all_ready:Default::default(),
-                                #[cfg(all(target_os="linux",target_arch="aarch64"))]ready_volumes:Default::default(),
-                                home_builds:Default::default(),hash_passes:1};
-                            let _=folders.ready.set(rows.iter().enumerate().map(|(i,row)|(row.app_id,i)).collect());
                             let sources=SteamLibrarySources {
                                 collections_snapshot:Arc::new(crate::builtin::library::BpCollectionSnapshot {
                                     generation:1,collection_rev:1,favorites:Arc::new(BTreeSet::new()),
@@ -20089,11 +20101,15 @@ mod m30zp_screens_anchor_tests {
                                 #[cfg(all(target_os="linux",target_arch="aarch64"))]collection_catalog_version:0,
                                 #[cfg(all(target_os="linux",target_arch="aarch64"))]manual_catalog:None,
                             };
-                            let model=Arc::new(build_steam_library_projection(bp,&mut page,&mut f,false,SteamLibraryInputs {
-                                folders,sources,draw_deck_badges:false,steam_filter:current.steam_filter,
+                            let (model,installed)=build_steam_library_projection_with_copies(bp,&mut page,&mut f,false,SteamLibraryInputs {
+                                folders:folders.clone(),sources,draw_deck_badges:false,steam_filter:current.steam_filter,
                                 explicit_search_sort:None,ready_apps:BTreeSet::new(),shortcut_view:Default::default(),
                                 shortcut_revision:0,sort_now:None,
-                            }));
+                            });
+                            let model=Arc::new(model);
+                            let stamp=folder_probe_stamp(&f.app.state,f.app.demo,f.app.local_rev,f.app.apps_rev,folder_rows(f.app));
+                            let copies=installed.for_current(&folders,stamp,&model,library_filter_scope(bp,&f));
+                            library::publish_installed_card_copies(&page,&model,copies);
                             let top=view.top()-bp.scroller("page").pos;
                             let (_,drawn)=library::draw(bp,&mut page,&mut f,top,&model);
                             // Do not execute any OpenGame, even if a regression

@@ -5993,14 +5993,17 @@ mod w53_m29i_keyboard_visit_tests {
 
     #[test]
     fn m43a_keyboard_quick_chat_to_appearance_rails_and_back() {
-        with_isolated_keyboard_host(|ctx, app, _| {
-            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
-            ui::install_fonts(ctx);
-            let mut textures = crate::test_textures::FrameTextures::default();
-            let mut now = 1.0;
+        with_isolated_keyboard_context(|_, _| {
             for scale in [1.0_f32, 1.5] {
-                super::replay_host::with_stage("keyboard-rails-page", BigPicture::default, |bp| {
-                    run_m43a_keyboard_rails(ctx, app, bp, scale, &mut now, &mut textures);
+                // New page and synthetic preference cache: give this visit its own
+                // ROOT too. The previous ROOT still holds its consumed read ticket.
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut now = 1.0;
+                super::replay_host::with_scene(&ctx, |app, bp| {
+                    run_m43a_keyboard_rails(&ctx, app, bp, scale, &mut now, &mut textures);
                 });
             }
         });
@@ -6093,6 +6096,7 @@ mod w53_m29i_keyboard_visit_tests {
         paint(bp, app, None, false, false);
         fixture.take_load().expect("current synthetic visit must request readback")();
         paint(bp, app, None, false, false);
+        assert!(fixture.take_load().is_none(), "same visit must not queue a duplicate readback");
         assert!(bp.settings.root_row_ids.windows(expected.len()).any(|ids| ids == expected.as_slice()));
 
         // Seed the preceding real row once. All movement from here uses the
