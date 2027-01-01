@@ -2015,6 +2015,42 @@ fn flush_manual_pcm_tail(source:&mut GameAudio,pipe:&mut File,grant:&CaptureGran
     result
 }
 
+// On an expired watchdog only resume's *same* fixed interval may be sampled
+// again. Contention does not enter next_pcm, touch a receiver, refresh a grant,
+// or move the last successful write. Stop/cover retains its ordinary exit.
+fn expired_rejoin_read_window(clock: &PcmVideoClock,
+    mut sample_time: impl FnMut() -> Result<(Instant, u64)>,
+    mut live: impl FnMut() -> bool,
+    mut sample: impl FnMut(u64, u64) -> recording_audio::RejoinSample,
+    mut backoff: impl FnMut(Instant),
+) -> Result<Option<(recording_audio::ProvedRejoinBlock, Instant)>> {
+    use recording_audio::RejoinSample;
+    let generation = clock.pcm_generation.load(Ordering::Acquire);
+    let mut fixed = None;
+    let mut last = 0;
+    loop {
+        if !live() { return Ok(None); }
+        let (started, now) = sample_time()?;
+        if !live() { return Ok(None); }
+        if now < last || fixed.is_some_and(|p: recording_audio::ProvedRejoinBlock| now >= p.deadline_ns) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let observed = sample(generation, now);
+        if !live() { return Ok(None); }
+        let (window, busy) = match observed {
+            RejoinSample::Proved(p) => (p, false),
+            RejoinSample::Busy(p) => (p, true),
+            RejoinSample::Unproved => return Err(io::ErrorKind::TimedOut.into()),
+        };
+        if fixed.is_some_and(|first| first != window) { return Err(io::ErrorKind::TimedOut.into()); }
+        let budget = clock.proved_rejoin_read_budget(window, now).ok_or(io::ErrorKind::TimedOut)?;
+        if !busy { return Ok(Some((window, started + budget))); }
+        fixed = Some(window);
+        last = now;
+        backoff(started + budget.min(Duration::from_millis(1)));
+    }
+}
+
 struct PcmFeed {
     stop:Arc<AtomicBool>,tail_requested:Arc<AtomicBool>, state:Arc<AtomicU8>, worker:Option<JoinHandle<()>>,
     playback_loss: recording_audio::PlaybackLossReadback,
@@ -2051,19 +2087,15 @@ impl PcmFeed {
                         // Stop/cover can win the race with this observation.
                         // A new read window cannot grant permission to a
                         // closed live admission or claim the Stop tail.
-                        if !expected() || source.stop_tail_current(){break 'feed;}
-                        let now=pcm_proof(now_monotonic_ns(),&mut proof_fault)?;
-                        let previous_generation=clock.pcm_generation.load(Ordering::Acquire);
-                        let proved=source.proved_rejoin_block(epoch,previous_generation,now);
-                        if !expected() || source.stop_tail_current(){break 'feed;}
-                        let Some((proof,budget))=proved.and_then(|proof|
-                            clock.proved_rejoin_read_budget(proof,now).map(|budget|(proof,budget))) else {
-                            return pcm_proof(Err(io::ErrorKind::TimedOut.into()),&mut proof_fault);
-                        };
-                        rejoin=Some(proof);
-                        // The fixed source-anchor absolute deadline cannot
-                        // roll forward with repeated monitors or empty reads.
-                        read_started+budget
+                        let window = pcm_proof(expired_rejoin_read_window(&clock,
+                            || Ok((Instant::now(), now_monotonic_ns()?)),
+                            || expected() && !source.stop_tail_current(),
+                            |generation, now| source.proved_rejoin_block(epoch, generation, now),
+                            |until| thread::sleep(until.saturating_duration_since(Instant::now()))),
+                            &mut proof_fault)?;
+                        let Some((proof, until)) = window else { break 'feed; };
+                        rejoin = Some(proof);
+                        until
                     } else {read_started+TICK};
                     // Receipt revocation itself can stop the private receiver
                     // during an ordinary cover. Do not classify that stop as a
@@ -2980,6 +3012,114 @@ mod tests{
         assert!(clock.validate_pcm_episode(resume+40_000_000,resume+60_000_000,1).is_err());
         clock.note_pcm_episode(resume+20_000_000,resume+40_000_000,1).unwrap();
         assert!(clock.audio_tail_proven());
+    }
+
+    #[test]
+    fn w53_expired_feed_resamples_busy_metadata_before_the_original_deadline() -> Result<()> {
+        use std::cell::Cell;
+        let ms = 1_000_000;
+        let origin = 980*ms;
+        let anchor = 3995*ms;
+        let first = 4008*ms;
+        let cutoff = 4055*ms;
+        assert!(Duration::from_nanos(first - 1007*ms) >= TIMEOUT);
+        for (fresh, stop, retry_at, delivered, expected_bytes) in [
+            (true, false, first+1, 4015*ms, 3840),
+            (true, false, first+1, cutoff-1, 3840),
+            (true, false, first+1, cutoff, 0),
+            (true, false, first+1, cutoff+1, 0),
+            (true, false, cutoff, cutoff, 0),
+            (true, false, cutoff+1, cutoff+1, 0),
+            (false, false, first+1, 4015*ms, 0),
+            (true, true, first+1, 4015*ms, 0),
+        ] {
+            let clock = PcmVideoClock::default();
+            clock.publish(origin, origin, || {});
+            clock.note_pcm_episode(origin, 1000*ms, 0)?;
+            clock.complete(4015*ms);
+            recording_audio::with_contended_rejoin_fixture(1100*ms, anchor, fresh, |probe, release, deliver| -> Result<()> {
+                let base = Instant::now();
+                let now = Cell::new(first);
+                let gate = recording_audio::ManualPcmFence::default();
+                let waits = Cell::new(0);
+                let mut reads = 0;
+                let mut sink = Vec::new();
+                let window = expired_rejoin_read_window(&clock,
+                    || Ok((base + Duration::from_nanos(now.get()-first), now.get())),
+                    || gate.live(),
+                    |generation, t| {
+                        let sample = probe(generation, t);
+                        if t == first && fresh { assert!(matches!(sample, recording_audio::RejoinSample::Busy(_))); }
+                        sample
+                    },
+                    |until| {
+                        assert_eq!(clock.pcm_generation.load(Ordering::Acquire), 0);
+                        assert_eq!(clock.pcm_end.load(Ordering::Acquire), 1000*ms);
+                        assert!(until > base && until <= base + Duration::from_nanos(cutoff-first));
+                        assert_eq!(waits.replace(1), 0, "fixed metadata retry only");
+                        release(); now.set(retry_at);
+                        if stop { assert!(gate.begin_tail(base, base + TIMEOUT)); }
+                    });
+                if !fresh || (!stop && retry_at >= cutoff) {
+                    assert_eq!(window.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                } else if stop {
+                    assert!(window?.is_none(), "ordinary Stop/cover is not a proof fault");
+                } else {
+                    let (proof, until) = window?.expect("same route; first expired check was transiently busy");
+                    assert_eq!((proof.generation, proof.anchor_ns, proof.deadline_ns), (1, anchor, cutoff));
+                    assert!(until <= base + Duration::from_nanos(cutoff-first));
+                    reads += 1;
+                    let packet = deliver(proof, 4015*ms, delivered, &mut sink);
+                    if delivered >= cutoff {
+                        assert_eq!(packet.err().unwrap().kind(), io::ErrorKind::TimedOut);
+                    } else {
+                        let packet = packet?;
+                        let end = packet.end_ns().unwrap();
+                        assert!(proof.matches_first(packet.source_generation, packet.pts_ns, end));
+                        assert_eq!(clock.pcm_placement(packet.pts_ns,end,Some(0),false)?,PcmPlacement::Packet(3015));
+                        clock.note_pcm_episode(packet.pts_ns, end, packet.source_generation)?;
+                    }
+                }
+                assert_eq!(waits.get(), u8::from(fresh));
+                assert_eq!(reads, usize::from(fresh && !stop && retry_at < cutoff));
+                assert_eq!(sink.len(), expected_bytes);
+                assert!(sink.iter().all(|b| *b == 0x35));
+                assert_eq!(clock.pcm_generation.load(Ordering::Acquire), u64::from(expected_bytes != 0));
+                assert_eq!(clock.pcm_end.load(Ordering::Acquire), if expected_bytes == 0 {1000*ms} else {4015*ms});
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn w53_continuously_busy_feed_stops_at_the_same_deadline_without_a_read() -> Result<()> {
+        use std::cell::Cell;
+        let first = 4_008_000_000;
+        let deadline = 4_055_000_000;
+        let clock = PcmVideoClock::default();
+        clock.publish(980_000_000, 980_000_000, || {});
+        clock.note_pcm_episode(980_000_000, 1_000_000_000, 0)?;
+        recording_audio::with_contended_rejoin_fixture(1_100_000_000, 3_995_000_000, true, |probe, release, _read| {
+            let base = Instant::now();
+            let now = Cell::new(first);
+            let mut seen = Vec::new();
+            let mut schedule = [deadline-1, deadline].into_iter();
+            let got = expired_rejoin_read_window(&clock,
+                || Ok((base + Duration::from_nanos(now.get()-first), now.get())), || true,
+                |g, t| { seen.push(t); probe(g, t) },
+                |until| {
+                    assert!(until <= base + Duration::from_nanos(deadline-first));
+                    now.set(schedule.next().expect("never move the deadline while busy"));
+                });
+            assert_eq!(got.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(seen, [first, deadline-1]);
+            release();
+            assert_eq!(probe(0, deadline), recording_audio::RejoinSample::Unproved);
+            assert_eq!(clock.pcm_generation.load(Ordering::Acquire), 0);
+            assert_eq!(clock.pcm_end.load(Ordering::Acquire), 1_000_000_000);
+        });
+        Ok(())
     }
 
     #[test]
