@@ -342,6 +342,29 @@ struct PreviewChrome {
     sample_bounds: Rect,
 }
 
+// The sample is live text, not an option caption. Its row count can drop when
+// the font shrinks: scaling by the old galley's total height can overshoot a
+// readable wrapped layout. Refine the size within the reserved band instead.
+fn preview_sample_label(
+    painter: &Painter, sample: &str, size: f32, width: f32, room: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let width = width.max(1.0);
+    let layout = |size| painter.layout(sample.to_owned(), w::font(size), Color32::LIGHT_GRAY, width);
+    let fits = |g: &egui::Galley| g.size().x <= width && g.size().y <= room;
+    let mut best = layout(size);
+    if fits(&best) { return best; }
+
+    let (mut lo, mut hi) = (size.min(4.0), size);
+    best = layout(lo);
+    if !fits(&best) { return best; } // Preserve the existing minimum and clip guard.
+    for _ in 0..6 {
+        let mid = (lo + hi) * 0.5;
+        let trial = layout(mid);
+        if fits(&trial) { lo = mid; best = trial; } else { hi = mid; }
+    }
+    best
+}
+
 /// Keep a fixed band for the real keyboard and a separate return button.
 fn preview_chrome(
     painter: &Painter, card: Rect, scale: f32, title: &str, sample: &str,
@@ -367,8 +390,8 @@ fn preview_chrome(
         crate::bigpicture::steam_ui::settings_paint::native_text_scale_pct(painter.ctx()));
     let title = super::dropdowns::fitted_option_label(painter, title,
         w::font_bold((24.0 * scale * text).min(card.height() * 0.055 * text)), Color32::WHITE, width, title_room);
-    let label = super::dropdowns::fitted_option_label(painter, sample,
-        w::font((16.0 * scale * text).min(card.height() * 0.035 * text)), Color32::LIGHT_GRAY, width, sample_room);
+    let label = preview_sample_label(painter, sample,
+        (16.0 * scale * text).min(card.height() * 0.035 * text), width, sample_room);
     let desc_y = top + title.size().y.min(title_room) + pad * 0.5;
     painter.with_clip_rect(Rect::from_min_max(pos2(left, top), pos2(right, top + title_room)))
         .galley(pos2(left, top), title, Color32::WHITE);

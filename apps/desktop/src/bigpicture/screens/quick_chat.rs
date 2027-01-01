@@ -1151,7 +1151,15 @@ mod tests {
                 textures.with_frame(&mut output, |_, out| {
                     let previews: Vec<_> = out.shapes.iter().filter_map(|shape| {
                         let egui::Shape::Text(text) = &shape.shape else { return None; };
-                        (!text.galley.elided && text.galley.rows.len() > 1)
+                        // An inline phrase can fit on two complete rows. Exclude only
+                        // bounded slot text painted in its own aperture; a duplicate or
+                        // misplaced full preview must still fail the checks below.
+                        let inline_slot = text.galley.job.wrap.max_rows <= 2
+                            && slots.iter().enumerate().any(|(i, slot)| {
+                                shape.clip_rect == phrase_rect(*slot, painted_scale)
+                                    && text.galley.job.text == set.slots[i]
+                            });
+                        (!inline_slot && !text.galley.elided && text.galley.rows.len() > 1)
                             .then_some((text, shape.clip_rect))
                     }).collect();
                     assert_eq!(previews.len(), if expect_preview { 1 } else { 0 });

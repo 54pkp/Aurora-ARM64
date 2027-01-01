@@ -3645,37 +3645,9 @@ mod tests {
             bp.focus.current = Some(second_id);
             let current = paint(&mut bp, vec![]).0.unwrap();
             assert_eq!(current.item.as_ref(), Some(&second));
-            shoulders.set((false, true));
-            let empty = paint(&mut bp, vec![]).0.unwrap();
-            assert_eq!(empty.tab, TrayTab::Favorites);
-            assert!(empty.item.is_none());
-            shoulders.set((true, false));
-            let current = paint(&mut bp, vec![]).0.unwrap();
-            assert_eq!(current.tab, TrayTab::All);
-            assert_eq!(current.item.as_ref(), Some(&second));
-            if current.layout.0.search {
-                bp.drafts.emoticon_search.query = "fixture_first".into();
-                let filtered = paint(&mut bp, vec![]).0.unwrap();
-                let filtered_id = cell_id(first.scope, TrayTab::All,
-                    &PickerItem::Emoticon { name: "fixture_first".into() });
-                assert_eq!(filtered.item.as_ref().unwrap().token(), ":fixture_first:");
-                bp.drafts.emoticon_search.remember_token(filtered_id);
-                bp.drafts.emoticon_search.begin_edit();
-                paint(&mut bp, vec![]);
-                bp.drafts.emoticon_search.query.clear();
-                bp.drafts.emoticon_search.finish_edit();
-                let cleared = paint(&mut bp, vec![]).0.unwrap();
-                assert_eq!(cleared.item.as_ref(), Some(&second));
-                assert_eq!(cleared.focus, Some(second_id));
-
-                bp.drafts.emoticon_search.query = "fixture_no_match".into();
-                let empty = paint(&mut bp, vec![]).0.unwrap();
-                assert!(empty.item.is_none());
-                assert!(empty.painted.iter().all(|(id, _)| *id != second_id));
-                bp.drafts.emoticon_search.query.clear();
-            }
-            let current = paint(&mut bp, vec![]).0.unwrap();
-            assert_eq!(current.item.as_ref(), Some(&second));
+            // A density change must preserve the card that actually owned focus.
+            // Run this probe before tab/search inputs can legitimately move it.
+            assert_eq!(current.focus, Some(second_id));
             let cell = current.painted.iter().find(|(id, _)| *id == second_id).unwrap().1;
             let at = cell.center();
 
@@ -3705,6 +3677,42 @@ mod tests {
             assert_eq!(bp.drafts.text, original);
             assert_eq!(recent_before, recent_after);
 
+            shoulders.set((false, true));
+            let empty = paint(&mut bp, vec![]).0.unwrap();
+            assert_eq!(empty.tab, TrayTab::Favorites);
+            assert!(empty.item.is_none());
+            shoulders.set((true, false));
+            let current = paint(&mut bp, vec![]).0.unwrap();
+            assert_eq!(current.tab, TrayTab::All);
+            assert_eq!(current.item.as_ref(), Some(&second));
+            if current.layout.0.search {
+                bp.drafts.emoticon_search.query = "fixture_first".into();
+                let filtered = paint(&mut bp, vec![]).0.unwrap();
+                let filtered_id = cell_id(first.scope, TrayTab::All,
+                    &PickerItem::Emoticon { name: "fixture_first".into() });
+                assert_eq!(filtered.item.as_ref().unwrap().token(), ":fixture_first:");
+                bp.drafts.emoticon_search.remember_token(filtered_id);
+                bp.drafts.emoticon_search.begin_edit();
+                paint(&mut bp, vec![]);
+                bp.drafts.emoticon_search.query.clear();
+                bp.drafts.emoticon_search.finish_edit();
+                let cleared = paint(&mut bp, vec![]).0.unwrap();
+                assert_eq!(cleared.item.as_ref(), Some(&second));
+                assert_eq!(cleared.focus, Some(second_id));
+
+                bp.drafts.emoticon_search.query = "fixture_no_match".into();
+                let empty = paint(&mut bp, vec![]).0.unwrap();
+                assert!(empty.item.is_none());
+                assert_eq!(empty.focus, Some(first.scope.with("emoticon-search")));
+                assert!(empty.painted.iter().all(|(id, _)| *id != second_id));
+                bp.drafts.emoticon_search.query.clear();
+            }
+            let current = paint(&mut bp, vec![]).0.unwrap();
+            assert_eq!(current.item.as_ref(), Some(&second));
+            if current.layout.0.search {
+                assert_eq!(current.focus, Some(first.scope.with("emoticon-search")));
+            }
+            let at = current.painted.iter().find(|(id, _)| *id == second_id).unwrap().1.center();
             let (pressed, recent_before) = paint(&mut bp, vec![touch(Start, at)]);
             assert!(pressed.unwrap().tap.armed.is_some());
             stock.replace(Some(inventory("fixture_replacement")));

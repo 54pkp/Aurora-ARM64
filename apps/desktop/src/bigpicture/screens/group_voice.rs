@@ -1250,7 +1250,8 @@ mod tests {
             let output_fault = subtitle(&state, true);
             assert_eq!(output_fault, format!("{speakers} · {phase} · {muted}"));
             assert_narrow_native_room_fault(&output_fault, speakers);
-            assert_eq!(subtitle(&state, false), phase, "retired lease is phase only");
+            // The safety entry survives retirement, but the room is no longer confirmed.
+            assert_eq!(subtitle(&state, false), i18n::t!("Not confirmed"));
 
             // An input switch does not demote an independent output fault.
             state.voice_settings.readback.session = Some(session);

@@ -26585,13 +26585,20 @@ fn w52_library_drawer_projection_reuses_and_retires_live_cache() {
         return;
     }
 
-    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    let profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
     store::disable_for_preview().unwrap();
     let ctx = egui::Context::default();
     ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
     let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
     assert!(app.demo && app.local.games.is_empty());
+    // A demo projection deliberately has no owner for saved sorts. Exercise the
+    // signed-in path only after isolating its client, local root and preferences.
+    let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+    app.client = client::Client::from_sender(tx);
+    app.local.steam_root = profile.path().to_path_buf();
+    app.prefs = crate::app::Prefs::default();
     app.registry = extensions::Registry::default();
+    app.demo = false;
     let mut bp = BigPicture { active: true, tab: Tab::Library, ..Default::default() };
     bp.surface = PictureSurface::Launcher;
     bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
@@ -26626,7 +26633,14 @@ fn w52_library_drawer_projection_reuses_and_retires_live_cache() {
                     s: 1.0, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
                     lt: false, rt: false, start: false, stick_scroll: 0.0 };
                 if let Some(mode) = mode {
-                    screens::apply_library_action(bp, ui, &mut f, steam_ui::library::LibraryAction::SetSort(mode));
+                    use steam_ui::library::LibraryAction;
+                    let opener = cached_launcher_drawer_model(bp, ui, &mut f, false).unwrap();
+                    let action = LibraryAction::ScopedFilter {
+                        scope: opener.filter_scope.expect("live drawer scope"),
+                        collection: opener.drilled_collection.as_ref().map(|(key, _)| key.clone()),
+                        change: Box::new(LibraryAction::SetSort(mode)),
+                    };
+                    screens::apply_library_action(bp, ui, &mut f, action);
                 }
                 projection = cached_launcher_drawer_model(bp, ui, &mut f, collect_languages);
                 assert!(actions.is_empty());

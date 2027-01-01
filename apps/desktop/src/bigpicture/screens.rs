@@ -13031,6 +13031,22 @@ pub(crate) fn apply_library_action(
     ui.ctx().request_repaint();
 }
 
+// A direction can legally move off Clear using last frame's geometry. If the
+// applied filters just cleared and the grid has refilled, its accompanying A
+// still belongs to the vanished control, not to the tab about to register.
+fn draw_projected_steam_library(
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
+    model: &std::sync::Arc<super::steam_ui::library::LibraryModel>,
+) -> (f32, Option<super::steam_ui::library::LibraryAction>) {
+    if model.active_tab.has_gap16_filter_sheet() && model.active_filter_count == 0
+        && !model.games.is_empty()
+        && bp.focus.direction_source_id() == Some(Id::unique("bp-steam-lib-empty-clear-filters"))
+    {
+        bp.focus.take_press();
+    }
+    super::steam_ui::library::draw(bp, ui, f, top, model)
+}
+
 fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if dynamic_filter_editor::restore(bp,ui,f) { return f.view.height(); }
@@ -13064,7 +13080,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
         let top = if restored.is_some() || import_return.is_some() {
             f.view.top() - bp.scroller("page").pos
         } else { top };
-        let (height, action) = super::steam_ui::library::draw(bp, ui, f, top, &model);
+        let (height, action) = draw_projected_steam_library(bp, ui, f, top, &model);
         if let Some(saved) = import_return {
             let opener = saved.opener(&model.shortcuts);
             let fallback = super::shortcuts::steam_import_id();
@@ -20112,7 +20128,7 @@ mod m30zp_screens_anchor_tests {
                             let copies=installed.for_current(&folders,stamp,&model,library_filter_scope(bp,&f));
                             library::publish_installed_card_copies(&page,&model,copies);
                             let top=view.top()-bp.scroller("page").pos;
-                            let (_,drawn)=library::draw(bp,&mut page,&mut f,top,&model);
+                            let (_,drawn)=draw_projected_steam_library(bp,&mut page,&mut f,top,&model);
                             // Do not execute any OpenGame, even if a regression
                             // accidentally returns one. Only Clear is applied.
                             if apply_drawn && matches!(&drawn,Some(LibraryAction::ScopedFilter{change,..})
@@ -20211,6 +20227,13 @@ mod m30zp_screens_anchor_tests {
                         assert_eq!(frame(&mut bp,app,screen,None,false,false,vec![],vec![],false,false).1,None);
                         assert_eq!(frame(&mut bp,app,screen,None,true,false,vec![],vec![],false,false).1,
                             Some(LibraryAction::OpenGame(full.games[0].app_id)));
+                    } else if case=="manual" {
+                        let target=LibraryTab::AllGames;
+                        assert_eq!(before_end,Some(target.id()),"Up still reaches the real rail");
+                        assert_eq!(bp.focus.current,Some(target.id()));
+                        assert_eq!(frame(&mut bp,app,screen,None,false,false,vec![],vec![],false,false).1,None);
+                        assert_eq!(frame(&mut bp,app,screen,None,true,false,vec![],vec![],false,false).1,
+                            Some(LibraryAction::SelectTab(target)),"only a fresh A may select this tab");
                     } else if let Some(old)=original {
                         assert_eq!(bp.focus.current,Some(old),"real old card anchor retains priority after Clear");
                     } else {
