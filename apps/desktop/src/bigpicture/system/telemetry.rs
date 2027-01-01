@@ -1622,6 +1622,20 @@ impl SystemStatus {
             .unwrap_or_default()
     }
 
+    /// Settings may display only these two public facts from the existing
+    /// independently stamped host receipts. Do not expose other HUD fields.
+    pub(crate) fn cached_device_facts(now: Instant, wake: u64)
+        -> (Option<((u64, u64), Duration)>, Option<(u32, Duration)>)
+    {
+        let cpu = HOST_HUD_SENSORS.try_lock().ok().and_then(|guard| *guard)
+            .and_then(|sample| sample.at(now, wake))
+            .and_then(|(sensors, left)| Some((sensors.cpu_clock_hz?, left)));
+        let ram = HOST_HUD_RAM.try_lock().ok().and_then(|guard| *guard)
+            .and_then(|sample| sample.at(now, wake))
+            .map(|((_, total_mib), left)| (total_mib, left));
+        (cpu, ram)
+    }
+
     /// Copy only the current physical worker receipt, without I/O or waiting.
     pub(crate) fn cached_hud_sensors() -> Option<(HudSensorReadout, Duration)> {
         HOST_HUD_SENSORS.try_lock().ok().and_then(|cached| *cached)

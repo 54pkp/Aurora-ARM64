@@ -3717,11 +3717,11 @@ fn inventory_gamepad_template() -> egui::Mesh {
     mesh
 }
 
-// Full wrapping is for version/build strings, not update or diagnostic
-// entries that may share the Device group.
+// Use the measured Device face only for explicitly public versions and
+// host CPU/RAM facts. Other diagnostics in this group are not reader labels.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn system_device_version_label(label: &str, lang: i18n::Lang) -> bool {
-    host::system_version_labels(lang).contains(&label)
+    host::public_system_device_labels(lang).any(|public| public == label)
 }
 
 // A visible read-only row may offer a public build label to the existing
@@ -6718,6 +6718,11 @@ mod row_renderer {
             ("Kernel", "6.12.1", false, row, false, false),
             ("Device serial", "private-fixture", true, row, false, false),
             ("Kernel", "6.12.1", true, row, true, false),
+            ("Measured CPU clock", "300.001–3456.789 MHz", true, row, false, true),
+            ("Total RAM", "16384 MiB", true, row, false, true),
+            ("Measured CPU clock", "Unknown", false, row, false, false),
+            ("Total RAM", "Unknown", true, clipped, false, false),
+            ("Total RAM", "16384 MiB", true, row, true, false),
             ("Kernel", "6.12.2", true, row, false, true),
             ("Kernel", "", true, row, false, false),
             (zh_kernel, "6.12.3", true, row, false, true),

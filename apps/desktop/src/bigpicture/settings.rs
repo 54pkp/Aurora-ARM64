@@ -20,15 +20,19 @@ use gap1a::rail::{
 /// module, not in a second renderer. Keep legacy entry points for callers shared by both skins.
 struct SettingsPageLayout;
 
-// Restrict the System reader to public build rows. The Device group can also
-// contain identifiers and diagnostic output that must never be announced.
+// Only explicitly public rows qualify. The Device group can also contain
+// identifiers and diagnostic output that must never be announced.
 fn system_version_labels(lang: i18n::Lang) -> [&'static str; 4] {
     [i18n::t!("Aurora version", @lang lang), i18n::t!("OS Version", @lang lang),
         i18n::t!("Kernel", @lang lang), i18n::t!("Mesa Driver", @lang lang)]
 }
 
+fn public_system_device_labels(lang: i18n::Lang) -> impl Iterator<Item = &'static str> {
+    system_version_labels(lang).into_iter().chain(system::steam_device_sample_labels(lang))
+}
+
 pub(super) fn system_version_focus(focus: Option<egui::Id>, lang: i18n::Lang) -> bool {
-    focus.is_some_and(|id| system_version_labels(lang).into_iter()
+    focus.is_some_and(|id| public_system_device_labels(lang)
         .any(|label| id == egui::Id::unique(("bp-status", SYSTEM, label))))
 }
 
@@ -38,7 +42,8 @@ fn w53_system_reader_scope_excludes_unfocused_private_and_cross_section_rows() {
         assert!(!system_version_focus(None, lang));
         let id = |section, label: &str| Some(egui::Id::unique(("bp-status", section, label)));
         assert!(!system_version_focus(id(SYSTEM, "Device serial"), lang));
-        for label in system_version_labels(lang) {
+        assert!(!system_version_focus(id(SYSTEM, "NPU power status (read-only)"), lang));
+        for label in public_system_device_labels(lang) {
             assert!(system_version_focus(id(SYSTEM, label), lang));
             assert!(!system_version_focus(id(ACCOUNT, label), lang));
         }

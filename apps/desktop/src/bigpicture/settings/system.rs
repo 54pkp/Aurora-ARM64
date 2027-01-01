@@ -2329,6 +2329,57 @@ fn steam_system_identity_rows(
     rows
 }
 
+pub(super) fn steam_device_sample_labels(lang: i18n::Lang) -> [&'static str; 2] {
+    [
+        steam_system_text_for(lang, "Measured CPU clock", "Fréquence CPU mesurée",
+            "Frecuencia medida de CPU", "Измеренная частота ЦП", "实测 CPU 频率"),
+        steam_system_text_for(lang, "Total RAM", "RAM totale", "RAM total", "Объём ОЗУ", "内存总量"),
+    ]
+}
+
+/// Report measured online-core clocks, not a policy cap. Keep kHz precision
+/// from the worker while avoiding meaningless zeros in the displayed MHz.
+fn device_cpu_clock_text(range: Option<(u64, u64)>) -> Option<String> {
+    let (lo, hi) = range?;
+    if lo < 1_000_000 || hi > 10_000_000_000 || lo > hi || lo % 1_000 != 0 || hi % 1_000 != 0 {
+        return None;
+    }
+    let mhz = |hz: u64| {
+        let whole = hz / 1_000_000;
+        let fraction = (hz / 1_000) % 1_000;
+        if fraction == 0 { whole.to_string() } else {
+            format!("{whole}.{fraction:03}").trim_end_matches('0').to_owned()
+        }
+    };
+    Some(if lo == hi { format!("{} MHz", mhz(lo)) } else { format!("{}–{} MHz", mhz(lo), mhz(hi)) })
+}
+
+fn steam_device_sample_rows(lang: i18n::Lang, cpu: Option<(u64, u64)>, ram: Option<u32>) -> [Row; 2] {
+    let values = [device_cpu_clock_text(cpu), ram.filter(|&mib| mib > 0).map(|mib| format!("{mib} MiB"))];
+    let [cpu_label, ram_label] = steam_device_sample_labels(lang);
+    let [cpu_value, ram_value] = values;
+    let info = |label: &str, value: Option<String>| Row::Info {
+        label: label.into(), value: value.unwrap_or_else(|| t!("Unknown", @lang lang).to_owned()),
+    };
+    [info(cpu_label, cpu_value), info(ram_label, ram_value)]
+}
+
+fn current_device_sample_rows(ctx: &egui::Context, now: Instant, wake: u64) -> [Row; 2] {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (cpu, ram) = {
+        let (cpu, ram) = crate::bigpicture::system::SystemStatus::cached_device_facts(now, wake);
+        // Do not restamp a reading on redraw. Drop independently at the
+        // earliest remaining original lifetime, even with no other UI input.
+        if let Some(left) = cpu.map(|(_, ttl)| ttl).into_iter().chain(ram.map(|(_, ttl)| ttl)).min() {
+            ctx.request_repaint_after(left);
+        }
+        (cpu.map(|(range, _)| range), ram.map(|(total, _)| total))
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (cpu, ram) = { let _ = (ctx, now, wake); (None, None) };
+    steam_device_sample_rows(i18n::language(), cpu, ram)
+}
+
 // Show observed device facts. Package/build diagnostics remain available in the other skin.
 #[cfg(test)]
 fn steam_system_controls(
@@ -2520,6 +2571,18 @@ fn display_diagnostic_value_for(
     display
 }
 
+fn classic_npu_row(hw: Option<&HardwareProbeSnapshot>, wake: u64, locale: hardware_info::DisplayLocale) -> Row {
+    // An absent or previous-wake receipt is not an observation of an inactive NPU.
+    let value = hw.and_then(|hw| hw.system_snapshot_at(wake)).map_or_else(
+        || t!("Unknown").to_owned(),
+        |current| {
+            debug_assert!(current.npu.is_read_only() && !current.npu.writable());
+            current.npu.format_summary(locale)
+        },
+    );
+    Row::Info { label: t!("NPU power status (read-only)").into(), value }
+}
+
 fn classic_system_identity_rows(
     hw: Option<&HardwareProbeSnapshot>, locale: hardware_info::DisplayLocale, lang: i18n::Lang,
 ) -> impl Iterator<Item = Row> {
@@ -2540,9 +2603,11 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     if steam_skin && !bp.in_game() {
         let mut clock = sampled_steam_clock(steam_clock_settings_access(bp, ctx));
         clock.writable &= !f.app.demo;
-        return steam_system_controls_readback(clock,
+        let mut rows = steam_system_controls_readback(clock,
             bp.settings.hw_probe.as_ref().and_then(|(_, h)| h.system_snapshot_at(wake)),
             update_channels::rows(ctx, bp.page_focus_epoch));
+        rows.extend(current_device_sample_rows(ctx, now, wake));
+        return rows;
     }
     poll_clock_diag(bp, f, ctx);
 
@@ -2633,26 +2698,14 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
                 ),
             });
         }
-        debug_assert!(hw.npu.is_read_only());
-        debug_assert!(!hw.npu.writable());
-        out.push(Row::Info {
-            label: t!("NPU power status (read-only)").into(),
-            value: hw.npu.format_summary(locale),
-        });
     } else {
         out.push(Row::Info {
             label: t!("System diagnostics (read-only)").into(),
             value: t!("Loading…").into(),
         });
         out.extend(classic_system_identity_rows(None, locale, lang));
-        let npu_summary = hardware_info::ReadOnlyNpuSummary::default();
-        debug_assert!(npu_summary.is_read_only());
-        debug_assert!(!npu_summary.writable());
-        out.push(Row::Info {
-            label: t!("NPU power status (read-only)").into(),
-            value: npu_summary.format_summary(locale),
-        });
     }
+    out.push(classic_npu_row(bp.settings.hw_probe.as_ref().map(|(_, hw)| hw), wake, locale));
     if steam_skin {
         out.insert(0, interface_language_row(true));
     }
@@ -11386,6 +11439,66 @@ fn w53_system_wake_retires_stale_workers_and_keeps_independent_build() {
     queue(&mut settings).send(HardwareProbeSnapshot { wake: 8, ..Default::default() }).unwrap();
     receive_hardware_probe(&mut settings, now, 8);
     assert_eq!(values(&settings, Some("independent build")), ["independent build", "Unknown", "Unknown"]);
+}
+
+
+#[cfg(test)]
+#[test]
+fn m45n_device_facts_keep_distinct_public_rows_on_missing_or_invalid_samples() {
+    let lang = i18n::Lang::English;
+    let [cpu, ram] = steam_device_sample_labels(lang);
+    let project = |clock, total| steam_device_sample_rows(lang, clock, total).map(|row| {
+        let Row::Info { label, value } = row else { panic!("Device facts are read-only") };
+        (Id::unique(("bp-status", SYSTEM, label.as_str())), value)
+    });
+    let fresh = project(Some((300_001_000, 3_456_789_000)), Some(16_384));
+    assert_eq!(fresh[0], (Id::unique(("bp-status", SYSTEM, cpu)), "300.001–3456.789 MHz".into()));
+    assert_eq!(fresh[1], (Id::unique(("bp-status", SYSTEM, ram)), "16384 MiB".into()));
+    assert_ne!(fresh[0].0, fresh[1].0);
+    let missing = project(None, None);
+    assert_eq!(missing[0], (fresh[0].0, "Unknown".into()));
+    assert_eq!(missing[1], (fresh[1].0, "Unknown".into()));
+    assert_eq!(project(Some((3_000_000, 2_000_000)), Some(16_384))[0], missing[0]);
+    assert_eq!(project(Some((3_000_000, 2_000_000)), Some(16_384))[1], fresh[1]);
+}
+
+#[cfg(test)]
+#[test]
+fn m45n_classic_npu_display_retires_old_wake_even_while_worker_waits_or_fails() {
+    let now = Instant::now();
+    let locale = hardware_info::DisplayLocale::current();
+    let mut state = SettingsState::default();
+    let sample = |wake, preset| {
+        let mut snap = HardwareProbeSnapshot { wake, ..Default::default() };
+        snap.npu = hardware_info::ReadOnlyNpuSummary::new(true, preset, Some(51.0), None, None);
+        snap
+    };
+    let project = |state: &SettingsState, wake| {
+        let Row::Info { label, value } = classic_npu_row(
+            state.hw_probe.as_ref().map(|(_, hw)| hw), wake, locale,
+        ) else { panic!("NPU summary must remain read-only") };
+        (Id::unique(("bp-status", SYSTEM, label.as_str())), value)
+    };
+    state.hw_probe = Some((now, sample(3, "old fixture")));
+    let old = project(&state, 3);
+    assert!(old.1.contains("old fixture"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.hw_rx = Some(rx);
+    receive_hardware_probe(&mut state, now, 4);
+    let blank = (old.0, t!("Unknown").to_owned());
+    assert_eq!(project(&state, 4), blank);
+    drop(tx);
+    receive_hardware_probe(&mut state, now, 4);
+    assert_eq!(project(&state, 4), blank);
+    for (wake, preset) in [(4, "new fixture"), (3, "late fixture")] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.hw_rx = Some(rx);
+        tx.send(sample(wake, preset)).unwrap();
+        receive_hardware_probe(&mut state, now, 4);
+        let current = project(&state, 4);
+        assert_eq!(current.0, old.0);
+        assert!(current.1.contains("new fixture") && !current.1.contains("old fixture"));
+    }
 }
 
 #[cfg(test)]
