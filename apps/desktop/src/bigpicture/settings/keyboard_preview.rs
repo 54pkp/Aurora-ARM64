@@ -495,6 +495,58 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
 mod tests {
     use super::*;
 
+    // The four real preview replays run in their existing private exact child.
+    // Keep the original language/surface pairs, and let the verification seat
+    // request the reversed order in a separate child without shared settings.
+    const PREVIEW_LOCALE_ORDER: &str = "AURORA_M40C_PREVIEW_LOCALE_ORDER";
+
+    fn reversed_preview_locale_order() -> bool {
+        std::env::var(PREVIEW_LOCALE_ORDER).as_deref() == Ok("reverse")
+    }
+
+    fn preview_startup_locale() -> i18n::Lang {
+        if reversed_preview_locale_order() {
+            i18n::Lang::SimplifiedChinese
+        } else {
+            i18n::Lang::English
+        }
+    }
+
+    fn preview_locale_cases<T>(cases: impl IntoIterator<Item = (i18n::Lang, T)>) -> Vec<(i18n::Lang, T)> {
+        let mut cases: Vec<_> = cases.into_iter().collect();
+        if reversed_preview_locale_order() { cases.reverse(); }
+        cases
+    }
+
+    // CURRENT is process-global. Capture before the real app constructor
+    // changes it, install the requested UI locale afterwards, and restore
+    // even on unwind. This guard belongs only to each isolated test fixture.
+    struct PreviewUiLocale {
+        previous: i18n::Lang,
+        requested: i18n::Lang,
+    }
+
+    impl PreviewUiLocale {
+        fn capture(requested: i18n::Lang) -> Self {
+            Self { previous: i18n::language(), requested }
+        }
+
+        fn install_after_constructor(&self) {
+            i18n::set_language(self.requested);
+            self.assert_current();
+        }
+
+        fn assert_current(&self) {
+            assert_eq!(i18n::language(), self.requested, "actual preview UI locale");
+        }
+    }
+
+    impl Drop for PreviewUiLocale {
+        fn drop(&mut self) {
+            i18n::set_language(self.previous);
+        }
+    }
+
     /// Use the real Settings button, capture and modal painter. The host has
     /// an isolated synthetic viewer, no real owner, prefs writer or network.
     struct PreviewHarness {
@@ -505,6 +557,8 @@ mod tests {
         now: f64,
         scale: f32,
         screen: Rect,
+        // Drop last, after the other isolated fixture owners.
+        ui_locale: PreviewUiLocale,
     }
 
     // The production host owns a BigPicture inside SteamApp as well as the
@@ -524,9 +578,26 @@ mod tests {
     }
 
     impl PreviewHarness {
-        fn keyboard_root(language: OskInputLanguage, scale: f32) -> Self {
+        fn keyboard_root(ui_language: i18n::Lang, language: OskInputLanguage, scale: f32) -> Self {
+            let ui_locale = PreviewUiLocale::capture(ui_language);
+            eprintln!("[preview-locale] constructor:begin requested={ui_language:?}");
             let mut app = boxed_preview_app();
             assert!(app.demo, "the fixture starts from its isolated offline profile");
+            let startup = i18n::language();
+            eprintln!("[preview-locale] constructor:ready startup={startup:?} requested={ui_language:?}");
+            assert_eq!(startup, preview_startup_locale(), "actual isolated --lang startup before fixture locale");
+            // Both directions deliberately expose the pre-fix mismatch. The
+            // explicit expected option is not read from the overwritten CURRENT.
+            use crate::bigpicture::osk_prefs::OskPositionMode;
+            if matches!((startup, ui_language),
+                (i18n::Lang::English, i18n::Lang::French)
+                | (i18n::Lang::SimplifiedChinese, i18n::Lang::English))
+            {
+                assert_ne!(OskPositionMode::DockTop.display_name(startup),
+                    OskPositionMode::DockTop.display_name(ui_language), "mismatched constructor locale is observable");
+            }
+            ui_locale.install_after_constructor();
+            eprintln!("[preview-locale] before-fixture-context requested={ui_language:?}");
             app.demo = false;
             app.prefs.bigpicture_instant_menus = true;
             app.state = client::State::default();
@@ -560,18 +631,21 @@ mod tests {
                 now: 1.0,
                 scale,
                 screen: Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0 / scale, 1080.0 / scale)),
+                ui_locale,
             }
         }
 
-        fn new(language: OskInputLanguage, scale: f32) -> Self {
-            let mut h = Self::keyboard_root(language, scale);
+        fn new(ui_language: i18n::Lang, language: OskInputLanguage, scale: f32) -> Self {
+            let mut h = Self::keyboard_root(ui_language, language, scale);
             h.frame(vec![], None, Some(false));
             h.frame(vec![], None, Some(false));
             let id = osk_position_dropdown::theme_preview_focus_id();
             assert!(h.bp.settings.root_row_ids.contains(&id));
+            eprintln!("[preview-locale] actual-root-row:ready");
             h.bp.focus.current = Some(id);
             h.frame(vec![], None, Some(true));
             assert!(h.bp.settings.keyboard_preview.is_open(), "real Settings Preview opened");
+            eprintln!("[preview-locale] actual-preview:opened");
             h.settle();
             h
         }
@@ -583,6 +657,7 @@ mod tests {
         fn frame_on_surface(&mut self, events: Vec<egui::Event>, press: Option<Press>,
             root_confirm: Option<bool>, view: Rect, drawer: Rect,
         ) -> Vec<egui::epaint::ClippedShape> {
+            self.ui_locale.assert_current();
             self.now += 0.15;
             let mut raw = egui::RawInput {
                 screen_rect: Some(self.screen), focused: true, events, time: Some(self.now),
@@ -617,6 +692,7 @@ mod tests {
                 live_osk = osk::painted_keyboard_rect(ui.ctx()).is_some();
             });
             self.textures.finish(&mut out);
+            self.ui_locale.assert_current();
             assert!(!live_osk, "no live OSK output");
             assert!(actions.is_empty(), "the local sample may not emit an app action");
             out.shapes
@@ -706,9 +782,14 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             let thread = std::thread::current();
             let exact = thread.name().expect("named Rust test");
+            // Let the actual constructor see a deterministic CLI language:
+            // EN startup in the original matrix, ZH startup for reversed cases.
+            // --skip consumes this app-only argument as with the existing
+            // demo/no-local/no-auto-login private-child flags.
+            let startup_arg = format!("--lang={}", preview_startup_locale().code());
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
-                    "--skip", "--no-auto-login"])
+                    "--skip", "--no-auto-login", "--skip", startup_arg.as_str()])
                 .env(CHILD, "1").output().expect("run isolated keyboard preview fixture");
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success() && stdout.contains(DONE),
@@ -721,7 +802,9 @@ mod tests {
         assert!(std::mem::size_of::<PreviewHarness>()
             < std::mem::size_of::<BigPicture>() + std::mem::size_of::<crate::app::SteamApp>(),
             "keep both large independently allocated fixture owners off the scenario stack");
+        let previous_language = i18n::language();
         case();
+        assert_eq!(i18n::language(), previous_language, "private preview fixture restored UI locale");
         println!("{DONE}");
     }
 
@@ -740,9 +823,11 @@ mod tests {
                 (2.0, vec2(640.0, 360.0), 62.0, 52.0, 150),
                 (1.5, vec2(360.0, 640.0), 66.0, 50.0, 150),
             ];
-            for (lang, (scale, size, header, footer, text_scale)) in i18n::Lang::ALL.into_iter().zip(surfaces) {
-                i18n::set_language(lang);
-                let mut h = PreviewHarness::new(OskInputLanguage::ZhCnPinyin, 1.0);
+            for (lang, (scale, size, header, footer, text_scale)) in preview_locale_cases(
+                i18n::Lang::ALL.into_iter().zip(surfaces))
+            {
+                let mut h = PreviewHarness::new(lang, OskInputLanguage::ZhCnPinyin, 1.0);
+                h.ui_locale.assert_current();
                 h.scale = scale;
                 h.bp.settings.accessibility_cfg.ui_text_scale_pct = text_scale;
                 h.screen = Rect::from_min_size(egui::Pos2::ZERO, size);
@@ -758,9 +843,12 @@ mod tests {
                     _ => None,
                 }).expect("real modal card");
                 assert!(safe.contains_rect(card), "card {card:?} entered real chrome outside {safe:?}");
-                let title = t!("Keyboard theme");
-                let sample = t!("Preview");
-                let back = t!("Back");
+                let title = i18n::tr_for_language(lang, "Keyboard theme");
+                let sample = i18n::tr_for_language(lang, "Preview");
+                let back = i18n::tr_for_language(lang, "Back");
+                // Preserve exact source keys and existing clip assertions,
+                // but do not read the expected text from a mistaken CURRENT.
+                assert_eq!((title, sample, back), (t!("Keyboard theme"), t!("Preview"), t!("Back")));
                 for text in [title, sample, back] {
                     assert!(shapes.iter().any(|shape| match &shape.shape {
                         egui::Shape::Text(t) if t.galley.text().starts_with(text) =>
@@ -776,6 +864,7 @@ mod tests {
                 assert!(dropdown.is_none());
                 assert!([keys, back_notice, sample_notice].into_iter().all(|r| card.contains_rect(r)));
                 assert!(!keys.intersects(back_notice));
+                eprintln!("[preview-locale] actual-theme-body:painted {lang:?}");
 
                 // Real composer/candidate and Emoji paint on a header-safe
                 // surface, rather than a second renderer/slim fake keyboard.
@@ -826,6 +915,7 @@ mod tests {
                 assert_eq!((h.bp.scroller("rows").pos, h.bp.scroller("rows").target), scroll);
                 assert_eq!(h.bp.settings.osk_prefs, before);
                 assert_eq!(painted_keyboard_notice_regions(&h.ctx), [None; 4]);
+                eprintln!("[preview-locale] actual-theme-back:restored {lang:?}");
 
                 if text_scale == 100 {
                     // Reopen through the real row from a nonzero list offset,
@@ -852,7 +942,7 @@ mod tests {
                 }
             }
 
-            let mut h = PreviewHarness::new(OskInputLanguage::EnUsQwerty, 1.0);
+            let mut h = PreviewHarness::new(i18n::Lang::English, OskInputLanguage::EnUsQwerty, 1.0);
             let screen = h.screen;
             let empty = Rect::from_min_max(screen.max, screen.max);
             h.frame_on_surface(vec![], None, None, empty, screen);
@@ -897,6 +987,7 @@ mod tests {
         -> (Vec<egui::epaint::ClippedShape>, usize, PositionPaint)
     {
         use crate::bigpicture::osk_prefs::{OskPositionMode, OskPositionSurface};
+        h.ui_locale.assert_current();
         h.now += 0.16;
         let mut raw = egui::RawInput { screen_rect: Some(h.screen), focused: true, events, time: Some(h.now),
             ..Default::default() };
@@ -951,6 +1042,7 @@ mod tests {
             }
         }));
         h.textures.finish(&mut out);
+        h.ui_locale.assert_current();
         assert!(actions.is_empty());
         (out.shapes, writes, receipt)
     }
@@ -960,9 +1052,11 @@ mod tests {
         use crate::bigpicture::osk_prefs::{OskPositionMode as Mode, OskPositionSurface};
 
         private_preview_fixture(|| {
-            for (lang, scale) in i18n::Lang::ALL.into_iter().zip([1.0, 1.42, 1.5, 1.0, 1.5]) {
-                i18n::set_language(lang);
-                let mut h = PreviewHarness::keyboard_root(OskInputLanguage::EnUsQwerty, scale);
+            for (lang, scale) in preview_locale_cases(
+                i18n::Lang::ALL.into_iter().zip([1.0, 1.42, 1.5, 1.0, 1.5]))
+            {
+                let mut h = PreviewHarness::keyboard_root(lang, OskInputLanguage::EnUsQwerty, scale);
+                h.ui_locale.assert_current();
                 h.bp.settings.accessibility_cfg.ui_text_scale_pct = if scale > 1.0 { 150 } else { 100 };
                 for surface in [OskPositionSurface::Desktop, OskPositionSurface::GameOverlay] {
                     h.bp.settings.osk_prefs.position = Mode::DockBottom;
@@ -981,6 +1075,7 @@ mod tests {
                             position_frame(h, wake, None, vec![]);
                         }
                         assert!(settings_dropdown_open(&h.bp), "actual {key} opened");
+                        eprintln!("[preview-locale] actual-position:opened {lang:?} {surface:?}");
                         if surface == OskPositionSurface::Desktop {
                             assert!(h.bp.settings.osk_position_dropdown.is_open(), "native Desktop picker");
                         } else {
@@ -1006,6 +1101,7 @@ mod tests {
                         .unwrap_or_else(|| panic!("actual alternate painted option: {surface:?} {lang:?} scale={scale} hit={hit:?}"));
                     assert!(h.screen.contains_rect(hit));
                     assert!(hit.contains(top));
+                    eprintln!("[preview-locale] actual-position-label:painted {lang:?} {surface:?}");
                     assert_eq!(position_frame(&mut h, 20, None, PreviewHarness::touch(top, true)).1, 0);
 
                     // Same root, paint, prefs and viewport; only the observer
@@ -1043,6 +1139,7 @@ mod tests {
                     } else { OskPositionSurface::Desktop };
                     assert_eq!(h.bp.settings.osk_prefs.position_for(other), Mode::DockBottom);
                     assert!(!settings_dropdown_open(&h.bp));
+                    eprintln!("[preview-locale] actual-position-write:verified {lang:?} {surface:?}");
                 }
             }
         });
@@ -1053,7 +1150,7 @@ mod tests {
         use osk::ThemePreviewOp::*;
         private_preview_fixture(|| {
             for scale in [1.0, 1.5] {
-                let mut h = PreviewHarness::new(OskInputLanguage::ZhCnPinyin, scale);
+                let mut h = PreviewHarness::new(i18n::Lang::English, OskInputLanguage::ZhCnPinyin, scale);
                 let before = h.bp.settings.osk_prefs.clone();
                 for ch in "niha".chars() { h.tap(Char(ch)); }
                 h.confirm(Char('o'));
@@ -1061,6 +1158,7 @@ mod tests {
                 assert!(h.sample().is_empty());
                 h.tap(Char('2'));
                 assert_eq!(h.sample(), second, "number selects the actual second candidate");
+                eprintln!("[preview-locale] actual-pinyin-number:verified");
 
                 for ch in "shi".chars() { h.tap(Char(ch)); }
                 // Bound the fixture even if a regression leaves a dead Next cap visible.
@@ -1088,6 +1186,7 @@ mod tests {
                 h.tap(Char('A'));
                 assert_eq!(h.sample(), format!("{expected}qqq5A"));
                 h.assert_local_return(&before);
+                eprintln!("[preview-locale] actual-pinyin-return:verified");
             }
         });
     }
@@ -1096,7 +1195,7 @@ mod tests {
     fn w53_settings_preview_emoji_page_focus_is_local_and_fresh() {
         use osk::ThemePreviewOp::*;
         private_preview_fixture(|| {
-            let mut h = PreviewHarness::new(OskInputLanguage::EnUsQwerty, 1.0);
+            let mut h = PreviewHarness::new(i18n::Lang::English, OskInputLanguage::EnUsQwerty, 1.0);
             let before = h.bp.settings.osk_prefs.clone();
             h.confirm(OpenEmoji);
             assert_eq!(h.paint().emoji_page, Some((5, 0)));
@@ -1111,6 +1210,7 @@ mod tests {
             assert!(h.sample().is_empty());
             h.confirm(EmojiPage(true));
             assert_eq!(h.paint().emoji_page, Some((5, 1)));
+            eprintln!("[preview-locale] actual-emoji-page:verified");
             assert_eq!(h.keys().focus, Some(h.hit(EmojiPage(false)).id));
             assert!(!h.paint().hits.iter().any(|hit| hit.operation() == EmojiPage(true)));
             h.tap(EmojiCategory(12));
@@ -1126,6 +1226,7 @@ mod tests {
             assert_eq!(h.paint().emoji_page, None);
             assert_eq!(h.sample(), emoji);
             h.assert_local_return(&before);
+            eprintln!("[preview-locale] actual-emoji-return:verified");
         });
     }
 
