@@ -2637,15 +2637,31 @@ impl History {
             if self.items.get(&id).is_some_and(|row| row.app != 0 && row.app != app) { continue; }
             let row = self.items.get_or_default(id);
             row.app = app;
-            if row.auto_parent.is_none() && row.auto_pending.is_none()
-                && !row.pending.is_some_and(|ticket| ticket.subscribe) && row.change != Some(false)
-                && attempt.map_or(
-                    row.auto_latest == 0 && row.retired_manual_attempt == 0,
-                    |turn| row.auto_latest < turn && row.retired_manual_attempt < turn,
-                )
-            {
-                row.download = Some(ok);
+            if row.pending.is_some_and(|ticket| ticket.subscribe) || row.change == Some(false) {
+                continue;
             }
+            match attempt {
+                None if row.auto_parent.is_none() && row.auto_pending.is_none()
+                    && row.auto_latest == 0 && row.retired_manual_attempt == 0 => {}
+                Some(turn) if row.auto_latest < turn && row.retired_manual_attempt < turn => {
+                    if row.auto_parent.is_some() || row.auto_pending.is_some() {
+                        // An unstarted subscription has no observed sync order.
+                        // Only retire a positively identified older presentation.
+                        let Some(auto) = row.auto_pending.as_ref() else { continue };
+                        let SyncTrigger::Subscription(parent) = auto.trigger() else { continue };
+                        if row.auto_parent != Some(parent) || row.auto_latest != auto.attempt() {
+                            continue;
+                        }
+                        row.auto_parent = None;
+                        row.auto_pending = None;
+                    }
+                    // The newer exact per-item response owns the presentation.
+                    // This does not retire the worker or grant a new write.
+                    row.auto_notice = None;
+                }
+                _ => continue,
+            }
+            row.download = Some(ok);
         }
     }
 
@@ -5977,6 +5993,52 @@ mod tests {
         h.event(&Event::WorkshopSyncStarted { ticket: auto.clone() });
         h.event(&Event::WorkshopSyncScoped { ticket: auto, result: Err(SyncBlock::Failed) });
         assert_eq!(h.detail(11, 7).unwrap().auto_notice, Some(SyncFailure::Blocked(SyncBlock::NoInstall)));
+    }
+
+    #[test]
+    fn w53_m43h_newer_workshop_item_result_retires_only_older_exact_presentation() {
+        let report = |id: u64, ok: bool| -> SyncResult {
+            Ok(client::workshop::Report {
+                downloaded: if ok { vec![(id, String::new())] } else { vec![] },
+                failed: if ok { vec![] } else { vec![(id, String::new(), "synthetic".into())] },
+            })
+        };
+        for (new_ok, old_finished_first) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (mut h, target) = tracked_fixture();
+            let keep = h.fixture_attempt(11, 7, false);
+            h.event(&Event::WorkshopMutationResult { ticket: keep, result: Ok(()) });
+            let parent = h.fixture_attempt(11, 7, true);
+            h.event(&Event::WorkshopMutationResult { ticket: parent, result: Ok(()) });
+            let older = SyncTicket::subscription(target.owner, h.detail_launch_epoch, 11, parent,
+                Err(SyncBlock::ScanUnknown), Instant::now()).unwrap();
+            h.event(&Event::WorkshopSyncStarted { ticket: older.clone() });
+
+            let other = h.begin_sync_fixture(11);
+            h.event(&Event::WorkshopSyncScoped { ticket: other, result: report(8, true) });
+            assert!(h.items.get(&7).unwrap().auto_pending.as_ref().unwrap().same_attempt(&older),
+                "a manual result for a different item must not retire this automatic presentation");
+            let wrong_login = SyncTicket::manual(target.owner, h.detail_launch_epoch + 1, 11,
+                Err(SyncBlock::ScanUnknown), Instant::now()).unwrap();
+            h.event(&Event::WorkshopSyncScoped { ticket: wrong_login, result: report(7, new_ok) });
+            assert!(h.items.get(&7).unwrap().auto_pending.is_some());
+
+            let manual = h.begin_sync_fixture(11);
+            assert!(manual.attempt() > older.attempt());
+            let old_terminal = || Event::WorkshopSyncScoped { ticket: older.clone(),
+                result: report(7, !new_ok) };
+            if old_finished_first { h.event(&old_terminal()); }
+            h.event(&Event::WorkshopSyncScoped { ticket: manual, result: report(7, new_ok) });
+            assert_eq!(h.detail(11, 7).unwrap().download, Some(new_ok));
+            assert!(h.detail(11, 7).unwrap().auto_notice.is_none());
+            assert!(h.items.get(&7).unwrap().auto_pending.is_none());
+            h.event(&Event::WorkshopSyncStarted { ticket: older.clone() });
+            h.event(&old_terminal());
+            h.event(&Event::WorkshopSyncScoped { ticket: older, result: Err(SyncBlock::Failed) });
+            assert_eq!(h.detail(11, 7).unwrap().download, Some(new_ok));
+            assert!(h.detail(11, 7).unwrap().auto_notice.is_none());
+            assert_eq!(h.detail(11, 7).unwrap().subscription(), Some(true));
+            assert_eq!(h.detail(11, 8).unwrap().download, Some(true));
+        }
     }
 
     #[test]
