@@ -20472,6 +20472,13 @@ mod tests {
                         events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(53), id: egui::TouchId(1),
                             phase: if frame == 0 { egui::TouchPhase::Start } else { egui::TouchPhase::End }, pos, force: None });
                     }
+                    // The return fences consult RawInput for held confirm. Model the
+                    // same inherited confirm in both its projected and raw forms.
+                    if frame == 0 || frame == 3 || (case == 7 && frame == 1) {
+                        events.push(egui::Event::Key { key: egui::Key::Enter,
+                            physical_key: Some(egui::Key::Enter), pressed: frame == 0,
+                            repeat: false, modifiers: egui::Modifiers::NONE });
+                    }
                     let now = 20.0 + ctx.cumulative_frame_nr() as f64 / 15.0;
                     let mut intent = None;
                     let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(now),

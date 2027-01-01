@@ -3087,6 +3087,18 @@ fn w53_m30w_noncancellable_move_phase_releases_focused_stop_row() {
         assert_eq!(accessible, Some(trailing_id));
         assert!(!activated);
 
+        // Focus::end selected the fallback after its row was registered.
+        // The host repaints the new selection; the first registration while
+        // focused is its reveal, and cannot activate it.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            let trailing = bp.focus.item(ui, trailing_id, trailing_rect, screen, Place::Page);
+            assert!(trailing.focused, "the repaint must reveal the selected fallback");
+            assert!(!trailing.activated, "revealing the fallback must not replay confirmation");
+            assert_eq!(bp.focus.reader_visible_focus(ui.ctx()), Some(trailing_id));
+        });
+        textures.finish(&mut out);
+
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, true);
             activated = bp.focus.item(ui, trailing_id, trailing_rect, screen, Place::Page).activated;

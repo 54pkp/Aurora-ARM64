@@ -1540,6 +1540,15 @@ mod tests {
                 assert_eq!(h.sample(), "^");
                 let start = h.frame(vec![], None, None);
                 let short_sample = start.notices[2].expect("sample is painted");
+                let sample_rows = |frame: &PreviewFrame, local: &str| {
+                    let label = format!("{}: {local}", t!("Preview"));
+                    frame.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if !text.galley.elided && text.galley.text() == label =>
+                            Some(text.galley.rows.len()),
+                        _ => None,
+                    }).expect("complete preview sample must be painted")
+                };
+                assert_eq!(sample_rows(&start, "^"), 1);
                 let back = start.notices[1].expect("Back is painted");
                 let before_wrap = h.paint().hits.clone();
                 assert!(visible_position_label(&start.shapes, "^", h.hit(Char('^')).rect).is_some(),
@@ -1556,12 +1565,18 @@ mod tests {
                 h.frame(vec![], Some(Press::B), None);
                 h.settle();
                 assert_eq!(h.paint().layout, FrFrAzerty);
-                for _ in 0..24 {
-                    h.tap(Char('w'));
+                // One long token may shrink until two fitted rows are no taller
+                // than one short row. Keep all 24 real w taps and give layout
+                // ordinary word boundaries, without inserting a hard break.
+                let words = ["wwwwwwww"; 3].join(" ");
+                for ch in words.chars() {
+                    h.tap(Char(ch));
                 }
-                assert_eq!(h.sample(), format!("^{emoji}{}", "w".repeat(24)));
+                let expected = format!("^{emoji}{words}");
+                assert_eq!(h.sample(), expected);
                 let long = h.frame(vec![], None, None);
                 let wrapped_sample = long.notices[2].expect("wrapped sample remains painted");
+                assert!(sample_rows(&long, &expected) > 1, "narrow preview must wrap the actual sample");
                 assert!(wrapped_sample.height() > short_sample.height());
                 assert_eq!(long.notices[1], Some(back));
                 assert_eq!(h.paint().hits, before_wrap, "wrapped sample must not move a cap or change its mapping");

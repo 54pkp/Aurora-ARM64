@@ -400,13 +400,18 @@ mod tests {
 
         let state = w37_store_fixture();
         let session = StoreManagementSession::capture(&state).expect("live fixture");
-        let mut offline = crate::State::default();
-        offline.steam_id = state.steam_id;
-        offline.launch_epoch = state.launch_epoch;
-        offline.phase = crate::state::Phase::LoggedIn;
+        // The link defaults to Online. Keep the login current and vary only the link.
+        let mut offline = w37_store_fixture();
+        offline.link = crate::Link::Offline;
         let preference = || A::SetNotInterested { app_id: 17, ignored: true };
         assert!(matches!(session.prepare(&offline, preference()), Err(B::Offline)));
         assert!(matches!(prepare_store_management(&offline, A::StartAnotherDiscoveryQueue), Err(B::Offline)));
+        assert!(matches!(StoreManagementSession::capture(&offline), Err(B::Offline)));
+
+        let mut reconnecting = w37_store_fixture();
+        reconnecting.link = crate::Link::Reconnecting { attempt: 1, retry_in: 0 };
+        assert!(matches!(session.prepare(&reconnecting, preference()), Err(B::Offline)));
+        assert!(matches!(prepare_store_management(&reconnecting, preference()), Err(B::Offline)));
 
         let mut stale = w37_store_fixture();
         stale.launch_epoch += 1;
@@ -417,13 +422,19 @@ mod tests {
         stale.steam_id = state.steam_id;
         stale.account = "demo".into();
         assert!(matches!(prepare_store_management(&stale, preference()), Err(B::Offline)));
+        assert!(matches!(session.prepare(&stale, preference()), Err(B::Offline)));
         stale.account.clear();
         stale.launch_epoch = 0;
         assert!(matches!(StoreManagementSession::capture(&stale), Err(B::StaleSession)));
 
         let mut signed_out = w37_store_fixture();
-        signed_out.phase = crate::State::default().phase;
+        signed_out.phase = crate::state::Phase::LoggedOut;
         assert!(matches!(prepare_store_management(&signed_out, preference()), Err(B::Offline)));
+
+        let mut no_owner = w37_store_fixture();
+        no_owner.steam_id = 0;
+        assert!(matches!(prepare_store_management(&no_owner, preference()), Err(B::Offline)));
+        assert!(matches!(session.prepare(&no_owner, preference()), Err(B::Offline)));
     }
 
     #[test]
@@ -434,6 +445,9 @@ mod tests {
 
         let state = w37_store_fixture();
         let prepare = |action| prepare_store_management(&state, action);
+        let session = StoreManagementSession::capture(&state).expect("live fixture");
+        assert!(matches!(session.prepare(&state, A::SetNotInterested { app_id: 17, ignored: true }),
+            Ok(Command::IgnoreApp { app_id: 17, ignore: true })));
         assert!(matches!(prepare(A::LoadDiscoveryQueue), Ok(Command::LoadDiscoveryQueue { country, rebuild: false }) if country == "xx"));
         assert!(matches!(prepare(A::StartAnotherDiscoveryQueue), Ok(Command::LoadDiscoveryQueue { rebuild: true, .. })));
         for desired in [false, true] {

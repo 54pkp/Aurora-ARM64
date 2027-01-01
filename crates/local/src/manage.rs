@@ -1355,10 +1355,41 @@ fn w33_reviewed_uninstall_keeps_the_original_volume_at_every_boundary() {
     }
 }
 
+// All ARM uninstall fixtures share one discovery cache. Hold its lock until
+// review, admission and the postcondition checks have finished.
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+struct UninstallFixtureDiscovery {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+impl Drop for UninstallFixtureDiscovery {
+    fn drop(&mut self) { crate::odin_storage::remember_libraries(&[]); }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+fn discover_uninstall_fixture(
+    fixture: &Path, library: &Path, other: Option<&Path>,
+) -> UninstallFixtureDiscovery {
+    static DISCOVERY_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = DISCOVERY_FIXTURE.lock().expect("exclusive review fixture");
+    let parent = std::env::temp_dir().canonicalize().unwrap();
+    assert_eq!(fixture.canonicalize().unwrap().as_path(), fixture);
+    assert_eq!(fixture.parent(), Some(parent.as_path()));
+    let name = fixture.file_name().and_then(|n| n.to_str()).expect("named private fixture");
+    assert!(["aurora-manage-backup-rt-", "aurora-local-uninstall-",
+             "aurora-l10-uninstall-", "aurora-uninstall-replay-"].iter().any(|p| name.starts_with(*p)));
+    let roots: Vec<_> = std::iter::once(library).chain(other).map(|root| {
+        assert_eq!(root.parent(), Some(fixture));
+        assert_eq!(root.canonicalize().unwrap().as_path(), root);
+        root.to_path_buf()
+    }).collect();
+    crate::odin_storage::remember_libraries(&roots);
+    UninstallFixtureDiscovery { _lock: lock }
+}
+
 // Use the *real* reviewed ARM transaction in the existing isolated disk
 // fixtures. The legacy non-ARM uninstall path remains covered on its platform.
-// The discovery cache is shared by the two tests, so keep its original scan,
-// the scoped review, all negative checks and admission in one fixture lock.
 #[cfg(test)]
 pub(crate) fn uninstall_fixture_copy(
     fixture: &Path,
@@ -1372,17 +1403,8 @@ pub(crate) fn uninstall_fixture_copy(
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        use crate::odin_storage::{remember_libraries, scanned_library};
-        use std::sync::Mutex;
-        static DISCOVERY_FIXTURE: Mutex<()> = Mutex::new(());
-        let _guard = DISCOVERY_FIXTURE.lock().expect("exclusive review fixture");
-        // Only the already-created, canonical temp fixture and its explicit
-        // sibling libraries are allowed; never discover the user's libraries.
-        let parent = std::env::temp_dir().canonicalize().unwrap();
-        assert_eq!(fixture.canonicalize().unwrap().as_path(), fixture);
-        assert_eq!(fixture.parent(), Some(parent.as_path()));
-        let name = fixture.file_name().and_then(|n| n.to_str()).expect("named private fixture");
-        assert!(name.starts_with("aurora-manage-backup-rt-") || name.starts_with("aurora-local-uninstall-"));
+        use crate::odin_storage::scanned_library;
+        let _scope = discover_uninstall_fixture(fixture, &game.library, other_copy.map(|g| g.library.as_path()));
         let check_fixture_copy = |copy: &InstalledGame| {
             assert_eq!(copy.library.parent(), Some(fixture));
             assert_eq!(copy.library.canonicalize().unwrap(), copy.library);
@@ -1400,21 +1422,11 @@ pub(crate) fn uninstall_fixture_copy(
         assert!(game.install_dir.is_dir());
         assert_eq!(fs::read(manifest_file(game)).unwrap(), original_manifest);
 
-        let mut roots = vec![game.library.clone()];
         if let Some(other) = other_copy {
             check_fixture_copy(other);
             assert_eq!(other.app_id, game.app_id);
             assert_ne!(other.library, game.library);
-            roots.push(other.library.clone());
         }
-        // Same real discovery API that supplies the production review. Clear
-        // only this synthetic cache on exit, even if a fixture assertion fails.
-        struct ClearDiscovery;
-        impl Drop for ClearDiscovery {
-            fn drop(&mut self) { remember_libraries(&[]); }
-        }
-        let _clear = ClearDiscovery;
-        remember_libraries(&roots);
         let volume = scanned_library(&game.library).map_err(|e| e.to_string())?;
         let (rows, complete) = crate::scan_rows(&game.library, false);
         assert!(complete, "review must come from a complete fixture read");
@@ -4424,10 +4436,37 @@ mod tests {
         assert!(uninstall(&g).is_err());
     }
 
+    // No existing fixture is reused or removed. All registered libraries are
+    // explicit children of this exclusive, canonical temporary directory.
+    fn uninstall_replay_root() -> PathBuf {
+        use std::hash::{BuildHasher, RandomState};
+        let root = std::env::temp_dir().canonicalize().unwrap()
+            .join(format!("aurora-uninstall-replay-{:016x}", RandomState::new().hash_one(0u8)));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
+        builder.create(&root).unwrap();
+        root
+    }
+
+    // Exercise actual authorization on the selected platform. Testing only the
+    // retired ARM wrapper would make every negative case pass for the wrong reason.
+    fn try_uninstall_negative_fixture(fixture: &Path, game: &InstalledGame, p: &Progress) -> Result<(), String> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let _scope = discover_uninstall_fixture(fixture, &game.library, None);
+            let volume = crate::odin_storage::scanned_library(&game.library).expect("live fixture volume");
+            let review = UninstallReview::capture(7, 11, game, &volume)?;
+            uninstall_reviewed(game, p, &review).map(|_| ())
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = fixture; uninstall_with(game, p) }
+    }
+
     #[test]
     fn refuses_dotdot_traversal_and_unlinks_symlink_without_deleting_target() {
-        let lib = std::env::temp_dir().join(format!("sir-uninstall-sec-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&lib);
+        let root = uninstall_replay_root();
+        let lib = root.join("lib");
         let apps = lib.join("steamapps");
         let common = apps.join("common");
         let compat = apps.join("compatdata");
@@ -4449,22 +4488,21 @@ mod tests {
                 state: model::InstallState::Installed,
                 last_update_bytes: None,
             };
-            assert!(uninstall(&g).is_err(), "accepted {bad_dir:?}");
+            assert!(try_uninstall_negative_fixture(&root, &g, &Progress::default()).is_err(), "accepted {bad_dir:?}");
             assert!(save.exists(), "deleted steamapps/compatdata via {bad_dir:?}!");
             assert!(common.exists(), "deleted steamapps/common via {bad_dir:?}!");
         }
 
         #[cfg(unix)]
         {
-            let outside = std::env::temp_dir().join(format!("sir-uninstall-ext-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&outside);
+            let outside = root.join("outside");
             fs::create_dir_all(&outside).unwrap();
             let victim = outside.join("victim.txt");
             fs::write(&victim, b"do not delete").unwrap();
             let sym_game = common.join("SymGame");
             std::os::unix::fs::symlink(&outside, &sym_game).unwrap();
             fs::write(apps.join("appmanifest_77.acf"),
-                r#""AppState" { "appid" "77" "installdir" "SymGame" }"#).unwrap();
+                r#""AppState" { "appid" "77" "name" "SymGame" "installdir" "SymGame" "StateFlags" "4" }"#).unwrap();
 
             let g = InstalledGame {
                 app_id: 77,
@@ -4478,14 +4516,27 @@ mod tests {
                 state: model::InstallState::Installed,
                 last_update_bytes: None,
             };
-            uninstall(&g).unwrap();
-            assert!(victim.exists(), "uninstall followed top-level symlink and deleted target!");
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                // A top-level link cannot be a reviewed installation on ARM.
+                // Keep both names, then test unlinking a link *inside* a real reviewed copy.
+                let acf = manifest_file(&g);
+                let bytes = fs::read(&acf).unwrap();
+                assert!(try_uninstall_negative_fixture(&root, &g, &Progress::default()).is_err());
+                assert_eq!(fs::read_link(&sym_game).unwrap(), outside);
+                assert_eq!(fs::read(&acf).unwrap(), bytes);
+                assert_eq!(fs::read(&victim).unwrap(), b"do not delete");
+                fs::rename(&sym_game, root.join("refused-link")).unwrap();
+                fs::create_dir(&sym_game).unwrap();
+                std::os::unix::fs::symlink(&outside, sym_game.join("linked-data")).unwrap();
+            }
+            uninstall_fixture_copy(&root, &g, None).unwrap();
+            assert_eq!(fs::read(&victim).unwrap(), b"do not delete", "uninstall followed a symlink");
             assert!(fs::symlink_metadata(&sym_game).is_err(), "symlink itself should be unlinked");
             assert!(!apps.join("appmanifest_77.acf").exists());
-            let _ = fs::remove_dir_all(&outside);
         }
 
-        let _ = fs::remove_dir_all(&lib);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     fn temp_root(tag: &str) -> PathBuf {
@@ -5584,7 +5635,7 @@ mod tests {
 
     #[test]
     fn wave9_uninstall_keeps_unowned_files_and_retires_only_a_matching_residual_manifest() {
-        let root = temp_root("wave9-uninstall-acf");
+        let root = uninstall_replay_root();
         let lib = root.join("lib");
         let game = make_test_game(&lib, 9, "Arcade", "Arcade", false);
         let acf = manifest_file(&game);
@@ -5595,16 +5646,25 @@ mod tests {
         for incomplete in ["", "broken", r#""AppState" { "appid" "9" }"#,
                            r#""AppState" { "appid" "8" "installdir" "Arcade" }"#] {
             fs::write(&acf, incomplete).unwrap();
-            assert!(uninstall(&game).is_err());
+            assert!(try_uninstall_negative_fixture(&root, &game, &Progress::default()).is_err());
             assert!(game.install_dir.join("readme.txt").is_file());
             assert_eq!(fs::read(&acf).unwrap(), incomplete.as_bytes());
         }
         fs::remove_file(&acf).unwrap();
-        assert!(uninstall(&game).is_err());
+        assert!(try_uninstall_negative_fixture(&root, &game, &Progress::default()).is_err());
         let kept = lib.join("saved-copy");
         fs::rename(&game.install_dir, &kept).unwrap();
-        fs::write(&acf, valid).unwrap();
-        uninstall(&game).unwrap();
+        fs::write(&acf, &valid).unwrap();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            // A matching orphan ACF alone is not a reviewed ARM installation.
+            assert!(try_uninstall_negative_fixture(&root, &game, &Progress::default()).is_err());
+            assert_eq!(fs::read(&acf).unwrap(), valid);
+            assert_eq!(fs::read(kept.join("readme.txt")).unwrap(), b"hello aurora");
+            // A fresh review may retire this new, empty copy, never the moved tree.
+            fs::create_dir(&game.install_dir).unwrap();
+        }
+        uninstall_fixture_copy(&root, &game, None).unwrap();
         assert!(!acf.exists() && kept.join("readme.txt").is_file());
         assert_eq!(fs::read(&save).unwrap(), b"my save");
         fs::remove_dir_all(&root).unwrap();
@@ -5612,7 +5672,7 @@ mod tests {
 
     #[test]
     fn uninstall_protects_compatdata_other_games_and_rolls_back_manifest_on_cancel_or_error() {
-        let root = temp_root("uninstall-hardening");
+        let root = uninstall_replay_root();
         let lib = root.join("lib");
         let target = make_test_game(&lib, 500, "TargetGame", "Target Game", false);
         let other = make_test_game(&lib, 501, "OtherGame", "Other Game", false);
@@ -5623,13 +5683,13 @@ mod tests {
         // 1) Refuses while downloading.
         let mut downloading = target.clone();
         downloading.state = InstallState::Downloading;
-        assert!(uninstall(&downloading).is_err());
+        assert!(try_uninstall_negative_fixture(&root, &downloading, &Progress::default()).is_err());
         assert!(target.install_dir.join("readme.txt").is_file());
 
         // 2) Refuses when manifest installdir does not match game.install_dir.
         let mut wrong_dir = target.clone();
         wrong_dir.install_dir = other.install_dir.clone();
-        assert!(uninstall(&wrong_dir).is_err());
+        assert!(try_uninstall_negative_fixture(&root, &wrong_dir, &Progress::default()).is_err());
         assert!(other.install_dir.join("readme.txt").is_file());
         assert!(lib.join("steamapps/appmanifest_500.acf").is_file());
 
@@ -5640,7 +5700,7 @@ mod tests {
             "\"AppState\" { \"appid\" \"502\" \"name\" \"CoOwner\" \"installdir\" \"TargetGame\" \"StateFlags\" \"4\" }",
         )
         .unwrap();
-        assert!(uninstall(&target).is_err());
+        assert!(try_uninstall_negative_fixture(&root, &target, &Progress::default()).is_err());
         assert!(target.install_dir.join("readme.txt").is_file());
         assert!(lib.join("steamapps/appmanifest_500.acf").is_file());
         fs::remove_file(&shared_claim).unwrap();
@@ -5648,7 +5708,7 @@ mod tests {
         // 4) Cancelled uninstall preserves all files and manifest with no leftover .bak.
         let p = Progress::default();
         p.cancel.store(true, Ordering::Relaxed);
-        assert!(uninstall_with(&target, &p).is_err());
+        assert!(try_uninstall_negative_fixture(&root, &target, &p).is_err());
         assert!(target.install_dir.join("readme.txt").is_file());
         assert!(lib.join("steamapps/appmanifest_500.acf").is_file());
 
@@ -5664,7 +5724,7 @@ mod tests {
         assert_eq!(fs::read(&acf_path).unwrap(), original_acf);
 
         // 6) Successful uninstall removes target game + manifest while preserving compatdata and other games.
-        uninstall(&target).unwrap();
+        uninstall_fixture_copy(&root, &target, None).unwrap();
         assert!(!target.install_dir.exists());
         assert!(!acf_path.exists());
         assert_eq!(fs::read(&compat_save).unwrap(), b"precious-save");
@@ -5773,7 +5833,7 @@ mod tests {
         assert!(expected.contains_key(&game_rel.join("in-install.sav")));
         expected.retain(|p, _| p.as_path() != manifest_rel && !p.starts_with(game_rel));
 
-        uninstall_with(selected, &Progress::default()).unwrap();
+        uninstall_fixture_copy(root, selected, Some(&b_game)).unwrap();
         assert_eq!(contents(root), expected, "only the selected installation and its ACF may disappear");
         let (primary, copies) = rescan();
         assert_eq!(copies.len(), 2);

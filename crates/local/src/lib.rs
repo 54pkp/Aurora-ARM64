@@ -2739,24 +2739,23 @@ mod tests {
                 .with("LaunchOptions", opts);
             apps_obj = apps_obj.with_obj(&id.to_string(), entry);
         }
-        // Unrelated non-canonical duplicate key and appid 0 must not clobber valid rows.
-        apps_obj = apps_obj
-            .with_obj("0553420", vdf::Obj::default().with("LaunchOptions", "spoofed"))
-            .with_obj("0", vdf::Obj::default().with("LaunchOptions", "zero-id"));
-
-        let root_doc = vdf::Obj::default().with_obj(
-            "UserLocalConfigStore",
-            vdf::Obj::default()
-                .with_obj("friends", vdf::Obj::default().with("PersonaName", "Player One"))
-                .with_obj(
-                    "Software",
-                    vdf::Obj::default().with_obj(
-                        "Valve",
-                        vdf::Obj::default().with_obj("Steam", vdf::Obj::default().with_obj("apps", apps_obj)),
+        let apps_obj = apps_obj.with_obj("0", vdf::Obj::default().with("LaunchOptions", "zero-id"));
+        let serialize = |apps| {
+            let root_doc = vdf::Obj::default().with_obj(
+                "UserLocalConfigStore",
+                vdf::Obj::default()
+                    .with_obj("friends", vdf::Obj::default().with("PersonaName", "Player One"))
+                    .with_obj(
+                        "Software",
+                        vdf::Obj::default().with_obj(
+                            "Valve",
+                            vdf::Obj::default().with_obj("Steam", vdf::Obj::default().with_obj("apps", apps)),
+                        ),
                     ),
-                ),
-        );
-        let serialized = format!("\u{feff}{}", vdf::write(&root_doc));
+            );
+            format!("\u{feff}{}", vdf::write(&root_doc))
+        };
+        let serialized = serialize(apps_obj.clone());
 
         let base = temp_path("localconfig-command-rt");
         let cfg = base.join("userdata").join("77").join("config");
@@ -2777,10 +2776,11 @@ mod tests {
                 "playtime round-trip mismatch for app {id}"
             );
             assert_eq!(loaded.get(&id).and_then(|u| u.playtime_minutes), Some(42));
+            assert_eq!(loaded.get(&id).and_then(|u| u.last_played), Some(1700000100));
         }
 
-        // Exact native spawn lookup handles UTF-8 BOM and rejects duplicate canonical/non-canonical app 553420.
-        for &(id, expected) in &cases[1..] {
+        // Exact native spawn lookup round-trips every unambiguous app with a UTF-8 BOM.
+        for &(id, expected) in cases {
             assert_eq!(
                 exact_app_launch_options(&serialized, id).as_deref(),
                 Some(expected),
@@ -2791,11 +2791,39 @@ mod tests {
                 Some(expected)
             );
         }
-        // Because "0553420" also parses to 553420, exact_app_launch_options rejects ambiguity fail-closed.
-        assert!(exact_app_launch_options(&serialized, 553420).is_none());
-
         // Read-only guarantee: localconfig.vdf bytes and SHA-256 remain identical.
         let after_bytes = fs::read(&path).unwrap();
+        assert_eq!(after_bytes, serialized.as_bytes());
+        assert_eq!(Sha256::digest(&after_bytes).as_slice(), before_sha.as_slice());
+
+        // A non-canonical alias makes numeric history and exact launch lookup ambiguous,
+        // without clobbering the canonical LaunchOptions or affecting the other apps.
+        let duplicate = serialize(apps_obj.with_obj(
+            "0553420",
+            vdf::Obj::default()
+                .with("Playtime", "999")
+                .with("LastPlayed", "1800000100")
+                .with("LaunchOptions", "spoofed"),
+        ));
+        fs::write(&path, duplicate.as_bytes()).unwrap();
+        let before_sha = Sha256::digest(fs::read(&path).unwrap());
+        let duplicate_loaded = playtime(&base, 77);
+        assert!(!duplicate_loaded.contains_key(&0));
+        for &(id, expected) in cases {
+            let usage = &duplicate_loaded[&id];
+            assert_eq!(usage.launch_options.as_deref(), Some(expected));
+            if id == cases[0].0 {
+                assert_eq!((usage.playtime_minutes, usage.last_played), (None, None));
+                assert_eq!(exact_app_launch_options(&duplicate, id), None);
+                assert_eq!(exact_app_launch_options_from_bytes(duplicate.as_bytes(), id), None);
+            } else {
+                assert_eq!((usage.playtime_minutes, usage.last_played), (Some(42), Some(1700000100)));
+                assert_eq!(exact_app_launch_options(&duplicate, id).as_deref(), Some(expected));
+                assert_eq!(exact_app_launch_options_from_bytes(duplicate.as_bytes(), id).as_deref(), Some(expected));
+            }
+        }
+        let after_bytes = fs::read(&path).unwrap();
+        assert_eq!(after_bytes, duplicate.as_bytes());
         assert_eq!(Sha256::digest(&after_bytes).as_slice(), before_sha.as_slice());
 
         // Unrelated non-UTF-8 bytes in friends/PersonaName do not drop valid LaunchOptions,

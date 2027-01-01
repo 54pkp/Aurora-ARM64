@@ -2378,10 +2378,8 @@ mod tests {
 
     #[test]
     fn w53_detail_first_open_retired_by_start_gear_same_frame_repass() {
-        use super::detail_discovery_probe::{Probe, Read};
-        use super::super::detail::{self, DetailCompatBadge, GameDetailAction, GameDetailModel, PrimaryCtaKind};
-        use crate::bigpicture::{PictureSurface, Tab};
-        use crate::bigpicture::input::Press;
+        use std::future::Future;
+        use std::task::{Context, Waker};
         const CHILD: &str = "AURORA_M41Z_DETAIL_RETIRE_CHILD";
         const DONE: &str = "M41Z_REAL_DETAIL_RETIRE_OK";
         if std::env::var_os(CHILD).is_none() {
@@ -2403,23 +2401,42 @@ mod tests {
             return;
         }
 
+        // A boxed return value can still reserve a SteamApp-sized stack slot
+        // during new(). Pin the unpolled fixture first, then construct the app
+        // across a ready await in that heap frame on this same test thread.
         #[inline(never)]
-        fn fixture_app(ctx: &egui::Context) -> Box<crate::app::SteamApp> {
-            Box::new(crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None))
+        fn fixture_app(ctx: &egui::Context) -> std::pin::Pin<Box<impl std::future::Future<Output = ()>>> {
+            Box::pin(async move {
+                let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+                std::future::ready(()).await;
+                exercise_detail_gear_repass(ctx, &mut app);
+            })
         }
+
         let _profile = client::store::begin_demo_preview(std::env::args_os())
             .unwrap().expect("must never construct live client");
         store::disable_for_preview().unwrap();
         let ctx = egui::Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
-        let mut app = fixture_app(&ctx);
+        let mut fixture = fixture_app(&ctx);
+        assert!(fixture.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+        println!("{DONE}");
+    }
+
+    #[inline(never)]
+    fn exercise_detail_gear_repass(ctx: &egui::Context, app: &mut crate::app::SteamApp) {
+        use super::detail_discovery_probe::{Probe, Read};
+        use super::super::detail::{self, DetailCompatBadge, GameDetailAction, GameDetailModel, PrimaryCtaKind};
+        use crate::bigpicture::{PictureSurface, Tab};
+        use crate::bigpicture::input::Press;
+
+        let mut textures = crate::test_textures::FrameTextures::default();
         assert!(app.demo);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.client = client::Client::from_sender(tx);
         let probe = Probe::borrow(&mut rx);
-        probe.attach(&ctx);
+        probe.attach(ctx);
         app.demo = false;
         app.prefs.ui_nav_sounds = false;
         let id = 42;
@@ -2435,7 +2452,7 @@ mod tests {
         bp.surface = PictureSurface::Launcher;
         let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
-        bp.sync_skin_with_ctx(&ctx);
+        bp.sync_skin_with_ctx(ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 864.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(960.0, 816.0));
         let mut warm = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {});
@@ -2510,14 +2527,14 @@ mod tests {
         let visit = bp.page_focus_epoch;
         assert!(bp.detail_compat_feedback.is_none());
         ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
-        let (passes, read) = frame(&mut bp, &mut app, true);
+        let (passes, read) = frame(&mut bp, app, true);
         assert_eq!(passes.len(), 2);
         assert_eq!(passes[0], (0, read.frame, true, true, true, false, true, true));
         assert_eq!(passes[1], (1, read.frame, false, false, false, false, true, true));
         probe.check_retired(id, read).expect("actual emitted exact Open, retired in competing pass 0");
         assert_eq!((probe.emitted(), probe.verified(), probe.retired()), (1, 0, 1));
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
-        let (covered, _) = frame(&mut bp, &mut app, false);
+        let (covered, _) = frame(&mut bp, app, false);
         assert_eq!(covered.len(), 1);
         assert!(covered[0].6 && covered[0].7);
         probe.check(Some(id), None).expect("covered same visit cannot re-enqueue");
@@ -2526,7 +2543,7 @@ mod tests {
         assert!(bp.game_gear_menu.as_mut().unwrap().handle_press(Press::B, 2.0));
         bp.close_game_gear_menu();
         assert_eq!(bp.page_focus_epoch, visit);
-        let (back, _) = frame(&mut bp, &mut app, false);
+        let (back, _) = frame(&mut bp, app, false);
         assert!(back[0].2 && !back[0].6 && back[0].7);
         probe.check(Some(id), None).expect("same visit Back cannot recover competing initial read");
         assert_eq!((probe.emitted(), probe.verified(), probe.retired()), (1, 0, 1));
@@ -2540,18 +2557,17 @@ mod tests {
         bp.steam_detail_tab = DetailTab::Activity;
         assert_ne!(bp.page_focus_epoch, visit);
         app.state.link = client::Link::Offline;
-        let _ = frame(&mut bp, &mut app, false);
+        let _ = frame(&mut bp, app, false);
         probe.check(Some(id), None).expect("offline new visit has no certified enqueue");
         app.state.link = client::Link::Online;
-        let (next, new_read) = frame(&mut bp, &mut app, false);
+        let (next, new_read) = frame(&mut bp, app, false);
         assert!(next[0].2 && !next[0].6 && !next[0].7);
         assert_ne!(read.visit, new_read.visit);
         probe.check(Some(id), Some(new_read)).expect("new visit exact live first read");
         assert_eq!((probe.emitted(), probe.verified(), probe.retired()), (2, 1, 1));
-        let _ = frame(&mut bp, &mut app, false);
+        let _ = frame(&mut bp, app, false);
         probe.check(Some(id), None).expect("new visit may emit only once");
         probe.assert_frame_start();
-        println!("{DONE}");
     }
 
     #[test]

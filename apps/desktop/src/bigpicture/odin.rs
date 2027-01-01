@@ -8347,12 +8347,17 @@ mod tests {
             assert!(cards.iter().all(|r| screen.contains_rect(*r)));
             (cards, text)
         };
+        // Give the wrapping check enough room for the entire 150% stack:
+        // otherwise the older toast may correctly keep two title rows but
+        // fit only one body row. Test height pressure separately below.
+        let wrapping_height = 520.0;
         for scale in [100, 150] {
-            let drawer = render(&drawer_ctx, &mut drawer_textures, scale, 460.0,
+            let drawer = render(&drawer_ctx, &mut drawer_textures, scale, wrapping_height,
                                 ToastCorner::TopLeft, 7.0, false);
-            let passive = render(&passive_ctx, &mut passive_textures, scale, 460.0,
+            let passive = render(&passive_ctx, &mut passive_textures, scale, wrapping_height,
                                  ToastCorner::TopLeft, 7.0, false);
             assert_eq!(drawer, passive);
+            assert_eq!(drawer.0.len(), entries.len(), "wrapping fixture must fit all notices");
             let font_factor = f32::from(scale) / 100.0;
             assert!(drawer.1.iter().any(|(t, font, rows, _)| t == copy && *rows > 1
                 && *font == ui::widgets::font_semibold(15.0 * font_factor)));

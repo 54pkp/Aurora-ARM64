@@ -4981,8 +4981,15 @@ fn trim_account(app: &SteamApp) -> Option<u64> {
 }
 
 fn trim_visit(app: &SteamApp, view_game: AppId, page_epoch: u64) -> Option<TrimVisit> {
-    Some(TrimVisit { owner: trim_account(app)?, login_epoch: app.state.launch_epoch, uid: recording_trim_uid(),
-        steam_root: app.local.steam_root.clone(), view_game, page_epoch })
+    trim_visit_for_owner(trim_account(app), app.state.launch_epoch, &app.local.steam_root,
+        view_game, page_epoch)
+}
+
+fn trim_visit_for_owner(owner: Option<u64>, login_epoch: u64, steam_root: &Path,
+    view_game: AppId, page_epoch: u64) -> Option<TrimVisit>
+{
+    Some(TrimVisit { owner: owner?, login_epoch, uid: recording_trim_uid(),
+        steam_root: steam_root.to_owned(), view_game, page_epoch })
 }
 
 fn verify_trim_output(job: &TrimJob, scope: &recording::RecordingScope, output: PathBuf,
@@ -5028,21 +5035,29 @@ fn trim_output_admission<Q>(
     Ok((root, admitted))
 }
 
-fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppId, page_epoch: u64,
-    draft: TrimModalState, key: TrimReviewKey) -> Result<u64, &'static str>
+fn admit_recording_trim(jobs: &RecordingTrimJobs, origin: Option<TrimVisit>,
+    draft: &TrimModalState, key: &TrimReviewKey) -> Result<TrimVisit, &'static str>
 {
     let source_changed = t!("Clip source changed before export");
-    let origin = trim_visit(app, view_game, page_epoch).ok_or(source_changed)?;
-    if app.recording_trim.is_pending() { return Err(t!("Recording is busy")); }
-    if !draft.reviewed || draft.review_key().as_ref() != Some(&key) || !key.current()
+    let origin = origin.ok_or(source_changed)?;
+    if jobs.is_pending() { return Err(t!("Recording is busy")); }
+    if !draft.reviewed || draft.review_key().as_ref() != Some(key) || !key.current()
         || key.source.file_name().and_then(|name|
-            local::media_manager::recording_in_scope(name, Some(view_game))).is_none()
+            local::media_manager::recording_in_scope(name, Some(origin.view_game))).is_none()
     {
         return Err(source_changed);
     }
-    if app.recording_trim.unconfirmed_for(origin.owner, &key).is_some() {
+    if jobs.unconfirmed_for(origin.owner, key).is_some() {
         return Err(t!("Clip save not confirmed"));
     }
+    Ok(origin)
+}
+
+fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppId, page_epoch: u64,
+    draft: TrimModalState, key: TrimReviewKey) -> Result<u64, &'static str>
+{
+    let origin = admit_recording_trim(&app.recording_trim, trim_visit(app, view_game, page_epoch),
+        &draft, &key)?;
     let (root, admitted_quota) = trim_output_admission(
         recording::default_recordings_dir(), RecordingManager::try_trim_quota,
     )?;
@@ -5200,63 +5215,99 @@ fn trim_draft_for_retry(mut draft: TrimModalState, key: &TrimReviewKey) -> Optio
     Some(draft)
 }
 
-pub(crate) fn poll_recording_trim(app: &mut SteamApp, now: f64) {
-    // The capture actor's connected owner is not the local edit session.
-    let owner = trim_account(app);
-    let Some((pending, outcome)) = app.recording_trim.take_terminal(owner, app.state.launch_epoch,
-        &app.local.steam_root) else { return; };
+/// The terminal dispatcher owns only its local edit and presentation state.
+/// Keep the worker restart and application notification side effects in ROOT.
+struct TrimTerminalScreen<'a> {
+    state: &'a client::State,
+    demo: bool,
+    steam_root: &'a Path,
+    page: Page,
+    page_epoch: u64,
+    active: bool,
+    media: &'a mut Gallery,
+    focus: &'a mut super::super::focus::Focus,
+    recording_ui: &'a mut crate::app::client_lifecycle::RecordingUiLifecycle,
+}
+
+enum TrimPoll {
+    Idle,
+    Reconcile(PendingRecordingTrim, bool),
+    Feedback(&'static str),
+}
+
+fn poll_recording_trim_scoped(jobs: &mut RecordingTrimJobs, owner: Option<u64>,
+    screen: TrimTerminalScreen<'_>) -> TrimPoll
+{
+    let Some((pending, outcome)) = jobs.take_terminal(owner, screen.state.launch_epoch,
+        screen.steam_root) else { return TrimPoll::Idle; };
     if !pending.reconciling && matches!(outcome, TrimTerminal::Unconfirmed | TrimTerminal::WorkerClosed) {
-        reconcile_recording_trim(app, pending, matches!(outcome, TrimTerminal::WorkerClosed));
-        return;
+        return TrimPoll::Reconcile(pending, matches!(outcome, TrimTerminal::WorkerClosed));
     }
 
     let view = &pending.origin;
     let key = &pending.job.key;
-    let owns_focus = app.bigpicture.media.take_trim_focus_job(pending.job.job_id);
+    let media = screen.media;
+    let owns_focus = media.take_trim_focus_job(pending.job.job_id);
     let same_page = owns_focus && !pending.cancelled.load(Ordering::Acquire) && {
-        let bp = &app.bigpicture;
-        let media = &bp.media;
         let selected = media.album.as_ref().and_then(|album| album.entry_path(album.at));
-        bp.active && !media.shared && !media.fullscreen
-            && media.trim_terminal_focus_ready(media.same_scope(app, view.view_game))
-            && view.shows_source(&bp.page(), bp.page_focus_epoch, selected.as_deref(), key)
+        screen.active && !media.shared && !media.fullscreen
+            && media.trim_terminal_focus_ready(media.same_login_scope(screen.state, screen.demo,
+                screen.steam_root, view.view_game))
+            && view.shows_source(&screen.page, screen.page_epoch, selected.as_deref(), key)
     };
     match outcome {
-        TrimTerminal::Saved(done) if app.recording_trim.accept_publication(&pending, &done) => {
-            app.recording_ui.mark_published(view.owner, done.tagged_app);
+        TrimTerminal::Saved(done) if jobs.accept_publication(&pending, &done) => {
+            screen.recording_ui.mark_published(view.owner, done.tagged_app);
             // The separate recording actor deliberately has no owner offline.
             // Dirty only this local gallery; do not transfer focus to the result.
-            if !app.state.online() {
-                app.bigpicture.media.note_offline_trim(view, done.tagged_app);
+            if !screen.state.online() {
+                media.note_offline_trim(view, done.tagged_app);
             }
             if same_page {
-                let media = &mut app.bigpicture.media;
                 media.queue_trim_output(done.path, done.published, view.view_game);
             }
-            app.toast(now, t!("Clip saved locally"), "");
+            TrimPoll::Feedback(t!("Clip saved locally"))
         }
         TrimTerminal::Failed(message) => {
             // Only a definite, authenticated failure retires the old job.
             // Unknown or unauthorized outcomes stay reserved against a new export.
-            app.recording_trim.forget_unconfirmed(view.owner, pending.job.job_id);
+            jobs.forget_unconfirmed(view.owner, pending.job.job_id);
             if same_page && let Some(draft) = trim_draft_for_retry(pending.draft, key) {
-                let bp = &mut app.bigpicture;
-                if bp.media.album.as_ref().is_some_and(|album|draft.return_focus==album.tile_focus_id(album.at)){
-                    bp.media.remember_asset_return(view.login_epoch,view.page_epoch);
+                if media.album.as_ref().is_some_and(|album|draft.return_focus==album.tile_focus_id(album.at)){
+                    media.remember_asset_return(view.login_epoch,view.page_epoch);
                 }
-                bp.media.begin_trim(&mut bp.focus, draft);
-                bp.media.trim_review = Some(TrimReview::Failed { key: key.clone(), message });
+                media.begin_trim(screen.focus, draft);
+                media.trim_review = Some(TrimReview::Failed { key: key.clone(), message });
+                TrimPoll::Idle
             } else {
-                app.toast(now, message, "");
+                TrimPoll::Feedback(message)
             }
         }
-        TrimTerminal::Unavailable(message) => app.toast(now, message, ""),
+        TrimTerminal::Unavailable(message) => TrimPoll::Feedback(message),
         TrimTerminal::Saved(_) | TrimTerminal::Unconfirmed | TrimTerminal::WorkerClosed => {
-            app.recording_trim.retain_unconfirmed(&pending);
-            app.toast(now, t!("Clip save not confirmed"), "");
+            jobs.retain_unconfirmed(&pending);
+            TrimPoll::Feedback(t!("Clip save not confirmed"))
         }
     }
 }
+
+pub(crate) fn poll_recording_trim(app: &mut SteamApp, now: f64) {
+    // The capture actor's connected owner is not the local edit session.
+    let owner = trim_account(app);
+    let page = app.bigpicture.page();
+    let screen = TrimTerminalScreen {
+        state: &app.state, demo: app.demo, steam_root: &app.local.steam_root,
+        page, page_epoch: app.bigpicture.page_focus_epoch, active: app.bigpicture.active,
+        media: &mut app.bigpicture.media, focus: &mut app.bigpicture.focus,
+        recording_ui: &mut app.recording_ui,
+    };
+    match poll_recording_trim_scoped(&mut app.recording_trim, owner, screen) {
+        TrimPoll::Idle => {}
+        TrimPoll::Reconcile(pending, worker_closed) => reconcile_recording_trim(app, pending, worker_closed),
+        TrimPoll::Feedback(message) => app.toast(now, message, ""),
+    }
+}
+
 
 type PreviewImage = Option<Result<Option<egui::ColorImage>, ShotError>>;
 type AlbumReply = std::io::Result<Option<(Album, PreviewImage, bool)>>;
@@ -7334,9 +7385,12 @@ impl Gallery {
     }
 
     fn same_scope(&self, app: &SteamApp, id: AppId) -> bool {
-        !app.demo
-            && app.state.phase == client::state::Phase::LoggedIn
-            && self.matches_login(app.state.steam_id, id, &app.local.steam_root, app.state.launch_epoch)
+        self.same_login_scope(&app.state, app.demo, &app.local.steam_root, id)
+    }
+
+    fn same_login_scope(&self, state: &client::State, demo: bool, steam_root: &Path, id: AppId) -> bool {
+        !demo && state.phase == client::state::Phase::LoggedIn
+            && self.matches_login(state.steam_id, id, steam_root, state.launch_epoch)
     }
 
     fn cloud_gallery_authorized(&self, app: &SteamApp, same: bool) -> bool {
@@ -18631,42 +18685,38 @@ mod tests {
         }
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
-        use std::future::Future;
-        use std::task::{Context, Waker};
-        let mut fixture = Box::pin(async {
-            let ctx = egui::Context::default();
-            let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
-            std::future::ready(()).await;
-            assert!(app.demo, "must not construct a real client");
-            let (commands, mut observed) = tokio::sync::mpsc::unbounded_channel();
-            app.client = client::Client::from_sender(commands);
-            app.demo = false;
-            m43d_replay_trim_terminals(&mut app, &ctx);
-            assert!(observed.try_recv().is_err(), "fixture must not send a client command");
-        });
-        assert!(fixture.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+        // This regression is local to the trim lane; constructing and pinning
+        // an entire SteamApp also places its large initialization temporaries
+        // on the default libtest stack (Box::pin is not in-place initialization).
+        // The shared admission/dispatcher cannot acquire a client or start workers.
+        m43d_replay_trim_terminals();
         println!("{DONE}");
     }
 
     #[inline(never)]
-    fn m43d_replay_trim_terminals(app: &mut SteamApp, ctx: &egui::Context) {
+    fn m43d_replay_trim_terminals() {
         let dir = tempfile::tempdir().unwrap();
         let second = dir.path().join("aurora_clip_42_101.mp4");
         std::fs::write(&second, synthetic_movie(10)).unwrap();
         let second_stamp = recording::TrimSourceStamp::read(&second).unwrap();
-        app.state.phase = client::state::Phase::LoggedIn;
-        app.state.steam_id = 7;
-        app.state.launch_epoch = 99;
-        app.state.link = client::Link::Online;
-        app.local.steam_root = dir.path().to_owned();
-        app.bigpicture.active = true;
-        app.bigpicture.open(Page::Media(42), 0.0);
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 99;
+        state.link = client::Link::Online;
+        assert_eq!(local_trim_account(&state, true), None, "demo must not admit a real edit");
+        let owner = local_trim_account(&state, false);
+        assert_eq!(owner, Some(7));
+        let page_epoch = 3;
+        let mut focus_state = super::super::super::focus::Focus::default();
+        let mut recording_ui = crate::app::client_lifecycle::RecordingUiLifecycle::default();
+        let mut feedback = Vec::new();
 
         for (case, edited, switched) in [(0, false, false), (1, true, false), (2, true, true)] {
             let (mut jobs, tx) = w18_trim_fixture(dir.path());
             let pending = jobs.pending.as_mut().unwrap();
             pending.job.job_id = 17 + case;
-            pending.origin.page_epoch = app.bigpicture.page_focus_epoch;
+            pending.origin.page_epoch = page_epoch;
             let job_id = pending.job.job_id;
             let original = pending.job.key.clone();
             let stale_name = dir.path().join("aurora_clip_42_200.mp4");
@@ -18675,44 +18725,43 @@ mod tests {
                 account: 7, app_id: 42, session: 6, output: "synthetic".into(),
             };
 
+            let mut media = Gallery {
+                scope: Some((7, 42, dir.path().to_owned())),
+                scope_login_epoch: 99,
+                tab: MediaTab::Clips,
+                album: Some(Album {
+                    dir: None, path: PathBuf::new(), game_shots: vec![],
+                    incomplete_game_shots: false, recording_read: RecordingRead::Complete,
+                    recordings_dir: Some(Arc::new(File::open(dir.path()).unwrap())),
+                    recordings_path: Some(dir.path().to_owned()),
+                    names: vec![original.source.file_name().unwrap().to_owned(),
+                                second.file_name().unwrap().to_owned()],
+                    thumb_stamps: vec![None; 2], modified: vec![SystemTime::UNIX_EPOCH; 2],
+                    display_times: vec![], sizes: vec![], durations: vec![],
+                    sources: vec![EntrySource::Recordings; 2], at: 0, label: String::new(),
+                    inspected: None, selected_id: None,
+                }),
+                ..Default::default()
+            };
             {
-                let bp = &mut app.bigpicture;
-                bp.media = Gallery {
-                    scope: Some((7, 42, dir.path().to_owned())),
-                    scope_login_epoch: 99,
-                    tab: MediaTab::Clips,
-                    album: Some(Album {
-                        dir: None, path: PathBuf::new(), game_shots: vec![],
-                        incomplete_game_shots: false, recording_read: RecordingRead::Complete,
-                        recordings_dir: Some(Arc::new(File::open(dir.path()).unwrap())),
-                        recordings_path: Some(dir.path().to_owned()),
-                        names: vec![original.source.file_name().unwrap().to_owned(),
-                                    second.file_name().unwrap().to_owned()],
-                        thumb_stamps: vec![None; 2], modified: vec![SystemTime::UNIX_EPOCH; 2],
-                        display_times: vec![], sizes: vec![], durations: vec![],
-                        sources: vec![EntrySource::Recordings; 2], at: 0, label: String::new(),
-                        inspected: None, selected_id: None,
-                    }),
-                    ..Default::default()
-                };
-                bp.media.begin_trim(&mut bp.focus, draft.clone());
-                bp.media.finish_trim_submission(&mut bp.focus, job_id);
+                media.begin_trim(&mut focus_state, draft.clone());
+                media.finish_trim_submission(&mut focus_state, job_id);
                 if switched {
-                    bp.media.retire_trim_navigation();
-                    bp.media.album.as_mut().unwrap().at = 1;
+                    media.retire_trim_navigation();
+                    media.album.as_mut().unwrap().at = 1;
                     draft.source_path = second.clone();
                     draft.source_stamp = Some(second_stamp);
                 }
                 if edited {
                     assert!(draft.step_start(9_999), "collapse to the final millisecond of the old span");
                     assert_eq!(draft.range.duration_ms(), 1);
-                    bp.media.begin_trim(&mut bp.focus, draft.clone());
+                    media.begin_trim(&mut focus_state, draft.clone());
                 }
             }
             let current = draft.review_key().unwrap();
-            let focus = app.bigpicture.focus.current;
-            let pending_focus = app.bigpicture.media.pending_focus;
-            let before = app.toasts.len();
+            let focus = focus_state.current;
+            let pending_focus = media.pending_focus;
+            let before = feedback.len();
             if switched {
                 pending.job.trace.scope.set(scope.clone()).unwrap();
                 // The fake sender stands at the verified worker boundary; no render or write.
@@ -18723,34 +18772,48 @@ mod tests {
             } else {
                 assert!(tx.send(TrimTerminal::Failed("synthetic trim failure")).is_ok());
             }
-            app.recording_trim = jobs;
             // A completed but not yet consumed receiver still owns the single lane.
-            assert!(matches!(start_recording_trim(app, ctx, 42, 0, draft, current.clone()),
-                Err(message) if message == t!("Recording is busy")));
-            poll_recording_trim(app, case as f64 + 1.0);
-            assert!(!app.recording_trim.is_pending());
-            assert!(app.bigpicture.media.pending_focus_clip.is_none(),
+            assert!(matches!(admit_recording_trim(&jobs,
+                trim_visit_for_owner(owner, state.launch_epoch, dir.path(), 42, 0),
+                &draft, &current), Err(message) if message == t!("Recording is busy")));
+            let mut poll = |jobs: &mut RecordingTrimJobs, media: &mut Gallery,
+                focus: &mut super::super::super::focus::Focus| {
+                poll_recording_trim_scoped(jobs, owner, TrimTerminalScreen {
+                    state: &state, demo: false, steam_root: dir.path(), page: Page::Media(42),
+                    page_epoch, active: true, media, focus, recording_ui: &mut recording_ui,
+                })
+            };
+            match poll(&mut jobs, &mut media, &mut focus_state) {
+                TrimPoll::Idle => assert!(!edited, "only the exact old range may reopen silently"),
+                TrimPoll::Feedback(message) => {
+                    assert!(edited);
+                    feedback.push(message);
+                }
+                TrimPoll::Reconcile(..) => panic!("definite synthetic terminal must not start a worker"),
+            }
+            assert!(!jobs.is_pending());
+            assert!(media.pending_focus_clip.is_none(),
                 "late output must not queue its filename for the new clip");
-            assert!(app.bigpicture.media.pending_trim_stamp.is_none());
-            assert!(app.bigpicture.media.trim_focus_job.is_none());
-            let reopened = app.bigpicture.media.trim.as_ref().unwrap();
+            assert!(media.pending_trim_stamp.is_none());
+            assert!(media.trim_focus_job.is_none());
+            let reopened = media.trim.as_ref().unwrap();
             assert_eq!(reopened.review_key(), Some(current.clone()));
             assert!(!reopened.reviewed);
             if edited {
-                assert_eq!(app.bigpicture.focus.current, focus);
-                assert_eq!(app.bigpicture.media.pending_focus, pending_focus);
-                assert!(app.bigpicture.media.trim_review.is_none(),
+                assert_eq!(focus_state.current, focus);
+                assert_eq!(media.pending_focus, pending_focus);
+                assert!(media.trim_review.is_none(),
                     "old failure cannot become Retry for the current range");
             } else {
-                assert!(matches!(app.bigpicture.media.trim_review.as_ref(),
+                assert!(matches!(media.trim_review.as_ref(),
                     Some(TrimReview::Failed { key, .. }) if key == &original));
-                assert!(!exact_review_ready(app.bigpicture.media.trim_review.as_ref(), &current),
+                assert!(!exact_review_ready(media.trim_review.as_ref(), &current),
                     "retry requires fresh endpoint review of this exact range");
-                assert_eq!(app.toasts.len(), before);
+                assert_eq!(feedback.len(), before);
             }
-            let after = app.toasts.len();
-            poll_recording_trim(app, case as f64 + 2.0);
-            assert_eq!(app.toasts.len(), after, "the terminal was consumed once");
+            let after = feedback.len();
+            assert!(matches!(poll(&mut jobs, &mut media, &mut focus_state), TrimPoll::Idle));
+            assert_eq!(feedback.len(), after, "the terminal was consumed once");
         }
     }
 

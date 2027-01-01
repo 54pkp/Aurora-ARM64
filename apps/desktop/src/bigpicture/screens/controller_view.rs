@@ -2746,6 +2746,21 @@ mod tests {
 
     #[test]
     fn m28j_stale_game_overlay_and_group_bounds_fence_view_back_and_switching() {
+        // Keep large debug temporaries for host initialization and each egui
+        // pass out of the libtest frame (especially on ARM64).
+        #[inline(never)]
+        fn boxed_host(ctx: &Context) -> (Box<BigPicture>, ViewOrigin) {
+            let mut bp = Box::<BigPicture>::default();
+            let origin = prepare_virtual_host(&mut bp, ctx, ActiveSkin::SteamGameMode);
+            (bp, origin)
+        }
+
+        #[inline(never)]
+        fn run_frame(ctx: &Context, paint: impl FnMut(&mut Ui)) {
+            let mut output = ctx.run_ui(fixture_input(vec![]), paint);
+            crate::test_textures::finish_frame(ctx, &mut output);
+        }
+
         let vdf = r#""controller_mappings" {
             "controller_type" "controller_neptune"
             "actions" {
@@ -2766,12 +2781,11 @@ mod tests {
         let doc = LayoutDocument::parse(vdf).unwrap();
         let original = doc.write();
         let ctx = Context::default();
-        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let (mut bp, origin) = boxed_host(&ctx);
         let choice = BindingChoice::Auto;
-        let mut open = ctx.run_ui(fixture_input(vec![]), |ui| {
+        run_frame(&ctx, |ui| {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
         });
-        crate::test_textures::finish_frame(&ctx, &mut open);
         let scope = bp.settings.layout_view.active.as_ref().unwrap().scope;
 
         // Out-of-bounds Desktop group is rejected; valid Gamepad action-set switch succeeds.
@@ -2784,38 +2798,34 @@ mod tests {
 
         // Foreground modal overlay owns Back instead of the underlying read-only view.
         bp.guide_chord_sheet = true;
-        let mut modal = ctx.run_ui(fixture_input(vec![]), |ui| {
+        run_frame(&ctx, |ui| {
             let mut batch = vec![(Press::B, false)];
             assert!(!capture(&mut bp, ui.ctx(), &mut batch, true));
             assert_eq!(batch, [(Press::B, false)]);
             assert!(!handle_direct_back(&mut bp));
         });
-        crate::test_textures::finish_frame(&ctx, &mut modal);
         assert!(is_open(&bp));
         bp.guide_chord_sheet = false;
 
         // Switching to another game retires the stale view without consuming B.
         bp.open(Page::Controller(99), 2.0);
-        let mut switched = ctx.run_ui(fixture_input(vec![]), |ui| {
+        run_frame(&ctx, |ui| {
             let mut batch = vec![(Press::B, false)];
             assert!(!capture(&mut bp, ui.ctx(), &mut batch, true));
             assert_eq!(batch, [(Press::B, false)]);
         });
-        crate::test_textures::finish_frame(&ctx, &mut switched);
         assert!(!is_open(&bp));
         assert!(bp.settings.layout_view.return_to.is_none());
 
         // Direct Back also retires a stale-game view without swallowing Back.
-        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
-        let mut open2 = ctx.run_ui(fixture_input(vec![]), |ui| {
+        let (mut bp, origin) = boxed_host(&ctx);
+        run_frame(&ctx, |ui| {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
         });
-        crate::test_textures::finish_frame(&ctx, &mut open2);
         bp.open(Page::Controller(99), 2.0);
-        let mut direct = ctx.run_ui(fixture_input(vec![]), |_| {
+        run_frame(&ctx, |_| {
             assert!(!handle_direct_back(&mut bp));
         });
-        crate::test_textures::finish_frame(&ctx, &mut direct);
         assert!(!is_open(&bp));
         assert_eq!(doc.write(), original);
     }

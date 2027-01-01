@@ -6005,6 +6005,8 @@ mod tests {
         };
         for (new_ok, old_finished_first) in [(true, false), (false, false), (true, true), (false, true)] {
             let (mut h, target) = tracked_fixture();
+            // The automatic ticket is issued before the manual fixture supplies an epoch.
+            h.event(&Event::LaunchEpoch { owner: target.owner, epoch: 1 });
             let keep = h.fixture_attempt(11, 7, false);
             h.event(&Event::WorkshopMutationResult { ticket: keep, result: Ok(()) });
             let parent = h.fixture_attempt(11, 7, true);

@@ -3995,28 +3995,46 @@ impl RunningAchievementOrigin{
 #[test]
 fn w52_odin_motion_settings_exact_child_then_original_running_drawer_and_revocations() {
     let ctx=egui::Context::default();
-    let mut state=client::State::default();
-    state.phase=client::state::Phase::LoggedIn;state.steam_id=101;state.launch_epoch=2;
-    state.playing=Some(42);state.playing_revision=17;
+    let state = playing_state(17);
     let row=steam_ui::main_menu::main_menu_item_id("controller");
     let cta=super::steam_ui::controller::odin_game_settings_id(42);
     let epochs=(3,4);
-    let fixture=||{
-        let mut bp=BigPicture{active:true,surface:super::PictureSurface::Drawer,
-            playback:super::Playback::Steam(42),..Default::default()};
+    // Keep the default-value temporaries in their own frames. The test holds
+    // only pointers across the independent success and revocation scenarios.
+    #[inline(never)]
+    fn playing_state(revision: u64) -> Box<client::State> {
+        let mut state: Box<client::State> = Box::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 101;
+        state.launch_epoch = 2;
+        state.playing = Some(42);
+        state.playing_revision = revision;
+        state
+    }
+
+    #[inline(never)]
+    fn running_drawer(
+        state: &client::State, epochs: (u64, u64), viewport: egui::ViewportId, row: Id, cta: Id,
+    ) -> Box<BigPicture> {
+        let mut bp: Box<BigPicture> = Box::default();
+        bp.active = true;
+        bp.surface = super::PictureSurface::Drawer;
+        bp.playback = super::Playback::Steam(42);
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
         let mut menu=Menu::new(1.0);
         menu.set_view(View::RunningGame(42));
-        menu.running_origin=RunningCardScope::current(&state,42);
+        menu.running_origin=RunningCardScope::current(state,42);
         menu.focus.current=Some(row);menu.parent_focus=Some(Id::new("exact parent focus"));
         menu.scroll.pos=48.0;menu.scroll.target=52.0;
-        let origin=RunningControllerOrigin::capture(&menu,&bp,&state,epochs,ctx.viewport_id(),42,row).unwrap();
+        let origin=RunningControllerOrigin::capture(&menu,&bp,state,epochs,viewport,42,row).unwrap();
         bp.open(Page::Controller(42),2.0);
         assert!(origin.root_child_current(&bp));
         bp.running_controller_return=Some(origin);
         bp.focus.current=Some(cta);
         bp
-    };
+    }
+
+    let fixture = || running_drawer(&state, epochs, ctx.viewport_id(), row, cta);
     let mut bp=fixture();
     let outer=bp.running_controller_return.as_ref().unwrap().source_stack.clone();
     assert!(!arm_odin_motion_settings_return(&mut bp,&state,epochs,ctx.viewport_id(),99,7,8,2.5));
@@ -4036,9 +4054,7 @@ fn w52_odin_motion_settings_exact_child_then_original_running_drawer_and_revocat
     assert!(!origin.odin_child_live(&bp,3.0,Some(9),8));
     assert!(!origin.odin_child_live(&bp,3.0,Some(7),9));
     assert!(!origin.odin_child_live(&bp,603.0,Some(7),8));
-    let mut replacement=client::State::default();
-    replacement.phase=client::state::Phase::LoggedIn;replacement.steam_id=101;replacement.launch_epoch=2;
-    replacement.playing=Some(42);replacement.playing_revision=18;
+    let replacement = playing_state(18);
     assert!(!origin.identity_current(&replacement,epochs,ctx.viewport_id()));
     bp.back_with_odin_motion_reader(3.0,|| (Some(7),8));
     assert_eq!(bp.page(),Page::Controller(42));
@@ -4056,10 +4072,13 @@ fn w52_odin_motion_settings_exact_child_then_original_running_drawer_and_revocat
     assert_eq!(restored.parent_focus,Some(Id::new("exact parent focus")));
     assert_eq!((restored.scroll.pos,restored.scroll.target),(48.0,52.0));
 
+    drop(bp);
+
     // Ordinary Settings navigation must still retire its old origin.
     let mut ordinary=fixture();
     ordinary.open_settings_at(super::settings::CONTROLLER,2.5);
     assert!(ordinary.running_controller_return.is_none());
+    drop(ordinary);
     for (reader,wake,now,other_section) in [(None,8,3.0,false),(Some(9),8,3.0,false),
         (Some(7),9,3.0,false),(Some(7),8,603.0,false),(Some(7),8,3.0,true)] {
         let mut revoked=fixture();

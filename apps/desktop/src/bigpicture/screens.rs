@@ -19703,25 +19703,45 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, mut top: f32) 
     y - top + 24.0 * s
 }
 
-// Keep the app construction and the independent page out of the frame that drives
-// the real UI. In a debug build a T-sized return slot can otherwise stay reserved
-// through every nested draw, even after the source-level local's final use.
+// As in the native chat/power replay: Box::new(make()) still materializes
+// a T-sized argument alongside make's own locals on debug targets. Pack the
+// empty future in a separate frame, then initialize and borrow T in its heap
+// frame. Only ready(()) is awaited; the original libtest thread does all work.
 #[cfg(test)]
 #[inline(never)]
-fn boxed_screen_replay_app(init: egui::Context) -> Box<SteamApp> {
-    Box::new(SteamApp::new(&eframe::CreationContext::_new_kittest(init), None))
+fn screen_fixture_frame<T, R>(
+    make: impl FnOnce() -> T, visit: impl FnOnce(&mut T) -> R,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = R>>> {
+    Box::pin(async move {
+        let mut value = make();
+        std::future::ready(()).await;
+        visit(&mut value)
+    })
 }
 
 #[cfg(test)]
-#[inline(never)]
-fn boxed_screen_replay_page() -> Box<BigPicture> {
-    Box::new(BigPicture::default())
+fn with_screen_fixture<T, R>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T) -> R) -> R {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    let mut frame = screen_fixture_frame(make, visit);
+    match frame.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(result) => result,
+        Poll::Pending => unreachable!("screen fixture has no pending work"),
+    }
+}
+
+#[cfg(test)]
+fn with_screen_replay_app(init: egui::Context, visit: impl FnOnce(&mut SteamApp)) {
+    with_screen_fixture(
+        || SteamApp::new(&eframe::CreationContext::_new_kittest(init), None),
+        visit,
+    );
 }
 
 #[cfg(test)]
 #[inline(never)]
 fn reset_screen_replay_state(app: &mut SteamApp) {
-    app.state = client::State::default();
+    with_screen_fixture(client::State::default, |fresh| std::mem::swap(&mut app.state, fresh));
 }
 
 #[cfg(test)]
@@ -19773,11 +19793,11 @@ mod m30zp_screens_anchor_tests {
         let profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
         let init = egui::Context::default();
-        let mut app = boxed_screen_replay_app(init);
+        with_screen_replay_app(init, |app| {
         assert!(app.demo);
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         app.client = client::Client::from_sender(tx);
-        reset_screen_replay_state(&mut app);
+        reset_screen_replay_state(app);
         app.local.steam_root = profile.path().to_path_buf();
         app.registry = extensions::Registry::default();
         app.prefs = crate::app::Prefs::default();
@@ -19785,7 +19805,8 @@ mod m30zp_screens_anchor_tests {
         let ctx = egui::Context::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         ui::install_fonts_with(&ctx, false);
-        run(&ctx, &mut app, &mut commands);
+        run(&ctx, app, &mut commands);
+        });
         println!("{DONE}");
     }
 
@@ -19860,7 +19881,7 @@ mod m30zp_screens_anchor_tests {
                 last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
             }];
             publish_active_skin(ctx, ActiveSkin::SteamGameMode);
-            let mut bp = boxed_screen_replay_page();
+            with_screen_fixture(BigPicture::default, |bp| {
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
             bp.active = true;
             bp.switch_tab(Tab::Library, 1.0, true);
@@ -19931,14 +19952,14 @@ mod m30zp_screens_anchor_tests {
                     let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
                         s: 1.0, view, pad: 24.0, now: 1.0, x: false, y: false, lb: false,
                         rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
-                    let model = Arc::new(build_steam_library_projection(&mut bp, &page, &mut f, false, SteamLibraryInputs {
+                    let model = Arc::new(build_steam_library_projection(bp, &page, &mut f, false, SteamLibraryInputs {
                         folders: check.clone(), sources: sources.take().expect("one fixture pass"),
                         draw_deck_badges: false, steam_filter: filter.clone(),
                         explicit_search_sort: None, ready_apps: BTreeSet::new(),
                         shortcut_view: Default::default(), shortcut_revision: 0, sort_now: None,
                     }));
                     if paint {
-                        action = library::draw(&mut bp, &mut page, &mut f, view.top(), &model).1;
+                        action = library::draw(bp, &mut page, &mut f, view.top(), &model).1;
                         let preferred: Vec<_> = bp.preferred.into_iter().collect();
                         bp.focus.end(&preferred, model.active_tab.id());
                     }
@@ -19988,6 +20009,7 @@ mod m30zp_screens_anchor_tests {
             assert_eq!(m.games.len(), 1);
             assert_eq!(m.counts.installed_result_wait, None);
             assert!(commands.try_recv().is_err());
+            });
         });
     }
 
@@ -20069,7 +20091,7 @@ mod m30zp_screens_anchor_tests {
                     ui::install_fonts_with(&ctx, false);
                     publish_active_skin(&ctx, ActiveSkin::SteamGameMode);
                     let mut textures=crate::test_textures::FrameTextures::default();
-                    let mut bp=boxed_screen_replay_page();
+                    with_screen_fixture(BigPicture::default, |bp| {
                     bp.skin.set_skin(ActiveSkin::SteamGameMode);
                     bp.active=true;
                     bp.switch_tab(Tab::Library, 1.0, true);
@@ -20158,31 +20180,31 @@ mod m30zp_screens_anchor_tests {
                     let noop=vec![];
                     let mut original=None;
                     if case=="old-anchor" {
-                        let (initial,_,_,_)=frame(&mut bp,app,screen,None,false,false,vec![],
+                        let (initial,_,_,_)=frame(bp,app,screen,None,false,false,vec![],
                             vec![LibraryAction::SetSort(Sort::Size)],false,false);
                         assert!(initial.games.len()>3);
                         let old=initial.games[2].focus_id;
                         bp.focus.current=Some(old);
-                        frame(&mut bp,app,screen,None,false,false,vec![],vec![],false,false);
+                        frame(bp,app,screen,None,false,false,vec![],vec![],false,false);
                         assert!(bp.focus.exists(old));
                         original=Some(old);
                     }
-                    let (empty,act,_,shown)=frame(&mut bp,app,screen,None,false,false,vec![],
+                    let (empty,act,_,shown)=frame(bp,app,screen,None,false,false,vec![],
                         vec![LibraryAction::SetSort(Sort::Size),LibraryAction::ApplyFilters(draft.clone())],false,false);
                     assert_eq!(act,None);
                     assert_eq!(empty.games.len(),0);
                     assert_eq!(empty.active_filter_count,2);
                     assert_eq!(empty.sort_mode,Sort::Size);
                     assert!(shown,"{case}: real applied badge");
-                    for _ in 0..2 {frame(&mut bp,app,screen,None,false,false,vec![],noop.clone(),false,false);}
+                    for _ in 0..2 {frame(bp,app,screen,None,false,false,vec![],noop.clone(),false,false);}
                     if original.is_none() {
                         assert!(bp.focus.exists(tab.id()) && bp.focus.exists(clear));
-                        frame(&mut bp,app,screen,Some(Dir::Down),false,false,vec![],vec![],false,false);
+                        frame(bp,app,screen,Some(Dir::Down),false,false,vec![],vec![],false,false);
                     }
                     assert_eq!(bp.focus.current,Some(clear),"{case}: controller owns actual Clear");
-                    frame(&mut bp,app,screen,None,false,false,vec![],vec![],false,false);
+                    frame(bp,app,screen,None,false,false,vec![],vec![],false,false);
                     let old_rect=bp.focus.focused().unwrap().0;
-                    let (_,clear_action,_,_)=frame(&mut bp,app,screen,None,true,false,vec![],vec![],
+                    let (_,clear_action,_,_)=frame(bp,app,screen,None,true,false,vec![],vec![],
                         case!="unaccepted",case=="unaccepted");
                     assert!(matches!(clear_action,Some(LibraryAction::ScopedFilter{change,..})
                         if matches!(&*change,LibraryAction::ClearFilters)),"{case}: real scoped Clear returned");
@@ -20206,7 +20228,7 @@ mod m30zp_screens_anchor_tests {
                         "no-complete-card"=>view=Rect::from_min_size(screen.min,vec2(screen.width(),96.0)),
                         _=>{},
                     }
-                    let (full,act,before_end,shown)=frame(&mut bp,app,view,dir,true,case=="covered",events,setup,false,false);
+                    let (full,act,before_end,shown)=frame(bp,app,view,dir,true,case=="covered",events,setup,false,false);
                     assert_eq!(act,None,"{case}: old/same-frame A cannot open a new result");
                     assert_eq!(full.active_filter_count,0);
                     assert!(!shown,"{case}: applied badge is gone");
@@ -20224,21 +20246,22 @@ mod m30zp_screens_anchor_tests {
                         });
                         bp.focus.current=Some(first);
                         assert!(closer,"a real closer registered non-first card is required");
-                        assert_eq!(frame(&mut bp,app,screen,None,false,false,vec![],vec![],false,false).1,None);
-                        assert_eq!(frame(&mut bp,app,screen,None,true,false,vec![],vec![],false,false).1,
+                        assert_eq!(frame(bp,app,screen,None,false,false,vec![],vec![],false,false).1,None);
+                        assert_eq!(frame(bp,app,screen,None,true,false,vec![],vec![],false,false).1,
                             Some(LibraryAction::OpenGame(full.games[0].app_id)));
                     } else if case=="manual" {
                         let target=LibraryTab::AllGames;
                         assert_eq!(before_end,Some(target.id()),"Up still reaches the real rail");
                         assert_eq!(bp.focus.current,Some(target.id()));
-                        assert_eq!(frame(&mut bp,app,screen,None,false,false,vec![],vec![],false,false).1,None);
-                        assert_eq!(frame(&mut bp,app,screen,None,true,false,vec![],vec![],false,false).1,
+                        assert_eq!(frame(bp,app,screen,None,false,false,vec![],vec![],false,false).1,None);
+                        assert_eq!(frame(bp,app,screen,None,true,false,vec![],vec![],false,false).1,
                             Some(LibraryAction::SelectTab(target)),"only a fresh A may select this tab");
                     } else if let Some(old)=original {
                         assert_eq!(bp.focus.current,Some(old),"real old card anchor retains priority after Clear");
                     } else {
                         assert!(before_end.is_some(),"{case}: no explicit cold Clear handoff");
                     }
+                    });
                 });
             }
             assert!(commands.try_recv().is_err(),"no real or fake external game/network commands");
@@ -20252,9 +20275,11 @@ mod m30zp_screens_anchor_tests {
         crate::builtin::downloads::NativeQueueFrame,
         Vec<crate::builtin::downloads::NativeCancelledObservation>,
     ) {
-        let (state, frame, observations) = crate::builtin::downloads::cancelled_observation_readout_fixture();
-        app.state = state;
-        (frame, observations)
+        with_screen_fixture(crate::builtin::downloads::cancelled_observation_readout_fixture,
+            |(state, frame, observations)| {
+                std::mem::swap(&mut app.state, state);
+                (frame.clone(), std::mem::take(observations))
+            })
     }
 
     // Reuse the very same reducer publication as the Settings readout test.
@@ -20275,7 +20300,7 @@ mod m30zp_screens_anchor_tests {
             assert_eq!((h.network.unwrap().done, h.disk.unwrap().done), (96,32));
             let duplicate = vec![h, h];
             let mut textures = crate::test_textures::FrameTextures::default();
-            let mut bp = boxed_screen_replay_page();
+            with_screen_fixture(BigPicture::default, |bp| {
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
             publish_active_skin(ctx, ActiveSkin::SteamGameMode);
             bp.tab = Tab::Downloads;
@@ -20306,7 +20331,7 @@ mod m30zp_screens_anchor_tests {
                 }).collect::<Vec<_>>()
             };
             let publication = || (Some(frame.clone()), duplicate.clone());
-            let first = render(app, &mut bp, publication(), vec![]);
+            let first = render(app, bp, publication(), vec![]);
             let label = h.label();
             let lines = |text:&str| first.iter().filter(|(t,_)|t==text).count();
             assert_eq!(lines("Historical A"),1);
@@ -20324,8 +20349,8 @@ mod m30zp_screens_anchor_tests {
             let hit = first.iter().find(|(t,_)|t==&label).unwrap().1.center();
             let ptr = |pressed| egui::Event::PointerButton {pos:hit,button:egui::PointerButton::Primary,
                 pressed,modifiers:egui::Modifiers::NONE};
-            render(app, &mut bp, publication(),vec![egui::Event::PointerMoved(hit),ptr(true)]);
-            let released = render(app,&mut bp,publication(),vec![ptr(false)]);
+            render(app, bp, publication(),vec![egui::Event::PointerMoved(hit),ptr(true)]);
+            let released = render(app,bp,publication(),vec![ptr(false)]);
             assert_eq!(released.iter().filter(|(t,_)|t==&label).count(),1);
             assert!(bp.focus.focused().is_none_or(|(r,_)| !r.contains(hit)),
                 "press/release on history must not focus or activate its painted rect");
@@ -20333,13 +20358,14 @@ mod m30zp_screens_anchor_tests {
             assert_eq!(app.state.downloads[&92].disk_done,2);
             // The original down cannot attach to a replacement receipt or
             // turn the current B into a cancel target after A was requeued.
-            render(app,&mut bp,publication(),vec![ptr(true)]);
+            render(app,bp,publication(),vec![ptr(true)]);
             app.state.apply(&client::Event::DownloadQueue(vec![91]));
             let mut next = frame.clone();
             next.upcoming.push(91);
-            let replaced = render(app,&mut bp,(Some(next),duplicate.clone()),vec![ptr(false)]);
+            let replaced = render(app,bp,(Some(next),duplicate.clone()),vec![ptr(false)]);
             assert!(!replaced.iter().any(|(t,_)|t==&label));
             assert_eq!(app.state.download_queue,[91]);
+            });
         });
     }
 
@@ -21671,7 +21697,7 @@ mod m30zp_screens_anchor_tests {
             app.prefs.bigpicture_instant_menus = true;
             app.prefs.bp_home_large_art = false;
             publish_active_skin(ctx, ActiveSkin::SteamGameMode);
-            let mut bp = boxed_screen_replay_page();
+            with_screen_fixture(BigPicture::default, |bp| {
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
             bp.active = true;
             bp.switch_tab(Tab::Home, 0.0, true);
@@ -21718,7 +21744,7 @@ mod m30zp_screens_anchor_tests {
                         &recent, &hidden, owner, pinned, HomeFriendActivity::Inactive,
                         HomeSpecials::Inactive, HomeStoreRecommendations::default());
                     let (_, action) = super::super::steam_ui::home::draw(
-                        &mut bp, ui, &mut f, view.top(), &model, Default::default());
+                        bp, ui, &mut f, view.top(), &model, Default::default());
                     let first: Vec<_> = bp.preferred.into_iter().collect();
                     bp.focus.end(&first, HomeTab::WhatsNew.id());
                     result = Some((model, action));
@@ -21781,6 +21807,7 @@ mod m30zp_screens_anchor_tests {
             assert!(digits[1]);
             assert_eq!(live.friends[0].steam_id, current);
             assert!(commands.try_recv().is_err(), "the isolated draw does not send a live command");
+            });
         });
     }
 
@@ -28145,7 +28172,8 @@ mod m33j_install_entry_tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(u8)]
     enum InstallPhase {
-        Child = b'c', Construct = b'h', Constructed = b'H',
+        Child = b'c', Construct = b'h', AppReady = b'A', StateReady = b'S',
+        PageReady = b'B', Constructed = b'H',
         FindTarget = b't', TargetVisible = b'T', Reprobe = b'p',
         LatestProbe = b'P', ScrimRelease = b'x', Cancelled = b'X',
         Reopen = b'r', FreshSubmit = b's', TargetAccepted = b'a',
@@ -28169,7 +28197,7 @@ mod m33j_install_entry_tests {
 
         fn last_phase(self, stderr: &[u8]) -> Option<InstallPhase> {
             use InstallPhase::*;
-            const PHASES: &[InstallPhase] = &[Child, Construct, Constructed, FindTarget,
+            const PHASES: &[InstallPhase] = &[Child, Construct, AppReady, StateReady, PageReady, Constructed, FindTarget,
                 TargetVisible, TargetAccepted, OriginalDown, StaleUp, FreshPick, Reprobe, LatestProbe, ScrimRelease, Cancelled, Reopen, FreshSubmit];
             stderr.split_inclusive(|b| *b == b'\n').rev().find_map(|line| {
                 let line = line.strip_suffix(b"\n")?;
@@ -28179,14 +28207,42 @@ mod m33j_install_entry_tests {
             })
         }
 
+        // Never echo paths, assertions, account data or arbitrary child bytes.
+        // A signal or a missing DONE alone does not prove stack exhaustion.
+        fn failure_site(stderr: &[u8]) -> (&'static str, Option<(u32, u32)>) {
+            let mut panic = None;
+            for bytes in stderr.split(|b| *b == b'\n') {
+                let Ok(line) = std::str::from_utf8(bytes) else { continue };
+                let line = line.trim_end_matches('\r');
+                if line == "fatal runtime error: stack overflow, aborting" {
+                    return ("stack_overflow", None);
+                }
+                if !line.starts_with("thread '") { continue; }
+                let Some((_, at)) = line.rsplit_once(" panicked at ") else { continue };
+                panic = Some(("panic", None));
+                if let Some(at) = at.strip_suffix(':') {
+                    let mut loc = at.rsplitn(3, ':');
+                    if let (Some(col), Some(row), Some(path)) = (loc.next(), loc.next(), loc.next())
+                        && path.rsplit(['/', '\\']).next() == Some("screens.rs")
+                        && let (Ok(row), Ok(col)) = (row.parse::<u32>(), col.parse::<u32>())
+                    {
+                        return ("screens.rs", Some((row, col)));
+                    }
+                }
+            }
+            panic.unwrap_or(("unknown", None))
+        }
+
         fn require_success(self, out: &std::process::Output) {
             use std::io::Write as _;
             // A phase is diagnostic only: neither a marker nor exit 0 replaces the DONE witness.
             let done = String::from_utf8_lossy(&out.stdout).contains(DONE);
             if !out.status.success() || !done {
                 // ExitStatus displays the exit code or terminating signal. Never replay child bytes.
-                let _ = writeln!(std::io::stderr().lock(), "{} status={} DONE={} last_phase={:?}",
-                    self.prefix(), out.status, done, self.last_phase(&out.stderr));
+                let (kind, site) = Self::failure_site(&out.stderr);
+                let _ = writeln!(std::io::stderr().lock(),
+                    "{} status={} DONE={} last_phase={:?} cause={} site={:?}",
+                    self.prefix(), out.status, done, self.last_phase(&out.stderr), kind, site);
             }
             assert!(out.status.success() && done, "private install fixture failed");
         }
@@ -28210,6 +28266,16 @@ mod m33j_install_entry_tests {
             assert_eq!(InstallCase::Resize.last_phase(&record), Some(expected));
             assert_eq!(InstallCase::Scrim.last_phase(&record), None);
         }
+    }
+
+    #[test]
+    fn install_private_failure_exposes_only_a_known_class_or_source_site() {
+        let classify = InstallCase::failure_site;
+        assert_eq!(classify(b"fatal runtime error: stack overflow, aborting\r\n"), ("stack_overflow", None));
+        assert_eq!(classify(b"thread 'x' (22) panicked at C:\\private\\screens.rs:19:7:\r\nprivate payload\n"),
+            ("screens.rs", Some((19, 7))));
+        assert_eq!(classify(b"thread 'x' panicked at /private/other.rs:3:9:\n"), ("panic", None));
+        assert_eq!(classify(b"signal 6\nprivate stack overflow text\n"), ("unknown", None));
     }
 
     fn private_case(case: InstallCase, run: impl FnOnce()) {
@@ -28247,12 +28313,12 @@ mod m33j_install_entry_tests {
         })).unwrap(), local::odin_storage::Space { available: gib << 30, allocation_unit: 4096 }))
     }
 
-    struct Harness {
+    struct Harness<'a> {
         ctx: egui::Context,
         textures: crate::test_textures::FrameTextures,
-        app: Box<crate::app::SteamApp>,
+        app: &'a mut crate::app::SteamApp,
         commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
-        bp: Box<BigPicture>,
+        bp: &'a mut BigPicture,
         estimate: CurrentInstallEstimate,
         screen: Rect,
         view: Rect,
@@ -28260,16 +28326,19 @@ mod m33j_install_entry_tests {
         tick: u64,
         clock: Instant,
     }
-    impl Harness {
-        fn new(scale: f32, lang: i18n::Lang, short: bool) -> Self {
-            i18n::set_language(lang);
-            INSTALL_DISPATCH_FIXTURE.with(|s| s.set(Some(0)));
-            let init = egui::Context::default();
-            let mut app = boxed_screen_replay_app(init);
+    fn with_install_harness(
+        case: InstallCase, scale: f32, lang: i18n::Lang, short: bool,
+        run: impl FnOnce(Harness<'_>),
+    ) {
+        i18n::set_language(lang);
+        INSTALL_DISPATCH_FIXTURE.with(|s| s.set(Some(0)));
+        with_screen_replay_app(egui::Context::default(), |app| {
+            case.mark(InstallPhase::AppReady);
             assert!(app.demo);
             let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
             app.client = client::Client::from_sender(tx);
-            reset_screen_replay_state(&mut app);
+            reset_screen_replay_state(app);
+            case.mark(InstallPhase::StateReady);
             app.state.apply(&client::Event::ConnectingScoped { attempt: 1 });
             app.state.apply(&client::Event::LoggedIn { steam_id: OWNER, account: "fixture".into() });
             app.state.apply(&client::Event::LaunchEpoch { owner: OWNER, epoch: LOGIN });
@@ -28285,7 +28354,8 @@ mod m33j_install_entry_tests {
             let ctx = egui::Context::default();
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
             ui::install_fonts_with(&ctx, false);
-            let mut bp = boxed_screen_replay_page();
+            with_screen_fixture(BigPicture::default, |bp| {
+            case.mark(InstallPhase::PageReady);
             bp.active = true;
             apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
             bp.sync_skin_with_ctx(&ctx);
@@ -28301,11 +28371,14 @@ mod m33j_install_entry_tests {
             let size=if short { vec2(1100.,660.) } else { vec2(1920.,1080.) };
             let screen=Rect::from_min_size(pos2(0.,0.),size);
             let view=Rect::from_min_max(pos2(0.,60.),screen.max-vec2(0.,50.));
-            let mut h=Self { ctx, textures:Default::default(), app, commands, bp, estimate, screen, view, scale, tick:0, clock:Instant::now() };
+            let mut h=Harness { ctx, textures:Default::default(), app, commands, bp, estimate, screen, view, scale, tick:0, clock:Instant::now() };
             h.seed();
-            h
-        }
+            run(h);
+            });
+        });
+    }
 
+    impl Harness<'_> {
         fn seed(&mut self) {
             self.bp.install = Some((GAME,PathBuf::new(),true,"windows"));
             self.bp.install_plan_cache=Some((GAME,"windows",InstallPlan {
@@ -28541,7 +28614,7 @@ mod m33j_install_entry_tests {
         private_case(CASE, ||{
             for (scale,lang) in [(1.,i18n::Lang::English),(1.42,i18n::Lang::SimplifiedChinese),(1.5,i18n::Lang::English)] {
                 CASE.mark(InstallPhase::Construct);
-                let mut h=Harness::new(scale,lang,false);
+                with_install_harness(CASE, scale,lang,false, |mut h| {
                 CASE.mark(InstallPhase::Constructed);
                 let target=PathBuf::from("/__aurora_m33j_mock__/target");
                 let flags: Vec<_>=(0..8).map(|i|PathBuf::from(format!("/__aurora_m33j_mock__/inventory-{i}"))).collect();
@@ -28631,6 +28704,7 @@ mod m33j_install_entry_tests {
                 assert_eq!(h.dispatched(),1);
                 assert_eq!(h.bp.stack,vec![Page::Game(GAME)]);
                 assert!(launcher_fixture::take().is_empty());
+                });
             }
         });
     }
@@ -28641,7 +28715,7 @@ mod m33j_install_entry_tests {
         private_case(CASE, || {
             for cancel in [true, false] {
                 CASE.mark(InstallPhase::Construct);
-                let mut h = Harness::new(1., i18n::Lang::English, false);
+                with_install_harness(CASE, 1., i18n::Lang::English, false, |mut h| {
                 CASE.mark(InstallPhase::Constructed);
                 let a = PathBuf::from("/__aurora_m33j_mock__/A");
                 let b = PathBuf::from("/__aurora_m33j_mock__/B");
@@ -28661,23 +28735,30 @@ mod m33j_install_entry_tests {
                 let first = key(&h, &a);
                 let second = key(&h, &b);
                 assert_ne!(first, second);
+                let observed = |h: &Harness, path: &Path, expected: Id| {
+                    assert_eq!(key(h, path), expected);
+                    let r = h.ctx.read_response(expected).expect("real painted location");
+                    assert!(r.enabled() && r.rect.is_positive() && h.view.contains_rect(r.rect));
+                    assert_eq!(r.interact_rect, r.rect);
+                    let (live, rect, clip, retained) = h.presented_target(path)
+                        .expect("retained input-eligible current row");
+                    assert_eq!((live,rect),(expected,r.rect));
+                    assert!(clip.contains_rect(rect));
+                    (rect, clip, retained)
+                };
                 h.frame(false, Some(first), vec![]);
+                let (before, clip, retained) = observed(&h, &a, first);
                 h.frame(false, Some(first), vec![]);
+                let (now, current_clip, current_frame) = observed(&h, &a, first);
+                assert_eq!((now,current_clip),(before,clip));
+                assert_eq!(retained.checked_add(1),Some(current_frame));
+                assert_eq!(h.bp.focus.current,Some(first));
                 assert!(h.picker().checked(&a).is_err());
                 h.frame(true, Some(first), vec![]);
                 h.neutral();
                 assert_eq!(h.chosen(), a);
                 assert!(h.ready());
-                let row = |h: &Harness| {
-                    assert_eq!(key(h, &b), second);
-                    let r = h.ctx.read_response(second).expect("second real location");
-                    assert!(r.enabled() && r.rect.is_positive() && h.view.contains_rect(r.rect));
-                    assert_eq!(r.interact_rect, r.rect);
-                    let (live, rect, clip, _) = h.presented_target(&b).expect("retained input-eligible second row");
-                    assert_eq!((live,rect),(second,r.rect));
-                    assert!(clip.contains_rect(rect));
-                    r.rect
-                };
+                let row = |h: &Harness| observed(h, &b, second).0;
                 CASE.mark(InstallPhase::TargetVisible);
                 // Park the pointer before the down so hovering cannot explain a focus change.
                 let at = row(&h).center();
@@ -28732,6 +28813,7 @@ mod m33j_install_entry_tests {
                 assert_eq!(h.bp.stack, vec![Page::Game(GAME)]);
                 assert_eq!(h.dispatched(), usize::from(!cancel));
                 assert!(!close_install_visit(&mut h.bp, GAME, visit, 10.));
+                });
             }
         });
     }
@@ -28742,7 +28824,7 @@ mod m33j_install_entry_tests {
         private_case(CASE, ||{
             for (scale,lang,short) in [(1.,i18n::Lang::English,false),(1.42,i18n::Lang::SimplifiedChinese,false),(1.5,i18n::Lang::English,true)] {
                 CASE.mark(InstallPhase::Construct);
-                let mut h=Harness::new(scale,lang,short);
+                with_install_harness(CASE, scale,lang,short, |mut h| {
                 CASE.mark(InstallPhase::Constructed);
                 let target=PathBuf::from("/__aurora_m33j_mock__/target");
                 h.set_inventory(&[target.clone()]);
@@ -28819,6 +28901,7 @@ mod m33j_install_entry_tests {
                 }
                 assert_eq!(h.dispatched(),1);
                 assert_eq!(h.bp.stack,vec![Page::Game(GAME)]);
+                });
             }
         });
     }

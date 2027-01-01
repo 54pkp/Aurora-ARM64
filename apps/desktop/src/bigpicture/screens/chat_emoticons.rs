@@ -3487,7 +3487,7 @@ mod tests {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
                 "--skip", "--no-local", "--skip", "--no-auto-login"])
-                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1");
             for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"]
             {
@@ -3500,12 +3500,7 @@ mod tests {
 
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
-        let app_ctx = egui::Context::default();
-        let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(app_ctx), None);
-        assert!(app.demo);
-        app.state = client::State::default();
-        app.state.steam_id = 41;
-        app.state.launch_epoch = 17;
+        let mut app = w53_emote_drag_preview_app();
         let collection = collect_items(&app.state);
         let (capture, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let demo_client = std::mem::replace(&mut app.client, client::Client::from_sender(capture));
@@ -3514,6 +3509,20 @@ mod tests {
             (i18n::Lang::SimplifiedChinese, 1.42, ChatTarget::Group(43, 44)),
             (i18n::Lang::SimplifiedChinese, 1.5, ChatTarget::Friend(42)),
         ] {
+            tray_case(&mut app, &collection, &mut commands, lang, scale, target);
+        }
+        app.client = demo_client;
+        w53_emote_drag_quick_chat_case(&mut app);
+        println!("{DONE}");
+
+        // Keep the tray-frame locals separate from app creation and the sibling
+        // Quick Chat scenario, without changing the runner's default stack.
+        #[inline(never)]
+        fn tray_case(
+            app: &mut crate::app::SteamApp, collection: &[PickerItem],
+            commands: &mut tokio::sync::mpsc::UnboundedReceiver<client::Command>,
+            lang: i18n::Lang, scale: f32, target: ChatTarget,
+        ) {
             i18n::set_language(lang);
             let ctx = egui::Context::default();
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
@@ -3553,7 +3562,7 @@ mod tests {
                     .native_pixels_per_point = Some(density.get());
                 let mut out = ctx.run_ui(raw, |ui| {
                     bp.focus.begin(ui, None, confirm.replace(false));
-                    let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                    let f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
                         s: scale, view, pad: 0.0, now, x: false, y: false,
                         lt: false, rt: false, lb, rb, start: false, stick_scroll: 0.0 };
                     draw_tray(bp, ui, &f, view.left(), view.right(), view.bottom(), view.top(), true);
@@ -3613,7 +3622,7 @@ mod tests {
             assert!(!bp.chat_emoticon_picker);
             assert!(bp.drafts.take_send(41, target, true, false).is_none());
 
-            disabled_steam_grid_contact_cases(&mut bp, &ctx, 41, target, &collection,
+            disabled_steam_grid_contact_cases(&mut bp, &ctx, 41, target, collection,
                 |bp, events| paint(bp, events).0);
             assert!(commands.try_recv().is_err(), "paging must not dispatch a client command");
 
@@ -3648,7 +3657,15 @@ mod tests {
             // A density change must preserve the card that actually owned focus.
             // Run this probe before tab/search inputs can legitimately move it.
             assert_eq!(current.focus, Some(second_id));
-            let cell = current.painted.iter().find(|(id, _)| *id == second_id).unwrap().1;
+            // Focus changes during the cell paint; its Favorite action was
+            // built for the prior item. Paint the new action before pressing,
+            // so the density probe starts with matching consecutive controls.
+            let settled = paint(&mut bp, vec![]).0.unwrap();
+            assert_eq!(settled.item.as_ref(), Some(&second));
+            assert_eq!(settled.focus, Some(second_id));
+            assert!(settled.painted.iter().any(|(id, _)| *id == favorite_id(settled.scope, &second)));
+            assert_eq!(ctx.pixels_per_point(), 1.42);
+            let cell = settled.painted.iter().find(|(id, _)| *id == second_id).unwrap().1;
             let at = cell.center();
 
             // Density can change while logical bounds, selected item and
@@ -3754,7 +3771,26 @@ mod tests {
             drop(paint);
             app.state.inventories.remove(&(41, STEAM_COMMUNITY_APP_ID, STEAM_COMMUNITY_CONTEXT_ID));
         }
-        app.client = demo_client;
+    }
+
+    #[inline(never)]
+    fn w53_emote_drag_preview_app() -> Box<crate::app::SteamApp> {
+        let app_ctx = egui::Context::default();
+        let mut app = Box::new(crate::app::SteamApp::new(
+            &eframe::CreationContext::_new_kittest(app_ctx), None,
+        ));
+        assert!(app.demo);
+        app.state = client::State::default();
+        app.state.steam_id = 41;
+        app.state.launch_epoch = 17;
+        app
+    }
+
+    #[inline(never)]
+    fn w53_emote_drag_quick_chat_case(app: &mut crate::app::SteamApp) {
+        use egui::{Event, RawInput, TouchPhase::*};
+        use super::super::super::Page;
+
         // Switch only the UI fixture flag, not the offline demo client. Drive
         // the sibling's real Quick Chat painter with the synthetic reader.
         app.demo = false;
@@ -3795,7 +3831,7 @@ mod tests {
                     bp.focus.redirect_direction(slot);
                 }
                 if bp.drafts.quick_chat_open() {
-                    let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                    let f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
                         s: 1.5, view, pad: 0.0, now, x: false, y: false,
                         lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
                     drawn = super::super::quick_chat::draw(bp, ui, &f, target, &set,
@@ -3836,7 +3872,6 @@ mod tests {
         assert_eq!(bp.drafts.text, base);
         assert!(bp.drafts.quick_chat_open());
         assert!(bp.drafts.take_send(41, target, true, false).is_none());
-        println!("{DONE}");
     }
 
     #[test]

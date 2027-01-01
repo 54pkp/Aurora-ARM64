@@ -23846,10 +23846,18 @@ mod qa_state {
             struct Sandbox(PathBuf);
             impl Sandbox {
                 fn new()->Self {
-                    static N:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
-                    let n=N.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                    let p=std::env::temp_dir().join(format!("aurora-qa-test-{}-{n}",std::process::id()));
-                    fs::create_dir(&p).unwrap();Self(p)
+                    let mut dir = tempfile::Builder::new();
+                    dir.prefix("aurora-qa-test-");
+                    #[cfg(target_os = "linux")]
+                    let private = {
+                        use std::os::unix::fs::PermissionsExt;
+                        // A runner may put TMPDIR under /home. Keep this positive fixture
+                        // in the policy's sticky /tmp, private from the moment of creation.
+                        dir.permissions(fs::Permissions::from_mode(0o700)).tempdir_in("/tmp")
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let private = dir.tempdir();
+                    Self(private.unwrap().keep()) // Sandbox::drop owns cleanup.
                 }
             }
             impl Drop for Sandbox {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
@@ -26527,6 +26535,15 @@ fn cached_launcher_drawer_model(
 ) -> Option<std::sync::Arc<steam_ui::library::LibraryModel>> {
     if bp.in_game() || !bp.is_steam_skin() || bp.page() != Page::Tab(Tab::Library) {
         return None;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !f.app.demo && f.app.state.steam_id != 0
+        && bp.local_groups.revision() != client::collections::local::revision()
+    {
+        // The producer reads this same owner's shelf while building the model.
+        // Bind a cold shelf before it fingerprints the revision, so the first
+        // published filter/sort Arc is reusable on the next unchanged frame.
+        let _ = bp.local_groups.local_collection_entries(f.app.state.steam_id, 0);
     }
     Some(screens::cached_library_model(bp, ui, f, collect_languages))
 }

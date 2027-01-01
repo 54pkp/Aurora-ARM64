@@ -8545,8 +8545,11 @@ mod w53_m29k_dropdown_modal_tests {
         }
     }
 
-    fn steam_settings_host(ctx: &egui::Context, section: usize) -> BigPicture {
-        let mut bp = BigPicture::default();
+    // Match the boxed fixture used by the outer-controller regressions:
+    // leave the full default-construction temporary outside the frame driver.
+    #[inline(never)]
+    fn steam_settings_host(ctx: &egui::Context, section: usize) -> Box<BigPicture> {
+        let mut bp = Box::<BigPicture>::default();
         bp.open_settings_at(section, 0.0);
         apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         bp.sync_skin_with_ctx(ctx);
@@ -8588,8 +8591,26 @@ mod w53_m29k_dropdown_modal_tests {
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
 
+        // One boxed host per scenario; keep the real frame, its fixture state,
+        // and all assertions together, but out of the libtest entry frame.
+        uncovered_mode_preview_owns_input(&ctx, &mut textures, screen);
+        for case in 0..4 {
+            covering_modal_detaches_preview(&ctx, &mut textures, screen, case);
+        }
+        let modal_focus = Id::unique("covering-modal-cancel");
+        covering_modal_wins_terminal_preview(&ctx, &mut textures, screen, modal_focus);
+        lock_screen_releases_open_dropdown(&ctx, &mut textures, screen, modal_focus);
+        keyboard_settings_checks_covering_modals(&ctx);
+    }
+
+    #[inline(never)]
+    fn uncovered_mode_preview_owns_input(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        screen: Rect,
+    ) {
         // 1. Baseline: active mode_preview with no covering modal owns input.
-        let mut bp = steam_settings_host(&ctx, DISPLAY);
+        let mut bp = steam_settings_host(ctx, DISPLAY);
         bp.settings.listed_dropdown.mode_preview = Some(active_mode_preview(Instant::now()));
         bp.settings.listed_dropdown.context = Some(ctx.clone());
         assert!(listed_dropdown_root(&bp));
@@ -8599,7 +8620,7 @@ mod w53_m29k_dropdown_modal_tests {
         let mut out = ctx.run_ui(
             egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
             |_| {
-                let frame = capture_settings_dropdown(&mut bp, &ctx, &mut presses, true, true);
+                let frame = capture_settings_dropdown(&mut bp, ctx, &mut presses, true, true);
                 assert!(frame.blocks_background);
                 assert_eq!(frame.dir, Some(Dir::Down));
                 assert!(presses.is_empty());
@@ -8608,88 +8629,109 @@ mod w53_m29k_dropdown_modal_tests {
         textures.finish(&mut out);
         let preview = bp.settings.listed_dropdown.mode_preview.as_ref().unwrap();
         assert!(!preview.detached && !preview.cancel_requested);
+    }
 
+    #[inline(never)]
+    fn covering_modal_detaches_preview(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        screen: Rect,
+        case: usize,
+    ) {
         // 2. Lock screen active (without pin_modal_open), launch_modal_owns_input,
         //    eject_confirm, and signout_guard each drop listed_dropdown_root,
         //    immediately detach & cancel mode_preview, and leave presses intact
         //    even when the caller passes foreground == true.
-        for case in 0..4 {
-            let mut bp = steam_settings_host(&ctx, DISPLAY);
-            bp.settings.listed_dropdown.mode_preview = Some(active_mode_preview(Instant::now()));
-            bp.settings.listed_dropdown.context = Some(ctx.clone());
-            match case {
-                0 => {
-                    bp.pin_controller = Some(locked_pin_controller());
-                    assert!(bp.is_lock_screen_active() && !bp.pin_modal_open());
-                }
-                1 => {
-                    bp.launch_dialog = true;
-                    assert!(bp.launch_modal_owns_input());
-                }
-                2 => {
-                    bp.settings.eject_confirm = Some(EjectConfirmState {
-                        drive_id: "sd0".into(),
-                        drive_label: "MicroSD".into(),
-                        mount_point: PathBuf::from("/run/media/sd0"),
-                        kind: local::storage_ops::StorageDriveKind::MicroSd,
-                        focus_confirm: false,
-                        error: None,
-                    });
-                }
-                _ => {
-                    bp.settings.signout_guard = Some(ConfirmModal::open(DestructiveAction::SignOut));
-                }
+        let mut bp = steam_settings_host(ctx, DISPLAY);
+        bp.settings.listed_dropdown.mode_preview = Some(active_mode_preview(Instant::now()));
+        bp.settings.listed_dropdown.context = Some(ctx.clone());
+        match case {
+            0 => {
+                bp.pin_controller = Some(locked_pin_controller());
+                assert!(bp.is_lock_screen_active() && !bp.pin_modal_open());
             }
-            assert!(!listed_dropdown_root(&bp), "case {case} must block listed_dropdown_root");
-            assert!(covering_modal_active(&bp), "case {case} must report covering_modal_active");
-            assert!(!settings_dropdown_visible(&bp), "case {case} must hide dropdown overlay");
-
-            let expected = vec![(Press::Move(Dir::Right), false), (Press::B, false), (Press::A, false)];
-            let mut presses = expected.clone();
-            let mut out = ctx.run_ui(
-                egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
-                |_| {
-                    let frame = capture_settings_dropdown(&mut bp, &ctx, &mut presses, true, true);
-                    assert!(!frame.blocks_background, "case {case} must not block covering modal");
-                    assert_eq!(presses, expected, "case {case} must not swallow covering modal presses");
-                },
-            );
-            textures.finish(&mut out);
-            let preview = bp.settings.listed_dropdown.mode_preview.as_ref().unwrap();
-            assert!(preview.detached, "case {case} must detach mode_preview");
-            assert!(preview.cancel_requested, "case {case} must cancel mode_preview");
-            assert!(!bp.settings.listed_dropdown.is_open(), "detached preview must not report open");
+            1 => {
+                bp.launch_dialog = true;
+                assert!(bp.launch_modal_owns_input());
+            }
+            2 => {
+                bp.settings.eject_confirm = Some(EjectConfirmState {
+                    drive_id: "sd0".into(),
+                    drive_label: "MicroSD".into(),
+                    mount_point: PathBuf::from("/run/media/sd0"),
+                    kind: local::storage_ops::StorageDriveKind::MicroSd,
+                    focus_confirm: false,
+                    error: None,
+                });
+            }
+            _ => {
+                bp.settings.signout_guard = Some(ConfirmModal::open(DestructiveAction::SignOut));
+            }
         }
+        assert!(!listed_dropdown_root(&bp), "case {case} must block listed_dropdown_root");
+        assert!(covering_modal_active(&bp), "case {case} must report covering_modal_active");
+        assert!(!settings_dropdown_visible(&bp), "case {case} must hide dropdown overlay");
 
+        let expected = vec![(Press::Move(Dir::Right), false), (Press::B, false), (Press::A, false)];
+        let mut presses = expected.clone();
+        let mut out = ctx.run_ui(
+            egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
+            |_| {
+                let frame = capture_settings_dropdown(&mut bp, ctx, &mut presses, true, true);
+                assert!(!frame.blocks_background, "case {case} must not block covering modal");
+                assert_eq!(presses, expected, "case {case} must not swallow covering modal presses");
+            },
+        );
+        textures.finish(&mut out);
+        let preview = bp.settings.listed_dropdown.mode_preview.as_ref().unwrap();
+        assert!(preview.detached, "case {case} must detach mode_preview");
+        assert!(preview.cancel_requested, "case {case} must cancel mode_preview");
+        assert!(!bp.settings.listed_dropdown.is_open(), "detached preview must not report open");
+    }
+
+    #[inline(never)]
+    fn covering_modal_wins_terminal_preview(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        screen: Rect,
+        modal_focus: Id,
+    ) {
         // 3. Same-frame race: mode_preview reaches terminal on the exact frame a
         //    covering modal is active -> must not set closed_frame, must not
         //    steal focus from the modal, and must not swallow presses.
-        let mut bp = steam_settings_host(&ctx, DISPLAY);
+        let mut bp = steam_settings_host(ctx, DISPLAY);
         bp.settings.listed_dropdown.mode_preview = Some(active_mode_preview(
             Instant::now() - Duration::from_secs(18),
         ));
         bp.settings.listed_dropdown.context = Some(ctx.clone());
         bp.pin_controller = Some(locked_pin_controller());
-        let modal_focus = Id::unique("covering-modal-cancel");
         bp.focus.current = Some(modal_focus);
         let expected = vec![(Press::A, false)];
         let mut presses = expected.clone();
         let mut out = ctx.run_ui(
             egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
             |_| {
-                let frame = capture_settings_dropdown(&mut bp, &ctx, &mut presses, true, true);
+                let frame = capture_settings_dropdown(&mut bp, ctx, &mut presses, true, true);
                 assert!(!frame.blocks_background);
                 assert_eq!(presses, expected);
-                assert!(!bp.settings.listed_dropdown.closed_this_frame(&ctx));
+                assert!(!bp.settings.listed_dropdown.closed_this_frame(ctx));
             },
         );
         textures.finish(&mut out);
         assert!(bp.settings.listed_dropdown.mode_preview.is_none());
         assert_eq!(bp.focus.current, Some(modal_focus));
+    }
 
+    #[inline(never)]
+    fn lock_screen_releases_open_dropdown(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        screen: Rect,
+        modal_focus: Id,
+    ) {
         // 4. Open listed dropdown covered by lock screen releases input cleanly
         //    without swallowing presses or clobbering modal focus.
-        let mut bp = steam_settings_host(&ctx, AUDIO);
+        let mut bp = steam_settings_host(ctx, AUDIO);
         let bt_row = Id::unique(("bp-set-row", AUDIO, "audio-bt-profile-card1"));
         let mut out = ctx.run_ui(
             egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
@@ -8699,7 +8741,7 @@ mod w53_m29k_dropdown_modal_tests {
                     Some(0),
                     |_, _, _, _| panic!("fixture must not write audio profile"),
                 );
-                route_listed_setting_row(&mut bp, &ctx, bt_row, "Bluetooth audio profile", "A2DP", true, true, step);
+                route_listed_setting_row(&mut bp, ctx, bt_row, "Bluetooth audio profile", "A2DP", true, true, step);
             },
         );
         textures.finish(&mut out);
@@ -8711,7 +8753,7 @@ mod w53_m29k_dropdown_modal_tests {
         let mut out = ctx.run_ui(
             egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
             |_| {
-                let frame = capture_settings_dropdown(&mut bp, &ctx, &mut presses, true, true);
+                let frame = capture_settings_dropdown(&mut bp, ctx, &mut presses, true, true);
                 assert!(!frame.blocks_background);
                 assert_eq!(presses, expected);
             },
@@ -8719,9 +8761,12 @@ mod w53_m29k_dropdown_modal_tests {
         textures.finish(&mut out);
         assert!(!bp.settings.listed_dropdown.is_open());
         assert_eq!(bp.focus.current, Some(modal_focus));
+    }
 
+    #[inline(never)]
+    fn keyboard_settings_checks_covering_modals(ctx: &egui::Context) {
         // 5. keyboard_settings_root shares the same covering-modal gates.
-        let mut bp = steam_settings_host(&ctx, KEYBOARD);
+        let mut bp = steam_settings_host(ctx, KEYBOARD);
         assert!(keyboard_settings_root(&bp));
         bp.pin_controller = Some(locked_pin_controller());
         assert!(!keyboard_settings_root(&bp));

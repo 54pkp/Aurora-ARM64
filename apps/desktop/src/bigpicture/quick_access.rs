@@ -21955,7 +21955,7 @@ pub(in crate::bigpicture) mod m41n_notice {
     }
     struct Presented {
         draws: Vec<Draw>, actions: Vec<Action>, flag: bool, commands: usize,
-        settings: (bool, bool), highlights: Vec<Rect>, public_label: bool,
+        settings: (bool, bool), highlights: Vec<Rect>, public_label: Option<Rect>,
     }
     impl Presented {
         fn live(&self) -> &Draw {
@@ -21980,14 +21980,14 @@ pub(in crate::bigpicture) mod m41n_notice {
             assert!(d.hits[0].unwrap().down, "real native response owns this down");
             assert!(d.responses.contains(&(row(target), rect, true)), "that Response reached the card");
             assert_eq!(d.held, Some((row(target), rect, d.frame, Some((TouchDeviceId(41), TouchId(touch))))));
-            assert!(self.public_label, "the ordinary row must actually be submitted");
+            assert!(self.public_label.is_some(), "the ordinary row must actually be submitted");
         }
-        fn opened(&self, id: u64, app: u32) {
+        fn opened(&self, id: u64, app: u32, hidden: bool) {
             assert_eq!(self.live().action, Some(ActivityAction::OpenNotification { id, index: 0 }));
             assert!(matches!(self.actions.as_slice(), [Action::Navigate { page, arg: Some(arg) }]
                 if page == "library" && arg == &app.to_string()), "exactly one current ordinary route");
             assert_eq!(self.commands, 0);
-            assert!(self.flag);
+            assert_eq!(self.flag, hidden);
         }
     }
     fn edge(p: egui::Pos2, n: u64, down: bool) -> Vec<Event> {
@@ -22064,14 +22064,16 @@ pub(in crate::bigpicture) mod m41n_notice {
             });
             let (highlights, public_label) = self.textures.with_frame(&mut out, |_, output| {
                 let mut highlights = Vec::new();
-                let mut public = false;
+                let mut public = None;
                 for entry in &output.shapes {
                     match &entry.shape {
                         egui::Shape::Rect(shape) if shape.fill == SpPalette::GREYNEUTRAL_8
                             && entry.clip_rect.contains_rect(shape.rect) => highlights.push(shape.rect),
                         egui::Shape::Text(text) if text.opacity_factor > 0.0
                             && entry.clip_rect.intersects(entry.shape.visual_bounding_rect())
-                            && text.galley.text().contains("M41N ordinary") => public = true,
+                            && text.galley.text().contains("M41N ordinary") => {
+                                public = Some(entry.clip_rect.intersect(entry.shape.visual_bounding_rect()));
+                            }
                         _ => {}
                     }
                 }
@@ -22093,7 +22095,7 @@ pub(in crate::bigpicture) mod m41n_notice {
             self.idle().quiet(false);
             let live = self.idle();
             live.quiet(false);
-            assert!(live.public_label);
+            assert!(live.public_label.is_some());
             for n in 0..2 { live.exact_hit(n); }
             live
         }
@@ -22186,7 +22188,7 @@ pub(in crate::bigpicture) mod m41n_notice {
             // once. The next real frame is the current projection.
             let recovered = r.idle();
             recovered.quiet(false);
-            assert!(recovered.public_label);
+            assert!(recovered.public_label.is_some());
             let second = r.fresh_hide(&recovered, 73);
             assert!(r.bp.quick_access.as_ref().is_some_and(|drawer|
                 drawer.closing.is_none() && drawer.notification_preferences_open));
@@ -22204,7 +22206,7 @@ pub(in crate::bigpicture) mod m41n_notice {
                 stale.quiet(true);
                 assert_eq!((stale.live().action, stale.live().held), (None, None));
                 assert_eq!(stale.exact_hit(0), rect, "same full card, not a clipped/missing negative");
-                assert!(stale.public_label);
+                assert!(stale.public_label.is_some());
                 let (fresh_rect, fresh) = r.hold(&stale, 75);
                 assert_eq!(fresh_rect, rect);
                 let opened = r.frame(None, edge(fresh, 75, false));
@@ -22264,11 +22266,11 @@ pub(in crate::bigpicture) mod m41n_notice {
                 selected.quiet(true);
                 assert_eq!(selected.live().live_focus, Some(row(ORIGINAL)));
                 assert_eq!(selected.live().focus_rect, Some(selected.exact_hit(0)));
-                r.frame(Some(Press::A), vec![]).opened(ORIGINAL, APP);
+                r.frame(Some(Press::A), vec![]).opened(ORIGINAL, APP, true);
             } else {
                 // No intervening neutral frame to rescue missing hit registration after the repaint.
                 let (_, fresh) = r.hold(&accepted, 3);
-                r.frame(None, edge(fresh, 3, false)).opened(ORIGINAL, APP);
+                r.frame(None, edge(fresh, 3, false)).opened(ORIGINAL, APP, true);
             }
             r.idle().quiet(true); // no repeated navigation or background read.
         }
@@ -22305,20 +22307,42 @@ pub(in crate::bigpicture) mod m41n_notice {
         }
         let mut r = Rig::new(1.0, false);
         let stable = r.warm();
-        let (_, p) = r.hold(&stable, 6);
+        let (old_row, p) = r.hold(&stable, 6);
         r.frame(Some(Press::B), vec![]).quiet(false);
         assert!(r.bp.quick_access.as_ref().is_none_or(|d| d.closing.is_some()), "real Back owns close");
         // Keep the native finger physically held through close and re-entry. A release over an empty
-        // drawer would be a vacuous negative: first prove the replacement row is live at the same point.
+        // drawer would be a vacuous negative: witness the replacement's actual painted row at the old point.
         r.idle().quiet(false);
         assert!(r.bp.quick_access.is_none(), "instant reduced-motion close has really completed");
         r.open();
-        let reopened = r.warm();
-        assert_eq!(reopened.exact_hit(0).center(), p);
+        // A native visit cannot give the old finger an actionable Response: the
+        // real scope gate needs a displayed neutral frame. Check the actual
+        // card and its unchanged paint geometry before delivering the stale up.
+        let label = stable.public_label.expect("original ordinary card was painted");
+        assert!(old_row.contains(label.center()));
+        let reopened = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            let presented = r.idle();
+            presented.quiet(false);
+            assert_eq!(presented.public_label, Some(label));
+            assert!(presented.live().responses.contains(&(row(ORIGINAL), Rect::NOTHING, false)),
+                "the painted replacement has no actionable native response while the old contact is held");
+            presented
+        } else {
+            let ready = r.warm();
+            assert_eq!(ready.exact_hit(0), old_row);
+            ready
+        };
         assert_eq!(reopened.live().held, None, "the replacement did not mint a receipt for the old down");
         let late = r.frame(Some(Press::A), edge(p, 6, false));
         late.quiet(false);
         assert_eq!((late.live().action, late.live().held), (None, None));
+        // After the release the existing warm sequence supplies a neutral
+        // presentation. Now the exact native widget must own a distinct down.
+        let fresh = r.warm();
+        assert_eq!(fresh.exact_hit(0), old_row);
+        let (_, point) = r.hold(&fresh, 7);
+        let opened = r.frame(None, edge(point, 7, false));
+        opened.opened(ORIGINAL, APP, false);
     }
 }
 
@@ -26163,10 +26187,16 @@ fn m43g_presented_guide_chord_reaches_public_lens_once_in_both_drains() {
         return;
     }
     let ctx = egui::Context::default();
-    let app = qam_painter_test_app(&ctx);
+    // Construct the two large real hosts separately. The libtest thread
+    // should not reserve both values across construction or the frame loop.
+    #[inline(never)]
+    fn make_app(ctx: &egui::Context) -> Box<crate::app::SteamApp> {
+        Box::new(qam_painter_test_app(ctx))
+    }
+    let app = make_app(&ctx);
     let mut textures = crate::test_textures::FrameTextures::default();
     for split in [false, true] {
-        let mut bp = BigPicture::default();
+        let mut bp = Box::<BigPicture>::default();
         bp.active = true;
         bp.skin.set_skin(super::steam_skin_switch::ActiveSkin::SteamGameMode);
         bp.open(super::Page::Tab(super::Tab::Downloads), 0.0);

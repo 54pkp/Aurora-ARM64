@@ -2882,7 +2882,38 @@ mod screenshot_scope_tests {
             device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None,
         };
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        fn assert_raster(actual: &egui::ColorImage, expected: &image::RgbaImage) {
+            assert_eq!(actual.size, [expected.width() as usize, expected.height() as usize]);
+            assert_eq!(actual.pixels.len(), expected.pixels().len());
+            for (index, (actual, expected)) in actual.pixels.iter().zip(expected.pixels()).enumerate() {
+                let [r, g, b, a] = expected.0;
+                assert_eq!(*actual, Color32::from_rgba_unmultiplied(r, g, b, a),
+                    "unexpected texture pixel at index {index}");
+            }
+        }
+
+        fn assert_crop_raster(actual: &egui::ColorImage, raw: &image::RgbaImage, rect: crop::CropRect) {
+            assert!(rect.width > 0 && rect.height > 0);
+            assert!(rect.x + rect.width <= raw.width() && rect.y + rect.height <= raw.height());
+            // Independently take the selected pixels before thumbnailing. Do
+            // not use the draft/review preview under test as its own oracle.
+            let cropped = image::RgbaImage::from_fn(rect.width, rect.height, |x, y| {
+                *raw.get_pixel(rect.x + x, rect.y + y)
+            });
+            let longest = u64::from(rect.width.max(rect.height));
+            if longest <= 640 {
+                assert_raster(actual, &cropped);
+            } else {
+                let scaled = |dim| ((u64::from(dim) * 640 + longest / 2) / longest).max(1) as u32;
+                let expected = image::imageops::thumbnail(&cropped, scaled(rect.width), scaled(rect.height));
+                assert_raster(actual, &expected);
+            }
+        }
+
         let raw = test_asymmetric_rgba(1200, 600);
+        // The painted source is capped at 640 pixels on its long side,
+        // while drag/review coordinates must still refer to the 1200×600 file.
+        let source_raster = image::imageops::thumbnail(&raw, 640, 320);
         let png = encode_test_png(&raw, None);
         let prior = crop::CropRect { x: 302, y: 149, width: 600, height: 300 };
         let theme = ui::Theme::default();
@@ -2914,35 +2945,26 @@ mod screenshot_scope_tests {
                 textures.with_frame(&mut output, |cache, output| {
                     assert!(actions.is_empty());
                     match gallery.crop_ui.as_ref() {
-                        Some(CropUi::Editing { source_tex, preview_tex, rect, .. }) => {
+                        Some(CropUi::Editing { draft, source_tex, preview_tex, preview_rect, rect, drag, .. }) => {
+                            assert_eq!(draft.dimensions(), (raw.width(), raw.height()));
                             let painted = output.shapes.iter().find_map(|shape| {
                                 texture_rect(&shape.shape, source_tex.id()).map(|r| (r, r.intersect(shape.clip_rect)))
                             });
                             let source = cache.image(source_tex.id()).expect("rendered source pixels resident");
-                            assert_eq!(source.size, [raw.width() as usize, raw.height() as usize]);
-                            for (x, y) in [(0,0),(raw.width()-1,0),(0,raw.height()-1),(raw.width()-1,raw.height()-1)] {
-                                let src = raw.get_pixel(x,y).0;
-                                assert_eq!(source.pixels[(y * raw.width() + x) as usize],
-                                    Color32::from_rgba_unmultiplied(src[0], src[1], src[2], src[3]));
-                            }
+                            assert_raster(source, &source_raster);
                             let image = cache.image(preview_tex.id()).expect("production preview pixels resident");
-                            assert_eq!(image.size, [rect.width as usize, rect.height as usize]);
-                            for (x,y) in [(0,0),(rect.width-1,0),(0,rect.height-1),(rect.width-1,rect.height-1)] {
-                                let src = raw.get_pixel(rect.x+x, rect.y+y).0;
-                                assert_eq!(image.pixels[(y*rect.width+x) as usize],
-                                    Color32::from_rgba_unmultiplied(src[0], src[1], src[2], src[3]));
-                            }
+                            // The live outline follows the drag; rasterizing
+                            // the selection is deferred until it is released.
+                            let expected_rect = drag.as_ref().map_or(*rect, |active| active.before);
+                            assert_eq!(*preview_rect, expected_rect);
+                            assert_crop_raster(image, &raw, expected_rect);
                             (painted, Some(*rect), output.shapes.clone())
                         }
                         Some(CropUi::Reviewing { review, preview_tex, .. }) => {
                             let image = cache.image(preview_tex.id()).expect("frozen preview pixels resident");
                             let rect = review.rect();
-                            assert_eq!(image.size, [rect.width as usize, rect.height as usize]);
-                            for (x,y) in [(0,0),(rect.width-1,0),(0,rect.height-1),(rect.width-1,rect.height-1)] {
-                                let src = raw.get_pixel(rect.x+x, rect.y+y).0;
-                                assert_eq!(image.pixels[(y*rect.width+x) as usize],
-                                    Color32::from_rgba_unmultiplied(src[0], src[1], src[2], src[3]));
-                            }
+                            assert_eq!(review.dimensions(), (rect.width, rect.height));
+                            assert_crop_raster(image, &raw, rect);
                             (None, Some(rect), output.shapes.clone())
                         }
                         _ => (None, None, output.shapes.clone()),
@@ -3026,11 +3048,26 @@ mod screenshot_scope_tests {
             assert!(matches!(gallery.crop_ui, Some(CropUi::Editing { drag: None, .. })));
             let (_, adjusted, _) = page(&mut gallery, input(vec![mouse(finish, false)]), &mut registry, &mut textures);
             assert_eq!(adjusted, Some(prior));
-            page(&mut gallery, input(vec![]), &mut registry, &mut textures);
-
-            page(&mut gallery, input(vec![Event::PointerMoved(inside), mouse(inside, true)]),
+            let (adjusted_paint, _, _) = page(&mut gallery, input(vec![]), &mut registry, &mut textures);
+            let (adjusted_canvas, adjusted_hit) = adjusted_paint.expect("rebound editor paints a new surface");
+            let fresh_start = egui::pos2(adjusted_hit.left() + adjusted_hit.width() * 0.15, adjusted_hit.center().y);
+            let fresh_end = adjusted_canvas.right_bottom() + vec2(16.0, 14.0);
+            page(&mut gallery, input(vec![Event::PointerMoved(fresh_start), mouse(fresh_start, true)]),
                 &mut registry, &mut textures);
-            let raw_changed = test_focused_input(screen, ppp + 0.15, vec![mouse(finish, false)]);
+            let (_, live, _) = page(&mut gallery, input(vec![Event::PointerMoved(fresh_end)]),
+                &mut registry, &mut textures);
+            let live = live.expect("rebound editor accepts a fresh drag");
+            assert_ne!(live, prior);
+            assert!(live.width > 640, "fresh selection must exercise bounded preview pixels");
+            assert_eq!((live.x + live.width, live.y + live.height), (1200, 600));
+            let (_, released, _) = page(&mut gallery, input(vec![mouse(fresh_end, false)]),
+                &mut registry, &mut textures);
+            assert_eq!(released, Some(live), "fresh release refreshes the selected raster");
+            assert!(matches!(gallery.crop_ui, Some(CropUi::Editing { drag: None, .. })));
+
+            page(&mut gallery, input(vec![Event::PointerMoved(fresh_start), mouse(fresh_start, true)]),
+                &mut registry, &mut textures);
+            let raw_changed = test_focused_input(screen, ppp + 0.15, vec![mouse(fresh_end, false)]);
             let (_, after_dpi, _) = page(&mut gallery, raw_changed, &mut registry, &mut textures);
             assert_eq!(after_dpi, None, "existing layout guard must retire the pending crop");
             assert!(gallery.viewer.is_none());

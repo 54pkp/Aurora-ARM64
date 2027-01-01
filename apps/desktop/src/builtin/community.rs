@@ -787,7 +787,8 @@ pub(crate) fn chat_body_visible(ui: &mut Ui, t: &Theme, state: &State, client: &
     // The composer is drawn in child Ui scopes. Its modal and the visit
     // observer must use the same ID or switching peers retires the wrong key.
     let attachment_id = direct_attachment_id(ui, state, recipient);
-    observe_attachment_surface(ui.ctx(), AttachmentSurface::Direct(attachment_id));
+    let attachment_visit_continues =
+        observe_attachment_surface(ui.ctx(), AttachmentSurface::Direct(attachment_id));
     let notice_attachment_was_open = direct_attachment_open(ui, attachment_id);
     let empty = Vec::new();
     let msgs = state.chats.get(&friend).unwrap_or(&empty);
@@ -858,11 +859,34 @@ pub(crate) fn chat_body_visible(ui: &mut Ui, t: &Theme, state: &State, client: &
             ui.horizontal(|ui| {
                 let recipient = ChatRecipient::Friend(friend);
                 let attachment_was_open = direct_attachment_open(ui, attachment_id);
+                let draft_editor = ui.make_persistent_id(("friend-input", state.steam_id, friend));
+                let focus_return = attachment_id.with("return-draft-focus");
+                let frame = ui.ctx().cumulative_frame_nr();
+                if let Some(closed_at) = ui.data(|d| d.get_temp::<u64>(focus_return)) {
+                    let abandoned = !attachment_visit_continues || attachment_was_open
+                        || frame > closed_at.saturating_add(2) || !ui.input(|i| i.focused);
+                    let unblocked = frame > closed_at
+                        && ui.memory(|mem| mem.allows_interaction(ui.layer_id()));
+                    if abandoned || unblocked {
+                        ui.data_mut(|d| d.remove::<u64>(focus_return));
+                        if !abandoned && !ui.input(|i| i.pointer.any_pressed() || i.key_pressed(Key::Tab)) {
+                            ui.memory_mut(|mem| {
+                                if mem.focused().is_none() {
+                                    mem.request_focus(draft_editor);
+                                }
+                            });
+                        }
+                    } else {
+                        // The dismissed modal still masks the first pass below it.
+                        ui.ctx().request_repaint();
+                    }
+                }
                 let before = input.len();
                 let r = ui.add_enabled(
                     !attachment_was_open,
                     egui::TextEdit::singleline(input)
-                        .id_salt(("friend-input", state.steam_id, friend))
+                        .id(draft_editor)
+                        .interactive(!attachment_was_open)
                         .hint_text(w::text(t!("Message {name}", name = state.persona(friend).name), 14.0, t.text_faint))
                         .font(w::font(14.5))
                         .frame(egui::Frame::NONE)
@@ -874,7 +898,10 @@ pub(crate) fn chat_body_visible(ui: &mut Ui, t: &Theme, state: &State, client: &
                 let send = !attachment_was_open && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 let attachment_owns_frame = chat_attachment_menu(ui, t, state, client, recipient, in_overlay, attachment_id);
                 if attachment_was_open && !direct_attachment_open(ui, attachment_id) {
+                    // Keep first-frame input, then finish the handoff after egui
+                    // retires the old modal layer and can retain composer focus.
                     r.request_focus();
+                    ui.data_mut(|d| d.insert_temp(focus_return, frame));
                     ui.ctx().request_repaint();
                 }
                 let text_enabled = !attachment_was_open && !attachment_owns_frame;
