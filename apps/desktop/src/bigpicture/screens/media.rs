@@ -8084,12 +8084,22 @@ impl Gallery {
             && (self.pending.is_none() || self.pending_passive_scan)
     }
 
+    fn can_follow_passive_recording_arrival(&self) -> bool {
+        // A background save dirties the index, but an existing selection or
+        // shelf position owns its pixels and scroll. Explicit View uses the
+        // separate proof-bearing path and is not subject to this passive rule.
+        self.can_follow_recording_arrival()
+            && !self.d01_cancel_edge
+            && self.steam_grid_focus.is_none() && self.steam_grid_offset == 0.0
+            && self.album.as_ref().is_none_or(|album| album.inspected.is_none())
+    }
+
     fn stage_recording_arrival(
         &mut self, arrival: Option<RecordingArrival>, user_input: bool, child_return: bool,
     ) {
         // Delivery still refreshes the index. An explicit gesture or the
         // first paint back from a child owns the selection over passive focus.
-        if !user_input && !child_return && self.can_follow_recording_arrival() {
+        if !user_input && !child_return && self.can_follow_passive_recording_arrival() {
             self.recording_arrival = arrival;
         }
     }
@@ -8664,6 +8674,15 @@ impl Gallery {
             None => None,
         };
         if let Some((mut result, proof, counts)) = scan {
+            if self.pending_recording_focus && self.explicit_replay.is_none()
+                && !self.can_follow_passive_recording_arrival()
+            {
+                // The background worker no longer owns this pose or clip.
+                // Keep the current album and pixels pending an ordinary refresh.
+                self.cancel_recording_focus();
+                ctx.request_repaint();
+                return;
+            }
             if let Some(ticket) = self.personal_count_ticket.take() {
                 // Only the exact current ordinary worker may return an
                 // independent metadata count; legacy Ok(None) is not proof.
@@ -8698,6 +8717,13 @@ impl Gallery {
                     } else if focus_new_clip && self.pending_recording_focus
                         && !album.publication_clip_current()
                     {
+                        if self.explicit_replay.is_none() {
+                            // The saved clip was replaced or removed after preparation.
+                            // Do not install its stale selection or discard the old pixels.
+                            self.cancel_recording_focus();
+                            ctx.request_repaint();
+                            return;
+                        }
                         album.inspected = None;
                         album.selected_id = None;
                         image = Some(Err(ShotError::Missing));
@@ -8916,7 +8942,7 @@ impl Gallery {
             ctx.request_repaint();
             return;
         }
-        let arrival = self.recording_arrival.take().filter(|_| passive && self.can_follow_recording_arrival());
+        let arrival = self.recording_arrival.take().filter(|_| passive && self.can_follow_passive_recording_arrival());
         let viewer_scope = self.viewer_scope(steam);
         let destination = if front && !prepare && option_target.is_none() && returning.is_none()
             && focus_clip.is_none() && !refocus && select_index.is_none()
@@ -9461,6 +9487,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         gallery.pending = None;
         gallery.pending_passive_scan = false;
         gallery.pending_recording_focus = false;
+        gallery.recording_arrival = None;
         gallery.texture = None;
         gallery.refresh = true;
     }
@@ -9554,7 +9581,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 bp.media.recording_history_revision = Some(revision);
                 let arrival = bp.media.observe_recording_receipts(owner, id, &history);
                 if revision != 0 && previously_seeded {
-                    bp.media.stage_recording_arrival(arrival, handling_input, trim_child_return);
+                    bp.media.stage_recording_arrival(arrival, handling_input, trim_child_return || visit_changed);
                 }
             } else {
                 ui.ctx().request_repaint_after(Duration::from_millis(75));
@@ -18325,6 +18352,52 @@ mod tests {
             assert!(gallery.observe_recording_receipts(7, 42, std::slice::from_ref(&receipt)).is_none(),
                 "a suppressed autofocus request never replays when input ownership changes");
         }
+    }
+
+    #[test]
+    fn m43m_passive_save_does_not_replace_a_selected_or_scrolled_gallery() {
+        fn arrival() -> RecordingArrival {
+            RecordingArrival {
+                scope: recording::RecordingScope { account: 7, app_id: 42, session: 3, output: "fixture".into() },
+                job_id: 11, path: PathBuf::from("fixture/aurora_clip_42_100.mp4"), duration_ms: 1_000,
+            }
+        }
+        let original = FileStamp(1, 22, 6, 40, 12, (51, 8));
+        let same_timestamp = FileStamp(1, 23, 6, 40, 12, (51, 9));
+        let tmp = tempfile::tempdir().unwrap();
+        let mut album = w44_option_album(tmp.path(), [original, same_timestamp]);
+        album.at = 1;
+        album.inspected = Some(same_timestamp);
+        album.selected_id = Some(FileIdentity(same_timestamp.0, same_timestamp.1));
+        album.label = "b.mp4".into();
+        let opener = album.tile_focus_id(1);
+        let mut selected = Gallery {
+            album: Some(album), refresh: true, ..Default::default()
+        };
+        selected.stage_recording_arrival(Some(arrival()), false, false);
+        assert!(selected.recording_arrival.is_none() && selected.refresh);
+        let album = selected.album.as_ref().unwrap();
+        assert_eq!((album.at, album.inspected, album.tile_focus_id(album.at)),
+            (1, Some(same_timestamp), opener));
+
+        for (offset, focus, cancelled) in [
+            (132.0, None, false), (0.0, Some((opener, 1)), false), (0.0, None, true),
+        ] {
+            let mut gallery = Gallery {
+                steam_grid_offset: offset, steam_grid_focus: focus, d01_cancel_edge: cancelled,
+                refresh: true, ..Default::default()
+            };
+            gallery.stage_recording_arrival(Some(arrival()), false, false);
+            assert!(gallery.recording_arrival.is_none() && gallery.refresh);
+            assert_eq!((gallery.steam_grid_offset, gallery.steam_grid_focus), (offset, focus));
+            assert!(gallery.can_follow_recording_arrival(), "the explicit View rule remains unchanged");
+        }
+
+        let mut idle = Gallery::default();
+        idle.stage_recording_arrival(Some(arrival()), false, false);
+        assert!(idle.recording_arrival.is_some(), "a save may still reveal into an unowned gallery");
+        idle.steam_grid_focus = Some((opener, 1));
+        assert!(!idle.can_follow_passive_recording_arrival(), "worker delivery must recheck later focus");
     }
 
     #[test]
