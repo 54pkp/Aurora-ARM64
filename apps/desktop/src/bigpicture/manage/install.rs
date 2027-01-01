@@ -351,6 +351,25 @@ pub(crate) fn fixture_install_target_key(ctx: &egui::Context, owner: model::Stea
         .then(|| Id::unique(("bp-install-lib", owner, app, seen.first, path)))
 }
 
+// Unlike fixture_install_target_key, this cannot synthesize an actionable row
+// from an ID. It only reads the current probe's retained production geometry.
+#[cfg(test)]
+pub(crate) fn fixture_install_presented_target(
+    ctx: &egui::Context, estimate: &CurrentInstallEstimate, visit: u64,
+    picker: &Picker, path: &Path,
+) -> Option<(Id, Rect, Rect, u64)> {
+    let seen_key = Id::unique(("bp-install-shown", ctx.viewport_id()));
+    let seen = ctx.data(|data| data.get_temp::<Seen>(seen_key))?;
+    if seen.owner != estimate.owner || seen.app != estimate.app || seen.estimate != *estimate
+        || seen.review.0 != estimate.login || seen.review.1 != visit
+        || !seen.batch.ptr_eq(&Arc::downgrade(&picker.rows)) { return None; }
+    let key = Id::unique(("bp-install-lib", seen.owner, seen.app, seen.first, path));
+    let mut rows = seen.target_rows.iter().filter(|row| row.key == key);
+    let row = rows.next()?;
+    (rows.next().is_none() && row.usable && install_row_fully_visible(row.rect, row.clip))
+        .then_some((key, row.rect, row.clip, seen.frame))
+}
+
 #[derive(Clone, Copy)]
 struct InstallTargetRow {
     key: Id,
