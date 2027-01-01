@@ -976,6 +976,17 @@ fn draw_swap_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,mut view:Visit,
     let ctx=ui.ctx();
     let screen=ctx.content_rect();
     let mut edit=draft.swap.take().expect("local swap selection");
+    // Swap never owns native text, but a just-retired editor can still
+    // deliver its terminal packet after Swap has admitted fresh input.
+    // Drain it without letting a simultaneous confirmation or other local
+    // input act on the reorder surface. Back has already been handled.
+    let has_ime = ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::Ime(_))));
+    let draining = if has_ime && ctx.current_pass_index() == 0 && !ctx.will_discard() {
+        let (_, ime_blocked) = draft.native_ime.take_native_ime(ctx, false);
+        draining || ime_blocked
+    } else {
+        draining
+    };
     let (mut submit,mut cancel)=(false,false);
     if let Some((panel,cells))=swap_rects(screen,f.s) {
         let surface=draft_surface(ui,screen);
@@ -2158,8 +2169,10 @@ mod tests {
             let phrase="粵語e\u{301}👩‍💻".repeat(10);
             frames.render(bp,vec![preedit("ni")],Step::Paint,idle);
             assert!(read(ctx).unwrap().draft.unwrap().native_ime.composing());
+            let mut confirm = osk::OskInput::default();
+            confirm.handle_press(crate::bigpicture::input::Press::A, false);
             let (_,actions)=frames.render(bp,vec![Event::Ime(ImeEvent::Commit(phrase.clone())),Event::Text(phrase.clone()),enter()],Step::Paint,
-                osk::OskInput{rt:true,..Default::default()});
+                confirm);
             let draft=read(ctx).unwrap().draft.unwrap();
             assert_eq!(draft.text,phrase,"commit without Text path and adjacent echo applied exactly once");
             assert!(draft.pending_save.is_none() && actions.is_empty(),"no implicit Save or feedback");
@@ -2986,8 +2999,8 @@ mod tests {
 
     #[inline(never)]
     fn run_swap_quick_visit(app: &mut crate::app::SteamApp, bp: &mut BigPicture, scale: f32) {
-        use crate::bigpicture::steam_skin_switch;
-        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        use crate::bigpicture::{input, steam_skin_switch};
+        use egui::{Event, ImeEvent, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
         let mouse = |pos, pressed| Event::PointerButton {
             pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
         };
@@ -3011,7 +3024,8 @@ mod tests {
         bp.sync_skin_with_ctx(&ctx);
         bp.open_settings_at(KEYBOARD, 1.0);
         { let rows = bp.scroller("rows"); (rows.pos, rows.target) = origin; }
-        let mut before = prefs::synthetic_snapshot(17, 44, "synthetic first");
+        let phrase = "Team \u{6362}\u{4f4d} \u{1f469}\u{200d}\u{1f4bb} ".repeat(12);
+        let mut before = prefs::synthetic_snapshot(17, 44, &phrase);
         before.slots[1] = "synthetic second".into();
         let mut now = 1.0;
         let mut first_frame = true;
@@ -3040,6 +3054,10 @@ mod tests {
                 };
                 if super::scope(bp, &frame, ctx) != Some(scope) { frame_error = Some("exact scope"); return; }
                 if begin { open(bp, &mut frame, ctx, 0, true); }
+                let mut nav = nav;
+                for press in input::keyboard(ctx, true) {
+                    nav.handle_press(press, true);
+                }
                 draw_editor(bp, ui, &mut frame, nav, false, false);
             });
             textures.finish(&mut output);
@@ -3091,6 +3109,45 @@ mod tests {
         assert_eq!(render(bp, reflow, 17, false, vec![], quiet).0, 0);
         assert_eq!(pair(), Some((0, 1)));
         assert!(read(&ctx).unwrap().current.as_ref() == Some(&before));
+
+        // The preceding touch Save left the real Save cell focused. A
+        // terminal packet from a retired phrase must not reach the writer,
+        // whether the competing confirmation is a fresh A or physical Enter.
+        let key = |pressed| Event::Key {
+            key: Key::Enter, physical_key: Some(Key::Enter), pressed, repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let terminal = || vec![Event::Ime(ImeEvent::Commit(phrase.clone())), Event::Text(phrase.clone())];
+        let focus = || read(&ctx).unwrap().draft.unwrap().swap.unwrap().focus;
+        let attempts = prefs::denied_save_attempts();
+        assert_eq!(focus(), 8);
+        let mut a = osk::OskInput::default();
+        a.handle_press(input::Press::A, false);
+        assert_eq!(render(bp, reflow, 17, false, terminal(), a).0, 0);
+        let mut enter = terminal();
+        enter.push(key(true));
+        assert_eq!(render(bp, reflow, 17, false, enter, quiet).0, 0);
+        assert_eq!((pair(), focus()), (Some((0, 1)), 8));
+        assert_eq!(prefs::denied_save_attempts(), attempts);
+        assert_eq!(render(bp, reflow, 17, false, vec![key(false)], quiet).0, 0);
+        assert_eq!(render(bp, reflow, 17, false, vec![key(true)], quiet).0, 0,
+            "keyboard Enter maps to the text-editor shortcut, not Swap Save");
+        assert_eq!(render(bp, reflow, 17, false, vec![key(false)], quiet).0, 0);
+        assert_eq!(render(bp, reflow, 17, false, vec![], a).0, 1);
+        assert_eq!(prefs::denied_save_attempts(), attempts + 1, "fresh controller A reaches the real writer once");
+
+        let mut back = a;
+        back.handle_press(input::Press::B, false);
+        let mut late = terminal();
+        late.push(key(false));
+        assert_eq!(render(bp, reflow, 17, false, late, back).0, 0);
+        assert!(read(&ctx).is_some_and(|v| v.draft.is_none() && v.parked.is_some()
+            && v.current.as_ref() == Some(&before)));
+        assert_eq!(bp.focus.current, Some(swap_id()));
+        { let rows = bp.scroller("rows"); assert_eq!((rows.pos, rows.target), origin); }
+        assert_eq!(prefs::denied_save_attempts(), attempts + 1, "Back wins over simultaneous A");
+        assert_eq!(render(bp, reflow, 17, true, vec![], quiet).0, 0);
+        assert_eq!(pair(), Some((0, 1)), "same-visit re-entry keeps the unsaved pair");
 
         assert!(swap_rects(narrow, scale).is_none());
         let cancel = narrow.center();
