@@ -173,11 +173,15 @@ impl Selection {
         (first, last.clamp(first + 1, count))
     }
 
-    fn boundary_pixel(point: f32, min: f32, max: f32, count: u32) -> u32 {
-        let min64 = f64::from(min);
-        let p = ((f64::from(point) - min64) / (f64::from(max) - min64)).clamp(0.0, 1.0)
-            * f64::from(count);
-        (p.round() as u32).min(count)
+    fn boundary_after_drag(
+        boundary: u32, start: f32, to: f32, min: f32, max: f32, count: u32,
+    ) -> u32 {
+        // The hit target is wider than the painted handle, and the guide can
+        // be expanded for tiny selections. Move the original source edge by
+        // the contact's delta instead of snapping it to the contact point.
+        let delta = (f64::from(to) - f64::from(start))
+            / (f64::from(max) - f64::from(min)) * f64::from(count);
+        (f64::from(boundary) + delta).round().clamp(0.0, f64::from(count)) as u32
     }
 
     fn from_drag_in(self, canvas: Rect, hit: Rect, start: Pos2, end: Pos2) -> Option<CropRect> {
@@ -197,7 +201,9 @@ impl Selection {
         self.from_drag_in(canvas, canvas, start, end)
     }
 
-    fn from_handle_drag(self, canvas: Rect, before: CropRect, handle: Handle, to: Pos2) -> Option<CropRect> {
+    fn from_handle_drag(
+        self, canvas: Rect, before: CropRect, handle: Handle, start: Pos2, to: Pos2,
+    ) -> Option<CropRect> {
         if !canvas.is_finite() || !canvas.is_positive() || !to.x.is_finite() || !to.y.is_finite() {
             return None;
         }
@@ -205,19 +211,23 @@ impl Selection {
         let (mut l, mut t, mut r, mut b) = (x, y, x + width, y + height);
         match handle {
             Handle::TopLeft | Handle::Left | Handle::BottomLeft => {
-                l = Self::boundary_pixel(to.x, canvas.left(), canvas.right(), self.size.0).min(r - 1);
+                l = Self::boundary_after_drag(x, start.x, to.x, canvas.left(), canvas.right(), self.size.0)
+                    .min(r - 1);
             }
             Handle::TopRight | Handle::Right | Handle::BottomRight => {
-                r = Self::boundary_pixel(to.x, canvas.left(), canvas.right(), self.size.0).clamp(l + 1, self.size.0);
+                r = Self::boundary_after_drag(x + width, start.x, to.x, canvas.left(), canvas.right(), self.size.0)
+                    .clamp(l + 1, self.size.0);
             }
             Handle::Top | Handle::Bottom => {}
         }
         match handle {
             Handle::TopLeft | Handle::Top | Handle::TopRight => {
-                t = Self::boundary_pixel(to.y, canvas.top(), canvas.bottom(), self.size.1).min(b - 1);
+                t = Self::boundary_after_drag(y, start.y, to.y, canvas.top(), canvas.bottom(), self.size.1)
+                    .min(b - 1);
             }
             Handle::BottomLeft | Handle::Bottom | Handle::BottomRight => {
-                b = Self::boundary_pixel(to.y, canvas.top(), canvas.bottom(), self.size.1).clamp(t + 1, self.size.1);
+                b = Self::boundary_after_drag(y + height, start.y, to.y, canvas.top(), canvas.bottom(), self.size.1)
+                    .clamp(t + 1, self.size.1);
             }
             Handle::Left | Handle::Right => {}
         }
@@ -434,7 +444,7 @@ impl EditPointer {
                 self.drag = Some(drag);
             }
             let next = match drag.handle {
-                Some(handle) => selection.from_handle_drag(surface.canvas, drag.before, handle, at),
+                Some(handle) => selection.from_handle_drag(surface.canvas, drag.before, handle, drag.start, at),
                 None => selection.from_drag_in(surface.canvas, surface.canvas_hit(), drag.start, at),
             };
             if let Some(rect) = next {
@@ -811,6 +821,70 @@ mod geometry_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn m42h_crop_offset_handle_drag_preserves_source_anchor_across_resize_and_reopen() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let canvas = Rect::from_min_size(pos2(100.0, 80.0), vec2(300.0, 200.0));
+        let surface = EditSurface::new(canvas, 1.0).unwrap();
+        let before = Selection::restore((1200, 800), CropRect {
+            x: 250, y: 200, width: 600, height: 400,
+        }).unwrap();
+        let left = Handle::Left.anchor(before.frame_rect(surface));
+        let down = left + vec2(12.0, 0.0);
+        let moved = down - vec2(8.0, 0.0);
+        assert_eq!(Handle::hit_test(before.frame_rect(surface), canvas, down), Some(Handle::Left));
+
+        let mut feed = |edit: &mut EditPointer, selection: &mut Selection, surface: EditSurface,
+                        events: Vec<egui::Event>| {
+            let mut owned = false;
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                owned = ui.input(|i| {
+                    edit.frame(selection, Some(surface), &i.events, i.pointer.primary_down())
+                });
+            });
+            textures.finish(&mut out);
+            owned
+        };
+        let mut edit = EditPointer::default();
+        let mut selection = before;
+        assert!(feed(&mut edit, &mut selection, surface, vec![pointer(true, down)]));
+        assert_eq!(selection, before);
+        assert!(feed(&mut edit, &mut selection, surface, vec![egui::Event::PointerMoved(moved)]));
+        // The contact still lies INSIDE the former left edge. Absolute mapping
+        // would shrink the crop, even though the user pulled the handle out.
+        assert!(moved.x > left.x);
+        assert_eq!(selection.rect, CropRect { x: 218, y: 200, width: 632, height: 400 });
+        let far = canvas.right_bottom();
+        assert!(feed(&mut edit, &mut selection, surface, vec![egui::Event::PointerMoved(far)]));
+        assert_eq!(selection.rect, CropRect { x: 849, y: 200, width: 1, height: 400 });
+        assert!(feed(&mut edit, &mut selection, surface, vec![egui::Event::PointerMoved(down)]));
+        assert_eq!(selection, before); // reversal after clamp keeps the original anchor
+        assert!(feed(&mut edit, &mut selection, surface, vec![egui::Event::PointerMoved(moved)]));
+
+        let resized_canvas = canvas.translate(vec2(30.0, 12.0));
+        let resized = EditSurface::new(resized_canvas, 1.42).unwrap();
+        assert!(feed(&mut edit, &mut selection, resized, vec![pointer(false, moved)]));
+        assert_eq!(selection, before);
+        assert!(!edit.blocked());
+
+        // Closing/reloading constructs a new Selection and EditPointer just
+        // like Stage::Reading -> Edit. A same-aspect replacement reuses the
+        // canvas geometry but not the old source size or pointer ownership.
+        assert!(feed(&mut edit, &mut selection, surface, vec![pointer(true, down),
+            egui::Event::PointerMoved(moved)]));
+        let mut replacement = Selection::whole((2400, 1600)).unwrap();
+        let mut new_edit = EditPointer::default();
+        assert!(!feed(&mut new_edit, &mut replacement, surface, vec![pointer(false, moved)]));
+        assert_eq!(replacement, Selection::whole((2400, 1600)).unwrap());
+        let new_down = Handle::Left.anchor(replacement.frame_rect(surface)) + vec2(12.0, 0.0);
+        let new_up = new_down + vec2(8.0, 0.0);
+        assert!(feed(&mut new_edit, &mut replacement, surface, vec![
+            pointer(true, new_down), egui::Event::PointerMoved(new_up), pointer(false, new_up),
+        ]));
+        assert_eq!(replacement.rect, CropRect { x: 64, y: 0, width: 2336, height: 1600 });
     }
 
     #[test]
