@@ -38353,6 +38353,17 @@ fn w52_native_friend_motion_cache_urls_and_visibility_fail_closed() {
     assert!(cached_friend_motion_uri("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/avatar.gif?secret=x").is_none());
 }
 
+/// A confirmed relationship is not the same as live presence. An offline
+/// signed-in owner's roster can still identify the friend, but a stale alias
+/// for another person, a former friend or a signed-out session is never a title.
+fn chat_friend_title(state: &client::State, peer: model::SteamId, person: &model::Persona,
+    nickname_parens: bool) -> String {
+    if person.steam_id != peer { return peer.to_string(); }
+    let accepted = peer != 0 && crate::offline_ui::session_owner(state).is_some_and(|owner| owner != peer)
+        && state.friends.get(&peer) == Some(&model::Relationship::Friend);
+    super::steam_skin_views::friend_display_name(person, accepted, nickname_parens)
+}
+
 fn live_friend_owner(state: &client::State, recipient: model::SteamId) -> Option<model::SteamId> {
     let owner = crate::offline_ui::session_owner(state)?;
     (state.online() && recipient != 0 && recipient != owner
@@ -39557,7 +39568,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 FriendGroup::Offline => super::steam_skin_views::FriendStatus::Offline,
             };
             (
-                friend.display_name(),
+                chat_friend_title(&f.app.state, id, &friend, f.app.prefs.friends_nickname_parens),
                 status,
                 art::avatar_full(friend.avatar_hash.as_deref()),
                 if live {
