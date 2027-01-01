@@ -2226,6 +2226,18 @@ impl OverlayReturn {
             visits.consume_with(self.visit, || (clock() < self.deadline).then(send).flatten()).flatten()
         }).flatten()
     }
+
+    fn publish_for<R>(
+        self, common: &FocusTokenGate, visits: &FocusTokenGate, proof: Option<&NativeFocusProof>,
+        identify: impl FnOnce(u32) -> Option<Process>, clock: impl FnOnce() -> Instant,
+        send: impl FnOnce() -> Option<R>,
+    ) -> Option<R> {
+        // Ownership can change while waiting for socket writability. Recheck
+        // the original process birth, then enforce both fences and deadline
+        // at the nonblocking send. No lock is held during the ownership read.
+        if proof.is_some_and(|proof| !proof.still_owned(identify)) { return None; }
+        self.publish(common, visits, clock, send)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2286,7 +2298,7 @@ fn run_overlay_return(rt: &tokio::runtime::Runtime, job: OverlayReturn, path: st
     if cred.uid() != unsafe { libc::geteuid() } { return None; }
     if peer.is_some_and(|pid| cred.pid() != Some(pid)) { return None; }
     let launcher = std::process::id();
-    let request = |kind: u32, payload: &[u8]| -> Option<Value> {
+    let request = |kind: u32, payload: &[u8], native: Option<&NativeFocusProof>| -> Option<Value> {
         if !live() { return None; }
         let mut frame = Vec::with_capacity(14 + payload.len());
         frame.extend_from_slice(b"i3-ipc");
@@ -2296,7 +2308,8 @@ fn run_overlay_return(rt: &tokio::runtime::Runtime, job: OverlayReturn, path: st
         rt.block_on(async { timeout_at(limit, async {
             if kind == FOCUS_RUN_COMMAND {
                 socket.writable().await.ok()?;
-                job.publish(&FOCUS_RETURN_GATE, &OVERLAY_VISIT_GATE, Instant::now,
+                job.publish_for(&FOCUS_RETURN_GATE, &OVERLAY_VISIT_GATE, native,
+                    |pid| process(pid, launcher), Instant::now,
                     || (socket.try_write(&frame).ok()? == frame.len()).then_some(()))?;
             } else {
                 socket.write_all(&frame).await.ok()?;
@@ -2313,7 +2326,7 @@ fn run_overlay_return(rt: &tokio::runtime::Runtime, job: OverlayReturn, path: st
             (Instant::now() < job.deadline).then_some(reply)
         }).await.ok().flatten() })
     };
-    restore_game_focus_with_token(&FOCUS_RETURN_GATE, job.token, launcher, Some(job.app), true,
+    restore_game_focus_with_token_checked(&FOCUS_RETURN_GATE, job.token, launcher, Some(job.app), true,
         |pid| process(pid, launcher), request).then_some(())
 }
 
@@ -2355,20 +2368,45 @@ fn has_focused_foreign_or_secondary(
     false
 }
 
+#[derive(Clone, Debug)]
+struct NativeFocusProof {
+    view: View,
+    process: Process,
+}
+
+impl NativeFocusProof {
+    fn still_owned(&self, identify: impl FnOnce(u32) -> Option<Process>) -> bool {
+        identify(self.view.pid).as_ref() == Some(&self.process)
+    }
+}
+
 fn restore_game_focus_with_token(
     gate: &FocusTokenGate,
     token: FocusToken,
     launcher_pid: u32,
     app_id: Option<u32>,
     check_seat: bool,
-    mut identify: impl FnMut(u32) -> Option<Process>,
+    identify: impl FnMut(u32) -> Option<Process>,
     mut request: impl FnMut(u32, &[u8]) -> Option<Value>,
+) -> bool {
+    restore_game_focus_with_token_checked(gate, token, launcher_pid, app_id, check_seat,
+        identify, |kind, payload, _| request(kind, payload))
+}
+
+fn restore_game_focus_with_token_checked(
+    gate: &FocusTokenGate,
+    token: FocusToken,
+    launcher_pid: u32,
+    app_id: Option<u32>,
+    check_seat: bool,
+    mut identify: impl FnMut(u32) -> Option<Process>,
+    mut request: impl FnMut(u32, &[u8], Option<&NativeFocusProof>) -> Option<Value>,
 ) -> bool {
     if !gate.is_current(token) {
         return false;
     }
     let initial_seat = if check_seat {
-        let Some(seats) = request(FOCUS_GET_SEATS, &[]) else { return false };
+        let Some(seats) = request(FOCUS_GET_SEATS, &[], None) else { return false };
         let Some((name, focus)) = single_seat_focus(&seats) else { return false };
         Some((name.to_owned(), focus))
     } else {
@@ -2377,7 +2415,7 @@ fn restore_game_focus_with_token(
     if !gate.is_current(token) {
         return false;
     }
-    let Some(tree) = request(FOCUS_GET_TREE, &[]) else {
+    let Some(tree) = request(FOCUS_GET_TREE, &[], None) else {
         return false;
     };
     if !gate.is_current(token) {
@@ -2407,7 +2445,7 @@ fn restore_game_focus_with_token(
         if !gate.is_current(token) {
             return false;
         }
-        let Some(next) = request(FOCUS_GET_TREE, &[]) else { return false; };
+        let Some(next) = request(FOCUS_GET_TREE, &[], None) else { return false; };
         if !gate.is_current(token) {
             return false;
         }
@@ -2419,19 +2457,22 @@ fn restore_game_focus_with_token(
         }
         if focused_native_view(&next).is_some_and(|(active, scene)| active == view && scene.workspace == Some(anchor.1)) {
             if check_seat {
-                let Some(seats) = request(FOCUS_GET_SEATS, &[]) else { return false };
+                let Some(seats) = request(FOCUS_GET_SEATS, &[], None) else { return false };
                 let Some((name, focus)) = single_seat_focus(&seats) else { return false };
                 if initial_seat.as_ref().is_some_and(|(orig, _)| orig.as_str() != name) || focus != view.id {
                     return false;
                 }
             }
+            // A successful no-command handoff must also describe the same
+            // process after the seat round trip, not a recycled PID.
+            if check_seat && identify(view.pid).as_ref() != Some(&process) { return false; }
             return gate.consume(token);
         }
         if count != 1 || native_return_from_home(&next, view, launcher_pid) != Some(anchor) {
             return false;
         }
         if check_seat {
-            let Some(seats) = request(FOCUS_GET_SEATS, &[]) else { return false };
+            let Some(seats) = request(FOCUS_GET_SEATS, &[], None) else { return false };
             let Some((name, focus)) = single_seat_focus(&seats) else { return false };
             if initial_seat.as_ref().is_some_and(|(orig, _)| orig.as_str() != name) || focus != anchor.0.id {
                 return false;
@@ -2450,11 +2491,18 @@ fn restore_game_focus_with_token(
             }
         }
     }
+    let native_proof = native.then(|| NativeFocusProof { view, process });
+    // The final seat query can outlive a process generation even when its
+    // focus ID still refers to Home. Do not authorize a command from that
+    // stale tree. The asynchronous caller also rechecks at publication.
+    if check_seat && native_proof.as_ref().is_some_and(|proof| !proof.still_owned(&mut identify)) {
+        return false;
+    }
     if !gate.consume(token) {
         return false;
     }
     let command = format!("[con_id={} pid={}] focus", view.id, view.pid);
-    request(FOCUS_RUN_COMMAND, command.as_bytes()).is_some_and(|reply| {
+    request(FOCUS_RUN_COMMAND, command.as_bytes(), native_proof.as_ref()).is_some_and(|reply| {
         if native {
             reply.as_array().is_some_and(|rows| rows.len() == 1 && rows[0]["success"] == true)
         } else {
@@ -2949,6 +2997,121 @@ mod robustness_tests {
                 assert_eq!(sent,["[con_id=201 pid=8123] focus"]);
                 assert!(job.publish(&common,&visits,||clock.get(),||Some(())).is_none());
             } else { assert!(sent.is_empty(), "{scenario}"); }
+        }
+    }
+
+
+    #[test]
+    fn w53_m43j_native_return_rechecks_birth_after_seat_and_before_publish() {
+        use std::cell::Cell;
+        let start = Instant::now();
+        let home = json!({"id":11,"pid":APP,"type":"con","shell":"xdg_shell","focused":true,
+            "visible":true,"app_id":"SteamInRust"});
+        let main = json!({"id":201,"pid":8123,"type":"con","shell":"xdg_shell","app_id":"steam_app_42",
+            "fullscreen_mode":0,"focused":false,"visible":true,
+            "rect":{"width":1920,"height":1080}});
+        for scenario in ["stable", "first-popup", "replacement", "second-birth",
+            "final-seat-birth", "final-seat-gone", "writable-birth", "writable-menu"] {
+            let common = FocusTokenGate::new();
+            let visits = FocusTokenGate::new();
+            let mut queued = None;
+            submit_overlay_return(&common, &visits, 42, start, |job| queued = Some(job));
+            let job = queued.unwrap();
+            let birth = Cell::new(Some(1));
+            let identify = |pid| (pid == 8123).then(|| birth.get()).flatten()
+                .map(|started| Process::test_game("app.slice/app-aurora-game42-57.scope", started));
+            let mut gets = 0;
+            let mut seats = 0;
+            let mut attempts = 0;
+            let mut sent = Vec::new();
+            let ok = restore_game_focus_with_token_checked(&common, job.token, APP, Some(job.app), true,
+                identify, |kind, payload, proof| match kind {
+                FOCUS_GET_SEATS => {
+                    seats += 1;
+                    if seats == 2 && scenario == "final-seat-birth" { birth.set(Some(2)); }
+                    if seats == 2 && scenario == "final-seat-gone" { birth.set(None); }
+                    Some(json!([{"name":"seat0","focus":if seats == 1 && scenario == "first-popup" { 18 } else { 11 }}]))
+                }
+                FOCUS_GET_TREE => {
+                    gets += 1;
+                    let mut target = main.clone();
+                    let mut current = home.clone();
+                    let mut floating = Vec::new();
+                    if gets == 1 && scenario == "first-popup" {
+                        current["focused"] = false.into();
+                        floating.push(json!({"id":18,"pid":APP,"type":"floating_con","shell":"xdg_shell",
+                            "xdg_role":"xdg_popup","visible":true,"focused":true}));
+                    }
+                    if gets == 2 && scenario == "replacement" { target["id"] = 202.into(); }
+                    if gets == 2 && scenario == "second-birth" { birth.set(Some(2)); }
+                    Some(json!({"type":"root","nodes":[{"type":"workspace","id":10,"visible":true,
+                        "nodes":[current,target],"floating_nodes":floating}]}))
+                }
+                FOCUS_RUN_COMMAND => {
+                    attempts += 1;
+                    // Same boundary as run_overlay_return after socket.writable().
+                    if scenario == "writable-birth" { birth.set(Some(2)); }
+                    if scenario == "writable-menu" { visits.revoke(); }
+                    let proof = proof.expect("native command must carry the sampled original birth");
+                    job.publish_for(&common, &visits, Some(proof), identify, || start, || {
+                        sent.push(String::from_utf8(payload.to_vec()).unwrap());
+                        Some(json!([{"success":true}]))
+                    })
+                }
+                _ => panic!("unexpected Sway request"),
+            });
+            assert_eq!(ok, scenario == "stable", "{scenario}");
+            let expected_attempts = usize::from(matches!(scenario, "stable" | "writable-birth" | "writable-menu"));
+            assert_eq!(attempts, expected_attempts, "{scenario}");
+            if ok {
+                assert_eq!((gets, seats), (2, 2));
+                assert_eq!(sent, ["[con_id=201 pid=8123] focus"]);
+                assert!(job.publish(&common, &visits, || start, || Some(())).is_none());
+            } else {
+                assert!(sent.is_empty(), "{scenario}: no physical focus command");
+            }
+        }
+    }
+
+
+    #[test]
+    fn w53_m43j_final_seat_recycled_pid_never_sends_focus() {
+        use std::cell::Cell;
+        let tree = json!({"type":"root","nodes":[{"type":"workspace","id":10,"visible":true,"nodes":[
+            {"id":11,"pid":APP,"type":"con","shell":"xdg_shell","focused":true,
+                "visible":true,"app_id":"SteamInRust"},
+            {"id":201,"pid":8123,"type":"con","shell":"xdg_shell","app_id":"steam_app_42",
+                "focused":false,"fullscreen_mode":0,"visible":true,"rect":{"width":1920,"height":1080}}
+        ]}]});
+        for replacement_birth in [None, Some(1), Some(2)] {
+            let gate = FocusTokenGate::new();
+            let token = gate.issue();
+            let birth = Cell::new(Some(1));
+            let mut seats = 0;
+            let mut commands = Vec::new();
+            let ok = restore_game_focus_with_token(&gate, token, APP, Some(42), true,
+                |pid| (pid == 8123).then(|| birth.get()).flatten()
+                    .map(|stamp| Process::test_game("app.slice/app-aurora-game42-57.scope", stamp)),
+                |kind, payload| match kind {
+                    FOCUS_GET_SEATS => {
+                        seats += 1;
+                        if seats == 2 { birth.set(replacement_birth); }
+                        Some(json!([{"name":"seat0","focus":11}]))
+                    }
+                    FOCUS_GET_TREE => Some(tree.clone()),
+                    FOCUS_RUN_COMMAND => {
+                        commands.push(String::from_utf8(payload.to_vec()).unwrap());
+                        Some(json!([{"success":true}]))
+                    }
+                    _ => panic!("unexpected request"),
+                });
+            assert_eq!(seats, 2);
+            assert_eq!(ok, replacement_birth == Some(1), "{replacement_birth:?}");
+            if replacement_birth == Some(1) {
+                assert_eq!(commands, ["[con_id=201 pid=8123] focus"]);
+            } else {
+                assert!(commands.is_empty(), "{replacement_birth:?}");
+            }
         }
     }
 
