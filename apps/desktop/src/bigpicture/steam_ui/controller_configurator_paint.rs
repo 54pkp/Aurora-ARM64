@@ -689,10 +689,16 @@ fn paint_controller_footer_bar_with_style(
     let top_line = Rect::from_min_size(bar.min, vec2(bar.width(), (0.71 * s).max(0.7)));
     p.rect_filled(top_line, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(255, 255, 255, 13));
 
-    let g_size = 25.0 * s;
-    let cy = bar.top() + 20.5 * s;
-    let label_job = |text: &str| {
+    // Match the reference positions when all prompts fit. In a narrow/high-scale
+    // viewport, measure both sides together before either claims its text lane.
+    let label_job = |text: &str, max_width: f32| {
         let mut job = LayoutJob::default();
+        if max_width.is_finite() {
+            job.wrap.max_width = max_width;
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+        }
         job.append(
             &text.to_uppercase(),
             0.0,
@@ -705,35 +711,85 @@ fn paint_controller_footer_bar_with_style(
         );
         p.layout_job(job)
     };
+    let menu = (!menu_label.is_empty()).then(|| label_job(menu_label, f32::INFINITY));
+    let prompts: Vec<_> = right_prompts
+        .iter()
+        .copied()
+        .filter(|&(_, label)| !label.is_empty())
+        .map(|(glyph, label)| (glyph, label, label_job(label, f32::INFINITY)))
+        .collect();
+    let count = usize::from(menu.is_some()) + prompts.len();
+    if count == 0 || !bar.is_positive() {
+        return;
+    }
+    let glyph_width = |glyph| if glyph == glyphs::SteamGlyph::View { 28.0 } else { 25.0 };
+    let gaps = count.saturating_sub(1) as f32 * 16.0;
+    let fixed = (menu.as_ref().map_or(0.0, |_| 33.0)
+        + prompts.iter().map(|(glyph, _, _)| glyph_width(*glyph) + 8.0).sum::<f32>()
+        + gaps) * s;
+    let mut widths: Vec<_> = menu.iter()
+        .map(|gal| gal.size().x)
+        .chain(prompts.iter().map(|(_, _, gal)| gal.size().x))
+        .collect();
+    let natural = widths.iter().sum::<f32>();
+    let inset = (31.0 * s).min(((bar.width() - fixed - natural) * 0.5).max(8.0 * s))
+        .min(bar.width() * 0.25);
+    let mut room = bar.width() - 2.0 * inset;
+    // Only shrink fixed cues on extreme widths that cannot hold their slots.
+    let compact = ((room - count as f32 * 8.0 * s).max(0.0) / fixed).min(1.0);
+    room = (room - fixed * compact).max(0.0);
+    widths.sort_by(f32::total_cmp);
+    let mut cap = f32::INFINITY;
+    for (i, width) in widths.into_iter().enumerate() {
+        let share = room / (count - i) as f32;
+        if width > share {
+            cap = share;
+            break;
+        }
+        room -= width;
+    }
 
-    if !menu_label.is_empty() {
+    let gs = s * compact;
+    let cy = bar.top() + 20.5 * s;
+    let bounded = p.with_clip_rect(p.clip_rect().intersect(bar));
+    let paint_label = |label: &str, gal: std::sync::Arc<egui::Galley>, x: f32, right: bool| {
+        let width = gal.size().x.min(cap);
+        if width <= 0.0 {
+            return width;
+        }
+        let gal = if gal.size().x > cap { label_job(label, width) } else { gal };
+        let left = if right { x - width } else { x };
+        let lane = Rect::from_min_max(pos2(left, bar.top()), pos2(left + width, bar.bottom()));
+        let lp = bounded.with_clip_rect(bounded.clip_rect().intersect(lane));
+        let align = if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+        let pos = align.anchor_size(pos2(x, cy), gal.size()).min;
+        lp.galley(pos, gal, SpPalette::HIGH_EMPHASIS);
+        width
+    };
+
+    if let Some(gal) = menu {
         let guide = match family {
             paint::GlyphFamily::Keyboard => glyphs::SteamGlyph::KeyCap("Tab"),
             paint::GlyphFamily::PlayStation | paint::GlyphFamily::Nintendo => glyphs::SteamGlyph::Steam,
             paint::GlyphFamily::SteamDeck | paint::GlyphFamily::Xbox => glyphs::SteamGlyph::XboxGuide,
         };
-        let g_rect = Rect::from_center_size(pos2(view.left() + 31.0 * s + g_size * 0.5, cy), vec2(g_size, g_size));
-        paint_controller_glyph(p, g_rect, guide, family, true, s);
-        let gal = label_job(menu_label);
-        let pos = Align2::LEFT_CENTER.anchor_size(pos2(g_rect.right() + 8.0 * s, cy), gal.size()).min;
-        p.galley(pos, gal, SpPalette::HIGH_EMPHASIS);
+        let g_rect = Rect::from_min_size(
+            pos2(bar.left() + inset, cy - 12.5 * gs), vec2(25.0 * gs, 25.0 * gs));
+        if gs > 0.0 {
+            paint_controller_glyph(&bounded, g_rect, guide, family, true, gs);
+        }
+        paint_label(menu_label, gal, g_rect.right() + 8.0 * gs, false);
     }
 
-    let mut rx = view.right() - 31.0 * s;
-    for &(glyph, label) in right_prompts.iter().rev() {
-        if label.is_empty() {
-            continue;
+    let mut rx = bar.right() - inset;
+    for (glyph, label, gal) in prompts.into_iter().rev() {
+        rx -= paint_label(label, gal, rx, true) + 8.0 * gs + glyph_width(glyph) * gs;
+        let gh = if glyph == glyphs::SteamGlyph::View { 18.0 * gs } else { 25.0 * gs };
+        let g_rect = Rect::from_min_size(pos2(rx, cy - gh * 0.5), vec2(glyph_width(glyph) * gs, gh));
+        if gs > 0.0 {
+            paint_controller_glyph(&bounded, g_rect, glyph, family, family == paint::GlyphFamily::Xbox, gs);
         }
-        let gal = label_job(label);
-        let tw = gal.size().x;
-        let pos = Align2::RIGHT_CENTER.anchor_size(pos2(rx, cy), gal.size()).min;
-        p.galley(pos, gal, SpPalette::HIGH_EMPHASIS);
-        let gw = if glyph == glyphs::SteamGlyph::View { 28.0 * s } else { g_size };
-        let gh = if glyph == glyphs::SteamGlyph::View { 18.0 * s } else { g_size };
-        rx -= tw + 8.0 * s + gw;
-        let g_rect = Rect::from_min_size(pos2(rx, cy - gh * 0.5), vec2(gw, gh));
-        paint_controller_glyph(p, g_rect, glyph, family, family == paint::GlyphFamily::Xbox, s);
-        rx -= 16.0 * s;
+        rx -= 16.0 * gs;
     }
 }
 
@@ -3748,6 +3804,57 @@ mod tests {
             Shape::Rect(r) => r.fill == SpPalette::PLAY_GREEN,
             _ => false,
         }));
+    }
+
+
+    #[test]
+    fn m43q_compact_editor_footer_draws_localized_prompts_in_disjoint_lanes() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let mut fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.font_data.insert("footer-inter-bold".into(), egui::FontData::from_static(
+            include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Bold.ttf"),
+        ).into());
+        fallback.insert(0, "footer-inter-bold".into());
+        fonts.families.insert(w::font_bold(12.0).family, fallback);
+        ctx.set_fonts(fonts);
+        let mut textures = FrameTextures::default();
+        for (labels, family) in [
+            (["手柄配置与操作集菜单", "选择当前控制器操作集", "返回"], paint::GlyphFamily::SteamDeck),
+            (["Меню конфигурации контроллера", "Выбрать активный набор действий", "Назад"], paint::GlyphFamily::Xbox),
+            (["Menu", "Select", "Back"], paint::GlyphFamily::Keyboard),
+        ] {
+            for scale in [1.0, 1.25, 1.5] {
+                for width in [330.0, 430.0, 1000.0, 1353.5] {
+                    let v = Rect::from_min_size(pos2(150.0, 40.0), vec2(width, 180.0));
+                    let bar = Rect::from_min_max(pos2(v.left(), v.bottom() - FOOTER_HEIGHT_CSS * scale), v.max);
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        paint_editor_footer_bar(ui.painter(), v, scale, family, labels[0], &[
+                            (glyphs::SteamGlyph::FaceConfirm, labels[1]),
+                            (glyphs::SteamGlyph::FaceBack, labels[2]),
+                        ]);
+                    });
+                    textures.finish(&mut out);
+                    let lanes = labels.map(|label| {
+                        let text = label.to_uppercase();
+                        let [shape] = out.shapes.iter().filter(|shape| matches!(&shape.shape,
+                            Shape::Text(t) if t.galley.text() == text)).collect::<Vec<_>>()[..]
+                            else { panic!("expected exactly one painted footer label {text:?}"); };
+                        let Shape::Text(t) = &shape.shape else { unreachable!() };
+                        let visible = t.galley.rect.translate(t.pos.to_vec2()).intersect(shape.clip_rect);
+                        assert!(visible.is_positive() && bar.expand(0.01).contains_rect(visible),
+                            "label outside footer, {text:?} at {width} / {scale}: {visible:?}");
+                        assert!(t.galley.rows[0].glyphs.len() >= 2, "lost readable label {text:?}");
+                        if width == 1353.5 {
+                            assert!(!t.galley.elided, "reference-width footer at {scale} should not shorten {text:?}");
+                        }
+                        visible
+                    });
+                    assert!(lanes[0].right() < lanes[1].left() && lanes[1].right() < lanes[2].left(),
+                        "footer labels overlap at {width} / {scale}: {lanes:?}");
+                }
+            }
+        }
     }
 
     #[test]
