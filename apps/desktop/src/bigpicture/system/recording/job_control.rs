@@ -162,6 +162,102 @@ mod tests {
         assert!(job.worker_exited());
     }
 
+    // Publication, OS thread exit, and receipt delivery are distinct signals.
+    // Exercise the actual replay admission/finalization boundary with no storage I/O.
+    #[test]
+    fn m42m_published_replay_settles_once_and_reentry_survives_late_terminals() {
+        use super::super::{
+            record_scoped_save_receipt, AsyncSaveStatus, PublicationPermit, RecordingScope,
+            ReplayLedger, ReplayReadTicket, REPLAY_SEGMENT_REQUESTED,
+        };
+        use std::{path::PathBuf, sync::{mpsc, Arc, Mutex}, time::{Duration, Instant}};
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Order { ReceiptThenExit, ExitObservedThenReceipt, ExitReapedWithoutReceipt }
+
+        for order in [Order::ReceiptThenExit, Order::ExitObservedThenReceipt, Order::ExitReapedWithoutReceipt] {
+            let scope = RecordingScope { account: 1, app_id: 2, session: 3, output: "fixture".into() };
+            let path = PathBuf::from("synthetic-replay.mp4");
+            let status = Mutex::new(AsyncSaveStatus::default());
+            let ledger = || Arc::new(ReplayLedger::new(PathBuf::from("synthetic-ring"), "fixture".into()));
+            let ticket = |source: &Arc<ReplayLedger>| Arc::new(ReplayReadTicket {
+                source: Arc::downgrade(source), begin: 10_000, end: 40_000,
+                pending_audio_generation: None, deadline: OnceLock::new(), seal: Mutex::new(None),
+            });
+            let admit = |id, source: &Arc<ReplayLedger>| {
+                let permit = PublicationPermit::new().for_managed_save();
+                let read = ticket(source);
+                let mut s = status.lock().unwrap();
+                assert_eq!(s.check_replay_admission(&scope, &read, &permit), Ok(()));
+                s.in_flight += 1;
+                s.scoped_pending.insert(id, scope.clone());
+                s.replay_reads.insert(id, read);
+                s.save_permits.insert(id, permit.clone());
+                permit
+            };
+            let source = ledger();
+            let old = admit(41, &source);
+            let job = old.4.as_ref().unwrap();
+            let (release, wait) = mpsc::channel::<()>();
+            job.attach_worker(std::thread::spawn(move || { let _ = wait.recv(); }));
+            assert_eq!(old.publish(|| Ok(())), Ok(())); // in-memory claim, not a file operation
+            assert_eq!(job.phase(), SaveJobPhase::Publishing);
+            assert!(!old.try_cancel_save_job());
+            source.stop_source();
+            status.lock().unwrap().revoke_replays_for_scope(&scope);
+            assert!(!old.try_cancel_save_job());
+            assert!(!job.phase().can_cancel());
+            assert_eq!(status.lock().unwrap().check_replay_admission(
+                &scope, &ticket(&source), &PublicationPermit::new()), Err(REPLAY_SEGMENT_REQUESTED));
+            drop(source);
+
+            let receipt = || record_scoped_save_receipt(&status, 41, Some(2), Some(path.clone()),
+                Some(scope.clone()), Ok(Some(path.clone())), Some(30_000), None);
+            if order == Order::ReceiptThenExit {
+                receipt();
+                assert!(!job.worker_exited());
+                assert!(status.lock().unwrap().unreported_worker_exits().is_empty());
+            }
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !job.worker_exited() {
+                assert!(Instant::now() < deadline, "fixture thread did not exit");
+                std::thread::yield_now();
+            }
+            let exited = status.lock().unwrap().unreported_worker_exits();
+            if order != Order::ReceiptThenExit { assert_eq!(exited, vec![(41, scope.clone())]); }
+            if order == Order::ExitObservedThenReceipt { receipt(); }
+            for (id, owner) in exited {
+                record_scoped_save_receipt(&status, id, Some(owner.app_id), None, Some(owner),
+                    Err("Recording save not confirmed"), None, None);
+            }
+            assert_eq!(job.phase(), SaveJobPhase::Finished);
+            let expected = if order == Order::ExitReapedWithoutReceipt {
+                Err("Recording save not confirmed")
+            } else { Ok(path.clone()) };
+            {
+                let s = status.lock().unwrap();
+                assert_eq!(s.completed[&41].result, expected);
+                assert!(s.delivery_ready(41));
+                assert!(!s.has_active_save());
+                assert!(!s.replay_reads.contains_key(&41));
+            }
+
+            let replacement = ledger();
+            let next = admit(42, &replacement); // same 30 seconds, fresh source and job
+            receipt(); // stale or duplicate; cannot consume the new job or change the old result
+            assert!(!old.try_cancel_save_job());
+            let s = status.lock().unwrap();
+            assert_eq!(s.pending_delivery.len(), 1);
+            assert_eq!(s.completed[&41].result, expected);
+            assert_eq!(s.in_flight, 1);
+            assert!(s.job_permit(&scope, 41).is_none());
+            assert!(s.job_permit(&scope, 42).is_some());
+            assert_eq!(s.check_replay_admission(&scope, &ticket(&replacement), &next),
+                Err(REPLAY_SEGMENT_REQUESTED));
+        }
+    }
+
     #[test]
     fn m28o_finish_phase_distinguishes_cancel_publish_and_unclaimed_open_phases() {
         for phase in [
