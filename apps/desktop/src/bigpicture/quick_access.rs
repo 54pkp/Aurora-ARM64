@@ -1664,9 +1664,31 @@ struct QamTabScope {
     scale: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QamNoticePaintStamp {
+    owner: SteamId,
+    login_epoch: u64,
+    refresh: u64,
+    hidden: bool,
+}
+
+fn qam_notice_paint_stamp(app: &crate::app::SteamApp) -> QamNoticePaintStamp {
+    let shared = app.shared_flags();
+    let requested = shared.lock().unwrap_or_else(|e| e.into_inner()).hide_chat_previews;
+    QamNoticePaintStamp {
+        owner: app.state.steam_id,
+        login_epoch: app.state.launch_epoch,
+        refresh: app.state.notification_refresh,
+        hidden: QamChatPrivacy::current(requested).hidden(),
+    }
+}
+
 struct QamTabPaint {
     clip: Rect,
     shapes: Vec<egui::epaint::ClippedShape>,
+    // Propagated through mixed outgoing+incoming captures: a rapid retarget
+    // must never shed the provenance of a still-visible old notification.
+    notice: Option<QamNoticePaintStamp>,
 }
 
 struct QamTabSlide {
@@ -1710,6 +1732,18 @@ struct QamTabMotion {
 }
 
 impl QamTabMotion {
+    fn retire_notice_paint(&mut self, current: QamNoticePaintStamp) {
+        let stale = |paint: &QamTabPaint| paint.notice.is_some_and(|stamp| stamp != current);
+        if self.painted.as_ref().is_some_and(stale) {
+            self.painted = None;
+        }
+        if let Some(slide) = &mut self.slide
+            && slide.outgoing.as_ref().is_some_and(stale)
+        {
+            slide.outgoing = None;
+        }
+    }
+
     fn observe(&mut self, scope: Option<QamTabScope>, tab: SteamRailTab, frame: u64, now: f64) {
         let step = std::mem::take(&mut self.step_direction);
         if scope.is_none() || !now.is_finite() {
@@ -8518,6 +8552,7 @@ fn w113_qam_mt26_replays_shapes_only_with_fixed_viewport() {
     let outgoing = QamTabPaint {
         clip,
         shapes: vec![egui::epaint::ClippedShape::new(clip, shape.clone())],
+        notice: None,
     };
     let mut list = egui::layers::PaintList::default();
     list.add(clip, shape.clone()); // shell geometry outside the replay range
@@ -8547,6 +8582,7 @@ fn w112_qam_replay_never_overlaps_current_decky_header_or_download_banner() {
             egui::epaint::ClippedShape::new(header, egui::Shape::rect_filled(header, 0.0, Color32::RED)),
             egui::epaint::ClippedShape::new(old, body_shape.clone()),
         ],
+        notice: None,
     };
     // A normal tab has a visible outer header; Decky uses a different body
     // top. A newly pinned download changes it again. Both directions retain
@@ -8738,6 +8774,7 @@ fn w113_qam_mt26_scope_retarget_and_no_wake_after_completion() {
         shapes: vec![egui::epaint::ClippedShape::new(
             clip, egui::Shape::rect_filled(clip, 0.0, Color32::WHITE),
         )],
+        notice: None,
     };
     let gate = || Some(scope(1, 4, 1.0));
     let mut motion = QamTabMotion::default();
@@ -10346,6 +10383,7 @@ fn show_with_geometry(
     });
     let motion_epoch = bp.page_focus_epoch;
     drawer.tab_motion.observe(motion_scope, active_steam_tab, ui.ctx().cumulative_frame_nr(), now);
+    drawer.tab_motion.retire_notice_paint(qam_notice_paint_stamp(f.app));
     // Start after any live banner: the rail, outer glass, banners and the
     // scroll masks keep their calibrated coordinates and aren't replayed.
     let tab_paint = drawer.tab_motion.scope.is_some().then(|| {
@@ -10356,18 +10394,21 @@ fn show_with_geometry(
         body_ui.ctx().graphics_mut(|graphics| {
             let list = graphics.entry(motion_layer);
             let start = list.next_idx();
+            let mut replayed_notice = None;
             if let Some(pose) = outgoing
                 && let Some(paint) = slide.and_then(|s| s.outgoing.as_ref())
             {
                 qam_replay_outgoing(list, paint, body_clip, pose);
+                replayed_notice = paint.notice;
             }
-            (start, list.next_idx(), incoming)
+            (start, list.next_idx(), incoming, replayed_notice)
         })
     });
     let mut help_nav = None;
     let mut group_nav = None;
     let mut group_foreground_open = false;
     let mut notification_discussion = None;
+    let mut actual_notice_paint = None;
     if voice_active || help_active || active_section != Section::Friends {
         drawer.voice_gesture.revoke();
     }
@@ -10796,7 +10837,7 @@ fn show_with_geometry(
             }
             Section::Notifications => notification_rows(
                 &mut rows, bp, f, steam_skin, &palette, &mut drawer.notification_preferences_open,
-                &mut notification_discussion,
+                &mut notification_discussion, &mut actual_notice_paint,
             ),
             Section::Media => {
                 let scope = (steam_skin && modal_clear && bp.active && !close
@@ -10995,7 +11036,36 @@ fn show_with_geometry(
     if !close && bp.active && bp.page_focus_epoch == motion_epoch && let Some(wait) = rail_icon_wake {
         ui.ctx().request_repaint_after(wait);
     }
-    if let Some((start, live_start, incoming)) = tab_paint {
+    if let Some((start, live_start, incoming, replayed_notice)) = tab_paint {
+        // A privacy change can be accepted *after* the earlier outgoing
+        // shapes were copied into this frame. Retire just that replay span
+        // before submission, as well as the underlying reusable snapshot.
+        let current_notice = qam_notice_paint_stamp(f.app);
+        let stale_replay = replayed_notice.is_some_and(|stamp| stamp != current_notice);
+        let stale_live_notice = actual_notice_paint.is_some_and(|stamp| stamp != current_notice);
+        drawer.tab_motion.retire_notice_paint(current_notice);
+        // A late external policy change after an otherwise valid projection
+        // cannot retag that body as current. Only the notification layer is
+        // retired, and the next frame paints from the current authority.
+        if stale_live_notice {
+            rows.focus.take_press();
+            rows.focus.retire_drawer_pointer_for_repaint();
+            body_ui.ctx().graphics_mut(|graphics| {
+                let list = graphics.entry(motion_layer);
+                for i in live_start.0..list.next_idx().0 {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |entry| entry.shape = egui::Shape::Noop);
+                }
+            });
+            body_ui.ctx().request_repaint();
+        }
+        if stale_replay {
+            body_ui.ctx().graphics_mut(|graphics| {
+                let list = graphics.entry(motion_layer);
+                for i in start.0..live_start.0 {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |entry| entry.shape = egui::Shape::Noop);
+                }
+            });
+        }
         if close || !bp.active || bp.page_focus_epoch != motion_epoch {
             // The active row may close or leave QAM while it is being drawn.
             // Do not submit our replay into that now-stale frame.
@@ -11025,7 +11095,9 @@ fn show_with_geometry(
                 let shapes: Vec<_> = list.all_entries().skip(start.0)
                     .filter(|item| item.clip_rect.is_positive() && qam_shape_can_replay(&item.shape))
                     .cloned().collect();
-                (!shapes.is_empty()).then_some(QamTabPaint { clip: body_clip, shapes })
+                let notice = actual_notice_paint.filter(|_| !stale_live_notice)
+                    .or(replayed_notice.filter(|_| !stale_replay));
+                (!shapes.is_empty()).then_some(QamTabPaint { clip: body_clip, shapes, notice })
             });
             if let Some(slide) = &drawer.tab_motion.slide {
                 let remaining = QAM_TAB_WINDOW - (now - slide.started);
@@ -20536,7 +20608,7 @@ enum QamNoticeEffect {
     OpenRow { id: u64, index: usize, mark_one: bool },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct QamChatPrivacy {
     requested: bool,
     // Keep the writable preference distinct from the saved/protected policy.
@@ -20757,6 +20829,21 @@ fn steam_notification_rows(
     f: &mut Frame<'_>,
     preferences_open: &mut bool,
     discussion: &mut Option<help_discussions::host::NotificationDiscussion>,
+    painted_notice: &mut Option<QamNoticePaintStamp>,
+) -> bool {
+    steam_notification_rows_with_policy(rows, bp, f, preferences_open, discussion, painted_notice, QamChatPrivacy::current)
+}
+
+// The privacy source remains the host policy in production; the argument
+// also permits an offline synthetic locked-policy fixture with no OS writes.
+fn steam_notification_rows_with_policy(
+    rows: &mut DrawerRows<'_>,
+    bp: &mut BigPicture,
+    f: &mut Frame<'_>,
+    preferences_open: &mut bool,
+    discussion: &mut Option<help_discussions::host::NotificationDiscussion>,
+    painted_notice: &mut Option<QamNoticePaintStamp>,
+    policy: impl Fn(bool) -> QamChatPrivacy,
 ) -> bool {
     use super::steam_ui::qam::activity::{self, NotificationRowItem, NotificationsModel};
     let shared = f.app.shared_flags();
@@ -20764,7 +20851,11 @@ fn steam_notification_rows(
     let actor = state.steam_id;
     let data = state.notifications.as_ref();
     let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
-    let privacy = QamChatPrivacy::current(flags.hide_chat_previews);
+    let privacy = policy(flags.hide_chat_previews);
+    *painted_notice = Some(QamNoticePaintStamp {
+        owner: actor, login_epoch: state.launch_epoch, refresh: state.notification_refresh,
+        hidden: privacy.hidden(),
+    });
     let incoming = chat_invites::qam_incoming(&*f.app, rows.ui.ctx(), bp.in_game());
     let window = activity::NoticeWindow::new(data);
     let invite_index = QamInviteNoticeIndex::new(state, window.rows().map(|(_, notice)| notice));
@@ -20782,7 +20873,7 @@ fn steam_notification_rows(
     let mut covered_invites = std::collections::HashSet::new();
     let live = state.notification_live();
     let can_open_invites = read_scope.current(state) && !f.app.demo && !f.app.exiting;
-    let model = NotificationsModel {
+    let mut model = NotificationsModel {
         owner_epoch: (actor != 0 && state.launch_epoch != 0).then_some((actor, state.launch_epoch)),
         refresh: state.notification_refresh,
         unread,
@@ -20828,30 +20919,86 @@ fn steam_notification_rows(
     };
     let theme = rows.theme;
     let scale = rows.s;
-    let (next_y, action) = activity::draw_notifications_in_window(
-        rows.ui, rows.focus, rows.clip, rows.span, rows.y, scale, rows.active, rows.place,
-        &model, &window, *preferences_open,
-        |ui, id, index, rect| {
-            if let Some(notice) = window.matching_picture(actor == state.steam_id, id, index)
-                .filter(|notice| !privacy.hides_preview(notice.kind)
-                    && invite_index.resolve(notice, &incoming) != QamInviteNotice::Uncertain)
-            {
-                let (icon, _) = crate::shell::notification_preview_text(state, notice, false);
-                #[cfg(test)]
-                activity::note_notice_frame_picture(id, index, rect, ui.clip_rect());
-                crate::shell::notification_picture_scaled(
-                    ui, theme, state, notice, icon, rect, scale, false,
-                );
-            }
-        },
-    );
+    let (ui, clip, span, start_y, place, active) =
+        (rows.ui, rows.clip, rows.span, rows.y, rows.place, rows.active);
+    let preferences = *preferences_open;
+    let draw = |focus: &mut Focus, model: &NotificationsModel, privacy: QamChatPrivacy| {
+        activity::draw_notifications_in_window(
+            ui, focus, clip, span, start_y, scale, active, place,
+            model, &window, preferences,
+            |ui, id, index, rect| {
+                if let Some(notice) = window.matching_picture(actor == state.steam_id, id, index)
+                    .filter(|notice| !privacy.hides_preview(notice.kind)
+                        && invite_index.resolve(notice, &incoming) != QamInviteNotice::Uncertain)
+                {
+                    let (icon, _) = crate::shell::notification_preview_text(state, notice, false);
+                    #[cfg(test)]
+                    activity::note_notice_frame_picture(id, index, rect, ui.clip_rect());
+                    crate::shell::notification_picture_scaled(
+                        ui, theme, state, notice, icon, rect, scale, false,
+                    );
+                }
+            },
+        )
+    };
+    let layer = ui.layer_id();
+    let paint_start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+    let (next_y, action) = draw(rows.focus, &model, privacy);
+    let paint_end = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
     rows.y = next_y;
+
+    // The activity painter suppresses *all* preview bodies on its enabling
+    // intent. Replace only this notification projection, using the real
+    // same-window layout with the newly effective privacy. This keeps the
+    // non-chat rows/art and controls visible in the accepted frame rather
+    // than blinking them off. The first pass already registered the real
+    // IDs and exactly the same row geometry (only content changes).
+    let mut replace_hidden_projection = |rows: &mut DrawerRows<'_>, model: &mut NotificationsModel, current: QamChatPrivacy| {
+        model.hide_chat_previews = true;
+        if let Some(stamp) = painted_notice.as_mut() { stamp.hidden = true; }
+        for item in &mut model.items {
+            if item.is_chat {
+                item.preview_text = t!("New chat messages").to_owned();
+            }
+        }
+        rows.focus.take_press();
+        rows.focus.retire_drawer_pointer_for_repaint();
+        // Update activity's real privacy roster in the very same pass; its
+        // previous held token is retired. A paused scratch focus provides
+        // the same logical highlight without registering duplicate hits
+        // or returning another activation to the host.
+        let mut scratch = Focus::default();
+        scratch.current = rows.focus.current;
+        scratch.pause_frame();
+        ui.ctx().graphics_mut(|g| {
+            let list = g.entry(layer);
+            for i in paint_start.0..paint_end.0 {
+                list.mutate_shape(egui::layers::ShapeIdx(i), |e| e.shape = egui::Shape::Noop);
+            }
+        });
+        let (end, _) = draw(&mut scratch, model, current);
+        rows.y = end;
+    };
     // A newly received snapshot or a changed login scope may paint immediately,
     // but may not inherit an earlier card/mark-all action.
     if model.owner_epoch != ((f.app.state.steam_id != 0 && f.app.state.launch_epoch != 0)
         .then_some((f.app.state.steam_id, f.app.state.launch_epoch)))
         || model.refresh != f.app.state.notification_refresh
     { return false; }
+    let current_requested = shared.lock().unwrap_or_else(|e| e.into_inner()).hide_chat_previews;
+    let current_privacy = policy(current_requested);
+    if current_privacy != privacy {
+        // A policy/flag change during paint is not an input grant from the
+        // original projection. Hide conservatively and retire the contact.
+        if current_privacy.hidden() && !privacy.hidden() {
+            replace_hidden_projection(rows, &mut model, current_privacy);
+        } else {
+            rows.focus.take_press();
+            rows.focus.retire_drawer_pointer_for_repaint();
+        }
+        ui.ctx().request_repaint();
+        return false;
+    }
     if action.is_none() && !*preferences_open {
         return paint_qam_incoming_rows(rows, bp, f, privacy, incoming, &covered_invites);
     }
@@ -20876,11 +21023,11 @@ fn steam_notification_rows(
         }
         QamNoticeEffect::ToggleDnd | QamNoticeEffect::ToggleChatToast | QamNoticeEffect::TogglePrivacy => {
             if effect == QamNoticeEffect::TogglePrivacy
-                && (!privacy.may_change() || !QamChatPrivacy::current(privacy.requested).may_change())
+                && (!privacy.may_change() || !policy(privacy.requested).may_change())
             {
                 return false;
             }
-            {
+            let requested_after = {
                 let mut current = shared.lock().unwrap_or_else(|e| e.into_inner());
                 match effect {
                     QamNoticeEffect::ToggleDnd => current.do_not_disturb = !flags.do_not_disturb,
@@ -20888,6 +21035,11 @@ fn steam_notification_rows(
                     QamNoticeEffect::TogglePrivacy => current.hide_chat_previews = !current.hide_chat_previews,
                     _ => unreachable!(),
                 }
+                current.hide_chat_previews
+            };
+            let after = policy(requested_after);
+            if after.hidden() && !privacy.hidden() {
+                replace_hidden_projection(rows, &mut model, after);
             }
             finish_qam_popup_change(rows.ui.ctx(), bp, f);
             false
@@ -20942,6 +21094,252 @@ fn steam_notification_rows(
     }
 }
 
+#[test]
+fn w53_native_qam_hide_preview_repaints_commit_and_retires_old_contact() {
+    use super::steam_ui::qam::activity;
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+    const NAME: &str = "w53_native_qam_hide_preview_repaints_commit_and_retires_old_contact";
+    if !qam_painter_test_child(NAME) { return; }
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        for scale in [1.0, 1.5] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut app = qam_painter_test_app(&ctx);
+                app.state.apply(&client::Event::Link(client::Link::Online));
+                let owner = 7;
+                let epoch = 2;
+                app.state.apply(&client::Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+                app.state.apply(&client::Event::LaunchEpoch { owner, epoch });
+                let flags = app.shared_flags();
+                flags.lock().unwrap_or_else(|e| e.into_inner()).hide_chat_previews = false;
+                let sender = 76561197960265730;
+                let chat = model::Notification {
+                    id: 401, time: 1_767_225_600, kind: 13, read: true,
+                    from: Some(sender), text: Some("PrivateBodySentinel".into()),
+                    ..Default::default()
+                };
+                let ordinary = model::Notification {
+                    id: 402, time: 1_767_225_599, kind: 7, read: true,
+                    text: Some("OrdinarySentinel".into()), ..Default::default()
+                };
+                let batch = model::Notifications {
+                    items: vec![chat.clone(), ordinary], ..Default::default()
+                };
+                let ticket = std::sync::Arc::new(());
+                let publish = |state: &mut client::State, owner, epoch, refresh| {
+                    state.personas.insert(sender, model::Persona {
+                        steam_id: sender, name: "PrivateFixtureName".into(), ..Default::default()
+                    });
+                    state.apply(&client::Event::NotificationSnapshot {
+                        owner, login_epoch: epoch, refresh,
+                        ticket: std::sync::Arc::downgrade(&ticket), data: batch.clone(),
+                    });
+                };
+                publish(&mut app.state, owner, epoch, 1);
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1500.0, 1200.0));
+                let pane = Rect::from_min_max(pos2(620.0, 60.0), pos2(1480.0, 1160.0));
+                let span = Rangef::new(640.0, 1460.0);
+                let theme = Theme::daylight();
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                let mut focus = Focus::default();
+                let hide = qa_id("hide-chat-previews");
+                let chat_id = Id::unique(("bp-qa-notification", 401_u64, 0_usize));
+                let ordinary_id = Id::unique(("bp-qa-notification", 402_u64, 1_usize));
+                let mut time = 1.0;
+                let mut preferences = true;
+                let mut frame = |app: &mut crate::app::SteamApp, focus: &mut Focus, press, events: Vec<Event>, locked: bool| {
+                    let _ = activity::take_notice_frame_work();
+                    time += 0.04;
+                    let mut effects = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(time), focused: true, events, ..Default::default()
+                    }, |root| {
+                        let child = clipped_child(root, pane, pane);
+                        focus.begin(&child, None, press);
+                        let mut rows = DrawerRows {
+                            ui: &child, theme: &theme, focus, clip: pane, span,
+                            y: pane.top(), s: scale, active: true, place: Place::Page, open_style: true,
+                        };
+                        let mut actions = Vec::new();
+                        let mut f = Frame {
+                            app, actions: &mut actions, t: theme.clone(), s: scale, view: screen, pad: 0.0,
+                            now: time, x: false, y: false, lt: false, rt: false, lb: false, rb: false,
+                            start: false, stick_scroll: 0.0,
+                        };
+                        let mut receipt = None;
+                        let opened = if locked {
+                            steam_notification_rows_with_policy(&mut rows, &mut bp, &mut f, &mut preferences,
+                                &mut None, &mut receipt, |requested| QamChatPrivacy { requested, policy_locked: true })
+                        } else {
+                            steam_notification_rows(&mut rows, &mut bp, &mut f, &mut preferences, &mut None, &mut receipt)
+                        };
+                        effects = Some((opened, actions, rows.focus.focused().map(|(r, _)| r),
+                            rows.focus.exists(chat_id), rows.focus.exists(ordinary_id), receipt));
+                    });
+                    let (labels, shapes) = textures.with_frame(&mut out, |_, output| {
+                        let labels = output.shapes.iter().filter_map(|entry| match &entry.shape {
+                            egui::Shape::Text(text) if text.opacity_factor > 0.0
+                                => Some(text.galley.text().to_owned()),
+                            _ => None,
+                        }).collect::<Vec<_>>();
+                        let shapes = output.shapes.iter().filter(|entry|
+                            entry.clip_rect.is_positive() && qam_shape_can_replay(&entry.shape))
+                            .cloned().collect::<Vec<_>>();
+                        (labels, shapes)
+                    });
+                    (effects.unwrap(), activity::take_notice_frame_work(), labels, shapes)
+                };
+                let private = |labels: &[String]| labels.iter().any(|s|
+                    s.contains("PrivateFixtureName") || s.contains("PrivateBodySentinel"));
+                let public = |labels: &[String]| labels.iter().any(|s| s.contains("OrdinarySentinel"));
+                let has_picture = |work: &activity::NoticeFrameWork, id| work.pictures.iter().any(|p| p.0 == id);
+                focus.current = Some(hide);
+                let _ = frame(&mut app, &mut focus, false, vec![], false);
+                let (before, work, labels, old_shapes) = frame(&mut app, &mut focus, false, vec![], false);
+                assert!(private(&labels) && public(&labels), "ordinary and private fixture truly painted");
+                assert!(!before.5.unwrap().hidden);
+                assert!(has_picture(&work, 401) && has_picture(&work, 402));
+                assert!(before.3 && before.4 && before.1.is_empty());
+
+                // Real ToggleHideChatPreviews via the real focused control.
+                let (commit, work, labels, commit_shapes) = frame(&mut app, &mut focus, true, vec![], false);
+                assert!(commit.5.unwrap().hidden);
+                assert!(flags.lock().unwrap_or_else(|e| e.into_inner()).hide_chat_previews);
+                assert!(!private(&labels) && public(&labels), "same commit frame, not a global blank");
+                assert!(labels.iter().any(|s| s == t!("New chat messages")));
+                assert!(!has_picture(&work, 401) && has_picture(&work, 402));
+                assert!(commit.3 && commit.4 && !commit.0 && commit.1.is_empty());
+                // Feed the actual retained notification shapes, including the
+                // original synthetic private Galley, into the production
+                // motion cache. A retarget cannot replay them once privacy is
+                // effective; the newly redacted commit may transition.
+                let scope = || Some(QamTabScope {
+                    owner: (owner, true), page_epoch: 2,
+                    surface: super::PictureSurface::Launcher, pane,
+                    layer: egui::LayerId::new(egui::Order::Middle, Id::new("real-notice-replay")),
+                    ppp: 1.0, scale,
+                });
+                let mut motion = QamTabMotion::default();
+                motion.observe(scope(), SteamRailTab::Notifications, 1, 1.0);
+                motion.painted = Some(QamTabPaint { clip: pane, shapes: old_shapes, notice: before.5 });
+                motion.observe(scope(), SteamRailTab::Friends, 2, 1.02);
+                let old = motion.slide.as_ref().unwrap().outgoing.as_ref().unwrap();
+                let replay_labels = |p: &QamTabPaint| {
+                    let mut list = egui::layers::PaintList::default();
+                    qam_replay_outgoing(&mut list, p, pane, QamTabPose::SETTLED);
+                    list.all_entries().filter_map(|e| match &e.shape {
+                        egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                        _ => None,
+                    }).collect::<Vec<_>>()
+                };
+                assert!(private(&replay_labels(old)), "old real replay is a meaningful negative witness");
+                motion.retire_notice_paint(commit.5.unwrap());
+                assert!(motion.slide.as_ref().unwrap().outgoing.is_none());
+                motion.painted = Some(QamTabPaint { clip: pane, shapes: commit_shapes, notice: commit.5 });
+                motion.observe(scope(), SteamRailTab::Help, 3, 1.04);
+                motion.retire_notice_paint(commit.5.unwrap());
+                let labels = replay_labels(motion.slide.as_ref().unwrap().outgoing.as_ref().unwrap());
+                assert!(!private(&labels) && public(&labels), "fresh redacted commit remains replayable");
+                let (_, work, labels, _) = frame(&mut app, &mut focus, false, vec![], false);
+                assert!(!private(&labels) && public(&labels) && !has_picture(&work, 401) && has_picture(&work, 402));
+
+                // Normal non-chat action is not disallowed by privacy.
+                focus.current = Some(ordinary_id);
+                let _ = frame(&mut app, &mut focus, false, vec![], false);
+                let (normal, _, _, _) = frame(&mut app, &mut focus, true, vec![], false);
+                assert!(normal.0 && matches!(normal.1.as_slice(),
+                    [Action::Navigate { page, .. }] if page == "library"));
+
+                // Locked policy, requested=false: cannot toggle away the
+                // protection. Do not write actual policy; inject just its
+                // synthetic effective readback through the same host path.
+                flags.lock().unwrap_or_else(|e| e.into_inner()).hide_chat_previews = false;
+                focus.current = Some(hide);
+                let _ = frame(&mut app, &mut focus, false, vec![], true);
+                let (locked, work, labels, _) = frame(&mut app, &mut focus, true, vec![], true);
+                assert!(!flags.lock().unwrap_or_else(|e| e.into_inner()).hide_chat_previews);
+                assert!(!locked.0 && locked.1.is_empty());
+                assert!(!private(&labels) && public(&labels) && !has_picture(&work, 401) && has_picture(&work, 402));
+
+                // An old contact is bound to the old fake owner and roster.
+                focus.current = Some(chat_id);
+                let (old, _, _, _) = frame(&mut app, &mut focus, false, vec![], true);
+                let pos = old.2.unwrap().center();
+                let contact = |down| vec![
+                    Event::PointerButton { pos, pressed: down, button: PointerButton::Primary, modifiers: Modifiers::NONE },
+                    Event::Touch { device_id: TouchDeviceId(11), id: TouchId(1), pos, force: None,
+                        phase: if down { TouchPhase::Start } else { TouchPhase::End } },
+                ];
+                let _ = frame(&mut app, &mut focus, false, vec![Event::PointerMoved(pos)], true);
+                let (held, _, _, _) = frame(&mut app, &mut focus, false, contact(true), true);
+                assert!(!held.0 && held.1.is_empty());
+                app.state.apply(&client::Event::LoggedIn { steam_id: 8, account: "other-fixture".into() });
+                app.state.apply(&client::Event::LaunchEpoch { owner: 8, epoch: 3 });
+                publish(&mut app.state, 8, 3, 2);
+                let (late, work, labels, _) = frame(&mut app, &mut focus, true, contact(false), true);
+                assert!(!late.0 && late.1.is_empty(), "old touch and A cannot open new owner row");
+                assert_eq!(late.5.unwrap().owner, 8);
+                assert!(!private(&labels) && public(&labels) && !has_picture(&work, 401) && has_picture(&work, 402));
+            });
+        }
+    }
+    println!("W53_QAM_PAINTER_OK:{NAME}");
+}
+
+#[test]
+fn w53_qam_notice_privacy_retires_cached_and_composite_outgoing_paint() {
+    let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0));
+    let scope = || Some(QamTabScope {
+        owner: (7, true), page_epoch: 2, surface: super::PictureSurface::Launcher,
+        pane: clip, layer: egui::LayerId::new(egui::Order::Middle, Id::new("privacy-replay")),
+        ppp: 1.0, scale: 1.0,
+    });
+    let old = QamNoticePaintStamp { owner: 7, login_epoch: 2, refresh: 5, hidden: false };
+    let safe = QamNoticePaintStamp { hidden: true, ..old };
+    let capture = |notice| QamTabPaint {
+        clip, notice,
+        shapes: vec![egui::epaint::ClippedShape::new(clip,
+            egui::Shape::rect_filled(clip, 0.0, Color32::WHITE))],
+    };
+    let mut motion = QamTabMotion::default();
+    motion.observe(scope(), SteamRailTab::Notifications, 1, 1.0);
+    motion.painted = Some(capture(Some(old)));
+    motion.observe(scope(), SteamRailTab::Friends, 2, 1.02);
+    assert!(motion.slide.as_ref().unwrap().outgoing.is_some());
+    // Retargeted composite carries the old notice provenance, even though
+    // its active tab is Friends and the next destination is Help.
+    motion.painted = Some(capture(Some(old)));
+    motion.observe(scope(), SteamRailTab::Help, 3, 1.04);
+    assert!(motion.slide.as_ref().unwrap().outgoing.is_some());
+    motion.painted = Some(capture(Some(old)));
+    motion.retire_notice_paint(safe);
+    assert!(motion.painted.is_none() && motion.slide.as_ref().unwrap().outgoing.is_none());
+
+    // Redacted current notification paint may transition normally. Another
+    // account/session/refresh cannot inherit even that representation.
+    motion.painted = Some(capture(Some(safe)));
+    motion.observe(scope(), SteamRailTab::Notifications, 4, 1.06);
+    motion.retire_notice_paint(safe);
+    assert!(motion.slide.as_ref().unwrap().outgoing.is_some());
+    motion.retire_notice_paint(QamNoticePaintStamp { login_epoch: 3, ..safe });
+    assert!(motion.slide.as_ref().unwrap().outgoing.is_none());
+
+    // Unrelated source has no notice provenance and retains normal slides.
+    motion.painted = Some(capture(None));
+    motion.observe(scope(), SteamRailTab::Settings, 5, 1.08);
+    motion.retire_notice_paint(QamNoticePaintStamp { owner: 8, ..safe });
+    let outgoing = motion.slide.as_ref().unwrap().outgoing.as_ref().unwrap();
+    let mut list = egui::layers::PaintList::default();
+    qam_replay_outgoing(&mut list, outgoing, clip, QamTabPose::SETTLED);
+    assert_eq!(list.all_entries().count(), 1);
+}
 #[test]
 fn w53_native_qam_notice_window_is_once_per_paint_and_controls_exact_media() {
     use super::steam_ui::qam::activity::{self, ActivityAction as A, MAX_NOTIFICATIONS as CAP};
@@ -21023,7 +21421,7 @@ fn w53_native_qam_notice_window_is_once_per_paint_and_controls_exact_media() {
                         start: false, stick_scroll: 0.0,
                     };
                     let mut preferences = preferences_open;
-                    let opened = steam_notification_rows(&mut rows, bp, &mut f, &mut preferences, &mut None);
+                    let opened = steam_notification_rows(&mut rows, bp, &mut f, &mut preferences, &mut None, &mut None);
                     captured = Some(Painted {
                         opened, actions, focus_rect: rows.focus.focused().map(|(rect, _)| rect),
                         mark_all: rows.focus.exists(qa_id("mark-all")),
@@ -21402,9 +21800,10 @@ fn notification_rows(
     palette: &SteamSkinPalette,
     preferences_open: &mut bool,
     discussion: &mut Option<help_discussions::host::NotificationDiscussion>,
+    painted_notice: &mut Option<QamNoticePaintStamp>,
 ) -> bool {
     if steam_skin {
-        return steam_notification_rows(rows, bp, f, preferences_open, discussion);
+        return steam_notification_rows(rows, bp, f, preferences_open, discussion, painted_notice);
     }
     let unread = f.app.state.notifications.as_ref().map_or(0, |n| n.unread);
     let read_scope = QamNotificationReadScope::capture(&f.app.state);
