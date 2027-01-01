@@ -4,7 +4,7 @@
 //!
 //! Capture activation tokens during ksni callbacks and send them to the UI thread.
 
-use crate::tray::{TrayCmd, TrayEvent};
+use crate::tray::{ActivationToken, TrayCmd, TrayEvent};
 use i18n::t;
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{RadioGroup, RadioItem, StandardItem, SubMenu};
@@ -72,22 +72,25 @@ impl LinuxTray {
 
 impl Sni {
     fn pick(&mut self, command: TrayCmd, raise: bool) {
-        let activation_token = if raise && self.wayland { click_activation_token() } else { None };
-        let _ = self.tx.send(TrayEvent { command, activation_token });
+        let requested_at = std::time::Instant::now();
+        let activation_token = if raise && self.wayland { click_activation_token() } else { ActivationToken::Absent };
+        let _ = self.tx.send(TrayEvent { command, activation_token, requested_at });
         self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
 
 /// GNOME sends the token before the click. KDE may deliver it shortly after.
-fn click_activation_token() -> Option<String> {
+fn click_activation_token() -> ActivationToken {
     for _ in 0..5 {
         if let Some(token) = ksni::current_xdg_activation_token() {
-            return Some(token);
+            // Reject invalid input at acquisition; only a value-free receipt
+            // crosses the channel for an invalid token. No token logging.
+            return ActivationToken::classify(Some(token));
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     tracing::debug!("tray click came without an activation token");
-    None
+    ActivationToken::Absent
 }
 
 /// Labels treat `_` as an access-key marker.

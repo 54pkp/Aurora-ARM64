@@ -6950,6 +6950,230 @@ impl NativeLauncherExitGate {
     }
 }
 
+/// Token-free lifecycle of a requested tray restore. While the tray exists,
+/// at most five remap attempts belong to the same request, one second apart.
+/// A genuinely lost tray keeps the old one-second self-recovery cadence:
+/// otherwise a detached root would have no remaining way back.
+#[derive(Default)]
+struct TrayRestore {
+    retry_at: Option<std::time::Instant>,
+    attempts: u8,
+    attention_claimed: bool,
+    last_attached_gesture_frame: Option<u64>,
+    hidden_at: Option<std::time::Instant>,
+}
+
+const TRAY_RESTORE_ATTEMPTS: u8 = 5;
+const TRAY_RESTORE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TrayRestoreTick {
+    show: bool,
+    repaint_after: Option<std::time::Duration>,
+}
+
+impl TrayRestore {
+    fn clear_retry(&mut self) {
+        self.retry_at = None;
+        self.attempts = 0;
+    }
+
+    fn hide(&mut self, now: std::time::Instant) {
+        self.clear_retry();
+        self.attention_claimed = false;
+        self.last_attached_gesture_frame = None;
+        self.hidden_at = Some(now);
+    }
+
+    fn note_attempt(&mut self, now: std::time::Instant) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.retry_at = Some(now + TRAY_RESTORE_INTERVAL);
+    }
+
+    fn explicit(
+        &mut self,
+        wayland: bool,
+        attached: bool,
+        frame: u64,
+        requested_at: std::time::Instant,
+        now: std::time::Instant,
+    ) -> bool {
+        if !wayland {
+            return true; // X11 / Windows behavior stays frozen.
+        }
+        if requested_at > now || self.hidden_at.is_some_and(|hidden| requested_at <= hidden) {
+            return false; // A callback that predates the newer hide.
+        }
+        if attached {
+            self.clear_retry();
+            if self.last_attached_gesture_frame == Some(frame) {
+                return false;
+            }
+            self.last_attached_gesture_frame = Some(frame);
+        } else {
+            self.last_attached_gesture_frame = None;
+            // In-flight / duplicate click cannot restart the one-shot attempt
+            // or replace the backend's pending token. After the budget and
+            // final interval expire, a genuinely new click may try again.
+            if self.attempts != 0
+                && (self.attempts < TRAY_RESTORE_ATTEMPTS || self.retry_at.is_some_and(|at| requested_at < at || now < at))
+            {
+                return false;
+            }
+            self.clear_retry();
+            self.note_attempt(now);
+        }
+        true
+    }
+
+    fn tick(
+        &mut self,
+        now: std::time::Instant,
+        wayland: bool,
+        attached: bool,
+        hidden: bool,
+        tray_available: bool,
+        focused: bool,
+    ) -> TrayRestoreTick {
+        if attached {
+            self.clear_retry();
+            if hidden || focused {
+                self.attention_claimed = false;
+            }
+            return TrayRestoreTick { show: hidden && !tray_available, repaint_after: None };
+        }
+        self.last_attached_gesture_frame = None;
+        if hidden && tray_available || !wayland && tray_available {
+            self.clear_retry();
+            return TrayRestoreTick::default();
+        }
+        if tray_available && self.attempts >= TRAY_RESTORE_ATTEMPTS {
+            return TrayRestoreTick::default();
+        }
+        let show = self.retry_at.is_none_or(|at| now >= at);
+        if show {
+            self.note_attempt(now);
+        }
+        let repaint_after = if tray_available && self.attempts >= TRAY_RESTORE_ATTEMPTS {
+            None
+        } else {
+            self.retry_at.map(|at| at.saturating_duration_since(now))
+        };
+        TrayRestoreTick { show, repaint_after }
+    }
+
+    fn claim_attention(
+        &mut self,
+        wayland: bool,
+        attached: bool,
+        focused: bool,
+        quiet: bool,
+        activation: crate::tray::ActivationDispatch,
+    ) -> bool {
+        if !wayland || !attached {
+            return false;
+        }
+        if focused {
+            self.attention_claimed = false;
+            return false;
+        }
+        if !activation.allows_attention_fallback() {
+            // Already handed off/enqueued/uncertain: don't stack a second
+            // request on top of that gesture, even on a duplicate click.
+            self.attention_claimed = true;
+            return false;
+        }
+        if quiet || self.attention_claimed {
+            return false;
+        }
+        self.attention_claimed = true;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tray_restore_tests {
+    use super::*;
+    use crate::tray::ActivationDispatch::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn m40l_tray_attached_fallback_is_once_and_never_claims_focus() {
+        let mut r = TrayRestore::default();
+        let now = Instant::now();
+        for receipt in [QueuedForReattach, Dispatched, DispatchUnconfirmed] {
+            r.hide(now);
+            assert!(!r.claim_attention(true, true, false, false, receipt));
+            assert!(!r.claim_attention(true, true, false, false, NotDispatched));
+        }
+        r.hide(now);
+        assert!(!r.claim_attention(false, true, false, false, NotDispatched));
+        assert!(!r.claim_attention(true, false, false, false, NotDispatched));
+        assert!(!r.claim_attention(true, true, true, false, NotDispatched));
+        assert!(!r.claim_attention(true, true, false, true, InvalidToken));
+        assert!(r.claim_attention(true, true, false, false, InvalidToken));
+        assert!(!r.claim_attention(true, true, false, false, NotDispatched));
+        assert!(!r.tick(now, true, true, false, true, false).show);
+        assert!(!r.claim_attention(true, true, false, false, NotDispatched));
+        assert!(!r.tick(now, true, true, false, true, true).show);
+        assert!(r.claim_attention(true, true, false, false, NotDispatched));
+    }
+
+    #[test]
+    fn m40l_tray_available_failed_reattach_has_bounded_one_second_attempts() {
+        let mut r = TrayRestore::default();
+        let now = Instant::now();
+        let sec = Duration::from_secs(1);
+        assert!(r.explicit(true, false, 0, now, now));
+        assert!(!r.explicit(true, false, 0, now, now));
+        assert_eq!(r.tick(now, true, false, false, true, false),
+            TrayRestoreTick { show: false, repaint_after: Some(sec) });
+        for attempt in 1..TRAY_RESTORE_ATTEMPTS {
+            let t = now + sec * u32::from(attempt);
+            assert!(!r.explicit(true, false, 0, t, t)); // duplicate click cannot reset the budget
+            assert!(r.tick(t, true, false, false, true, false).show);
+            assert!(!r.tick(t, true, false, false, true, false).show);
+        }
+        assert_eq!(r.attempts, TRAY_RESTORE_ATTEMPTS);
+        assert_eq!(r.tick(now + sec * 100, true, false, false, true, false), TrayRestoreTick::default());
+        assert!(!r.explicit(true, false, 0, now + sec * 2, now + sec * 100)); // delayed old click after exhaustion
+        let fresh = now + sec * 101;
+        assert!(r.explicit(true, false, 0, fresh, fresh)); // new gesture after exhaustion
+        assert_eq!(r.attempts, 1);
+    }
+
+    #[test]
+    fn m40l_tray_recovery_rehide_loss_and_stale_requests() {
+        let mut r = TrayRestore::default();
+        let now = Instant::now();
+        let sec = Duration::from_secs(1);
+        assert!(r.explicit(true, false, 0, now, now));
+        assert_eq!(r.tick(now + sec, true, true, false, true, false), TrayRestoreTick::default());
+        assert_eq!(r.attempts, 0); // actual attachment ends recovery
+        assert!(r.explicit(true, true, 7, now + sec, now + sec));
+        assert!(!r.explicit(true, true, 7, now + sec, now + sec));
+        r.hide(now + sec * 2);
+        assert!(!r.explicit(true, false, 8, now + sec, now + sec * 3));
+        assert_eq!(r.tick(now + sec * 10, true, false, true, true, false), TrayRestoreTick::default());
+        // A lost tray must still recover the hidden root, without any click.
+        assert!(r.tick(now + sec * 10, true, false, true, false, false).show);
+        assert!(!r.tick(now + sec * 10, true, false, false, false, false).show);
+        for n in 11..30 {
+            assert!(r.tick(now + sec * n, true, false, false, false, false).show);
+        }
+        // Returning tray bounds the failed recovery, actual attach clears it.
+        assert_eq!(r.tick(now + sec * 30, true, false, false, true, false), TrayRestoreTick::default());
+        assert_eq!(r.tick(now + sec * 31, true, true, false, true, true), TrayRestoreTick::default());
+        let fresh = now + sec * 32;
+        assert!(r.explicit(true, true, 8, fresh, fresh));
+        assert!(r.claim_attention(true, true, false, false, NotDispatched));
+        // X11 attached lost-tray and original non-Wayland gates unchanged.
+        assert!(r.tick(fresh, false, true, true, false, false).show);
+        assert_eq!(r.tick(fresh, false, false, false, true, false), TrayRestoreTick::default());
+        assert!(r.explicit(false, true, 8, now, fresh));
+    }
+}
+
 pub struct SteamApp {
     native_launcher_exit: NativeLauncherExitGate,
     client_lifecycle: std::cell::RefCell<client_lifecycle::Controller>,
@@ -7091,7 +7315,7 @@ pub struct SteamApp {
     pending_links: Vec<String>,
     /// Main window is hidden in the tray.
     hidden: bool,
-    tray_restore_retry_at: Option<std::time::Instant>,
+    tray_restore: TrayRestore,
     pending_memory_trim: u8,
     applied_theme: Option<Theme>,
     applied_zoom: f32,
@@ -8244,7 +8468,7 @@ impl SteamApp {
             steam_handoff_tracker: SteamHandoffTracker::default(),
             pending_links: startup_pending_links(link, isolated_links),
             hidden: false,
-            tray_restore_retry_at: None,
+            tray_restore: TrayRestore::default(),
             pending_memory_trim: 0,
             applied_theme: None,
             applied_zoom: 0.0,
@@ -11164,19 +11388,61 @@ impl SteamApp {
     }
 
     fn show_window(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, token: Option<String>) {
+        self.show_window_with_token(ctx, frame, crate::tray::ActivationToken::classify(token));
+    }
+
+    fn show_window_with_token(
+        &mut self, ctx: &egui::Context, frame: &mut eframe::Frame, token: crate::tray::ActivationToken,
+    ) -> crate::tray::ActivationDispatch {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.hidden || ctx.input(|i| i.viewport().minimized == Some(true)) {
             self.bigpicture.discard_hidden_input();
         }
-        self.tray.activate_window(frame, token);
+        let activation = self.tray.activate_window(frame, token);
         self.hidden = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        activation
+    }
+
+    /// Only the tray restore path adds the informational Wayland fallback.
+    /// Other show_window callers retain their existing attention policies.
+    fn show_tray_window(
+        &mut self, ctx: &egui::Context, frame: &mut eframe::Frame,
+        token: crate::tray::ActivationToken, requested_at: std::time::Instant,
+    ) {
+        if self.tray_restore.explicit(
+            self.tray.wayland(), frame.is_window_attached(), ctx.cumulative_frame_nr(),
+            requested_at, std::time::Instant::now(),
+        ) {
+            self.show_tray_window_attempt(ctx, frame, token);
+        }
+    }
+
+    fn show_tray_window_attempt(
+        &mut self, ctx: &egui::Context, frame: &mut eframe::Frame, token: crate::tray::ActivationToken,
+    ) {
+        let attached = frame.is_window_attached();
+        let focused = ctx.input(|i| i.raw.focused || i.viewport().focused == Some(true));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let quiet = self.quiet_game_root(ctx);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let quiet = false;
+        let activation = self.show_window_with_token(ctx, frame, token);
+        if self.tray_restore.claim_attention(
+            self.tray.wayland() && ctx.viewport_id() == egui::ViewportId::ROOT,
+            attached, focused, quiet, activation,
+        ) {
+            // Focus is a no-op in Wayland. This is only an attention request;
+            // a compositor's decision remains its own.
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
     }
 
     /// Hide the main window while a tray host can bring it back.
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.tray_restore.hide(std::time::Instant::now());
         #[cfg(target_os = "linux")]
         self.reset_voice_ptt();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -11353,17 +11619,17 @@ impl SteamApp {
         use crate::tray::TrayCmd;
         for event in self.tray.poll(ctx) {
             match event.command {
-                TrayCmd::Show => self.show_window(ctx, frame, event.activation_token),
+                TrayCmd::Show => self.show_tray_window(ctx, frame, event.activation_token, event.requested_at),
                 TrayCmd::Menu(..) => {}
                 TrayCmd::Page(page) => {
-                    self.show_window(ctx, frame, event.activation_token);
+                    self.show_tray_window(ctx, frame, event.activation_token, event.requested_at);
                     actions.push(Action::Navigate { page: page.into(), arg: None });
                 }
                 TrayCmd::Friends => self.friends_window.open = true,
                 TrayCmd::Status(s) => self.client.send(Command::SetPersonaState(s)),
                 TrayCmd::Exit => {
                     if self.downloading() {
-                        self.show_window(ctx, frame, event.activation_token);
+                        self.show_tray_window(ctx, frame, event.activation_token, event.requested_at);
                     }
                     self.request_exit(ctx);
                 }
@@ -13342,25 +13608,18 @@ impl eframe::App for SteamApp {
             && (self.hidden || ctx.input(|i| i.viewport().minimized == Some(true))) {
             self.show_window(ctx, frame, None);
         }
-        if frame.is_window_attached() {
-            self.tray_restore_retry_at = None;
-            // X11 hides the native window without detaching it. If the tray
-            // host goes away, the hidden window has no remaining restore menu.
-            if self.hidden && !self.tray.available() {
-                self.show_window(ctx, frame, None);
-            }
-        } else if self.tray.available() {
-            self.tray_restore_retry_at = None;
-        } else {
-            let now = std::time::Instant::now();
-            if self.tray_restore_retry_at.is_none_or(|retry_at| now >= retry_at) {
-                self.show_window(ctx, frame, None);
-                self.tray_restore_retry_at = Some(now + std::time::Duration::from_secs(1));
-            }
-            // If EGL failed to remap, retry without depending on the lost tray host.
-            if let Some(retry_at) = self.tray_restore_retry_at {
-                ctx.request_repaint_after_for(retry_at.saturating_duration_since(now), egui::ViewportId::ROOT);
-            }
+        let tray_restore = self.tray_restore.tick(
+            std::time::Instant::now(), self.tray.wayland(), frame.is_window_attached(),
+            self.hidden, self.tray.available(),
+            ctx.input(|i| i.raw.focused || i.viewport().focused == Some(true)),
+        );
+        if tray_restore.show {
+            // A retry or a lost tray host carries no gesture token. Recheck
+            // actual attachment and current foreground conditions, not old input.
+            self.show_tray_window_attempt(ctx, frame, crate::tray::ActivationToken::Absent);
+        }
+        if let Some(wait) = tray_restore.repaint_after {
+            ctx.request_repaint_after_for(wait, egui::ViewportId::ROOT);
         }
         self.apply_actions(ctx, actions);
         self.reconcile_launch_foreground(ctx, frame.is_window_attached());
