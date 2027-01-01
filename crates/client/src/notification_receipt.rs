@@ -1,7 +1,7 @@
 //! Exact notification-ID evidence for scoped mark-all. The visible model can
 //! deduplicate and fall back to a local count; neither grants authority over
 //! unknown notifications. Confirmation uses the raw readback, before dedup.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NotificationReadEvidence {
@@ -67,6 +67,72 @@ impl NotificationFetch {
     }
 }
 
+/// Recent exact readbacks of our own read requests, not speculative intent.
+/// There is no mark-unread operation. Within this inbox a stale provider page
+/// cannot undo an already witnessed mark; new IDs retain their own raw flags.
+#[derive(Default)]
+pub(crate) struct ConfirmedNotificationReads {
+    scope: Option<(u64, u64)>,
+    ids: BTreeSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl ConfirmedNotificationReads {
+    pub(crate) fn merge(
+        &mut self,
+        scope: (u64, u64),
+        fetch: &mut NotificationFetch,
+        pending_ids: impl Iterator<Item = u64>,
+    ) {
+        const MAX_RECENT_READS: usize = 4096;
+        if self.scope != Some(scope) {
+            self.scope = Some(scope);
+            self.ids.clear();
+            self.order.clear();
+        }
+
+        let mut pending_ids = pending_ids.peekable();
+        if pending_ids.peek().is_some() {
+            let raw = NotificationReadEvidence::from_data(&fetch.data);
+            for id in pending_ids {
+                // A duplicated or absent row cannot witness even one ID
+                // in a partly successful batch.
+                if raw.read(id) == Some(true) && self.ids.insert(id) {
+                    self.order.push_back(id);
+                }
+            }
+            while self.order.len() > MAX_RECENT_READS {
+                if let Some(id) = self.order.pop_front() {
+                    self.ids.remove(&id);
+                }
+            }
+        }
+
+        if self.ids.is_empty()
+            || !fetch.data.items.iter().any(|item| !item.read && self.ids.contains(&item.id))
+        {
+            return;
+        }
+
+        // Only a complete, explicitly counted raw cohort permits reducing a
+        // declared total. A partial/duplicate page may have counted a marked
+        // ID already, so retain its aggregate without granting Mark all.
+        let complete = fetch.frozen_ids().is_some();
+        let fallback = fetch.declared_unread.is_none();
+        let mut restored = 0u32;
+        for item in &mut fetch.data.items {
+            if !item.read && self.ids.contains(&item.id) {
+                item.read = true;
+                restored = restored.saturating_add(1);
+            }
+        }
+        if complete || fallback {
+            fetch.data.unread = fetch.data.unread.saturating_sub(restored);
+        }
+        fetch.declared_unread = complete.then_some(fetch.data.unread);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +164,60 @@ mod tests {
         assert!(!NotificationReadEvidence::from_data(&fixture(1, &[(41,true),(42,true),(42,false)])).confirms(&cohort));
         assert!(!NotificationReadEvidence::from_data(&fixture(0, &[(41,true),(41,true),(42,true)])).confirms(&cohort));
         assert!(!success.confirms(&[]));
+    }
+    #[test]
+    fn confirmed_batch_members_survive_a_later_stale_page_without_marking_new_items() {
+        let mut reads = ConfirmedNotificationReads::default();
+        let fetch = |unread, rows| NotificationFetch {
+            data: fixture(unread, rows),
+            declared_unread: Some(unread),
+        };
+        let scope = (7, 2);
+        let mut partially_read = fetch(2, &[(41,true),(42,false),(43,false)]);
+        reads.merge(scope, &mut partially_read, [41,42].into_iter());
+        assert_eq!(partially_read.frozen_ids(), Some(vec![42,43]));
+        assert!(!NotificationReadEvidence::from_data(&partially_read.data).confirms(&[41,42]));
+
+        let mut omitted = fetch(1, &[(44,false)]);
+        reads.merge(scope, &mut omitted, std::iter::empty());
+        assert_eq!(omitted.frozen_ids(), Some(vec![44]));
+        let mut stale = fetch(3, &[(41,false),(42,false),(45,false)]);
+        reads.merge(scope, &mut stale, std::iter::empty());
+        assert_eq!(stale.data.unread, 2);
+        assert_eq!(stale.frozen_ids(), Some(vec![42,45]));
+        assert_eq!(NotificationReadEvidence::from_data(&stale.data).read(41), Some(true));
+
+        for next in [(7,3),(8,2),scope] {
+            let mut fresh = fetch(1, &[(41,false)]);
+            reads.merge(next, &mut fresh, std::iter::empty());
+            assert_eq!(fresh.frozen_ids(), Some(vec![41]));
+        }
+    }
+
+    #[test]
+    fn ambiguous_pages_neither_witness_a_mark_nor_grant_an_exact_bulk_cohort() {
+        let mut reads = ConfirmedNotificationReads::default();
+        let scope = (7, 2);
+        let mut first = NotificationFetch {
+            data: fixture(1, &[(41,true),(42,true),(42,true),(44,false)]),
+            declared_unread: Some(1),
+        };
+        reads.merge(scope, &mut first, [41,42].into_iter());
+        let mut partial = NotificationFetch {
+            data: fixture(7, &[(41,false),(41,false),(42,false),(45,false)]),
+            declared_unread: Some(7),
+        };
+        reads.merge(scope, &mut partial, std::iter::empty());
+        assert_eq!(partial.data.unread, 7);
+        assert_eq!(partial.frozen_ids(), None);
+        assert_eq!(partial.data.items.iter().map(|i| i.read).collect::<Vec<_>>(), [true,true,false,false]);
+
+        let mut fallback = NotificationFetch {
+            data: fixture(2, &[(41,false),(45,false)]),
+            declared_unread: None,
+        };
+        reads.merge(scope, &mut fallback, std::iter::empty());
+        assert_eq!(fallback.data.unread, 1);
+        assert_eq!(fallback.frozen_ids(), None);
     }
 }
