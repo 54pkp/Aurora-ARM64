@@ -2755,11 +2755,17 @@ fn measure_gear_type(
     p: &egui::Painter, bounds: Rect, list: &mut super::modals::FlatContextList,
     parent: &[GearMenuRowSpec], rows: &[GearMenuRowSpec], title: &str, scope: &str,
     s: f32, text_s: f32,
-) -> (f32, f32) {
+) -> (f32, egui::Vec2) {
     let measure = |text: &str, size| p.layout_no_wrap(
         text.to_owned(), w::font(size), SpPalette::FIELD_LABEL,
     ).size();
-    let scope_size = measure(scope, 12.0 * text_s);
+    // paint_bounded_label fits the union of advance and ink, and requires a
+    // raster-grid origin inside the cell. Reserving only the advance can
+    // downsize Local only even when the row has ample room. One device pixel
+    // of horizontal slack admits a snapped origin at any fractional alignment.
+    let scope_galley = p.layout_no_wrap(scope.to_owned(), w::font(12.0 * text_s), SpPalette::FIELD_LABEL);
+    let mut scope_size = scope_galley.rect.union(scope_galley.mesh_bounds).size();
+    scope_size.x += 1.0 / p.ctx().pixels_per_point();
     let title_size = measure(title, 18.0 * text_s);
     let mut wanted = list.width.max(title_size.x + 2.0 * s);
     let mut label_h = 0.0_f32;
@@ -2793,7 +2799,7 @@ fn measure_gear_type(
     let overhead = (bounds.height() - list.row_h).max(0.0);
     list.caption = list.caption.max(title_h + 18.0 * s).min(overhead);
     list.margin = list.margin.min((overhead - list.caption) * 0.5);
-    (private_w, scope_size.y)
+    (private_w, scope_size)
 }
 
 /// Overflowing Aurora-only actions scroll in place instead of displacing the
@@ -3170,11 +3176,11 @@ pub(crate) fn draw_gear_menu(
     let text_s = s * super::settings_paint::text_scale_factor(text_pct.max(100));
     let enlarged = text_pct > 100;
     let scope_label = t!("Local only", @lang current.language);
-    let (mut private_w, mut scope_h) = if enlarged {
+    let (mut private_w, mut scope_size) = if enlarged {
         measure_gear_type(ui.painter(), bounds, &mut list,
             parent_rows.as_ref().map_or(&[], |root| root.rows.as_slice()),
             rows, header_title, scope_label, s, text_s)
-    } else { (0.0, 0.0) };
+    } else { (0.0, egui::Vec2::ZERO) };
     if state.input_guard.layout_domain.replace(domain) != Some(domain) {
         state.input_guard.previous.clear();
         state.input_guard.observed.clear();
@@ -3188,7 +3194,7 @@ pub(crate) fn draw_gear_menu(
         // After a failed two-column fit, do not reserve room for the now
         // invisible parent. The existing scroll list uses only its own content.
         list = FlatContextList::new(bounds, s);
-        (private_w, scope_h) = measure_gear_type(ui.painter(), bounds, &mut list,
+        (private_w, scope_size) = measure_gear_type(ui.painter(), bounds, &mut list,
             &[], rows, header_title, scope_label, s, text_s);
     }
     let external_title = !model.is_soundtrack && side.is_none() && (enlarged || bounds.height() >= 152.0 * s);
@@ -3616,7 +3622,15 @@ pub(crate) fn draw_gear_menu(
         let inline_scope = local_scope && flat && if enlarged { rect.width() >= private_w }
             else { rect.width() >= 240.0 * s };
         let scope_font = w::font(12.0 * text_s);
-        if inline_scope {
+        if inline_scope && enlarged {
+            // Use the same measured lane that admitted this inline layout.
+            let width = scope_size.x.min(rect.width() * 0.28);
+            let right = rect.right() - pad_x;
+            let lane = Rect::from_min_max(pos2(right - width, rect.top()), pos2(right, rect.bottom()));
+            gear_manage_paint::paint_bounded_label(p, lane, Align2::RIGHT_CENTER, scope_label,
+                scope_font.clone(), if hit.focused { SpPalette::FOCUS_INK } else { ink });
+            trailing_w += width + 10.0 * s;
+        } else if inline_scope {
             trailing_w += gear_manage_paint::paint_private_scope(
                 p, rect, s, scope_label, scope_font.clone(), hit.focused, ink,
             );
@@ -3625,7 +3639,7 @@ pub(crate) fn draw_gear_menu(
         let mut bottom = rect.bottom();
         if local_scope && !inline_scope {
             if enlarged {
-                bottom -= (scope_h + 6.0 * s).min(0.5 * rect.height());
+                bottom -= (scope_size.y + 6.0 * s).min(0.5 * rect.height());
                 let scope_cell = Rect::from_min_max(pos2(text_x, bottom), pos2(text_x + max_w, rect.bottom()));
                 gear_manage_paint::paint_bounded_label(p, scope_cell, Align2::LEFT_CENTER,
                     scope_label, scope_font, ink);

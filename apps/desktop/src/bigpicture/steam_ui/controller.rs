@@ -3372,9 +3372,21 @@ mod tests {
         use ControllerOverviewAction as Action;
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let layout = overview_layout(view, 0.0, 1.0);
-        assert_eq!(layout.settings.size(), vec2(40.0, 40.0));
+        // The native 1x row is 44pt high so View Layout has a full target
+        // without sp_button's hit-rect expansion. The gear stays 40pt wide.
+        assert_eq!(layout.settings.size(), vec2(40.0, 44.0));
+        assert_eq!(layout.inspect.height(), 44.0);
         assert_eq!(layout.current.width(), 800.0);
         assert_eq!(layout.edit.center().y, layout.inspect.center().y);
+
+        // The official 1080p overview has a 40x40 CSS gear at 1.42x.
+        let reference = overview_layout(
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)),
+            0.0,
+            1.42,
+        );
+        assert!((reference.settings.width() - 56.8).abs() < 0.1);
+        assert!((reference.settings.height() - 56.8).abs() < 0.1);
         let mut fixture = ControllerOverviewModel {
             app_id: 42, game_title: "Synthetic game", steam_input_preference: ControllerInputPreference::Enabled,
             virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None, device_preset_label: None, observed: None, layout_name: "Fixture layout",
@@ -3428,6 +3440,23 @@ mod tests {
                     actual = draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &fixture).1;
                 });
                 textures.finish(&mut out);
+                if edge.is_none() {
+                    let hit = |id| {
+                        crate::test_textures::last_pass_widget(&ctx, id)
+                            .expect("visible toolbar control registered this pass")
+                            .interact_rect
+                    };
+                    let gear = hit(settings_id(fixture.app_id));
+                    let edit = hit(edit_layout_id(fixture.app_id));
+                    let inspect = hit(view_layout_id(fixture.app_id));
+                    assert_eq!(gear.size(), vec2(44.0, 44.0));
+                    assert_eq!(inspect.height(), 44.0);
+                    assert_eq!(gear.center().y, edit.center().y);
+                    assert_eq!(edit.center().y, inspect.center().y);
+                    assert!(view.contains_rect(gear) && view.contains_rect(inspect));
+                    assert!(!gear.intersect(edit).is_positive());
+                    assert!(!edit.intersect(inspect).is_positive());
+                }
                 let labels: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) => Some(text.galley.text()),
                     _ => None,

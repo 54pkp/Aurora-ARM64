@@ -274,6 +274,39 @@ pub(crate) fn paint_osk_wash(
 }
 
 #[cfg(test)]
+fn paint_test_osk_mode_ink(
+    p: &Painter,
+    layout: &SteamOskPanelLayout,
+    mode: SteamOskPanelMode,
+    spelling: &str,
+    word: &str,
+    scale: f32,
+) {
+    // Both hosts share this painter but mount it under different parents.
+    // The function-local module loads the real source without listing a
+    // second copy of its tests alongside the host's normal module.
+    #[allow(dead_code)]
+    #[path = "osk_extra_paint.rs"]
+    mod frame_ink;
+    use frame_ink::{
+        CandidateBarStatus, layout_candidate_bar_measured, layout_emoji_panel,
+        paint_candidate_bar, paint_emoji_panel_chrome,
+    };
+
+    if let Some(bar) = layout.candidate_bar {
+        let rail = layout_candidate_bar_measured(p, bar, &[word], 1, 1, scale, 1.0);
+        paint_candidate_bar(
+            p, &rail, CandidateBarStatus::Editing { spelling, limit: None },
+            &[word], 0, None, 1, 1, scale,
+        );
+    }
+    if mode == SteamOskPanelMode::Emoji {
+        let emoji = layout_emoji_panel(layout.shell_rect, 12, scale);
+        paint_emoji_panel_chrome(p, &emoji, 0, None, scale);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use egui::{Context, RawInput, Shape, vec2};
@@ -481,11 +514,6 @@ mod tests {
 
     #[test]
     fn m46l_same_view_repaints_only_current_osk_band_across_candidates_and_emoji() {
-        use super::super::{
-            CandidateBarStatus, layout_candidate_bar_measured, layout_emoji_panel,
-            paint_candidate_bar, paint_emoji_panel_chrome,
-        };
-
         for (width, height, scale) in [(1353.5, 761.5, 1.0), (430.0, 430.0, 1.5)] {
             for dock_top in [false, true] {
                 let ctx = Context::default();
@@ -507,17 +535,7 @@ mod tests {
                         // Exercise the actual submitted geometry at a translucent sample.
                         p.set_opacity(0.68);
                         paint_steam_osk_shell(&p, screen, &layout);
-                        if let Some(bar) = layout.candidate_bar {
-                            let rail = layout_candidate_bar_measured(&p, bar, &[word], 1, 1, scale, 1.0);
-                            paint_candidate_bar(
-                                &p, &rail, CandidateBarStatus::Editing { spelling, limit: None },
-                                &[word], 0, None, 1, 1, scale,
-                            );
-                        }
-                        if mode == SteamOskPanelMode::Emoji {
-                            let emoji = layout_emoji_panel(layout.shell_rect, 12, scale);
-                            paint_emoji_panel_chrome(&p, &emoji, 0, None, scale);
-                        }
+                        paint_test_osk_mode_ink(&p, &layout, mode, spelling, word, scale);
                     });
                     crate::test_textures::finish_frame(&ctx, &mut out);
                     let band = layout.outer_band.intersect(clip);

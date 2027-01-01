@@ -112,9 +112,25 @@ mod w53_m46q_capsule_title_ink_tests {
         font_size: f32,
         ppp: f32,
         expected_rows: std::ops::RangeInclusive<usize>,
+        require_all_glyphs: bool,
     ) {
         let ctx = egui::Context::default();
-        ui::theme::install_fonts_for_theme(&ctx, false, ui::theme::WeightPreset::Balanced, None);
+        // Both hosts install their ordinary font stack. Pin the Balanced
+        // Inter face used by this regression without dropping the host's
+        // available CJK fallbacks.
+        ui::theme::install_fonts(&ctx);
+        let font = w::font_semibold(font_size);
+        use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+        ctx.add_font(FontInsert::new(
+            "capsule-test-inter-semibold",
+            egui::FontData::from_static(include_bytes!(
+                "../../../../../crates/ui/assets/fonts/Inter-SemiBold.ttf"
+            )),
+            vec![InsertFontFamily {
+                family: font.family.clone(),
+                priority: FontPriority::Highest,
+            }],
+        ));
         ctx.set_pixels_per_point(ppp);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(220.0, 180.0));
         // Non-integral origin: even an advance box that fits may snap its
@@ -130,11 +146,14 @@ mod w53_m46q_capsule_title_ink_tests {
                     ..Default::default()
                 },
                 |ui| {
+                    if require_all_glyphs {
+                        assert!(ui.fonts_mut(|fonts| fonts.has_glyphs(&font, title)));
+                    }
                     paint_missing_home_capsule_title(
                         &ui.painter().with_clip_rect(scroll_clip),
                         bounds,
                         title,
-                        w::font_semibold(font_size),
+                        font.clone(),
                         Color32::WHITE,
                     );
                 },
@@ -177,9 +196,9 @@ mod w53_m46q_capsule_title_ink_tests {
     #[test]
     fn w53_m46q_capsule_accent_and_descender_fit_after_pixel_snap() {
         for ppp in [1.0, 1.42, 1.5] {
-            check_title_ink("jÅf", vec2(32.0, 77.0), 24.0, ppp, 1..=2);
-            check_title_ink("jÅf", vec2(44.0, 15.0), 24.0, ppp, 1..=1);
-            check_title_ink("j", vec2(7.0, 77.0), 24.0, ppp, 1..=1);
+            check_title_ink("jÅf", vec2(32.0, 77.0), 24.0, ppp, 1..=2, true);
+            check_title_ink("jÅf", vec2(44.0, 15.0), 24.0, ppp, 1..=1, true);
+            check_title_ink("j", vec2(7.0, 77.0), 24.0, ppp, 1..=1, true);
         }
     }
 
@@ -194,7 +213,18 @@ mod w53_m46q_capsule_title_ink_tests {
                 16.0 * scale,
                 ppp,
                 1..=2,
+                true,
             );
+        }
+    }
+
+    #[test]
+    fn w53_m47jg_capsule_real_han_ink_is_not_replacement_glyphs() {
+        // These Han characters are in the standalone host's bundled CJK subset;
+        // the desktop host resolves them through its normal real CJK stack.
+        let title = "好友正在玩";
+        for ppp in [1.0, 1.42, 1.5] {
+            check_title_ink(title, vec2(52.0, 77.0), 24.0, ppp, 2..=2, true);
         }
     }
 
@@ -207,6 +237,7 @@ mod w53_m46q_capsule_title_ink_tests {
                 24.0,
                 ppp,
                 2..=2,
+                false,
             );
             check_title_ink(
                 "Édition française très longue",
@@ -214,6 +245,7 @@ mod w53_m46q_capsule_title_ink_tests {
                 24.0,
                 ppp,
                 2..=2,
+                true,
             );
         }
     }

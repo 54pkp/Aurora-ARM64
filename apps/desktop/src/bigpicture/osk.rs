@@ -19398,10 +19398,16 @@ mod tests {
         assert!(held1.0.is_empty() && held2.0.is_empty());
         assert_eq!([held1.1, held2.1].concat(), vec![expected.clone()]);
         assert!(frame(&mut state, neutral, allowed, None, moved(), false).1.is_empty());
+        // The held contact only focused a candidate; it did not commit "a".
+        // Edit the spelling without resetting the original finger's capture.
+        assert_eq!(state.pinyin.preedit(), "a");
+        assert!(state.physical_draft_backspace().is_empty());
         preedit(&mut state, "ni");
+        assert_eq!(state.native_candidate_press.map(|press| press.cap), Some(key(1)));
         let up = w52_native_extended_edge(point, 71, egui::TouchPhase::End);
         let (actions, spoken) = frame(&mut state, neutral, allowed, None, up, false);
         assert!(actions.is_empty() && spoken.is_empty(), "old contact cannot claim the new composition");
+        assert_eq!(state.pinyin.preedit(), "ni");
         // Same screen and slot number do not grant authority to a replacement editor.
         state.sync_target(Id::new("synthetic-private-replacement"), "");
         assert!(frame(&mut state, neutral, allowed, None, vec![], false).1.is_empty());
