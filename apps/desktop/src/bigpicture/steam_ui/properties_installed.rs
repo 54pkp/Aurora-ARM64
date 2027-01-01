@@ -281,6 +281,17 @@
                     | InstalledWorkState::Uninstalling | InstalledWorkState::Restoring(_)))
                 .then_some(bytes)
         }
+        fn installed_rescan_row(disk: InstalledDiskState, inventory_size: Option<u64>,
+            live_target: bool, scan: InstalledScanState, allowed: bool,
+            idle_for_size_recovery: bool) -> (bool, bool) {
+            let existing = !live_target || disk != InstalledDiskState::Ready
+                || scan != InstalledScanState::Idle;
+            // A paired copy can outlive a bad/missing SizeOnDisk in its ACF.
+            // A different library supplies a Move destination, not size proof.
+            let missing_size = disk == InstalledDiskState::Ready
+                && inventory_size.is_some_and(|bytes| installed_known_bytes(disk, bytes).is_none());
+            (existing || missing_size, allowed && (existing || (missing_size && idle_for_size_recovery)))
+        }
         #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
         fn installed_move_review_current(
             shown: Id,
@@ -1724,9 +1735,10 @@
                 bp.manage.cancel_inline_confirm(&mut bp.focus);
             }
 
+            let inventory_size = installed_inventory_size(g.size_on_disk, work_state, scan_state);
             let storage = installed_storage_caption(
                 disk_state,
-                installed_inventory_size(g.size_on_disk, work_state, scan_state),
+                inventory_size,
                 &f.app.local.libraries,
                 &g.library,
             );
@@ -2066,10 +2078,12 @@
             };
             #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
             let verify_ready=legacy_verify_ready;
-            let show_rescan = !live_target || !copy_live || scan_state != InstalledScanState::Idle;
-            let can_rescan = show_rescan && !conflicting_work && installed_writes_ready
-                && base_enabled && copy.account != 0
-                && f.app.state.phase == client::state::Phase::LoggedIn;
+            let (show_rescan, can_rescan) = installed_rescan_row(
+                disk_state, inventory_size, live_target, scan_state,
+                !conflicting_work && installed_writes_ready && base_enabled && signed_in,
+                !running && !work_state.active() && !op_busy
+                    && transfer_state != manage::PropertiesTransferState::Recovery,
+            );
             let return_to=|opener:Option<Id>|installed_return_target(opener,move_id,verify_id,manage_id,
                 move_block.is_none(),verify_ready,manage_ready,can_rescan.then_some(scan_id));
             let stale_root=if panel.is_none(){

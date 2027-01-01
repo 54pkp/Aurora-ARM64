@@ -17460,6 +17460,11 @@ mod tests {
     }
 
     #[test]
+    fn w53_m43g_installed_unknown_acf_rescan_multiframe() {
+        run_properties_frames_fixture(PropertiesFixture::AcfRescan);
+    }
+
+    #[test]
     fn m32h_beta_private_presentation_lease_multiframe() {
         run_properties_frames_fixture(PropertiesFixture::BetaVisit);
     }
@@ -18485,6 +18490,7 @@ mod tests {
         UpdatesReturn,
         UpdatesRetire,
         UpdatesReturnEdges,
+        AcfRescan,
     }
 
     fn run_properties_frames_fixture(case: PropertiesFixture) {
@@ -18500,6 +18506,7 @@ mod tests {
                 PropertiesFixture::Cloud => "w105_general_cloud_real_multiframe",
                 PropertiesFixture::Overlay => "m34q_overlay_general_readback_real_page",
                 PropertiesFixture::General => "wave7_draw_properties_multiframe",
+                PropertiesFixture::AcfRescan => "w53_m43g_installed_unknown_acf_rescan_multiframe",
                 PropertiesFixture::BetaVisit => "m32h_beta_private_presentation_lease_multiframe",
                 PropertiesFixture::CompatCatalog => "m35g_compat_catalog_policy_retires_real_properties_picker",
                 PropertiesFixture::UpdatesReturn => "m38m_updates_parent_same_id_block_return",
@@ -18535,7 +18542,8 @@ mod tests {
         let mut app = crate::app::SteamApp::new(&cc, None);
         assert!(app.demo);
         #[cfg(target_os = "linux")]
-        if !cloud_only && !matches!(case,PropertiesFixture::UpdatesReturn | PropertiesFixture::UpdatesRetire | PropertiesFixture::UpdatesReturnEdges) {
+        if !cloud_only && !matches!(case, PropertiesFixture::UpdatesReturn | PropertiesFixture::UpdatesRetire
+            | PropertiesFixture::UpdatesReturnEdges | PropertiesFixture::AcfRescan) {
             app.seed_properties_compatibility_fixture(profile.path());
         }
         // Select the normal presentation using synthetic account/library data.
@@ -18604,6 +18612,11 @@ mod tests {
                 app.local.incomplete_scans.clear();
                 app.local.scanned_volumes.clear();
                 app.local.scanned_volume_gen = 0;
+            }
+            if case == PropertiesFixture::AcfRescan {
+                exercise_installed_acf_rescan(&mut app, &ctx, id, profile.path());
+                println!("{DONE}");
+                return;
             }
             if case == PropertiesFixture::BetaVisit {
                 exercise_beta_private_presentation(&mut app, id);
@@ -18958,6 +18971,134 @@ mod tests {
             );
         }
         println!("{DONE}");
+    }
+
+    fn exercise_installed_acf_rescan(
+        app: &mut crate::app::SteamApp, ctx: &egui::Context, id: AppId, profile: &std::path::Path,
+    ) {
+        let source = profile.join("acf-rescan-source");
+        let destination = profile.join("acf-rescan-destination");
+        let folder = "M43GRescanFixture";
+        std::fs::create_dir_all(source.join("steamapps/common").join(folder)).unwrap();
+        std::fs::create_dir_all(destination.join("steamapps/common")).unwrap();
+        let escaped = destination.to_str().unwrap().replace('\\', "\\\\").replace('"', "\\\"");
+        std::fs::write(source.join("steamapps/libraryfolders.vdf"), format!(
+            r#""libraryfolders" {{ "1" {{ "path" "{escaped}" }} }}"#
+        )).unwrap();
+        let acf = source.join("steamapps").join(format!("appmanifest_{id}.acf"));
+        // Use the normal scanner on a synthetic ACF; never execute the actions
+        // below or put a production client behind the isolated test frame.
+        let publish = |app: &mut crate::app::SteamApp, field: &str, expected: u64| {
+            std::fs::write(&acf, format!(
+                r#""AppState" {{ "appid" "{id}" "name" "{folder}" "installdir" "{folder}" "StateFlags" "4" "buildid" "17" {field} }}"#
+            )).unwrap();
+            let inventory = local::load(Some(source.clone())).expect("synthetic source and destination");
+            assert_eq!(inventory.libraries.len(), 2);
+            assert!(inventory.libraries.contains(&source) && inventory.libraries.contains(&destination));
+            assert_eq!(inventory.games.len(), 1);
+            assert_eq!(inventory.games[0].app_id, id);
+            assert_eq!(inventory.games[0].library, source);
+            assert_eq!(inventory.games[0].size_on_disk, expected);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                assert!(inventory.scanned_library(&source).is_ok());
+                assert!(inventory.scanned_library(&destination).is_ok());
+                assert!(inventory.incomplete_scans.is_empty());
+                assert_eq!(inventory.installations.len(), 1);
+                assert_eq!(inventory.installations[0].size_on_disk, expected);
+                app.local.installations = inventory.installations;
+                app.local.incomplete_scans = inventory.incomplete_scans;
+                app.local.scanned_volumes = inventory.scanned_volumes;
+                app.local.scanned_volume_gen = inventory.scanned_volume_gen;
+            }
+            app.local.games = inventory.games;
+            app.local.libraries = inventory.libraries;
+            app.local_rev = app.local_rev.checked_add(1).unwrap();
+        };
+        publish(app, "", 0);
+        let rail = GamePropertiesTab::InstalledFiles;
+        let move_id = Id::unique(("bp-installed-move-picker", id));
+        let verify_id = Id::unique(("bp-manage-verify", id));
+        let manage_id = Id::unique(("bp-installed-manage-picker", id));
+        let scan = move_id.with("rescan");
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+        bp.sync_skin_with_ctx(ctx);
+        bp.open(Page::Game(id), 0.0);
+        bp.open(Page::GameManage(id), 0.25);
+        bp.manage.property_tab = rail;
+        bp.focus.current = Some(rail.id());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(screen.right(), screen.bottom() - 72.0));
+        let tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+                    textures: &mut crate::test_textures::FrameTextures, a: bool, events: Vec<egui::Event>| {
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(now), events, ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, a);
+                let mut content = menu::clipped_child(ui, view, view);
+                let mut f = Frame {
+                    app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.8, view, pad: 32.0, now, x: false, y: false,
+                    lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
+                };
+                draw_properties(bp, &mut content, &mut f, view.top(), id);
+                bp.focus.end(&[bp.preferred.unwrap_or(rail.id())], rail.id());
+            });
+            textures.finish(&mut out);
+            let labels = collect_text_strings(&out.shapes);
+            (labels, actions)
+        };
+        let has_label = |labels: &[String], label: &str| labels.iter().any(|ink| ink.contains(label));
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            assert!(actions.is_empty());
+            let (labels, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            assert!(has_label(&labels, t!("Unknown")));
+            assert!(has_label(&labels, t!("Rescan libraries")) && bp.focus.exists(scan));
+            assert!(actions.is_empty());
+
+            bp.focus.current = Some(scan);
+            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            assert!(actions.is_empty());
+            let (_, actions) = tick(app, &mut bp, &mut textures, true, vec![]);
+            assert!(matches!(actions.as_slice(), [extensions::Action::ReloadLocal]));
+            let (labels, actions) = tick(app, &mut bp, &mut textures, true, vec![]);
+            assert!(has_label(&labels, t!("Unknown")) && has_label(&labels, t!("Scan requested")));
+            assert!(actions.is_empty(), "pending scan cannot dispatch again");
+
+            publish(app, r#""SizeOnDisk" "nonnumeric""#, 0);
+            let (labels, actions) = tick(app, &mut bp, &mut textures, true, vec![]);
+            assert!(has_label(&labels, t!("Unknown")) && has_label(&labels, t!("Rescan libraries")));
+            assert!(actions.is_empty(), "an old A edge cannot start a scan in the new publication");
+            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            assert!(actions.is_empty());
+            let pos = ctx.read_response(scan).expect("fully painted recovery button").rect.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let (_, actions) = tick(app, &mut bp, &mut textures, false,
+                vec![egui::Event::PointerMoved(pos), button(true)]);
+            assert!(actions.is_empty());
+            app.state.launch_epoch += 1;
+            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![button(false)]);
+            assert!(actions.is_empty(), "same-position release from the prior login must retire");
+
+            bp.focus.current = Some(scan);
+            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            assert!(actions.is_empty());
+            publish(app, r#""SizeOnDisk" "2048""#, 2048);
+            let (labels, actions) = tick(app, &mut bp, &mut textures, true, vec![]);
+            assert!(has_label(&labels, &ui::bytes(2048)));
+            assert!(!has_label(&labels, t!("Rescan libraries")) && !bp.focus.exists(scan));
+            assert!([rail.id(), move_id, verify_id, manage_id].contains(&bp.focus.current.unwrap()));
+            assert!(actions.is_empty(), "retiring the Rescan must not replay A onto Move, Verify or Manage");
+        });
     }
 
     fn exercise_beta_private_presentation(app: &mut crate::app::SteamApp, id: AppId) {
