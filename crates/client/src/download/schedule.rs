@@ -981,4 +981,77 @@ mod tests {
         assert_eq!(candidate.request.app_id, 42);
         assert_eq!(candidate.request.library, std::path::PathBuf::from("fixture-library"));
     }
+
+    #[test]
+    fn w53_m43j_wall_clock_steps_rebook_exact_opening_without_replaying_offer() {
+        const HOUR: i64 = 3600;
+        let scope = sample_scope();
+        let release = release(77);
+        let policy = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(22, 6)),
+            ..Default::default()
+        };
+        let rule = (&policy, 1);
+        let utc = |_| Some(0);
+        let east = |_| Some(7 * 3600);
+        let mut book = AutomaticUpdateBook::default();
+        let offer = book.publish(scope.owner, scope.login_epoch, 42, Some(release.clone())).unwrap();
+        let mut candidate = DeferredAutomatic::new(scope, offer.clone(), native_request(), release.clone());
+        let booked = |at, offset: fn(i64) -> Option<i32>| {
+            book.booked(scope.owner, scope.login_epoch, 42, Path::new("fixture-library"),
+                &release, rule, at, offset).map(|booking| booking.opening.unix)
+        };
+        let writes = Cell::new(0);
+        let spend = |at: i64, offset: fn(i64) -> Option<i32>| {
+            let minute = (at + i64::from(offset(at).unwrap())).rem_euclid(24 * HOUR) / 60;
+            offer.admit(scope, 42, Some(&release), || {
+                admit(&policy, || clock((minute / 60) as u8, (minute % 60) as u8),
+                    || writes.set(writes.get() + 1)).is_some()
+            })
+        };
+
+        let observed = 22 * HOUR - 60;
+        assert!(candidate.arm(rule, observed, utc));
+        let old_deadline = candidate.deadline().unwrap();
+        assert_eq!(booked(observed, utc), Some(22 * HOUR));
+
+        // Step the UTC clock back without touching the zone or policy.
+        // Readback retires the receipt until the original offer has replanned.
+        let rewind = observed - 600;
+        assert_eq!(booked(rewind, utc), None);
+        assert!(candidate.arm(rule, rewind, utc));
+        assert_eq!(candidate.deadline(), Some(old_deadline));
+        assert_eq!(booked(rewind, utc), Some(22 * HOUR));
+        assert!(!spend(rewind, utc));
+
+        // Step past the opening straight to the next day's exact close.
+        // An overdue timer is not a grant; the next booking is in the future.
+        let cutoff = 30 * HOUR;
+        assert!(!spend(cutoff, utc));
+        assert!(candidate.arm(rule, cutoff, utc));
+        assert_eq!(booked(cutoff, utc), Some(46 * HOUR));
+        assert!(candidate.deadline().unwrap() > old_deadline);
+        let explicit = ThrottleContext {
+            now: LocalClockTime::from_hour(6),
+            trigger: DownloadTriggerKind::Manual,
+            ..Default::default()
+        };
+        assert!(evaluate_throttle(&policy, &explicit).is_allowed());
+        assert_eq!(writes.get(), 0);
+
+        // The timezone edit moves tonight's opening, not the original offer.
+        assert_eq!(booked(cutoff, east), None);
+        assert!(candidate.arm(rule, cutoff, east));
+        let opening = 39 * HOUR;
+        assert_eq!(booked(opening - 1, east), Some(opening));
+        assert!(!spend(opening - 1, east));
+        assert!(!candidate.arm(rule, opening, east));
+        assert!(candidate.deadline().is_none());
+        assert!(spend(opening, east));
+        // A rollback and then a second opening cannot rearm or spend the offer.
+        assert!(!candidate.arm(rule, opening - 1, east));
+        assert!(candidate.deadline().is_none());
+        assert!(!spend(opening, east));
+        assert_eq!(writes.get(), 1);
+    }
 }
