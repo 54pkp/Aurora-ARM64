@@ -1627,6 +1627,40 @@ fn collection_editor_measured_body(
     CollectionEditorBody { title_y, field, actions: keep_actions.then_some(actions) }
 }
 
+struct CollectionRulePreview {
+    actions: [Rect; 2],
+    compact: bool,
+    origin: egui::Pos2,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+fn collection_rule_preview(
+    painter: &egui::Painter, card: Rect, body: CollectionEditorBody,
+    status: &str, vs: f32, text_s: f32,
+) -> Option<CollectionRulePreview> {
+    let clip = painter.clip_rect();
+    let (left, width) = collection_modal_inner(card, vs);
+    let min_hit = super::paint::MIN_HIT_TARGET_PX;
+    let actions = body.actions.unwrap_or_else(|| collection_modal_actions(card, vs, 24.0));
+    if !actions.iter().all(|r| clip.contains_rect(*r) && r.width() >= min_hit && r.height() >= min_hit) {
+        return None;
+    }
+    let ink = SpPalette::FIELD_LABEL;
+    let galley = painter.layout(status.to_owned(), ui::widgets::font(14.0 * text_s), ink, width);
+    let bottom = actions[0].top().min(actions[1].top()) - 4.0 * vs;
+    let place = |top: f32, compact| {
+        let origin = pos2(left, top + (bottom - top - galley.size().y) * 0.5);
+        let bounds = Rect::from_min_size(origin, galley.size());
+        (bounds.is_finite() && bounds.is_positive() && clip.contains_rect(bounds)
+            && bounds.top() >= top && bounds.bottom() <= bottom && bounds.right() <= left + width)
+            .then(|| CollectionRulePreview { actions, compact, origin, galley: galley.clone() })
+    };
+    // The compact review is its own step: prioritize the whole count and both
+    // actions over the already-entered field/title, without shrinking text.
+    body.actions.and_then(|_| place(body.field.bottom() + 4.0 * vs, false))
+        .or_else(|| place(card.top() + 4.0 * vs, true))
+}
+
 fn collection_editor_field_hit(clip: Rect, field: Rect) -> bool {
     field.is_finite() && clip.contains_rect(field)
         && field.height() >= super::paint::MIN_HIT_TARGET_PX
@@ -1645,6 +1679,7 @@ fn collection_editor_field_ink(field: Rect, s: f32) -> (Rect, f32) {
 fn begin_local_collection_keyboard(bp: &mut BigPicture, caret: usize, ctx: &egui::Context) {
     if let Some(editor) = &mut bp.local_groups.rule_editor {
         editor.review = None;
+        editor.review_visible_frame = None;
         editor.error = None;
     }
     bp.osk.caret = caret;
@@ -2260,6 +2295,9 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
                 // No visible owner geometry: keep the draft; root still owns
                 // the keyboard and Back. Never create an invisible click.
                 bp.osk.field_rect = None;
+                if let Some(editor) = &mut bp.local_groups.rule_editor {
+                    editor.review_visible_frame = None;
+                }
                 drain_blocked_d01(&mut bp.focus, false);
                 return (y - top + 32.0 * vs).max(f.view.height());
             };
@@ -2316,8 +2354,28 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
             let clip = body_card.intersect(ui.clip_rect());
             let p = ui.painter().with_clip_rect(clip);
             let title = collection_title_layout(&p, &title_text, inner_w, text_s, title_rows);
-            let body = collection_editor_measured_body(body_card, vs, bp.library_search_open,
+            let mut body = collection_editor_measured_body(body_card, vs, bp.library_search_open,
                 (40.0 * vs).max(title.size().y + 12.0 * vs), feedback_h);
+            let mut preview_painted = false;
+            if let Some((count, added, removed)) = rule_preview.filter(|_| rule_mode && !bp.library_search_open) {
+                let status = format!("{}: {count} (+{added} / −{removed})", t!("Games"));
+                if let Some(review) = collection_rule_preview(&p, body_card, body, &status, vs, text_s) {
+                    body.actions = Some(review.actions);
+                    if review.compact {
+                        body.title_y = None;
+                        body.field = Rect::NOTHING;
+                    }
+                    p.galley(review.origin, review.galley, SpPalette::FIELD_LABEL);
+                    preview_painted = true;
+                }
+            }
+            let readable_review = preview_painted && active && ui.is_visible()
+                && ui.opacity() >= 0.99 && !ui.ctx().will_discard();
+            let rule_confirm = bp.local_groups.rule_editor.as_mut()
+                .is_some_and(|editor| editor.observe_review(frame, readable_review));
+            if readable_review && !rule_confirm {
+                ui.ctx().request_repaint();
+            }
             let field_rect = body.field;
             if let Some(cy) = body.title_y {
                 p.galley(pos2(left_in, cy), title, SpPalette::HIGH_EMPHASIS);
@@ -2331,8 +2389,8 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
             let field_focused = hit.as_ref().is_some_and(|h| h.focused);
             if field_focused { bp.focus.hide_ring(); }
             let white_field = bp.library_search_open || field_focused;
-            let (inner_field, text_size) = collection_editor_field_ink(field_rect, text_s);
             if visible_field {
+                let (inner_field, text_size) = collection_editor_field_ink(field_rect, text_s);
                 let field_painter = ui.painter().with_clip_rect(clip.intersect(field_rect));
                 zoo::paint_zoo_text_input(&field_painter, field_rect, "", "", white_field, vs);
                 let mut ft = f.t.clone();
@@ -2364,9 +2422,8 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
                 let canceled;
                 let mut rule_action = None;
                 if let Mode::Rules(key) = mode {
-                    if feedback_h > 0.0 && field_rect.bottom() + feedback_h <= by {
+                    if rule_preview.is_none() && feedback_h > 0.0 && field_rect.bottom() + feedback_h <= by {
                         let status = if let Some(e) = rule_status { e.to_owned() }
-                            else if let Some((count, added, removed)) = rule_preview { format!("{}: {count} (+{added} / −{removed})", t!("Games")) }
                             else { t!("Filter rule: {rule}", rule = t!("Search")).to_owned() };
                         let p = ui.painter().with_clip_rect(clip);
                         super::paint::line(&p, pos2(field_rect.left(), field_rect.bottom() + 12.0 * vs),
@@ -2374,8 +2431,9 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
                     }
                     canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip,
                         Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, active, vs).activated
-                        || chrome.dismissed_outside) && active;
-                    let available = valid_target && active && TitleRule::new(&draft).is_ok();
+                        || chrome.dismissed_outside || back_key) && active;
+                    let available = valid_target && active && TitleRule::new(&draft).is_ok()
+                        && (rule_preview.is_none() || rule_confirm);
                     let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(7, key), save_r, clip,
                         Some(icons::CHECK), if rule_preview.is_some() { t!("Confirm") } else { t!("Continue") },
                         zoo::ZooButtonState::PrimaryBlue, false, available, vs);
@@ -2383,10 +2441,10 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
                         bp.local_groups.cancel();
                         bp.library_search_open = false;
                         ui.ctx().request_repaint();
-                    } else if available && !field_requested
+                    } else if available && first_draw && !repeated_confirm && !field_requested
                         && collection_d01_positive(ui, ready, save_hit.activated, card, save_r, clip.intersect(screen))
                     {
-                        rule_action = Some(key);
+                        rule_action = Some((key, rule_confirm));
                     }
                 } else if let Mode::Rename(key) = mode {
                     if let Some(status) = rename_feedback.filter(|_| feedback_h > 0.0 && field_rect.bottom() + feedback_h <= by) {
@@ -2433,8 +2491,8 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
                     begin_local_collection_keyboard(bp, draft.chars().count(), ui.ctx());
                 }
                 drain_blocked_d01(&mut bp.focus, ready);
-                if let Some(key) = rule_action {
-                    step_title_rule(bp, f, owner, key, ui.ctx().cumulative_frame_nr());
+                if let Some((key, confirm)) = rule_action {
+                    step_title_rule(bp, f, owner, key, frame, confirm);
                     ui.ctx().request_repaint();
                 }
             } else {
@@ -3721,18 +3779,27 @@ struct RuleReview {
     removed: usize,
 }
 
+impl RuleReview {
+    fn matches_snapshot(&self, generation: u64, members: &BTreeSet<Member>, rows: &[CollectionCatalogRow]) -> bool {
+        self.generation == generation && &self.members == members
+            && self.matched_rows.iter().map(|row| (&row.member, &row.title))
+                .eq(rows.iter().map(|row| (&row.member, &row.title)))
+    }
+}
+
 struct RuleEditor {
     owner: SteamId,
     page_epoch: u64,
     key: u64,
     review: Option<RuleReview>,
     attempted_frame: Option<u64>,
+    review_visible_frame: Option<(u64, bool)>,
     error: Option<&'static str>,
 }
 
 impl RuleEditor {
     fn new(owner: SteamId, page_epoch: u64, key: u64) -> Self {
-        Self { owner, page_epoch, key, review: None, attempted_frame: None, error: None }
+        Self { owner, page_epoch, key, review: None, attempted_frame: None, review_visible_frame: None, error: None }
     }
 
     fn bound(&self, owner: SteamId, page_epoch: u64, key: u64) -> bool {
@@ -3743,6 +3810,21 @@ impl RuleEditor {
         self.review.as_ref().filter(|review| TitleRule::new(draft).as_ref() == Ok(&review.rule))
     }
 
+    fn observe_review(&mut self, frame: u64, visible: bool) -> bool {
+        if !visible {
+            self.review_visible_frame = None;
+            return false;
+        }
+        if let Some((current, armed)) = self.review_visible_frame
+            && current == frame
+        {
+            return armed;
+        }
+        let armed = self.review_visible_frame.and_then(|(old, _)| old.checked_add(1)) == Some(frame);
+        self.review_visible_frame = Some((frame, armed));
+        armed
+    }
+
     fn accepts_frame(&mut self, frame: u64) -> bool {
         if self.attempted_frame == Some(frame) { return false; }
         self.attempted_frame = Some(frame);
@@ -3750,17 +3832,20 @@ impl RuleEditor {
     }
 }
 
-fn step_title_rule(bp: &mut BigPicture, f: &mut Frame, owner: SteamId, key: u64, frame: u64) {
+fn step_title_rule(bp: &mut BigPicture, f: &mut Frame, owner: SteamId, key: u64, frame: u64, confirm: bool) {
     let Some(mut editor) = bp.local_groups.rule_editor.take() else { return; };
     if !editor.bound(owner, bp.page_focus_epoch, key) || f.app.demo
         || super::identity::viewer(&f.app.state) != Some(owner) {
         bp.local_groups.cancel();
         return;
     }
-    if !editor.accepts_frame(frame) {
+    // Never turn Continue or a clipped review into a write. A write must
+    // refer to the same draft whose full review was shown in a prior frame.
+    if confirm != editor.review_for(&bp.local_groups.draft).is_some() || !editor.accepts_frame(frame) {
         bp.local_groups.rule_editor = Some(editor);
         return;
     }
+    editor.review_visible_frame = None;
     let outcome = (|| {
         let rule = TitleRule::new(&bp.local_groups.draft)?;
         let mut fresh = Shelf::load(owner)?;
@@ -3776,9 +3861,7 @@ fn step_title_rule(bp: &mut BigPicture, f: &mut Frame, owner: SteamId, key: u64,
         let matched_rows: Vec<_> = catalog.iter().filter(|row| members.contains(&row.member)).cloned().collect();
         let generation = fresh.generation();
         if let Some(review) = editor.review.take().filter(|r| r.rule == rule) {
-            if review.generation != generation || review.members != members
-                || !review.matched_rows.iter().map(|row| (&row.member, &row.title))
-                    .eq(matched_rows.iter().map(|row| (&row.member, &row.title))) {
+            if !review.matches_snapshot(generation, &members, &matched_rows) {
                 return Err(Error::Stale);
             }
             if super::identity::viewer(&f.app.state) != Some(owner) { return Err(Error::Account); }
@@ -5303,6 +5386,76 @@ mod tests {
         assert!(local.cancel());
         assert!(local.rule_editor.is_none());
         assert_eq!(local.reveal_group, Some(GroupReturn::Group(70)));
+    }
+
+    #[test]
+    fn w53_title_rule_preview_is_complete_at_short_and_scaled_sizes() {
+        let ctx = egui::Context::default();
+        let status = "Games: 1234 (+56 / −789)";
+        for (width, height, text_s, expected, compact) in [
+            (380.0, 120.0, 1.0, true, true),
+            (380.0, 120.0, 1.5, true, true),
+            (380.0, 280.0, 1.5, true, false),
+            (380.0, 280.0, 1.0, true, false),
+            (380.0, 58.0, 1.5, false, false),
+        ] {
+            let card = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(card), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(card);
+                let body = collection_editor_measured_body(card, 1.0, false, 42.0, 24.0 * text_s + 7.0);
+                if let Some(review) = collection_rule_preview(&p, card, body, status, 1.0, text_s) {
+                    let bounds = Rect::from_min_size(review.origin, review.galley.size());
+                    assert!(card.contains_rect(bounds));
+                    assert!(review.actions.iter().all(|r| r.top() > bounds.bottom()));
+                    let is_compact = review.compact;
+                    p.galley(review.origin, review.galley, SpPalette::FIELD_LABEL);
+                    result = Some(is_compact);
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert_eq!(result, expected.then_some(compact), "{width}x{height}, scale {text_s}");
+            assert_eq!(preview_labels(&out).iter().any(|label| label == status), expected,
+                "the real painter must emit the complete numeric review");
+        }
+    }
+
+    #[test]
+    fn w53_title_rule_requires_a_readable_prior_frame_and_same_snapshot() {
+        let mut editor = RuleEditor::new(41, 3, 70);
+        // First independent input computes, but cannot confirm.
+        assert!(editor.accepts_frame(10));
+        assert!(!editor.observe_review(10, false));
+        let row = CollectionCatalogRow { owner: 41, login: 5, member: Member::Steam(7),
+            title: "Cat Adventure".into(), route: CollectionMemberRoute::Steam(7), facts: Default::default() };
+        editor.review = Some(RuleReview { generation: 4, rule: TitleRule::new("Cat").unwrap(),
+            members: [Member::Steam(7)].into(), matched_rows: vec![row.clone()], added: 1, removed: 0 });
+        assert!(!editor.accepts_frame(10));
+        assert!(!editor.observe_review(11, false));
+        assert!(!editor.observe_review(12, true));
+        assert!(!editor.observe_review(12, true), "a second pass is not a second frame");
+        assert!(editor.observe_review(13, true));
+        assert!(!editor.observe_review(13, false), "clipping wins over an earlier pass");
+        assert!(!editor.observe_review(13, true));
+        assert!(editor.observe_review(14, true));
+        assert!(!editor.bound(42, 3, 70));
+        assert!(editor.review_for("Dog").is_none());
+        let review = editor.review_for("Cat").unwrap();
+        let members = [Member::Steam(7)].into();
+        assert!(review.matches_snapshot(4, &members, std::slice::from_ref(&row)));
+        assert!(!review.matches_snapshot(5, &members, std::slice::from_ref(&row)));
+        let mut changed = row;
+        changed.title.push('!');
+        assert!(!review.matches_snapshot(4, &members, &[changed]));
+        // Only one second input can be accepted; Cancel retires the draft
+        // and recovers the same card without touching the Shelf.
+        assert!(editor.accepts_frame(14));
+        assert!(!editor.accepts_frame(14));
+        let mut local = Local { mode: Mode::Rules(70), rule_editor: Some(editor), ..Local::default() };
+        assert!(local.cancel());
+        assert!(local.rule_editor.is_none());
+        assert_eq!(local.reveal_group, Some(GroupReturn::Group(70)));
+        assert!(local.shelf.is_none());
     }
 
     #[test]
