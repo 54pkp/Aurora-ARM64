@@ -96,7 +96,7 @@ struct PickerState {
     reflow_frame: Option<u64>,
     retired_contact: Option<u64>,
     reveal: bool,
-    settings_reveal_frame: Option<u64>,
+    reveal_frame: Option<u64>,
     drag: Option<ScrollDrag>,
 }
 
@@ -522,12 +522,14 @@ fn show_catalog_impl(
         .unwrap_or_default();
     let option_snapshot = Id::new((options, selected, submenu, cancel));
     let replaced = state.options.is_some_and(|old| old != option_snapshot);
-    // For native settings, keep the triggering and the reveal paints separate,
-    // including extra egui passes. A new edge cannot activate the moving row.
-    let apply_settings_reveal = native_settings && state.reveal && !replaced
+    // The shared picker separates the trigger and reveal paints, including
+    // extra egui passes. The compatibility-specific entry keeps its existing
+    // synchronous reveal policy; all other sheets require a fresh edge.
+    let deferred_reveal = !compatibility_reveal;
+    let apply_deferred_reveal = deferred_reveal && state.reveal && !replaced
         && state.frame != Some(frame);
-    let reveal_only = !replaced && ((compatibility_reveal && state.reveal)
-        || (native_settings && (state.reveal || state.settings_reveal_frame == Some(frame))));
+    let reveal_only = !replaced && (state.reveal
+        || (deferred_reveal && state.reveal_frame == Some(frame)));
     let (wheel, position, pressed, down, released, contact, escape) = ui.input(|i| {
         let wheel = if i.pointer.hover_pos().is_some_and(|pt| body.contains(pt)) {
             i.smooth_scroll_delta.y
@@ -570,9 +572,9 @@ fn show_catalog_impl(
     if reset {
         state.active = None;
         state.offset = 0.0;
-        if native_settings {
+        if deferred_reveal {
             state.reveal = false;
-            state.settings_reveal_frame = None;
+            state.reveal_frame = None;
         }
         focus.by_pointer = false;
     }
@@ -601,7 +603,7 @@ fn show_catalog_impl(
     } else {
         (0.0, state.drag.is_some_and(|drag| drag.dragging))
     };
-    if reveal_only || reflow || !new_frame || (native_settings && retired)
+    if reveal_only || reflow || !new_frame || (deferred_reveal && retired)
         || focus.moved || focus.last_dir.is_some() || escape || wheel_reflow
     {
         focus.take_press();
@@ -611,7 +613,7 @@ fn show_catalog_impl(
         // don't let a contact from a different rectangle move or choose focus.
         focus.retire_drawer_pointer_for_repaint();
     }
-    let reveal_offset = state.reveal && (!native_settings || apply_settings_reveal);
+    let reveal_offset = state.reveal && (!deferred_reveal || apply_deferred_reveal);
     let previous = Some((if !reflow && !reveal_offset {
         state.active.unwrap_or(usize::MAX)
     } else { usize::MAX }, state.offset));
@@ -624,11 +626,11 @@ fn show_catalog_impl(
         gap5_geometry::scroll(previous, active, above, above + rows[active].height,
             body.height(), total, scroll_input)
     };
-    if !native_settings || apply_settings_reveal {
+    if !deferred_reveal || apply_deferred_reveal {
         state.reveal = false;
     }
-    if apply_settings_reveal {
-        state.settings_reveal_frame = Some(frame);
+    if apply_deferred_reveal {
+        state.reveal_frame = Some(frame);
     }
     let p = p.with_clip_rect(body);
     let mut y = body.top() - offset + top_pad;
@@ -664,10 +666,9 @@ fn show_catalog_impl(
             });
         }
         if hit.activated && available(i) && !scrolling && !wheel_reflow && !reveal_only {
-            let pointer_pick = hit.response.as_ref().is_some_and(|response| response.clicked());
             let fully_revealed = rect.top() + 0.01 >= body.top()
                 && rect.bottom() - 0.01 <= body.bottom();
-            if target_fits && (fully_revealed || (pointer_pick && !settings)) {
+            if target_fits && fully_revealed {
                 picked = Some(i);
             } else {
                 // A partly visible multiline option can still expose a real
@@ -676,7 +677,7 @@ fn show_catalog_impl(
                 if settings {
                     focus.current = Some(row_id(i));
                 }
-                if native_settings {
+                if deferred_reveal {
                     // Retire the trigger's capture; the reveal paint cannot
                     // reuse it, even if primary release is replayed.
                     state.retired_contact = contact.then_some(frame);
@@ -1301,6 +1302,96 @@ mod tests {
             pressed: true, repeat: false, modifiers: Modifiers::NONE };
         assert_eq!(draw(shifted, vec![escape], true),
             vec![SpDropdownOutcome::Cancelled, SpDropdownOutcome::Open]);
+    }
+
+    #[test]
+    fn w53_generic_picker_clipped_pointer_reveals_before_fresh_confirm() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(440.0, 520.0));
+        let aperture = Rect::from_min_size(pos2(39.0, 21.0), vec2(310.0, 248.0));
+        let label = "Choix\navanc\u{e9}";
+        let rows = ["Auto", label, "Other", "Cancel"];
+        for touch in [false, true] {
+            let ctx = test_context();
+            ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+            super::super::settings_paint::publish_native_text_scale(&ctx, 150);
+            let mut textures = FrameTextures::default();
+            let mut focus = Focus::default();
+            let root = Id::unique(("generic clipped picker root", touch));
+            focus.current = Some(root);
+            let key = root.with("upper aperture");
+            let mut draw = |events, duplicate| {
+                let mut results = Vec::new();
+                let mut output = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(aperture);
+                    focus.begin_drawer(ui, None, false, |_| false, false);
+                    let mut present = || show(ui, &mut focus, screen, key, Menu::Language,
+                        &rows, Some(0), 1.0, 1.5);
+                    results.push(present());
+                    if duplicate { results.push(present()); }
+                });
+                textures.finish(&mut output);
+                let painted = output.shapes.iter().find_map(|paint| {
+                    let egui::Shape::Text(text) = &paint.shape else { return None; };
+                    (text.galley.job.text == label).then(|| {
+                        (text.galley.rect.translate(text.pos.to_vec2()), paint.clip_rect)
+                    })
+                });
+                (results, painted)
+            };
+            let state = || ctx.data(|d| d.get_temp::<PickerState>(key.with("picker-state")).unwrap());
+            let edge = |pos, pressed, contact| {
+                let mut events = vec![Event::PointerMoved(pos)];
+                if touch {
+                    events.push(Event::Touch {
+                        device_id: egui::TouchDeviceId(1), id: egui::TouchId(contact),
+                        phase: if pressed { TouchPhase::Start } else { TouchPhase::End },
+                        pos, force: None,
+                    });
+                }
+                events.push(Event::PointerButton {
+                    pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                });
+                events
+            };
+
+            let (opened, painted) = draw(vec![], false);
+            assert_eq!(opened, [SpDropdownOutcome::Open]);
+            let geometry = state().geometry.unwrap();
+            assert_eq!(geometry.clip, aperture);
+            assert!(aperture.contains_rect(geometry.body));
+            let (label_rect, label_clip) = painted.expect("visible part of translated label");
+            assert!(!label_clip.contains_rect(label_rect));
+            let hit = ctx.read_response(key.with(1usize)).expect("registered clipped row").interact_rect;
+            assert!(hit.height() >= paint::MIN_HIT_TARGET_PX);
+            let point = hit.center();
+            assert_eq!(draw(edge(point, true, 1), false).0, [SpDropdownOutcome::Open]);
+            assert_eq!(draw(edge(point, false, 1), true).0,
+                [SpDropdownOutcome::Open, SpDropdownOutcome::Open]);
+            assert!(state().reveal);
+            assert_eq!(state().active, Some(1));
+
+            // Simulate pressing again before the new rectangle is witnessed.
+            assert_eq!(draw(edge(point, true, 2), false).0, [SpDropdownOutcome::Open]);
+            assert_eq!(draw(edge(point, false, 2), false).0, [SpDropdownOutcome::Open]);
+            let (_, painted) = draw(vec![], false);
+            let (label_rect, label_clip) = painted.expect("complete translated label");
+            assert!(label_clip.contains_rect(label_rect));
+            let revealed = ctx.read_response(key.with(1usize)).expect("revealed row").interact_rect;
+            let point = revealed.center();
+            assert_eq!(draw(edge(point, true, 3), false).0, [SpDropdownOutcome::Open]);
+            assert_eq!(draw(edge(point, false, 3), true).0,
+                [SpDropdownOutcome::Selected(1), SpDropdownOutcome::Open]);
+
+            let back = Event::Key { key: egui::Key::Escape, physical_key: None,
+                pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            assert_eq!(draw(vec![], false).0, [SpDropdownOutcome::Open]);
+            assert_eq!(draw(vec![back], true).0,
+                [SpDropdownOutcome::Cancelled, SpDropdownOutcome::Open]);
+        }
     }
 
     #[test]
