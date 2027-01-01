@@ -304,6 +304,19 @@ fn sort_preedit_preview(text: &str, active: Option<&Range<usize>>) -> (String, R
 }
 
 impl SortNameNativeIme {
+    fn accepts_commit(&self, allowed: bool) -> bool {
+        allowed && self.preedit != SortNamePreedit::None
+    }
+
+    fn retire_layout(&mut self) {
+        // Keep the viewport's owed latch. A queued terminal event still has
+        // to drain, but may not write into the draft under the new layout.
+        self.offered = None;
+        self.preedit = SortNamePreedit::None;
+        self.preview.clear();
+        self.preview_active = 0..0;
+    }
+
     fn retire_cleared(&mut self) -> bool {
         if self.preedit != SortNamePreedit::Cleared {
             return false;
@@ -354,7 +367,7 @@ impl SortNameNativeIme {
                     ImeEvent::Commit(text) => {
                         // A current word may legitimately clear its preview just
                         // before Commit. A bare or retired tail has no owner.
-                        if allowed && self.preedit != SortNamePreedit::None {
+                        if self.accepts_commit(allowed) {
                             accepted_commit = true;
                             committed.push_str(text);
                         } else {
@@ -509,6 +522,36 @@ impl Editor {
             || (self.keyboard.caret, self.keyboard.selected_all) != before_caret
     }
 
+    // OSK layout changes are local to this draft. The platform IME owns a
+    // separate preview, so discarding the OSK's spelling alone does not
+    // retire the previous layout's platform Commit.
+    fn retire_native_layout(&mut self, previous: &'static str) -> bool {
+        if self.keyboard.qa_language() == previous {
+            return false;
+        }
+        self.native_ime.retire_layout();
+        true
+    }
+
+    fn take_native_frame(&mut self, ctx: &egui::Context, armed: bool) -> (bool, bool) {
+        let previous = self.keyboard.qa_language();
+        if armed {
+            // Sync before admitting platform events, not only in draw_overlay.
+            self.keyboard.sync_prefs(ctx);
+        }
+        let layout_changed = self.retire_native_layout(previous);
+        let event = ctx.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+        let allowed = armed && !layout_changed;
+        let (text, captured) = self.native_ime.take(ctx, allowed);
+        if armed && captured && event {
+            self.keyboard.retire_for_physical_text();
+            self.keyboard.reserve_physical_draft_frame(ctx);
+            self.native_commit_draft(&text);
+            ctx.request_repaint();
+        }
+        (captured, layout_changed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn step_overlay(
         &mut self,
@@ -535,6 +578,7 @@ impl Editor {
         overlay.set_clip_rect(bounds);
         #[cfg(any(test, target_os = "linux"))]
         let spelling = self.keyboard.draft_spelling();
+        let previous_language = self.keyboard.qa_language();
         let mut actions = osk::draw_overlay(
             &mut self.keyboard,
             &overlay,
@@ -552,14 +596,15 @@ impl Editor {
                 ..Default::default()
             },
         );
-        if native {
-            // The live platform controls this composition. Still let
+        let layout_changed = self.retire_native_layout(previous_language);
+        if native || layout_changed {
+            // The platform composition or the layout transition owns this frame. Still let
             // the owner's physical Back or on-screen Cancel close it.
             actions.retain(|op| matches!(op, osk::OverlayAction::Hide | osk::OverlayAction::Escape));
         }
         let caret_idle = actions.is_empty()
             && !edit_frame && !was_composing && !self.keyboard.composing()
-            && !had_popup && !self.keyboard.has_extended_popup()
+            && !layout_changed && !had_popup && !self.keyboard.has_extended_popup()
             && !enter && !confirm && dir.is_none();
         if composing && !actions.is_empty()
             && actions.iter().all(|op| matches!(op, osk::OverlayAction::Char(_)))
@@ -1053,21 +1098,13 @@ pub(super) fn draw(
         let (dir, confirm) = take_private_beta_edges(&ctx, Some(ed.scope));
         let enter = take_enter(&ctx);
         let mut caret_idle = false;
-        let native = if stable_pass {
-            let event = ctx.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
-            let (text, captured) = ed.native_ime.take(&ctx, armed);
-            if armed && captured && event {
-                ed.keyboard.retire_for_physical_text();
-                ed.keyboard.reserve_physical_draft_frame(&ctx);
-                ed.native_commit_draft(&text);
-                ctx.request_repaint();
-            }
-            captured
+        let (native, layout_changed) = if stable_pass {
+            ed.take_native_frame(&ctx, armed)
         } else {
             // A discarded pass may replay the raw event list. Do not
             // reopen the IME transaction or route its tail to another field.
             discard_private_beta_events(&ctx);
-            false
+            (false, false)
         };
         if armed {
             let was_composing = ed.keyboard.composing();
@@ -1076,7 +1113,8 @@ pub(super) fn draw(
             let composing = ed.keyboard.composing();
             let had_popup = ed.keyboard.has_extended_popup();
             let enter_action = sort_name_enter(enter, was_composing, composing,
-                edit_frame || had_popup || dir.is_some() || confirm || touching, &ed.native_ime.preedit);
+                layout_changed || edit_frame || had_popup || dir.is_some() || confirm || touching,
+                &ed.native_ime.preedit);
             apply = enter_action == SortNameEnter::Apply && !ed.invalid;
             ed.keyboard.field_rect = Some(l.field);
             ed.keyboard.sync_target(field_id(ed.scope), &ed.draft);
@@ -1984,6 +2022,168 @@ mod tests {
         let successor=binding(&bp,Some(7),3).unwrap();
         assert!(!next.current(successor,egui::ViewportId::ROOT,21));
         assert_ne!(field_id(scope),field_id(successor));
+    }
+
+    #[test]
+    fn m42m_sort_name_globe_retires_native_tail_and_touch_picks_one_bounded_word() {
+        use crate::bigpicture::osk_prefs::{OskInputLanguage, OskPreferences};
+        use egui::{Event, ImeEvent, Modifiers, PointerButton};
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let theme = ui::Theme::default();
+        let globe = Id::unique(("bp-osk-k", 4usize, 1usize));
+        let touch = |at, pressed| vec![
+            Event::PointerMoved(at),
+            Event::PointerButton { pos: at, button: PointerButton::Primary, pressed,
+                modifiers: Modifiers::NONE },
+        ];
+        let prefix = "界".repeat(MAX_CHARS - 6);
+        let suffix = "👩‍💻末";
+        let original = format!("{prefix}{suffix}");
+
+        for scale in [1.0_f32, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.open(Page::GameManage(42), 1.0);
+            bp.manage.property_tab = GamePropertiesTab::Customization;
+            let scope = binding(&bp, Some(7), 3).unwrap();
+            let mut ed = ime_editor(scope, &original);
+            ed.keyboard.allow_pinyin(true);
+            ed.keyboard.instant_menus = true;
+            ed.keyboard.nav_sounds = false;
+            osk::publish_overlay_preferences_for_test(&ctx, OskPreferences {
+                enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+                current_layout: Some(OskInputLanguage::ZhCnPinyin),
+                ..Default::default()
+            });
+            crate::bigpicture::steam_skin_switch::publish_active_skin(
+                &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+
+            let mut now = 1.0;
+            let mut step = |ed: &mut Editor, textures: &mut crate::test_textures::FrameTextures,
+                            events: Vec<Event>| {
+                now += 0.1;
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), focused: true, events,
+                    ..Default::default()
+                };
+                let vp = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+                vp.native_pixels_per_point = Some(scale);
+                vp.focused = Some(true);
+                let mut apply = false;
+                let mut close = false;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let ctx = ui.ctx().clone();
+                    if ctx.current_pass_index() != 0 || ctx.will_discard() {
+                        return;
+                    }
+                    let touching = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+                    reserve_enter(&ctx);
+                    let enter = take_enter(&ctx);
+                    let (native, layout_changed) = ed.take_native_frame(&ctx, true);
+                    let was_composing = ed.keyboard.composing();
+                    let edit_frame = native || ed.edit_physical_draft(&ctx, true);
+                    let composing = ed.keyboard.composing();
+                    let popup = ed.keyboard.has_extended_popup();
+                    let enter_action = sort_name_enter(enter, was_composing, composing,
+                        layout_changed || edit_frame || touching || popup, &ed.native_ime.preedit);
+                    apply = enter_action == SortNameEnter::Apply && !ed.invalid;
+                    if !apply {
+                        ed.keyboard.field_rect = Some(Rect::from_min_size(pos2(40.0, 60.0), vec2(320.0, 40.0)));
+                        ed.keyboard.sync_target(field_id(ed.scope), &ed.draft);
+                        let (_, should_close, should_apply) = ed.step_overlay(ui, &theme, scale,
+                            screen, now, None, false, enter, enter_action,
+                            native, edit_frame, was_composing, composing, popup);
+                        close = should_close;
+                        apply = should_apply;
+                    }
+                    ed.native_ime.offered = Some(ctx.cumulative_frame_nr());
+                });
+                textures.finish(&mut out);
+                (close, apply)
+            };
+
+            assert_eq!(step(&mut ed, &mut textures, vec![]), (false, false));
+            assert_eq!(step(&mut ed, &mut textures, vec![]), (false, false));
+            ed.keyboard.caret = MAX_CHARS - 6;
+            assert_eq!(step(&mut ed, &mut textures, vec![sort_preedit("jiu")]), (false, false));
+            assert_eq!(ed.native_ime.preview, "jiu");
+            assert_eq!(ed.keyboard.qa_language(), "ZhCnPinyin");
+
+            let at = ctx.read_response(globe).expect("real Globe cap").rect.center();
+            assert_eq!(step(&mut ed, &mut textures, touch(at, true)), (false, false));
+            let mut release = touch(at, false);
+            release.push(sort_enter(true));
+            assert_eq!(step(&mut ed, &mut textures, release), (false, false));
+            assert_eq!(ed.keyboard.qa_language(), "EnUsQwerty");
+            assert!(ed.native_ime.preview.is_empty(), "old platform preedit must disappear on layout change");
+            assert_eq!(step(&mut ed, &mut textures, vec![sort_enter(false)]), (false, false));
+            assert_eq!(step(&mut ed, &mut textures, vec![
+                sort_preedit(""), Event::Ime(ImeEvent::Commit("旧".into())), sort_enter(true),
+            ]), (false, false));
+            assert_eq!(ed.draft, original, "old native terminal and Enter are not an edit");
+            assert_eq!(step(&mut ed, &mut textures, vec![sort_enter(false)]), (false, false));
+
+            let at = ctx.read_response(globe).expect("new layout Globe cap").rect.center();
+            assert_eq!(step(&mut ed, &mut textures, touch(at, true)), (false, false));
+            assert_eq!(step(&mut ed, &mut textures, touch(at, false)), (false, false));
+            assert_eq!(ed.keyboard.qa_language(), "ZhCnPinyin");
+            ed.keyboard.seed_bounded_pinyin_fixture("nihao");
+            assert_eq!(step(&mut ed, &mut textures, vec![]), (false, false));
+            let at = ed.keyboard.painted_bounded_candidate_fixture(0)
+                .expect("real first Pinyin candidate rect").center();
+            assert_eq!(step(&mut ed, &mut textures, touch(at, true)), (false, false));
+            let mut release = touch(at, false);
+            release.push(sort_enter(true));
+            assert_eq!(step(&mut ed, &mut textures, release), (false, false));
+            let expected = format!("{prefix}你好{suffix}");
+            assert_eq!(ed.draft, expected);
+            assert_eq!(ed.draft.chars().count(), MAX_CHARS);
+            assert_eq!(ed.keyboard.caret, MAX_CHARS - 4);
+            assert_eq!(step(&mut ed, &mut textures, vec![sort_enter(true)]), (false, false));
+            assert_eq!(ed.draft, expected, "held Enter cannot submit or insert the word twice");
+
+            // Same actual private Back route, not a manual draft clear.
+            let base = ed.base.clone();
+            let old_id = ed.overlay_id();
+            let h: Handle = Arc::new(Mutex::new(Some(ed)));
+            let mut cancelled = false;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                {
+                    let mut slot = h.lock().unwrap();
+                    if let Some(ed) = slot.as_mut() {
+                        ed.last_frame = frame;
+                        publish(ui.ctx(), ed, &h, frame);
+                    }
+                }
+                cancelled |= consume_private_beta_editor_back(&mut bp, ui.ctx(), Some(7), 3);
+            });
+            textures.finish(&mut out);
+            assert!(cancelled);
+            assert!(h.lock().unwrap().is_none());
+            assert_eq!(bp.focus.current, Some(field_id(scope)));
+
+            let mut reopened = Editor::new(scope, base, ctx.cumulative_frame_nr(), egui::ViewportId::ROOT);
+            assert_eq!(reopened.draft, original);
+            assert_ne!(reopened.overlay_id(), old_id);
+            // Re-arm only a fresh visit: a bare old terminal plus a new Enter
+            // edge cannot leak the canceled text to a second game.
+            bp.open(Page::GameManage(43), 2.0);
+            bp.manage.property_tab = GamePropertiesTab::Customization;
+            let next_scope = binding(&bp, Some(7), 3).unwrap();
+            assert_ne!(field_id(next_scope), field_id(scope));
+            assert!(!reopened.current(next_scope, egui::ViewportId::ROOT, reopened.last_frame));
+            let next = "另一个游戏👩‍💻";
+            reopened = ime_editor(next_scope, next);
+            assert_eq!(step(&mut reopened, &mut textures, vec![sort_enter(false)]), (false, false));
+            assert_eq!(step(&mut reopened, &mut textures, vec![
+                Event::Ime(ImeEvent::Commit("串入".into())), sort_enter(true),
+            ]), (false, false));
+            assert_eq!(reopened.draft, next);
+        }
     }
 
     #[test]
