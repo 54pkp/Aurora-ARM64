@@ -841,6 +841,9 @@ fn install_chrome_footer_test_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fixture_fonts(false, None));
 }
 
+#[cfg(test)]
+use self::install_chrome_footer_test_fonts as install_main_menu_test_fonts;
+
 include!("../../../apps/desktop/src/bigpicture/steam_ui/chrome_paint.rs");
 // Mirror model::{AppId, SteamId} used by the production Home include.
 // Keep the paint-only harness independent of the application/model crates.
