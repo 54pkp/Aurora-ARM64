@@ -2380,6 +2380,138 @@ mod tests {
     }
 
     #[test]
+    fn m42i_same_friend_redial_drops_old_failure_during_new_report_and_leaves_once() {
+        for peer_declines in [false, true] {
+            let mut m = scoped_machine();
+            let session = m.session_scope().unwrap();
+            assert_eq!(op(&mut m, VoiceOp::CallFriend(FRIEND)), [Action::Connect]);
+            let old = m.call_scope().unwrap();
+            link_up(&mut m);
+            reply(&mut m, Reply::Requested(Ok(55)));
+            assert!(notice(&mut m, Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: true })
+                .contains(&Action::Report { voice_chat: 55, session: SESSION }));
+            // The Report RPC and engine are still outstanding when the first call closes.
+            let closed = if peer_declines {
+                notice(&mut m, Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: false })
+            } else {
+                op(&mut m, VoiceOp::Leave)
+            };
+            let why = if peer_declines { CallEnd::Declined } else { CallEnd::Finished };
+            assert_eq!(closed, [Action::Transmit(false), Action::StopEngine, Action::EndCall(old), Action::Ended(why)]);
+
+            assert_eq!(op(&mut m, VoiceOp::CallFriend(FRIEND)), [Action::Connect]);
+            let new = m.call_scope().unwrap();
+            assert_eq!((old.session, old.target), (new.session, new.target));
+            assert_ne!(old.generation, new.generation);
+            assert!(link_up(&mut m).contains(&Action::RingTimer));
+            // Still ringing: checking only the current phase would time out this redial.
+            assert!(m.handle_call(old, Input::RingTimeout).is_empty());
+            assert_eq!(phase(&m), Some(CallPhase::Ringing));
+            reply(&mut m, Reply::Requested(Ok(56)));
+            assert!(notice(&mut m, Notice::CallResponse { voice_chat: 56, from: FRIEND, accepted: true })
+                .contains(&Action::Report { voice_chat: 56, session: SESSION }));
+            // Both attempts actually reached Report; the verb, account and peer all match.
+            assert!(m.handle_call(old, Input::Reply(Reply::Reported(Err("late old report".into())))).is_empty());
+            assert!(m.handle_session(session, Input::Notice(Notice::Ended { voice_chat: 55 })).is_empty());
+            assert_eq!(m.call_scope(), Some(new));
+            assert_eq!(phase(&m), Some(CallPhase::Connecting));
+            assert!(m.handle_call(new, Input::Reply(Reply::Reported(Ok(())))).contains(&Action::Transmit(false)));
+            assert_eq!(phase(&m), Some(CallPhase::InCall));
+            assert!(m.handle_call(old, Input::Engine(EngineEvent::Failed("late old transport".into()))).is_empty());
+            assert_eq!(m.call_scope(), Some(new));
+            assert!(m.muted() && !m.microphone_authorized());
+            assert_eq!(op(&mut m, VoiceOp::Leave), [
+                Action::Transmit(false), Action::StopEngine, Action::EndCall(new), Action::Ended(CallEnd::Finished),
+            ]);
+            assert!(m.call_scope().is_none() && op(&mut m, VoiceOp::Leave).is_empty());
+        }
+    }
+
+    #[test]
+    fn m42i_friend_callback_after_timeout_or_connected_hangup_honors_only_current_failure() {
+        for answered in [false, true] {
+            let mut m = scoped_machine();
+            if answered {
+                in_friend(&mut m);
+            } else {
+                op(&mut m, VoiceOp::CallFriend(FRIEND));
+                link_up(&mut m);
+                reply(&mut m, Reply::Requested(Ok(55)));
+            }
+            let old = m.call_scope().unwrap();
+            if answered {
+                assert!(m.grant_microphone(old).contains(&Action::Transmit(true)));
+                assert!(op(&mut m, VoiceOp::Leave).contains(&Action::EndCall(old)));
+            } else {
+                assert!(m.handle_call(old, Input::RingTimeout).contains(&Action::Ended(CallEnd::NoAnswer)));
+            }
+            assert!(m.call_scope().is_none() && !m.microphone_authorized());
+
+            assert_eq!(notice(&mut m, Notice::CallRequested { from: FRIEND, voice_chat: 56 }), [Action::Ring(true)]);
+            let fresh = m.invitation(FRIEND).unwrap();
+            assert!(op(&mut m, VoiceOp::Accept(fresh)).contains(&Action::AnswerCall {
+                friend: FRIEND, voice_chat: 56, accept: true,
+            }));
+            let new = m.call_scope().unwrap();
+            assert_ne!(new.generation, old.generation);
+            assert_eq!(reply(&mut m, Reply::Answered(Ok(()))), [Action::Connect]);
+            assert_eq!(link_up(&mut m), [Action::Report { voice_chat: 56, session: SESSION }]);
+            assert!(reply(&mut m, Reply::Reported(Ok(()))).contains(&Action::Transmit(false)));
+            assert!(notice(&mut m, Notice::Ended { voice_chat: 55 }).is_empty());
+            let failure = Input::Engine(EngineEvent::Failed("transport closed".into()));
+            assert!(m.handle_call(old, failure.clone()).is_empty());
+            assert_eq!(m.call_scope(), Some(new));
+            assert_eq!(phase(&m), Some(CallPhase::InCall));
+            assert!(m.muted() && !m.microphone_authorized());
+            // Same input, current generation: a genuine failure must still tear down.
+            assert_eq!(m.handle_call(new, failure), [
+                Action::Transmit(false), Action::StopEngine, Action::EndCall(new),
+                Action::Ended(CallEnd::Failed("transport closed".into())),
+            ]);
+            assert!(m.call_scope().is_none());
+        }
+    }
+
+    #[test]
+    fn m42i_expired_or_declined_invite_cannot_end_reopened_same_room() {
+        for expired in [false, true] {
+            let mut m = scoped_machine();
+            let session = m.session_scope().unwrap();
+            assert_eq!(notice(&mut m, Notice::CallRequested { voice_chat: 54, from: FRIEND }), [Action::Ring(true)]);
+            let invite = m.invitation(FRIEND).unwrap();
+            if expired {
+                assert_eq!(m.retire_invite(session, invite), [Action::Ring(false)]);
+            } else {
+                assert_eq!(op(&mut m, VoiceOp::Decline(invite)), [
+                    Action::AnswerCall { friend: FRIEND, voice_chat: 54, accept: false }, Action::Ring(false),
+                ]);
+            }
+            in_room(&mut m);
+            let old = m.call_scope().unwrap();
+            assert_eq!(op(&mut m, VoiceOp::Leave), [
+                Action::Transmit(false), Action::StopEngine, Action::RetireRoom(old), Action::Ended(CallEnd::Finished),
+            ]);
+            assert_eq!(op(&mut m, VoiceOp::JoinRoom { group: 10, room: 20 }), [Action::Connect]);
+            let new = m.call_scope().unwrap();
+            assert_eq!((old.session, old.target), (new.session, new.target));
+            assert_ne!(old.generation, new.generation);
+            assert_eq!(link_up(&mut m), [Action::JoinRoom { group: 10, room: 20 }]);
+            assert_eq!(reply(&mut m, Reply::Joined(Ok(78))), [Action::Report { voice_chat: 78, session: SESSION }]);
+            assert!(notice(&mut m, Notice::Ended { voice_chat: invite.voice_chat }).is_empty());
+            assert!(m.handle_call(old, Input::Engine(EngineEvent::Failed("old room".into()))).is_empty());
+            assert!(m.handle_call(new, Input::Reply(Reply::Reported(Ok(())))).contains(&Action::Transmit(false)));
+            assert!(notice(&mut m, Notice::Ended { voice_chat: 77 }).is_empty());
+            assert_eq!(m.call_scope(), Some(new));
+            assert_eq!(phase(&m), Some(CallPhase::InCall));
+            assert!(m.state().incoming_tickets.is_empty() && m.muted() && !m.microphone_authorized());
+            assert_eq!(op(&mut m, VoiceOp::Leave), [
+                Action::Transmit(false), Action::StopEngine, Action::RetireRoom(new), Action::Ended(CallEnd::Finished),
+            ]);
+            assert!(m.call_scope().is_none() && op(&mut m, VoiceOp::Leave).is_empty());
+        }
+    }
+
+    #[test]
     fn w40_zero_chat_identity_never_bind_or_report_and_can_explicitly_retry() {
         let mut m = scoped_machine();
         op(&mut m, VoiceOp::JoinRoom { group: 10, room: 20 });
