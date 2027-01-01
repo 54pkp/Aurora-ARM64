@@ -3663,6 +3663,7 @@ mod tests {
                     // Same context over both switch directions and a later pass;
                     // only the current pass may supply previous veil evidence.
                     for left_first in [true, false, true] {
+                        let mut sigmas = Vec::new();
                         let mut out = ctx.run_ui(
                             RawInput { screen_rect: Some(full), ..Default::default() },
                             |ui| {
@@ -3684,13 +3685,21 @@ mod tests {
                                 if left_first {
                                     qam();
                                 }
+                                sigmas = super::super::modal_backdrop_gl::take_test_glass_sigmas(ui.ctx());
                             },
                         );
                         textures.finish(&mut out);
+                        assert_eq!(sigmas, if has_glow { vec![8.0 * scale; 2] } else { vec![] });
 
                         let mut callbacks = Vec::new();
-                        let mut veils = Vec::new();
-                        let mut first_veil = None;
+                        use super::super::modal_backdrop_paint::veil_evidence;
+                        let panel = body.with_max_x(left_exposed.left());
+                        let panel_at = out.shapes.iter().position(|entry| matches!(&entry.shape,
+                            Shape::Rect(r) if r.rect == panel && r.fill == SpPalette::GREYNEUTRAL_2))
+                            .expect("the actual foreground drawer follows its veil");
+                        let veils = veil_evidence::parts(&ctx, &out, |index, r, clip|
+                            index < panel_at || r.fill == Color32::from_black_alpha(179)
+                            || clip == right_exposed || clip == footer);
                         for (i, entry) in out.shapes.iter().enumerate() {
                             match &entry.shape {
                                 Shape::Callback(mark) => {
@@ -3698,21 +3707,21 @@ mod tests {
                                     assert_eq!(mark.rect, entry.clip_rect);
                                     callbacks.push((i, mark.rect));
                                 }
-                                Shape::Rect(r) if r.fill == Color32::from_black_alpha(179) => {
-                                    assert_eq!(r.rect, entry.clip_rect);
-                                    first_veil.get_or_insert(i);
-                                    veils.push(r.rect);
-                                }
                                 _ => {}
                             }
                         }
 
                         let expected_veils = if left_first {
-                            vec![footer, body]
+                            vec![(footer, footer), (body, body)]
                         } else {
-                            vec![right_exposed, footer, remaining]
+                            // The second owner retains the body scissor.
+                            // Only the previously uncovered right strip has ink.
+                            vec![(right_exposed, right_exposed), (footer, footer), (remaining, body)]
                         };
-                        assert_eq!(veils, expected_veils, "{width}x{height} scale={scale} left_first={left_first}");
+                        assert_eq!(veils.iter().map(|&(_, r, clip, _)| (r, clip)).collect::<Vec<_>>(),
+                            expected_veils, "{width}x{height} scale={scale} left_first={left_first}");
+                        veil_evidence::assert_coverage(&veils, full, &[(body, 179), (footer, 179)]);
+                        assert!(veils.iter().all(|part| part.0 < panel_at));
                         let expected_callbacks = if !has_glow {
                             vec![]
                         } else if left_first {
@@ -3721,7 +3730,7 @@ mod tests {
                             vec![right_exposed, footer]
                         };
                         assert_eq!(callbacks.iter().map(|(_, rect)| *rect).collect::<Vec<_>>(), expected_callbacks);
-                        let first_veil = first_veil.expect("the shared backdrop actually paints a veil");
+                        let first_veil = veils.first().expect("the shared backdrop actually paints a veil").0;
                         assert!(callbacks.iter().all(|(i, _)| *i < first_veil));
                     }
                 }

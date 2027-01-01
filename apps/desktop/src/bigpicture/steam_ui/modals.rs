@@ -4594,10 +4594,14 @@ pub(crate) mod zoo {
     fn w52_scale_exit_d01_fades_outgoing_card_without_fading_next_layer() {
         // A sibling aperture needs its own veil; a nested one shares the
         // already-painted root veil. Both foreground ranges remain independent.
-        for (scale, nested) in [1.0, 1.15, 1.25, 1.42, 1.5]
-            .into_iter().flat_map(|s| [(s, false), (s, true)])
+        for (scale, nested, has_glow) in [1.0, 1.15, 1.25, 1.42, 1.5]
+            .into_iter().flat_map(|s| [false, true].into_iter()
+                .flat_map(move |nested| [false, true].map(|glow| (s, nested, glow))))
         {
             let ctx = egui::Context::default();
+            // The original dim-only path still runs; also exercise the real
+            // callback transport without invoking it on any graphics device.
+            let _owner = has_glow.then(|| super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true));
             let mut textures = crate::test_textures::FrameTextures::default();
             let animated = !motion_low_power();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 390.0));
@@ -4645,21 +4649,51 @@ pub(crate) mod zoo {
                     _ => None,
                 }).collect::<Vec<_>>();
                 let expected_dim = (255.0 * super::super::modal_backdrop_paint::D01_DIM * extent).round() as u8;
-                if cover && nested {
-                    // Once the settled child is painted, the shared veil is
-                    // raised in place, not painted twice or faded by the old guard.
-                    assert_eq!(fills(screen), vec![Color32::from_black_alpha(217)]);
-                    assert!(fills(next_screen).is_empty(), "nested child must not double-dim");
-                } else if extent > 0.0 {
-                    assert_eq!(fills(screen), vec![Color32::from_black_alpha(expected_dim)]);
-                } else {
-                    assert!(fills(screen).is_empty(), "zero extent leaves no veil");
-                }
+                use super::super::modal_backdrop_paint::veil_evidence;
+                let veils = veil_evidence::parts(&ctx, &output, |_, r, _|
+                    r.corner_radius == CornerRadius::ZERO && r.blur_width == 0.0 && r.stroke.width == 0.0);
+                let mut claims = vec![(screen, expected_dim)];
                 if cover {
+                    claims.push((next_screen, 217));
                     assert_eq!(fills(next_mark), vec![next_ink]);
-                    if !nested {
+                }
+                veil_evidence::assert_coverage(&veils, viewport, &claims);
+                let mut callbacks = Vec::new();
+                for (i, entry) in output.shapes.iter().enumerate() {
+                    if let Shape::Callback(cb) = &entry.shape {
+                        assert!(cb.callback.is::<eframe::egui_glow::CallbackFn>());
+                        assert_eq!(cb.rect, entry.clip_rect);
+                        callbacks.push(cb.rect);
+                        let mut later_ink = veils.iter().filter(|part| part.1.intersect(cb.rect).is_positive());
+                        assert!(later_ink.clone().next().is_some() && later_ink.all(|part| i < part.0),
+                            "a blur must sample before any overlapping dim, never through the previous veil");
+                    }
+                }
+                let mut wanted_callbacks = Vec::new();
+                if has_glow && extent > 0.0 { wanted_callbacks.push(screen); }
+                if has_glow && cover && !nested { wanted_callbacks.push(next_screen); }
+                assert_eq!(callbacks, wanted_callbacks);
+                if cover && nested {
+                    // The old owner keeps its scissor and slot. The settled
+                    // child raises only its exact intersection, not the rim.
+                    assert!(veils.iter().all(|part| part.2 == screen));
+                    let strongest: Vec<_> = veils.iter().filter(|part| part.3 == 217).collect();
+                    assert_eq!(strongest.len(), 1);
+                    assert_eq!(strongest[0].1, next_screen);
+                    let mark_index = output.shapes.iter().position(|entry| matches!(&entry.shape,
+                        Shape::Rect(r) if r.rect == marker)).expect("outgoing foreground");
+                    assert!(veils.iter().all(|part| part.0 < mark_index),
+                        "raising strength must not move the old veil over the foreground");
+                } else {
+                    if extent > 0.0 {
+                        assert_eq!(fills(screen), vec![Color32::from_black_alpha(expected_dim)]);
+                    } else {
+                        assert!(fills(screen).is_empty(), "zero extent leaves no veil");
+                    }
+                    if cover {
                         assert_eq!(fills(next_screen), vec![Color32::from_black_alpha(217)]);
                     }
+                    assert!(veils.iter().all(|part| part.1 == part.2));
                 }
                 (foreground, fills(marker))
             };
@@ -4673,6 +4707,11 @@ pub(crate) mod zoo {
             let half = sample(2.15, 0.4, true);
             assert_eq!(half.0, entered.0, "an early exit keeps the last entry pose");
             assert_eq!(half.1, vec![ink.gamma_multiply(alpha * 0.5)]);
+            // Removing the settled child at unchanged host extent must also
+            // remove its strength; a sticky inner D9 would darken the old child region.
+            let uncovered = sample(2.16, 0.4, false);
+            assert_eq!(uncovered.0, half.0);
+            assert_eq!(uncovered.1, half.1);
             let quarter = sample(2.17, 0.2, false);
             assert_eq!(quarter.1, vec![ink.gamma_multiply(alpha * 0.25)]);
             assert!(sample(2.19, 0.0, false).1.is_empty(), "zero extent leaves no outgoing card");
