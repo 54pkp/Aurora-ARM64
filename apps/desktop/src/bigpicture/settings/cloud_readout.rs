@@ -2355,26 +2355,65 @@ mod tests {
 
     #[test]
     fn w52_unbound_cloud_settings_never_offers_old_actions_or_claims_a_result() {
-        let mut state = online_state(7, 8);
-        for (link, activity_reason, connection_reason) in [
-            (Link::Offline, t!("Reconnect to review"), t!("Offline")),
-            (Link::Reconnecting { attempt: 2, retry_in: 1 }, t!("Reconnecting…"), t!("Reconnecting…")),
-            (Link::Online, t!("Not yet verified"), t!("Not yet verified")),
+        for (lang, unavailable, offline, reconnect, review, unknown) in [
+            (i18n::Lang::English, "Cloud settings unavailable", "Offline", "Reconnecting…",
+                "Reconnect to review", "Not yet verified"),
+            (i18n::Lang::SimplifiedChinese, "云存档设置暂不可用", "离线", "正在重新连接…",
+                "重新连接后可查看详情", "尚未验证"),
         ] {
-            state.apply(&Event::Link(link));
-            let expected = format!("{}: {connection_reason}", t!("Cloud settings unavailable"));
-            for allowed in [false, true] {
-                let rows = rows_inner(&state, false, allowed, true, None, None, |_| false);
-                assert!(matches!(&rows[..], [
-                    Row::Toggle { key, enabled: false, on, note, .. },
-                    Row::Toggle { enabled: false, on: true, .. },
-                    Row::Info { value: gallery, .. }, Row::Info { value: activity, .. }
-                ] if key == "cloud-enable" && *on == allowed && note == &expected
-                    && gallery == activity_reason && activity == activity_reason));
-            }
+            crate::builtin::with_language(lang, || {
+                let mut state = online_state(7, 8);
+                let old = Event::CloudReport {
+                    report: model::CloudReport { app_id: 41, finished: 123, uploaded: 3, ..Default::default() },
+                    held_launch: None,
+                };
+                state.apply(&Event::CloudSyncing { app_id: 41 });
+                state.apply(&old);
+                assert_eq!(state.cloud.get(&41).map(|r| (r.finished, r.uploaded)), Some((123, 3)),
+                    "exercise a genuine completed transfer, not an empty fixture");
+                // First paint with a real previous result but no bound overview. Losing and
+                // recovering the UI link, or a late duplicate, cannot restore that authority.
+                for (new_login, link, activity_reason, connection_reason) in [
+                    (false, Link::Online, unknown, unknown),
+                    (false, Link::Offline, review, offline),
+                    (false, Link::Reconnecting { attempt: 2, retry_in: 1 }, reconnect, reconnect),
+                    (false, Link::Online, unknown, unknown),
+                    (true, Link::Online, unknown, unknown),
+                ] {
+                    if new_login {
+                        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+                        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+                        assert_eq!(state.launch_epoch, 9);
+                    }
+                    state.apply(&Event::Link(link));
+                    state.apply(&old);
+                    let expected = format!("{unavailable}: {connection_reason}");
+                    for (allowed, after_exit) in [(false, true), (true, true), (false, false), (true, false)] {
+                        let rows = rows_inner(&state, false, allowed, after_exit, None, None,
+                            |_| panic!("unbound settings must not construct a Library action"));
+                        // The scope Info is explanatory, never a measured quota. Match the whole
+                        // list: adding a result, enabling either policy or binding an action fails.
+                        assert!(matches!(&rows[..], [
+                            Row::Toggle { key, label, enabled: false, on, note, .. },
+                            Row::Toggle { key: after_key, label: after_label, enabled: false, on: after, .. },
+                            Row::Info { label: gallery_label, value: gallery },
+                            Row::Info { label: activity_label, value: activity },
+                            Row::Info { label: quota_label, value: scope },
+                        ] if key == "cloud-enable" && label == t!("Enable Steam Cloud")
+                            && *on == allowed && note == &expected
+                            && after_key == "cloud-manage-after-game" && after_label == t!("Screenshot management")
+                            && *after == after_exit
+                            && gallery_label == t!("Open screenshot manager") && gallery == activity_reason
+                            && activity_label == t!("Cloud activity") && activity == activity_reason
+                            && quota_label == t!("Account cloud quota")
+                            && scope == t!("Steam reports usage and limits per game; no account total is available here.")),
+                            "unbound Cloud rows: {lang:?} / {link:?} / relogin={new_login} / saved policies {allowed},{after_exit}");
+                    }
+                }
+                assert_eq!(unbound_activity(&state, true), t!("Unavailable in Demo mode"));
+                assert_eq!(unbound_activity(&State::default(), false), t!("No current account data"));
+            });
         }
-        assert_eq!(unbound_activity(&state, true), t!("Unavailable in Demo mode"));
-        assert_eq!(unbound_activity(&State::default(), false), t!("No current account data"));
     }
 
     #[test]

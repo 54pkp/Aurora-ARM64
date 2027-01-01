@@ -9734,6 +9734,8 @@ mod tests {
         let ticket = client.voice_room_ticket(session, 22, 8).unwrap();
         let other = client.voice_room_ticket(session, 22, 9).unwrap();
         assert_eq!(state.persona(old.steam_id).display_name(), state.persona(next.steam_id).display_name());
+        assert!(!RoomMembership::read(&state, ticket).unwrap().current(&state, other),
+            "equal names and identical occupants do not transfer a Join review");
         let scope = call_scope;
         let peer_status = |s: &State, person| {
             let room = confirmed_room_roster(s, &client, ticket).map(|(room, _)| room);
@@ -9743,8 +9745,19 @@ mod tests {
         let changed = client.test_publish_voice_roster(session, groups(vec![10])).unwrap();
         assert_eq!(client.voice_room_ticket(session, 22, 8), Some(ticket), "same lease and headcount");
         assert_eq!(peer_status(&state, &old), (t!("Not confirmed"), None));
-        assert!(confirmed_room_roster(&state, &client, other).is_some(), "unrelated identical-name room");
+        // This is a full roster publication: room 9 keeps its occupants and
+        // lease, but its old State row is not a receipt for the new snapshot.
+        assert_eq!(client.voice_room_ticket(session, 22, 9), Some(other));
+        assert!(confirmed_room_roster(&state, &client, other).is_none());
+        assert_eq!(peer_status(&state, &next), (t!("Not confirmed"), None));
         state.apply(&changed);
+        let sibling = confirmed_room_roster(&state, &client, other);
+        assert!(sibling.is_some(), "unrelated identical-name room");
+        let (sibling, count) = sibling.unwrap();
+        assert_eq!((sibling.id, count, sibling.members_in_voice.as_slice()), (other.room, 1, &[9][..]));
+        assert_eq!(visible_participant_status(&state, scope, state.voice.call.as_ref().unwrap(),
+            &old, Some(sibling)), (t!("Not confirmed"), None),
+            "a current sibling cannot vouch for a late signal in the active room");
         assert_eq!(peer_status(&state, &old), (t!("Not confirmed"), None), "late old media record");
         assert_eq!(peer_status(&state, &next), (t!("Talking"), None));
         state.voice_settings.people_muted.insert(next.steam_id);

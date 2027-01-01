@@ -13483,6 +13483,7 @@ mod columns {
     #[cfg(test)]
     #[derive(Default)]
     struct ScaleFrame {
+        root_physical: Option<f32>,
         readback: Option<(u8, f32, f32, bool)>,
         ruler: Option<(Rect, Rect, Rect, bool, bool)>,
         control: Option<(Rect, Rect, Rect, f32)>,
@@ -13584,6 +13585,7 @@ mod columns {
                 bp.focus.begin(ui, dir, false);
                 SettingsPageLayout::draw_columns(bp, ui, &mut f, true, s);
                 result = ScaleFrame {
+                    root_physical: chrome::root_launcher_glass_scale(&ctx).map(|rail| rail * ctx.pixels_per_point()),
                     readback: super::settings_paint::settings_scale_readback(&ctx),
                     // Rect has no Default. Preserve None for an absent paint
                     // and take the real recorded geometry, including empty clips.
@@ -13835,6 +13837,10 @@ mod columns {
                     assert_eq!(preview.focus, Some(row));
                     let draft = preview.readback.expect("draw_columns did not paint the preview");
                     assert_eq!((draft.0, draft.3), (shown, true));
+                    if mode.is_auto() && shown == 100 {
+                        let root = preview.root_physical.expect("current committed Auto ROOT ruler");
+                        assert!((draft.2 - root).abs() < 0.001, "both frames must not agree on the fallback");
+                    }
                     assert_eq!(preview.ruler.expect("real Settings ruler").4, matches!(mode, FixtureViewMode::Manual(_)));
                     let preview_track = preview.control.expect("focused real text track");
                     assert!(preview_track.2.contains_rect(preview_track.1));
@@ -14379,7 +14385,10 @@ mod columns {
                     && !settings_dropdown_closed_this_frame(bp, ctx)
                     && ui.is_enabled() && ui.is_visible() && ui.clip_rect().contains_rect(f.view)
                     && screen.contains_rect(f.view) && f.view.x_range() == screen.x_range()
-                    && draft.is_none_or(|_| text_preview.is_some());
+                    // A saved text readback retires its draft above. It is not a view
+                    // request: use this pass's committed Auto ruler without painting a preview.
+                    && draft.is_none_or(|p| text_preview.is_some()
+                        || (text_scale_section && p.text().is_some_and(|(_, next)| next == saved_text)));
             let auto_root = current_root.filter(|&rail| rail > ppp.recip() && ordinary_auto_rail);
             let shell = (standard && !manual_root).then(|| super::settings_paint::launcher_shell_metrics(
                 screen, f.view, auto_root.map_or(s, |rail| rail / rail_bias), ppp, user_view,
