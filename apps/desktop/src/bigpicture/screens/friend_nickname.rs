@@ -154,14 +154,7 @@ impl Editor {
                 self.native_batch_draft=Some(self.text.clone());
             }
             if has_ime&&!replay {self.ime_frame=Some(frame);}
-            let echo:Vec<bool>=events.iter().map(|event|{
-                let Event::Text(value)=event else{return false;};
-                // Some backends insert key events between Commit and its
-                // Text echo. Same-batch ambiguous repeats are never a
-                // second independent nickname edit.
-                events.iter().any(|e|matches!(e,Event::Ime(ImeEvent::Commit(text)) if text==value))
-            }).collect();
-            for (n,event) in events.into_iter().enumerate(){
+            for event in events {
                 match event {
                     Event::Ime(ImeEvent::Preedit{text,..}) if permitted
                         && (!self.native_retired||(!text.is_empty()&&!terminal))=>{
@@ -176,7 +169,11 @@ impl Editor {
                         self.native_preedit=false;self.native_retired=true;
                     }
                     Event::Ime(_)=>{}
-                    Event::Text(_) if echo[n]||editing&&(!permitted||self.native_preedit||cancel||replacement||replay)=>{}
+                    // The native composition owns this entire batch. Only
+                    // its admitted Commit above may become physical text;
+                    // other literal events cannot be attributed to a new edit
+                    // just because that Commit cleared the preedit flag.
+                    Event::Text(_) if editing=>{}
                     Event::Key{key:Key::Enter|Key::Space|Key::Backspace|Key::Delete|
                         Key::ArrowLeft|Key::ArrowRight|Key::ArrowUp|Key::ArrowDown,..} if editing=>{}
                     // Keep Escape for the actual Back owner; it retires exactly
@@ -1049,6 +1046,62 @@ mod tests {
         assert!(bp.friend_nickname.is_none());
         assert_eq!(bp.focus.current,Some(opener));
         assert_eq!(bp.page(),Page::Friend(13));
+    }
+
+
+    #[test]
+    fn w53_nickname_terminal_batch_cannot_apply_a_second_literal_edit_at_byte_limit() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let (mut bp, opener) = open_fixture();
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let pre = || Event::Ime(ImeEvent::Preedit { text: "zhong".into(), active_range_chars: None });
+        let commit = || Event::Ime(ImeEvent::Commit("\u{4e2d}".into()));
+        let key = |key, modifiers| Event::Key {
+            key, physical_key: Some(key), pressed: true, repeat: false, modifiers,
+        };
+        let mut frame = |bp: &mut BigPicture, events: Vec<Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |ui| {
+                prepare_native_ime(bp, ui.ctx());
+                let edit = bp.friend_nickname.as_mut().unwrap();
+                bp.osk.sync_target(edit.id("field"), &edit.text);
+                super::super::super::osk::edit_launcher_physical_segment(
+                    &mut bp.osk, &mut edit.text, ui.ctx(), true, true, false, None,
+                );
+            });
+            textures.finish(&mut out);
+        };
+        let prefix = format!("{}ab", "\u{7248}".repeat(169));
+        assert_eq!(prefix.len(), 509);
+        bp.friend_nickname.as_mut().unwrap().text.clone_from(&prefix);
+        frame(&mut bp, vec![pre()]);
+        frame(&mut bp, vec![commit(), Event::Text("\u{4e2d}".into()),
+            Event::Text("unattributed".into()), commit(), key(Key::Enter, Modifiers::NONE)]);
+        let edit = bp.friend_nickname.as_ref().unwrap();
+        assert_eq!(edit.text.len(), 512);
+        assert_eq!(edit.text, format!("{prefix}\u{4e2d}"));
+        assert!(edit.desired().is_some(), "exact byte limit stays valid");
+        assert!(!edit.request_ready(Some(edit.scope), Some(&edit.original), u64::MAX, &edit.desired()));
+        assert!(back(&mut bp)); // terminal-batch Back rolls back the accepted commit.
+        assert!(bp.osk_open());
+        assert_eq!(bp.friend_nickname.as_ref().unwrap().text, prefix);
+        frame(&mut bp, vec![commit(), Event::Text("stale".into())]);
+        assert_eq!(bp.friend_nickname.as_ref().unwrap().text, prefix);
+
+        frame(&mut bp, vec![pre()]);
+        frame(&mut bp, vec![commit()]);
+        frame(&mut bp, vec![Event::Text("x".into())]); // new physical frame still owns its text.
+        assert_eq!(bp.friend_nickname.as_ref().unwrap().draft_value(), Err(DraftProblem::TooLong));
+        frame(&mut bp, vec![key(Key::A, Modifiers::COMMAND), key(Key::Delete, Modifiers::NONE)]);
+        assert!(bp.friend_nickname.as_ref().unwrap().text.is_empty());
+        assert!(close_keyboard(&mut bp));
+        let edit = bp.friend_nickname.as_ref().unwrap();
+        assert_eq!(bp.focus.current, Some(edit.id("field")));
+        assert_eq!(edit.visible_edit_actions(true, true), (None, true));
+        assert!(!edit.request_ready(Some(edit.scope), Some(&edit.original), u64::MAX, &None));
+        assert!(back(&mut bp));
+        assert!(bp.friend_nickname.is_none());
+        assert_eq!(bp.focus.current, Some(opener));
     }
 
     #[test]
