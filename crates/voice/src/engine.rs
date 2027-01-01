@@ -1117,6 +1117,27 @@ impl Engine {
         .unwrap_or(false)
     }
 
+    /// Select only for the observed capture AND speaker activation. Recovery
+    /// may reuse the same public request and device route; neither identifies
+    /// a new pipe. None is a stale scope, Some(false) is a current failure.
+    pub fn set_duplex_processing_scoped(&self, proof: &InputCaptureProof,
+        expected_output: Option<u64>, selected: DuplexConfig) -> Option<bool> {
+        if selected.noise_suppression {
+            DuplexFilters::prepare();
+        }
+        self.with_duplex_gate(proof, |gate| {
+            if gate.duplex_call != Some(proof.context.call) { return None; }
+            // Existing gate/key -> output order. Keep the exact activation
+            // locked through the in-memory selection, not merely a precheck
+            // followed by a mutator that might target the replacement.
+            let output = self.shared.output.lock().unwrap_or_else(|p| p.into_inner());
+            if self.shared.retired.load(Ordering::Acquire) || output.stopped || !output.media_online
+                || output.live_activation().map(|active| active.generation) != expected_output
+            { return None; }
+            Some(gate.duplex.borrow_mut().configure(selected))
+        }).flatten()
+    }
+
     /// Read only fresh observations; an unconfirmed or replaced output, stale
     /// frame, PTT edge, capture cut or retired engine cannot report applied AEC.
     pub fn duplex_readback(&self, proof: &InputCaptureProof) -> Option<DuplexReadback> {
@@ -1312,14 +1333,17 @@ impl Engine {
     /// Pending proposals do not own the mixer. Loss/stop/replacement revoke this
     /// exact activation before its retirement handle can be reused.
     pub fn with_active_output<R>(&self, accept: impl FnOnce(Option<u64>, &DeviceRoute) -> R) -> Option<R> {
+        self.with_active_output_generation(|_, request, route| accept(request, route))
+    }
+
+    /// The exact activation's generation is internal to this engine/call,
+    /// distinct from the public settings request and native device identity.
+    /// A same-endpoint recovery advances it even if both others are unchanged.
+    pub fn with_active_output_generation<R>(&self, accept: impl FnOnce(u64, Option<u64>, &DeviceRoute) -> R) -> Option<R> {
         let output = self.shared.output.lock().unwrap_or_else(|p| p.into_inner());
-        if !output.media_online || output.stopped || self.shared.retired.load(Ordering::Acquire) {
-            return None;
-        }
-        // PipeWire can retire its Signal while the worker is still busy
-        // checking another device. A cached route cannot attest that pipe.
-        output.active.as_ref().filter(|active| active.retirement.is_live())
-            .map(|active| accept(active.request, &active.route))
+        if self.shared.retired.load(Ordering::Acquire) { return None; }
+        output.live_activation()
+            .map(|active| accept(active.generation, active.request, &active.route))
     }
 
     pub fn set_output_device(&self, device: Option<String>) { self.select_output(None, device); }
@@ -1693,6 +1717,11 @@ struct OutputGate {
     stopped: bool,
 }
 impl OutputGate {
+    fn live_activation(&self) -> Option<&ActiveOutput> {
+        if !self.media_online || self.stopped { return None; }
+        // PipeWire can seal the Signal before the worker observes the fault.
+        self.active.as_ref().filter(|active| active.retirement.is_live())
+    }
     fn active_generation(&self)->Option<u64>{self.active.as_ref().map(|a|a.generation)}
     fn retire_active(&mut self){
         if let Some(old)=self.active.take(){old.retirement.retire(); if let Some(source)=old.presented {source.discard();}}
@@ -2882,6 +2911,7 @@ mod tests {
         input_lives: Mutex<Vec<Arc<AtomicBool>>>,
         pulls: Mutex<Vec<Pull>>,
         output_lives: Mutex<Vec<Arc<AtomicBool>>>,
+        same_output_route: AtomicBool,
         recover_output: bool,
         injection: Mutex<Option<(usize, ControlSender<()>)>>,
         step_boundary: Mutex<Option<(ControlSender<()>, Receiver<()>)>>,
@@ -2997,7 +3027,7 @@ mod tests {
             let live = Arc::new(AtomicBool::new(true));
             let mut routes = self.0.output_lives.lock().unwrap();
             routes.push(live.clone());
-            let serial = routes.len() as u64 + 81;
+            let serial = if self.0.same_output_route.load(Ordering::SeqCst) { 82 } else { routes.len() as u64 + 81 };
             drop(routes);
             if matches!(id, Some("old-output" | "denied-output")) {
                 self.0.old_output_entered.store(true,Ordering::SeqCst);
@@ -3382,6 +3412,73 @@ mod tests {
         assert!(tap.discards.load(Ordering::SeqCst) > 0);
         assert!(e.duplex_readback(&proof).is_none());
         assert!(!e.set_duplex_processing(&proof, cfg));
+    }
+
+    #[test]
+    fn m42m_same_endpoint_recovery_fences_old_duplex_edit_and_pcm() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let ctx = proof_context(817);
+        let (e, f, events) = engine_with_output_recovery(EngineConfig::default(), Some(ctx.call), None, true);
+        wait_for(|| e.with_active_output_generation(|_, _, _| ()).is_some());
+        f.same_output_route.store(true, Ordering::SeqCst);
+        e.set_output_device_scoped(81, Some("speaker-A".into()));
+        while !matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            EngineEvent::OutputDeviceApplied { request: 81, result: Ok(Some(_)), .. }) {}
+        f.input_serial.store(77, Ordering::SeqCst);
+        e.set_input_device_scoped(815, Some("fake-choice".into()));
+        while !matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            EngineEvent::InputDeviceApplied { request: 815, result: Ok(Some(_)), .. }) {}
+        authorize_proof(&e, ctx);
+        let proof = next_opened(&events);
+        let current = || e.with_active_output_generation(|g, request, route| (g, request, route.clone()));
+        let (old_generation, request, route) = current().unwrap();
+        let selected = DuplexConfig { echo_cancellation: true, noise_suppression: false };
+        assert_eq!(e.set_duplex_processing_scoped(&proof, Some(old_generation), selected), Some(true));
+        assert!(e.set_receive_members(ctx.call, vec![ReceiveMember {
+            who: 42, revision: 1, ssrc: 937, gain: 1.0, muted: false,
+        }]));
+        let packet = w40_numeric_packet();
+        let old_version = {
+            let mut rx = e.shared.receive.lock().unwrap();
+            let version = rx.version;
+            for seq in 1..9 { assert!(rx.receive(version, 937, seq, &packet)); }
+            version
+        };
+        // Lose the speaker pipe before its pending synthetic speech is pulled.
+        f.output_lives.lock().unwrap()[1].store(false, Ordering::Release);
+        wait_for(|| current().is_some_and(|(g, _, _)| g != old_generation));
+        let (new_generation, recovered_request, recovered_route) = current().unwrap();
+        assert_eq!((recovered_request, recovered_route), (request, route));
+        assert_eq!(w17_sample_output(&f, 1), [0.0; FRAME]);
+        assert_eq!(w17_sample_output(&f, 2), [0.0; FRAME]);
+        // A queued setting referring to the same route/request but older pipe
+        // cannot mutate the new activation, nor can a delayed no-output edit.
+        assert_eq!(e.set_duplex_processing_scoped(&proof, Some(old_generation), DuplexConfig::default()), None);
+        assert_eq!(e.set_duplex_processing_scoped(&proof, None, DuplexConfig::default()), None);
+        assert_eq!(e.duplex_readback(&proof).unwrap().selected, selected);
+        assert_eq!(e.set_duplex_processing_scoped(&proof, Some(new_generation), DuplexConfig::default()), Some(true));
+        assert_eq!(e.duplex_readback(&proof).unwrap().selected, DuplexConfig::default());
+        {
+            let mut rx = e.shared.receive.lock().unwrap();
+            let version = rx.version;
+            assert_ne!(old_version, version);
+            for seq in 9..17 {
+                assert!(!rx.receive(old_version, 937, seq, &packet));
+                assert!(rx.receive(version, 937, seq, &packet));
+            }
+        }
+        // The stale proxy still cannot consume current PCM.
+        assert_eq!(w17_sample_output(&f, 1), [0.0; FRAME]);
+        wait_for(|| rms(&w17_sample_output(&f, 2)) > 0.001);
+        f.events.lock().unwrap().extend([LinkEvent::Lost, LinkEvent::Back]);
+        while !matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(), EngineEvent::MediaBack) {}
+        assert_eq!(e.set_duplex_processing_scoped(&proof, Some(new_generation), selected), None);
+        authorize_proof(&e, proof_context(818));
+        let replacement = next_opened(&events);
+        assert_eq!(e.set_duplex_processing_scoped(&replacement, Some(new_generation), selected), Some(true));
+        assert!(!e.duplex_readback(&replacement).unwrap().echo_applied);
+        assert_eq!(e.set_duplex_processing_scoped(&proof, Some(new_generation), DuplexConfig::default()), None);
+        assert_eq!(e.duplex_readback(&replacement).unwrap().selected, selected);
     }
 
     #[test]

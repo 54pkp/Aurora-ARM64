@@ -5,7 +5,8 @@ use model::voice::{VoiceDuplexReadback, VoiceDuplexScope};
 use voice::engine::{DuplexConfig, DuplexReadback};
 
 const POLL: Duration = Duration::from_millis(50);
-type OutputOrigin = (Option<u64>, u64, u64);
+// Settings request, native route serial/instance, and exact engine activation.
+type OutputOrigin = (Option<u64>, u64, u64, u64);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Origin {
@@ -48,7 +49,8 @@ impl Tracker {
 
     fn observe_readback(&mut self, call: VoiceCallScope, origin: Origin, read: DuplexReadback,
         now: tokio::time::Instant, sampled_at: std::time::Instant,
-        sampled_wall: std::time::SystemTime) -> Option<VoiceDuplexReadback> {
+        sampled_wall: std::time::SystemTime, accepted_at: std::time::Instant,
+        accepted_wall: std::time::SystemTime) -> Option<VoiceDuplexReadback> {
         let output = origin.output;
         let output_changed = self.origin.as_ref().is_some_and(|previous| previous.output != output);
         let scope = self.observe(call, origin, now)?;
@@ -56,14 +58,21 @@ impl Tracker {
         // Do not carry the former output's applied bit across a stream edge.
         // The next exact engine sample can confirm a newly presented reference.
         if output_changed { observed.echo_applied = false; }
+        // A scheduler stall, blocked engine gate, or suspend after sampling
+        // cannot give an expired PCM-derived receipt a new timestamp. Retire
+        // the old stream's publication authority before another observation.
+        if !observed.fresh_at(accepted_at, accepted_wall) {
+            self.retire();
+            return None;
+        }
         Some(observed)
     }
 }
 
 fn output_origin(engine: &Engine) -> Option<OutputOrigin> {
-    engine.with_active_output(|request, route| {
+    engine.with_active_output_generation(|generation, request, route| {
         (!route.id.is_empty() && route.serial != 0 && route.instance != 0)
-            .then_some((request, route.serial, route.instance))
+            .then_some((request, route.serial, route.instance, generation))
     }).flatten()
 }
 
@@ -149,6 +158,10 @@ impl Runner {
         let Some(call) = machine.call_scope() else { return self.retire_duplex(machine); };
         let now = tokio::time::Instant::now();
         if !self.duplex.should_observe(now, force) { return false; }
+        // Conservative lower bound: record both clocks BEFORE any lock or
+        // engine sample; a delayed acceptance may not renew old evidence.
+        let sampled_at = std::time::Instant::now();
+        let sampled_wall = std::time::SystemTime::now();
         let sample = self.with_duplex_engine(machine, call, &proof, |engine| {
             let before = output_origin(engine);
             let read = engine.duplex_readback(&proof)?;
@@ -162,9 +175,16 @@ impl Runner {
             self.duplex.due = Some(now + POLL);
             return changed;
         };
-        let Some(observed) = self.duplex.observe_readback(call, Origin { input: proof, output }, read, now,
-            std::time::Instant::now(), std::time::SystemTime::now())
-            else { return self.retire_duplex(machine); };
+        let accepted_at = std::time::Instant::now();
+        let accepted_wall = std::time::SystemTime::now();
+        let accepted = tokio::time::Instant::now();
+        let Some(observed) = self.duplex.observe_readback(call, Origin { input: proof, output }, read,
+            accepted, sampled_at, sampled_wall, accepted_at, accepted_wall)
+            else {
+                let changed = self.retire_duplex(machine);
+                self.duplex.due = Some(accepted + POLL);
+                return changed;
+            };
         let scope = observed.scope;
         let rb = &mut machine.settings.readback;
         let changed = rb.duplex != Some(observed) || rb.duplex_stream != scope.stream;
@@ -197,7 +217,9 @@ impl Runner {
             return;
         };
         let actual = self.with_duplex_engine(machine, scope.call, &origin.input, |engine| {
-            if output_origin(engine) != origin.output { return Err(VoiceSettingsOutcome::Stale); }
+            if !observed.fresh_at(std::time::Instant::now(), std::time::SystemTime::now())
+                || output_origin(engine) != origin.output
+            { return Err(VoiceSettingsOutcome::Stale); }
             let Some(before) = engine.duplex_readback(&origin.input) else {
                 return Err(VoiceSettingsOutcome::Stale);
             };
@@ -207,8 +229,14 @@ impl Runner {
             let Some(expected) = next_selection(before.selected, echo, enabled) else {
                 return Err(VoiceSettingsOutcome::Stale);
             };
-            if !engine.set_duplex_processing(&origin.input, expected) {
-                return Err(VoiceSettingsOutcome::Unavailable);
+            if !observed.fresh_at(std::time::Instant::now(), std::time::SystemTime::now()) {
+                return Err(VoiceSettingsOutcome::Stale);
+            }
+            match engine.set_duplex_processing_scoped(&origin.input,
+                origin.output.map(|(_, _, _, generation)| generation), expected) {
+                None => return Err(VoiceSettingsOutcome::Stale),
+                Some(false) => return Err(VoiceSettingsOutcome::Unavailable),
+                Some(true) => {}
             }
             // No effect/persistence claim from a setter boolean alone.
             if output_origin(engine) != origin.output
@@ -257,7 +285,7 @@ mod tests {
                 permission_generation: 8, key_epoch: 9,
                 route: voice::audio::DeviceRoute { id: "fixture".into(), serial: 10, instance: 11 },
             },
-            output: Some((None, 12, 13)),
+            output: Some((None, 12, 13, 1)),
         }
     }
 
@@ -274,7 +302,7 @@ mod tests {
             Origin { input: InputCaptureProof { permission_generation: 10, ..start.input.clone() }, ..start.clone() },
             Origin { input: InputCaptureProof { route: voice::audio::DeviceRoute {
                 instance: 14, ..start.input.route.clone() }, ..start.input.clone() }, ..start.clone() },
-            Origin { output: Some((None,12,14)), ..start.clone() },
+            Origin { output: Some((None,12,14,2)), ..start.clone() },
             Origin { output: None, ..start.clone() },
         ] {
             let previous = tracker.scope.unwrap();
@@ -299,7 +327,7 @@ mod tests {
         let read = DuplexReadback { selected: DuplexConfig { noise_suppression: true, echo_cancellation: true },
             noise_applied: true, echo_applied: true };
         let mut tracker = Tracker::default();
-        let first = tracker.observe_readback(call, origin.clone(), read, now, sampled_at, sampled_wall).unwrap();
+        let first = tracker.observe_readback(call, origin.clone(), read, now, sampled_at, sampled_wall, sampled_at, sampled_wall).unwrap();
         assert!(first.noise_applied && first.echo_applied);
         let mut early = now + Duration::from_millis(1);
         assert_eq!(tracker.due(), Some(now + POLL));
@@ -307,22 +335,56 @@ mod tests {
         let mut previous = first.scope;
         // Explicit output request, same-name replacement, unplug, then a
         // different generation returning. Each uses the actual Tracker path.
-        for output in [Some((Some(55), 12, 14)), Some((None, 12, 15)), None, Some((None, 12, 16))] {
+        for output in [Some((None, 12, 13, 2)), Some((Some(55), 12, 14, 3)), Some((None, 12, 15, 4)), None, Some((None, 12, 16, 5))] {
             assert!(tracker.should_observe(early, true));
             let rotated = tracker.observe_readback(call, Origin { output, ..origin.clone() }, read, early,
-                sampled_at, sampled_wall).unwrap();
+                sampled_at, sampled_wall, sampled_at, sampled_wall).unwrap();
             assert_ne!(rotated.scope, previous);
             assert_eq!(rotated.scope.capture, first.scope.capture);
             assert!(rotated.noise_selected && rotated.noise_applied && rotated.echo_selected);
             assert!(!rotated.echo_applied, "never retain the old output's AEC on the first publication");
             assert!(!tracker.should_observe(early, false));
             let fresh = tracker.observe_readback(call, Origin { output, ..origin.clone() }, read,
-                early + POLL, sampled_at, sampled_wall).unwrap();
+                early + POLL, sampled_at, sampled_wall, sampled_at, sampled_wall).unwrap();
             assert_eq!(fresh.scope, rotated.scope);
             assert_eq!(fresh.echo_applied, output.is_some());
             previous = fresh.scope;
             early += POLL + Duration::from_millis(1);
         }
+    }
+
+    #[test]
+    fn m42m_duplex_delayed_back_readback_cannot_renew_old_receipt() {
+        let call = fixture_call();
+        let original = fixture_origin(call);
+        let read = DuplexReadback {
+            selected: DuplexConfig { noise_suppression: true, echo_cancellation: true },
+            noise_applied: true, echo_applied: true,
+        };
+        let now = tokio::time::Instant::now();
+        let mono = std::time::Instant::now();
+        let wall = std::time::SystemTime::now();
+        let mut tracker = Tracker::default();
+        let first = tracker.observe_readback(call, original.clone(), read, now,
+            mono, wall, mono, wall).unwrap();
+        // A clock mismatch, long gate stall or an old response crossing
+        // reconnect cannot renew an applied status by timestamping at arrival.
+        let late = Duration::from_millis(121);
+        assert!(tracker.observe_readback(call, original.clone(), read, now + late,
+            mono, wall, mono + late, wall + late).is_none());
+        assert!(tracker.scope.is_none());
+        let new_call = VoiceCallScope { generation: call.generation + 1, ..call };
+        assert!(tracker.observe_readback(new_call, fixture_origin(new_call), read, now + late,
+            mono, wall, mono + Duration::from_millis(1), wall + late).is_none());
+        assert!(tracker.scope.is_none());
+        let new_time = mono + late;
+        let new_wall = wall + late;
+        let fresh = tracker.observe_readback(new_call, fixture_origin(new_call), read, now + late,
+            new_time, new_wall, new_time, new_wall).unwrap();
+        assert_ne!(fresh.scope, first.scope);
+        assert_eq!(fresh.scope.call, new_call);
+        assert_eq!(fresh.sampled_at, new_time);
+        assert_eq!(fresh.sampled_wall, new_wall);
     }
 
     #[test]
@@ -338,7 +400,7 @@ mod tests {
         let scope = VoiceDuplexScope { call: fixture_call(), capture: 7, stream: 8 };
         let now = std::time::Instant::now();
         let wall = std::time::SystemTime::now();
-        let output = Some((Some(1), 12, 13));
+        let output = Some((Some(1), 12, 13, 1));
         let observed = project(scope, read, output, now, wall);
         assert!(observed.echo_selected && !observed.echo_applied && observed.noise_applied);
         assert!(observed.fresh_at(now, wall));
@@ -353,7 +415,7 @@ mod tests {
         let lost = project(scope, sample, None, now, wall);
         assert!(lost.noise_applied && lost.echo_selected && !lost.echo_applied);
         let recovered = project(VoiceDuplexScope { stream: scope.stream + 1, ..scope }, sample,
-            Some((Some(2), 12, 14)), now, wall);
+            Some((Some(2), 12, 14, 2)), now, wall);
         assert!(recovered.echo_applied && recovered.scope != lost.scope);
     }
 }
