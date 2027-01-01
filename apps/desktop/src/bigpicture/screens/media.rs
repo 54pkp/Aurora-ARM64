@@ -11867,6 +11867,26 @@ fn steam_row_matches_active(row: &SteamMediaRow, album: Option<&Album>, active_i
     }
 }
 
+// This is feedback for a checked, owned recording, not a new way to
+// authorize playback. A fallback index without the row's path/stamp is
+// sufficient to keep browsing, but never to report a recording rejection.
+fn steam_shelf_unavailable_clip<'a>(
+    row: &'a SteamMediaRow,
+    album: Option<&Album>,
+    active_idx: usize,
+    shared: bool,
+) -> Option<&'a CardThumbKey> {
+    let album = album?;
+    if shared || album.at != active_idx || album.selected_id.is_none()
+        || album.sources.get(active_idx) != Some(&EntrySource::Recordings)
+        || album.current_kind() != Some(MediaKind::Clip)
+        || !steam_row_matches_active(row, Some(album), active_idx)
+    {
+        return None;
+    }
+    row.thumb.as_ref()
+}
+
 fn nonblank_media_name(name: Option<&str>) -> Option<&str> {
     name.map(str::trim).filter(|name| !name.is_empty())
 }
@@ -12337,6 +12357,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     });
     if source_changed { bp.media.refresh = true; }
     let mut tile_play_origin: Option<Id> = None;
+    let mut unavailable_clip = None;
     let mut open_options_for_tile: Option<(usize, Id, Option<f32>)> = None;
     let mut focus_anchor = None;
     if !page_items.is_empty() {
@@ -12397,7 +12418,12 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         if !bp.media.selection_ready(same) { continue; }
                         let matches_active = steam_row_matches_active(row, bp.media.album.as_ref(), active_idx);
                         if matches_active && show_play {
-                            if can_play { tile_play_origin = Some(tile_id); }
+                            if can_play {
+                                tile_play_origin = Some(tile_id);
+                            } else if unavailable_clip.is_none() && !projection_changed && !source_changed {
+                                unavailable_clip = steam_shelf_unavailable_clip(
+                                    row, bp.media.album.as_ref(), active_idx, bp.media.shared);
+                            }
                         } else if matches_active && has_decoded {
                             bp.media.open_local_steam_fullscreen(&mut bp.focus, tile_id,
                                 f.app.state.launch_epoch, bp.page_focus_epoch);
@@ -12482,7 +12508,12 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                                 if !bp.media.selection_ready(same) { continue; }
                                 let matches_active = steam_row_matches_active(row, bp.media.album.as_ref(), active_idx);
                                 if matches_active && show_play {
-                                    if can_play { tile_play_origin = Some(tile_id); }
+                                    if can_play {
+                                        tile_play_origin = Some(tile_id);
+                                    } else if unavailable_clip.is_none() && !projection_changed && !source_changed {
+                                        unavailable_clip = steam_shelf_unavailable_clip(
+                                            row, bp.media.album.as_ref(), active_idx, bp.media.shared);
+                                    }
                                 } else if matches_active && has_decoded {
                                     bp.media.open_local_steam_fullscreen(&mut bp.focus, tile_id,
                                 f.app.state.launch_epoch, bp.page_focus_epoch);
@@ -12578,7 +12609,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let painted_anchor = focus_anchor.filter(|(tile, _)| Some(*tile) == focused);
     let has_focused_cloud = page_items.iter().any(|row| row.cloud.is_some()
         && focused == Some(row.focus_id()));
-    let card_edge = tile_play_origin.is_some() || bp.media.select_index.is_some()
+    let card_edge = tile_play_origin.is_some() || unavailable_clip.is_some() || bp.media.select_index.is_some()
         || retry_local_requested || retry_cloud_requested || open_options_for_tile.is_some();
     let edge_live = interact && same && footer_same_visit && next_tab.is_none() && !bp.focus.moved
         && !card_edge && !projection_changed && f.lt == f.rt && ui.is_visible()
@@ -13454,6 +13485,23 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             if bp.media.manual_discard_review.is_some(){bp.media.cancel_steam_overlay(&mut bp.focus);}
             f.app.toast(f.now,t!("Recording state changed"),"");
         }
+        ui.ctx().request_repaint();
+    }
+
+    if !play_req
+        && let Some(rejected) = unavailable_clip
+        && bp.media.selection_ready(same)
+        && bp.media.same_scope(f.app, id)
+        && !toggle && !cycle_sort && next_tab.is_none()
+        && bp.media.step == 0 && bp.media.page_step == 0
+        && ui.is_visible() && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && super::super::handoff::focused(ui.ctx())
+        && bp.media.album.as_ref().is_some_and(|album| {
+            album.inspected == Some(rejected.stamp)
+                && album.current_local_path().as_deref() == Some(rejected.path.as_path())
+        })
+    {
+        f.app.toast(f.now, t!("Play video"), player::disabled_reason());
         ui.ctx().request_repaint();
     }
 
@@ -18695,6 +18743,151 @@ mod tests {
         });
         assert!(fixture.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
         println!("{DONE}");
+    }
+
+    #[test]
+    fn m44w_media_checked_unplayable_card_reports_once_from_grid_and_list() {
+        const CHILD: &str = "AURORA_TEST_M44W_MEDIA_DENY_CHILD";
+        const DONE: &str = "m44w_media_deny_ok";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let selector = format!("{module}::m44w_media_checked_unplayable_card_reports_once_from_grid_and_list");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &selector, "--nocapture", "--", "--demo", "--no-local", "--no-auto-login"])
+                .env(CHILD, "1")
+                .env_remove("AURORA_ODIN_SESSION")
+                .env_remove("AURORA_SWAY_PID")
+                .env_remove("SWAYSOCK");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT", "TMP", "TEMP", "TMPDIR"] {
+                child.env(key, home.path());
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{output:?}");
+            return;
+        }
+
+        use super::*;
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let mut fixture = Box::pin(async {
+            let ctx = egui::Context::default();
+            let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+            std::future::ready(()).await;
+            assert!(app.demo, "must start without a live client");
+            let (commands, mut observed) = tokio::sync::mpsc::unbounded_channel();
+            app.client = client::Client::from_sender(commands);
+            app.demo = false;
+            m44w_media_deny_replay(&mut app, &ctx);
+            assert!(observed.try_recv().is_err(), "denial cannot send any client command");
+        });
+        assert!(fixture.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+        println!("{DONE}");
+    }
+
+    #[inline(never)]
+    fn m44w_media_deny_replay(app: &mut super::SteamApp, ctx: &egui::Context) {
+        use super::*;
+        use crate::bigpicture::{steam_skin_switch::ActiveSkin, system::accessibility::AccessibilityConfig};
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        use steam_skin_views::MediaViewMode;
+        const GAME: AppId = 42;
+        let owner = model::account_to_steam_id(7);
+        let root = tempfile::tempdir().unwrap();
+        let file_path = root.path().join("aurora_clip_42_1700000100.mp4");
+        let file = File::create(&file_path).unwrap();
+        // Only file identity and logical length matter; no real bytes are decoded.
+        file.set_len(video::LOCAL_MAX_BYTES + 1).unwrap();
+        let name = file_path.file_name().unwrap();
+        let stamp = entry_stamp(name, &file.metadata().unwrap()).unwrap();
+        let album = Album {
+            dir: None, path: root.path().to_path_buf(), incomplete_game_shots: false,
+            recording_read: RecordingRead::Complete, game_shots: Vec::new(),
+            recordings_dir: Some(Arc::new(File::open(root.path()).unwrap())),
+            recordings_path: Some(root.path().to_path_buf()), names: vec![name.to_os_string()],
+            thumb_stamps: vec![Some(stamp)], modified: vec![SystemTime::UNIX_EPOCH],
+            display_times: vec![MediaTime::Recorded(1_700_000_100)], sizes: vec![stamp.2],
+            durations: vec![Some(1000)], sources: vec![EntrySource::Recordings], at: 0,
+            label: name.to_string_lossy().into_owned(), inspected: Some(stamp),
+            selected_id: Some(FileIdentity(stamp.0, stamp.1)),
+        };
+        assert_eq!(album.current_local_path().as_deref(), Some(file_path.as_path()));
+        assert!(!player::can_offer(Some(&album), false));
+        let key = album.selected_clip_key().unwrap();
+        let chosen = album.tile_focus_id(0);
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.steam_id = owner;
+        app.state.launch_epoch = 11;
+        app.state.link = client::Link::Offline;
+        app.local.steam_root = root.path().to_owned();
+        let mut bp = std::mem::take(&mut app.bigpicture);
+        bp.active = true;
+        bp.open(Page::Media(GAME), 0.0);
+        bp.skin.set_skin_and_apply_ctx(ctx, ActiveSkin::SteamGameMode);
+        bp.settings.set_accessibility_for_test(AccessibilityConfig {
+            ui_text_scale_pct: 150, ..Default::default()
+        });
+        let screen = Rect::from_min_max(egui::Pos2::ZERO, pos2(1280.0, 640.0));
+        let view = Rect::from_min_max(pos2(0.0, 48.0), pos2(1280.0, 592.0));
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for mode in [MediaViewMode::Grid, MediaViewMode::List] {
+            for touch in [false, true] {
+                bp.focus = Default::default();
+                bp.focus.current = Some(chosen);
+                bp.media = Gallery {
+                    scope: Some((owner, GAME, root.path().to_owned())), scope_login_epoch: 11,
+                    view_mode: mode, album: Some(album.clone()), sort: SortOrder::Name,
+                    album_sort: SortOrder::Name, tab: MediaTab::Clips, ..Default::default()
+                };
+                bp.media.card_thumbs.visit = Some(bp.page_focus_epoch);
+                bp.media.card_thumbs.ready.push_front((key.clone(), Err(CardThumbError::NoPreview)));
+                app.toasts.clear();
+                let mut paint = |confirm, same, events: Vec<Event>| {
+                    let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 20.0;
+                    let mut actions = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
+                    }, |ui| {
+                        ui.set_clip_rect(view);
+                        bp.preferred = None;
+                        bp.focus.begin(ui, None, confirm);
+                        let mut frame = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                            s: 1.42, view, pad: 24.0, now, x: false, y: false, lt: false, rt: false,
+                            lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                        page_steam(&mut bp, ui, &mut frame, GAME, view, same, true);
+                        bp.focus.end(&[], chosen);
+                    });
+                    textures.finish(&mut out);
+                    assert!(actions.is_empty());
+                    assert!(bp.media.local_player.is_none() && bp.media.pending_playback.is_none());
+                    app.toasts.len()
+                };
+                for _ in 0..3 { assert_eq!(paint(false, true, vec![]), 0); }
+                let hit = ctx.read_response(chosen).expect("the checked recording is painted");
+                assert!(hit.interact_rect.is_positive());
+                let pos = hit.interact_rect.center();
+                let contact = |phase| Event::Touch {
+                    device_id: egui::TouchDeviceId(3), id: egui::TouchId(1), phase, pos, force: None,
+                };
+                let button = |pressed| Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                };
+                if touch {
+                    assert_eq!(paint(false, true,
+                        vec![contact(TouchPhase::Start), Event::PointerMoved(pos), button(true)]), 0);
+                    assert_eq!(paint(false, true, vec![contact(TouchPhase::End), button(false)]), 1);
+                } else {
+                    assert_eq!(paint(true, true, vec![]), 1);
+                }
+                assert_eq!(paint(false, true, vec![]), 1, "idle repaint does not repeat the notice");
+                assert_eq!(paint(true, false, vec![]), 1, "an old scope cannot produce another notice");
+            }
+        }
+        app.bigpicture = bp;
     }
 
     #[inline(never)]
