@@ -1066,6 +1066,12 @@ fn apply_hdr_preview(bp: &mut BigPicture, painted: HdrDraft, action: HdrAction) 
     }
     let Some(next) = painted.next(action) else { return false; };
     bp.settings.hdr_preview_draft = Some(next);
+    if painted.open && !next.open {
+        // The disclosure, like B, ends this review immediately. Do not let
+        // an outstanding managed poll/save publish into a reopened draft
+        // while waiting for the next paint to remove its slot.
+        bp.settings.hdr_preview_lease = None;
+    }
     match action {
         HdrAction::Toggle => focus_night_action(bp, HDR_DISCLOSURE),
         HdrAction::Preset(_) => focus_night_action(bp, "disp-hdr-preview-preset"),
@@ -1163,6 +1169,8 @@ fn hdr_change(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, painted: 
     if Some(painted.visit) != scope(bp, f, ctx) || current_wake_epoch() != painted.wake
         || !hdr_input_admitted(bp, f, ctx) || !hdr_release_belongs_to(ctx, painted)
         || hdr_draft(&mut bp.settings, painted.visit, painted.wake) != painted { return; }
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if managed_hdr_runtime::retire_changed_preview(bp, ctx, painted) { return; }
     if apply_hdr_preview(bp, painted, action) { ctx.request_repaint(); }
 }
 
@@ -1822,10 +1830,34 @@ mod managed_hdr_runtime {
         changed
     }
 
+    impl Slot {
+        fn owns_job(&self, visit: Visit, wake: u64, generation: u64, token: &Arc<()>) -> bool {
+            self.visit == visit && self.reconciler.wake == wake && self.generation == generation
+                && self.lease.strong_count() != 0 && !self.retirement_required
+                && Arc::ptr_eq(&self.job, token)
+        }
+    }
+
     fn job_current(ctx: &egui::Context, id: Id, visit: Visit, wake: u64, generation: u64, token: &Arc<()>) -> bool {
-        current_wake_epoch() == wake && ctx.data(|d| d.get_temp::<Slot>(id).is_some_and(|s|
-            s.visit == visit && s.reconciler.wake == wake && s.generation == generation
-            && s.lease.strong_count() != 0 && !s.retirement_required && Arc::ptr_eq(&s.job, token)))
+        current_wake_epoch() == wake && ctx.data(|d| d.get_temp::<Slot>(id)
+            .is_some_and(|s| s.owns_job(visit, wake, generation, token)))
+    }
+
+    pub(super) fn retire_changed_preview(bp: &mut BigPicture, ctx: &egui::Context, painted: HdrDraft) -> bool {
+        let id = slot_id(ctx);
+        // A completed GET may identify a replacement after the current rows
+        // were built but before the local (including keyboard) action runs.
+        let changed = ctx.data(|d| d.get_temp::<Slot>(id).is_some_and(|s|
+            s.visit == painted.visit && s.reconciler.wake == painted.wake
+                && s.generation == painted.generation && s.lease.strong_count() != 0
+                && s.retirement_required));
+        if changed {
+            bp.settings.retire_hdr_preview();
+            hdr_details_hidden(bp);
+            ctx.data_mut(|d| d.remove::<Slot>(id));
+            ctx.request_repaint();
+        }
+        changed
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1897,9 +1929,10 @@ mod managed_hdr_runtime {
             let raw_receipt = read_or_select_managed_hdr(wake, wire_edit).await;
             let receipt = raw_receipt.and_then(ManagedHdrReceipt::from_scoped);
             let done_at = Instant::now();
+            if current_wake_epoch() != wake { return; }
             ctx.data_mut(|d| {
                 let Some(mut slot) = d.get_temp::<Slot>(id)
-                    .filter(|s| s.visit == visit && s.reconciler.wake == wake && s.generation == generation && s.lease.strong_count() != 0 && Arc::ptr_eq(&s.job, &token)) else { return; };
+                    .filter(|s| s.owns_job(visit, wake, generation, &token)) else { return; };
                 slot.busy = false;
                 if let Some(load_result) = loaded {
                     let load = load_result.unwrap_or_else(|| Err(std::io::Error::other("HDR preference worker stopped")));
@@ -1945,9 +1978,10 @@ mod managed_hdr_runtime {
             .await
             .unwrap_or_else(|_| Err(std::io::Error::other("HDR preference save worker stopped")));
             let mut next_edit = None;
+            if current_wake_epoch() != wake { return; }
             ctx.data_mut(|d| {
                 let Some(mut slot) = d.get_temp::<Slot>(id)
-                    .filter(|s| s.visit == visit && s.reconciler.wake == wake && s.generation == generation && s.lease.strong_count() != 0 && Arc::ptr_eq(&s.job, &token)) else { return; };
+                    .filter(|s| s.owns_job(visit, wake, generation, &token)) else { return; };
                 if slot.reconciler.accept_save_receipt(desired, saved) {
                     next_edit = slot.reconciler.next_compositor_edit();
                     slot.busy = next_edit.is_some();
@@ -1967,9 +2001,10 @@ mod managed_hdr_runtime {
                 .await
                 .and_then(ManagedHdrReceipt::from_scoped);
                 let done_at = Instant::now();
+                if current_wake_epoch() != wake { return; }
                 ctx.data_mut(|d| {
                     let Some(mut slot) = d.get_temp::<Slot>(id)
-                        .filter(|s| s.visit == visit && s.reconciler.wake == wake && s.generation == generation && s.lease.strong_count() != 0 && Arc::ptr_eq(&s.job, &token)) else { return; };
+                        .filter(|s| s.owns_job(visit, wake, generation, &token)) else { return; };
                     slot.busy = false;
                     observe_slot_scope(&mut slot, ack);
                     slot.reconciler.observe_set_ack(wake, base, target, ack);
@@ -2279,6 +2314,100 @@ mod managed_hdr_runtime {
                 assert_eq!(save_count.get(),0);
             }
         });
+    }
+
+    #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+    #[test]
+    fn w53_hdr_review_retires_workers_on_disclosure_back_and_late_output() {
+        isolated_color_fixture(module_path!(),
+            "w53_hdr_review_retires_workers_on_disclosure_back_and_late_output", |ctx, app, bp| {
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let confirmed = bp.settings.color_edit_witness();
+                for edge in ["disclosure", "back", "same-name output"] {
+                    let actions = color_fixture_frame(ctx, &mut textures, app, bp, vec![], |bp, ui, f| {
+                        let ctx = ui.ctx();
+                        let wake = current_wake_epoch();
+                        let visit = scope(bp, f, ctx).unwrap();
+                        bp.settings.root_rendered = true;
+                        bp.settings.retire_hdr_preview();
+                        let id = slot_id(ctx);
+                        let opener = Id::unique(("bp-set-row", DISPLAY, HDR_DISCLOSURE));
+                        let detail = Id::unique(("bp-set-row", DISPLAY, "disp-hdr-preview-ev"));
+                        let setup = |bp: &mut BigPicture, f: &mut Frame, output| {
+                            let closed = hdr_draft(&mut bp.settings, visit, wake);
+                            hdr_change(bp, f, ctx, closed, HdrAction::Toggle);
+                            let opened = bp.settings.hdr_preview_draft.unwrap();
+                            hdr_change(bp, f, ctx, opened, HdrAction::Preset(1));
+                            let shown = bp.settings.hdr_preview_draft.unwrap();
+                            assert!(shown.open);
+                            assert_eq!(shown.steps, HDR_SOFT);
+                            let receipt = ManagedHdrReceipt {
+                                connection_key: (1, 100, 1700, 50), output, activation: 9,
+                                binding: 11, revision: 13, selected: ManagedHdrMappingId::Stock,
+                                applied: Some(ManagedHdrMappingId::Stock),
+                                confirmed: Some(ManagedHdrMappingId::Stock),
+                            };
+                            let mut reconciler = HdrMappingReconciler::new(
+                                HdrOutputIdentity::odin_internal_auto_sdr(), wake,
+                                ManagedHdrCapability::OdinInternalAutoSdr,
+                            );
+                            assert!(reconciler.load_saved(|_| Ok(ManagedHdrMappingId::Stock)));
+                            reconciler.observe_get(wake, Some(receipt));
+                            let observed_scope = reconciler.last_scope;
+                            let lease = Arc::downgrade(bp.settings.hdr_preview_lease.as_ref().unwrap());
+                            let now = Instant::now();
+                            ctx.data_mut(|d| d.insert_temp(id, Slot {
+                                visit, reconciler, saved_loaded: true, scope_readback_ready: true,
+                                observed_scope, retirement_required: false, busy: false,
+                                generation: shown.generation, lease, job: Arc::new(()),
+                                next_poll: now + REFRESH, last_receipt_at: Some(now),
+                            }));
+                            (shown, receipt, observed_scope)
+                        };
+                        let (shown, first, first_scope) = setup(bp, f, 7);
+                        let (_, old_job) = take_save(ctx, id, visit, wake, shown.generation,
+                            first_scope, ManagedHdrMappingId::Stock,
+                            ManagedHdrMappingId::SoftHighlights, Instant::now()).unwrap();
+                        assert!(job_current(ctx, id, visit, wake, shown.generation, &old_job));
+                        bp.focus.current = Some(detail);
+                        bp.settings.last_focus = Some(detail);
+                        bp.settings.pending_step = Some((detail, 1));
+                        let mut rows = Vec::new();
+                        hdr_rows(&mut rows, shown, true);
+                        let old_step = rows.into_iter().find_map(|r| match r {
+                            Row::Choice { key, step, .. } if key == "disp-hdr-preview-ev" => Some(step),
+                            _ => None,
+                        }).unwrap();
+                        match edge {
+                            "disclosure" => hdr_change(bp, f, ctx, shown, HdrAction::Toggle),
+                            "back" => assert!(consume_active_settings_back(bp)),
+                            _ => {
+                                // Same display name/capability; only the real output identity differs.
+                                let mut slot = ctx.data(|d| d.get_temp::<Slot>(id)).unwrap();
+                                assert!(observe_slot_scope(&mut slot,
+                                    Some(ManagedHdrReceipt { output: 8, ..first })));
+                                ctx.data_mut(|d| d.insert_temp(id, slot));
+                                (old_step.run)(bp, f, ctx, ChoiceChange::Pick(12));
+                            }
+                        }
+                        assert!(!job_current(ctx, id, visit, wake, shown.generation, &old_job));
+                        assert_eq!(bp.focus.current, Some(opener));
+                        assert!(bp.settings.pending_step.is_none());
+                        let closed = hdr_draft(&mut bp.settings, visit, wake);
+                        assert!(!closed.open && closed.steps == HDR_STD);
+
+                        let (fresh, _, fresh_scope) = setup(bp, f, if edge == "same-name output" { 8 } else { 7 });
+                        assert!(!job_current(ctx, id, visit, wake, shown.generation, &old_job));
+                        let (_, fresh_job) = take_save(ctx, id, visit, wake, fresh.generation,
+                            fresh_scope, ManagedHdrMappingId::Stock,
+                            ManagedHdrMappingId::SoftHighlights, Instant::now()).unwrap();
+                        assert!(job_current(ctx, id, visit, wake, fresh.generation, &fresh_job));
+                        assert_eq!(bp.settings.hdr_preview_draft, Some(fresh));
+                    });
+                    assert!(actions.is_empty(), "no real display action");
+                    assert_eq!(bp.settings.color_edit_witness(), confirmed);
+                }
+            });
     }
 
     #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
@@ -2601,7 +2730,10 @@ mod hdr_preview_tests {
                     skin_overlay: bp.launch_dialog, steam_skin: true, steam_launcher: true, section: DISPLAY,
                     x: 48.0, width: 416.0, control_scale: scale, row_gap: 5.0, row_clip: clip, s: scale,
                     dir: None, field_label_font: &font, field_note_font: &font };
-                let entry = ChoiceEntry { key, label: format!("{label} / Exposure / Belichtung / Exposition"),
+                let caption = if scale >= 1.5 {
+                    format!("{label} / Exposure adjustment for an extended display preview / Belichtung und Farbabbildung mit langen lokalisierten Beschriftungen / Ajustement de l’exposition et du rendu pour cet aperçu")
+                } else { format!("{label} / Exposure / Belichtung / Exposition") };
+                let entry = ChoiceEntry { key, label: caption,
                     note, value, at_start, at_end, slider_fraction, wide_slider, step };
                 let id = Id::unique(("bp-set-row", DISPLAY, KEY));
                 let slider = entry.wide_slider.expect("HDR parameter is a real rail");
@@ -2628,7 +2760,8 @@ mod hdr_preview_tests {
                 pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
             };
             for (edge, scale) in [("preset", 1.0), ("cover", 1.42), ("reflow", 1.0),
-                ("cancel", 1.42), ("reopen", 1.0), ("fresh", 1.42)] {
+                ("cancel", 1.42), ("reopen", 1.0), ("fresh", 1.42),
+                ("reopen", 1.5), ("fresh", 1.5)] {
                 let mut target = pos2(0.0, 0.0);
                 color_fixture_frame(ctx, &mut textures, app, bp, vec![], |bp, ui, f| {
                     let shown = bp.settings.hdr_preview_draft.unwrap();
