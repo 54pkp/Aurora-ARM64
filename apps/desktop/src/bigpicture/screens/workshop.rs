@@ -794,6 +794,7 @@ pub(crate) struct History {
     description_page: Option<(Id, usize)>,
     detail_launch_epoch: u64,
     confirm_unsubscribe: Option<UnsubscribeTarget>,
+    manual_sync_activation: WorkshopActivation<ManualSyncPress>,
     manual_syncs: BTreeMap<AppId, SyncTicket>,
     transfer_local_revision: Option<u64>,
     transfer_retired: u64,
@@ -817,7 +818,7 @@ impl QaAction {
     fn codes(self) -> (&'static str, &'static str) {
         match self {
             Self::Back => ("workshop.back", "Back"),
-            Self::Sync => ("workshop.sync", "Sync now"),
+            Self::Sync => ("workshop.sync", "Sync all subscriptions for this game"),
             Self::Refresh => ("workshop.refresh", "Refresh"),
             Self::CheckSubscription => ("workshop.check-subscription", "Check subscription"),
             Self::DependencyFilter => ("workshop.dependency-filter", "Filter requirements"),
@@ -3799,7 +3800,7 @@ fn draw_pill_row(
     y: &mut f32,
     items: &[(Id, Option<&str>, &str, paint::Kind, QaAction)],
 ) -> Option<usize> {
-    draw_pill_row_inner(bp,ui,f,x,rw,y,items,None)
+    draw_pill_row_inner(bp,ui,f,x,rw,y,items,PillRowInput::Plain)
 }
 
 // Stable control IDs support focus navigation; direction contact/A evidence
@@ -3823,7 +3824,7 @@ impl PagerView {
 fn draw_pager_row(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,x:f32,rw:f32,y:&mut f32,
     items:&[(Id,Option<&str>,&str,paint::Kind,QaAction)],view:PagerView,active:bool)->Option<usize>{
     bp.workshop.pager_activation.begin(ui.ctx().cumulative_frame_nr(),active);
-    draw_pill_row_inner(bp,ui,f,x,rw,y,items,Some(view))
+    draw_pill_row_inner(bp,ui,f,x,rw,y,items,PillRowInput::Pager(view))
 }
 fn history_pager_revision(ids:&[u64])->u64 {
     use std::hash::{Hash,Hasher};
@@ -3831,9 +3832,79 @@ fn history_pager_revision(ids:&[u64])->u64 {
     ids.hash(&mut hash);
     hash.finish()
 }
+// Sync acts on every subscription for one game, never on the selected file.
+#[derive(Clone, Copy, PartialEq)]
+struct ManualSyncList {
+    key: SyncProbeKey,
+    tab: WorkshopTab,
+    page_epoch: u64,
+}
+
+#[derive(Clone, Copy)]
+struct WorkshopToolbarPage {
+    key: SyncProbeKey, tab: WorkshopTab, page_epoch: u64, selected: Option<u64>,
+}
+
+impl WorkshopToolbarPage {
+    fn sync_list(self) -> Option<ManualSyncList> {
+        (self.selected.is_none() && matches!(self.tab, WorkshopTab::Browse | WorkshopTab::Subscribed))
+            .then_some(ManualSyncList { key: self.key, tab: self.tab, page_epoch: self.page_epoch })
+    }
+
+    fn controls(self, back: Id, syncing: bool, sync_available: bool, retry: bool, refresh_available: bool)
+        -> Vec<(Id, Option<&'static str>, &'static str, paint::Kind, QaAction)> {
+        let id = |role: &'static str| Id::unique((role, self.key.owner, self.key.app, self.selected));
+        let mut items = vec![(back, Some(icons::CARET_LEFT), t!("Back"), paint::Kind::Secondary, QaAction::Back)];
+        if self.sync_list().is_some() {
+            let label = if syncing { t!("Syncing this game's subscriptions") } else { t!("Sync all subscriptions for this game") };
+            let kind = if sync_available { paint::Kind::Primary } else { paint::Kind::Muted };
+            items.push((id("ws-sync"), Some(icons::DOWNLOAD), label, kind, QaAction::Sync));
+        }
+        if self.selected.is_some() || self.tab != WorkshopTab::History {
+            let label = if retry { t!("Retry") } else { t!("Refresh") };
+            let kind = if refresh_available { paint::Kind::Secondary } else { paint::Kind::Muted };
+            items.push((id("ws-refresh"), Some(icons::REFRESH), label, kind, QaAction::Refresh));
+        }
+        items
+    }
+}
+
+fn admit_manual_list_sync(history: &mut History, list: ManualSyncList, copy: Result<SyncCopy, SyncBlock>,
+    now: Instant) -> Option<SyncTicket> {
+    let app = list.key.app;
+    let copy = match copy {
+        Ok(copy) => copy,
+        Err(reason) => {
+            history.manual_sync_status.insert(app, Some(SyncFailure::Blocked(reason)));
+            return None;
+        }
+    };
+    let ticket = SyncTicket::manual(list.key.owner, list.key.login, app, Ok(copy), now)?;
+    history.begin_scoped_sync(ticket.clone()).then_some(ticket)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ManualSyncPress { list: ManualSyncList, bounds: Rect, clip: Rect }
+
+impl WorkshopPressScope for ManualSyncPress {
+    fn bounds(self) -> Rect { self.bounds }
+}
+
+fn manual_sync_pressed(activation: &mut WorkshopActivation<ManualSyncPress>, ui: &Ui,
+    list: Option<ManualSyncList>, clip: Rect, hit: &super::Hit, controller: bool) -> bool {
+    let scope = list.filter(|_| full_workshop_pill(clip, hit)).and_then(|list|
+        hit.response.as_ref().map(|r| ManualSyncPress { list, bounds: r.rect, clip }));
+    let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.input(|i| activation.observe(frame, scope, hit.activated, controller && hit.focused, clicked, &i.events))
+}
+
+#[derive(Clone, Copy)]
+enum PillRowInput { Plain, Pager(PagerView), Toolbar(Option<ManualSyncList>) }
+
 fn draw_pill_row_inner(
     bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,x:f32,rw:f32,y:&mut f32,
-    items:&[(Id,Option<&str>,&str,paint::Kind,QaAction)],pager:Option<PagerView>,
+    items:&[(Id,Option<&str>,&str,paint::Kind,QaAction)],input:PillRowInput,
 )->Option<usize>{
     let s = f.s;
     let gap = 12.0 * s;
@@ -3841,8 +3912,14 @@ fn draw_pill_row_inner(
     let mut cx = x;
     let mut cy = *y;
     let mut activated = None;
+    let mut scope_caption = None;
     for (idx, (id, icon, label, kind, action)) in items.iter().enumerate() {
-        let wdt = paint::pill_width(ui, icon.is_some(), label, s).min(rw.max(1.0));
+        let preferred = paint::pill_width(ui, icon.is_some(), label, s);
+        if matches!(action, QaAction::Sync) && preferred > rw.max(1.0) {
+            // Never let a narrow, ellipsized button hide that this is game-wide.
+            scope_caption = Some(*label);
+        }
+        let wdt = preferred.min(rw.max(1.0));
         if cx > x && cx + wdt > x + rw {
             cx = x;
             cy += pill_h + gap;
@@ -3850,7 +3927,14 @@ fn draw_pill_row_inner(
         let controller=bp.recording_fresh_a&&bp.focus.controller_press_on(*id)&&!bp.focus.moved;
         let (r, hit) = workshop_pill(bp, ui, &f.t, s, *id, pos2(cx, cy), rw - (cx - x), *icon, label, *kind, *action);
         let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
-        if let Some(view)=pager {
+        if matches!(action, QaAction::Sync) {
+            // A release from an earlier list visit, tab, app, copy or covered frame
+            // is not a new request. Use the actual visible face, not its layout slot.
+            let list = match input { PillRowInput::Toolbar(list) => list, _ => None };
+            if manual_sync_pressed(&mut bp.workshop.manual_sync_activation, ui, list, clip, &hit, controller) {
+                activated.get_or_insert(idx);
+            }
+        } else if let PillRowInput::Pager(view) = input {
             if *kind!=paint::Kind::Muted
                 && let Some(scope)=view.hit_scope(idx,f.app.state.launch_epoch,bp.page_focus_epoch,clip,&hit)
                 && scoped_list_gesture(&mut bp.workshop.pager_activation,ui,scope,&hit,controller)==DependencyIntent::Open {
@@ -3862,6 +3946,7 @@ fn draw_pill_row_inner(
         cx += r.width() + gap;
     }
     *y = cy + pill_h + (14.0 * s).max(8.0);
+    if let Some(label) = scope_caption { caption(ui, f, y, label); }
     activated
 }
 
@@ -4336,50 +4421,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let availability = visible_copy.as_ref().map(|_| ()).map_err(|e| *e);
     let transfer_view = if session_ready { visible_copy.as_ref().ok() } else { None };
     let syncing = bp.workshop.manual_syncs.contains_key(&app);
-    let sync_id = Id::unique(("ws-sync", owner, app, selected));
-    let sync_label = if syncing { t!("Syncing") } else { t!("Sync now") };
-    let sync_kind = if !mutation_ready || syncing || availability.is_err() { paint::Kind::Muted } else { paint::Kind::Primary };
-    let refresh_id = Id::unique(("ws-refresh", owner, app, selected));
     let detail_refresh = detail_visit.map(|visit| bp.workshop.detail_refresh(visit));
-    let refresh_available = (online || selected.is_some())
-        && detail_refresh != Some(DetailRefresh::Blocked);
-    let mut toolbar = vec![
-        (back_id, Some(icons::CARET_LEFT), t!("Back"), paint::Kind::Secondary, QaAction::Back),
-    ];
-    if !read_only_history {
-        toolbar.push((sync_id, Some(icons::DOWNLOAD), sync_label, sync_kind, QaAction::Sync));
-    }
-    if selected.is_some() || bp.workshop.active_tab != WorkshopTab::History {
-        toolbar.push((
-            refresh_id,
-            Some(icons::REFRESH),
-            if detail_refresh == Some(DetailRefresh::Retry) { t!("Retry") } else { t!("Refresh") },
-            if refresh_available { paint::Kind::Secondary } else { paint::Kind::Muted },
-            QaAction::Refresh,
-        ));
-    }
-    if let Some(idx) = draw_pill_row(bp, ui, f, x, rw, &mut y, &toolbar) && active {
+    let refresh_available = (online || selected.is_some()) && detail_refresh != Some(DetailRefresh::Blocked);
+    let toolbar_page = WorkshopToolbarPage { key: probe_key, tab: bp.workshop.active_tab, page_epoch: bp.page_focus_epoch, selected };
+    let toolbar = toolbar_page.controls(back_id, syncing, mutation_ready && !syncing && availability.is_ok(),
+        detail_refresh == Some(DetailRefresh::Retry), refresh_available);
+    let sync_input = toolbar_page.sync_list().filter(|_| mutation_active && !syncing && availability.is_ok());
+    if let Some(idx) = draw_pill_row_inner(bp, ui, f, x, rw, &mut y, &toolbar, PillRowInput::Toolbar(sync_input)) && active {
         match toolbar[idx].4 {
             QaAction::Back => {
                 workshop_toolbar_back(bp, owner, app, selected, f.now);
                 ui.ctx().request_repaint();
                 return 0.0;
             }
-            QaAction::Sync if mutation_active && !syncing && availability.is_ok() => {
+            QaAction::Sync if let Some(list) = sync_input => {
                 let copy = match &bp.workshop.sync_probe {
                     Some(probe) => probe.result.clone().unwrap_or(Err(SyncBlock::ScanUnknown)),
                     None => SyncCopy::capture(&f.app.local, app),
                 };
-                match copy {
-                    Ok(copy) => {
-                        if let Some(ticket) = SyncTicket::manual(owner, probe_key.login, app, Ok(copy), now)
-                            && bp.workshop.begin_scoped_sync(ticket.clone())
-                            && !f.app.client.try_sync_workshop(ticket.clone())
-                        {
-                            bp.workshop.scoped_sync_finished(&ticket, &Err(SyncBlock::Unconfirmed), now);
-                        }
-                    }
-                    Err(reason) => bp.workshop.manual_sync_status.insert(app, Some(SyncFailure::Blocked(reason))),
+                if let Some(ticket) = admit_manual_list_sync(&mut bp.workshop, list, copy, now)
+                    && !f.app.client.try_sync_workshop(ticket.clone()) {
+                    bp.workshop.scoped_sync_finished(&ticket, &Err(SyncBlock::Unconfirmed), now);
                 }
                 ui.ctx().request_repaint();
             }
@@ -5426,10 +5488,149 @@ mod tests {
     }
 
     #[test]
+    fn m44a_manual_sync_toolbar_rejects_old_contact_after_detail_tab_or_cover() {
+        let key = SyncProbeKey { owner: 41, login: 3, app: 11, local_revision: 5 };
+        let list = WorkshopToolbarPage { key, tab: WorkshopTab::Subscribed, page_epoch: 10, selected: None };
+        let browse = WorkshopToolbarPage { tab: WorkshopTab::Browse, ..list };
+        let detail = WorkshopToolbarPage { selected: Some(7), page_epoch: 11, ..list };
+        let child = WorkshopToolbarPage { selected: Some(9), page_epoch: 12, ..list };
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut activation = WorkshopActivation::default();
+        let bounds = Rect::from_min_size(pos2(30.0, 45.0), vec2(210.0, 55.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(350.0, 260.0));
+        let mut time = 0.0;
+        let mut frame = |page: WorkshopToolbarPage, available: bool, uncovered: bool, clip: Rect,
+            events: Vec<egui::Event>, fresh_a: bool| {
+            let mut result = (Vec::new(), false);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+                events, ..Default::default() }, |ui| {
+                let rows = page.controls(Id::unique("m44a-back"), false, available, false, true);
+                for (id, _, _, kind, action) in rows {
+                    result.0.push(action.codes().0);
+                    if !matches!(action, QaAction::Sync) { continue; }
+                    let response = (kind != paint::Kind::Muted)
+                        .then(|| ui.interact(bounds, id, egui::Sense::click()));
+                    let hit = super::super::Hit { focused: fresh_a, glow: 0.0,
+                        activated: fresh_a || response.as_ref().is_some_and(|r| r.clicked()), response };
+                    let scope = page.sync_list().filter(|_| available && uncovered);
+                    result.1 = manual_sync_pressed(&mut activation, ui, scope, clip, &hit, fresh_a);
+                }
+            });
+            textures.finish(&mut out);
+            time += 0.1;
+            result
+        };
+        let press = |down| vec![egui::Event::PointerMoved(bounds.center()), egui::Event::PointerButton {
+            pos: bounds.center(), button: egui::PointerButton::Primary, pressed: down,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let controls = |d: WorkshopToolbarPage| d.controls(Id::unique("back"), false, true, true, true);
+        for page in [detail, child] {
+            let buttons = controls(page);
+            assert_eq!(buttons.iter().map(|b| b.4.codes().0).collect::<Vec<_>>(), ["workshop.back","workshop.refresh"]);
+            assert_eq!(buttons[1].2, t!("Retry"));
+        }
+        assert_eq!(controls(WorkshopToolbarPage { tab: WorkshopTab::History, ..list }).len(), 1);
+        for page in [list, browse] {
+            assert_eq!(controls(page)[1].2, t!("Sync all subscriptions for this game"));
+            assert_eq!(page.controls(Id::unique("back"), true, false, false, true)[1].2, t!("Syncing this game's subscriptions"));
+        }
+        assert!(!frame(list, true, true, screen, vec![], false).1);
+        assert!(!frame(list, true, true, screen, press(true), false).1);
+        assert_eq!(frame(detail, true, true, screen, vec![], false), (vec!["workshop.back","workshop.refresh"],false));
+        assert!(!frame(child, true, true, screen, vec![], false).1);
+        let returned = WorkshopToolbarPage { page_epoch: 13, ..list };
+        assert!(!frame(returned, true, true, screen, press(false), false).1);
+        assert!(!frame(returned, true, true, screen, press(true), false).1);
+        assert!(frame(returned, true, true, screen, press(false), false).1);
+        assert!(!frame(returned, true, true, screen, vec![], false).1);
+        // Same face and owner do not transfer pointer authority between tabs or copies.
+        for next in [browse, WorkshopToolbarPage { key: SyncProbeKey { app: 12, ..key }, ..list },
+            WorkshopToolbarPage { key: SyncProbeKey { local_revision: 6, ..key }, ..list }] {
+            frame(returned, true, true, screen, vec![], false);
+            frame(returned, true, true, screen, press(true), false);
+            assert!(!frame(next, true, true, screen, press(false), false).1);
+        }
+        // Overlay, clipped face, offline/untrusted state: neither held contact nor A can submit.
+        for (available, uncovered, clip) in [(true,false,screen),(true,true,Rect::from_min_max(bounds.min,bounds.center())),
+            (false,true,screen)] {
+            frame(returned, true, true, screen, vec![], false);
+            frame(returned, true, true, screen, press(true), false);
+            assert!(!frame(returned, available, uncovered, clip, vec![], true).1);
+            assert!(!frame(returned, true, true, screen, press(false), false).1);
+        }
+        frame(browse, true, true, screen, vec![], false);
+        assert!(frame(browse, true, true, screen, vec![], true).1);
+        assert!(!frame(browse, true, true, screen, vec![], false).1);
+    }
+
+    #[test]
+    fn m44a_properties_subscribed_item_and_dependency_never_offer_app_sync() {
+        let (owner, app) = (41, 11);
+        let key = SyncProbeKey { owner, app, login: 3, local_revision: 1 };
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(owner);
+        bp.workshop.set_language("english");
+        bp.workshop.observe_detail_epoch(owner, key.login);
+        bp.open(Page::GameManage(app), 1.0);
+        assert!(navigate_subscribed(&mut bp, owner, app, management_row_id(owner, app), 2.0));
+        for item in [7, 8] {
+            bp.workshop.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: item,
+                result: Ok(Item { entry: FileEntry { updated: 1_700_000_100 + item, ..file(item, app) }, subscribed: true,
+                    required: if item == 7 { vec![file(9, app)] } else { vec![] }, ..Default::default() }) }));
+        }
+        bp.workshop.sub_items = [7, 8].into_iter().map(|id| WorkshopEntry {
+            id, updated: 1_700_000_100 + id, title: format!("Updated {id}"), ..Default::default()
+        }).collect();
+        bp.workshop.sub_total = 2;
+        let screen = |bp: &BigPicture| {
+            let Page::Workshop(_, _, selected) = bp.page() else { panic!("workshop route"); };
+            WorkshopToolbarPage { key, tab: bp.workshop.active_tab, page_epoch: bp.page_focus_epoch, selected }
+        };
+        let assert_read_only_toolbar = |bp: &BigPicture| {
+            let route = screen(bp);
+            assert!(route.sync_list().is_none());
+            assert_eq!(route.controls(Id::unique("back"), false, true, false, true)
+                .iter().map(|x| x.4.codes().0).collect::<Vec<_>>(), ["workshop.back","workshop.refresh"]);
+            assert!(bp.workshop.manual_syncs.is_empty());
+        };
+        assert!(screen(&bp).sync_list().is_some());
+        let anchor = ListAnchor { owner, app, item: 7, neighbor: Some(8) };
+        open_catalog_detail(&mut bp, WorkshopTab::Subscribed, 1, anchor, 3.0);
+        assert_read_only_toolbar(&bp);
+        let refresh_item = |bp: &mut BigPicture, item: u64, parent: Option<u64>| {
+            let visit = DetailVisit { owner, app, item, launch_epoch: key.login, language: "english",
+                page_epoch: bp.page_focus_epoch, parent };
+            bp.workshop.align_detail_visit(Some(visit));
+            assert!(bp.workshop.rearm_detail_read(visit));
+            let ticket = bp.workshop.start_detail_read(visit, Instant::now()).expect("read-only item request");
+            assert_eq!((ticket.owner,ticket.app_id,ticket.file_id), (owner,app,item));
+            assert!(bp.workshop.manual_syncs.is_empty());
+        };
+        refresh_item(&mut bp, 7, None);
+        assert!(open_dependency(&mut bp, DependencyLink { app, parent: 7, child: 9 }, 4.0));
+        assert_read_only_toolbar(&bp);
+        refresh_item(&mut bp, 9, Some(7));
+        workshop_toolbar_back(&mut bp, owner, app, Some(9), 5.0);
+        assert_eq!(bp.page(), Page::Workshop(owner, app, Some(7)));
+        let target = UnsubscribeTarget { owner, app, item: 7 };
+        begin_unsubscribe(&mut bp, target, 6.0);
+        assert!(finish_unsubscribe(&mut bp, target, UnsubscribeDecision::Cancel, 7.0).is_none());
+        assert_read_only_toolbar(&bp);
+        workshop_toolbar_back(&mut bp, owner, app, Some(7), 8.0);
+        let list = screen(&bp).sync_list().expect("returned to current game's list");
+        assert!(admit_manual_list_sync(&mut bp.workshop, list, Err(SyncBlock::ScanUnknown), Instant::now()).is_none());
+        assert!(bp.workshop.manual_syncs.is_empty());
+        assert_eq!(bp.workshop.is_subscribed_in_view(app, 7), Some(true));
+        assert_eq!(bp.workshop.is_subscribed_in_view(app, 8), Some(true));
+    }
+
+    #[test]
     fn w105_workshop_real_pills_skip_muted_and_publish_static_actions() {
         use crate::bigpicture::{focus::Dir, qa_state, steam_skin_switch::ActiveSkin};
         let theme = ui::Theme::default();
-        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(950.0, 350.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1250.0, 350.0));
         let page = Page::Workshop(41, 11, None);
         let back = Id::new("w105-back");
         let sync = Id::new("w105-sync");
@@ -5446,6 +5647,7 @@ mod tests {
                 bp.workshop.qa_frame(true);
                 bp.workshop.qa_page(41, 11, None, true);
                 qa_state::begin_explicit_labels(true);
+                let mut observed = None;
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), time: Some(time), ..Default::default()
                 }, |ui| {
@@ -5453,22 +5655,26 @@ mod tests {
                     let (_, _) = workshop_pill(bp, ui, &theme, 1.0, back, pos2(15.0, 20.0),
                         f32::INFINITY, None, "Back", paint::Kind::Secondary, QaAction::Back);
                     let (sync_rect, hit) = workshop_pill(bp, ui, &theme, 1.0, sync, pos2(280.0, 20.0),
-                        f32::INFINITY, None, "Sync now", if muted { paint::Kind::Muted } else { paint::Kind::Primary }, QaAction::Sync);
-                    assert_eq!(bp.focus.exists(sync), !muted);
-                    if muted {
-                        assert!(!hit.activated && hit.response.is_none());
-                        assert!(bp.workshop.qa_focus_codes(&page, sync).is_none());
-                    } else {
-                        assert_eq!(bp.workshop.qa_focus_codes(&page, sync), Some(("workshop.sync", "Sync now")));
-                        assert_eq!(qa_state::lookup_explicit_label(Some(sync), sync_rect).as_deref(), Some("Sync now"));
-                    }
-                    let (_, _) = workshop_pill(bp, ui, &theme, 1.0, browse, pos2(570.0, 20.0),
+                        f32::INFINITY, None, "Sync all subscriptions for this game", if muted { paint::Kind::Muted } else { paint::Kind::Primary }, QaAction::Sync);
+                    let sync_facts = (bp.focus.exists(sync), hit.activated, hit.response.is_none(),
+                        bp.workshop.qa_focus_codes(&page, sync), qa_state::lookup_explicit_label(Some(sync), sync_rect));
+                    let (_, _) = workshop_pill(bp, ui, &theme, 1.0, browse, pos2(890.0, 20.0),
                         f32::INFINITY, None, "Browse", paint::Kind::Secondary, QaAction::Browse);
-                    assert_eq!(bp.workshop.qa_focus_codes(&page, browse), Some(("workshop.tab.browse", "Browse")));
+                    observed = Some((sync_facts, bp.workshop.qa_focus_codes(&page, browse)));
                     bp.focus.end(&[back], back);
                 });
                 textures.finish(&mut out);
                 qa_state::begin_explicit_labels(false);
+                let ((exists, activated, no_response, code, label), browse_code) = observed.expect("painted both pills");
+                assert_eq!(exists, !muted);
+                if muted {
+                    assert!(!activated && no_response);
+                    assert!(code.is_none());
+                } else {
+                    assert_eq!(code, Some(("workshop.sync", "Sync all subscriptions for this game")));
+                    assert_eq!(label.as_deref(), Some("Sync all subscriptions for this game"));
+                }
+                assert_eq!(browse_code, Some(("workshop.tab.browse", "Browse")));
                 time += 0.12;
             };
             draw(&mut bp, None, false, true);
