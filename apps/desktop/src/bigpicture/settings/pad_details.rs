@@ -224,10 +224,18 @@ struct OrderRoster {
 
 impl OrderRoster {
     fn capture_with(pads: &[DetectedController], slots: &[SlotAssignment],
+        generation: impl FnMut(&str) -> Option<u32>,
+        native: impl FnMut(&DetectedController) -> Option<client::pads::NativeEndpoint>,
+    ) -> Option<Self> {
+        if slots.len() < 2 { return None; }
+        Self::capture_nonempty(pads, slots, generation, native)
+    }
+
+    fn capture_nonempty(pads: &[DetectedController], slots: &[SlotAssignment],
         mut generation: impl FnMut(&str) -> Option<u32>,
         mut native: impl FnMut(&DetectedController) -> Option<client::pads::NativeEndpoint>,
     ) -> Option<Self> {
-        if slots.len() < 2 { return None; }
+        if slots.is_empty() { return None; }
         let mut sources = Vec::with_capacity(slots.len());
         for (index, slot) in slots.iter().enumerate() {
             let pad = pads.get(usize::try_from(slot.stream_id.checked_sub(1)?).ok()?)?;
@@ -254,6 +262,123 @@ impl OrderRoster {
 
     fn capture(pads: &[DetectedController], slots: &[SlotAssignment]) -> Option<Self> {
         Self::capture_with(pads, slots, controller_reader_generation, client::pads::native_edit_endpoint)
+    }
+}
+
+// Keep hardware identity, backend order reconciliation and persistence here. The QAM
+// holds an opaque snapshot for its visit, not a launcher Settings page credential.
+use super::super::quick_access::{LocalQamPadOrder, QamPadBackend};
+
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::bigpicture) struct QamPadSnapshot {
+    roster: OrderRoster,
+    // Indexed like roster.slots. These are reported player slots, not compact UI indexes.
+    positions: Vec<usize>,
+    preference: Vec<PhysicalDeviceKey>,
+}
+
+impl QamPadSnapshot {
+    fn capture(pads: &[DetectedController], preference: Vec<PhysicalDeviceKey>,
+        generation: impl FnMut(&str) -> Option<u32>,
+        native: impl FnMut(&DetectedController) -> Option<client::pads::NativeEndpoint>,
+    ) -> Option<Self> {
+        let input_count = pads.iter().filter(|p| !is_sysfs(p.backend)).count();
+        let mut mgr = ControllerSlotManager::with_saved_order(preference.clone());
+        let slots = mgr.reconcile(&detected_to_discovered(pads)).slots;
+        // Ambiguous, suppressed and overflow streams cannot grant order changes.
+        if slots.len() != input_count { return None; }
+        let mut roster = OrderRoster::capture_nonempty(pads, &slots, generation, native)?;
+        let mut positions = Vec::with_capacity(slots.len());
+        for slot in &mut roster.slots {
+            let pad = pads.get(usize::try_from(slot.stream_id.checked_sub(1)?).ok()?)?;
+            slot.name = inventory_label(pad);
+            let at = pad.slot?;
+            if at >= client::pads::reorder::DEFAULT_MAX_SLOTS || positions.contains(&at) { return None; }
+            positions.push(at);
+        }
+        Some(Self { roster, positions, preference })
+    }
+
+    fn options(&self) -> Vec<(usize, usize, String)> {
+        let mut order: Vec<_> = self.positions.iter().copied().enumerate().collect();
+        order.sort_by_key(|(_, pos)| *pos);
+        let mut out = Vec::new();
+        for (n, &(i, from)) in order.iter().enumerate() {
+            let mut offer = |to: usize| {
+                // Put both player numbers before long device names on small screens.
+                out.push((from, to, format!("P{} → P{} · {}", from + 1, to + 1,
+                    self.roster.slots[i].name)));
+            };
+            if order.len() == 1 {
+                if from != 0 { offer(0); }
+            } else {
+                if let Some(p) = n.checked_sub(1) { offer(order[p].1); }
+                if let Some(p) = order.get(n + 1) { offer(p.1); }
+            }
+        }
+        out
+    }
+
+    fn plan(&self, current: &Self, from: usize, to: usize) -> Option<Vec<PhysicalDeviceKey>> {
+        if self != current || !self.options().iter().any(|(a,b,_)| (*a,*b)==(from,to)) { return None; }
+        let mut ordered: Vec<_> = self.positions.iter().copied().zip(&self.roster.slots).collect();
+        ordered.sort_by_key(|(pos,_)| *pos);
+        let src = ordered.iter().position(|(pos,_)| *pos == from)?;
+        let dst = if ordered.len() == 1 && to == 0 { 0 }
+            else { ordered.iter().position(|(pos,_)| *pos == to)? };
+        let row = ordered.remove(src);
+        ordered.insert(dst, row);
+        let mut next: Vec<_> = ordered.iter().map(|(_,s)| s.physical_key.clone()).collect();
+        // Same policy as ControllerSlotManager::reorder: absent pads keep their relative affinity.
+        for saved in &self.preference {
+            if !next.contains(saved) { next.push(saved.clone()); }
+        }
+        next.truncate(2 * client::pads::reorder::DEFAULT_MAX_SLOTS);
+        Some(next)
+    }
+}
+
+impl QamPadBackend for LocalQamPadOrder {
+    type Snapshot = QamPadSnapshot;
+
+    fn observe() -> Option<Self::Snapshot> {
+        let snapshot = client::poll_controllers();
+        QamPadSnapshot::capture(&snapshot.controllers, client::pads::slot_order(),
+            controller_reader_generation, client::pads::native_edit_endpoint)
+    }
+
+    fn choices(snapshot: &Self::Snapshot) -> Vec<(usize, usize, String)> { snapshot.options() }
+
+    fn readback(old: &Self::Snapshot, now: &Self::Snapshot, from: usize, to: usize) -> Option<bool> {
+        let expected = old.plan(old, from, to)?;
+        if now.roster.sources.len() != old.roster.sources.len()
+            || (now.preference != expected && now.preference != old.preference) { return None; }
+        let mut reached = now.preference == expected;
+        for (i, source) in old.roster.sources.iter().enumerate() {
+            let j = now.roster.sources.iter().position(|s| s == source)?;
+            if now.roster.slots[j].physical_key != old.roster.slots[i].physical_key { return None; }
+            let was = old.positions[i];
+            let wanted = if was == from { to } else if was == to { from } else { was };
+            let actual = now.positions[j];
+            if actual != was && actual != wanted { return None; }
+            reached &= actual == wanted;
+        }
+        Some(reached)
+    }
+
+    fn apply(snapshot: &Self::Snapshot, game: model::AppId, from: usize, to: usize) -> Option<std::io::Result<()>> {
+        if game == 0 || active_game_app_id() != game { return None; }
+        let now = Self::observe()?;
+        let order = snapshot.plan(&now, from, to)?;
+        if active_game_app_id() != game || client::pads::slot_order() != snapshot.preference { return None; }
+        let result = client::pads::save_slot_order(&order);
+        if result.is_ok() {
+            let mut state = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
+            state.mgr.invalidate_reorder_confirmations();
+            state.order_view = None;
+            state.mgr = ControllerSlotManager::with_saved_order(order);
+        }
+        Some(result)
     }
 }
 
@@ -1765,6 +1890,36 @@ mod tests {
         let remaining = st.mgr.slots().to_vec();
         assert!(confirm_presented_order(&mut st, &shown, Some(scope), 2, None, ticket).is_none());
         assert_eq!(st.mgr.slots(), remaining);
+        // QAM: use confirmed player positions, not compact roster order (single P3 is possible).
+        let mut pair = pads.clone();
+        pair[0].slot=Some(0); pair[1].slot=Some(1);
+        let seen = |p:&[DetectedController],g:u32| QamPadSnapshot::capture(p,Vec::new(),|_| Some(g), |_|None);
+        let two=seen(&pair,7).unwrap();
+        let swapped=two.plan(&two,0,1).unwrap();
+        assert_eq!(swapped,vec![two.roster.slots[1].physical_key.clone(),two.roster.slots[0].physical_key.clone()]);
+        let snapshot = |pads:&[DetectedController], preference:Vec<PhysicalDeviceKey>, gen_:u32|
+            QamPadSnapshot::capture(pads, preference, |_|Some(gen_), |_|None).unwrap();
+        // Persisted ranking alone is not evidence of actual player slots.
+        assert_eq!(LocalQamPadOrder::readback(&two,&snapshot(&pair,swapped.clone(),7),0,1),Some(false));
+        let mut reported = pair.clone();
+        reported[0].slot=Some(1); reported[1].slot=Some(0);
+        assert_eq!(LocalQamPadOrder::readback(&two,&snapshot(&reported,swapped.clone(),7),0,1),Some(true));
+        assert_eq!(LocalQamPadOrder::readback(&two,&snapshot(&reported,swapped,8),0,1),None);
+        let mut single=vec![pair[1].clone()];
+        single[0].slot=Some(2);
+        let p3=seen(&single,7).unwrap();
+        assert_eq!(p3.options().iter().map(|(a,b,_)| (*a,*b)).collect::<Vec<_>>(),[(2,0)]);
+        assert_eq!(p3.plan(&p3,2,0),Some(vec![p3.roster.slots[0].physical_key.clone()]));
+        single[0].slot=Some(0); let p1=seen(&single,7).unwrap();
+        assert!(p1.options().is_empty() && p1.plan(&p1,0,0).is_none());
+        assert_eq!(LocalQamPadOrder::readback(&p3,
+            &snapshot(&single,p3.plan(&p3,2,0).unwrap(),7),2,0),Some(true));
+        assert!(two.plan(&seen(&pair,8).unwrap(),0,1).is_none()); // same id, later generation
+        crate::bigpicture::quick_access::replay_qam_pad_visit(two.clone(),seen(&pair,8).unwrap());
+        pair[1].id="replacement".into();
+        assert!(two.plan(&seen(&pair,7).unwrap(),0,1).is_none()); // same name/slot, different pad
+        single[0].slot=None; assert!(seen(&single,7).is_none());
+        pair[1].slot=Some(0); assert!(seen(&pair,7).is_none()); // ambiguous reporting
     }
 
     #[test]
