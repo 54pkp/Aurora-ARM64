@@ -3,6 +3,7 @@ use client::{LobbyInviteOffer, LobbyInvitePending, LobbyInviteResult, LobbyInvit
 use egui::{Id, Rect, ViewportId};
 use i18n::t;
 use model::{AppId, SteamId};
+use std::hash::{BuildHasher, RandomState};
 use super::super::steam_ui::qam::activity::{self, LobbyAction as Action, LobbyRow};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,8 +91,37 @@ impl Filter {
 #[derive(Default)]
 struct Presented {
     visible: Vec<(Action, Rect)>, frame: Option<u64>, focus: Option<Action>, ready: bool,
+    label_hasher: RandomState,
+    labels: Vec<(Action, u64, bool)>,
 }
 impl Presented {
+    fn label_stamp(&self, candidate: &Candidate, game: Option<&str>) -> u64 {
+        // Keep only a private, salted presentation stamp, never the displayed
+        // friend text. SteamId and the actor's opaque offer still own authority.
+        self.label_hasher.hash_one((&candidate.name, &candidate.presence, game))
+    }
+
+    fn observe_labels(
+        &mut self, frame: u64, mut labels: Vec<(Action, u64, bool)>,
+        hit: Option<Action>, neutral: bool, admit: bool,
+    ) -> bool {
+        if self.frame == Some(frame) {
+            if !admit { self.labels.clear(); }
+            return false;
+        }
+        let adjacent = self.frame.and_then(|n| n.checked_add(1)) == Some(frame);
+        let mut hit_current = true;
+        for (action, stamp, ready) in &mut labels {
+            let continued = adjacent && self.labels.contains(&(*action, *stamp, true));
+            if hit == Some(*action) { hit_current = continued; }
+            // Changing back to the original text while contact is still held
+            // must not make the original gesture usable again.
+            *ready = admit && hit.is_none() && (neutral || continued);
+        }
+        self.labels = labels;
+        hit_current
+    }
+
     // Neutral, stable complete rows precede a new gesture. Contact can
     // remain down across frames, never across geometry/visit/target changes.
     fn observe(&mut self, frame: u64, visible: Vec<(Action, Rect)>,
@@ -585,9 +615,23 @@ impl Picker {
                 i.pointer.any_released(),
             ));
             let allowed=rows.active&&admit&&!(released&&painted.hit.is_none());
+            let stamps = painted.visible.iter().filter_map(|(action, _)| {
+                let (id, game) = match *action {
+                    Action::Choose(id) => (id, None),
+                    Action::Confirm(id) => (id, Some(game)),
+                    _ => return None,
+                };
+                // This row was built from a unique eligible candidate by model().
+                let candidate = candidates.iter().find(|candidate| candidate.id == id
+                    && self.filter.includes(candidate))?;
+                Some((*action, self.presented.label_stamp(candidate, game), false))
+            }).collect();
+            let label_current = self.presented.observe_labels(
+                frame, stamps, painted.hit, neutral && allowed, allowed,
+            );
             let action=self.presented.observe(frame,painted.visible,painted.hit,focus,pointer,
                 neutral&&allowed,allowed);
-            if let Some(action)=action{
+            if let Some(action)=action.filter(|_| label_current){
                 nav=self.apply(state,client,ctx,candidates,action,scroll);
                 if nav.is_some(){activity::retire_lobby_contact(rows.ui);}
             }
@@ -928,6 +972,101 @@ mod tests{
         assert!(!texts.iter().any(|s| s.contains(submitted)));
         assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(), 1);
         assert!(cmd_rx.try_recv().is_err(), "the fixture sent no actor command");
+    }
+
+    #[test]
+    fn m43r_lobby_label_continuity_needs_neutral_after_a_held_swap() {
+        let a = Action::Choose(20);
+        let b = Action::Choose(21);
+        let mut gate = Presented::default();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 80.0));
+        let visible = vec![(a, rect), (b, rect.translate(vec2(0.0, 80.0)))];
+        let restored = Candidate { id: 20, name: "Twin".into(), presence: "Online".into(),
+            online: true, favorite: true };
+        let swapped = Candidate { name: restored.name.clone(), presence: "Away".into(), ..restored };
+        let mut next = |frame, first: &Candidate, hit, pointer, neutral| {
+            let other = Candidate { id: 21, name: "Twin".into(),
+                presence: if first.presence == "Online" { "Away" } else { "Online" }.into(),
+                online: true, favorite: true };
+            let labels = vec![(a, gate.label_stamp(first, None), false),
+                (b, gate.label_stamp(&other, None), false)];
+            let label_current = gate.observe_labels(frame, labels, hit, neutral, true);
+            gate.observe(frame, visible.clone(), hit, Some(a), pointer, neutral, true)
+                .filter(|_| label_current)
+        };
+        assert_eq!(next(1, &restored, None, false, true), None);
+        assert_eq!(next(2, &restored, None, true, false), None);
+        assert_eq!(next(3, &swapped, None, true, false), None);
+        assert_eq!(next(4, &restored, Some(a), true, false), None,
+            "unchanged positions and restored text do not revive held contact");
+        assert_eq!(next(5, &restored, None, false, true), None);
+        assert_eq!(next(6, &swapped, Some(a), false, false), None,
+            "the controller cannot select the old same-name discriminator");
+        assert_eq!(next(7, &swapped, None, false, true), None);
+        assert_eq!(next(8, &swapped, Some(a), false, false), Some(a));
+    }
+
+    #[test]
+    fn m43r_lobby_same_name_status_swap_blocks_old_confirm_and_keeps_back_target() {
+        use crate::test_textures::FrameTextures;
+        use super::super::{DrawerRows, Focus, Place, Theme};
+
+        let (visit, state, scope, mut candidates) = invite_picker_fixture();
+        for candidate in &mut candidates { candidate.name = "Twin".into(); }
+        candidates[1].presence = "Away".into();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(cmd_tx);
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let theme = Theme::daylight();
+        let selected = activity::lobby_action_id(Action::Choose(20));
+        let mut focus = Focus::default();
+        focus.current = Some(selected);
+        let mut picker = Picker { scope: Some(scope), stage: Stage::Choose,
+            prepare_rejection: Some(test_support::PrepareRejection::new(20)),
+            ..Default::default() };
+        let mut now = 1.0;
+        let mut step = |picker: &mut Picker, focus: &mut Focus, choices: &[Candidate], pressed, admit| {
+            now += 0.02;
+            let mut seen = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(now), ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, pressed);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus, clip: screen, span: screen.x_range(),
+                    y: 30.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+                };
+                let (_, nav) = picker.show(&mut rows, &state, &client, visit, Some(scope),
+                    choices, "FixtureGame", 0.0, admit, admit && !pressed);
+                seen = Some((nav.map(|n| n.focus), rows.focus.focused().map(|(rect, _)| rect)));
+            });
+            textures.finish(&mut out);
+            seen.unwrap()
+        };
+
+        let before = step(&mut picker, &mut focus, &candidates, false, true);
+        candidates[0].presence = "Away".into();
+        candidates[1].presence = "Online".into();
+        let stale = step(&mut picker, &mut focus, &candidates, true, true);
+        assert!(before.1.is_some());
+        assert_eq!(before.1, stale.1, "the actionable row did not move");
+        assert!(stale.0.is_none() && matches!(picker.stage, Stage::Choose));
+        assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(), 0);
+
+        let _ = step(&mut picker, &mut focus, &candidates, false, true);
+        let fresh = step(&mut picker, &mut focus, &candidates, true, true);
+        assert_eq!(fresh.0, Some(activity::lobby_action_id(Action::Back)));
+        assert!(matches!(picker.stage, Stage::Result(20, LobbyInviteStatus::QueueRejected)));
+        let ret = picker.back().unwrap();
+        assert_eq!(ret.focus, selected);
+        focus.current = Some(ret.focus);
+        let back = step(&mut picker, &mut focus, &candidates, true, false);
+        assert_eq!(back.0, Some(selected));
+        assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(), 1);
+        assert!(cmd_rx.try_recv().is_err());
     }
 
     #[test]
