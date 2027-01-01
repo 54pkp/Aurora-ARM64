@@ -2578,7 +2578,7 @@ impl Album {
         if let Some(index) = index { self.at = index; }
         let origin = index.and_then(|i| MediaD01Origin::capture(self, i));
         let selection = self.load_gallery_selection_while(origin.as_ref(), current);
-        if anchor.policy == MediaAssetReturnPolicy::ExactOnly && !selection.1 {
+        if anchor.policy.is_exact() && !selection.1 {
             // Keep neutral selection across later passive refresh, including
             // the case where the first return scan had no rows at all.
             self.clear_trim_selection();
@@ -6971,7 +6971,19 @@ fn frame_controls(same_scope: bool, shared: bool, has_shot: bool) -> (bool, bool
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MediaAssetReturnPolicy { ExactOnly, NearestDistinct }
+enum MediaAssetReturnPolicy { ExactRecording, ExactScreenshot, NearestDistinct }
+
+impl MediaAssetReturnPolicy {
+    fn is_exact(self) -> bool { self != Self::NearestDistinct }
+
+    fn admits_source(self, source: Option<&EntrySource>) -> bool {
+        match self {
+            Self::ExactRecording => source == Some(&EntrySource::Recordings),
+            Self::ExactScreenshot => matches!(source, Some(EntrySource::Primary | EntrySource::GameShots(_))),
+            Self::NearestDistinct => true,
+        }
+    }
+}
 
 // A tile index is a paint address, not identity. Preserve the qualified
 // original asset and its stamp across the private player/trim child.
@@ -7031,8 +7043,7 @@ impl MediaAssetReturn {
     fn resolve_after_action(&self, album: &Album, deleted: bool) -> Option<usize> {
         media_asset_return_index_with_policy(&self.path,self.stamp,self.index,self.policy,
             (0..album.names.len()).filter_map(|i| {
-                if self.policy == MediaAssetReturnPolicy::ExactOnly
-                    && album.sources.get(i) != Some(&EntrySource::Recordings) { return None; }
+                if !self.policy.admits_source(album.sources.get(i)) { return None; }
                 let path = album.entry_path(i)?;
                 // A completed deletion cannot select a newly occupied path,
                 // even if its apparent metadata is indistinguishable.
@@ -7041,11 +7052,28 @@ impl MediaAssetReturn {
             }))
     }
 
-    fn exact_recording_selected(&self, album: &Album) -> bool {
-        album.sources.get(album.at) == Some(&EntrySource::Recordings)
-            && album.inspected == Some(self.stamp)
-            && album.entry_path(album.at).as_ref() == Some(&self.path)
-            && album.publication_clip_current()
+    fn exact_child_selected(&self, album: &Album) -> bool {
+        match self.policy {
+            MediaAssetReturnPolicy::ExactRecording => {
+                // Keep the player's original publication admission exactly.
+                album.sources.get(album.at) == Some(&EntrySource::Recordings)
+                    && album.inspected == Some(self.stamp)
+                    && album.entry_path(album.at).as_ref() == Some(&self.path)
+                    && album.publication_clip_current()
+            }
+            MediaAssetReturnPolicy::ExactScreenshot => {
+                // Crop has a screenshot witness, not a recording publication.
+                // Recheck the same real file on the delivery edge.
+                self.policy.admits_source(album.sources.get(album.at))
+                    && album.current_kind() == Some(MediaKind::Screenshot)
+                    && album.inspected == Some(self.stamp)
+                    && album.selected_id == Some(FileIdentity(self.stamp.0, self.stamp.1))
+                    && album.thumb_stamps.get(album.at).copied().flatten() == Some(self.stamp)
+                    && album.entry_path(album.at).as_ref() == Some(&self.path)
+                    && album.current_screenshot_preview()
+            }
+            MediaAssetReturnPolicy::NearestDistinct => false,
+        }
     }
 }
 
@@ -8039,9 +8067,15 @@ impl Gallery {
 
     fn schedule_player_asset_return(&mut self) -> bool {
         let Some(anchor) = self.asset_return.as_mut() else { return false; };
-        // A decoder child owns only its previously selected recording. The
-        // generic action return may recover a distinct neighbour; Player may not.
-        anchor.policy = MediaAssetReturnPolicy::ExactOnly;
+        // Player and Crop share the exact-child return. Derive the kind only
+        // from the previously reviewed anchor, never the mutable current row.
+        // Player separately binds its original recording publication; Crop
+        // separately binds its reviewed local screenshot. Neither can fall back.
+        anchor.policy = if supported(&anchor.path) {
+            MediaAssetReturnPolicy::ExactScreenshot
+        } else {
+            MediaAssetReturnPolicy::ExactRecording
+        };
         // A player return changes navigation only. An older recording/trim
         // publication or Delete refocus must not override this opened asset.
         // The operation and its separate terminal receipt are not changed.
@@ -8420,9 +8454,9 @@ impl Gallery {
         self.reveal_trim_return(Some(tile));
     }
 
-    fn exact_player_return_pending(&self) -> bool {
+    fn exact_child_return_pending(&self) -> bool {
         self.asset_return_pending && self.asset_return.as_ref()
-            .is_some_and(|anchor| anchor.policy == MediaAssetReturnPolicy::ExactOnly)
+            .is_some_and(|anchor| anchor.policy.is_exact())
     }
 
     fn trim_selection_absent(&self) -> bool {
@@ -8958,8 +8992,8 @@ impl Gallery {
                         self.asset_return_pending=false;self.asset_return.take()
                     }else{None};
                     if let Some(anchor)=returned{
-                        if anchor.policy == MediaAssetReturnPolicy::ExactOnly
-                            && (!focus_new_clip || !anchor.exact_recording_selected(&album))
+                        if anchor.policy.is_exact()
+                            && (!focus_new_clip || !anchor.exact_child_selected(&album))
                         {
                             // The independently prepared row may have changed
                             // between worker completion and same-visit delivery.
@@ -9022,7 +9056,7 @@ impl Gallery {
                 }
                 Ok(None) => {
                     let missing_selection = filter_reply || self.pending_trim_focus
-                        || self.trim_selection_absent() || self.exact_player_return_pending();
+                        || self.trim_selection_absent() || self.exact_child_return_pending();
                     if self.pending_trim_focus && !tab_changed && !sort_changed
                         && self.step == 0 && self.page_step == 0 && self.select_index.is_none()
                     {
@@ -9040,7 +9074,7 @@ impl Gallery {
                 }
                 _ => {
                     let missing_selection = filter_reply || self.pending_trim_focus
-                        || self.trim_selection_absent() || self.exact_player_return_pending();
+                        || self.trim_selection_absent() || self.exact_child_return_pending();
                     if self.pending_trim_focus && !tab_changed && !sort_changed
                         && self.step == 0 && self.page_step == 0 && self.select_index.is_none()
                     {
@@ -14032,22 +14066,54 @@ mod tests {
         let pose = g.asset_return.as_ref().unwrap();
         assert!(g.asset_return_pending && g.refresh && g.trim_child_return_edge);
         assert_eq!((pose.resolve(&reordered), pose.offset, pose.anchor_fraction), (Some(1), 730.0, Some(0.25)));
+        assert_eq!(pose.policy, MediaAssetReturnPolicy::ExactScreenshot);
+        let (returned, prepared) = reordered.load_asset_return(pose, false, &|| true);
+        assert!(prepared && pose.exact_child_selected(&reordered));
+        assert_eq!(returned.unwrap().unwrap().unwrap().pixels[0], red.pixels[0]);
+        assert_eq!(reordered.at, 1);
+        // Even the same path and stamp must not promote a row from the
+        // independent recordings source into the screenshot return.
+        let mut wrong_source = reordered.clone();
+        wrong_source.recordings_dir = wrong_source.dir.clone();
+        wrong_source.recordings_path = Some(path.clone());
+        wrong_source.sources[1] = EntrySource::Recordings;
+        assert_eq!(wrong_source.entry_path(1), reordered.entry_path(1));
+        assert_eq!(pose.resolve(&wrong_source), None);
+        assert!(!pose.exact_child_selected(&wrong_source));
 
         // The pathname and format are unchanged, but new pixels live in a new file.
         png("replacement.png", [0, 220, 0, 255]);
         std::fs::rename(path.join("replacement.png"), &old_key.path).unwrap();
+        // The old worker image is no longer admitted on the delivery edge,
+        // even before the fresh catalogue detects the replacement.
+        assert!(!pose.exact_child_selected(&reordered));
         let mut changed = scan();
         let (dir, parent) = changed.entry_dir(1).unwrap();
         assert!(!current_card_key(parent, dir, &old_key));
         let fresh = MediaD01Origin::capture(&changed, 1).unwrap();
         assert_ne!(fresh.stamp, Some(old_key.stamp));
         assert!(origin.for_passive_preview(&changed, 1, true).is_none());
-        assert_ne!(pose.resolve(&changed), Some(1)); // Back may focus a distinct verified neighbor
+        assert_ne!(pose.resolve(&changed), Some(1));
+        assert_eq!(pose.resolve(&changed), None, "exact Crop cannot fall back to a neighbor");
+        let (returned, prepared) = changed.load_asset_return(pose, false, &|| true);
+        assert!(matches!(returned, Some(Err(ShotError::Missing))) && !prepared);
+        assert!(changed.at == usize::MAX && changed.inspected.is_none() && changed.selected_id.is_none());
+        assert!(changed.label.is_empty() && !pose.exact_child_selected(&changed));
         let (missing, prepared) = changed.load_gallery_selection(None);
         assert!(matches!(missing, Some(Err(ShotError::Missing))) && !prepared);
         assert!(changed.inspected.is_none() && changed.selected_id.is_none());
         let new_image = changed.load_d01_target(&fresh).unwrap().unwrap();
         assert_eq!(new_image.pixels[0], egui::Color32::from_rgb(0, 220, 0));
+        // Only private synthetic tempdir files exist in this fixture. A
+        // vanished path with other rows remaining is still a neutral return.
+        std::fs::remove_file(&old_key.path).unwrap();
+        let mut vanished = scan();
+        assert!(!vanished.names.is_empty());
+        assert_eq!(pose.resolve(&vanished), None);
+        let (returned, prepared) = vanished.load_asset_return(pose, false, &|| true);
+        assert!(matches!(returned, Some(Err(ShotError::Missing))) && !prepared);
+        assert!(vanished.at == usize::MAX && vanished.inspected.is_none() && vanished.selected_id.is_none());
+        assert_eq!((pose.offset, pose.anchor_fraction), (730.0, Some(0.25)));
         crop_review::restore_opener(&mut g, None);
         assert!(g.asset_return.is_none() && !g.asset_return_pending);
     }
@@ -18264,7 +18330,7 @@ mod tests {
         };
         gallery.remember_asset_return(6, 5);
         let ordinary = gallery.asset_return.clone().unwrap();
-        assert!(gallery.schedule_player_asset_return() && gallery.exact_player_return_pending());
+        assert!(gallery.schedule_player_asset_return() && gallery.exact_child_return_pending());
         let anchor = gallery.asset_return.clone().unwrap();
         assert!(anchor.current(gallery.scope.as_ref(), 6, 5));
         assert!(!anchor.current(gallery.scope.as_ref(), 7, 5));

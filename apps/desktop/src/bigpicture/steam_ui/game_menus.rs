@@ -19596,6 +19596,15 @@ mod tests {
         scroll.pos = scroll.target;
     }
 
+    // A logical focus rectangle can survive a passive restore paint. The
+    // Rescan action needs the real immediately preceding complete-row witness.
+    fn installed_fixture_rescan_painted(ctx: &egui::Context, scan: Id) -> bool {
+        let next = ctx.cumulative_frame_nr();
+        ctx.data(|d| d.get_temp::<CompleteRowInput>(scan.with("complete-row-input")))
+            .and_then(|gate| gate.shown)
+            .is_some_and(|shown| shown.frame.checked_add(1) == Some(next) && !shown.wait_pointer_up)
+    }
+
     fn exercise_installed_acf_rescan(
         app: &mut crate::app::SteamApp, ctx: &egui::Context, id: AppId, profile: &std::path::Path, reentry: bool,
     ) {
@@ -19793,10 +19802,21 @@ mod tests {
                     page_scroll.set(scroll);
                     let (_, actions, stamp) = tick(app, &mut bp, &mut textures, false, vec![]);
                     assert!(actions.is_empty() && stamp.is_none());
+                } else if bp.focus.moved {
+                    // Native copy invalidation can retire the old root opener.
+                    // Its replacement is already inside the clip on the first
+                    // restore paint, but that paint is focus-only and cannot
+                    // bind Rescan input. Paint the now-current row once without
+                    // input before the existing positive press.
+                    assert!(!installed_fixture_rescan_painted(ctx, scan));
+                    let (_, actions, stamp) = tick(app, &mut bp, &mut textures, false, vec![]);
+                    assert!(actions.is_empty() && stamp.is_none(), "neutral return paint cannot queue a rescan");
                 }
                 let (row, place) = bp.focus.focused().expect("current Rescan after reveal");
                 assert_eq!((bp.focus.current, place), (Some(scan), Place::Page));
                 assert!(view.contains_rect(row));
+                assert!(installed_fixture_rescan_painted(ctx, scan),
+                    "the replacement Rescan needs the immediately preceding complete paint, not just logical focus");
                 let (_,actions,r3)=tick(app,&mut bp,&mut textures,true,vec![]);
                 assert!(matches!(actions.as_slice(),[extensions::Action::ReloadLocal]));
                 let r3=r3.expect("fresh scan on changed/unknown copy");

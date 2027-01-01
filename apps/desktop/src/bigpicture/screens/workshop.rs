@@ -6343,10 +6343,13 @@ mod tests {
         (h, UnsubscribeTarget { owner: 41, app: 11, item: 7 })
     }
 
-    fn m46n_other_receipt_fixture() -> (BigPicture, UnsubscribeTarget, UnsubscribeTarget, WorkshopMutationTicket) {
+    // The recheck scenarios only need a handle to the host; keep BigPicture
+    // construction and by-value storage out of their unoptimized test frames.
+    #[inline(never)]
+    fn m46n_other_receipt_fixture() -> (Box<BigPicture>, UnsubscribeTarget, UnsubscribeTarget, WorkshopMutationTicket) {
         let a = UnsubscribeTarget { owner: 41, app: 11, item: 7 };
         let b = UnsubscribeTarget { item: 8, ..a };
-        let mut bp = BigPicture::default();
+        let mut bp = Box::<BigPicture>::default();
         bp.workshop.bind(a.owner);
         bp.workshop.set_language("english");
         bp.workshop.observe_detail_epoch(a.owner, 3);

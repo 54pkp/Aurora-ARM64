@@ -115,9 +115,9 @@ mod w53_m46q_capsule_title_ink_tests {
         require_all_glyphs: bool,
     ) {
         let ctx = egui::Context::default();
-        // Both hosts install their ordinary font stack. Pin the Balanced
-        // Inter face used by this regression without dropping the host's
-        // available CJK fallbacks.
+        // Preserve the ordinary host fonts and the pinned Balanced Inter
+        // face. The renderer regression must also have real Han outlines
+        // on workers without a system CJK font.
         ui::theme::install_fonts(&ctx);
         let font = w::font_semibold(font_size);
         use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
@@ -129,6 +129,18 @@ mod w53_m46q_capsule_title_ink_tests {
             vec![InsertFontFamily {
                 family: font.family.clone(),
                 priority: FontPriority::Highest,
+            }],
+        ));
+        // Reuse the standalone fixture's licensed, checked-in W52 subset
+        // as a last resort in this test context only.
+        ctx.add_font(FontInsert::new(
+            "capsule-test-han-fallback",
+            egui::FontData::from_static(include_bytes!(
+                "sort_font_w52/DroidSansFallback-W52.ttf"
+            )),
+            vec![InsertFontFamily {
+                family: font.family.clone(),
+                priority: FontPriority::Lowest,
             }],
         ));
         ctx.set_pixels_per_point(ppp);
@@ -220,8 +232,8 @@ mod w53_m46q_capsule_title_ink_tests {
 
     #[test]
     fn w53_m47jg_capsule_real_han_ink_is_not_replacement_glyphs() {
-        // These Han characters are in the standalone host's bundled CJK subset;
-        // the desktop host resolves them through its normal real CJK stack.
+        // All five characters are in the same licensed W52 fallback even
+        // when the desktop test host has no installed CJK fonts.
         let title = "好友正在玩";
         for ppp in [1.0, 1.42, 1.5] {
             check_title_ink(title, vec2(52.0, 77.0), 24.0, ppp, 2..=2, true);

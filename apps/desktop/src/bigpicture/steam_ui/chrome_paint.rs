@@ -3376,16 +3376,17 @@ mod chrome_footer_material_tests {
             chat: true, recording: true, party: true, bluetooth: true, battery: true, avatar: true,
         };
         let mut layouts = Vec::new();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for (scale, factor) in [(1.42, 1.25), (1.5, 1.5)] {
             // Keep every real badge, a long offline reason, battery text and
             // a long clock in play. At some translated fractional widths the
             // compressed download cell lies exactly on the fit boundary.
+            let allocate = |screen| re5_header_layout_with_text(screen, scale, Re5Left::Icon,
+                flags, true, Some(200.0),
+                Re5Activity { cloud_sync: true, recording_save: true, clock_ink_width: Some(220.0) },
+                Re5TextSizing { factor, battery_ink_width: Some(55.0), download_ink_width: Some(61.0) });
             let (screen, layout) = (1600..14400).find_map(|eighth| {
                 let size = vec2(eighth as f32 * 0.125, 440.0);
-                let allocate = |screen| re5_header_layout_with_text(screen, scale, Re5Left::Icon,
-                    flags, true, Some(200.0),
-                    Re5Activity { cloud_sync: true, recording_save: true, clock_ink_width: Some(220.0) },
-                    Re5TextSizing { factor, battery_ink_width: Some(55.0), download_ink_width: Some(61.0) });
                 let nominal_cell = allocate(Rect::from_min_size(pos2(0.0, 7.125), size)).download_rect?;
                 // A translated viewport can straddle the coordinate zero.
                 [-nominal_cell.center().x, 0.0, 13.375].into_iter().find_map(|x| {
@@ -3396,11 +3397,53 @@ mod chrome_footer_material_tests {
                     (unit < scale && 36.0 * unit > cell.width()).then_some((screen, layout))
                 })
             }).unwrap_or_else(|| panic!("no round-trip overflow for {scale}, {factor}"));
-            layouts.push((screen, layout, scale));
+            layouts.push((screen, layout, scale, false));
+
+            // The float round trip above exercises geometry, not whether this
+            // host's real percentage ink fits the split column. Keep that case
+            // and independently measure a second, compressed layout. Never
+            // inspect the capsule under test to choose its expected branch.
+            let probe_screen = Rect::from_min_size(Pos2::ZERO, vec2(2000.0, 480.0));
+            let mut raw = egui::RawInput { screen_rect: Some(probe_screen), ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+            let mut measured = None;
+            let mut probe = ctx.run_ui(raw, |ui| {
+                measured = (256..14400).rev().step_by(8)
+                    .chain((256..1600).rev()).find_map(|eighth| {
+                    let screen = Rect::from_min_size(pos2(13.375, 7.125),
+                        vec2(eighth as f32 * 0.125, 440.0));
+                    let layout = allocate(screen);
+                    let cell = layout.download_rect?;
+                    let native = layout.live?.nominal_unit;
+                    let unit = primitives::fit_chrome_unit(cell, native, vec2(36.0, 16.0))?;
+                    if unit >= native { return None; }
+                    let divider = cell.left() + (24.0 * unit).min(cell.width() * 0.46);
+                    let left = cell.left() + (8.0 * unit).min(cell.width() * 0.12);
+                    let right = cell.right() - (6.0 * unit).min(cell.width() * 0.12);
+                    let radius = (1.65 * unit).min(cell.height() * 0.085);
+                    let center = cell.min + vec2(4.0 * unit, 4.0 * unit);
+                    let mark = Rect::from_center_size(center, egui::Vec2::splat(2.0 * radius));
+                    if !(radius > 0.0 && cell.contains_rect(mark)) { return None; }
+                    let split = Rect::from_min_max(pos2(divider, cell.top()), pos2(right, cell.bottom()));
+                    let compact = Rect::from_min_max(pos2(left, mark.bottom()), pos2(right, cell.bottom()));
+                    let font = w::font_bold((SpTypography::BADGE_TINY + 1.5)
+                        * header_label_unit(&layout, native));
+                    let p = ui.painter().with_clip_rect(cell);
+                    let fits = |rect, label, leading| paint_complete_header_text(
+                        &p, rect, label, font.clone(), SpPalette::HIGH_EMPHASIS, leading);
+                    if fits(split, "100%", true) || !fits(compact, "100%", false)
+                        || !(fits(split, "99%", true) || fits(compact, "99%", false)) {
+                        return None;
+                    }
+                    Some((screen, layout, scale, true))
+                });
+            });
+            textures.finish(&mut probe);
+            layouts.push(measured.unwrap_or_else(||
+                panic!("no measured split-to-compact boundary at {scale}, {factor}")));
         }
-        let mut textures = crate::test_textures::FrameTextures::default();
         let mut compact_readings = 0;
-        for (screen, layout, scale) in layouts {
+        for (screen, layout, scale, expect_compact) in layouts {
             let cell = layout.download_rect.unwrap();
             let avatar = layout.live.unwrap().avatar_hit.unwrap();
             assert!(layout.bar_rect.contains_rect(cell));
@@ -3453,6 +3496,10 @@ mod chrome_footer_material_tests {
                             let divider = cell.left() + (24.0 * unit).min(cell.width() * 0.46);
                             let reading = output.shapes.iter().find(|item| matches!(&item.shape,
                                 egui::Shape::Text(text) if text.galley.job.text == label)).unwrap();
+                            if expect_compact {
+                                assert!(reading.clip_rect.left() < divider,
+                                    "measured compact case did not take the fallback");
+                            }
                             if reading.clip_rect.left() < divider {
                                 compact_readings += 1;
                                 assert!(dots.iter().all(|(_, dot)| reading.clip_rect.top()

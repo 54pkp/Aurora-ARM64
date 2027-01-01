@@ -6303,7 +6303,18 @@ mod refresh_return_tests {
                 vec![egui::Event::PointerMoved(pos), pointer(true)]).is_none());
             assert!(draw(&mut focus, refreshed, None, true, vec![pointer(false)]).is_none());
             assert_eq!(focus.current, Some(controls::catalog_search_id()));
+            assert!(!focus.exists(old_id));
+            assert!(!focus.exists(controls::selected_id(&entry(&same_v2))));
+            let clear_id = controls::catalog_search_id().with("clear");
+            assert_eq!(focus.exists(clear_id), !query.is_empty());
             assert!(draw(&mut focus, refreshed, Some(Dir::Down), false, vec![]).is_none());
+            // A nonempty search registers its real Clear action immediately
+            // after Search. Navigate through it without activating or changing
+            // the filter; it is not an installed plugin or a fallback alias.
+            if !query.is_empty() {
+                assert_eq!(focus.current, Some(clear_id));
+                assert!(draw(&mut focus, refreshed, Some(Dir::Down), false, vec![]).is_none());
+            }
             assert_eq!(focus.current, Some(clean_id));
             assert!(draw(&mut focus, refreshed, Some(Dir::Down), false, vec![]).is_none());
             assert_eq!(focus.current, Some(local_id));
