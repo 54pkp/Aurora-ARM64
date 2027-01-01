@@ -455,6 +455,128 @@ fn storage_last_notice_galley(p:&egui::Painter,label:&str,value:&str,font:egui::
     host::storage_details::storage_text_galley(p,&format!("{label}\n{value}"),font,width.max(1.0))
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct StorageInfoNotice {
+    inset: f32,
+    height: f32,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl StorageInfoNotice {
+    fn measure(
+        p: &egui::Painter, label: &str, value: &str, font: egui::FontId, content_width: f32,
+        inset: f32, scale: f32, confirmed_empty: bool,
+    ) -> Option<Self> {
+        // Match the dedicated host Row::Info label, not the contents of a
+        // drive name (which can itself contain separators or an arrow).
+        if !confirmed_empty
+            && label != format!("{} · {}", t!("Storage volume"), t!("Drive unavailable"))
+        {
+            return None;
+        }
+        let galley = storage_last_notice_galley(p, label, value, font, content_width);
+        let height = (galley.size().y + 20.0 * scale).max(64.0 * scale)
+            .max(host::steam_skin_settings::MIN_TOUCH_TARGET_PX);
+        Some(Self { inset, height, galley })
+    }
+
+    fn paint(self, p: &egui::Painter, rect: egui::Rect, row_clip: egui::Rect, ink: egui::Color32) {
+        let clip = rect.intersect(row_clip).intersect(p.clip_rect());
+        if clip.is_positive() {
+            let top = rect.center().y - self.galley.size().y * 0.5;
+            p.with_clip_rect(clip).galley(egui::pos2(rect.left() + self.inset, top), self.galley, ink);
+        }
+    }
+}
+
+#[test]
+fn w53_storage_fallback_notice_wraps_both_mount_identities_at_the_native_row_width() {
+    use egui::{Color32, FontId, Id, RawInput, Rect, Shape, pos2, vec2};
+
+    for (width, scale) in [(145.0, 1.0), (145.0, 1.5), (194.0, 1.0), (194.0, 1.5)] {
+        let ctx = egui::Context::default();
+        let old = format!("Synthetic same drive {} [A17]", "Mounted".repeat(6));
+        let replacement = format!("Synthetic same drive {} [B26]", "Portable".repeat(6));
+        let row = Row::Info {
+            label: format!("{} · {}", t!("Storage volume"), t!("Drive unavailable")),
+            value: format!("{old} → {replacement}"),
+        };
+        let Row::Info { label, value } = row else { unreachable!() };
+        let id = Id::unique(("bp-status", host::STORAGE, label.as_str()));
+        let mut last_height = None;
+        for (ordinal, pane_height) in [1460.0, 120.0, 120.0].into_iter().enumerate() {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 1500.0));
+            let pane = Rect::from_min_size(pos2(12.0, 16.0), vec2(width, pane_height));
+            let mut observed = None;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let inset = host::steam_skin_settings::settings_field_inset(width, 1.42);
+                let measure = |label: &str, value: &str, empty| {
+                    StorageInfoNotice::measure(ui.painter(), label, value,
+                        FontId::proportional(16.0 * 1.42 * scale), width - 2.0 * inset, inset, 1.42, empty)
+                };
+                let Some(layout) = measure(&label, &value, false) else { return; };
+                let height = layout.height;
+                let scroll = if ordinal == 2 { (height - pane.height()).max(0.0) } else { 0.0 };
+                let row_rect = Rect::from_min_size(pane.min - vec2(0.0, scroll), vec2(width, height));
+                if ordinal == 0 {
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+                let response = ui.interact(row_rect, id, egui::Sense::focusable_noninteractive());
+                layout.paint(ui.painter(), row_rect, pane, Color32::WHITE);
+
+                let storage_label = t!("Storage volume");
+                let empty_value = format!("{old} · {}", t!("Drive unavailable"));
+                let ordinary = [
+                    measure(storage_label, t!("Scanning…"), false).is_none(),
+                    measure(storage_label, t!("This drive is read-only"), false).is_none(),
+                    measure(t!("Library folders"), t!("None found"), false).is_none(),
+                    measure(storage_label, &empty_value, false).is_none(),
+                ];
+                let empty_ok = measure(storage_label, &empty_value, true)
+                    .is_some_and(|row| !row.galley.job.text.contains('→'));
+                let short_height = measure(&label, "A → B", false).map(|row| row.height);
+                observed = Some((row_rect, response, height, ordinary, empty_ok, short_height));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let (row_rect, response, height, ordinary, empty_ok, short_height) =
+                observed.expect("native fallback Row::Info");
+            assert_eq!(response.id, id);
+            assert_eq!(response.rect, row_rect);
+            assert!(response.has_focus(), "scrolling must keep the original focus ID");
+            assert!(!response.clicked(), "read-only status must not become a button");
+            assert!(ordinary.into_iter().all(|unchanged| unchanged));
+            assert!(empty_ok, "confirmed-empty renders without a successor arrow");
+            assert!(short_height.is_some_and(|h| h >= 64.0 * 1.42 && h < height));
+            if let Some(previous) = last_height {
+                assert_eq!(height, previous, "short pane does not reflow the row");
+            } else {
+                last_height = Some(height);
+            }
+            assert!(height > pane_height || ordinal == 0, "short pane exercises overflow");
+            let (shape, clip) = out.shapes.iter().find_map(|item| match &item.shape {
+                Shape::Text(s) if s.galley.job.text.ends_with(value.as_str()) => Some((s, item.clip_rect)),
+                _ => None,
+            }).expect("renderer emitted the full measured galley on this frame");
+            assert_eq!(clip, row_rect.intersect(pane));
+            assert!(!shape.galley.elided);
+            let visible: String = shape.galley.rows.iter()
+                .filter(|r| clip.expand(0.75).contains_rect(r.rect().translate(shape.pos.to_vec2())))
+                .flat_map(|r| r.glyphs.iter().map(|g| g.chr))
+                .collect();
+            if ordinal == 0 {
+                for token in ["[A17]", "→", "[B26]"] {
+                    assert!(visible.contains(token), "{token} not painted: {visible:?}");
+                }
+            } else if ordinal == 1 {
+                assert!(!visible.contains("[B26]"), "tail should require scrolling in the short pane");
+            } else {
+                assert!(visible.contains("[B26]"), "scrolled tail missing: {visible:?}");
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StorageShortcut { Uninstall, Move }
 
@@ -8898,13 +9020,20 @@ mod row_renderer {
                             };
                             let use_tall_update_card = take_tall_system_card(&mut update_card_remaining)
                                 && !update_status;
-                            let last_notice=if storage_info && steam_skin
-                                && downloads::confirmed_empty_volume_notice_matches(bp, f, ui.ctx(), &label, &value)
-                            {
-                                Some(super::storage_last_notice_galley(&q, &label, &value, field_label_font.clone(), full))
-                            }else{None};
-                            let (h, status_galley) = if let Some(g)=last_notice.as_ref(){
-                                ((g.size().y+20.0*status_s).max(64.0*status_s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX),None)
+                            let storage_notice = if storage_info && steam_skin {
+                                let confirmed_empty = downloads::confirmed_empty_volume_notice_matches(
+                                    bp, f, ui.ctx(), &label, &value,
+                                );
+                                // Keep the confirmed-empty row's existing width. The fallback
+                                // row measures exactly the text lane it subsequently paints.
+                                let notice_width = if confirmed_empty { full } else { width - 2.0 * pad };
+                                super::StorageInfoNotice::measure(
+                                    &q, &label, &value, field_label_font.clone(), notice_width, pad,
+                                    status_s, confirmed_empty,
+                                )
+                            } else { None };
+                            let (h, status_galley) = if let Some(notice) = storage_notice.as_ref() {
+                                (notice.height, None)
                             }else if let Some(status) = system_status.as_ref() {
                                 (if use_tall_update_card { gap2_system_card_height(status.height, control_scale, false) } else { status.height }, None)
                             } else if storage_info && text == 1.0 {
@@ -8945,12 +9074,10 @@ mod row_renderer {
                                 body_input.active && child.is_enabled() && hit.focused,
                                 r, row_clip.intersect(q.clip_rect()), &label, &value,
                             );
-                            if let Some(g)=last_notice{
-                                let ink=if hit.focused{SpPalette::HIGH_EMPHASIS}else{text_col};
-                                let clip=r.intersect(row_clip).intersect(q.clip_rect());
-                                if clip.is_positive(){q.with_clip_rect(clip).galley(
-                                    pos2(r.left()+pad,r.center().y-g.size().y*0.5),g,ink);}
-                            }else if storage_info {
+                            if let Some(notice) = storage_notice {
+                                let ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { text_col };
+                                notice.paint(&q, r, row_clip, ink);
+                            } else if storage_info {
                                 // The right-hand column clipped both free-space values
                                 // at 1080p in Chinese. Keep the amount on its own line.
                                 if calibrated {
