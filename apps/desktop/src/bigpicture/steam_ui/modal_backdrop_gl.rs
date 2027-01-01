@@ -371,6 +371,7 @@ struct PresetGlassSubmission {
     reserved: bool,
     slots: [egui::layers::ShapeIdx; 2],
     ink: [PresetSlotInk; 2],
+    ticket: Option<shared::RootVeilTicket>,
 }
 
 // The merged callback captures Context. Retaining its Arc in a Context
@@ -389,9 +390,16 @@ struct PresetSlotInk {
 }
 
 impl PresetSlotInk {
-    fn capture((clip, shape): &(Rect, egui::Shape)) -> Option<Self> {
+    fn capture(entry: &(Rect, egui::Shape)) -> Option<Self> {
+        Self::capture_owned(entry, false)
+    }
+
+    fn capture_owned((clip, shape): &(Rect, egui::Shape), proven_pair: bool) -> Option<Self> {
         let shape = match shape {
             egui::Shape::Noop | egui::Shape::Rect(_) => PresetSlotShape::Plain(shape.clone()),
+            // Composite ink is accepted only after the shared paint ledger
+            // has validated this exact current ROOT/layer/slot pair.
+            egui::Shape::Vec(_) if proven_pair => PresetSlotShape::Plain(shape.clone()),
             egui::Shape::Callback(mark) => PresetSlotShape::Callback {
                 rect: mark.rect, marker: Arc::downgrade(&mark.callback),
             },
@@ -417,9 +425,21 @@ fn preset_ink_matches(p: &Painter, slots: [egui::layers::ShapeIdx; 2], ink: &[Pr
         ink.iter().zip(actual.iter()).all(|(stored, current)| stored.matches(current)))
 }
 
-fn preset_ink_capture(p: &Painter, slots: [egui::layers::ShapeIdx; 2]) -> Option<[PresetSlotInk; 2]> {
+fn preset_ink_matches_current(p: &Painter, old: &PresetGlassSubmission) -> bool {
+    match &old.ticket {
+        Some(ticket) => shared::owned_d01_slot_matches(p, old.slots, ticket),
+        None => preset_ink_matches(p, old.slots, &old.ink),
+    }
+}
+
+fn preset_ink_capture(p: &Painter, slots: [egui::layers::ShapeIdx; 2])
+    -> Option<([PresetSlotInk; 2], Option<shared::RootVeilTicket>)>
+{
     let [a, b] = backdrop_slot_ink(p, slots)?;
-    Some([PresetSlotInk::capture(&a)?, PresetSlotInk::capture(&b)?])
+    let ticket = shared::owned_d01_slot_ticket(p, slots);
+    let proven_pair = ticket.is_some();
+    Some(([PresetSlotInk::capture_owned(&a, proven_pair)?,
+        PresetSlotInk::capture_owned(&b, proven_pair)?], ticket))
 }
 
 fn backdrop_slot_ink(p: &Painter, slots: [egui::layers::ShapeIdx; 2])
@@ -473,9 +493,15 @@ pub(crate) fn paint_root_qam_preset_backdrop(p: &Painter, root: Rect, body: Rect
         .then(|| shared::qam_preset_glass_rect(root, body, p.clip_rect())).flatten();
     let Some(glass) = glass else {
         if let Some(old) = old {
-            if preset_ink_matches(p, old.slots, &old.ink) {
-                for slot in old.slots { p.set(slot, egui::Shape::Noop); }
-            } else {
+            let retired = match &old.ticket {
+                Some(ticket) => shared::retire_owned_d01_slots(p, old.slots, ticket),
+                None if preset_ink_matches_current(p, &old) => {
+                    for slot in old.slots { p.set(slot, egui::Shape::Noop); }
+                    true
+                }
+                None => false,
+            };
+            if !retired {
                 p.ctx().request_repaint();
                 return true;
             }
@@ -484,7 +510,7 @@ pub(crate) fn paint_root_qam_preset_backdrop(p: &Painter, root: Rect, body: Rect
         return false;
     };
     let (slots, reserved) = if let Some(old) = old {
-        if !preset_ink_matches(p, old.slots, &old.ink) {
+        if !preset_ink_matches_current(p, &old) {
             p.ctx().request_repaint();
             return true;
         }
@@ -508,10 +534,10 @@ pub(crate) fn paint_root_qam_preset_backdrop(p: &Painter, root: Rect, body: Rect
     shared::paint_dialog_backdrop_at(p, rect, scale, 1.0, Some(slots), |blur| {
         same_frame_callback(p, Surface::Dialog, blur, false, None)
     });
-    if let Some(ink) = preset_ink_capture(p, slots) {
+    if let Some((ink, ticket)) = preset_ink_capture(p, slots) {
         p.ctx().data_mut(|d| d.insert_temp(key, PresetGlassSubmission {
             pass, root, glass, scale_bits: scale.to_bits(), opacity_bits: p.opacity().to_bits(),
-            reserved, slots, ink,
+            reserved, slots, ink, ticket,
         }));
     } else {
         p.ctx().request_repaint();
@@ -1591,6 +1617,62 @@ mod tests {
             ctx.cumulative_pass_nr_for(ViewportId::ROOT), planned.root_size_px, planned.ppp));
     }
 
+
+    #[test]
+    fn w53_preset_composite_ink_requires_exact_current_paint_ticket() {
+        use egui::{Color32, RawInput, Shape, pos2};
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let root = Rect::from_min_max(pos2(0., 0.), pos2(480., 270.));
+        let centered = Rect::from_min_max(pos2(80., 60.), pos2(300., 210.));
+        let edge = Rect::from_min_max(pos2(0., 60.), pos2(300., 210.));
+        let mut old: Option<PresetGlassSubmission> = None;
+        let mut checks = Vec::new();
+        for prior in [edge, centered] {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(root);
+                if let Some(old) = &old {
+                    checks.push(!preset_ink_matches_current(&p, old));
+                }
+                shared::paint_dialog_backdrop(&p, prior, 1.0, 0.35, |_| None);
+                let slots = [p.add(Shape::Noop), p.add(Shape::Noop)];
+                shared::paint_dialog_backdrop_at(&p, root, 1.0, 0.5, Some(slots), |_| None);
+                let captured = preset_ink_capture(&p, slots).map(|(ink, ticket)| PresetGlassSubmission {
+                    pass: ctx.cumulative_pass_nr(), root, glass: root, scale_bits: 1.0_f32.to_bits(),
+                    opacity_bits: 1.0_f32.to_bits(), reserved: true, slots, ink, ticket,
+                });
+                checks.push(captured.as_ref().is_some_and(|receipt|
+                    receipt.ticket.is_some() && preset_ink_matches_current(&p, receipt)));
+                // A composite is not generic plain ink. An actual ledger
+                // ticket must prove the exact pair first.
+                let parts = backdrop_slot_ink(&p, slots);
+                checks.push(parts.as_ref().is_some_and(|ink| ink.iter().any(|entry|
+                    matches!(&entry.1, Shape::Vec(_)) && PresetSlotInk::capture(entry).is_none())));
+                let foreign_slots = [p.add(Shape::Noop), p.add(Shape::Vec(vec![
+                    Shape::rect_filled(root.shrink(10.0), 0.0, Color32::BLACK)]))];
+                checks.push(preset_ink_capture(&p, foreign_slots).is_none());
+                checks.push(preset_ink_capture(&p, [slots[1], slots[0]]).is_none());
+                let other = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique("m40u-foreign-layer")))
+                    .with_clip_rect(root);
+                other.add(Shape::Noop);
+                checks.push(captured.as_ref().is_some_and(|receipt| !preset_ink_matches_current(&other, receipt)));
+                // A legitimate later contribution can refine the current
+                // ink while its original slot owner and ticket remain valid.
+                shared::paint_launcher_qam_backdrop(&p, root, 340.0, 1.0, 1.0, |_| None);
+                checks.push(captured.as_ref().is_some_and(|receipt| preset_ink_matches_current(&p, receipt)));
+                // A real foreign replacement, by contrast, is never adopted.
+                p.set(slots[1], Shape::rect_filled(root.shrink(9.0), 0.0, Color32::GREEN));
+                checks.push(captured.as_ref().is_some_and(|receipt| !preset_ink_matches_current(&p, receipt)
+                    && receipt.ticket.as_ref().is_some_and(|ticket| !shared::retire_owned_d01_slots(&p, slots, ticket))));
+                let _ = shared::has_live_glass_veil(&ctx, root);
+                old = captured;
+            });
+            textures.finish(&mut out);
+            assert!(checks.iter().all(|&ok| ok), "{checks:?}");
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(rect) if rect.fill == Color32::GREEN)));
+        }
+    }
+
     #[test]
     fn m27t_preset_receipt_does_not_retain_context_callback_and_checks_ink_identity() {
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 160.0));
@@ -2073,10 +2155,13 @@ mod tests {
                     let p = ui.painter().with_clip_rect(full);
                     let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
                     paint_launcher_qam_backdrop(&p, body, 300.0, scale, extent, true);
-                    paint_dialog_backdrop(&p, full, scale, extent);
-                    // This test checks kernel admission, independently of same-pass veil
-                    // suppression. Only the QAM-exposed area left of 300 is veiled.
-                    let left = paint_launcher_side_drawer_blur(&p, body.with_min_x(300.0), 8.0, scale, extent);
+                    // Independent actual apertures: QAM exposed left and its
+                    // full-width footer, top-right dialog, then bottom-right
+                    // side marker. Keep this kernel test independent from
+                    // the explicit full-root mixed-family suppression test.
+                    let dialog = body.with_min_x(300.0).with_max_y(100.0);
+                    paint_dialog_backdrop(&p, dialog, scale, extent);
+                    let left = paint_launcher_side_drawer_blur(&p, body.with_min_x(300.0).with_min_y(100.0), 8.0, scale, extent);
                     assert_eq!(left, submitted);
                     let planned = ctx.data(|d| d.get_temp::<SideMarker>(key));
                     assert_eq!(planned.is_some_and(|m| m.pass == ctx.cumulative_pass_nr()), submitted);
@@ -2089,6 +2174,70 @@ mod tests {
                     let actual = out.shapes.iter().filter(|s| matches!(&s.shape,
                         Shape::Rect(r) if r.fill == veil)).count();
                     assert_eq!(actual, count);
+                }
+            }
+        }
+    }
+
+
+    #[test]
+    fn w53_full_root_dialog_and_qam_original_overlap_never_double_dim_or_capture() {
+        use egui::{RawInput, Shape, pos2};
+        fn alpha_at(shape: &Shape, pt: egui::Pos2, alphas: &mut Vec<u8>) {
+            match shape {
+                Shape::Vec(inner) => inner.iter().for_each(|s| alpha_at(s, pt, alphas)),
+                Shape::Rect(r) if r.rect.contains(pt) && r.fill.r() == 0
+                    && r.fill.g() == 0 && r.fill.b() == 0 && r.fill.a() != 0 =>
+                    alphas.push(r.fill.a()),
+                _ => {},
+            }
+        }
+        let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(420.0, 240.0));
+        let body = full.with_max_y(200.0);
+        for has_glow in [false, true] {
+            let ctx = Context::default();
+            let mut textures = FrameTextures::default();
+            let _owner = PowerBackdrop::new(&ctx, has_glow);
+            for (scale, extent, valid) in [(1.0, 0.025, false), (1.25, 1.0, true),
+                (6.0, 1.0, false), (1.5, 0.5, true)]
+            {
+                for dialog_first in [false, true] {
+                    let mut left = true;
+                    let mut pending_pair = true;
+                    let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                        let p = ui.painter().with_clip_rect(full);
+                        let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
+                        // Preserve the exact prior full-root dialog vs QAM
+                        // geometry, including the right-side attempt and footer.
+                        if dialog_first {
+                            paint_dialog_backdrop(&p, full, scale, extent);
+                            paint_launcher_qam_backdrop(&p, body, 300.0, scale, extent, true);
+                        } else {
+                            paint_launcher_qam_backdrop(&p, body, 300.0, scale, extent, true);
+                            paint_dialog_backdrop(&p, full, scale, extent);
+                        }
+                        left = paint_launcher_side_drawer_blur(&p, body.with_min_x(300.0), 8.0, scale, extent);
+                        pending_pair = ctx.data(|d| d.get_temp::<SideMarker>(key)).is_some();
+                    });
+                    textures.finish(&mut out);
+                    assert!(!left && !pending_pair);
+                    let expected = (255.0 * shared::D01_DIM * extent).round() as u8;
+                    for point in [pos2(150., 100.), pos2(360., 100.), pos2(210., 220.)] {
+                        let mut alphas = Vec::new();
+                        for entry in &out.shapes {
+                            if entry.clip_rect.contains(point) { alpha_at(&entry.shape, point, &mut alphas); }
+                        }
+                        assert_eq!(alphas, vec![expected], "overlap and exclusive strip {point:?}");
+                    }
+                    let callbacks: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                        Shape::Callback(cb) => Some(cb), _ => None,
+                    }).collect();
+                    let expected_rects = if has_glow && valid {
+                        if dialog_first { vec![full] }
+                        else { vec![body.with_max_x(300.0), full.with_min_y(body.bottom())] }
+                    } else { vec![] };
+                    assert_eq!(callbacks.iter().map(|cb| cb.rect).collect::<Vec<_>>(), expected_rects);
+                    assert!(callbacks.iter().all(|cb| cb.callback.is::<CallbackFn>()));
                 }
             }
         }
