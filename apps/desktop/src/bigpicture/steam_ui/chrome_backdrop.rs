@@ -150,11 +150,7 @@ pub(super) fn paint(p: &Painter, bar: Rect) {
             };
             CACHE.with(|cache| {
                 let mut cache = cache.borrow_mut();
-                let owner = Arc::downgrade(gl);
-                if cache.as_ref().is_none_or(|(old, _)| !old.ptr_eq(&owner)) {
-                    *cache = Some((owner, Glass::new(gl)));
-                }
-                if let Some((_, Some(glass))) = cache.as_mut() {
+                if let Some(glass) = cache.acquire(gl, || Glass::new(gl)) {
                     glass.draw(gl, &info, region, attachment, radius as i32, &kernel[radius as usize..]);
                 }
             });
@@ -206,8 +202,37 @@ impl Region {
     }
 }
 
-type Cache = Option<(Weak<glow::Context>, Option<Glass>)>;
-thread_local! { static CACHE: RefCell<Cache> = const { RefCell::new(None) }; }
+// Scratch allocation survives a callback, never a promise that its pixels
+// are current. Every draw must pass the ROOT fence and recopy the drawable.
+struct ScratchCache<C, T> {
+    entries: Vec<(Weak<C>, T)>,
+}
+
+impl<C, T> ScratchCache<C, T> {
+    const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    fn acquire(&mut self, owner: &Arc<C>, create: impl FnOnce() -> Option<T>) -> Option<&mut T> {
+        // GL object names belong to their originating context. Never delete
+        // a retired owner's names on another context; GL owns its teardown.
+        self.entries.retain(|(owner, _)| owner.strong_count() != 0);
+        let owner = Arc::downgrade(owner);
+        if let Some(index) = self.entries.iter().position(|(old, _)| old.ptr_eq(&owner)) {
+            return Some(&mut self.entries[index].1);
+        }
+        // Glass::new cleans up incomplete allocation. Don't latch that
+        // failure permanently for the same live context.
+        let scratch = create()?;
+        self.entries.push((owner, scratch));
+        self.entries.last_mut().map(|(_, scratch)| scratch)
+    }
+}
+
+thread_local! {
+    static CACHE: RefCell<ScratchCache<glow::Context, Glass>> =
+        const { RefCell::new(ScratchCache::new()) };
+}
 
 struct Glass {
     program: glow::Program,
@@ -571,6 +596,63 @@ mod m32i_footer_tests {
         let mut passes = passes.into_iter().map(Option::unwrap);
         assert!(!passes.next().unwrap().claim(&ctx, [1280, 800], 1.0));
         assert!(passes.next().unwrap().claim(&ctx, [1280, 800], 1.0));
+    }
+
+    #[test]
+    fn m43p_footer_scratch_retries_and_live_owners_do_not_evict_each_other() {
+        let a = Arc::new(());
+        let b = Arc::new(());
+        let mut cache = ScratchCache::new();
+
+        assert!(cache.acquire(&a, || None::<u8>).is_none());
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.acquire(&a, || Some(10)).map(|scratch| *scratch), Some(10));
+        assert_eq!(cache.acquire(&b, || Some(20)).map(|scratch| *scratch), Some(20));
+        assert_eq!(
+            cache.acquire(&a, || panic!("reallocated a still-live context")).map(|scratch| *scratch),
+            Some(10),
+        );
+
+        drop(a);
+        assert_eq!(
+            cache.acquire(&b, || panic!("reallocated b after a closed")).map(|scratch| *scratch),
+            Some(20),
+        );
+        assert_eq!(cache.entries.len(), 1);
+        let reopened = Arc::new(());
+        assert_eq!(cache.acquire(&reopened, || Some(30)).map(|scratch| *scratch), Some(30));
+    }
+
+    #[test]
+    fn m43p_footer_paint_reentry_uses_current_eligibility_and_geometry() {
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        for (enabled, masked, width, height, expected) in [
+            (true, false, 1280.0, 800.0, 1),
+            (true, true, 1280.0, 800.0, 0),
+            (false, false, 1280.0, 800.0, 0),
+            (true, false, 800.0, 1280.0, 1),
+        ] {
+            ctx.data_mut(|data| data.insert_temp(enabled_key(), enabled));
+            let footer = Rect::from_min_size(egui::pos2(0.0, height - 44.0), vec2(width, 44.0));
+            let mut out = ctx.run_ui(root_input(width, height), |ui| {
+                let visible_height = if masked { height - 44.0 } else { height };
+                let clip = Rect::from_min_size(Pos2::ZERO, vec2(width, visible_height));
+                paint(&ui.painter().with_clip_rect(clip), footer);
+            });
+            textures.finish(&mut out);
+            let callbacks: Vec<_> = out.shapes.iter().filter_map(|shape| {
+                if let egui::Shape::Callback(callback) = &shape.shape {
+                    Some((callback.rect, shape.clip_rect))
+                } else {
+                    None
+                }
+            }).collect();
+            assert_eq!(callbacks.len(), expected);
+            if expected == 1 {
+                assert_eq!(callbacks[0], (footer, footer));
+            }
+        }
     }
 
     #[test]
