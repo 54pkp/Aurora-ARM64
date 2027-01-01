@@ -157,7 +157,10 @@ pub(super) fn shortcut_title_row_height(
     let size = SpTypography::MENU_ITEM * s * 1.1;
     let measured = paint::text_width(p, label, w::font(size));
     let (width, fitted) = menu_label_fit(room, measured, size, trailing_pad, g, g < s);
-    if measured * fitted / size <= width + 0.01 {
+    // Galley advances are remeasured at the fitted size and current DPI.
+    // The proportional estimate can claim that a rounded glyph still fits,
+    // or miss a second source line entirely.
+    if !paint::layout_line(p, label, w::font(fitted), Color32::PLACEHOLDER, width).elided {
         return base;
     }
     let text = shortcut_title_galley(p, label, width, fitted, 2, Color32::PLACEHOLDER);
@@ -181,7 +184,8 @@ fn running_control_label_width(p:&Painter,width:f32,s:f32,label:&str,content_sca
     let room=width-left-30.0*geometry_s;
     let width=(room-menu_trailing_inset(room,measured,right,6.0*geometry_s)).max(1.0);
     let fitted=size*(width/measured.max(1.0)).clamp(0.84,1.0);
-    (width,fitted,measured*fitted/size<=width+0.01)
+    let single = !paint::layout_line(p, label, w::font_medium(fitted), Color32::PLACEHOLDER, width).elided;
+    (width, fitted, single)
 }
 fn running_control_galley(p:&Painter,label:&str,width:f32,size:f32,max_rows:usize,color:Color32)->std::sync::Arc<egui::Galley> {
     let mut job=egui::text::LayoutJob::simple(label.to_owned(),w::font_medium(size),color,width.max(1.0));
@@ -441,7 +445,8 @@ pub(super) fn paint_main_menu_row_face(
     } else {
         cy
     };
-    let shortcut_wrap = if title == MenuTitle::Shortcut && measured * fitted / size > width + 0.01 {
+    let one_line = paint::layout_line(&label_painter, label, label_font(fitted), fg, width);
+    let shortcut_wrap = if title == MenuTitle::Shortcut && one_line.elided {
         let g = shortcut_title_galley(p, label, width, fitted, 2, fg);
         (g.rows.len() == 2 && g.size().y <= (rect.height() - 8.0 * s).max(0.0) + 0.01)
             .then_some(g)
@@ -451,15 +456,14 @@ pub(super) fn paint_main_menu_row_face(
     if let Some(galley) = shortcut_wrap {
         let y = menu_label_top(rect.top(), rect.height(), galley.size().y);
         label_painter.galley(pos2(label_x, y), galley, fg);
-    } else if running_title || measured * fitted / size <= width + 0.01 {
-        paint::line(
+    } else if running_title || !one_line.elided {
+        paint::line_galley(
             &label_painter,
             pos2(label_x, label_cy),
             Align2::LEFT_CENTER,
             label,
-            label_font(fitted),
+            one_line,
             fg,
-            width,
         );
     } else if matches!(pane, MenuPane::RunningControls) {
         // The host reserved this real height prior to focus/scroll registration.
@@ -645,6 +649,60 @@ mod dark_tint_tests {
             assert!(rect.contains_rect(clip));
             assert!(text.galley.rows.len()<=2 && text.galley.elided);
             assert!(text.pos.y>=rect.top()-0.01 && text.pos.y+text.galley.size().y<=rect.bottom()+0.01);
+        }
+    }
+
+    #[test]
+    fn m42m_measured_drawer_rows_keep_a_visible_second_line_and_original_marks() {
+        let ctx = egui::Context::default();
+        ui::install_fonts_for_theme(&ctx, false, ui::WeightPreset::Balanced, None);
+        let mut textures = FrameTextures::default();
+        let label = "Northern Trek\nNightfall";
+        for s in [1.0_f32, 1.42, 1.5] {
+            let width = 240.0 * s;
+            let base = 48.0 * s;
+            for pane in [MenuPane::Root, MenuPane::RunningControls] {
+                let (title, end_mark) = match pane {
+                    MenuPane::Root => (MenuTitle::Shortcut, icons::CARET_RIGHT),
+                    MenuPane::RunningControls => (MenuTitle::Ordinary, ""),
+                };
+                for content_scale in [1.0, 1.1] {
+                    let mut icon = None;
+                    let mut row = Rect::NOTHING;
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        let p = ui.painter();
+                        let height = match pane {
+                            MenuPane::Root => shortcut_title_row_height(p, width, s, label, end_mark, base, 176.0 * s),
+                            MenuPane::RunningControls => running_control_row_height(p, width, s, label, base, 176.0 * s),
+                        };
+                        row = Rect::from_min_size(pos2(10.0, 18.0), vec2(width, height));
+                        paint_main_menu_row_face(
+                            &p.with_clip_rect(row), row, pane, s, label, end_mark,
+                            icons::PLAY, false, true, title, content_scale > 1.0, 0.0, false,
+                            content_scale, |rect| { icon = Some(rect); true },
+                        );
+                    });
+                    textures.finish(&mut out);
+                    let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        Shape::Text(text) if text.galley.job.text == label => Some((text, shape.clip_rect)),
+                        _ => None,
+                    }).expect("painted title and description");
+                    assert_eq!(text.galley.rows.len(), 2);
+                    assert!(!text.galley.elided, "scale={s} focus={content_scale} clip={clip:?}");
+                    let glyphs = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    assert!(row.contains_rect(clip) && clip.expand(0.05).contains_rect(glyphs));
+                    assert!(icon.expect("original leading icon").right() < clip.left());
+                    if matches!(pane, MenuPane::Root) {
+                        let caret = out.shapes.iter().find_map(|shape| match &shape.shape {
+                            Shape::Text(text) if text.galley.job.text == end_mark => Some(text.pos.x),
+                            _ => None,
+                        }).expect("disclosure caret");
+                        assert!(glyphs.right() < caret);
+                    }
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Rect(r)
+                        if r.fill == SpPalette::BLUE_8 && (r.rect.right() - row.left() - 5.0 * s).abs() < 0.01)));
+                }
+            }
         }
     }
 
