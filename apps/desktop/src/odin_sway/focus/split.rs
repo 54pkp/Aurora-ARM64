@@ -174,6 +174,16 @@ pub(crate) struct Pair {
     scope: String,
     game_started: u64,
     xwayland: bool,
+    native_split: Option<NativeSplit>,
+}
+
+/// Included in the two fresh-tree comparison before parking a native game.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NativeSplit {
+    output: ParkGeometry,
+    game_rect: Rect,
+    launcher_rect: Rect,
+    stacked: bool,
 }
 
 /// The next safe step for a parked launcher, derived from a fresh IPC tree.
@@ -202,7 +212,9 @@ fn children(node: &Value) -> Option<&[Value]> {
         .then_some(node["nodes"].as_array()?.as_slice())
 }
 
-fn rect(node: &Value) -> Option<(i64, i64, i64, i64)> {
+type Rect = (i64, i64, i64, i64);
+
+fn rect(node: &Value) -> Option<Rect> {
     let r = &node["rect"];
     Some((
         r["x"].as_i64()?,
@@ -328,7 +340,83 @@ fn locate_home<'a>(root: &'a Value, home: &Home) -> Option<WsLoc<'a>> {
     by_name
 }
 
-fn park_output(root: &Value) -> Option<&Value> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParkGeometry {
+    output_id: Option<u64>,
+    quarter_turn: bool,
+    scale_bits: u32,
+    width: i64,
+    height: i64,
+}
+
+impl ParkGeometry {
+    fn from_output(output: &Value) -> Option<Self> {
+        let quarter_turn = match output["transform"].as_str()? {
+            "90" => true,
+            "270" => false,
+            _ => return None,
+        };
+        let scale = output["scale"].as_f64()? as f32;
+        if !(1.0..=8.0).contains(&scale) {
+            return None;
+        }
+        if let Some(mode) = output.get("current_mode") {
+            if mode["width"].as_u64()? != 1080 || mode["height"].as_u64()? != 1920 {
+                return None;
+            }
+        } else if scale != 1.0 {
+            // Older 1x trees provide the same exact 1920x1080 witness as before.
+            // Fractional scale must additionally prove the physical panel mode.
+            return None;
+        }
+        let output_id = match output.get("id") {
+            Some(id) => Some(id.as_u64().filter(|id| *id > 0)?),
+            None => None,
+        };
+        // wlroots divides the transformed raster by its float scale and
+        // truncates to the logical integer dimensions used by GET_TREE.
+        let width = (1920.0f32 / scale) as i64;
+        let height = (1080.0f32 / scale) as i64;
+        (rect(output)? == (0, 0, width, height)).then_some(Self {
+            output_id,
+            quarter_turn,
+            scale_bits: scale.to_bits(),
+            width,
+            height,
+        })
+    }
+
+    fn workspace(self, workspace: &Value) -> bool {
+        rect(workspace) == Some((0, 0, self.width, self.height))
+    }
+
+    fn split_tile(self, tile: Rect) -> bool {
+        let (x, y, w, h) = tile;
+        y == 0 && h == self.height && (w == self.width / 2 || w == (self.width + 1) / 2)
+            && (x == 0 || x == self.width - w)
+    }
+
+    fn horizontal_pair(self, left: Rect, right: Rect) -> bool {
+        self.split_tile(left) && self.split_tile(right) && left.0 == 0 && right.0 == left.2
+    }
+
+    fn stacked_tile(self, node: &Value, tile: Rect) -> bool {
+        let (x, y, w, h) = tile;
+        if x != 0 || w != self.width || h <= 0 || h > self.height || y != self.height - h {
+            return false;
+        }
+        if y == 0 { return true; }
+        // A titlebar only removes a top strip, not a bottom/side strip.
+        // Preserve the older 1x geometry contract when decoration is omitted.
+        match node.get("deco_rect") {
+            Some(deco) => deco["height"].as_i64().is_some_and(|h| h > 0
+                && (y == h || h.checked_mul(2) == Some(y))),
+            None => self.scale_bits == 1.0f32.to_bits(),
+        }
+    }
+}
+
+fn park_output(root: &Value) -> Option<(&Value, ParkGeometry)> {
     let [scratch, output] = children(root)? else { return None };
     let [hidden] = children(scratch)? else { return None };
     if root["type"] != "root"
@@ -339,21 +427,18 @@ fn park_output(root: &Value) -> Option<&Value> {
         || output["name"] != "DSI-1"
         || output["active"] != true
         || output["power"] != true
-        || output["scale"].as_f64()? != 1.0
-        || !matches!(output["transform"].as_str(), Some("90" | "270"))
-        || rect(output)? != (0, 0, 1920, 1080)
     {
         return None;
     }
-    Some(output)
+    Some((output, ParkGeometry::from_output(output)?))
 }
 
 fn full_width_tile_rect((x, y, w, h): (i64, i64, i64, i64)) -> bool {
     x == 0 && w == 1920 && y >= 0 && h > 0 && h <= 1080 && y + h <= 1080
 }
 
-fn park_scene(root: &Value) -> Option<&Value> {
-    let output = park_output(root)?;
+fn park_scene(root: &Value) -> Option<(&Value, ParkGeometry)> {
+    let (output, geometry) = park_output(root)?;
     if output["current_workspace"] != "1" {
         return None;
     }
@@ -362,12 +447,12 @@ fn park_scene(root: &Value) -> Option<&Value> {
         || home["name"] != "1"
         || home["output"] != "DSI-1"
         || home["urgent"] != false
-        || rect(home)? != (0, 0, 1920, 1080)
+        || !geometry.workspace(home)
         || !matches!(home["layout"].as_str(), Some("splith" | "stacked" | "tabbed"))
     {
         return None;
     }
-    Some(home)
+    Some((home, geometry))
 }
 
 fn native(v: &Value) -> Option<View> {
@@ -486,7 +571,7 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
         if w.fullscreen || now.saturating_duration_since(w.split_requested?) > STARTUP {
             return None;
         }
-        let home = park_scene(root)?;
+        let (home, geometry) = park_scene(root)?;
         let tiling = stacked_views(home)?;
         let floating = home["floating_nodes"].as_array()?;
         if tiling.len() != 2 || floating.len() > MAX_DIALOGS {
@@ -494,15 +579,25 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
         }
         let (left, right) = (&tiling[0], &tiling[1]);
         let stacked_layout = matches!(home["layout"].as_str(), Some("stacked" | "tabbed"));
-        let valid_rects = if stacked_layout {
-            full_width_tile_rect(rect(left)?) && full_width_tile_rect(rect(right)?)
+        let left_rect = rect(left)?;
+        let right_rect = rect(right)?;
+        let game_on_left = View::from(left)? == game;
+        let (target, ui) = if game_on_left { (left, right) } else { (right, left) };
+        let xwayland = target["shell"] == "xwayland";
+        let valid_rects = if xwayland {
+            // This route retains the original XWayland parking policy.
+            geometry.scale_bits == 1.0f32.to_bits() && if stacked_layout {
+                full_width_tile_rect(left_rect) && full_width_tile_rect(right_rect)
+            } else {
+                left_rect == (0, 0, 960, 1080) && right_rect == (960, 0, 960, 1080)
+            }
+        } else if stacked_layout {
+            left_rect == right_rect && geometry.stacked_tile(left, left_rect)
+                && geometry.stacked_tile(right, right_rect)
         } else {
-            rect(left)? == (0, 0, 960, 1080) && rect(right)? == (960, 0, 960, 1080)
+            geometry.horizontal_pair(left_rect, right_rect)
         };
-        if !valid_rects {
-            return None;
-        }
-        let (target, ui) = if View::from(left)? == game { (left, right) } else { (right, left) };
+        if !valid_rects { return None; }
         let launcher = native(ui)?;
         if !game_tile(target, game, &w.process.scope, self.launcher)
             || matches!(target["floating"].as_str(), Some("user_on" | "auto_on"))
@@ -532,7 +627,7 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
         }
         // The game keeps focus, or one of its own floating dialogs does.
         let focused = focus(root)?;
-        if focused.workspace["id"] != home["id"] {
+        if !std::ptr::eq(focused.workspace, home) {
             return None;
         }
         let focused = focused.view?;
@@ -549,7 +644,13 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
             },
             scope: w.process.scope.clone(),
             game_started: w.process.started,
-            xwayland: target["shell"] == "xwayland",
+            xwayland,
+            native_split: (!xwayland).then_some(NativeSplit {
+                output: geometry,
+                game_rect: if game_on_left { left_rect } else { right_rect },
+                launcher_rect: if game_on_left { right_rect } else { left_rect },
+                stacked: stacked_layout,
+            }),
         })
     }
 
@@ -612,10 +713,10 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
 }
 
 #[derive(PartialEq, Eq)]
-pub(crate) struct ParkedGameScene<'a> {
+pub(crate) struct ParkedGameScene {
     parked_workspace: u64,
-    game_rect: (i64, i64, i64, i64),
-    transform: &'a str,
+    game_rect: Rect,
+    output: ParkGeometry,
 }
 
 impl Pair {
@@ -637,8 +738,8 @@ impl Pair {
     /// Only the exact split that this lease parked is eligible. For both
     /// protocols, retain the output, geometry, focus and launcher constraints;
     /// callers also verify the pinned process generation and cgroup twice.
-    pub(crate) fn parked_game_scene<'a>(&self, root: &'a Value) -> Option<ParkedGameScene<'a>> {
-        let output = park_output(root)?;
+    pub(crate) fn parked_game_scene(&self, root: &Value) -> Option<ParkedGameScene> {
+        let (output, geometry) = park_output(root)?;
         let [a, b] = children(output)? else { return None };
         let (home, parked) = if a["id"].as_u64() == Some(self.home.id) { (a, b) } else { (b, a) };
         let parking_id = parked["id"].as_u64().filter(|&id| id != self.home.id)?;
@@ -651,7 +752,8 @@ impl Pair {
             || parked["output"] != self.home.output.as_str()
             || !sole_view(home, self.game)
             || !sole_view(parked, self.launcher)
-            || rect(home)? != (0, 0, 1920, 1080)
+            || !geometry.workspace(home)
+            || self.native_split.as_ref().is_some_and(|s| s.output.output_id != geometry.output_id)
         {
             return None;
         }
@@ -659,9 +761,17 @@ impl Pair {
         let launcher = stacked_views(parked)?.first()?;
         let game_rect = rect(game)?;
         let focus = focus(root)?;
+        let valid_rect = if self.xwayland {
+            geometry.scale_bits == 1.0f32.to_bits()
+                && (matches!(game_rect, (0 | 960, 0, 960, 1080)) || full_width_tile_rect(game_rect))
+        } else {
+            geometry.split_tile(game_rect) || geometry.stacked_tile(game, game_rect)
+        };
         if !game_tile(game, self.game, &self.scope, self.launcher.pid)
             || (game["shell"] == "xwayland") != self.xwayland
-            || !(matches!(game_rect, (0 | 960, 0, 960, 1080)) || full_width_tile_rect(game_rect))
+            || !valid_rect
+            || locate_view(root, self.game).is_none()
+            || locate_view(root, self.launcher).is_none()
             || super::is_placeholder_surface(game)
             || game["visible"] != true
             || restorable_launcher(launcher)? != self.launcher
@@ -673,7 +783,7 @@ impl Pair {
         {
             return None;
         }
-        Some(ParkedGameScene { parked_workspace: parking_id, game_rect, transform: output["transform"].as_str()? })
+        Some(ParkedGameScene { parked_workspace: parking_id, game_rect, output: geometry })
     }
 
     /// Exact selector: only the verified launcher, currently on its original
@@ -1228,6 +1338,118 @@ mod tests {
         assert_eq!(watch.split_pair(&focused_launcher, GAME, now), None);
         watch.mapped.get_mut(&GAME.id).unwrap().process.started += 1;
         assert_eq!(watch.split_pair(&tree, GAME, now), None);
+    }
+
+    fn set_scaled_output(tree: &mut Value, scale: f32, width: i64, height: i64) {
+        let output = &mut tree["nodes"][1];
+        output["id"] = json!(70);
+        output["scale"] = json!(scale);
+        output["current_mode"] = json!({"width":1080,"height":1920,"refresh":59940});
+        output["rect"] = json!({"x":0,"y":0,"width":width,"height":height});
+        output["nodes"][0]["rect"] = output["rect"].clone();
+    }
+
+    #[test]
+    fn m43j_native_logical_half_split_validates_physical_panel_and_exact_tiles() {
+        let now = Instant::now();
+        let watch = ready(now);
+        for (scale, width, height) in [(1.25, 1536, 864), (1.75, 1097, 617)] {
+            let mut tree = split(Some(GAME), vec![]);
+            set_scaled_output(&mut tree, scale, width, height);
+            let left = (width + 1) / 2;
+            let tiles = &mut tree["nodes"][1]["nodes"][0]["nodes"];
+            tiles[0]["floating"] = json!("auto_off");
+            tiles[0]["rect"] = json!({"x":0,"y":0,"width":left,"height":height});
+            tiles[1]["rect"] = json!({"x":left,"y":0,"width":width-left,"height":height});
+            let pair = watch.split_pair(&tree, GAME, now).expect("rotated physical 1080x1920 with two logical tiles");
+            assert_eq!(pair.launcher(), LAUNCHER);
+            for (path, value) in [
+                ("/nodes/1/current_mode", Value::Null),
+                ("/nodes/1/current_mode/height", json!(1080)),
+                ("/nodes/1/rect/x", json!(23)),
+                ("/nodes/1/rect/width", json!(width + 1)),
+                ("/nodes/1/nodes/0/rect/width", json!(1920)),
+                ("/nodes/1/nodes/0/nodes/1/rect/x", json!(left - 1)),
+                ("/nodes/1/nodes/0/nodes/1/rect/width", json!(width - left - 1)),
+                ("/nodes/1/nodes/0/nodes/0/floating", json!("user_on")),
+                ("/nodes/1/nodes/0/floating_nodes", json!([floating(21, 401, false)])),
+            ] {
+                let mut stale = tree.clone();
+                *stale.pointer_mut(path).unwrap() = value;
+                assert_eq!(watch.split_pair(&stale, GAME, now), None, "{path}");
+            }
+            let mut old = tree.clone();
+            old["nodes"][1]["nodes"][0]["nodes"][0]["rect"] =
+                json!({"x":0,"y":0,"width":960,"height":1080});
+            old["nodes"][1]["nodes"][0]["nodes"][1]["rect"] =
+                json!({"x":960,"y":0,"width":960,"height":1080});
+            assert_eq!(watch.split_pair(&old, GAME, now), None, "stale tile geometry");
+            let mut two_outputs = tree.clone();
+            two_outputs["nodes"].as_array_mut().unwrap().push(output("DP-1", "2", vec![]));
+            assert_eq!(watch.split_pair(&two_outputs, GAME, now), None);
+            let mut xwayland = tree.clone();
+            x11_game(&mut xwayland["nodes"][1]["nodes"][0]["nodes"][1]);
+            assert_eq!(watch.split_pair(&xwayland, GAME, now), None, "do not extend XWayland");
+        }
+    }
+
+    #[test]
+    fn m43j_native_prepark_second_tree_must_prove_the_same_output_and_geometry() {
+        let now = Instant::now();
+        let watch = ready(now);
+        let mut before = split(Some(GAME), vec![]);
+        before["nodes"][1]["id"] = json!(70);
+        let first = watch.split_pair(&before, GAME, now).unwrap();
+        assert_eq!(watch.split_pair(&before, GAME, now), Some(first.clone()));
+        for (field, changed) in [("id", json!(71)), ("transform", json!("270"))] {
+            let mut second = before.clone();
+            second["nodes"][1][field] = changed;
+            assert_ne!(watch.split_pair(&second, GAME, now), Some(first.clone()), "{field}");
+        }
+        let mut reordered = before;
+        let tiles = reordered["nodes"][1]["nodes"][0]["nodes"].as_array_mut().unwrap();
+        tiles.swap(0, 1);
+        tiles[0]["rect"]["x"] = json!(0);
+        tiles[1]["rect"]["x"] = json!(960);
+        assert_ne!(watch.split_pair(&reordered, GAME, now), Some(first));
+    }
+
+    #[test]
+    fn m43j_native_scaled_titlebar_and_parked_target_keep_output_identity() {
+        let now = Instant::now();
+        let watch = ready(now);
+        let mut tree = split(Some(GAME), vec![]);
+        set_scaled_output(&mut tree, 1.5, 1280, 720);
+        let ws = &mut tree["nodes"][1]["nodes"][0];
+        ws["layout"] = json!("stacked");
+        for tile in ws["nodes"].as_array_mut().unwrap() {
+            tile["rect"] = json!({"x":0,"y":48,"width":1280,"height":672});
+            tile["deco_rect"] = json!({"height":24});
+        }
+        let pair = watch.split_pair(&tree, GAME, now).expect("two proven logical titlebars");
+        let mut moved = parked();
+        set_scaled_output(&mut moved, 1.5, 1280, 720);
+        let home = &mut moved["nodes"][1]["nodes"][0];
+        home["focused"] = json!(false);
+        home["layout"] = json!("stacked");
+        home["nodes"] = json!([tree["nodes"][1]["nodes"][0]["nodes"][1]]);
+        let witnessed = pair.parked_game_scene(&moved);
+        assert!(witnessed.is_some());
+        let mut replacement = moved.clone();
+        replacement["nodes"][1]["id"] = json!(71);
+        assert!(pair.parked_game_scene(&replacement).is_none());
+        let mut rotated = moved.clone();
+        rotated["nodes"][1]["transform"] = json!("270");
+        assert!(rotated["nodes"][1]["id"] == json!(70));
+        assert!(pair.parked_game_scene(&rotated).is_some());
+        assert!(pair.parked_game_scene(&rotated) != witnessed);
+
+        let tile = &mut moved["nodes"][1]["nodes"][0]["nodes"][0];
+        tile["rect"]["height"] = json!(671);
+        assert!(pair.parked_game_scene(&moved).is_none(), "bottom gap is not titlebar space");
+        let ws = &mut tree["nodes"][1]["nodes"][0];
+        ws["nodes"][0]["deco_rect"]["height"] = json!(16);
+        assert_eq!(watch.split_pair(&tree, GAME, now), None, "wrong titlebar witness");
     }
 
     #[test]
