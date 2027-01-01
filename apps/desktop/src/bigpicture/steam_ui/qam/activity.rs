@@ -65,6 +65,7 @@ pub(crate) fn note_notice_frame_picture(id: u64, index: usize, rect: Rect, clip:
 pub(crate) struct NoticeWindow<'a> {
     items: &'a [model::Notification],
     ordered: Vec<usize>,
+    source_ids: HashSet<u64>,
     selectable: HashSet<usize>,
     complete_unread: bool,
 }
@@ -72,7 +73,8 @@ pub(crate) struct NoticeWindow<'a> {
 impl<'a> NoticeWindow<'a> {
     pub(crate) fn new(inbox: Option<&'a model::Notifications>) -> Self {
         let Some(inbox) = inbox else {
-            return Self { items: &[], ordered: Vec::new(), selectable: HashSet::new(), complete_unread: false };
+            return Self { items: &[], ordered: Vec::new(), source_ids: HashSet::new(),
+                selectable: HashSet::new(), complete_unread: false };
         };
         let items = inbox.items.as_slice();
         let mut seen = HashSet::new();
@@ -94,7 +96,7 @@ impl<'a> NoticeWindow<'a> {
         }
         let complete_unread = !has_zero && duplicate.is_empty() && inbox.unread > 0
             && u32::try_from(unread).ok() == Some(inbox.unread) && visible_unread == unread;
-        Self { items, ordered, selectable, complete_unread }
+        Self { items, ordered, source_ids: seen, selectable, complete_unread }
     }
 
     pub(crate) fn rows(&self) -> impl Iterator<Item = (usize, &'a model::Notification)> + '_ {
@@ -560,7 +562,14 @@ impl NoticeRoster {
             && row.invite_identity == old.invite_identity)
     }
 
+    #[cfg(test)]
     fn resolve_focus(&self, previous: &Self, current: Id) -> Option<Id> {
+        self.resolve_focus_with_source(previous, current, |id| self.items.iter().any(|row| row.id == id))
+    }
+
+    fn resolve_focus_with_source(&self, previous: &Self, current: Id,
+        source_contains: impl Fn(u64) -> bool,
+    ) -> Option<Id> {
         // Count/readback may retire a real toolbar action without replacing
         // the roster. Prefer the still-existing preferences entry, never an
         // arbitrary first message or an invisible Mark-all target.
@@ -613,11 +622,12 @@ impl NoticeRoster {
                 .min_by_key(|(slot, _)| (slot.abs_diff(old_slot), *slot < old_slot));
             return Some(neighbor.map_or(settings, |(_, row)| notice_id(row.id, row.index)));
         }
-        // Upon actual removal of an already-read row, stay in the timeline
-        // only when a neighbor from the previous reading order still exists.
-        // A replacement with the same ID, a newly arrived row, duplicate IDs
-        // or rows without a timestamp cannot stand in for that neighbor.
-        if old.read && self.items.iter().all(|row| row.id != old.id) {
+        // Only full-source absence proves removal of an already-read row.
+        // A new notice can push the selected tail beyond the paint cap without
+        // deleting it. Do not infer removal from the rendered roster, including
+        // aliases filtered out above, or jump to its previous neighbour.
+        // A newly arrived, duplicate or untimed row cannot be the fallback.
+        if old.read && !source_contains(old.id) {
             let next = previous.items[old_slot + 1..].iter()
                 .chain(previous.items[..old_slot].iter().rev())
                 .filter(|row| row.time != 0 && previous.unique_row(row.id).is_some())
@@ -668,10 +678,13 @@ fn notification_preference_child(id: Id) -> bool {
 fn observe_notice_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &NotificationsModel,
     ordered: &[(Option<u64>, &NotificationRowItem)], preferences_open: bool) {
     if !active || !ui.is_visible() || !ui.is_enabled() { return; }
-    observe_presented_notice_roster(ui, focus, NoticeRoster::from_model(model, ordered), preferences_open);
+    observe_presented_notice_roster(ui, focus, NoticeRoster::from_model(model, ordered), preferences_open,
+        |id| model.items.iter().any(|row| row.id == id));
 }
 
-fn observe_presented_notice_roster(ui: &Ui, focus: &mut Focus, roster: NoticeRoster, preferences_open: bool) {
+fn observe_presented_notice_roster(ui: &Ui, focus: &mut Focus, roster: NoticeRoster, preferences_open: bool,
+    source_contains: impl Fn(u64) -> bool,
+) {
     let ctx = ui.ctx();
     let viewport = ctx.viewport_id();
     let frame = ctx.cumulative_frame_nr();
@@ -686,7 +699,7 @@ fn observe_presented_notice_roster(ui: &Ui, focus: &mut Focus, roster: NoticeRos
                 if p.preferences_open && !preferences_open && notification_preference_child(current) {
                     Some(qa_id("notification-preferences"))
                 } else {
-                    roster.resolve_focus(&p.roster, current)
+                    roster.resolve_focus_with_source(&p.roster, current, &source_contains)
                 }
             }))
         } else { None };
@@ -1842,7 +1855,7 @@ pub(crate) fn draw_notifications_in_window(
         Some(PresentedNotice { item, selectable, alias_identity, day: notice_local_day(item.time) })
     }).collect();
     draw_presented_notifications(ui, focus, clip, span, start_y, scale, active, place, model,
-        &presented, preferences_open, paint_picture)
+        &presented, preferences_open, |id| window.source_ids.contains(&id), paint_picture)
 }
 
 #[cfg(test)]
@@ -1859,20 +1872,22 @@ fn draw_notifications(
         .map(|(day, item)| PresentedNotice::new(model, item, day, notice_slot_selectable(model, &slots, item)))
         .collect();
     draw_presented_notifications(ui, focus, clip, span, start_y, scale, active, place, model,
-        &presented, preferences_open, paint_picture)
+        &presented, preferences_open, |id| model.items.iter().any(|row| row.id == id), paint_picture)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_presented_notifications(
     ui: &Ui, focus: &mut Focus, clip: Rect, span: Rangef, start_y: f32, scale: f32,
     active: bool, place: Place, model: &NotificationsModel, presented: &[PresentedNotice<'_>],
-    preferences_open: bool, mut paint_picture: impl FnMut(&Ui, u64, usize, Rect),
+    preferences_open: bool, source_contains: impl Fn(u64) -> bool,
+    mut paint_picture: impl FnMut(&Ui, u64, usize, Rect),
 ) -> (f32, Option<ActivityAction>) {
     use ActivityAction as A;
     use NotificationSummaryKind as K;
 
     if active && ui.is_visible() && ui.is_enabled() {
-        observe_presented_notice_roster(ui, focus, NoticeRoster::from_window(model, presented), preferences_open);
+        observe_presented_notice_roster(ui, focus, NoticeRoster::from_window(model, presented), preferences_open,
+            source_contains);
     }
     let mut rows = Rows {
         ui,
@@ -3929,6 +3944,123 @@ mod tests {
             Some(ActivityAction::OpenNotification { id: 77, index: 0 }));
         assert_eq!(model.unread, unread);
         assert_eq!(model.items[1].id, 42);
+    }
+
+    #[test]
+    fn w53_m43c_notice_insertion_read_and_tail_removal_keep_exact_focus() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(650.0, 640.0));
+        let span = Rangef::new(72.0, 628.0);
+        let mut focus = Focus::default();
+        focus.current = Some(notice_id(77, 1));
+        let notice = |id, read| model::Notification {
+            id, read, time: 1_767_225_602, ..Default::default()
+        };
+        let mut inbox = model::Notifications {
+            items: vec![notice(42, true), notice(77, false)], unread: 1, ..Default::default()
+        };
+        let mut frame = |focus: &mut Focus, inbox: &model::Notifications,
+                         pane, start_y, refresh, confirm, events, time| {
+            let window = NoticeWindow::new(Some(inbox));
+            let mut model = w27_live_notice_fixture();
+            model.items = window.rows().map(|(index, n)| NotificationRowItem {
+                id: n.id, index, time: n.time, read: n.read, invite_identity: None, is_chat: false,
+                preview_text: "same synthetic notice title".into(), age_label: String::new(),
+            }).collect();
+            model.unread = inbox.unread;
+            model.refresh = refresh;
+            let mut observed = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, confirm);
+                let mut positions = Vec::new();
+                let action = draw_notifications_in_window(
+                    ui, focus, pane, span, start_y, 1.42, true, Place::Page,
+                    &model, &window, false, |_, id, _, rect| positions.push((id, rect.center())),
+                ).1;
+                let key = activity_press_key(ui, ActivityPressDomain::Notice);
+                observed = Some((action, positions, ui.ctx().data(|d| d.get_temp::<NoticePress>(key))));
+            });
+            textures.finish(&mut out);
+            observed.unwrap()
+        };
+
+        let (_, positions, _) = frame(&mut focus, &inbox, pane, 80.0, 1, false, vec![], 1.0);
+        let pos = positions.iter().find(|(id, _)| *id == 77).unwrap().1;
+        let (old_row, _) = focus.focused().unwrap();
+        let pane = Rect::from_min_max(pane.min, pos2(pane.right(), old_row.bottom() + 14.0));
+        let touch = |pressed| vec![
+            Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE },
+            Event::Touch { device_id: TouchDeviceId(1), id: TouchId(9), pos, force: None,
+                phase: if pressed { TouchPhase::Start } else { TouchPhase::End } },
+        ];
+        frame(&mut focus, &inbox, pane, 80.0, 1, false, vec![Event::PointerMoved(pos)], 1.1);
+        let (action, _, held) = frame(&mut focus, &inbox, pane, 80.0, 1, false, touch(true), 1.2);
+        assert_eq!(action, None);
+        assert_eq!(held.map(|p| p.id), Some(notice_id(77, 1)));
+        inbox.items[1].read = true;
+        inbox.items.insert(0, notice(99, false)); // same second; original service positions shift
+        let (action, positions, held) = frame(&mut focus, &inbox, pane, 80.0, 2, true, touch(false), 1.3);
+        assert_eq!(action, None);
+        assert!(held.is_none());
+        assert_eq!(positions.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [99, 42], "the moved card starts clipped");
+        assert_eq!(positions[1].1, pos, "adjacent row took the old physical hit location");
+        assert_eq!(focus.current, Some(notice_id(77, 2)));
+        let mut scroll = crate::bigpicture::focus::Scroller::default();
+        scroll.follow_drawer(&focus, pane, false);
+        assert!(scroll.target > 0.0, "reveal follows the moved logical card");
+        let settled_y = 80.0 - scroll.target;
+        let (fresh, pictures, _) = frame(&mut focus, &inbox, pane, settled_y, 2, true, vec![], 1.4);
+        assert!(pictures.iter().any(|(id, _)| *id == 77), "the revealed card has an actual painted hit");
+        assert_eq!(fresh, Some(ActivityAction::OpenNotification { id: 77, index: 2 }));
+
+        inbox.items.pop();
+        assert_eq!(frame(&mut focus, &inbox, pane, settled_y, 3, true, vec![], 1.5).0, None);
+        assert_eq!(focus.current, Some(notice_id(42, 1)), "truly removed read tail restores its old neighbour");
+        assert_eq!(frame(&mut focus, &inbox, pane, 80.0, 3, true, vec![], 1.6).0,
+            Some(ActivityAction::OpenNotification { id: 42, index: 1 }));
+    }
+
+    #[test]
+    fn w53_m43c_notice_window_cap_is_not_a_source_removal() {
+        let mut inbox = model::Notifications {
+            items: (1..=MAX_NOTIFICATIONS as u64).map(|id| model::Notification {
+                id, time: 1_767_225_602, read: true, ..Default::default()
+            }).collect(), ..Default::default()
+        };
+        let roster = |window: &NoticeWindow<'_>| {
+            let mut model = w27_live_notice_fixture();
+            model.items = window.rows().map(|(index, n)| NotificationRowItem {
+                id: n.id, index, time: n.time, read: n.read, invite_identity: None, is_chat: false,
+                preview_text: String::new(), age_label: String::new(),
+            }).collect();
+            let presented: Vec<_> = model.items.iter().map(|item|
+                PresentedNotice::new(&model, item, Some(1), window.selectable.contains(&item.index))).collect();
+            NoticeRoster::from_window(&model, &presented)
+        };
+        let old = roster(&NoticeWindow::new(Some(&inbox)));
+        let tail = MAX_NOTIFICATIONS as u64;
+        let current = notice_id(tail, MAX_NOTIFICATIONS - 1);
+        inbox.items.insert(0, model::Notification {
+            id: tail + 1, time: 1_767_225_602, read: true, ..Default::default()
+        });
+        let capped = NoticeWindow::new(Some(&inbox));
+        assert!(capped.source_ids.contains(&tail));
+        assert!(capped.rows().all(|(_, n)| n.id != tail));
+        assert_eq!(roster(&capped).resolve_focus_with_source(&old, current, |id| capped.source_ids.contains(&id)),
+            Some(qa_id("notification-preferences")), "a clipped tail cannot donate its focus to a neighbour");
+
+        inbox.items.pop();
+        let removed = NoticeWindow::new(Some(&inbox));
+        assert_eq!(roster(&removed).resolve_focus_with_source(&old, current, |id| removed.source_ids.contains(&id)),
+            Some(notice_id(tail - 1, MAX_NOTIFICATIONS - 1)), "actual removal may restore the verified old neighbour");
     }
 
     #[test]
