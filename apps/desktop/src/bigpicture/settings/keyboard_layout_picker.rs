@@ -123,6 +123,11 @@ impl LayoutValues {
         self.next = next;
         true
     }
+    fn opening_item(&self) -> Option<Item> {
+        self.before.current_layout
+            .filter(|lang| self.before.enabled_languages.contains(lang))
+            .map(Item::Check)
+    }
     fn items(&self) -> Vec<Item> {
         OskInputLanguage::ALL.into_iter().map(Item::Check)
             .chain(self.next.enabled_languages.iter().skip(1).copied().map(Item::Earlier)).collect()
@@ -418,6 +423,9 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     // old input presentation.
     let (reflow, retired) = draft.geometry.observe_surface(ctx, screen,
         primitives::sanitize_scale(scale), Some(s), contact);
+    // Reopen the confirmed current layout at its newly measured row, never
+    // at a scroll position inherited from an older checklist.
+    let first_presentation = draft.presentation.is_none();
     // Same BCP47 row does not imply the same touch surface: localized
     // wrapping can move its boundary without changing viewport or scale.
     // Include requested text scale even if compact fitting makes the band
@@ -473,7 +481,8 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     draft.focus.begin_drawer(ui,input.dir.filter(|_|allowed&&!contact&&!scrolling&&wheel.abs()<=0.01),
         allowed&&!contact&&input.confirm&&!input.raw_move&&!scrolling&&wheel.abs()<=0.01, |_|false,false);
     if draft.focus.current.is_none() || !items.iter().any(|item|Some(item.id(root))==draft.focus.current) {
-        draft.focus.current=items.first().map(|item|item.id(root));
+        let opening_item = if first_presentation { draft.values.opening_item() } else { None };
+        draft.focus.current = opening_item.or_else(|| items.first().copied()).map(|item| item.id(root));
     }
     if !allowed || scrolling || input.raw_move || wheel.abs()>0.01 {
         draft.focus.take_press();
@@ -646,6 +655,136 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
 mod tests {
     use crate::test_textures::FrameTextures;
     use super::*;
+
+    #[test]
+    fn m43a_current_keyboard_layout_reopens_on_its_real_bottom_row_without_replaying_input() {
+        use OskInputLanguage::*;
+        use crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale;
+
+        for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(language, || {
+                for scale in [1.42, 1.5] {
+                    let ctx = egui::Context::default();
+                    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                    ui::install_fonts(&ctx);
+                    publish_native_text_scale(&ctx, 150);
+                    let mut textures = FrameTextures::default();
+                    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 360.));
+                    let mut bp = BigPicture::default();
+                    bp.open_settings_at(KEYBOARD, 0.0);
+                    let scope = Scope {
+                        visit: osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx),
+                        owner: 42,
+                        epoch: 1,
+                    };
+                    let mut actual = OskPreferences {
+                        enabled_languages: vec![ElGr],
+                        current_layout: Some(ElGr),
+                        ..Default::default()
+                    };
+                    let mut draft = LayoutDraft::new(scope, actual.clone(), ctx.cumulative_frame_nr());
+                    draft.root_scroll = (27., 53.);
+                    let root = opener().with(("keyboard-checklist", draft.opened));
+                    let current = Item::Check(ElGr);
+                    let mut time = 0.0;
+                    let mut paint = |draft: &mut LayoutDraft, actual: &OskPreferences,
+                        presses: &[(Press, bool)], events: Vec<egui::Event>| {
+                        time += 1.0 / 120.0;
+                        let mut close = false;
+                        let mut raw = egui::RawInput {
+                            focused: true, screen_rect: Some(screen), time: Some(time), events,
+                            ..Default::default()
+                        };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT)
+                            .unwrap().native_pixels_per_point = Some(scale);
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            let input = capture(draft, &ctx, presses);
+                            draft.refresh_snapshot(ctx.cumulative_frame_nr(), Some(actual));
+                            close = draw_draft(draft, ui, screen, scale, &input);
+                        });
+                        textures.finish(&mut out);
+                        close
+                    };
+                    let center = |draft: &LayoutDraft, item| draft.visible_rows.iter()
+                        .find(|(row, rect)| *row == item && screen.contains_rect(*rect))
+                        .expect("the actual focused row is completely painted").1.center();
+                    let pointer = |pos, pressed| vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos, button: egui::PointerButton::Primary, pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ];
+
+                    // The opener's confirm cannot toggle the first real row.
+                    assert!(!paint(&mut draft, &actual, &[(Press::A, false)], vec![]));
+                    assert_eq!(draft.focus.current, Some(current.id(root)));
+                    assert!(draft.offset > 0.0);
+                    assert!(!paint(&mut draft, &actual, &[(Press::A, true)], vec![]));
+                    assert!(!paint(&mut draft, &actual, &[(Press::A, false)], vec![]));
+                    assert_eq!(draft.values.next, actual, "cannot remove the last enabled layout");
+
+                    // Scroll away with a real contact. Controller navigation
+                    // must find the same language again via the real row order.
+                    let old_center = center(&draft, current);
+                    let old_offset = draft.offset;
+                    assert!(!paint(&mut draft, &actual, &[], pointer(old_center, true)));
+                    assert!(!paint(&mut draft, &actual, &[], pointer(old_center + vec2(0., 100.), false)));
+                    assert!(draft.offset < old_offset);
+                    assert_eq!(draft.values.next, actual);
+                    for _ in 0..OskInputLanguage::ALL.len() {
+                        if draft.focus.current == Some(current.id(root)) { break; }
+                        assert!(!paint(&mut draft, &actual, &[(Press::Move(Dir::Down), false)], vec![]));
+                        assert!(!paint(&mut draft, &actual, &[], vec![]));
+                    }
+                    assert_eq!(draft.focus.current, Some(current.id(root)));
+                    let old_center = center(&draft, current);
+                    assert!(!paint(&mut draft, &actual, &[], pointer(old_center, true)));
+
+                    // An authoritative membership/order refresh changes the
+                    // bottom section while a contact is held. Neither that
+                    // release nor simultaneous Done can edit or save.
+                    actual.enabled_languages = vec![SvSeQwerty, ElGr, RuRu];
+                    assert!(!paint(&mut draft, &actual, &[(Press::B, false)], pointer(old_center, false)));
+                    assert_eq!(draft.values.next, actual);
+                    assert_eq!(draft.focus.current, Some(current.id(root)));
+                    center(&draft, current);
+                    assert!(!paint(&mut draft, &actual, &[], vec![]));
+                    assert!(paint(&mut draft, &actual, &[(Press::B, false)], vec![]));
+                    assert_eq!(draft.finish_back(ctx.cumulative_frame_nr(), &mut actual, |_, _| {
+                        panic!("unchanged keyboard list must never call the preference writer")
+                    }), SaveDisposition::Close);
+                    return_to_root(&mut bp, draft.root_scroll);
+                    assert_eq!(bp.focus.current, Some(opener()));
+                    assert_eq!(bp.settings.last_focus, Some(opener()));
+                    let scroll = bp.scroller("rows");
+                    assert_eq!((scroll.pos, scroll.target), (27., 53.));
+
+                    let mut reopened = LayoutDraft::new(scope, actual.clone(), ctx.cumulative_frame_nr());
+                    let reopened_root = opener().with(("keyboard-checklist", reopened.opened));
+                    assert_ne!(root, reopened_root);
+                    assert!(!paint(&mut reopened, &actual, &[(Press::A, false)], pointer(old_center, false)));
+                    assert!(!paint(&mut reopened, &actual, &[(Press::A, true)], vec![]));
+                    assert_eq!(reopened.values.next, actual);
+                    assert_eq!(reopened.focus.current, Some(current.id(reopened_root)));
+                    center(&reopened, current);
+
+                    // A fresh, fully painted neighboring row accepts one
+                    // genuine seat-local pointer activation, as before.
+                    let next = Item::Check(UkUa);
+                    assert!(!paint(&mut reopened, &actual, &[(Press::Move(Dir::Up), false)], vec![]));
+                    assert!(!paint(&mut reopened, &actual, &[], vec![]));
+                    assert_eq!(reopened.focus.current, Some(next.id(reopened_root)));
+                    let next_center = center(&reopened, next);
+                    assert!(!paint(&mut reopened, &actual, &[], pointer(next_center, true)));
+                    assert!(!paint(&mut reopened, &actual, &[], pointer(next_center, false)));
+                    assert_eq!(reopened.values.next.enabled_languages, [SvSeQwerty, ElGr, RuRu, UkUa]);
+                    assert_eq!(reopened.values.next.current_layout, Some(ElGr));
+                    assert_eq!(actual.enabled_languages, [SvSeQwerty, ElGr, RuRu]);
+                }
+            });
+        }
+    }
 
     #[test]
     fn w53_keyboard_layout_picker_uses_live_settings_body_and_returns_focus() {
