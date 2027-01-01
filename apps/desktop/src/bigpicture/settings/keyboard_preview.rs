@@ -360,10 +360,12 @@ fn preview_chrome(
     let chrome = board_bottom - top;
     let title_room = chrome * 0.20;
     let sample_room = chrome * 0.17;
+    let text = crate::bigpicture::steam_ui::settings_paint::text_scale_factor(
+        crate::bigpicture::steam_ui::settings_paint::native_text_scale_pct(painter.ctx()));
     let title = super::dropdowns::fitted_option_label(painter, title,
-        w::font_bold((24.0 * scale).min(card.height() * 0.055)), Color32::WHITE, width, title_room);
+        w::font_bold((24.0 * scale * text).min(card.height() * 0.055 * text)), Color32::WHITE, width, title_room);
     let label = super::dropdowns::fitted_option_label(painter, sample,
-        w::font((16.0 * scale).min(card.height() * 0.035)), Color32::LIGHT_GRAY, width, sample_room);
+        w::font((16.0 * scale * text).min(card.height() * 0.035 * text)), Color32::LIGHT_GRAY, width, sample_room);
     let desc_y = top + title.size().y.min(title_room) + pad * 0.5;
     painter.with_clip_rect(Rect::from_min_max(pos2(left, top), pos2(right, top + title_room)))
         .galley(pos2(left, top), title, Color32::WHITE);
@@ -416,7 +418,14 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     }
     if first_pass { visit.refresh_snapshot(current); }
     let fresh = visit.fresh(frame) && first_pass && current.is_some();
-    let s = primitives::sanitize_scale(f.s);
+    // The launcher Settings page may paint at a different scale from ROOT.
+    // Its same-pass recorded geometry is authoritative; a detached draw has
+    // no such witness and must use the current Frame rather than a stale one.
+    let s = primitives::sanitize_scale(display::recorded_settings_page_scale(&ctx).unwrap_or(f.s));
+    // Like the layout checklist, this local sheet uses the committed text
+    // preference, never the transient Display/Accessibility paint preview.
+    let text_pct = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct;
+    crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, text_pct);
     let (reflow, retired) = visit.geometry.observe_surface(&ctx, screen, s, None, contact);
     let stable = fresh && !reflow && !retired;
     let card = Rect::from_center_size(screen.center(), vec2(screen.width()*0.94, screen.height()*0.88));
@@ -436,8 +445,9 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     let keys_notice = painted.as_ref().and_then(|painted| preview_notice_keys(painted, board, p.clip_rect()));
     p.rect_filled(close,paint::radius(2.0*s),steam_skin_settings::COLOR_SETTING_SELECTOR);
     p.rect_stroke(close,paint::radius(2.0*s),Stroke::new(1.0,Color32::WHITE),StrokeKind::Inside);
+    let text = crate::bigpicture::steam_ui::settings_paint::text_scale_factor(text_pct);
     let back_label = super::dropdowns::fitted_option_label(&p, t!("Back"),
-        w::font((16.0*s).min(close.height()*0.5)), Color32::WHITE, close.width()*0.86, close.height()*0.90);
+        w::font((16.0*s*text).min(close.height()*0.5*text)), Color32::WHITE, close.width()*0.86, close.height()*0.90);
     p.with_clip_rect(close).galley(close.center() - back_label.size()*0.5, back_label, Color32::WHITE);
     let (pos,pressed,down,released)=ui.input(|i|(i.pointer.interact_pos(),i.pointer.primary_pressed(),
         i.pointer.primary_down(),i.pointer.primary_released()));
@@ -561,6 +571,12 @@ mod tests {
         app: &'a mut crate::app::SteamApp,
         now: f64,
         scale: f32,
+        density: Option<f32>,
+        auto_geometry: bool,
+        // The recorded Settings geometry is distinct from ROOT Frame.s.
+        observed_panel: Option<f32>,
+        // Optional known UIW121 paint witness, only on detached modal frames.
+        modal_panel_witness: Option<f32>,
         screen: Rect,
         // The enclosing root owns the guard until both pinned owners drop.
         ui_locale: &'a PreviewUiLocale,
@@ -674,6 +690,10 @@ mod tests {
                             app,
                             now: 1.0,
                             scale,
+                            density: None,
+                            auto_geometry: false,
+                            observed_panel: None,
+                            modal_panel_witness: None,
                             screen: Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0 / scale, 1080.0 / scale)),
                             ui_locale: &ui_locale,
                         };
@@ -766,7 +786,7 @@ mod tests {
                 screen_rect: Some(self.screen), focused: true, events, time: Some(self.now),
                 ..Default::default()
             };
-            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.scale);
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.density.unwrap_or(self.scale));
             let mut presses: Vec<_> = press.map(|p| (p, false)).into_iter().collect();
             let mut root_edge = root_confirm.unwrap_or(false);
             let mut actions = Vec::new();
@@ -775,6 +795,11 @@ mod tests {
             let mut out = self.ctx.run_ui(raw, |ui| {
                 crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(
                     ui.ctx(), self.bp.settings.accessibility_cfg.ui_text_scale_pct);
+                if self.auto_geometry {
+                    use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+                    crate::bigpicture::steam_ui::chrome::publish_root_launcher_geometry(
+                        ui.ctx(), self.screen, Some(ViewScalePreference::Auto { restore: 1.0 }), self.scale);
+                }
                 let mut f = Frame {
                     app: &mut self.app, actions: &mut actions, t: ui::Theme::default(),
                     s: self.scale, view, pad: 24.0, now: self.now,
@@ -787,9 +812,19 @@ mod tests {
                     if input.blocks_background { self.bp.focus.pause_frame(); }
                     else { self.bp.focus.begin(ui, None, confirm); }
                     page(&mut self.bp, ui, &mut f);
+                    self.observed_panel = display::recorded_settings_page_scale(ui.ctx());
                     draw_settings_dropdown(&mut self.bp, ui, &mut f, drawer, &input, |_| {});
                     self.bp.focus.end(&[nav_id(KEYBOARD)], crate::bigpicture::top_search_id());
                 } else if self.bp.settings.keyboard_preview.is_open() {
+                    if let Some(scale) = self.modal_panel_witness {
+                        display::record_settings_page_scale(ui.ctx(), Some((scale, None)));
+                        // An unrelated same-pass preview must not choose this
+                        // modal's font, even if the context still contains it.
+                        let committed = self.bp.settings.accessibility_cfg.ui_text_scale_pct;
+                        crate::bigpicture::steam_ui::settings_paint::publish_settings_text_preview(
+                            ui.ctx(), Some(if committed == 100 { 150 } else { 100 }));
+                    }
+                    self.observed_panel = display::recorded_settings_page_scale(ui.ctx());
                     let input = capture_settings_dropdown(&mut self.bp, ui.ctx(), &mut presses, true, true);
                     draw_settings_dropdown(&mut self.bp, ui, &mut f, drawer, &input, |_| {});
                 }
@@ -913,6 +948,147 @@ mod tests {
         case();
         assert_eq!(i18n::language(), previous_language, "private preview fixture restored UI locale");
         println!("{DONE}");
+    }
+
+    #[test]
+    fn w53_m42d_theme_preview_reentry_after_cancel_and_published_layout_change() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+        use osk::ThemePreviewOp;
+        private_preview_fixture(|| {
+            for density in [1.0, 1.42] {
+                PreviewHarness::with_keyboard_root(i18n::Lang::English,
+                    OskInputLanguage::EnUsQwerty, 1.0, |h| {
+                    h.density = Some(density);
+                    h.auto_geometry = true;
+                    h.bp.settings.accessibility_cfg.ui_view_scale =
+                        Some(ViewScalePreference::Auto { restore: 1.0 });
+                    h.screen = Rect::from_min_size(pos2(0.,0.), vec2(1920.0/density,1080.0/density));
+                    let preview = osk_position_dropdown::theme_preview_focus_id();
+                    let theme = osk_position_dropdown::theme_root_focus_id();
+                    let initial = h.bp.settings.osk_prefs.clone();
+                    h.frame(vec![], None, Some(false));
+                    h.frame(vec![], None, Some(false));
+                    assert!(h.bp.settings.root_row_ids.contains(&preview));
+                    h.bp.focus.current = Some(preview);
+                    h.frame(vec![], None, Some(true));
+                    assert!(h.bp.settings.keyboard_preview.is_open());
+                    h.frame(vec![], None, Some(false));
+                    let first = h.frame(vec![], None, Some(false));
+                    let panel = h.observed_panel.expect("actual same-pass Settings panel");
+                    let back = first.notices[1].expect("visible preview Back");
+                    assert!((back.width() - 120.0 * primitives::sanitize_scale(panel)).abs() < 0.15);
+                    assert!(h.screen.contains_rect(h.paint().panel_rect()));
+                    let a = h.hit(ThemePreviewOp::Char('a')).rect.center();
+                    h.frame(PreviewHarness::touch(a, true), None, Some(false));
+                    h.frame(PreviewHarness::touch(a, false), None, Some(false));
+                    h.frame(vec![], None, Some(false));
+                    assert_eq!(h.sample(), "a", "actual local preview receives touch");
+                    h.frame(vec![], Some(Press::B), Some(false));
+                    assert!(!h.bp.settings.keyboard_preview.is_open());
+                    assert_eq!(h.bp.settings.last_focus, Some(preview));
+                    h.frame(vec![], None, Some(false));
+                    h.bp.focus.current = Some(theme);
+                    h.frame(vec![], None, Some(true));
+                    assert!(h.bp.settings.osk_theme_dropdown.is_open(), "real theme selector");
+                    h.frame(vec![], None, Some(false));
+                    h.frame(vec![], None, Some(false));
+                    h.frame(vec![], Some(Press::B), Some(false));
+                    assert!(!h.bp.settings.osk_theme_dropdown.is_open());
+                    assert_eq!(h.bp.settings.last_focus, Some(theme));
+                    assert_eq!(h.bp.settings.osk_prefs, initial, "cancel never saves a theme");
+
+                    // Enter the actual Active Keyboards checklist with a
+                    // clean draft, then exercise its existing Back/onOK
+                    // path without any persistence or real settings writes.
+                    let edit = Id::unique(("bp-set-row", KEYBOARD,
+                        super::super::keyboard_layout_picker::EDIT_KEY));
+                    h.frame(vec![], None, Some(false));
+                    assert!(h.bp.settings.root_row_ids.contains(&edit));
+                    h.bp.focus.current = Some(edit);
+                    h.frame(vec![], None, Some(false));
+                    h.frame(vec![], None, Some(true));
+                    assert!(settings_dropdown_open(h.bp));
+                    assert!(!h.bp.settings.osk_theme_dropdown.is_open());
+                    assert!(!h.bp.settings.keyboard_preview.is_open());
+                    h.frame(vec![], None, Some(false));
+                    h.frame(vec![], None, Some(false));
+                    h.frame(vec![], Some(Press::B), Some(false));
+                    assert!(!settings_dropdown_open(h.bp));
+                    assert_eq!(h.bp.settings.last_focus, Some(edit));
+                    assert_eq!(h.bp.settings.osk_prefs, initial);
+
+                    // Synthetic backend publication, with no real preference
+                    // writer. This is the same coherent snapshot the next
+                    // production Preview must consume after a layout change.
+                    assert!(h.bp.settings.osk_prefs.select_layout(OskInputLanguage::ZhCnPinyin));
+                    notifications::publish_osk_prefs(&h.ctx, &h.bp.settings.osk_prefs);
+                    let switched = h.bp.settings.osk_prefs.clone();
+                    h.frame(vec![], None, Some(false));
+                    h.frame(vec![], None, Some(false));
+                    h.bp.focus.current = Some(preview);
+                    h.frame(vec![], None, Some(true));
+                    assert!(h.bp.settings.keyboard_preview.is_open());
+                    h.frame(vec![], None, Some(false));
+                    let fresh = h.frame(vec![], None, Some(false));
+                    assert_eq!(h.paint().layout, OskInputLanguage::ZhCnPinyin);
+                    assert_eq!(h.sample(), "");
+                    assert_eq!(h.keys().focus, h.paint().hits.first().map(|hit| hit.id));
+                    let visible_keys = fresh.notices[0].expect("new preview keys");
+                    assert!(!h.paint().hits.is_empty());
+                    assert!(h.paint().hits.iter().all(|hit| visible_keys.contains_rect(hit.rect)));
+                    assert!(!visible_keys.intersects(fresh.notices[1].unwrap()));
+                    // A release at the previous layout's key cannot be an
+                    // activation on the newly painted layout.
+                    h.frame(PreviewHarness::touch(a, false), None, Some(false));
+                    h.frame(vec![], None, Some(false));
+                    assert_eq!(h.sample(), "");
+                    assert!(h.keys().held.is_none());
+                    h.frame(vec![], Some(Press::B), Some(false));
+                    assert!(!h.bp.settings.keyboard_preview.is_open());
+                    assert_eq!(h.bp.settings.osk_prefs, switched);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn w53_m42d_preview_uses_current_panel_witness_and_committed_text() {
+        private_preview_fixture(|| {
+            PreviewHarness::with_open(i18n::Lang::English, OskInputLanguage::EnUsQwerty,
+                1.0, |h| {
+                // Detached modal replays the two observed UIW121 witnesses,
+                // rather than asserting that numeric scale alone is a route.
+                // The separate test above enters via real Settings rows.
+                for scale in [1.06, 1.42] {
+                    h.modal_panel_witness = Some(scale);
+                    let mut measured_text = Vec::new();
+                    for pct in [100, 150] {
+                        h.bp.settings.accessibility_cfg.ui_text_scale_pct = pct;
+                        h.frame(vec![], None, None);
+                        let rendered = h.frame(vec![], None, None);
+                        let back = rendered.notices[1].expect("actual visible Back");
+                        assert!((back.width() - 120.0 * scale).abs() < 0.15);
+                        let text = rendered.shapes.iter().find_map(|shape| {
+                            let egui::Shape::Text(text) = &shape.shape else { return None; };
+                            if text.galley.text() != t!("Back") || !back.contains_rect(shape.clip_rect) {
+                                return None;
+                            }
+                            Some(text.galley.job.sections.first()?.format.font_id.size)
+                        }).expect("painted Back label");
+                        measured_text.push(text);
+                        let keys = rendered.notices[0].expect("visible keyboard");
+                        assert!(!keys.intersects(back));
+                        assert!(h.paint().hits.iter().all(|hit| keys.contains_rect(hit.rect)));
+                    }
+                    assert!(measured_text[1] > measured_text[0],
+                        "committed text must be visible in the actual chrome");
+                }
+                h.modal_panel_witness = None;
+                let next = h.frame(vec![], None, None);
+                assert!((next.notices[1].unwrap().width() - 120.0).abs() < 0.15,
+                    "a prior pass's panel scale must not survive as ROOT fallback");
+            });
+        });
     }
 
     #[test]

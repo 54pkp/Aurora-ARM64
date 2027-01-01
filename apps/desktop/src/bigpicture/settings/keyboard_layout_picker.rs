@@ -617,7 +617,10 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
         // independently of the surrounding page or color pass being painted.
         let text_pct = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct;
         crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(ctx, text_pct);
-        let close=draw_draft(&mut draft,ui,super::settings_picker_body(screen,f.view),f.s,input);
+        // The same live page paint that registers the opener owns its scale.
+        // ROOT's Frame scale is only a fallback without a same-pass witness.
+        let scale = display::recorded_settings_page_scale(ctx).unwrap_or(f.s);
+        let close=draw_draft(&mut draft,ui,super::settings_picker_body(screen,f.view),scale,input);
         if !close || published_prefs(bp,ctx).is_none() {
             bp.settings.listed_dropdown.keyboard_layout=Some(draft);
             return;
