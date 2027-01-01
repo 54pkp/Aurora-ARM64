@@ -492,6 +492,9 @@ pub(super) struct Editor {
     // passes) without transferring a modal, native or fallback draft.
     game_blurred: bool,
     game_refocus_frame: Option<u64>,
+    // The host can deliver field loss and activation between paints. The
+    // first editable frame is not proof that its queued edges belong to it.
+    game_field_reentry_pending: bool,
     draft: String,
     status: Status,
     fallback: bool,
@@ -535,6 +538,7 @@ impl Editor {
             retired_game_frame: None,
             game_blurred: false,
             game_refocus_frame: None,
+            game_field_reentry_pending: false,
             draft: String::new(),
             status: Status::Waiting,
             fallback: false,
@@ -600,6 +604,7 @@ impl Editor {
             retired_game_frame: None,
             game_blurred: false,
             game_refocus_frame: None,
+            game_field_reentry_pending: false,
             draft,
             status: Status::Waiting,
             fallback: false,
@@ -762,6 +767,21 @@ impl Editor {
         self.osk.shift = false;
         self.osk.ctrl = false;
         self.osk.alt = false;
+    }
+
+    // The compositor can retire and regain the seat before the next paint.
+    // Record the handoff here while the exact current Editor is still known.
+    pub(super) fn note_native_focus_lost(&mut self) {
+        if self.closed || !self.osk.game_layer_back_cancels() { return; }
+        self.game_blurred = true;
+        let had_preedit = self.osk.composing();
+        self.osk.retire_for_physical_text();
+        if had_preedit { self.too_long = false; }
+        self.release_input();
+    }
+
+    pub(super) fn native_edge_fenced(&self) -> bool {
+        self.game_blurred || (self.game_field_reentry_pending && self.can_edit())
     }
 
     fn retire_game_frame(&mut self, ctx: &egui::Context) {
@@ -941,6 +961,11 @@ impl Editor {
             return false;
         }
         self.wait_started = Instant::now();
+        // An established native/fallback destination was replaced. Keep
+        // this witness through waiting frames and draft scrubbing, but do
+        // not fence a first activation or the same fallback confirmation.
+        self.game_field_reentry_pending |= retire_input
+            && (field_closed || self.fallback);
         if !self.is_steamworks_modal() {
             if self.can_edit() && status != Status::Active {
                 // The new field must not see the previous field's draft, even
@@ -1272,11 +1297,8 @@ impl Editor {
         if game_layer && (!super::super::handoff::focused(ui.ctx())
             || ui.input(|i| i.raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))))
         {
-            self.game_blurred = true;
-            let had_preedit = self.osk.composing();
+            self.note_native_focus_lost();
             self.osk.accepts_input(ui.ctx());
-            self.osk.retire_for_physical_text();
-            if had_preedit { self.too_long = false; }
             self.retire_game_frame(ui.ctx());
             keys.clear();
             return;
@@ -1284,9 +1306,13 @@ impl Editor {
         let refocus = game_layer && (std::mem::take(&mut self.game_blurred)
             || self.game_refocus_frame == Some(frame));
         if refocus {
-            // Releases and queued presses can arrive together on regain.
-            // Keep the same local draft, but require a later frame for input.
             self.game_refocus_frame = Some(frame);
+        }
+        let field_reentry = game_layer && self.can_edit()
+            && std::mem::take(&mut self.game_field_reentry_pending);
+        if refocus || field_reentry {
+            // This frame (including subsequent layout passes) belongs to
+            // neither the old focus nor a fresh edit after the transition.
             self.retire_game_frame(ui.ctx());
             keys.clear();
             ui.ctx().request_repaint();
@@ -3491,6 +3517,67 @@ mod tests {
                 assert_eq!(editor.take_submission().and_then(|s| s.wayland_commit).as_deref(), Some("seed"));
                 assert!(editor.take_submission().is_none());
             }
+        }
+    }
+
+    #[test]
+    fn m43a_game_field_reentry_fences_old_close_and_ime_for_first_editable_frame() {
+        use OskInputLanguage::EnUsQwerty;
+        use egui::{Event, ImeEvent};
+
+        for (old_exit, paint_waiting, fresh_close) in [
+            (Press::B, false, true),
+            (Press::Guide, true, false),
+            (Press::QuickAccess, false, false),
+            (Press::ToggleOsk, true, true),
+        ] {
+            let mut frames = W53GameFrames::new(1.5, EnUsQwerty);
+            let mut editor = w53_native_fixture("old field");
+            frames.press(&mut editor, vec![], vec![]);
+            frames.press(&mut editor, vec![], vec![]);
+            let cancel = frames.ctx.read_response(Id::unique(("bp-osk-k", 4usize, 6usize)))
+                .expect("painted old Cancel cap").rect.center();
+            frames.press(&mut editor, vec![], g11_touch(cancel, true));
+            assert!(editor.cancel_touch.is_some());
+
+            // Field notices can coalesce before draw. The same foreground
+            // window does not establish the replacement field as input owner.
+            assert!(editor.change(Status::Waiting));
+            assert!(editor.draft.is_empty() && editor.cancel_touch.is_none());
+            if paint_waiting {
+                frames.draw(vec![], |ui, screen, now| {
+                    editor.frame_with_wait(ui, screen, 1.0, &Theme::default(), now,
+                        &mut vec![], |_| (0.0, false));
+                });
+                assert_eq!(editor.label(), Some("text-waiting"));
+            }
+            assert!(editor.change(Status::Active));
+            let mut events = g11_touch(cancel, false);
+            events.extend([Event::Ime(ImeEvent::Commit("old ime".into())),
+                Event::Text("old ime".into()), w47_enter(true)]);
+            frames.draw(events, |ui, screen, now| {
+                let mut stale = vec![old_exit, Press::Rt];
+                editor.frame(ui, screen, 1.0, &Theme::default(), now, &mut stale);
+                assert!(stale.is_empty() && !editor.closed);
+                // A second pass still cannot close or submit on the old batch.
+                let mut replay = vec![Press::B, Press::Rt];
+                editor.frame(ui, screen, 1.0, &Theme::default(), now, &mut replay);
+                assert!(replay.is_empty() && !editor.closed);
+                assert!(editor.draft.is_empty() && editor.take_submission().is_none());
+            });
+
+            frames.press(&mut editor, vec![], vec![w47_enter(false), Event::Text("current".into())]);
+            assert_eq!(editor.draft, "current");
+            frames.press(&mut editor, vec![if fresh_close { Press::B } else { Press::Rt }], vec![]);
+            assert!(editor.closed && editor.label().is_none());
+            if fresh_close {
+                assert!(editor.take_submission().is_none());
+            } else {
+                let submitted = editor.take_submission().expect("fresh confirmation");
+                assert_eq!(submitted.wayland_commit.as_deref(), Some("current"));
+                assert!(submitted.virtual_keyboard_commit.is_none() && submitted.steamworks_reply.is_none());
+            }
+            assert!(editor.take_submission().is_none());
         }
     }
 

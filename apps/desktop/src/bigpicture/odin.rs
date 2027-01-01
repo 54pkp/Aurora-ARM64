@@ -2095,7 +2095,9 @@ fn acquire_drawer_bridge(bridge: &mut bridge::Bridge, already_mapped: bool) {
 
 impl Drawer {
     fn route_edge(&mut self, key: Press) -> DrawerEdge {
-        if self.closing { return DrawerEdge::Consumed; }
+        if self.closing || self.editor.as_ref().is_some_and(game_keyboard::Editor::native_edge_fenced) {
+            return DrawerEdge::Consumed;
+        }
         let editor = self.editor.is_some();
         // Explicit Back can roll back the opening before the first buffer.
         // A mounted keyboard owns system chords: cancel the old transaction
@@ -2165,6 +2167,9 @@ impl Drawer {
             self.dirty = true;
             if withdrawn || focus == Some(false) {
                 self.events.clear();
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.note_native_focus_lost();
+                }
                 if let Some(ctx) = seat {
                     retire_native_seat_input(ctx, now.saturating_duration_since(self.started).as_secs_f64());
                 }
@@ -2900,8 +2905,10 @@ impl Drawer {
                         && app.cancel_critical_battery_countdown() {
                         self.dirty = true;
                         main.request_repaint();
-                    } else if !self.closing && self.editor.is_some() && super::osk::draft_escape_edge(&e) {
-                        // Unlike a submit, Escape does not need a frame slot.
+                    } else if !self.closing && self.editor.as_ref().is_some_and(|editor| !editor.native_edge_fenced())
+                        && super::osk::draft_escape_edge(&e)
+                    {
+                        // Unlike a submit, fresh Escape does not need a frame slot.
                         if let Some(reply) = self.close(None) {
                             send_steamworks_text_reply(&app.client, reply);
                         }
@@ -9306,6 +9313,76 @@ mod tests {
         assert!(retired.finish(&mut root, true, |_, _| panic!("stale OSK")).unwrap().is_none());
         assert_eq!(retired.game_return(&root, game, true, 1, false), Some((17, true)));
         assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(17));
+    }
+
+    #[test]
+    fn m43a_drawer_coalesced_focus_and_seat_withdrawal_fence_old_editor_edges() {
+        use crate::odin_layer::text::Status;
+
+        let main = Context::default();
+        let state = client::State::default();
+        for (loss, regain_before_paint) in [(Some(false), true), (None, false)] {
+            let mut drawer = test_drawer(Some(game_keyboard::Editor::with_recovered_draft("seed".into())));
+            let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let now = Instant::now();
+            drawer.mapped = true;
+            drawer.change_text_status(Status::Active);
+            assert!(drawer.keyboard_focus_changed(Some(true), &main, Some(&ctx), &state, now).is_none());
+
+            // Event ordering is real: the parent receives two notices before
+            // the next frame (or only a keyboard capability withdrawal).
+            assert!(drawer.keyboard_focus_changed(loss, &main, Some(&ctx), &state, now).is_none());
+            if regain_before_paint {
+                assert!(drawer.keyboard_focus_changed(Some(true), &main, Some(&ctx), &state, now).is_none());
+            } else {
+                assert!(drawer.keyboard_withdrawn);
+            }
+            assert!(drawer.editor.as_ref().unwrap().native_edge_fenced());
+            for key in [Press::B, Press::Guide, Press::QuickAccess, Press::ToggleOsk, Press::Rt] {
+                assert!(matches!(drawer.route_edge(key), DrawerEdge::Consumed));
+            }
+            assert!(!drawer.closing);
+
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen), time: Some(1.0),
+                events: vec![egui::Event::Ime(egui::ImeEvent::Commit("late".into()))],
+                ..Default::default()
+            };
+            set_drawer_seat_focus(&mut raw, drawer.keyboard_focus);
+            assert!(raw.focused, "a focused projection alone cannot prove a new owner");
+            let mut out = ctx.run_ui(raw, |ui| {
+                drawer.editor.as_mut().unwrap().frame(ui, screen, 1.0, &ui::Theme::default(), 1.0, &mut drawer.keys);
+            });
+            textures.finish(&mut out);
+            assert_eq!(drawer.editor.as_ref().unwrap().label(), Some("text-ready"));
+            assert!(!drawer.editor.as_ref().unwrap().native_edge_fenced());
+            assert!(drawer.editor.as_mut().unwrap().take_submission().is_none());
+
+            // Optional keyboard withdrawal still permits the live pad path.
+            assert!(matches!(drawer.route_edge(Press::A), DrawerEdge::Deliver));
+            if regain_before_paint {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen), time: Some(1.2), ..Default::default()
+                };
+                set_drawer_seat_focus(&mut raw, drawer.keyboard_focus);
+                assert!(matches!(drawer.route_edge(Press::Rt), DrawerEdge::Deliver));
+                drawer.keys.push(Press::Rt);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    drawer.editor.as_mut().unwrap().frame(ui, screen, 1.0, &ui::Theme::default(), 1.2, &mut drawer.keys);
+                });
+                textures.finish(&mut out);
+                let editor = drawer.editor.as_mut().unwrap();
+                let sub = editor.take_submission().expect("only the fresh confirmation can submit");
+                assert_eq!(sub.wayland_commit.as_deref(), Some("seed"));
+                assert!(sub.virtual_keyboard_commit.is_none() && sub.steamworks_reply.is_none());
+                assert!(editor.take_submission().is_none());
+            } else {
+                assert!(matches!(drawer.route_edge(Press::B), DrawerEdge::Retired(None)));
+                assert!(drawer.closing && drawer.editor.is_none() && !drawer.commit_waiting);
+            }
+        }
     }
 
     #[test]
