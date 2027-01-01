@@ -342,7 +342,9 @@ impl Policy {
         // A queued retry also requires can_retry; a direct exit is stamped
         // by finished before the dispatcher calls this method.
         let current_exit = self.uploads.get(&app);
-        if self.disconnected || self.skipped.contains(&app)
+        // A late exit dispatch cannot borrow the current play's grant. Only
+        // finished may move that observation into the upload/retry slot.
+        if self.disconnected || self.exits.contains_key(&app) || self.skipped.contains(&app)
             || (self.transport_replaced && current_exit.is_none())
             || current_exit.is_some_and(|p| !p.valid()) { return None; }
         self.grant(app)
@@ -595,6 +597,31 @@ mod tests {
         assert!(p.finished(7), "stage the observed local run for reconciliation");
         assert!(!p.can_retry(7) && p.permit(7).is_none());
         assert!(p.manual_at(fresh).unwrap().valid());
+    }
+
+    #[test]
+    fn w53_exit_upload_cannot_rebind_during_same_app_relaunch() {
+        let mut p = Policy::default();
+        p.configure(true, vec![]);
+        for app in [42, 7] {
+            p.started(app, true);
+            assert!(p.finished(app));
+        }
+        let old = p.permit(42).unwrap();
+        let peer = p.permit(7).unwrap();
+
+        p.started(42, true);
+        assert!(!old.valid() && peer.valid());
+        assert!(!p.can_retry(42) && p.can_retry(7));
+        assert!(p.permit(42).is_none(), "late exit dispatch cannot borrow the running replacement's grant");
+
+        assert!(p.finished(42) && p.can_retry(42));
+        let fresh = p.permit(42).unwrap();
+        assert!(fresh.valid() && !old.valid());
+        p.configure(true, vec![42]);
+        p.configure(true, vec![]);
+        assert!(!fresh.valid() && !p.can_retry(42) && p.permit(42).is_none());
+        assert!(peer.valid() && p.can_retry(7));
     }
 
     #[test]
