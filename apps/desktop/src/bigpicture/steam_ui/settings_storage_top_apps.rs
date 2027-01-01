@@ -153,16 +153,27 @@ pub(super) fn detail_games(entry: &StorageEntry) -> (Vec<super::storage_details:
     measured_detail_games(entry, distinct_copies(entry), VolumeTitles::default())
 }
 
-/// Read-only projection for an exact accounted root whose shared volume
-/// intentionally withholds the legacy action sentinel on secondary roots.
+/// Recorded cross-library rank for a proven root, even when a secondary
+/// root has no legacy action sentinel. Manifest SizeOnDisk == 0 means
+/// unknown, not zero measured bytes. Auxiliary files alone do not prove
+/// the size of the installation. The rank caller reports omitted IDs.
 pub(super) fn accounted_detail_games(
     entry: &StorageEntry, complete: bool,
 ) -> Option<(Vec<super::storage_details::GameLine>, usize)> {
-    accounted_detail_games_with_titles(entry, complete, VolumeTitles::default())
+    project_accounted_games(entry, complete, VolumeTitles::default(), |copy| copy.base_bytes != 0)
 }
 
 pub(super) fn accounted_detail_games_with_titles(
     entry: &StorageEntry, complete: bool, titles: VolumeTitles<'_>,
+) -> Option<(Vec<super::storage_details::GameLine>, usize)> {
+    // The single-volume inventory has its own presentation contract, not
+    // a proof that every row can participate in a measured-size ranking.
+    project_accounted_games(entry, complete, titles, |_| true)
+}
+
+fn project_accounted_games(
+    entry: &StorageEntry, complete: bool, titles: VolumeTitles<'_>,
+    include: impl Fn(&CachedCopy) -> bool,
 ) -> Option<(Vec<super::storage_details::GameLine>, usize)> {
     if !complete || entry.path.as_os_str().is_empty()
         || entry.path.components().any(|c| matches!(c, std::path::Component::ParentDir))
@@ -177,7 +188,13 @@ pub(super) fn accounted_detail_games_with_titles(
     if entry.breakdown.games_bytes == 0 {
         return Some((Vec::new(), 0));
     }
-    Some(measured_detail_games(entry, distinct_observed_copies(&entry.cached_copies), titles))
+    // Deduplicate and detect conflicting copies before applying size
+    // eligibility: hiding the unknown side must not certify its sibling.
+    let copies = distinct_observed_copies(&entry.cached_copies)
+        .into_iter()
+        .filter(|copy| include(copy))
+        .collect();
+    Some(measured_detail_games(entry, copies, titles))
 }
 
 /// Minimal read-only storage projection for strictly verified tools/runtimes
@@ -653,6 +670,48 @@ mod tests {
         assert!(unambiguous_copy(&volume, 41).is_none());
         volume.breakdown.library = PathBuf::from("/fixture/a/Games");
         assert!(accounted_detail_games(&volume, true).is_none());
+    }
+
+    #[test]
+    fn w53_m43r_recorded_rank_withholds_unknown_copy_until_measured() {
+        let first = entry("/fixture/a/Steam", vec![copy(42, 80, "Same name")], []);
+        let mut second = entry("/fixture/b/Steam", vec![
+            copy(42, 0, "Same name"),
+            copy(77, 85, "Same name"),
+        ], [(42, aux(42, 10, 0, 0))]);
+        // Both roots are accounted. In particular, the secondary root does
+        // not need a legacy free-space/action sentinel to supply rank rows.
+        let mut first = first;
+        first.breakdown.games_bytes = 80;
+        second.breakdown.games_bytes = 105;
+        second.free_bytes = None;
+        second.breakdown.free_space_bytes = None;
+
+        let (a, omitted) = accounted_detail_games(&first, true).unwrap();
+        assert_eq!(omitted, 0);
+        assert_eq!((a[0].app_id, a[0].bytes), (42, 80));
+        let (b, omitted) = accounted_detail_games(&second, true).unwrap();
+        assert_eq!(omitted, 1);
+        assert_eq!(b.iter().map(|r| (r.app_id, r.bytes)).collect::<Vec<_>>(), [(77, 85)]);
+        let (shown, omitted) = accounted_detail_games_with_titles(
+            &second, true, VolumeTitles::default(),
+        ).unwrap();
+        assert_eq!(omitted, 0);
+        assert_eq!(shown.iter().map(|r| (r.app_id, r.bytes)).collect::<Vec<_>>(), [(42, 10), (77, 85)]);
+
+        second.cached_copies[0].base_bytes = 20;
+        let (b, omitted) = accounted_detail_games(&second, true).unwrap();
+        assert_eq!(omitted, 0);
+        assert_eq!(b.iter().map(|r| (r.app_id, r.bytes)).collect::<Vec<_>>(), [(42, 30), (77, 85)]);
+        assert_eq!(a[0].bytes + b[0].bytes, 110);
+
+        // One resolved and one unknown record for the same copy still
+        // conflict. Filtering the unknown record first would admit it.
+        second.cached_copies.push(copy(42, 0, "Same name"));
+        let (b, omitted) = accounted_detail_games(&second, true).unwrap();
+        assert_eq!(omitted, 2);
+        assert_eq!(b.iter().map(|r| (r.app_id, r.bytes)).collect::<Vec<_>>(), [(77, 85)]);
+        assert!(copy_by_app(&second).is_empty());
     }
 
     #[test]
