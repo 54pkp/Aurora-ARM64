@@ -7628,6 +7628,31 @@ fn spawn_startup_offline_probe(
     rx
 }
 
+// The two isolated child tests run with the platform's ordinary test stack.
+// Store large fixtures across a ready await so the replay borrows heap storage.
+// Allocate the unpolled future in a separate frame before invoking its constructor.
+#[cfg(test)]
+#[inline(never)]
+fn with_desktop_fixture<T>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T)) {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    #[inline(never)]
+    fn storage<T>(
+        make: impl FnOnce() -> T,
+        visit: impl FnOnce(&mut T),
+    ) -> std::pin::Pin<Box<impl Future<Output = ()>>> {
+        Box::pin(async move {
+            let mut value = make();
+            std::future::ready(()).await;
+            visit(&mut value);
+        })
+    }
+
+    let mut fixture = storage(make, visit);
+    assert!(fixture.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+}
+
 #[cfg(test)]
 mod initial_saved_splash_tests {
     use super::*;
@@ -7653,39 +7678,50 @@ mod initial_saved_splash_tests {
         }
     }
 
-    struct BootOfflineFixture {
+    struct BootOfflineFixture<'a> {
         ctx: egui::Context,
-        app: SteamApp,
+        app: &'a mut SteamApp,
         feed: mpsc::Sender<(Event, Option<crate::bigpicture::FamilyReceiptStamp>)>,
         commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
         textures: crate::test_textures::FrameTextures,
     }
 
-    impl BootOfflineFixture {
-        fn new(lang: i18n::Lang, scale: f32) -> Self {
-            let ctx = egui::Context::default();
-            ctx.set_pixels_per_point(scale);
-            ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
-            let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
-            assert!(app.demo, "fixture constructor did not isolate the actor");
-            i18n::set_language(lang);
-            let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
-            app.client = Client::from_sender(tx);
-            app.demo = false; // Only after replacing the demo with a command recorder.
-            app.registry = Registry::default();
-            app.login = cold(false);
-            app.prefs.auto_login = Some("fixture".into());
-            app.prefs.ask_account = false;
-            app.prefs.wants_offline = false;
-            app.prefs.auto_offline = false;
-            app.ask_language = None;
-            let (tx, rx) = mpsc::channel();
-            app.saved_tx = tx;
-            app.saved_rx = rx; // Constructor's worker cannot replace the synthetic rows.
-            let (feed, events) = mpsc::channel();
-            app.events = events;
-            Self { ctx, app, feed, commands, textures: Default::default() }
-        }
+    fn with_boot_offline(
+        lang: i18n::Lang,
+        scale: f32,
+        run: impl FnOnce(BootOfflineFixture<'_>),
+    ) {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        super::with_desktop_fixture(
+            || SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None),
+            |app| {
+                assert!(app.demo, "fixture constructor did not isolate the actor");
+                i18n::set_language(lang);
+                let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
+                app.client = Client::from_sender(tx);
+                app.demo = false; // Only after replacing the demo with a command recorder.
+                app.registry = Registry::default();
+                app.login = cold(false);
+                app.prefs.auto_login = Some("fixture".into());
+                app.prefs.ask_account = false;
+                app.prefs.wants_offline = false;
+                app.prefs.auto_offline = false;
+                app.ask_language = None;
+                let (tx, rx) = mpsc::channel();
+                app.saved_tx = tx;
+                app.saved_rx = rx; // Constructor's worker cannot replace the synthetic rows.
+                let (feed, events) = mpsc::channel();
+                app.events = events;
+                run(BootOfflineFixture {
+                    ctx: ctx.clone(), app, feed, commands, textures: Default::default(),
+                });
+            },
+        );
+    }
+
+    impl BootOfflineFixture<'_> {
 
         fn block_inspection(&mut self) -> (mpsc::Receiver<(u64, String)>, mpsc::Sender<bool>, Arc<std::sync::atomic::AtomicUsize>) {
             let (entered, witness) = mpsc::channel();
@@ -7713,7 +7749,7 @@ mod initial_saved_splash_tests {
             }, |ui| {
                 let ctx = ui.ctx().clone();
                 self.app.drain_events(&ctx, &mut Vec::new());
-                crate::login::show(&mut self.app, ui);
+                crate::login::show(self.app, ui);
                 self.app.finish_startup_root_frame(&ctx, true);
             });
             self.textures.finish(&mut output);
@@ -7782,62 +7818,64 @@ mod initial_saved_splash_tests {
             (English, 1.0, true), (English, 1.5, false),
             (SimplifiedChinese, 1.0, false), (SimplifiedChinese, 1.5, true),
         ] {
-            let mut f = BootOfflineFixture::new(lang, scale);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            { f.app.boot_net = Some(odin_boot_net::Wait::expired_for_test("fixture", 7)); }
-            let (entered, release, calls) = f.block_inspection();
-            let labels = f.start();
-            assert_eq!(entered.recv_timeout(std::time::Duration::from_secs(1)).unwrap(), (7, "fixture".to_owned()));
-            assert!(f.app.startup_scheduler.is_first_frame_painted());
-            assert!(f.app.startup_offline_probe.is_some(), "still waiting on worker after painted ROOT");
-            let cancel = i18n::tr_for_language(lang, "Cancel");
-            let offline = i18n::tr_for_language(lang, "Start in offline mode");
-            assert!(labels.iter().any(|label| label == cancel), "{lang:?}/{scale}: {labels:?}");
-            assert!(!labels.iter().any(|label| label == offline));
-            // ARM obtains this exact command from its actual post-frame
-            // route gate; other platforms submit directly in saved-load.
-            assert!(matches!(f.take_commands().as_slice(), [Command::LoginSaved { account }] if account == "fixture"));
-            f.app.saved_tx.send(vec![saved(7, "fixture")]).unwrap();
-            f.frame(false);
-            assert!(f.take_commands().is_empty(), "saved-list refresh must not reissue login");
-            release.send(ready).unwrap();
-            let labels = f.finish_inspection();
-            assert_eq!(labels.iter().any(|label| label == offline), ready, "{lang:?}/{scale}: {labels:?}");
-            assert!(f.take_commands().is_empty(), "readiness alone cannot authorize offline or login");
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            with_boot_offline(lang, scale, |mut f| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { f.app.boot_net = Some(odin_boot_net::Wait::expired_for_test("fixture", 7)); }
+                let (entered, release, calls) = f.block_inspection();
+                let labels = f.start();
+                assert_eq!(entered.recv_timeout(std::time::Duration::from_secs(1)).unwrap(), (7, "fixture".to_owned()));
+                assert!(f.app.startup_scheduler.is_first_frame_painted());
+                assert!(f.app.startup_offline_probe.is_some(), "still waiting on worker after painted ROOT");
+                let cancel = i18n::tr_for_language(lang, "Cancel");
+                let offline = i18n::tr_for_language(lang, "Start in offline mode");
+                assert!(labels.iter().any(|label| label == cancel), "{lang:?}/{scale}: {labels:?}");
+                assert!(!labels.iter().any(|label| label == offline));
+                // ARM obtains this exact command from its actual post-frame
+                // route gate; other platforms submit directly in saved-load.
+                assert!(matches!(f.take_commands().as_slice(), [Command::LoginSaved { account }] if account == "fixture"));
+                f.app.saved_tx.send(vec![saved(7, "fixture")]).unwrap();
+                f.frame(false);
+                assert!(f.take_commands().is_empty(), "saved-list refresh must not reissue login");
+                release.send(ready).unwrap();
+                let labels = f.finish_inspection();
+                assert_eq!(labels.iter().any(|label| label == offline), ready, "{lang:?}/{scale}: {labels:?}");
+                assert!(f.take_commands().is_empty(), "readiness alone cannot authorize offline or login");
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            });
         }
 
         for revocation in ["cancel", "replacement", "duplicate", "exit", "login"] {
-            let mut f = BootOfflineFixture::new(English, 1.0);
-            let (entered, release, _) = f.block_inspection();
-            f.start();
-            entered.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
-            f.take_commands();
-            match revocation {
-                "cancel" => {
-                    f.frame(true); // Real ROOT input executes the production Cancel handler.
-                    assert!(matches!(f.take_commands().as_slice(), [Command::CancelLogin]));
+            with_boot_offline(English, 1.0, |mut f| {
+                let (entered, release, _) = f.block_inspection();
+                f.start();
+                entered.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+                f.take_commands();
+                match revocation {
+                    "cancel" => {
+                        f.frame(true); // Real ROOT input executes the production Cancel handler.
+                        assert!(matches!(f.take_commands().as_slice(), [Command::CancelLogin]));
+                    }
+                    "replacement" => {
+                        f.app.saved_tx.send(vec![saved(8, "other")]).unwrap();
+                        f.app.prefs.auto_login = Some("other".into());
+                        f.app.login.signing_in = Some("other".into());
+                        f.app.login.saved_focus = Some(8);
+                    }
+                    "duplicate" => {
+                        f.app.saved_tx.send(vec![saved(7, "fixture"), saved(8, "FIXTURE")]).unwrap();
+                    }
+                    "exit" => f.app.confirm_exit = true,
+                    "login" => f.feed.send((Event::LoggedIn { steam_id: 7, account: "fixture".into() }, None)).unwrap(),
+                    _ => unreachable!(),
                 }
-                "replacement" => {
-                    f.app.saved_tx.send(vec![saved(8, "other")]).unwrap();
-                    f.app.prefs.auto_login = Some("other".into());
-                    f.app.login.signing_in = Some("other".into());
-                    f.app.login.saved_focus = Some(8);
-                }
-                "duplicate" => {
-                    f.app.saved_tx.send(vec![saved(7, "fixture"), saved(8, "FIXTURE")]).unwrap();
-                }
-                "exit" => f.app.confirm_exit = true,
-                "login" => f.feed.send((Event::LoggedIn { steam_id: 7, account: "fixture".into() }, None)).unwrap(),
-                _ => unreachable!(),
-            }
-            f.frame(false);
-            release.send(true).unwrap();
-            assert!(f.app.startup_offline_probe.is_none(), "{revocation}");
-            assert!(!f.app.login.splash_offline_ready, "{revocation}");
-            f.frame(false);
-            assert!(!f.app.login.splash_offline_ready);
-            assert!(f.take_commands().is_empty());
+                f.frame(false);
+                release.send(true).unwrap();
+                assert!(f.app.startup_offline_probe.is_none(), "{revocation}");
+                assert!(!f.app.login.splash_offline_ready, "{revocation}");
+                f.frame(false);
+                assert!(!f.app.login.splash_offline_ready);
+                assert!(f.take_commands().is_empty());
+            });
         }
 
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7849,69 +7887,70 @@ mod initial_saved_splash_tests {
     fn covers_early_startup_offline_actor_failure() {
         use crate::odin_resume::recovery::CurrentState;
         for case in ["ready", "corrupt", "back", "cancel", "owner", "retry", "replacement-actor"] {
-            let mut f = BootOfflineFixture::new(i18n::Lang::English, 1.5);
-            let (entered, release, _) = f.block_inspection();
-            f.start();
-            entered.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
-            assert!(matches!(f.take_commands().as_slice(), [Command::LoginSaved { .. }]));
-            // Use only the pure grace transition, never apply display, power
-            // or input effects. Its real fallback can compete for this error.
-            let grace = f.app.resume_recovery.on_wake(std::time::Instant::now(), CurrentState {
-                playing_app: None, playing_revision: 0, shortcut_running: false, shortcut_profile: None,
-                bigpicture_active: false, launcher_hidden: false,
-                is_online: false, is_reconnecting: true, wants_offline: false, demo: false,
-            }, false);
-            assert!(grace.reconnect_grace_started);
-            f.feed.send((Event::ConnectingScoped { attempt: 17 }, None)).unwrap();
-            f.feed.send((Event::ConnectionErrorScoped {
-                attempt: 16, account: "fixture".into(), message: "stale".into(), offline_ready: true,
-            }, None)).unwrap();
-            f.frame(false);
-            assert!(f.app.login.connection_error.is_none());
-            f.feed.send((Event::ConnectionErrorScoped {
-                attempt: 17, account: "fixture".into(), message: "DNS error".into(), offline_ready: true,
-            }, None)).unwrap();
-            f.frame(false);
-            assert!(f.app.startup_offline_failure_pending());
-            assert!(f.app.login.connection_error.as_ref().is_some_and(|card|
-                card.message == "DNS error" && !card.offline_ready));
-            assert!(f.app.login.recovery_notice.is_none());
-            assert!(f.app.resume_recovery.deferred_account().is_none());
-            assert!(f.take_commands().is_empty());
-            match case {
-                "back" => f.app.login.back_from_recovery(),
-                "cancel" => { let _ = f.app.login.cancel_login(); }
-                "owner" => {
-                    f.app.saved_tx.send(vec![saved(8, "fixture")]).unwrap();
-                    f.app.login.saved_focus = Some(8);
+            with_boot_offline(i18n::Lang::English, 1.5, |mut f| {
+                let (entered, release, _) = f.block_inspection();
+                f.start();
+                entered.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+                assert!(matches!(f.take_commands().as_slice(), [Command::LoginSaved { .. }]));
+                // Use only the pure grace transition, never apply display, power
+                // or input effects. Its real fallback can compete for this error.
+                let grace = f.app.resume_recovery.on_wake(std::time::Instant::now(), CurrentState {
+                    playing_app: None, playing_revision: 0, shortcut_running: false, shortcut_profile: None,
+                    bigpicture_active: false, launcher_hidden: false,
+                    is_online: false, is_reconnecting: true, wants_offline: false, demo: false,
+                }, false);
+                assert!(grace.reconnect_grace_started);
+                f.feed.send((Event::ConnectingScoped { attempt: 17 }, None)).unwrap();
+                f.feed.send((Event::ConnectionErrorScoped {
+                    attempt: 16, account: "fixture".into(), message: "stale".into(), offline_ready: true,
+                }, None)).unwrap();
+                f.frame(false);
+                assert!(f.app.login.connection_error.is_none());
+                f.feed.send((Event::ConnectionErrorScoped {
+                    attempt: 17, account: "fixture".into(), message: "DNS error".into(), offline_ready: true,
+                }, None)).unwrap();
+                f.frame(false);
+                assert!(f.app.startup_offline_failure_pending());
+                assert!(f.app.login.connection_error.as_ref().is_some_and(|card|
+                    card.message == "DNS error" && !card.offline_ready));
+                assert!(f.app.login.recovery_notice.is_none());
+                assert!(f.app.resume_recovery.deferred_account().is_none());
+                assert!(f.take_commands().is_empty());
+                match case {
+                    "back" => f.app.login.back_from_recovery(),
+                    "cancel" => { let _ = f.app.login.cancel_login(); }
+                    "owner" => {
+                        f.app.saved_tx.send(vec![saved(8, "fixture")]).unwrap();
+                        f.app.login.saved_focus = Some(8);
+                    }
+                    "retry" => {
+                        assert!(f.app.login.enqueue_recovery("fixture".into(), 7, RecoveryIntent::Retry,
+                            |command| matches!(command, Command::LoginSaved { .. })));
+                    }
+                    "replacement-actor" => {
+                        f.feed.send((Event::ConnectingScoped { attempt: 18 }, None)).unwrap();
+                    }
+                    _ => {}
                 }
-                "retry" => {
-                    assert!(f.app.login.enqueue_recovery("fixture".into(), 7, RecoveryIntent::Retry,
-                        |command| matches!(command, Command::LoginSaved { .. })));
+                release.send(case != "corrupt").unwrap();
+                f.finish_inspection();
+                assert!(f.take_commands().is_empty(), "{case}: worker must not replay LoginSaved");
+                assert_eq!(f.app.resume_recovery.deferred_account(),
+                    (case == "corrupt").then_some("fixture"));
+                match case {
+                    // The fixture's transport cannot admit a real offline command.
+                    // QueueRejected proves the original guarded one-time path was
+                    // considered, without pretending to have opened an offline library.
+                    "ready" => assert_eq!(f.app.login.recovery_notice, Some(crate::login::RecoveryNotice::QueueRejected)),
+                    "corrupt" | "back" => assert!(f.app.login.connection_error.is_none()),
+                    "replacement-actor" | "owner" => assert!(f.app.login.connection_error.as_ref()
+                        .is_some_and(|card| !card.offline_ready)),
+                    "cancel" => assert!(f.app.login.cancelling && f.app.login.connection_error.is_none()),
+                    "retry" => assert!(f.app.login.manual_connection_retry && f.app.login.signing_in.is_some()),
+                    _ => unreachable!(),
                 }
-                "replacement-actor" => {
-                    f.feed.send((Event::ConnectingScoped { attempt: 18 }, None)).unwrap();
-                }
-                _ => {}
-            }
-            release.send(case != "corrupt").unwrap();
-            f.finish_inspection();
-            assert!(f.take_commands().is_empty(), "{case}: worker must not replay LoginSaved");
-            assert_eq!(f.app.resume_recovery.deferred_account(),
-                (case == "corrupt").then_some("fixture"));
-            match case {
-                // The fixture's transport cannot admit a real offline command.
-                // QueueRejected proves the original guarded one-time path was
-                // considered, without pretending to have opened an offline library.
-                "ready" => assert_eq!(f.app.login.recovery_notice, Some(crate::login::RecoveryNotice::QueueRejected)),
-                "corrupt" | "back" => assert!(f.app.login.connection_error.is_none()),
-                "replacement-actor" | "owner" => assert!(f.app.login.connection_error.as_ref()
-                    .is_some_and(|card| !card.offline_ready)),
-                "cancel" => assert!(f.app.login.cancelling && f.app.login.connection_error.is_none()),
-                "retry" => assert!(f.app.login.manual_connection_retry && f.app.login.signing_in.is_some()),
-                _ => unreachable!(),
-            }
-            assert!(!f.app.login.loading_offline);
+                assert!(!f.app.login.loading_offline);
+            });
         }
     }
 
@@ -16450,99 +16489,105 @@ mod steam_handoff_fallback_tests {
         ctx.set_embed_viewports(true);
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         let mut textures = crate::test_textures::FrameTextures::default();
-        let mut app = super::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
-        assert!(app.demo, "never construct a live client for this fixture");
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        app.client = client::Client::from_sender(tx);
-        app.state = client::State::default();
-        app.state.apply(&client::Event::LoggedIn {
-            steam_id: 76561198000000001,
-            account: "fixture-owner".into(),
-        });
-        app.state.apply(&client::Event::Link(client::Link::Online));
-        app.registry = extensions::Registry::default();
-        app.registry.register(crate::builtin::community::Community::default());
+        super::with_desktop_fixture(
+            || super::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None),
+            |app| {
+                assert!(app.demo, "never construct a live client for this fixture");
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                app.client = client::Client::from_sender(tx);
+                super::with_desktop_fixture(client::State::default, |fresh| {
+                    std::mem::swap(&mut app.state, fresh);
+                });
+                app.state.apply(&client::Event::LoggedIn {
+                    steam_id: 76561198000000001,
+                    account: "fixture-owner".into(),
+                });
+                app.state.apply(&client::Event::Link(client::Link::Online));
+                app.registry = extensions::Registry::default();
+                app.registry.register(crate::builtin::community::Community::default());
 
-        let active_app: model::AppId = 570;
-        let foreign_app: model::AppId = 730;
-        app.overlay.game_started(active_app, true);
-        assert!(!app.overlay.open);
+                let active_app: model::AppId = 570;
+                let foreign_app: model::AppId = 730;
+                app.overlay.game_started(active_app, true);
+                assert!(!app.overlay.open);
 
-        let drain_loads = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<client::Command>| -> usize {
-            let mut count = 0;
-            while let Ok(cmd) = rx.try_recv() {
-                if matches!(cmd, client::Command::LoadRecentPlayers) {
-                    count += 1;
-                }
-            }
-            count
-        };
-        let mut pump_overlay = |app: &mut super::SteamApp| {
-            let mut actions = Vec::new();
-            let mut out = ctx.run_ui(
-                egui::RawInput {
-                    focused: true,
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::pos2(0.0, 0.0),
-                        egui::vec2(1280.0, 720.0),
-                    )),
-                    ..Default::default()
-                },
-                |_| {
-                    crate::overlay::show(app, &ctx, &mut actions);
-                },
-            );
-            textures.finish(&mut out);
-        };
+                let drain_loads = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<client::Command>| -> usize {
+                    let mut count = 0;
+                    while let Ok(cmd) = rx.try_recv() {
+                        if matches!(cmd, client::Command::LoadRecentPlayers) {
+                            count += 1;
+                        }
+                    }
+                    count
+                };
+                let mut pump_overlay = |app: &mut super::SteamApp| {
+                    let mut actions = Vec::new();
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            focused: true,
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::pos2(0.0, 0.0),
+                                egui::vec2(1280.0, 720.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |_| {
+                            crate::overlay::show(app, &ctx, &mut actions);
+                        },
+                    );
+                    textures.finish(&mut out);
+                };
 
-        // Case 1: Cold start (default Friends tab).
-        // Non-target App B is rejected by accepts_game_request.
-        let mut actions = Vec::new();
-        app.handle_game_overlay(&ctx, foreign_app, "players", "", &mut actions);
-        assert!(!app.overlay.open);
-        assert_eq!(drain_loads(&mut rx), 0);
+                // Case 1: Cold start (default Friends tab).
+                // Non-target App B is rejected by accepts_game_request.
+                let mut actions = Vec::new();
+                app.handle_game_overlay(&ctx, foreign_app, "players", "", &mut actions);
+                assert!(!app.overlay.open);
+                assert_eq!(drain_loads(&mut rx), 0);
 
-        // Active App A is admitted and routes directly to community/Some("players").
-        app.handle_game_overlay(&ctx, active_app, "players", "", &mut actions);
-        assert!(app.overlay.open);
-        pump_overlay(&mut app);
-        assert_eq!(drain_loads(&mut rx), 1, "one load for the admitted Players visit");
-        pump_overlay(&mut app);
-        assert_eq!(drain_loads(&mut rx), 0, "ordinary repaint must not re-enter Players");
+                // Active App A is admitted and routes directly to community/Some("players").
+                app.handle_game_overlay(&ctx, active_app, "players", "", &mut actions);
+                assert!(app.overlay.open);
+                pump_overlay(app);
+                assert_eq!(drain_loads(&mut rx), 1, "one load for the admitted Players visit");
+                pump_overlay(app);
+                assert_eq!(drain_loads(&mut rx), 0, "ordinary repaint must not re-enter Players");
 
-        // B / close overlay returns to game.
-        app.overlay.toggle();
-        crate::overlay::logic(&mut app, &ctx);
-        assert!(!app.overlay.open);
+                // B / close overlay returns to game.
+                app.overlay.toggle();
+                crate::overlay::logic(app, &ctx);
+                assert!(!app.overlay.open);
 
-        // Case 2: Initial Invites tab before GameOverlay("players").
-        app.registry.navigate("community", Some("invites"));
-        let _ = drain_loads(&mut rx);
-        app.handle_game_overlay(&ctx, foreign_app, "players", "", &mut actions);
-        assert!(!app.overlay.open);
-        assert_eq!(drain_loads(&mut rx), 0);
+                // Case 2: Initial Invites tab before GameOverlay("players").
+                app.registry.navigate("community", Some("invites"));
+                let _ = drain_loads(&mut rx);
+                app.handle_game_overlay(&ctx, foreign_app, "players", "", &mut actions);
+                assert!(!app.overlay.open);
+                assert_eq!(drain_loads(&mut rx), 0);
 
-        app.handle_game_overlay(&ctx, active_app, "players", "", &mut actions);
-        assert!(app.overlay.open);
-        pump_overlay(&mut app);
-        assert_eq!(drain_loads(&mut rx), 1, "fresh admission from Invites must re-enter Players");
+                app.handle_game_overlay(&ctx, active_app, "players", "", &mut actions);
+                assert!(app.overlay.open);
+                pump_overlay(app);
+                assert_eq!(drain_loads(&mut rx), 1, "fresh admission from Invites must re-enter Players");
 
-        // B / close overlay returns to game again.
-        app.overlay.toggle();
-        crate::overlay::logic(&mut app, &ctx);
-        assert!(!app.overlay.open);
+                // B / close overlay returns to game again.
+                app.overlay.toggle();
+                crate::overlay::logic(app, &ctx);
+                assert!(!app.overlay.open);
 
-        // Case 3: friends/invite dialogs remain on community/None and do not trigger Players load.
-        app.registry = extensions::Registry::default();
-        app.registry.register(crate::builtin::community::Community::default());
-        let _ = drain_loads(&mut rx);
-        app.handle_game_overlay(&ctx, active_app, "friends", "", &mut actions);
-        assert!(app.overlay.open);
-        pump_overlay(&mut app);
-        assert_eq!(drain_loads(&mut rx), 0);
-        app.overlay.toggle();
-        crate::overlay::logic(&mut app, &ctx);
-        assert!(!app.overlay.open);
+                // Case 3: friends/invite dialogs remain on community/None and do not trigger Players load.
+                app.registry = extensions::Registry::default();
+                app.registry.register(crate::builtin::community::Community::default());
+                let _ = drain_loads(&mut rx);
+                app.handle_game_overlay(&ctx, active_app, "friends", "", &mut actions);
+                assert!(app.overlay.open);
+                pump_overlay(app);
+                assert_eq!(drain_loads(&mut rx), 0);
+                app.overlay.toggle();
+                crate::overlay::logic(app, &ctx);
+                assert!(!app.overlay.open);
+            },
+        );
 
         println!("{DONE}");
     }
