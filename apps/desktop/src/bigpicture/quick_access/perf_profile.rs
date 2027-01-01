@@ -14254,6 +14254,76 @@ mod tests {
     }
 
     #[test]
+    fn w53_paired_fps_drag_uses_release_before_later_hover_and_rejects_changed_paint() {
+        use crate::bigpicture::{focus::Place, quick_access as qa, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Id, Modifiers, PointerButton, Pos2, Rangef, RawInput, Rect};
+
+        let limits = finite_fps_limits();
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 440.0));
+        let reduced = Rect::from_min_max(screen.min, pos2(660.0, 350.0));
+        let id = qa_id("perf-profile-fps-limit");
+        let mut focus = Focus::default();
+        let theme = ui::Theme::daylight();
+        let mut frame = |scale: f32, area: Rect, popup: bool, basic: bool, enabled: bool, events: Vec<Event>| {
+            let mut result = (None, None);
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                qa::begin_qam_perf_edits(ui.ctx(), Id::unique(("w53-drag", scale.to_bits())), area,
+                    qa::QamPerfEditInput { eligible: !popup, touch: true, ..Default::default() });
+                qa::qam_perf_edit_profile(ui.ctx(), ProfileScope::Global, basic, false);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: area,
+                    span: Rangef::new(70.0, area.right() - 70.0), y: 55.0, s: scale,
+                    active: true, place: Place::Page, open_style: true };
+                if !basic {
+                    result.0 = paired_fps_slider(&mut rows, Step { item: None, delta: 0 },
+                        &limits, FpsLimit::Fps60, enabled, Some(60_000), None);
+                }
+                result.1 = ui.ctx().data(|d| d.get_temp::<qa::QamPerfEditGate>(qa::qam_perf_edit_key()))
+                    .and_then(|g| g.current?.fps.map(|p| p.bar));
+                let _ = qa::end_qam_perf_edits(ui.ctx());
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            result
+        };
+        let edge = |at, pressed| Event::PointerButton {
+            pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let down = |at| vec![Event::PointerMoved(at), edge(at, true)];
+        let release_then_hover = |at, after| vec![Event::PointerMoved(at), edge(at, false), Event::PointerMoved(after)];
+        let bar = frame(1.0, screen, false, false, true, vec![]).1.expect("presented rail");
+        // Move within the rail before releasing. The subsequent hover is free to leave.
+        for (end, limit) in [(bar.left_center(), FpsLimit::Fps24), (bar.right_center(), FpsLimit::Fps120)] {
+            let away = end + vec2(0.0, 48.0);
+            assert_eq!(frame(1.0, screen, false, false, true, down(bar.center())).0, None);
+            assert_eq!(frame(1.0, screen, false, false, true, release_then_hover(end, away)).0, Some(limit),
+                "a later hover cannot invalidate the selected endpoint");
+            assert_eq!(frame(1.0, screen, false, false, true, down(bar.center())).0, None);
+            assert_eq!(frame(1.0, screen, false, false, true, release_then_hover(away, end)).0, None,
+                "a later hover cannot rescue an out-of-bounds release");
+        }
+        // Each interruption must retire the old contact without needing an intervening idle frame.
+        for (scale, area, popup, basic, enabled) in [
+            (1.0, screen, true, false, true), (1.0, screen, false, true, true),
+            (1.0, screen, false, false, false), (1.0, reduced, false, false, true),
+            (1.5, reduced, false, false, true),
+        ] {
+            let _ = frame(1.0, screen, false, false, true, vec![]);
+            assert_eq!(frame(1.0, screen, false, false, true, down(bar.center())).0, None);
+            assert_eq!(frame(scale, area, popup, basic, enabled, vec![]).0, None);
+            assert_eq!(frame(1.0, screen, false, false, true, vec![edge(bar.right_center(), false)]).0, None);
+        }
+        let small = frame(1.5, reduced, false, false, true, vec![]).1.expect("returned scaled rail");
+        assert_ne!(small, bar);
+        assert_eq!(frame(1.5, reduced, false, false, true, down(small.center())).0, None);
+        assert_eq!(frame(1.5, reduced, false, false, true, vec![
+            Event::PointerMoved(small.right_center()), edge(small.right_center(), false), Event::PointerGone,
+        ]).0, Some(FpsLimit::Fps120), "fresh native touch on the new rail");
+    }
+
+    #[test]
     fn w45_paired_fps_requires_presented_value_or_immediate_own_edit() {
         use crate::bigpicture::{focus::Place, quick_access as qa, steam_skin_switch::ActiveSkin};
         use egui::{Event, Id, Key, Modifiers, Rangef, RawInput, Rect};
