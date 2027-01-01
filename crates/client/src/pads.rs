@@ -2163,6 +2163,26 @@ fn with_hardware_token(id: String, hardware: Option<&str>) -> String {
     key
 }
 
+/// Response shared by the calibrated axes and their physical ring commands.
+/// Each consumer normalizes it with the same curve rules.
+fn configured_stick_response(
+    cal_deadzone: f32,
+    stick_cfg: haptics::StickCurveConfig,
+    game_deadzone: Option<f32>,
+) -> haptics::StickCurveConfig {
+    let clamped = stick_cfg.clamped();
+    let inner_deadzone = match game_deadzone {
+        Some(gd) => gd.clamp(0.0, haptics::STICK_INNER_DEADZONE_MAX),
+        None => cal_deadzone.max(clamped.inner_deadzone),
+    };
+    haptics::StickCurveConfig {
+        inner_deadzone,
+        outer_deadzone: clamped.outer_deadzone,
+        anti_deadzone: clamped.anti_deadzone,
+        curve: clamped.curve,
+    }
+}
+
 /// Shape a raw normalized stick vector `(raw_x, raw_y)` with radial deadzone and
 /// [`haptics::StickResponseCurve`], honoring per-game `stick_deadzone_pct` when active.
 fn apply_stick_ergonomics(
@@ -2172,17 +2192,7 @@ fn apply_stick_ergonomics(
     stick_cfg: haptics::StickCurveConfig,
     game_deadzone: Option<f32>,
 ) -> (f32, f32) {
-    let clamped = stick_cfg.clamped();
-    let inner_deadzone = match game_deadzone {
-        Some(gd) => gd.clamp(0.0, haptics::STICK_INNER_DEADZONE_MAX),
-        None => cal_deadzone.max(clamped.inner_deadzone),
-    };
-    let eff = haptics::StickCurveConfig {
-        inner_deadzone,
-        outer_deadzone: clamped.outer_deadzone,
-        anti_deadzone: clamped.anti_deadzone,
-        curve: clamped.curve,
-    };
+    let eff = configured_stick_response(cal_deadzone, stick_cfg, game_deadzone);
     haptics::apply_stick_curve(raw_x, raw_y, &eff)
 }
 
@@ -3873,7 +3883,8 @@ impl NativeSourceGate {
     }
 
     fn sample_stick_rings(&mut self, route:Option<NativeProgramRoute<'_>>, raw:[i16;4],
-        effective:crate::vpad::VirtualPadState, menu:u8, now:ActionDeviceInstant)->(u32,u32) {
+        effective:crate::vpad::VirtualPadState, menu:u8, now:ActionDeviceInstant,
+        response:[haptics::StickCurveConfig;2])->(u32,u32) {
         let Some((generation,device,scopes,entries,commands))=route else {
             self.ring_gate=Default::default();
             return (0,0);
@@ -3884,7 +3895,7 @@ impl NativeSourceGate {
         let gap=self.last_sample.is_some_and(|at| now.checked_duration_since(at)
             .is_none_or(|age| age > ActionDeviceDuration::from_millis(250)));
         let boundary=self.route_identity_changed((generation,device),scopes) || gap;
-        self.ring_gate.sample(raw,[[effective.lx,effective.ly],[effective.rx,effective.ry]],mapped,menu,boundary)
+        self.ring_gate.sample_with_response(raw,[[effective.lx,effective.ly],[effective.rx,effective.ry]],mapped,menu,boundary,response)
     }
 
     fn project_programs(&mut self, route:Option<NativeProgramRoute<'_>>, physical:u32, reserved:u32,
@@ -9708,8 +9719,12 @@ mod platform {
                         // Use the same calibrated physical side before swapped, disabled,
                         // touch or gyro output axes. A menu consumes that physical side
                         // and its retired ring gesture cannot replay on menu release.
+                        let ring_response = [
+                            super::configured_stick_response(c.left_deadzone, ergo.left_stick, game_deadzone),
+                            super::configured_stick_response(c.right_deadzone, ergo.right_stick, game_deadzone),
+                        ];
                         let (rings,ring_blocked)=o.native_source_gate.sample_stick_rings(
-                            program_route,sticks,untuned_physical_base,menu.sticks,source_now);
+                            program_route,sticks,untuned_physical_base,menu.sticks,source_now,ring_response);
                         if ring_blocked!=0 {
                             crate::input_config::revoke_native_source_receipts_mask(&device_id,ring_blocked);
                         }
@@ -13924,7 +13939,8 @@ fn w52_stick_ring_live_route_menu_gap_collision_and_receipt_gate(){
     let sample=|gate:&mut NativeSourceGate, route, raw:[i16;4], menu, ms|{
         let [lx,ly,rx,ry]=raw;
         let original=crate::vpad::VirtualPadState{lx,ly,rx,ry,..Default::default()};
-        let (levels,blocked)=gate.sample_stick_rings(route,raw,original,menu,at(ms));
+        let (levels,blocked)=gate.sample_stick_rings(
+            route,raw,original,menu,at(ms),[haptics::StickCurveConfig::default();2]);
         let projected=gate.project_programs(route,levels,blocked,at(ms));
         let mut actual=original;
         projected.apply(&mut actual);
