@@ -1472,17 +1472,24 @@ fn radio_ssh_help_id(row: Id) -> Id {
     row.with("ssh-guard-explanation")
 }
 
+// The write guard is not a readback: if the provider did not report a
+// position, the read-only description must communicate both facts.
+fn radio_ssh_help_text(label: &str, on: Option<bool>) -> String {
+    let guard = t!("Wi-Fi changes blocked while SSH is active");
+    if on.is_some() { format!("{label}: {guard}") }
+    else { format!("{label}: {} · {guard}", t!("Unknown")) }
+}
+
 // Paint above the row where possible, otherwise below/within the active
 // body. This is late, paint-only ink, not a scroll node or pointer target.
-fn paint_radio_ssh_help(p: &egui::Painter, anchor: Rect, clip: Rect, span: egui::Rangef, s: f32, label: &str) {
+fn paint_radio_ssh_help(p: &egui::Painter, anchor: Rect, clip: Rect, span: egui::Rangef, s: f32, description: &str) {
     let bounds = clip.intersect(Rect::from_x_y_ranges(span, clip.y_range()));
     let padding = 8.0 * s;
     if bounds.width() <= 2.0 * padding || bounds.height() <= 2.0 * padding { return; }
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = bounds.width() - 2.0 * padding;
     job.wrap.break_anywhere = true;
-    job.append(&format!("{label}: {}", t!("Wi-Fi changes blocked while SSH is active")),
-        0.0, egui::text::TextFormat {
+    job.append(description, 0.0, egui::text::TextFormat {
             font_id: w::font(13.0 * s), color: panel_paint::QamPalette::WHITE,
             ..Default::default()
         });
@@ -1624,8 +1631,6 @@ impl QuickRowsLayout {
         // actionable expanded Bluetooth routes justify denser spacing.
         // This does not change any readback, permission or note visibility.
         let expanded_bluetooth = bluetooth_navigation_visible(model, availability);
-        let section_gap = if expanded_bluetooth { panel_paint::QUICK_EXPANDED_SECTION_GAP_CSS }
-            else { panel_paint::SECTION_GAP_CSS };
         let enabled = [
             model.brightness_pct.is_some(),
             model.volume_pct.is_some() || availability.audio_navigation_available,
@@ -1684,7 +1689,14 @@ impl QuickRowsLayout {
                     place_quick_reason(&mut notes, &mut y, span, s, note);
                 }
             }
-            let next_section = y + section_gap * s;
+            // Keep the one compact seam required for the two native Bluetooth
+            // actions and the ordinary-size footer. Do not compact all three
+            // inter-group gaps: the later headings drift by another 12 CSS
+            // each time. Surface layout, scrolling and focus share these rects.
+            let gap = if expanded_bluetooth && section == 0 {
+                panel_paint::QUICK_EXPANDED_SECTION_GAP_CSS
+            } else { panel_paint::SECTION_GAP_CSS };
+            let next_section = y + gap * s;
             if !group.is_empty() {
                 // A short reason may fit in the group gap. At high zoom or
                 // with a narrow pane always reserve its full measured height,
@@ -2496,7 +2508,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let help = help_live.then(|| focus.item(ui, help_id, rect, clip, place));
         if let Some(response) = help.as_ref().and_then(|h| h.response.as_ref()) {
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true,
-                format!("{label}: {}", t!("Wi-Fi changes blocked while SSH is active"))));
+                radio_ssh_help_text(label, on)));
         }
         let help_focused = help.as_ref().is_some_and(|h| h.focused);
         let focused = hit.as_ref().is_some_and(|h| h.focused);
@@ -2537,18 +2549,14 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 &painter, rect, span, icon, title, true, s,
             );
         }
-        if help_live {
-            let p = ui.painter().with_clip_rect(border_clip);
-            // A compact entry cue in the existing right margin; the readback
-            // pill still paints exactly the provider's On/Off/Unknown value.
-            if rect.right() - face.right() >= 14.0 * s {
-                p.text(egui::pos2((rect.right() + face.right()) * 0.5, rect.center().y),
-                    egui::Align2::CENTER_CENTER, "?", w::font_medium(13.0 * s),
-                    panel_paint::QamPalette::WHITE);
-            }
-            if help_focused {
-                p.rect_stroke(rect.shrink(s), 2, egui::Stroke::new(s, panel_paint::QamPalette::WHITE),
-                    egui::StrokeKind::Inside);
+        if help_live && help_focused {
+            // The gutter beyond the switch belongs to the scrollbar, not the
+            // read-only explanation. Keep its focus cue inside the content
+            // span; full wording is painted above/below the focused row.
+            let ink = rect.intersect(Rect::from_x_y_ranges(span, rect.y_range())).shrink(s);
+            if ink.is_positive() {
+                ui.painter().with_clip_rect(border_clip).rect_stroke(
+                    ink, 2, egui::Stroke::new(s, panel_paint::QamPalette::WHITE), egui::StrokeKind::Inside);
             }
         }
         let pointer_batch = pointer_pressed || pointer_down || pointer_released;
@@ -2738,7 +2746,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 && focus.current == Some(radio_ssh_help_id(row.id))
                 && clip.contains_rect(row.rect)
             {
-                paint_radio_ssh_help(ui.painter(), row.rect, clip, span, s, label);
+                let on = [model.airplane_mode, model.wifi_enabled][slot];
+                paint_radio_ssh_help(ui.painter(), row.rect, clip, span, s, &radio_ssh_help_text(label, on));
                 break;
             }
         }
@@ -3949,6 +3958,20 @@ mod tests {
     }
 
     #[test]
+    fn m46a_readonly_radio_help_distinguishes_missing_readback() {
+        for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(language, || {
+                let label = t!("Wi-Fi");
+                let guard = t!("Wi-Fi changes blocked while SSH is active");
+                for on in [Some(true), Some(false)] {
+                    assert_eq!(radio_ssh_help_text(label, on), format!("{label}: {guard}"));
+                }
+                assert_eq!(radio_ssh_help_text(label, None), format!("{label}: {} · {guard}", t!("Unknown")));
+            });
+        }
+    }
+
+    #[test]
     fn m43p_qam_ssh_guard_preserves_stock_layout_and_paints_only_on_readonly_focus() {
         for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
             crate::builtin::with_language(language, || {
@@ -4008,6 +4031,9 @@ mod tests {
                             egui::Shape::Text(text) if text.galley.text().contains(reason) => Some((shape, text)),
                             _ => None,
                         }).collect();
+                        assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(t) if t.galley.text() == "?")),
+                            "no detached guard glyph in the scrollbar gutter");
                         assert_eq!(descriptions.len(), usize::from(expected));
                         if let Some((shape, text)) = descriptions.first() {
                             assert_eq!(text.galley.text(), format!("{}: {reason}", t!("Wi-Fi")));
@@ -4165,6 +4191,11 @@ mod tests {
                         - panel_paint::SECTION_GAP_CSS * scale).abs() < 0.01);
                     assert!((on.headers[1].top() - on.rows[0].unwrap().rect.bottom()
                         - panel_paint::QUICK_EXPANDED_SECTION_GAP_CSS * scale).abs() < 0.01);
+                    for (section, last) in [(2, 2), (3, 6)] {
+                        let gap = on.headers[section].top() - on.rows[last].unwrap().rect.bottom();
+                        assert!((gap - panel_paint::SECTION_GAP_CSS * scale).abs() < 0.01,
+                            "later headers keep the stock section spacing under expansion");
+                    }
                     for idx in [8, 9] {
                         let r = on.rows[idx].unwrap();
                         assert!(r.enabled);

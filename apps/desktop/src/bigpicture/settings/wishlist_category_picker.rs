@@ -118,6 +118,7 @@ struct Surface {
     inspect_frame: Option<u64>,
     // Only an exact ID and viewport offset, never a name or galley.
     detail: Option<CategoryDetail>,
+    detail_back_press: Option<Rect>,
     #[cfg(test)]
     visible_rows: Vec<(Choice,Rect)>,
 }
@@ -131,6 +132,7 @@ struct CategoryDetail {
 impl Surface {
     fn retire_contact(&mut self, frame: u64) {
         self.blocked_contact = Some(frame);
+        self.detail_back_press = None;
         self.drag = None;
         self.focus.take_press();
         self.focus.retire_drawer_pointer_for_repaint();
@@ -329,6 +331,7 @@ fn suspend_list(surface: &mut Surface, ui: &Ui) {
     // or recovery paint offers neither stale private data nor a write witness.
     surface.readback.suspend();
     surface.detail=None;
+    surface.detail_back_press=None;
     surface.focus.take_press();
     surface.focus.retire_drawer_pointer_for_repaint();
     surface.drag=None;
@@ -514,13 +517,35 @@ fn draw_category_detail(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, fo
         Color32::WHITE,(title.width()-2.0*pad).max(1.0),1);
     p.with_clip_rect(title).galley(pos2(title.left()+pad,title.center().y-heading.size().y*0.5),
         heading,Color32::WHITE);
-    let (back,wheel,drag)=ui.input(|i| {
+    let title_hit=title.intersect(ui.clip_rect()).intersect(p.clip_rect());
+    let (pressed,down,released,clicked,press,up,cancelled,wheel,drag)=ui.input(|i| {
         let pointer=&i.pointer;
         let origin=pointer.press_origin();
-        (pointer.primary_clicked()&&pointer.interact_pos().is_some_and(|pt|title.contains(pt)),
+        (pointer.primary_pressed(),pointer.primary_down(),pointer.primary_released(),pointer.primary_clicked(),
+         wishlist_primary_edge(&i.raw.events,true),wishlist_primary_edge(&i.raw.events,false),
+         i.raw.events.iter().any(|e|matches!(e,egui::Event::Touch{phase:egui::TouchPhase::Cancel,..})),
          if pointer.hover_pos().is_some_and(|pt|inner.contains(pt)){i.smooth_scroll_delta.y}else{0.0},
          if pointer.primary_down()&&origin.is_some_and(|pt|inner.contains(pt)){pointer.delta().y}else{0.0})
     });
+    // A click routed by egui is not proof that this Back target owned the
+    // down edge. Use physical edges on the same still-visible title.
+    let mixed=surface.mixed_frame==Some(frame)||input.raw_move||input.confirm;
+    let back=if !accept_input||cancelled||mixed||!title_hit.is_positive()||wheel.abs()>0.01 {
+        surface.detail_back_press=None;
+        false
+    } else {
+        if surface.detail_back_press!=Some(title_hit) {surface.detail_back_press=None;}
+        if pressed {
+            surface.detail_back_press=press.filter(|&(index,pt)|
+                wishlist_row_owns_up(title,title_hit,pt)
+                    && (!released||up.is_some_and(|(i,_)|index<i)))
+                .map(|_|title_hit);
+        }
+        let back=clicked&&released&&!down&&surface.detail_back_press==Some(title_hit)
+            && up.is_some_and(|(_,pt)|wishlist_row_owns_up(title,title_hit,pt));
+        if released||!down {surface.detail_back_press=None;}
+        back
+    };
     if accept_input && (surface.inspect_frame==Some(frame)||back) {
         suspend_list(surface,ui);
         surface.retire_contact(frame);
@@ -555,15 +580,19 @@ fn draw_category_detail(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, fo
 // Egui may keep a click owned by the down widget after a small movement
 // across a row seam. The final position must come from the unique physical
 // up edge, not later PointerMoved or PointerGone events in the same frame.
-fn wishlist_terminal_up(events: &[egui::Event]) -> Option<egui::Pos2> {
-    let mut ups = events.iter().filter_map(|event| match event {
+fn wishlist_primary_edge(events: &[egui::Event], down:bool) -> Option<(usize,egui::Pos2)> {
+    let mut edges = events.iter().enumerate().filter_map(|(index,event)| match event {
         egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Primary, pressed: false, ..
-        } => Some(*pos),
+            pos, button: egui::PointerButton::Primary, pressed, ..
+        } if *pressed==down => Some((index,*pos)),
         _ => None,
     });
-    let up = ups.next()?;
-    (ups.next().is_none() && up.x.is_finite() && up.y.is_finite()).then_some(up)
+    let (index,pos) = edges.next()?;
+    (edges.next().is_none() && pos.x.is_finite() && pos.y.is_finite()).then_some((index,pos))
+}
+
+fn wishlist_terminal_up(events: &[egui::Event]) -> Option<egui::Pos2> {
+    wishlist_primary_edge(events,false).map(|(_,pos)|pos)
 }
 
 fn wishlist_row_owns_up(row: Rect, visible: Rect, up: egui::Pos2) -> bool {
@@ -1722,6 +1751,51 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn m46a_wishlist_detail_back_requires_current_owned_edges() {
+        let title_tap=|pos,pressed|egui::Event::PointerButton{
+            pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE,
+        };
+        for (name,start_y,end_y,later_y,shift,expected_closed) in [
+            ("content-down cannot become Back",43.0,41.0,None,0.0,false),
+            ("title-down then content-up with later title hover",41.0,43.0,Some(41.0),0.0,false),
+            ("resize retires the old title",30.0,31.0,None,1.0,false),
+            ("independent title tap still returns",30.0,31.0,None,0.0,true),
+        ] {
+            let ctx=egui::Context::default();
+            let font=FontId::proportional(24.0);
+            let label="Synthetic group / A very long subcategory / leaf".repeat(10);
+            let mut surface=Surface::default();
+            surface.detail=Some(CategoryDetail{id:7,version:3,scroll:0.0});
+            let mut time=0.0;
+            let mut paint=|surface:&mut Surface,events,shift| {
+                time+=1.0/120.0;
+                // Card top=12, bottom=132; its 30pt title ends at y=42.
+                let screen=Rect::from_min_size(pos2(shift,0.0),vec2(240.0,144.0));
+                let mut out=ctx.run_ui(egui::RawInput{
+                    focused:true,screen_rect:Some(screen),time:Some(time),events,
+                    ..Default::default()
+                },|ui| {
+                    draw_category_detail(surface,ui,screen,1.0,font.clone(),&label,
+                        &SettingsDropdownFrame::default(),ctx.cumulative_frame_nr(),true);
+                });
+                crate::test_textures::finish_frame(&ctx,&mut out);
+                assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)
+                    if t.galley.job.text.ends_with("Back"))));
+            };
+            paint(&mut surface,vec![],0.0);
+            let from=pos2(120.0,start_y);
+            let to=pos2(120.0,end_y);
+            paint(&mut surface,vec![egui::Event::PointerMoved(from),title_tap(from,true)],0.0);
+            let mut events=vec![title_tap(to,false)];
+            if let Some(y)=later_y {events.push(egui::Event::PointerMoved(pos2(120.0,y)));}
+            paint(&mut surface,events,shift);
+            assert_eq!(surface.detail.is_none(),expected_closed,"{name}");
+            if let Some(detail)=surface.detail.as_ref() {assert_eq!((detail.id,detail.version),(7,3));}
+        }
+    }
+
 
     #[test]
     fn m34p_wishlist_one_visible_truncated_row_opens_exact_readonly_details() {

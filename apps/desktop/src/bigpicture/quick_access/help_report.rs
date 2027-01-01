@@ -62,6 +62,7 @@ pub(super) struct Flow {
     presentation: Presentation,
     editor: Option<Editor>,
     retired_editor: Option<RetiredEditor>,
+    native_ime_retired: bool,
     pub tour: Option<u8>,
 }
 
@@ -117,8 +118,12 @@ impl Flow {
     }
     pub(super) fn edit(&mut self, frame: u64) {
         if self.stage == Stage::Editing && self.editor.is_none() && let Some(scope) = self.scope {
-            self.editor = Some(Editor::new(scope, self.draft.clone(), frame));
+            self.install_editor(Editor::new(scope, self.draft.clone(), frame));
         }
+    }
+    fn install_editor(&mut self, mut editor: Editor) {
+        editor.native_ime_retired = self.native_ime_retired;
+        self.editor = Some(editor);
     }
     fn valid_text(text: &str) -> bool {
         text.chars().count() <= LIMIT && !text.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
@@ -160,8 +165,13 @@ impl Flow {
     }
     pub(super) fn owns_input(&self) -> bool { self.editor.is_some() || self.retired_editor.is_some() }
     pub(super) fn editor_open(&self) -> bool { self.editor.is_some() }
+    fn take_editor(&mut self) -> Option<Editor> {
+        let editor = self.editor.take()?;
+        self.native_ime_retired = editor.native_ime_retired || editor.native_ime_composing;
+        Some(editor)
+    }
     pub(super) fn cancel_editor(&mut self) {
-        if self.editor.take().is_some() {
+        if self.take_editor().is_some() {
             self.retired_editor = Some(RetiredEditor::AwaitingPaint);
         }
     }
@@ -193,7 +203,7 @@ impl Flow {
         if !valid { self.cancel_editor(); }
         let result = self.editor.as_mut().and_then(|editor| editor.frame(ui, screen, s, theme, now));
         if let Some(commit) = result {
-            if let Some(e) = self.editor.take() {
+            if let Some(e) = self.take_editor() {
                 if commit { self.commit_draft(e.text); }
             }
             self.retired_editor = Some(RetiredEditor::Painted(ui.ctx().cumulative_frame_nr()));
@@ -241,17 +251,42 @@ fn take_report_text(events: &mut Vec<Event>, edit: bool, cancel: bool) -> Vec<Ev
 // text and normalize only committed native text, but keep candidate authority
 // for the entire frame, including a terminal event followed by Enter or RT.
 #[allow(deprecated)]
-fn normalize_report_ime(events: &mut Vec<Event>, composing: &mut bool) -> bool {
+fn normalize_report_ime(
+    events: &mut Vec<Event>, composing: &mut bool, retired: &mut bool,
+    rearm_frame: &mut Option<u64>, frame: u64,
+) -> bool {
     let mut owns_done = *composing;
+    // A retired composing editor's Commit can arrive after the new editor
+    // has armed for ordinary typing. Empty preedit/Enabled do not prove a
+    // new composition; wait for a later frame after a nonterminal preedit.
+    if *retired && rearm_frame.is_some_and(|seen| frame > seen) {
+        *retired = false;
+        *rearm_frame = None;
+    }
+    let quarantined = *retired;
+    let saw_preedit = quarantined && events.iter().any(|event|
+        matches!(event, Event::Ime(ImeEvent::Preedit { .. })));
+    let terminal = quarantined && events.iter().any(|event| matches!(event,
+        Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled | ImeEvent::DeleteSurrounding { .. })));
+    let echo = terminal.then(|| events.iter().enumerate().map(|(i, event)| {
+        let Event::Text(value) = event else { return false; };
+        [i.checked_sub(1), i.checked_add(1)].into_iter().flatten().any(|j|
+            matches!(events.get(j), Some(Event::Ime(ImeEvent::Commit(text))) if value == text))
+    }).collect::<Vec<_>>());
+    let mut index = 0;
     events.retain_mut(|event| {
+        let repeats_commit = echo.as_ref().is_some_and(|echo| echo[index]);
+        index += 1;
+        if repeats_commit { return false; }
         match event {
             Event::Ime(ImeEvent::Preedit { text, .. }) => {
                 owns_done = true;
-                *composing = !text.is_empty();
+                *composing = !terminal && !text.is_empty();
             }
             Event::Ime(ImeEvent::Commit(text)) => {
                 owns_done = true;
                 *composing = false;
+                if quarantined { return false; }
                 *event = Event::Text(std::mem::take(text));
                 return true;
             }
@@ -267,6 +302,11 @@ fn normalize_report_ime(events: &mut Vec<Event>, composing: &mut bool) -> bool {
         }
         false
     });
+    if terminal {
+        *rearm_frame = None;
+    } else if saw_preedit {
+        *rearm_frame = (*composing).then_some(frame);
+    }
     owns_done
 }
 
@@ -302,6 +342,8 @@ struct Editor {
     events: Vec<Event>,
     event_frame: Option<u64>,
     native_ime_composing: bool,
+    native_ime_retired: bool,
+    native_ime_rearm_frame: Option<u64>,
     // Physical paste/rollback and retiring a keyboard layer own their frame,
     // including later sizing/discarded passes.
     submit_block_frame: Option<u64>,
@@ -324,7 +366,8 @@ impl Editor {
         keyboard.sync_target(egui::Id::unique(("qam-report-editor", scope.account, scope.login, scope.drawer, scope.visit)), &text);
         Self {
             text, keyboard, input: Default::default(), events: Vec::new(),
-            event_frame: None, native_ime_composing: false, submit_block_frame: None,
+            event_frame: None, native_ime_composing: false, native_ime_retired: false,
+            native_ime_rearm_frame: None, submit_block_frame: None,
             back_frame: None, back_pending: false,
             opened: frame, first_paint: None, cancel: false,
         }
@@ -342,6 +385,12 @@ impl Editor {
     fn capture(&mut self, frame: u64, events: Vec<Event>) {
         let physical_back = self.accepts_cancel(frame) && events.iter().any(osk::draft_escape_edge);
         if std::mem::take(&mut self.back_pending) || physical_back {
+            // Back owns the whole batch, including a preedit that has not
+            // reached frame() yet. Its pending terminal must not cross visits.
+            self.native_ime_retired |= self.native_ime_composing || events.iter().any(|e|
+                matches!(e, Event::Ime(ImeEvent::Preedit { text, .. }) if !text.is_empty()));
+            self.native_ime_composing = false;
+            self.native_ime_rearm_frame = None;
             self.back(frame);
             return;
         }
@@ -478,7 +527,9 @@ impl Editor {
         if !self.accepts_edit(frame) { input = Default::default(); }
         let was_composing = self.keyboard.composing();
         let mut events = self.take_events(frame);
-        if normalize_report_ime(&mut events, &mut self.native_ime_composing) {
+        if normalize_report_ime(&mut events, &mut self.native_ime_composing, &mut self.native_ime_retired,
+            &mut self.native_ime_rearm_frame, frame)
+        {
             self.submit_block_frame = Some(frame);
         }
         if !events.is_empty() {
@@ -933,7 +984,7 @@ use crate::test_textures::FrameTextures;
                             flow.scope().unwrap(), flow.draft().to_owned(), ui.ctx().cumulative_frame_nr(), false,
                         );
                         editor.keyboard.nav_sounds = false;
-                        flow.editor = Some(editor);
+                        flow.install_editor(editor);
                     }
                     for &press in presses { flow.editor_press(press, false); }
                 }
@@ -1179,6 +1230,64 @@ use crate::test_textures::FrameTextures;
         assert_eq!(flow.stage, Stage::Editing, "repeated Back stays within the retiring editor frame");
         assert_eq!(flow.draft(), "Reviewed local draft");
         assert!(!flow.copy_requested());
+    }
+
+
+    #[test]
+    fn w53_m46a_report_reopen_cannot_accept_the_retired_native_ime_commit() {
+        fn preedit(text: &str) -> Event {
+            Event::Ime(ImeEvent::Preedit { text: text.into(), active_range_chars: None })
+        }
+
+        for retirement in 0..3 {
+            let mut h = W52ReportLanguage::new();
+            h.allow_chinese(false);
+            let mut flow = Flow::default();
+            let old_scope = scope();
+            flow.observe(Some(old_scope), true);
+            assert!(flow.open());
+            flow.restore_draft("Original local draft".into());
+            h.settle(&mut flow, 1.0);
+            if retirement == 1 {
+                // Back and the first native preedit can arrive in one batch.
+                h.frame(&mut flow, 1.35, vec![preedit("old")], false, &[Press::B]);
+            } else {
+                h.frame(&mut flow, 1.35, vec![preedit("old")], false, &[]);
+                flow.observe(Some(old_scope), false);
+            }
+            assert!(!flow.editor_open());
+            assert_eq!(flow.draft(), "Original local draft");
+            let new_scope = if retirement == 2 { Scope { login: 3, ..old_scope } } else { old_scope };
+            flow.observe(Some(new_scope), true);
+            if flow.stage == Stage::Home { assert!(flow.open()); }
+            if retirement == 2 {
+                assert_eq!(flow.draft(), "");
+                flow.restore_draft("New login draft".into());
+            }
+            let original = flow.draft().to_owned();
+            h.settle(&mut flow, 2.0);
+
+            let stale = "\u{65e7}";
+            h.frame(&mut flow, 2.35, vec![preedit("stale"), preedit(""),
+                Event::Ime(ImeEvent::Commit(stale.into())), Event::Text(stale.into()),
+                key(Key::Enter, false)], false, &[Press::Rt]);
+            assert_eq!(flow.editor.as_ref().expect("old terminal owns Done").text, original);
+            assert_eq!(flow.draft(), original);
+            assert!(!flow.copy_requested());
+
+            h.frame(&mut flow, 2.45, vec![release(Key::Enter), preedit("new")], false, &[]);
+            let fresh = "\u{65b0}";
+            h.frame(&mut flow, 2.55, vec![preedit(""),
+                Event::Ime(ImeEvent::Commit(fresh.into())), key(Key::Enter, false)], false, &[Press::Rt]);
+            let edited = format!("{original}{fresh}");
+            assert_eq!(flow.editor.as_ref().expect("fresh terminal is not Done").text, edited);
+            assert_eq!(flow.draft(), original);
+            h.frame(&mut flow, 2.65, vec![release(Key::Enter)], false, &[]);
+            h.frame(&mut flow, 2.75, vec![key(Key::Enter, false)], false, &[]);
+            assert!(!flow.editor_open());
+            assert_eq!(flow.draft(), edited);
+            assert!(!flow.copy_requested());
+        }
     }
 
     #[test]

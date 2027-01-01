@@ -1788,4 +1788,113 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn m46a_picker_repairs_unavailable_current_and_retargets_near_named_rows_only_after_reflow() {
+        use OskInputLanguage::*;
+        use crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale;
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 360.));
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(KEYBOARD, 0.);
+        let scope = Scope {
+            visit: osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx),
+            owner: 42,
+            epoch: 1,
+        };
+        let mut actual = OskPreferences {
+            enabled_languages: vec![EnUsColemak, EnUsDvorak],
+            current_layout: Some(RuRu),
+            ..Default::default()
+        }.sanitized();
+        assert_eq!(actual.current_layout, Some(EnUsColemak));
+        let before = actual.clone();
+        let target = Item::Check(EnUsColemak);
+        let neighbor = Item::Check(EnUsDvorak);
+        let mut draft = LayoutDraft::new(scope, actual.clone(), ctx.cumulative_frame_nr());
+        let first_root = opener().with(("keyboard-checklist", draft.opened));
+        assert_ne!(target.id(first_root), neighbor.id(first_root));
+        assert_ne!(EnUsDvorak.bcp47(), EnUsColemak.bcp47());
+        draft.root_scroll = (22., 46.);
+        let mut time = 0.;
+        let mut pass = |draft: &mut LayoutDraft, pct, presses: &[(Press, bool)], events| {
+            time += 1. / 120.;
+            publish_native_text_scale(&ctx, pct);
+            let mut closed = false;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), time: Some(time), events,
+                ..Default::default()
+            }, |ui| {
+                let input = capture(draft, &ctx, presses);
+                closed = draw_draft(draft, ui, screen, 1.5, &input);
+            });
+            textures.finish(&mut out);
+            closed
+        };
+        let center = |draft: &LayoutDraft, target| {
+            draft.visible_rows.iter().find(|(item, rect)| *item == target && screen.contains_rect(*rect))
+                .expect("the target is a fully painted row at the end of the checklist").1.center()
+        };
+        let touch = |pos, pressed| vec![
+            egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                pos, force: None,
+            },
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            },
+        ];
+
+        assert!(!pass(&mut draft, 100, &[(Press::A, false)], vec![]));
+        assert_eq!(draft.focus.current, Some(target.id(first_root)));
+        assert!(draft.offset > 0.);
+        assert_eq!(draft.values.next, before);
+        assert!(!pass(&mut draft, 100, &[], vec![]));
+        let old_pos = center(&draft, target);
+        assert!(!pass(&mut draft, 100, &[], touch(old_pos, true)));
+        assert!(!pass(&mut draft, 150, &[(Press::A, false)], touch(old_pos, false)));
+        assert!(!pass(&mut draft, 150, &[], vec![]));
+        assert_eq!(draft.values.next, before);
+
+        // A newly measured target handles native A, with the neighbor as
+        // the only remaining family member. A second tap may not clear it.
+        assert_eq!(draft.focus.current, Some(target.id(first_root)));
+        assert!(!pass(&mut draft, 150, &[(Press::A, false)], vec![]));
+        assert_eq!(draft.values.next.enabled_languages, [EnUsDvorak]);
+        assert_eq!(draft.values.next.current_layout, Some(EnUsDvorak));
+        assert!(!pass(&mut draft, 150, &[], vec![]));
+        assert!(!pass(&mut draft, 150, &[(Press::Move(Dir::Up), false)], vec![]));
+        assert!(!pass(&mut draft, 150, &[], vec![]));
+        assert_eq!(draft.focus.current, Some(neighbor.id(first_root)));
+        let guard_pos = center(&draft, neighbor);
+        assert!(!pass(&mut draft, 150, &[], touch(guard_pos, true)));
+        assert!(!pass(&mut draft, 150, &[], touch(guard_pos, false)));
+        assert_eq!(draft.values.next.enabled_languages, [EnUsDvorak]);
+        assert!(!pass(&mut draft, 150, &[(Press::Move(Dir::Down), false)], vec![]));
+        assert!(!pass(&mut draft, 150, &[], vec![]));
+        assert_eq!(draft.focus.current, Some(target.id(first_root)));
+        let target_pos = center(&draft, target);
+        assert!(!pass(&mut draft, 150, &[], touch(target_pos, true)));
+        assert!(!pass(&mut draft, 150, &[], touch(target_pos, false)));
+        assert_eq!(draft.values.next, before, "fresh touch toggles the same row A targeted; order and current undo exactly");
+        assert!(!pass(&mut draft, 150, &[], vec![]));
+        assert!(pass(&mut draft, 150, &[(Press::B, false)], vec![]));
+        assert_eq!(draft.finish_back(ctx.cumulative_frame_nr(), &mut actual, |_, _| {
+            panic!("an exact undo followed by Done must not call the writer")
+        }), SaveDisposition::Close);
+        return_to_root(&mut bp, draft.root_scroll);
+        assert_eq!(bp.focus.current, Some(opener()));
+        assert_eq!(bp.settings.last_focus, Some(opener()));
+        assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (22., 46.));
+
+        let mut reopened = LayoutDraft::new(scope, actual.clone(), ctx.cumulative_frame_nr());
+        assert!(!pass(&mut reopened, 150, &[(Press::A, true)], touch(target_pos, false)));
+        assert_eq!(reopened.values.next, before);
+        assert_eq!(reopened.focus.current, Some(target.id(opener().with(("keyboard-checklist", reopened.opened)))));
+    }
 }

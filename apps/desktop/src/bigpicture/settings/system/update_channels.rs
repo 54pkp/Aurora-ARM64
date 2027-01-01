@@ -3129,6 +3129,157 @@ mod tests {
     }
 
     #[test]
+    fn m46a_os_channel_reorder_disconnect_and_recovery_never_retargets_open_review() {
+        use managed::{Contact, ReadPort, Readback, Ticket};
+
+        struct Port {
+            online: bool,
+            read: Option<Ticket>,
+            reply: Option<Readback>,
+        }
+        impl ReadPort for Port {
+            fn contact(&self, target: Target) -> Contact {
+                match target {
+                    Target::Os if self.online => Contact::Bound(managed::fake_peer(target, 1)),
+                    Target::Os => Contact::Unavailable(Lookup::ProviderGone),
+                    Target::Client => Contact::Unavailable(Lookup::ManualArchive),
+                }
+            }
+            fn begin_read(&mut self, ticket: Ticket) -> Result<(), Lookup> {
+                assert_eq!(ticket.target, Target::Os);
+                assert!(self.read.replace(ticket).is_none(), "one outstanding read");
+                Ok(())
+            }
+            fn take_readback(&mut self, target: Target) -> Option<Readback> {
+                if target == Target::Os { self.reply.take() } else { None }
+            }
+        }
+
+        let shared = Shared::default();
+        let installed = InstalledOs { version: "installed-fixture".into(), image: None, cached_hint: None };
+        let project = |now, writer: Option<UpdateWriter>, installed_os| {
+            let model = lock(&shared);
+            let rows = RowProjection {
+                installed_os, steam_channel: None,
+                os: model.status(Target::Os).cloned(), client: None,
+                os_epoch: model.catalog_epoch(Target::Os), client_epoch: 0,
+                os_lookup: model.lookup(Target::Os), client_lookup: Lookup::ManualArchive,
+                retry_os: false, retry_client: false,
+                cache: "unverified-fixture".into(), cache_control: CacheControl::Unavailable,
+                preview: model.preview.clone(), resolution: model.resolution.clone(),
+            };
+            match writer {
+                Some(writer) => project_rows_with_writer(&shared, now, rows, Some(writer)),
+                None => project_rows(&shared, now, rows),
+            }
+        };
+        let frame = |port: &mut Port, now| {
+            let mut model = lock(&shared);
+            model.managed.drive_fixture(port, now);
+            model.sync_catalogs();
+            model.poll(now);
+        };
+        let reply = |ticket: Ticket, now, revision, reordered, candidate: Option<&str>| {
+            let mut receipt = status(Target::Os, now);
+            receipt.peer = ticket.peer.clone();
+            receipt.revision = revision;
+            receipt.expires = ticket.issued + CACHE_MAX_AGE;
+            receipt.allowed.value = if reordered {
+                vec![Channel::Stable, Channel::Beta, Channel::Preview]
+            } else {
+                vec![Channel::Beta, Channel::Preview, Channel::Stable]
+            };
+            receipt.candidate.value = candidate.map(str::to_owned);
+            Readback::Snapshot { ticket, status: receipt }
+        };
+        let menu = |rows: &UpdateRows| {
+            let Row::Choice { value, step, .. } = &rows.beta[0] else { panic!("OS channel row") };
+            let options = step.menu.as_ref().expect("fixture writer with fresh catalog");
+            (value.clone(), options.entries.clone(), options.selected)
+        };
+        let no_submit = |_: &Preview| -> Resolution { panic!("unconfirmed operation submitted") };
+        let mut port = Port { online: true, read: None, reply: None };
+        let start = Instant::now();
+        frame(&mut port, start);
+        let first_read = port.read.take().expect("initial read");
+        port.reply = Some(reply(first_read, start, 1, false, Some("0.8.1-rc1")));
+        frame(&mut port, start);
+        let first = project(start, Some(no_submit), Some(installed.clone()));
+        let (value, old_entries, selected) = menu(&first);
+        assert_eq!((value.as_str(), selected), (channel_label(Channel::Beta), Some(0)));
+        assert!(old_entries[1].0.ends_with(":Preview"));
+        assert_eq!(first.installed_os_version.as_deref(), Some("installed-fixture"));
+        assert!(matches!(&first.updates[1], Row::Info { label, value }
+            if label == os_available_update_label() && value == "0.8.1-rc1"));
+
+        let old_reviewed = lock(&shared).status(Target::Os).unwrap().clone();
+        lock(&shared).preview(Target::Os, &old_reviewed, Operation::Switch(Channel::Preview), start);
+        let old_review = lock(&shared).preview.as_ref().unwrap().request;
+        let refresh = start + Duration::from_secs(20);
+        frame(&mut port, refresh);
+        let pending = project(refresh, Some(no_submit), Some(installed.clone()));
+        assert!(matches!(&pending.beta[0], Row::Choice { step, .. } if step.menu.is_none()));
+        assert!(!pending.beta.iter().any(|row| matches!(row, Row::Button { key, .. } if key == "sys-update-preview-confirm")));
+        let reordered_read = port.read.take().expect("refresh read");
+        port.reply = Some(reply(reordered_read.clone(), refresh, 2, true, None));
+        frame(&mut port, refresh);
+        let replaced = project(refresh, Some(no_submit), None);
+        let (value, new_entries, selected) = menu(&replaced);
+        assert_eq!((value.as_str(), selected), (channel_label(Channel::Beta), Some(1)));
+        assert!(new_entries[2].0.ends_with(":Preview"));
+        assert!(new_entries.iter().all(|(key, _)| !old_entries.iter().any(|(old, _)| old == key)));
+        assert!(replaced.installed_os_version.is_none());
+        assert!(matches!(&replaced.updates[1], Row::Info { value, .. } if value == no_verified_candidate()));
+        {
+            let mut model = lock(&shared);
+            model.confirm(old_review, refresh, no_submit);
+            model.preview(Target::Os, &old_reviewed, Operation::Switch(Channel::Preview), refresh);
+            assert!(model.preview.is_none(), "old menu/review cannot retarget its index");
+        }
+
+        let offline = refresh + Duration::from_secs(1);
+        port.online = false;
+        frame(&mut port, offline);
+        let missing = project(offline, Some(no_submit), Some(installed.clone()));
+        assert!(matches!(&missing.beta[0], Row::Choice { value, step, .. }
+            if value == channel_label(Channel::Unknown) && step.menu.is_none()));
+        assert_eq!(missing.installed_os_version.as_deref(), Some("installed-fixture"));
+        assert!(matches!(&missing.updates[1], Row::Info { value, .. }
+            if value == os_lookup_note(Lookup::ProviderGone)));
+
+        let recover = offline + Duration::from_secs(1);
+        port.online = true;
+        frame(&mut port, recover);
+        let recover_read = port.read.take().expect("fresh post-offline read");
+        port.reply = Some(Readback::Denied { ticket: reordered_read });
+        frame(&mut port, recover);
+        assert!(matches!(&project(recover, Some(no_submit), None).beta[0],
+            Row::Choice { step, .. } if step.menu.is_none()));
+        assert_eq!(lock(&shared).lookup(Target::Os), Lookup::Checking);
+
+        port.reply = Some(reply(recover_read, recover, 3, true, Some("0.8.2")));
+        frame(&mut port, recover);
+        let recovered = project(recover, Some(no_submit), None);
+        let (_, newest_entries, selected) = menu(&recovered);
+        assert_eq!(selected, Some(1));
+        assert!(newest_entries.iter().all(|(key, _)| !new_entries.iter().any(|(old, _)| old == key)));
+        assert!(matches!(&recovered.updates[1], Row::Info { value, .. } if value == "0.8.2"));
+        let native = project(recover, None, None);
+        assert!(matches!(&native.beta[0], Row::Choice { value, step, .. }
+            if value == channel_label(Channel::Beta) && step.menu.is_none()));
+
+        let current = lock(&shared).status(Target::Os).unwrap().clone();
+        let mut model = lock(&shared);
+        model.preview(Target::Os, &current, Operation::Switch(Channel::Preview), recover);
+        let request = model.preview.as_ref().unwrap().request;
+        assert!(request > old_review);
+        assert!(model.cancel(request), "exit without confirmation");
+        model.confirm(request, recover, no_submit);
+        assert!(model.preview.is_none() && model.resolution.is_none());
+        assert_eq!(model.status(Target::Os).unwrap().current(recover), Some(Channel::Beta));
+    }
+
+    #[test]
     fn w48_update_notice_is_target_channel_scoped_and_retires_on_leave() {
         let now = Instant::now();
         let status = status(Target::Os, now);

@@ -2198,11 +2198,16 @@ impl View {
 
     fn button_test_root(&self) -> bool { self.host == Some(TestOrigin::ExistingRoot) }
 
+    fn pins_selected_generation(&self) -> bool {
+        self.button_test_root() || self.detail_visit.is_some()
+            || self.host.is_some_and(TestOrigin::pins_instance)
+    }
+
     fn selected_generation_current(&self, current: Option<u32>) -> bool {
         // Even None -> Some may describe a different physical visit on the
         // same recycled ID; only a fresh explicit selection admits that visit.
-        if self.button_test_root() { self.generation == current }
-        else { wizard_generation_current(self.host, self.generation, current) }
+        !self.pins_selected_generation() && self.generation.is_none()
+            || self.generation == current
     }
 
     fn button_input_remaining(&self, now: Instant) -> Option<Duration> {
@@ -2227,6 +2232,13 @@ impl View {
         generation: impl Fn(&str) -> Option<u32>,
     ) -> Option<(&'a DetectedController, bool)> {
         if self.disconnected { return None; }
+        // A detail test cannot upgrade the generation it admitted. Use one
+        // observation for both this equality check and the detail source check.
+        let detail_generation = self.detail_visit.as_ref().map(|_| generation(&initial.id));
+        if detail_generation.is_some_and(|current| !self.selected_generation_current(current)) {
+            return None;
+        }
+        let generation = |id: &str| detail_generation.unwrap_or_else(|| generation(id));
         if let Some(expected) = self.fallback {
             let mut exact = pads.iter().filter(|pad| initial.matches(pad) && self.transport == Some(pad.connection)
                 && initial.has_gyro == pad.has_gyro && wizard_generation_current(self.host,self.generation,generation(&pad.id))
@@ -2362,9 +2374,9 @@ impl View {
                     self.motion_reason = MotionReason::VirtualXbox360 { target_profile: "xb360".into() };
                 }
                 self.bound = Some(Arc::new(next));
-                // Both wizards retain the admitted generation. A second lookup
-                // can already describe a replacement with the same device ID.
-                if !button_test && !self.host.is_some_and(TestOrigin::pins_instance) {
+                // Explicitly selected readers retain the admitted generation.
+                // A second lookup can already describe a replacement.
+                if !self.pins_selected_generation() {
                     self.generation = generation(&pad.id);
                 }
             }
@@ -3720,8 +3732,7 @@ fn input_test_at_with_clock(
         // even when no controller observation has woken the reader yet.
         let observed_at = observation_clock();
         let bound = reader.bound.as_deref().unwrap_or(&test.pad);
-        let generation_lost = (reader.button_test_root() || reader.host.is_some_and(TestOrigin::pins_instance)
-            || reader.generation.is_some())
+        let generation_lost = (reader.pins_selected_generation() || reader.generation.is_some())
             && !reader.selected_generation_current(reader_generation(&bound.id));
         if !reader.disconnected && (generation_lost || reader.detail_visit.as_ref().is_some_and(|visit| {
             !visit.matches_generation(&test.pad.id, client::ActionSetSummary::input_action_device_generation)
@@ -5632,6 +5643,80 @@ mod selection_tests {
         assert_eq!(view.motion_capture.failure_at(now),Some(MotionFailure::Lost));
         assert!(view.motion_capture.take(now).is_none());
         assert!(!wizard_gyro_selection_current(&presented,&view));
+    }
+
+
+    #[test]
+    fn m46a_details_test_twins_preserve_input_and_retire_recycled_return_focus() {
+        use super::super::{
+            ActiveSkin, apply_live_skin_with_path, controller::detail_test_fixture,
+            controller_calibration_row_id,
+        };
+        for recycled in [false, true] {
+            let now = Instant::now();
+            let ctx = Context::default();
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(CONTROLLER, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+
+            let mut selected = detected("m46a-detail-a", "Same controller", "SDL3", 0);
+            selected.slot = Some(0);
+            let mut twin = selected.clone();
+            twin.id = "m46a-detail-b".into();
+            twin.slot = Some(1);
+            let initial = DetectionSnapshot {
+                controllers: vec![selected.clone(), twin.clone()], ..Default::default()
+            };
+            let (request, visit) = detail_test_fixture(&mut bp, &ctx, &initial, &selected, None);
+            let input_row = request.row_id;
+            let mut view = View {
+                host: Some(request.origin), detail_visit: request.detail_visit,
+                generation: request.generation, transport: Some(request.transport),
+                selected_back_only: true, details: Some(details::Tracking::default()),
+                ..View::default()
+            };
+            view.ingest_pads_with_generation(&request.pad, &initial.controllers, false, now, |_| None);
+            selected.slot = Some(1);
+            selected.live.raw_buttons = 0x1000;
+            twin.slot = Some(0);
+            twin.live.raw_buttons = 0x2000;
+            let reordered = [twin, selected.clone()];
+            let at = now + Duration::from_millis(16);
+            view.ingest_pads_with_generation(&request.pad, &reordered, false, at, |_| None);
+            assert_eq!(view.live.as_ref().unwrap().raw_buttons, 0x1000);
+            assert_eq!(view.seen.0 & (0x1000 | 0x2000), 0x1000);
+            assert!(!view.exit);
+
+            if recycled {
+                // No intervening missing row; the new generation is the only
+                // warning that the descriptor can now address a new instance.
+                let next = at + Duration::from_millis(16);
+                view.ingest_pads_with_generation(&request.pad, &reordered, false, next, |id|
+                    (id == selected.id).then_some(29));
+                assert!(view.disconnected && view.live.is_none() && view.bound.is_none());
+                assert_eq!(view.seen.0, 0);
+                assert!(view.details.as_ref().unwrap().sample(next).is_none());
+                view.ingest_pads_with_generation(&request.pad, &reordered, false, next, |_| None);
+                assert!(view.live.is_none(), "no old visit survives an apparent return");
+            }
+            let mut test = Test {
+                pad: request.pad, shared: Arc::new(Mutex::new(view)), _subscription: None,
+                leaving: true, quiet_since: None, quiet_detail_epoch: None,
+                quiet_detail_revision: None, calibration: PadCalibration::default(),
+                gyro_calibrator: GyroCalibrator::new(false), gyro_scope: None, read_only: true,
+            };
+            let leave = at + Duration::from_millis(32);
+            assert!(!test.calibration_exit_barrier(|| leave, true, false).0);
+            let (ready, lost, _) = test.calibration_exit_barrier(|| leave + QUIET, true, false);
+            assert!(ready);
+            assert_eq!(lost, recycled);
+            visit.restore_focus(&mut bp, &ctx, lost);
+            assert_eq!(bp.focus.current, Some(if recycled {
+                controller_calibration_row_id("ctrl-w13-device-back")
+            } else { input_row }));
+            assert_eq!(visit.matches_host(&bp, &ctx), !recycled);
+        }
     }
 
     #[test]
