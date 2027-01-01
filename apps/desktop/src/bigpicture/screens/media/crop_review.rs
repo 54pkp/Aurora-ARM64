@@ -824,6 +824,113 @@ mod geometry_tests {
     }
 
     #[test]
+    fn m43b_crop_retires_all_visible_handle_drags_across_dpr_and_ui_reflow() {
+        use egui::{Event, RawInput, Shape, ViewportId};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let before = Selection::restore((160, 100), CropRect {
+            x: 40, y: 25, width: 80, height: 50,
+        }).unwrap();
+        let mut pixels = vec![Color32::from_rgb(19, 74, 153); 160 * 100];
+        pixels[159] = Color32::from_rgb(180, 45, 23);
+        let texture = ctx.load_texture("synthetic crop reflow",
+            egui::ColorImage::new([160, 100], pixels), egui::TextureOptions::NEAREST);
+        let texture_id = texture.id();
+
+        let wide = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 960.0));
+        let resized = Rect::from_min_size(pos2(19.0, 11.0), vec2(1280.0, 880.0));
+        let mut frame = |edit: &mut EditPointer, selection: &mut Selection, screen: Rect,
+                         scale: f32, dpr: f32, events: Vec<Event>| {
+            let card = Rect::from_center_size(screen.center(), vec2(745.0, 450.0) * scale);
+            let mut g = geometry(card, screen, scale, true);
+            g.edit_reset(scale);
+            let editor_bounds = Rect::from_min_max(
+                g.clip.min, pos2(g.clip.right(), g.controls.top().min(g.cancel.top())),
+            ).intersect(g.clip);
+            let canvas = fit_pixels(g.image, selection.size).unwrap();
+            let mut raw = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+            let mut actual = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let ppp = ui.ctx().pixels_per_point();
+                let visible = visible_image(ui.painter(), g.clip, &texture, canvas);
+                let surface = EditSurface::in_bounds(canvas, editor_bounds, ppp).filter(|_| visible);
+                let owned = ui.input(|i| edit.frame(selection, surface, &i.events,
+                    i.pointer.primary_down()));
+                actual = Some((surface, owned));
+            });
+            textures.with_frame(&mut out, |frame, output| {
+                let uploaded = frame.image(texture_id).expect("real crop preview texture");
+                assert_eq!(uploaded.size, [160, 100]);
+                assert_eq!(uploaded.pixels[159], Color32::from_rgb(180, 45, 23));
+                assert!(output.shapes.iter().any(|entry| matches!(&entry.shape,
+                    Shape::Rect(rect) if entry.clip_rect == g.clip && rect.rect == canvas
+                        && rect.brush.is_some() && entry.shape.texture_id() == texture_id
+                )), "drawn crop canvas must equal the edit surface");
+                let prims = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                let mut rasters = prims.iter().filter_map(|prim| match &prim.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == texture_id =>
+                        Some((prim.clip_rect, mesh)),
+                    _ => None,
+                });
+                let (clip, mesh) = rasters.next().expect("visible crop preview mesh");
+                assert!(rasters.next().is_none());
+                assert_eq!(clip, g.clip);
+                assert!(!mesh.indices.is_empty());
+                for vertex in &mesh.vertices {
+                    let u = (vertex.pos.x - canvas.left()) / canvas.width();
+                    let v = (vertex.pos.y - canvas.top()) / canvas.height();
+                    assert!((vertex.uv.x - u).abs() < 0.001 && (vertex.uv.y - v).abs() < 0.001);
+                }
+            });
+            let (surface, owned) = actual.unwrap();
+            let surface = surface.unwrap();
+            assert_eq!(surface.pixels_per_point, dpr);
+            (surface, owned)
+        };
+
+        for (screen, scale, dpr) in [
+            (wide, 1.0, 1.5), // DPR change alone, unchanged point geometry
+            (resized, 1.5, 1.0), // UI reflow/viewport resize alone
+            (resized, 1.5, 1.5), // both on the old release frame
+        ] {
+            for (handle, (x, y, right, bottom)) in Handle::ALL.into_iter().zip([
+                (48, 30, 120, 75), (40, 30, 128, 75), (48, 25, 120, 80),
+                (40, 25, 128, 80), (40, 30, 120, 75), (40, 25, 120, 80),
+                (48, 25, 120, 75), (40, 25, 128, 75),
+            ]) {
+                let mut edit = EditPointer::default();
+                let mut selection = before;
+                let (old, owned) = frame(&mut edit, &mut selection, wide, 1.0, 1.0, vec![]);
+                assert!(!owned);
+                let center = handle.visual_rect(before.frame_rect(old), 1.0).center();
+                let moved = center + vec2(old.canvas.width() * 0.05, old.canvas.height() * 0.05);
+                assert_eq!(Handle::hit_test(before.frame_rect(old), old.hit_bounds, center), Some(handle));
+                assert!(frame(&mut edit, &mut selection, wide, 1.0, 1.0,
+                    vec![pointer(true, center), Event::PointerMoved(moved)]).1);
+                let expected = CropRect { x, y, width: right - x, height: bottom - y };
+                assert_eq!(selection.rect, expected);
+
+                let (new, owned) = frame(&mut edit, &mut selection, screen, scale, dpr,
+                    vec![Event::PointerMoved(moved), pointer(false, moved)]);
+                assert_ne!(old, new);
+                assert!(owned, "old release cannot reach the preview/reset affordance");
+                assert_eq!(selection, before, "reflow must restore the pre-contact raw pixels");
+                assert!(!edit.blocked());
+
+                let center = handle.visual_rect(before.frame_rect(new), scale).center();
+                let moved = center + vec2(new.canvas.width() * 0.05, new.canvas.height() * 0.05);
+                assert_eq!(Handle::hit_test(before.frame_rect(new), new.hit_bounds, center), Some(handle));
+                assert!(frame(&mut edit, &mut selection, screen, scale, dpr,
+                    vec![pointer(true, center), Event::PointerMoved(moved), pointer(false, moved)]).1);
+                assert_eq!(selection.rect, expected, "fresh input uses the new raw-pixel projection");
+                assert!(!edit.blocked());
+            }
+        }
+    }
+
+    #[test]
     fn m42h_crop_offset_handle_drag_preserves_source_anchor_across_resize_and_reopen() {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
