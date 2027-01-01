@@ -1380,19 +1380,31 @@ fn recording_parameter_mode(global: RecordingMode,
 
 fn recording_parameters_for_visit(bp: &host::BigPicture, f: &host::Frame,
     ctx: &egui::Context, global: RecordingMode) -> RecordingMode {
-    if global != RecordingMode::Manual { return global; }
-    let game = if matches!(bp.stack.as_slice(), [.., host::Page::GameManage(_), host::Page::Settings]) {
-        let key = RecordingSettingsLink::key(ctx);
-        ctx.data(|d| d.get_temp::<RecordingSettingsLink>(key))
-            .filter(|link| link.current(&bp.stack, bp.page_focus_epoch, RecordingSettingsLink::login(f)))
-            .map(|link| link.game)
-    } else {
+    recording_parameters_for_scope(bp, ctx, global, || RecordingSettingsLink::login(f), || {
         crate::bigpicture::recording_identity(f.app)
             .filter(|&(owner, game, revision)| f.app.recording_ui.matches_session(owner,
                 f.app.state.launch_epoch, Some((owner, game, revision))))
-            .map(|(_, game, _)| game)
+            .map(|(owner, game, _)| (owner, game))
+    })
+}
+
+// Manage may have one outstanding read for its direct return to Properties.
+// A Settings paint can observe a verified policy, never start or publish that read.
+fn recording_parameters_for_scope(bp: &host::BigPicture, ctx: &egui::Context, global: RecordingMode,
+    login: impl FnOnce() -> Option<(u64, u64, u64)>,
+    session: impl FnOnce() -> Option<(u64, model::AppId)>) -> RecordingMode {
+    if global != RecordingMode::Manual { return global; }
+    let scope = if matches!(bp.stack.as_slice(), [.., host::Page::GameManage(_), host::Page::Settings]) {
+        let key = RecordingSettingsLink::key(ctx);
+        ctx.data(|d| d.get_temp::<RecordingSettingsLink>(key))
+            .filter(|link| link.current(&bp.stack, bp.page_focus_epoch, login()))
+            .map(|link| (link.login.0, link.game))
+    } else {
+        session()
     };
-    game.map_or(global, |id| recording_parameter_mode(global, crate::bigpicture::game_recording_policy(f.app, id)))
+    scope.and_then(|(owner, game)| crate::bigpicture::settings::recording_property_input::
+        try_recording_property_policy(Some(owner), game))
+        .map_or(global, |policy| recording_parameter_mode(global, policy))
 }
 
 /// Native recording only filters rows; the shared production row owns its
@@ -3035,6 +3047,56 @@ mod tests {
         assert_eq!(bp.focus.current, Some(opener));
         bp.open_settings_at(host::GAME_RECORDING, 4.0);
         assert!(!link.current(&bp.stack, bp.page_focus_epoch, owner));
+    }
+
+    #[test]
+    fn m45b_recording_parameter_visit_reads_only_the_verified_game_cache() {
+        use crate::bigpicture::{BigPicture, Page, GameRecordingPolicy as P, game_recording_policy_cache};
+        use std::collections::BTreeMap;
+        // Synthetic account, never a SteamApp or a recorder. Do not replace another
+        // test's cache; this fixture owns just this impossible Steam ID.
+        const OWNER: u64 = u64::MAX - 4502;
+        let login = (OWNER, 2, 3);
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open(Page::GameManage(42), 1.0);
+        bp.open_recording_link(&ctx, 42, Some(login), 2.0);
+        let cache = game_recording_policy_cache();
+        let draw = |bp: &BigPicture, login, global| recording_parameters_for_scope(
+            bp, &ctx, global, || login, || panic!("a Manage page cannot borrow a running game"));
+        let see = |bp: &BigPicture, login| steam_recording_parameter_visible(
+            draw(bp, login, RecordingMode::Manual), Some("rec-buffer-min"));
+        assert!(!cache.lock().unwrap().contains_key(&OWNER));
+        for _ in 0..12 { assert!(!see(&bp, Some(login))); }
+        {
+            let mut held = cache.lock().unwrap();
+            assert!(!held.contains_key(&OWNER), "painting cold state published a policy");
+            held.insert(OWNER, Ok(BTreeMap::from([(42, P::RequestBackground.into())])));
+        }
+        // Bound the contention stimulus even if a future painter mistakenly waits.
+        std::thread::scope(|s| {
+            let (locked, ready) = std::sync::mpsc::sync_channel(0);
+            let (release, wait) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let _held = cache.lock().unwrap();
+                locked.send(()).unwrap();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+            });
+            ready.recv().unwrap();
+            assert!(!see(&bp, Some(login)), "busy hot cache is not current evidence");
+            release.send(()).unwrap();
+        });
+        assert!(see(&bp, Some(login)));
+        assert!(!see(&bp, Some((OWNER, 2, 4))));
+        bp.back(3.0);
+        bp.open(Page::GameManage(43), 4.0);
+        bp.open_recording_link(&ctx, 43, Some(login), 5.0);
+        assert!(!see(&bp, Some(login)), "do not borrow game 42's override");
+        cache.lock().unwrap().insert(OWNER, Err("Capture settings unavailable"));
+        assert!(!see(&bp, Some(login)));
+        assert_eq!(draw(&bp, Some(login), RecordingMode::Off), RecordingMode::Off);
+        assert_eq!(draw(&bp, Some(login), RecordingMode::Background), RecordingMode::Background);
+        assert!(cache.lock().unwrap().remove(&OWNER).is_some());
     }
 
     #[test]
@@ -11688,17 +11750,62 @@ mod categories {
             ctx.request_repaint();
         }
 
+        fn bind_recording_master_choice(rows: &mut [Row], global_mode: recording::RecordingMode) {
+            use crate::bigpicture::system::recording::RecordingManager;
+            let modes = super::GLOBAL_RECORDING_MODES;
+            for row in rows {
+                if let Row::Choice { key, note, value, at_start, at_end, step, .. } = row && key == "rec-mode" {
+                    *note = t!("Capture requires authorization for the current game. Clips stay on this device.").into();
+                    let selected = super::global_recording_mode_index(global_mode);
+                    *value = system::recording_mode_label(global_mode).into();
+                    *at_start = selected == 0;
+                    *at_end = selected + 1 == modes.len();
+                    *step = menu_step(modes.map(system::recording_mode_label), Some(selected), move |_, f, _, change| {
+                        let result = {
+                            let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+                            let mut config = manager.config().clone();
+                            super::commit_presented_recording_mode(change, global_mode, config.mode, |next| {
+                                config.mode = next;
+                                manager.update_config(config)?;
+                                Ok(manager.config().mode)
+                            })
+                        };
+                        // Only a saved, changed preference revokes the review
+                        // here. Explicit Stop/Revoke remains a separate action.
+                        if let Some(reason) = super::finish_recording_mode_choice(result, || {
+                            crate::bigpicture::revoke_capture_for_mode_change(f.app)
+                        }) {
+                            f.actions.push(Action::Toast(reason));
+                        }
+                    });
+                }
+            }
+        }
+
         fn scoped_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> (Vec<Row>, recording::RecordingMode,bool,usize) {
             use crate::app::client_lifecycle::{RecentRecordingState, RecordingSurface};
-            use crate::bigpicture::{GameRecordingPolicy, game_recording_policy,
-                recording_controls, recording_identity};
+            use crate::bigpicture::{GameRecordingPolicy, recording_identity, try_recording_controls};
             use super::RecordingSettingsButton as B;
             use crate::bigpicture::settings::recording_property_input::{
                 observed_settings_save, recording_replay_instruction,
             };
             use crate::bigpicture::system::recording::{RecordingManager, RecordingMode};
             let surface = RecordingSurface::Settings;
-            let control = recording_controls(f.app, surface);
+            let mut rows = system::game_recording_rows(bp, f, ctx);
+            // The scoped control and the override caption also paint here. They
+            // must not populate the owner cache before the Properties worker returns.
+            let Some(control) = try_recording_controls(f.app, surface) else {
+                let global = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner()).config().mode;
+                Self::bind_recording_master_choice(&mut rows, global);
+                if let Some(status @ Row::Info { .. }) = rows.first_mut() {
+                    *status = Row::Info { label: t!("Game Recording").into(), value: t!("Capture settings unavailable").into() };
+                }
+                let key = super::recording_settings_visit_id(ctx);
+                ctx.data_mut(|data| data.remove::<super::SettingsRecordingVisit>(key));
+                ctx.request_repaint_after(Duration::from_secs(1));
+                let no_retained_row = rows.len();
+                return (rows, global, false, no_retained_row);
+            };
             let authority = Self::recording_authority(f, &control);
             let frame = ctx.cumulative_frame_nr();
             let visit_key = super::recording_settings_visit_id(ctx);
@@ -11709,7 +11816,6 @@ mod categories {
             visit.observe(frame, bp.page_focus_epoch, authority, on_rail);
             ctx.data_mut(|data| data.insert_temp(visit_key, visit.clone()));
             let mode = control.mode;
-            let mut rows = system::game_recording_rows(bp, f, ctx);
             let (global_mode, retained_replay, source) = {
                 let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
                 // Use the *same* source observation for both phase and window.
@@ -11744,34 +11850,7 @@ mod categories {
             if let Some(value) = summary.save_result {
                 rows.push(Row::Info { label: t!("Save").into(), value });
             }
-            let modes = super::GLOBAL_RECORDING_MODES;
-            for row in &mut rows {
-                if let Row::Choice { key, note, value, at_start, at_end, step, .. } = row && key == "rec-mode" {
-                    *note = t!("Capture requires authorization for the current game. Clips stay on this device.").into();
-                    let selected = super::global_recording_mode_index(global_mode);
-                    *value = system::recording_mode_label(global_mode).into();
-                    *at_start = selected == 0;
-                    *at_end = selected + 1 == modes.len();
-                    *step = menu_step(modes.map(system::recording_mode_label), Some(selected), move |_, f, _, change| {
-                        let result = {
-                            let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-                            let mut config = manager.config().clone();
-                            super::commit_presented_recording_mode(change, global_mode, config.mode, |next| {
-                                config.mode = next;
-                                manager.update_config(config)?;
-                                Ok(manager.config().mode)
-                            })
-                        };
-                        // Only a saved, changed preference revokes the review
-                        // here. Explicit Stop/Revoke remains a separate action.
-                        if let Some(reason) = super::finish_recording_mode_choice(result, || {
-                            crate::bigpicture::revoke_capture_for_mode_change(f.app)
-                        }) {
-                            f.actions.push(Action::Toast(reason));
-                        }
-                    });
-                }
-            }
+            Self::bind_recording_master_choice(&mut rows, global_mode);
             // Display the current game's own preference separately from the
             // global cards. Only the current signed-in, same-launch scope
             // supplies a game name; never infer an override from old controls.
@@ -11781,7 +11860,8 @@ mod categories {
                 if let Some(name) = f.app.state.app_name(app_id) {
                     rows.push(Row::Info { label: t!("Game").into(), value: name.into() });
                 }
-                let value = match game_recording_policy(f.app, app_id) {
+                let value = match crate::bigpicture::settings::recording_property_input::
+                    try_recording_property_policy(Some(owner), app_id).unwrap_or(Err("Capture settings unavailable")) {
                     Ok(policy) => {
                         let source = match policy {
                             GameRecordingPolicy::Inherit => t!("Default"),
