@@ -2584,4 +2584,94 @@ mod tests {
             Err(LayoutIoError::InvalidSensitivity { value: 500, .. })
         ));
     }
+
+    #[test]
+    fn m46r_same_title_and_device_id_remain_scoped_across_controller_families() {
+        let shared_id = "synthetic-template-device";
+        let scope = |backend: &str, device: EmulatedDevice| {
+            let (vendor, product) = device.usb_vid_pid();
+            PersonalScope {
+                owner: 7,
+                app: 42,
+                device: PersonalDevice {
+                    id: shared_id.into(),
+                    backend: backend.into(),
+                    vendor,
+                    product,
+                },
+            }
+        };
+        let xbox = scope("XInput", EmulatedDevice::XboxSeries);
+        let sony = scope("SDL3", EmulatedDevice::DualSense);
+        let make = |kind: &str, output: crate::Control| {
+            let raw = format!(r#""controller_mappings" {{ "controller_type" "{kind}" }}"#);
+            let mut document = crate::LayoutDocument::parse(&raw).unwrap();
+            document.set_title("Twin");
+            document.set_binding(crate::Control::A, &crate::Output::Pad(output));
+            let raw = document.write();
+            (PersonalOrigin { choice: crate::BindingChoice::Community(99), revision: 7,
+                document: raw.clone() }, PersonalContent::Document(raw))
+        };
+        let (xbox_origin, xbox_doc) = make("controller_xboxone", crate::Control::X);
+        let (sony_origin, sony_doc) = make("controller_ps5", crate::Control::Y);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PERSONAL_FILENAME);
+
+        let before = PersonalStore::default();
+        let mut xbox_only = before.clone();
+        let xbox_copy = xbox_only.create_copy(&xbox, xbox_origin, xbox_doc, "Twin").unwrap();
+        write_personal(&path, &before, &xbox_only).unwrap();
+        let xbox_bytes = std::fs::read(&path).unwrap();
+
+        let mut both = read_personal(&path).unwrap();
+        let sony_copy = both.create_copy(&sony, sony_origin.clone(), sony_doc.clone(), "Twin").unwrap();
+        assert_ne!(xbox_copy.id, sony_copy.id);
+        assert!(xbox_copy.matches_folded_title("twin"));
+        assert!(sony_copy.matches_folded_title("twin"));
+        assert_ne!(xbox_copy.document().unwrap().write(), sony_copy.document().unwrap().write());
+        assert_eq!(
+            both.create_copy(&sony, sony_origin, sony_doc, "TWIN"),
+            Err(PersonalCopyFailure::Duplicate)
+        );
+        assert_eq!(both.records, vec![xbox_copy.clone(), sony_copy.clone()]);
+
+        assert_eq!(write_personal_guarded(&path, &xbox_only, &both, &|| false),
+            Err(PersonalFailure::Conflict));
+        assert_eq!(std::fs::read(&path).unwrap(), xbox_bytes);
+        assert_eq!(read_personal(&path).unwrap(), xbox_only);
+        write_personal_guarded(&path, &xbox_only, &both, &|| true).unwrap();
+
+        let mut loaded = read_personal(&path).unwrap();
+        assert_eq!(loaded.records, vec![xbox_copy.clone(), sony_copy.clone()]);
+        // A row from the other family cannot be removed by a same-name
+        // action. Exercise backend and tuple independently as well.
+        let mut same_backend = sony.clone();
+        same_backend.device.backend = xbox.device.backend.clone();
+        let mut same_usb_tuple = sony.clone();
+        same_usb_tuple.device.vendor = xbox.device.vendor;
+        same_usb_tuple.device.product = xbox.device.product;
+        for other in [&sony, &same_backend, &same_usb_tuple] {
+            assert_eq!(loaded.delete(other, &xbox_copy), Err(PersonalFailure::Conflict));
+            assert_eq!(loaded, both);
+        }
+        loaded.delete(&sony, &sony_copy).unwrap();
+        assert_eq!(loaded.records, vec![xbox_copy]);
+    }
+
+    #[test]
+    fn m46r_builtin_metadata_is_required_even_when_another_locale_is_available() {
+        let template = ControllerTemplateId::GamepadWithMouseTrackpad.template();
+        assert!(template.is_valid());
+        assert_eq!(template.name(" zh-Hans "), template.name_zh_cn);
+        assert_eq!(template.description("fr-FR"), template.description_en);
+        for invalid in [
+            ControllerTemplate { name_en: "", ..template.clone() },
+            ControllerTemplate { name_zh_cn: " \t", ..template.clone() },
+            ControllerTemplate { description_en: "\n", ..template.clone() },
+            ControllerTemplate { description_zh_cn: "\u{3000}", ..template.clone() },
+            ControllerTemplate { bindings: Vec::new(), ..template.clone() },
+        ] {
+            assert!(!invalid.is_valid(), "{invalid:?}");
+        }
+    }
 }

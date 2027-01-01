@@ -15,7 +15,7 @@ fn known_language(key: &str) -> Option<(&'static str, [&'static str; 5])> {
         "english" | "en" => ("english", names!("English","Anglais","Inglés","Английский","英语")),
         "french" | "fr" => ("french", names!("French","Français","Francés","Французский","法语")),
         "german" | "de" => ("german", names!("German","Allemand","Alemán","Немецкий","德语")),
-        "spanish" | "es" => ("spanish", names!("Spanish (Spain)","Espagnol (Espagne)","Español (España)","Испанский (Испания)","西班牙语（西班牙）")),
+        "spanish" | "es" | "es-es" | "es_es" => ("spanish", names!("Spanish (Spain)","Espagnol (Espagne)","Español (España)","Испанский (Испания)","西班牙语（西班牙）")),
         "latam" | "spanish_latin_america" | "spanish (latin america)" | "es-419" | "es_419" => ("latam", names!("Spanish (Latin America)","Espagnol (Amérique latine)","Español (Latinoamérica)","Испанский (Латинская Америка)","西班牙语（拉丁美洲）")),
         "italian" | "it" => ("italian", names!("Italian","Italien","Italiano","Итальянский","意大利语")),
         "portuguese" | "pt" | "pt-pt" | "pt_pt" => ("portuguese", names!("Portuguese (Portugal)","Portugais (Portugal)","Portugués (Portugal)","Португальский (Португалия)","葡萄牙语（葡萄牙）")),
@@ -298,5 +298,53 @@ mod tests {
         assert_eq!(library_language_name(Lang::English, "foo bar"), "Foo bar");
         assert_eq!(canonical_library_language("foo_bar"), None);
         assert_ne!(library_language_key("foo_bar"), library_language_key("foo bar"));
+    }
+}
+
+
+#[cfg(test)]
+mod m46r_locale_fallback {
+    use super::*;
+
+    #[test]
+    fn spain_tags_use_the_same_localized_facet_as_the_spain_key() {
+        for alias in ["es-ES", "  ES_es  "] {
+            assert_eq!(canonical_library_language(alias), Some("spanish"), "{alias:?}");
+            assert!(library_languages_match(alias, "es"));
+            assert!(!library_languages_match(alias, "es-419"));
+        }
+        for (lang, expected) in [
+            (Lang::English, "Spanish (Spain)"), (Lang::French, "Espagnol (Espagne)"),
+            (Lang::Spanish, "Español (España)"), (Lang::Russian, "Испанский (Испания)"),
+            (Lang::SimplifiedChinese, "西班牙语（西班牙）"),
+        ] {
+            assert_eq!(library_language_name(lang, "es-ES"), expected);
+            assert_ne!(library_language_name(lang, "es-419"), expected);
+        }
+    }
+
+    #[test]
+    fn english_fallback_and_variant_distinctions_survive_ui_language_switch() {
+        for (ui_lang, fallback) in [
+            (Lang::English, "Māori"), (Lang::French, "Māori"), (Lang::Spanish, "Māori"),
+            (Lang::Russian, "Māori"), (Lang::SimplifiedChinese, "毛利语"),
+        ] {
+            assert_eq!(library_language_name(ui_lang, "maori"), fallback);
+            for (a, b) in [("zh-hans", "zh-hant"), ("pt-pt", "pt-br"), ("es", "es-419")] {
+                assert_ne!(library_language_name(ui_lang, a), library_language_name(ui_lang, b));
+                assert!(!library_languages_match(a, b));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_spain_lookalikes_do_not_become_known_facets() {
+        for tag in ["es-XX", "es-ES-x-synthetic", "es--ES", "Spanish (Spain)"] {
+            assert_eq!(canonical_library_language(tag), None);
+            assert!(!library_languages_match(tag, "es"));
+        }
+        assert_eq!(library_language_name(Lang::French, "es-XX"), "Es-XX");
+        assert_eq!(library_language_name(Lang::Russian, "언어_합성"), "언어 합성");
+        assert!(!library_languages_match("언어_합성", "언어 합성"));
     }
 }

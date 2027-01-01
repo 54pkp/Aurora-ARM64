@@ -819,6 +819,56 @@ mod tests {
     }
 
     #[test]
+    fn m46t_reviewed_stop_natural_exit_never_mints_a_force_offer() {
+        let (base, forced, mut gate) = controlled(true, true);
+        let ordinary = controlled_request(&mut gate);
+        // All original pins prove exit before the first close, not a live move.
+        base.0.borrow_mut().fault = Fault::AllExited;
+        let (sent, offer) = ordinary.send_reviewed().unwrap();
+        assert!(!sent && offer.is_none());
+        assert!(base.0.borrow().sent.is_empty());
+        assert!(forced.borrow().is_empty());
+        assert!(matches!(
+            gate.request(11, Some(11), order()),
+            Action::Ignore
+        ));
+    }
+
+    #[test]
+    fn m46t_delayed_force_confirm_cannot_follow_a_same_title_relaunch() {
+        // Exercise both an observed retirement and a late confirm with no
+        // intervening readiness poll. All numeric witnesses match on relaunch.
+        for observe_retirement in [false, true] {
+            let (old, old_forced, mut old_gate) = controlled(true, true);
+            let (sent, offer) = controlled_request(&mut old_gate).send_reviewed().unwrap();
+            assert!(sent);
+            let old_offer = offer.expect("reviewed ordinary stop");
+            assert!(old_offer.ready());
+            assert!(old_forced.borrow().is_empty());
+            drop(old_gate);
+
+            let (new, new_forced, mut new_gate) = controlled(true, true);
+            if observe_retirement {
+                assert!(!old_offer.ready());
+            }
+            assert_eq!(old_offer.send(), Ok(false));
+            assert_eq!(old.0.borrow().sent, [(31, 480)]);
+            assert!(old_forced.borrow().is_empty());
+            assert!(new.0.borrow().sent.is_empty());
+            assert!(new_forced.borrow().is_empty());
+
+            let (sent, new_offer) = controlled_request(&mut new_gate).send_reviewed().unwrap();
+            assert!(sent);
+            let new_offer = new_offer.expect("independent new review");
+            assert!(new_offer.ready());
+            assert!(new_forced.borrow().is_empty());
+            assert_eq!(new_offer.send(), Ok(true));
+            assert_eq!(*new_forced.borrow(), [(31, 480)]);
+        }
+    }
+
+
+    #[test]
     fn ordinary_exit_has_no_force_side_effect() {
         let (_, forced, mut gate) = controlled(true, true);
         assert_eq!(controlled_request(&mut gate).send(), Ok(true));

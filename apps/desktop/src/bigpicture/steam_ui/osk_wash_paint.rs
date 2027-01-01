@@ -478,4 +478,76 @@ mod tests {
         assert!(!out.shapes.is_empty());
         assert!(out.shapes.iter().all(|s| screen.contains_rect(s.clip_rect)));
     }
+
+    #[test]
+    fn m46l_same_view_repaints_only_current_osk_band_across_candidates_and_emoji() {
+        use super::super::{
+            CandidateBarStatus, layout_candidate_bar_measured, layout_emoji_panel,
+            paint_candidate_bar, paint_emoji_panel_chrome,
+        };
+
+        for (width, height, scale) in [(1353.5, 761.5, 1.0), (430.0, 430.0, 1.5)] {
+            for dock_top in [false, true] {
+                let ctx = Context::default();
+                let screen = Rect::from_min_size(pos2(17.37, 13.11), vec2(width, height));
+                let clip = screen.shrink2(vec2(9.0, 0.0));
+                let mut old_band = None;
+                for (mode, spelling, word) in [
+                    (SteamOskPanelMode::WithCandidateBar, "ni", "old"),
+                    (SteamOskPanelMode::Standard, "", ""),
+                    (SteamOskPanelMode::Emoji, "", ""),
+                    (SteamOskPanelMode::WithCandidateBar, "hao", "new"),
+                ] {
+                    let layout = layout_steam_osk_panel(screen, scale, mode, dock_top);
+                    let mut raw = RawInput { screen_rect: Some(screen), ..Default::default() };
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point =
+                        Some(scale);
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let mut p = ui.painter().with_clip_rect(clip);
+                        // Exercise the actual submitted geometry at a translucent sample.
+                        p.set_opacity(0.68);
+                        paint_steam_osk_shell(&p, screen, &layout);
+                        if let Some(bar) = layout.candidate_bar {
+                            let rail = layout_candidate_bar_measured(&p, bar, &[word], 1, 1, scale, 1.0);
+                            paint_candidate_bar(
+                                &p, &rail, CandidateBarStatus::Editing { spelling, limit: None },
+                                &[word], 0, None, 1, 1, scale,
+                            );
+                        }
+                        if mode == SteamOskPanelMode::Emoji {
+                            let emoji = layout_emoji_panel(layout.shell_rect, 12, scale);
+                            paint_emoji_panel_chrome(&p, &emoji, 0, None, scale);
+                        }
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    let band = layout.outer_band.intersect(clip);
+                    let text_seen = |value| out.shapes.iter().any(|clipped| {
+                        matches!(&clipped.shape, Shape::Text(t) if t.galley.text() == value)
+                    });
+                    assert_eq!(text_seen("old"), word == "old");
+                    assert_eq!(text_seen("new"), word == "new");
+                    assert_eq!(text_seen("LB"), mode == SteamOskPanelMode::Emoji);
+                    let old = old_band;
+                    let mut fills = 0;
+                    for clipped in &out.shapes {
+                        if let Shape::Rect(shape) = &clipped.shape {
+                            let ink = shape.rect.intersect(clipped.clip_rect);
+                            if ink.is_positive() {
+                                fills += 1;
+                                assert!(band.expand(1e-3).contains_rect(ink), "{mode:?}: {ink:?}");
+                            }
+                        }
+                    }
+                    assert!(fills > 0, "{mode:?} must really paint");
+                    if let Some(old) = old
+                        && mode == SteamOskPanelMode::Standard
+                    {
+                        assert!(band.height() < old);
+                    }
+                    old_band = Some(band.height());
+                }
+            }
+        }
+    }
+
 }

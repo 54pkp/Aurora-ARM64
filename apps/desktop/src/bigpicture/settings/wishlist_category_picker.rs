@@ -890,7 +890,11 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         if actionable && full && has_details && !input.raw_move
             && let Choice::Category(id)=row.choice
             && (inspect_by_touch||inspect_by_pad)
+            && surface.readback.select_detail(version,&items,row.choice)
         {
+            // Details is a fresh read-only selection of this exact category.
+            // The early return otherwise skips the ordinary list readback.
+            surface.choice_retired=false;
             surface.detail=Some(CategoryDetail{id,version,scroll:0.0});
             surface.focus.current=Some(row.choice.id(root));
             surface.retire_contact(frame);
@@ -2048,6 +2052,82 @@ mod tests {
         assert_eq!(bp.page(),Page::Settings);
         assert_eq!(bp.settings.section,NOTIFICATIONS);
         assert_eq!(bp.focus.current,Some(opener()));
+    }
+
+    #[test]
+    fn m46r_wishlist_retired_choice_detail_returns_exact_category_or_neutral() {
+        for removed in [false,true] {
+            let ctx=egui::Context::default();
+            let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,360.0));
+            let opened=ctx.cumulative_frame_nr();
+            let root=opener().with(("wishlist-checklist",opened));
+            let duplicate="Synthetic duplicate wishlist category ".repeat(20);
+            let mut surface=Surface::default();
+            let mut time=0.0;
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut pass=|surface:&mut Surface,version:u64,ids:&[u64],presses:&[(Press,bool)],events:Vec<egui::Event>| {
+                time+=1.0/120.0;
+                let (back,input)=input_batch(presses,false);
+                let mut picked=None;
+                let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),
+                    time:Some(time),events,..Default::default()},|ui|{
+                    crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,150);
+                    if back {
+                        // The capture branch consumes B before any underlying
+                        // list input or changed Ready data can become an edit.
+                        if surface.detail.take().is_some() {
+                            surface.readback.suspend();
+                            surface.retire_contact(ctx.cumulative_frame_nr());
+                        }
+                        return;
+                    }
+                    surface.observe_reselection(ctx.cumulative_frame_nr(),presses);
+                    let rows=project_values(ids.iter().copied().map(|id|(id,42,false))).unwrap();
+                    picked=draw_list(surface,ui,screen,1.0,opened,version,rows,
+                        |_|Some(duplicate.as_str()),&input);
+                });
+                textures.finish(&mut out);
+                assert!(!format!("{:?}",out.platform_output.events).contains(duplicate.as_str()));
+                let info=surface.visible_rows.iter().find(|(choice,_)|*choice==Choice::Category(9))
+                    .and_then(|(_,row)|out.shapes.iter().find_map(|shape|
+                        (row.contains(shape.clip_rect.center()) && matches!(&shape.shape,egui::Shape::Text(t)
+                            if t.galley.job.text=="i")).then_some(shape.clip_rect.center())));
+                (picked,info)
+            };
+            let id=|key|Some(Choice::Category(key).id(root));
+            let neutral:&[(Press,bool)]=&[];
+            assert_eq!(pass(&mut surface,1,&[7,9,11],neutral,vec![]).0,None);
+            assert_eq!(surface.focus.current,id(7));
+            assert_eq!(pass(&mut surface,2,&[9,11],neutral,vec![]).0,None);
+            assert!(surface.choice_retired && surface.focus.current.is_none());
+            let pos=pass(&mut surface,2,&[9,11],neutral,vec![]).1
+                .expect("visible category 9 retains its Details cue");
+            let edge=|pressed| vec![
+                egui::Event::Touch{device_id:egui::TouchDeviceId(1),id:egui::TouchId(1),
+                    phase:if pressed {egui::TouchPhase::Start}else{egui::TouchPhase::End},pos,force:None},
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE},
+            ];
+            assert_eq!(pass(&mut surface,2,&[9,11],neutral,edge(true)).0,None);
+            assert_eq!(pass(&mut surface,2,&[9,11],neutral,edge(false)).0,None);
+            assert_eq!(surface.detail.as_ref().map(|d|d.id),Some(9));
+            assert_eq!(surface.focus.current,id(9));
+            assert!(!surface.choice_retired);
+            assert_eq!(pass(&mut surface,2,&[9,11],&[(Press::A,false)],vec![]).0,None);
+            let next=if removed {[11,12]} else {[11,9]};
+            assert_eq!(pass(&mut surface,3,&next,&[(Press::B,false),(Press::A,false)],vec![]).0,None);
+            assert!(surface.detail.is_none());
+            assert_eq!(pass(&mut surface,3,&next,neutral,vec![]).0,None);
+            if removed {
+                assert!(surface.choice_retired && surface.focus.current.is_none());
+                assert_eq!(pass(&mut surface,3,&next,&[(Press::A,false)],vec![]).0,None);
+                assert!(surface.focus.current.is_none());
+            } else {
+                assert!(!surface.choice_retired);
+                assert_eq!(surface.focus.current,id(9));
+                assert_eq!(pass(&mut surface,3,&next,&[(Press::A,false)],vec![]).0,Some(Choice::Category(9)));
+            }
+        }
     }
 
     #[test]

@@ -196,6 +196,12 @@ impl Reveal {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BrowseCard {
+    app: AppId,
+    membership_lost: bool,
+}
+
 #[derive(Default)]
 pub(super) struct View {
     scope: Option<Scope>,
@@ -205,7 +211,7 @@ pub(super) struct View {
     reveal: Option<Reveal>,
     // Only a focus observed in this visit. Never retain a title or reuse
     // this as an activation ticket when its row is absent.
-    browse_card: Option<AppId>,
+    browse_card: Option<BrowseCard>,
     last_frame: Option<u64>,
     input: PreviewInput,
     previous: BTreeMap<Node, Seen>,
@@ -277,15 +283,15 @@ impl View {
 }
 
 fn lost_browse_focus(
-    scope: Scope, current: Option<Id>, previous_card: Option<AppId>,
+    scope: Scope, current: Option<Id>, previous_card: Option<BrowseCard>,
     projection: &[&AccountHiddenRow], has_controls: bool,
 ) -> bool {
     let Some(current) = current else { return false; };
     if !has_controls && [Node::Filter, Node::Sort].into_iter().any(|node| scope.id(node) == current) {
         return true;
     }
-    previous_card.is_some_and(|app| scope.id(Node::Card(app)) == current
-        && !projection.iter().any(|row| row.id == app))
+    previous_card.is_some_and(|card| scope.id(Node::Card(card.app)) == current
+        && (card.membership_lost || !projection.iter().any(|row| row.id == card.app)))
 }
 
 pub(super) fn browse_id(scope: Scope) -> Id { scope.id(Node::Back) }
@@ -372,6 +378,11 @@ pub(super) fn draw(
         // Provider/permission loss must retire the pending target even when
         // the preview is disabled or clipped and cannot restore focus yet.
         reveal.retain_member(rows);
+    }
+    // Observe lost browse membership even on a covered pass. A later
+    // refill is not fresh focus evidence for that card.
+    if let Some(card) = state.browse_card.as_mut() {
+        card.membership_lost |= rows.is_none_or(|rows| !rows.iter().any(|row| row.id == card.app));
     }
     if !clip.is_positive() || !s.is_finite() || s <= 0.0 { return (top, Outcome::Stay); }
     if retired {
@@ -548,7 +559,8 @@ pub(super) fn draw(
     }
 
     if browse && first {
-        state.browse_card = focused_card.filter(|&app| focus.current == Some(scope.id(Node::Card(app))));
+        state.browse_card = focused_card.filter(|&app| focus.current == Some(scope.id(Node::Card(app))))
+            .map(|app| BrowseCard { app, membership_lost: false });
     }
     match action {
         Some(Node::Back) => return (y, Outcome::Back),
@@ -938,5 +950,54 @@ mod tests {
         frame(&ctx, &mut focus, &mut v, a, 8, Some(&rows), false, pointer(true), true, false);
         frame(&ctx, &mut focus, &mut v, a, 9, Some(&rows), false, pointer(false), true, false);
         assert_eq!(v.detail.as_ref().map(|d| d.app), Some(7), "new contact on same fully painted card only opens local detail");
+    }
+
+    #[test]
+    fn m46u_hidden_browse_does_not_restore_card_after_covered_membership_loss() {
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut v = View::default();
+        let a = scope(41, 2, 3, 10, PreviewParent::LibraryRoot);
+        let rows = [fixture(7, "Synthetic hidden card", History::Never),
+            fixture(8, "Independent fixture", History::Never)];
+        focus.current = Some(a.id(Node::Card(7)));
+        frame(&ctx, &mut focus, &mut v, a, 1, Some(&rows), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 2, Some(&rows), false, vec![], false, false);
+        frame(&ctx, &mut focus, &mut v, a, 3, Some(&rows), false, vec![], true, false);
+        assert_eq!(focus.current, Some(a.id(Node::Card(7))), "a covered but unchanged card keeps focus");
+
+        // An intervening covered provider loss must still invalidate the
+        // current card. Readmission is not a new focus/selection gesture.
+        let (_, labels) = frame(&ctx, &mut focus, &mut v, a, 4, None, true, vec![], false, false);
+        assert!(labels.iter().any(|text| text.contains(t!("Unavailable"))));
+        assert!(!labels.iter().any(|text| text.contains("Synthetic hidden card")));
+        let (outcome, _) = frame(&ctx, &mut focus, &mut v, a, 5, Some(&rows), true, vec![], true, true);
+        assert_eq!(outcome, Outcome::Stay);
+        assert_eq!(focus.current, Some(a.id(Node::Back)), "provider refill resurrected the retired browse card");
+        assert_eq!(v.filter, Filter::All);
+        assert!(!v.detail_open());
+        frame(&ctx, &mut focus, &mut v, a, 6, Some(&rows), false, vec![], true, false);
+        let (outcome, _) = frame(&ctx, &mut focus, &mut v, a, 7, Some(&rows), true, vec![], true, false);
+        assert_eq!(outcome, Outcome::Back, "fresh Back remains usable");
+        assert!(!v.detail_open());
+    }
+
+    #[test]
+    fn m46u_hidden_browse_retirement_does_not_steal_external_focus() {
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut v = View::default();
+        let a = scope(41, 2, 3, 10, PreviewParent::Manager);
+        let rows = [fixture(7, "Removed fixture", History::Never),
+            fixture(8, "Remaining fixture", History::Never)];
+        focus.current = Some(a.id(Node::Card(7)));
+        frame(&ctx, &mut focus, &mut v, a, 1, Some(&rows), false, vec![], true, false);
+        let (_, labels) = frame(&ctx, &mut focus, &mut v, a, 2, Some(&rows[1..]), false, vec![], false, false);
+        assert!(!labels.iter().any(|text| text.contains("Removed fixture")));
+        let tab = Id::unique("fixture-library-tab");
+        focus.current = Some(tab);
+        frame(&ctx, &mut focus, &mut v, a, 3, Some(&rows), false, vec![], true, false);
+        assert_eq!(focus.current, Some(tab), "retirement belongs only to the old card");
+        assert!(!v.detail_open());
     }
 }

@@ -979,6 +979,69 @@ mod tests {
     const APP_DOTA: u32 = 570;
 
     #[test]
+    fn two_explicit_saves_then_cancel_preserve_exact_notes_in_both_games() {
+        let dir = TestDir::new("m46r-save-twice-cancel");
+        let store = NotesStore::new(dir.path());
+        let name = "  攻略 e\u{301} 🧩  ";
+        let a = store.create_note(STEAM_A, APP_CS2, name, "original").unwrap();
+        let b = store.create_note(STEAM_A, APP_DOTA, name, "另一个游戏").unwrap();
+        assert_eq!((a.id, b.id), (1, 1));
+        let path_a = store.game_path(STEAM_A, APP_CS2);
+        let path_b = store.game_path(STEAM_A, APP_DOTA);
+        let b_bytes = fs::read(&path_b).unwrap();
+
+        // The editor clones exactly what it last read back before each explicit save.
+        let mut first = store.load(STEAM_A, APP_CS2).unwrap().clone();
+        first.notes[0].body = "  开始\r\n\t👩‍🚀 \"quoted\" \\ \0 نهاية  ".into();
+        store.save(&first).unwrap();
+        let first_saved = store.load(STEAM_A, APP_CS2).unwrap();
+        assert_eq!(first_saved, first);
+        assert_eq!(first_saved.get(a.id).unwrap().title, name);
+
+        let mut second = first_saved.clone();
+        second.notes[0].body = "\t \r\n\u{3000}".into();
+        store.save(&second).unwrap();
+        let second_saved = store.load(STEAM_A, APP_CS2).unwrap();
+        assert_eq!(second_saved, second);
+        let a_bytes = fs::read(&path_a).unwrap();
+
+        let mut cancelled = second_saved.clone();
+        cancelled.notes[0].title.clear();
+        cancelled.notes[0].body.clear();
+        assert_ne!(cancelled, second_saved);
+        drop(cancelled); // The discard action does not invoke a store mutation.
+
+        let reopened = NotesStore::new(dir.path());
+        assert_eq!(fs::read(&path_a).unwrap(), a_bytes);
+        assert_eq!(fs::read(&path_b).unwrap(), b_bytes);
+        assert_eq!(reopened.load(STEAM_A, APP_CS2).unwrap(), second_saved);
+        assert_eq!(reopened.load(STEAM_A, APP_DOTA).unwrap().get(b.id), Some(&b));
+    }
+
+    #[test]
+    fn saving_existing_note_as_empty_text_is_not_a_delete() {
+        let dir = TestDir::new("m46r-empty-text");
+        let store = NotesStore::new(dir.path());
+        let original = store.create_note(STEAM_A, APP_CS2, "草稿", "初稿").unwrap();
+        let pinned = store.set_pinned(STEAM_A, APP_CS2, original.id, true).unwrap();
+        let other = store.create_note(STEAM_A, APP_CS2, "", "另一个笔记").unwrap();
+        let mut draft = store.load(STEAM_A, APP_CS2).unwrap();
+        let entry = draft.notes.iter_mut().find(|n| n.id == pinned.id).unwrap();
+        entry.title.clear();
+        entry.body.clear();
+        store.save(&draft).unwrap();
+
+        let after = store.load(STEAM_A, APP_CS2).unwrap();
+        assert_eq!(after, draft);
+        let blank = after.get(pinned.id).unwrap();
+        assert_eq!((&*blank.title, &*blank.body), ("", ""));
+        assert_eq!(blank.created_at, pinned.created_at);
+        assert!(blank.pinned);
+        assert_eq!(after.get(other.id), Some(&other));
+        assert_eq!(after.next_id, other.id + 1);
+    }
+
+    #[test]
     fn stale_whole_document_cannot_replace_newer_notes_or_share_a_rebase() {
         let dir = TestDir::new("stale-document");
         let store = NotesStore::new(dir.path());

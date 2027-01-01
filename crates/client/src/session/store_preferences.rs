@@ -288,4 +288,73 @@ mod tests {
         assert!(gone.is_err());
         assert_eq!(calls.get(),2);
     }
+
+    #[tokio::test]
+    async fn w53_store_account_offline_reentry_drops_old_read_and_retries_once() {
+        use crate::discovery::scoped_queue_current;
+        use crate::StoreAccountPreferencesReply;
+        use std::cell::Cell;
+
+        let changes = ChangeFence::default();
+        let mut lane = QueueReadLane::default();
+        let old_lane = lane.clone();
+        let owner = 7;
+        let old_epoch = 11;
+        let old_revision = changes.revision();
+        let old_lease = Arc::new(());
+        let old_request = Arc::downgrade(&old_lease);
+        let (entered, has_entered) = oneshot::channel();
+        let (deliver, late) = oneshot::channel();
+
+        let old_current = || old_lane.is_live() && changes.current(old_revision)
+            && old_request.strong_count() != 0;
+        let (old_result, ()) = tokio::join!(
+            read_current(|| async {
+                entered.send(()).unwrap();
+                let body: Vec<u8> = late.await.unwrap();
+                decode_preferences(&body)
+            }, &old_current),
+            async {
+                has_entered.await.unwrap();
+                assert!(!scoped_queue_current(owner, old_epoch, owner, old_epoch,
+                    false, &old_request));
+                lane.retire();
+                drop(old_lease);
+                changes.changed();
+                deliver.send(envelope(vec![vec![0x28, 1]], vec![])).unwrap();
+            }
+        );
+        assert!(matches!(old_result, Err(reason) if reason == EXPIRED));
+        assert!(!old_lane.is_live());
+
+        let lease = Arc::new(());
+        let request = Arc::downgrade(&lease);
+        let epoch = old_epoch + 1;
+        assert!(!scoped_queue_current(owner, old_epoch, owner, epoch, true, &old_request));
+        assert!(scoped_queue_current(owner, epoch, owner, epoch, true, &request));
+        let revision = changes.revision();
+        let current = || lane.is_live() && changes.current(revision)
+            && request.strong_count() != 0;
+        let failed = read_current(|| async { decode_preferences(&[0x0a, 0x08, 0x28]) },
+            &current).await;
+        assert!(matches!(failed, Err(reason) if reason == INVALID));
+
+        let (tx, rx) = oneshot::channel();
+        let pending = StoreAccountPreferencesReply::new(tx);
+        let duplicate = pending.clone();
+        let claimed = pending.take().unwrap();
+        assert!(duplicate.take().is_none());
+        let reads = Cell::new(0);
+        let fresh = read_current(|| async {
+            reads.set(reads.get() + 1);
+            // Linux false is confirmed; the omitted broadcast option remains unknown.
+            decode_preferences(&envelope(vec![vec![0x28, 0]], vec![vec![]]))
+        }, &current).await;
+        assert!(claimed.send(fresh).is_ok());
+        let value = rx.await.unwrap().unwrap();
+        assert_eq!(reads.get(), 1);
+        assert_eq!(value.platform_linux, Some(false));
+        assert_eq!(value.hide_store_broadcast, None);
+        assert_eq!(value.excluded_tag_count, Some(0));
+    }
 }

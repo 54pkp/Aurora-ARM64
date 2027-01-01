@@ -1899,6 +1899,81 @@ IFS= read -r line < "$dir/block"
     }
 
     #[test]
+    fn m46q_decky_painted_nested_and_slider_targets_follow_clip_and_cover() {
+        use presentation::{DrawerEdges, TextureHitMap, fit_in_drawer};
+
+        // A synthetic CSS framebuffer, with fixed document coordinates for the
+        // extremal slider columns and a nested option below them.
+        let [width, height] = [325usize, 352usize];
+        let size = [width as u32, height as u32];
+        let [left_marker, right_marker, nested_marker] =
+            [egui::Color32::GREEN, egui::Color32::YELLOW, egui::Color32::LIGHT_BLUE];
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 650.));
+            let bounds = egui::Rect::from_min_size(
+                egui::pos2(19.0 * scale, 11.0 * scale),
+                egui::vec2(236.0 * scale, 310.0 * scale),
+            );
+            let rect = fit_in_drawer(bounds, bounds.top(), [width, height], scale, DrawerEdges::Flush);
+            let [left, right, nested] = [[0, 95], [width - 1, 95], [142, 215]];
+            let point = |[x, y]: [usize; 2]| {
+                egui::pos2(
+                    rect.left() + rect.width() * (x as f32 + 0.5) / width as f32,
+                    rect.top() + rect.height() * (y as f32 + 0.5) / height as f32,
+                )
+            };
+            let [left_pos, right_pos, nested_pos] = [point(left), point(right), point(nested)];
+            let mut image = egui::ColorImage::filled([width, height], egui::Color32::BLACK);
+            for ([x, y], color) in [(left, left_marker), (right, right_marker), (nested, nested_marker)] {
+                image.pixels[y * width + x] = color;
+            }
+            let texture = ctx.load_texture("m46q-decky-css-fixture", image, egui::TextureOptions::NEAREST);
+            let scrolling = egui::Rect::from_min_max(
+                egui::pos2(bounds.left(), left_pos.y + 1.0), bounds.max,
+            );
+            let overlay = egui::Rect::from_center_size(nested_pos, egui::vec2(6.0, 6.0));
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
+            for (clip, cover, expected) in [
+                (bounds, None, [true, true, true]),
+                (scrolling, None, [false, false, true]),
+                (scrolling, Some(overlay), [false, false, false]),
+                (bounds, None, [true, true, true]),
+            ] {
+                let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Middle, egui::Id::new("m46q-decky-paint"),
+                    )).with_clip_rect(clip);
+                    painter.image(texture.id(), rect, uv, egui::Color32::WHITE);
+                    if let Some(cover) = cover {
+                        painter.rect_filled(cover, 0.0, egui::Color32::DARK_GRAY);
+                    }
+                });
+                textures.with_frame(&mut out, |frame, output| {
+                    let hit = TextureHitMap::new(rect, clip, size).unwrap().excluding(cover);
+                    assert!(output.shapes.iter().any(|shape| shape.clip_rect == clip
+                        && matches!(&shape.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == texture.id())));
+                    let resident = frame.image(texture.id()).expect("CSS framebuffer upload");
+                    for ((pos, [x, y], color), visible) in [
+                        (left_pos, left, left_marker),
+                        (right_pos, right, right_marker),
+                        (nested_pos, nested, nested_marker),
+                    ].into_iter().zip(expected) {
+                        assert_eq!(hit.page_pixel(pos), visible.then_some([x as i32, y as i32]),
+                            "clip={clip:?} cover={cover:?} scale={scale}");
+                        assert_eq!(resident.pixels[y * width + x], color);
+                    }
+                });
+            }
+            drop(texture);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+            textures.finish(&mut out);
+        }
+    }
+
+    #[test]
     fn m28w_non_retryable_error_surface_omits_retry_pill() {
         use presentation::{RenderPhase, ViewPresentation};
 

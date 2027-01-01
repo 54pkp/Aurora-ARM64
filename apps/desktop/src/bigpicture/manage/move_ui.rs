@@ -439,6 +439,11 @@ fn expire_reviewed_space(
     }
 }
 
+fn format_shortfall_required_line(probe: Option<&SpaceResult>) -> Option<String> {
+    let Some(Err(StorageError::Insufficient { required, .. })) = probe else { return None };
+    Some(t!("Space required: {size}", size = super::install::capacity_bound(*required, true)))
+}
+
 fn expired_space_label() -> &'static str {
     match i18n::language() {
         i18n::Lang::English => "Storage check expired. Recheck storage.",
@@ -500,6 +505,17 @@ fn checked_move_space(
         // read after it run on this worker. Neither is a move or a command.
         let report = final_read();
         if alive() && mailbox.strong_count() != 0 {
+            if let Err(MovePreflightError::InsufficientSpace {
+                required_bytes, available_bytes, ..
+            }) = &report {
+                // The final read now knows this target cannot be submitted.
+                // Show the new shortfall and a recheck, not old positive
+                // capacity followed by a late rejection from the mailbox.
+                return Err(StorageError::Insufficient {
+                    required: *required_bytes,
+                    available: *available_bytes,
+                });
+            }
             if report.is_ok() {
                 let after = check()?;
                 if after != free { return Ok(after); }
@@ -3097,7 +3113,8 @@ fn paint_d01_move_review(bp: &mut BigPicture, ui: &mut Ui, g: &model::InstalledG
         row(t!("Move to {path}", path = target_display), w::font(17.5 * s), SpPalette::HIGH_EMPHASIS),
         row(move_save_protection_note().to_owned(), w::font(16.5 * s), SpPalette::GREYNEUTRAL_12),
     ];
-    let required = move_review_required_line(g.size_on_disk, r.same_mount);
+    let required = format_shortfall_required_line(probe)
+        .or_else(|| move_review_required_line(g.size_on_disk, r.same_mount));
     let have_required = required.is_some();
     let mut space_rows: Vec<_> = required.into_iter()
         .map(|req| row(req, w::font(17.0 * s), SpPalette::GREYNEUTRAL_12)).collect();
@@ -3478,7 +3495,11 @@ pub(super) fn show(
         // Read-only on every confirmation (including a same-mount rename);
         // neither a focused action nor proof that cloud sync has completed.
         *y = paint_move_save_protection(ui, left, *y, width, s, c_dim);
-        if let Some(req) = format_preflight_space_line(g.size_on_disk, r.same_mount) {
+        let now = std::time::Instant::now();
+        let probe = r.observe_space(now, |delay| ui.ctx().request_repaint_after(delay));
+        if let Some(req) = format_shortfall_required_line(probe.as_ref())
+            .or_else(|| format_preflight_space_line(g.size_on_disk, r.same_mount))
+        {
             *y = paint::wrapped(
                 ui.painter(),
                 pos2(left, *y),
@@ -3491,8 +3512,6 @@ pub(super) fn show(
             .bottom()
                 + 10.0 * s;
         }
-        let now = std::time::Instant::now();
-        let probe = r.observe_space(now, |delay| ui.ctx().request_repaint_after(delay));
         let shader_font = w::font(17.0 * s);
         let reserved = shader_cache_reserved_height(ui.painter(), shader_font.clone(), c_dim, width);
         if let Some(text) = r.observe_shader_cache(g, ui.ctx(), now) {
@@ -4454,6 +4473,42 @@ fn cancel_with_a_ready_second_probe_does_not_dispatch_or_attempt_ui_rollback() {
     assert_eq!(review_step(false, Some(10), Some(&Err(StorageError::LibraryChanged))),
         ReviewStep::Refuse(StorageError::LibraryChanged));
 }
+
+#[cfg(test)]
+#[test]
+fn m46q_move_final_live_shortfall_replaces_all_prior_confirmation_evidence() {
+    let cap = ReviewedSpace {
+        bytes: 8_192,
+        valid_until: std::time::Instant::now() + SPACE_REVIEW_TTL,
+    };
+    let final_slot = FinalSlot::default();
+    let report = checked_move_space(
+        || Ok(cap.bytes), Some((cap, std::sync::Arc::downgrade(&final_slot))), || true,
+        || Err(MovePreflightError::InsufficientSpace {
+            required_bytes: 9_216, margin_bytes: 512, available_bytes: 4_096,
+        }),
+    );
+    assert_eq!(report, Err(StorageError::Insufficient { required: 9_216, available: 4_096 }));
+    assert!(final_slot.get().is_none(), "a known shortfall is not a dispatch mailbox receipt");
+    assert_eq!(review_step(false, Some(cap.bytes), Some(&report)), ReviewStep::Wait);
+    assert_eq!(review_step(true, Some(cap.bytes), Some(&report)), ReviewStep::Cancel);
+    let error = report.unwrap_err();
+    let probe = SpaceProbe::Ready(Err(error));
+    assert_eq!(probe.confirmation_action(Some(cap)), SpaceAction::Recheck);
+    assert!(move_space_action_readable(Some(&report), false));
+}
+
+#[cfg(test)]
+#[test]
+fn m46q_move_shortfall_uses_latest_exact_required_amount() {
+    let probe = Err(StorageError::Insufficient { required: 9_216, available: 4_096 });
+    let actual = t!("Space required: {size}", size = super::install::capacity_bound(9_216, true));
+    assert_eq!(format_shortfall_required_line(Some(&probe)).as_deref(), Some(actual.as_str()));
+    assert!(format_shortfall_required_line(None).is_none());
+    assert!(format_shortfall_required_line(Some(&Ok(8_192))).is_none());
+    assert!(format_shortfall_required_line(Some(&Err(StorageError::SpaceUnknown))).is_none());
+}
+
 
 #[cfg(test)]
 #[test]

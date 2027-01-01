@@ -1329,4 +1329,73 @@ mod tests {
         assert_eq!(raster_len(1, MAX_SHOT_DIM + 1), Err(CropError::InvalidSelection));
         assert_eq!(raster_len(3000, 4000), Err(CropError::TooLarge));
     }
+
+    #[test]
+    fn m46u_rotated_reverse_crop_cancels_old_dpi_release_and_uses_oriented_pixels() {
+        use super::super::{
+            CropSurface, apply_crop_drag, crop_screen_rect, fit_crop_canvas, full_crop_rect,
+        };
+        use egui::{Event, Id, LayerId, Order, Rect, TouchDeviceId, TouchId, TouchPhase, pos2, vec2};
+
+        let raw = asymmetric_opaque_rgba();
+        let source = encode_png_with_exif(&raw, Some(exif_orientation_chunk(6)));
+        let oriented = decode_pixels(&source).unwrap();
+        let size = oriented.dimensions();
+        assert_eq!(size, (4, 6));
+        assert_eq!(oriented.get_pixel(0, 0), raw.get_pixel(0, 3));
+        let layer = LayerId::new(Order::Foreground, Id::new("rotated-crop"));
+        let surface = |origin, width, height, pixels_per_point| {
+            let area = Rect::from_min_size(origin, vec2(width, height));
+            let canvas = fit_crop_canvas(area, size).unwrap();
+            CropSurface { canvas, hit: canvas, pixels_per_point, layer }
+        };
+        let first = surface(pos2(30.125, 51.75), 247.7, 137.9, 1.0);
+        let reopened = surface(pos2(60.875, 71.375), 214.4, 101.25, 1.5);
+        assert!(first.canvas.width() < 247.7 && reopened.canvas.width() < 214.4);
+        let touch = |id, phase, pos| Event::Touch {
+            device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None,
+        };
+        let owner = |_| Some(layer);
+        let mut rect = full_crop_rect(size);
+        let mut drag = None;
+        let mut drained = false;
+        let provisional = CropRect { x: 1, y: 1, width: 2, height: 3 };
+        let before = crop_screen_rect(size, provisional, first.canvas);
+        assert!(apply_crop_drag(
+            size, &mut rect, &mut drag, &mut drained, Some(first),
+            &[touch(7, TouchPhase::Start, before.max), touch(7, TouchPhase::Move, before.min)],
+            false, true, false, owner,
+        ));
+        assert_eq!(rect, provisional);
+
+        // Layout/DPI replacement retires the held drag even if its Up is
+        // delivered in the replacement surface's first frame.
+        assert!(apply_crop_drag(
+            size, &mut rect, &mut drag, &mut drained, Some(reopened),
+            &[touch(7, TouchPhase::End, before.min)],
+            false, false, false, owner,
+        ));
+        assert_eq!(rect, full_crop_rect(size));
+        assert!(drag.is_none() && !drained);
+
+        let expected = CropRect { x: 2, y: 3, width: 1, height: 2 };
+        let projected = crop_screen_rect(size, expected, reopened.canvas);
+        assert!(apply_crop_drag(
+            size, &mut rect, &mut drag, &mut drained, Some(reopened),
+            &[touch(8, TouchPhase::Start, projected.max), touch(8, TouchPhase::Move, projected.min),
+              touch(8, TouchPhase::End, projected.min)],
+            false, false, false, owner,
+        ));
+        assert_eq!(rect, expected);
+        assert!(drag.is_none());
+
+        let pixels = crop_pixels(&oriented, rect).unwrap();
+        assert_eq!(small_preview(&pixels), pixels);
+        let decoded = decode_pixels(&encode_pixels(&pixels).unwrap()).unwrap();
+        assert_eq!(decoded.dimensions(), (1, 2));
+        // EXIF 6: oriented (x, y) came from raw (y, raw_height - 1 - x).
+        assert_eq!(decoded.get_pixel(0, 0), raw.get_pixel(3, 1));
+        assert_eq!(decoded.get_pixel(0, 1), raw.get_pixel(4, 1));
+        assert_eq!(decode_pixels(&source).unwrap(), oriented);
+    }
 }

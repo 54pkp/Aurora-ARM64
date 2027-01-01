@@ -842,7 +842,7 @@ pub(crate) struct History {
     personal_vote: PersonalVoteVisit,
     description_page: Option<(Id, usize)>,
     detail_launch_epoch: u64,
-    confirm_unsubscribe: Option<UnsubscribeTarget>,
+    confirm_unsubscribe: Option<UnsubscribeReview>,
     manual_sync_activation: WorkshopActivation<ManualSyncPress>,
     manual_syncs: BTreeMap<AppId, SyncTicket>,
     transfer_local_revision: Option<u64>,
@@ -985,6 +985,17 @@ struct UnsubscribeTarget {
     owner: SteamId,
     app: AppId,
     item: u64,
+}
+
+// Review navigation survives a different item's catalog invalidation, but
+// its original membership evidence never does. Bind any recovery read to
+// the opened confirmation visit, not merely the reusable sentinel route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnsubscribeReview {
+    target: UnsubscribeTarget,
+    visit: DetailVisit,
+    rechecking: bool,
+    recheck_positive: Option<u64>,
 }
 
 enum UnsubscribeDecision {
@@ -1460,21 +1471,37 @@ fn finish_subscribed_catalog_result(
     incoming: &[WorkshopEntry],
     request_id: u64,
 ) -> bool {
-    // Every nonblank search page is sliced from a fresh, complete scan.
-    // A changed source order can move a matching ID across the boundary
-    // between two individually valid scans. Do not certify it on both pages.
     // Account, app, language and committed term changes reset this receipt.
     let Some(shown) = receipt.shown_page().filter(|shown| {
-        has_search && shown.abs_diff((*page).max(1)) == 1
+        shown.abs_diff((*page).max(1)) == 1
     }) else {
         return receipt.finish(request_id, true);
     };
-    if !incoming.iter().any(|row| shown_items.iter().any(|old| old.id == row.id)) {
+    let ambiguous = if has_search {
+        // Each search page is sliced from a fresh, complete scan. Changed
+        // source order can move an ID across an otherwise valid boundary.
+        incoming.iter().any(|row| shown_items.iter().any(|old| old.id == row.id))
+    } else if shown_items.len() == CATALOG_PAGE_SIZE as usize
+        && incoming.len() == CATALOG_PAGE_SIZE as usize
+    {
+        // Per-page native replies can carry the right offset and total but
+        // repeat the entire previous page. Only compare full distinct sets;
+        // legitimate partial overlap and proven empty tails remain valid.
+        let ids = |rows: &[WorkshopEntry]| {
+            rows.iter().filter_map(|row| (row.id != 0).then_some(row.id))
+                .collect::<BTreeSet<_>>()
+        };
+        let shown_ids = ids(shown_items);
+        shown_ids.len() == CATALOG_PAGE_SIZE as usize && shown_ids == ids(incoming)
+    } else {
+        false
+    };
+    if !ambiguous {
         return receipt.finish(request_id, true);
     }
 
     // A stale reply cannot fail or rewrite the current cursor. For the
-    // matched overlap, keep the last accepted page and let Refresh re-read
+    // matched ambiguous reply, keep the last accepted page and let Refresh re-read
     // that page in current source order before the user pages again.
     if receipt.finish(request_id, false) {
         *page = shown;
@@ -1639,6 +1666,56 @@ impl History {
         self.sub_revision = 0;
         self.sub_total = 0;
         self.sub_items.clear();
+    }
+
+    fn unsubscribe_review_available(&self, target: UnsubscribeTarget) -> Option<bool> {
+        let review = self.confirm_unsubscribe.filter(|r| r.target == target)?;
+        if self.disconnected || self.owner != target.owner || self.catalog_app != target.app
+            || self.detail_launch_epoch != review.visit.launch_epoch || self.language != review.visit.language
+            || self.blocked.contains_key(&(target.app, target.item))
+            || self.unconfirmed(target.app, target.item).is_some()
+            || self.is_subscribed_in_view(target.app, target.item) == Some(false)
+        {
+            return None;
+        }
+        if review.rechecking {
+            // Navigation/Cancel only; don't grant a mutation from the
+            // retired catalog, an unrelated success or an absent row.
+            return Some(false);
+        }
+        (self.actionable_item(target.app, target.item)
+            && self.is_subscribed_in_view(target.app, target.item) == Some(true)).then_some(true)
+    }
+
+    fn retire_subscribed_for_mutation(&mut self, ticket: WorkshopMutationTicket) {
+        let other = self.confirm_unsubscribe.filter(|r| r.target.owner == ticket.owner
+            && r.target.app == ticket.app_id && r.target.item != ticket.file_id
+            && self.unsubscribe_review_available(r.target) == Some(true));
+        self.retire_subscribed_after_mutation();
+        if let Some(review) = other
+            && self.unsubscribe_review_available(review.target).is_none()
+            && let Some(current) = self.confirm_unsubscribe.as_mut().filter(|r| **r == review)
+        {
+            current.rechecking = true;
+            current.recheck_positive = None;
+        }
+    }
+
+    fn complete_unsubscribe_recheck(&mut self, visit: DetailVisit) -> bool {
+        let Some(review) = self.confirm_unsubscribe.filter(|r| r.rechecking && r.visit == visit) else {
+            return false;
+        };
+        if self.unsubscribe_review_available(review.target) != Some(false)
+            || !self.detail_read.as_ref().is_some_and(|r| r.visit == visit
+                && review.recheck_positive == Some(r.ticket.attempt)
+                && matches!(r.state, DetailReadState::Ready))
+            || !self.actionable_item(visit.app, visit.item)
+            || self.is_subscribed_in_view(visit.app, visit.item) != Some(true)
+        {
+            return false;
+        }
+        self.confirm_unsubscribe = Some(UnsubscribeReview { rechecking: false, recheck_positive: None, ..review });
+        true
     }
 
     fn retire_subscribed_after_mutation(&mut self) {
@@ -2095,7 +2172,7 @@ impl History {
             reason
         };
         self.blocked.insert((app, file), reason);
-        if self.confirm_unsubscribe.is_some_and(|target| (target.app, target.item) == (app, file)) {
+        if self.confirm_unsubscribe.is_some_and(|review| (review.target.app, review.target.item) == (app, file)) {
             self.confirm_unsubscribe = None;
         }
         if self.catalog_app == app {
@@ -2190,10 +2267,22 @@ impl History {
             DetailReadState::Received(result) => {
                 // A failure never creates a Record or overwrites last-known
                 // subscription/installed evidence. Moderation is not absence.
+                // A successful detail response can still omit positive
+                // membership evidence. Do not confuse Ready or cached
+                // subscription with this review's exact fresh positive.
+                let positive = result.as_ref().as_ref().is_ok_and(|item| item.subscribed)
+                    && self.subscription_read_fresh(visit.app, visit.item, read.ticket.attempt);
                 let applied = (*result).and_then(|item|
                     self.apply_detail_item(visit.app, visit.item, &item, read.ticket.attempt));
                 match applied {
-                    Ok(()) => DetailReadState::Ready,
+                    Ok(()) => {
+                        if let Some(review) = self.confirm_unsubscribe.as_mut()
+                            .filter(|r| r.rechecking && r.visit == visit)
+                        {
+                            review.recheck_positive = positive.then_some(read.ticket.attempt);
+                        }
+                        DetailReadState::Ready
+                    },
                     Err(reason) => {
                         // This staged reply belongs to the exact current detail read.
                         // An exact Rejected reply retires the old action projection
@@ -2478,10 +2567,10 @@ impl History {
                 row.change = Some(ticket.subscribe);
                 row.change_error = None;
                 if self.catalog_app == ticket.app_id {
-                    self.retire_subscribed_after_mutation();
+                    self.retire_subscribed_for_mutation(*ticket);
                 }
-                if self.confirm_unsubscribe.is_some_and(|target| target.owner == ticket.owner
-                    && target.app == ticket.app_id && target.item == ticket.file_id) {
+                if self.confirm_unsubscribe.is_some_and(|review| review.target.owner == ticket.owner
+                    && review.target.app == ticket.app_id && review.target.item == ticket.file_id) {
                     self.confirm_unsubscribe = None;
                 }
             }
@@ -3497,32 +3586,54 @@ fn begin_unsubscribe(bp: &mut BigPicture, target: UnsubscribeTarget, now: f64) {
     bp.focus.current = Some(subscription_row(target));
     bp.focus.by_pointer = false;
     bp.open(Page::Workshop(target.owner, target.app, Some(UNSUBSCRIBE_REVIEW)), now);
-    bp.workshop.confirm_unsubscribe = Some(target);
+    bp.workshop.confirm_unsubscribe = Some(UnsubscribeReview {
+        target, visit: unsubscribe_review_visit(bp, target), rechecking: false, recheck_positive: None,
+    });
     let cancel = UnsubscribeChoice::Cancel.focus_id(target);
     bp.focus.current = Some(cancel);
     bp.preferred = Some(cancel);
     bp.focus.moved = true;
 }
 
+fn unsubscribe_review_visit(bp: &BigPicture, target: UnsubscribeTarget) -> DetailVisit {
+    let parent = match bp.stack.iter().rev().nth(2) {
+        Some(Page::Workshop(owner, app, Some(item))) if (*owner, *app) == (target.owner, target.app)
+            && *item != UNSUBSCRIBE_REVIEW => Some(*item),
+        _ => None,
+    };
+    DetailVisit { owner: target.owner, app: target.app, item: target.item,
+        launch_epoch: bp.workshop.detail_launch_epoch, language: bp.workshop.language,
+        page_epoch: bp.page_focus_epoch, parent }
+}
+
 fn review_target(bp: &BigPicture, owner: SteamId, app: AppId) -> Option<UnsubscribeTarget> {
-    let target = bp.workshop.confirm_unsubscribe?;
+    let review = bp.workshop.confirm_unsubscribe?;
+    let target = review.target;
     (target.owner == owner && target.owner == bp.workshop.owner && target.app == app && target.item != 0
         && bp.page() == Page::Workshop(owner, app, Some(UNSUBSCRIBE_REVIEW))
-        && bp.stack.iter().rev().nth(1) == Some(&Page::Workshop(owner, app, Some(target.item))))
+        && bp.stack.iter().rev().nth(1) == Some(&Page::Workshop(owner, app, Some(target.item)))
+        && review.visit == unsubscribe_review_visit(bp, target))
         .then_some(target)
 }
 
 fn finish_unsubscribe(bp: &mut BigPicture, target: UnsubscribeTarget, decision: UnsubscribeDecision, now: f64) -> Option<Command> {
     if review_target(bp, target.owner, target.app) != Some(target) { return None; }
+    let command = match decision {
+        UnsubscribeDecision::Cancel => None,
+        UnsubscribeDecision::Send(command) => {
+            if bp.workshop.unsubscribe_review_available(target) != Some(true) { return None; }
+            // Do not pop on a stale or rejected admission. The navigation
+            // edge belongs to actual Cancel or this exact admitted action.
+            Some(bp.workshop.track_command(target, command)?)
+        }
+    };
     bp.workshop.confirm_unsubscribe = None;
+    bp.workshop.align_detail_visit(None);
     bp.back(now);
     bp.focus.current = Some(subscription_row(target));
     bp.focus.by_pointer = false;
     bp.focus.moved = true;
-    match decision {
-        UnsubscribeDecision::Cancel => None,
-        UnsubscribeDecision::Send(command) => bp.workshop.track_command(target, command),
-    }
+    command
 }
 
 fn dependency_row_id(owner: SteamId, link: DependencyLink) -> Id {
@@ -4448,7 +4559,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         });
     let detail_visit = presentation_visit.filter(|_| online
         && f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.launch_epoch != 0);
-    bp.workshop.align_detail_visit(detail_visit);
+    let review_visit = review_target(bp, owner, app).and_then(|target| {
+        bp.workshop.confirm_unsubscribe.filter(|r| r.target == target && r.rechecking
+            && bp.workshop.unsubscribe_review_available(target) == Some(false)).map(|r| r.visit)
+    }).filter(|_| session_ready);
+    bp.workshop.align_detail_visit(detail_visit.or(review_visit));
     if presentation_visit.is_none() {
         bp.workshop.description_page = None;
     }
@@ -4462,19 +4577,46 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     bp.preferred = Some(back_id);
 
     if selected == Some(UNSUBSCRIBE_REVIEW) {
-        let Some(target) = review_target(bp, owner, app).filter(|t| access == AccessState::Ready
-            && bp.workshop.actionable_item(app, t.item)
-            && bp.workshop.is_subscribed_in_view(app, t.item) == Some(true)) else {
+        // An unrelated accepted mutation can retire the entire subscribed
+        // page without settling the current reviewed item. Re-read only
+        // this exact item, once, on this review visit. Cancel stays available
+        // through a timeout; privacy/scope revocation retires the review.
+        let mut recovered = false;
+        if let Some(visit) = review_visit.filter(|_| mutation_ready && ui.ctx().current_pass_index() == 0) {
+            let now = Instant::now();
+            if let Some(ticket) = bp.workshop.start_detail_read(visit, now) {
+                f.app.client.send(Command::Hub(hub::Request::WorkshopItem { ticket }));
+                ui.ctx().request_repaint();
+            }
+            if let Some(remaining) = bp.workshop.poll_detail_read(visit, now) {
+                ui.ctx().request_repaint_after(remaining);
+            }
+            recovered = bp.workshop.complete_unsubscribe_recheck(visit);
+            if recovered {
+                // The first recovered frame still registers only Cancel.
+                // No release/held confirm from the unavailable surface can
+                // now be reinterpreted as a confirmed mutation.
+                bp.focus.current = Some(UnsubscribeChoice::Cancel.focus_id(
+                    UnsubscribeTarget { owner: visit.owner, app: visit.app, item: visit.item }));
+                bp.focus.by_pointer = false;
+                bp.focus.moved = true;
+                ui.ctx().request_repaint();
+            }
+        }
+        let Some(target) = review_target(bp, owner, app).filter(|&t| access == AccessState::Ready
+            && bp.workshop.unsubscribe_review_available(t).is_some()) else {
             bp.workshop.confirm_unsubscribe = None;
             bp.back(f.now);
             return 0.0;
         };
         bp.preferred = Some(UnsubscribeChoice::Cancel.focus_id(target));
-        let can_send = mutation_ready && !bp.workshop.detail(app, target.item).is_some_and(|r| r.pending.is_some());
+        let can_send = mutation_ready && !recovered
+            && bp.workshop.unsubscribe_review_available(target) == Some(true)
+            && !bp.workshop.detail(app, target.item).is_some_and(|r| r.pending.is_some());
         let (bottom, decision) = draw_unsubscribe_confirmation(ui, &mut bp.focus, &f.t, f.is_steam_skin(),
-            pos2(x, y), rw, s, target, access, can_send, active && !ui.ctx().will_discard(), bp.workshop.qa_frame.as_mut());
+            pos2(x, y), rw, s, target, access, can_send, active && !recovered && !ui.ctx().will_discard(), bp.workshop.qa_frame.as_mut());
         if let Some(decision) = decision {
-            if matches!(&decision, UnsubscribeDecision::Cancel) || mutation_active {
+            if matches!(&decision, UnsubscribeDecision::Cancel) || (mutation_active && can_send) {
                 if let Some(command) = finish_unsubscribe(bp, target, decision, f.now) { f.app.client.send(command); }
             }
             ui.ctx().request_repaint();
@@ -6201,10 +6343,150 @@ mod tests {
         (h, UnsubscribeTarget { owner: 41, app: 11, item: 7 })
     }
 
+    fn m46n_other_receipt_fixture() -> (BigPicture, UnsubscribeTarget, UnsubscribeTarget, WorkshopMutationTicket) {
+        let a = UnsubscribeTarget { owner: 41, app: 11, item: 7 };
+        let b = UnsubscribeTarget { item: 8, ..a };
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(a.owner);
+        bp.workshop.set_language("english");
+        bp.workshop.observe_detail_epoch(a.owner, 3);
+        bp.workshop.reset_catalog_for_app(a.app);
+        bp.workshop.active_tab = WorkshopTab::Subscribed;
+        bp.workshop.fixture_item(&detail());
+        let Some(Command::QueryNativeWorkshop { request_id, .. }) =
+            bp.workshop.list_query_command(a.app, WorkshopTab::Subscribed, "english", true, false)
+        else { panic!("real catalog request") };
+        let mut entries = Vec::new();
+        for id in [a.item, b.item] {
+            let Event::WorkshopResults { items, .. } = search_test_result(request_id, id)
+                else { unreachable!() };
+            entries.extend(items);
+        }
+        bp.workshop.event(&Event::WorkshopResults { request_id, total: 2, items: entries });
+        let at = bp.workshop.fixture_attempt(a.app, a.item, false);
+        bp.open(Page::Workshop(b.owner, b.app, None), 1.0);
+        bp.open(Page::Workshop(b.owner, b.app, Some(b.item)), 2.0);
+        assert!(bp.workshop.detail(b.app, b.item).is_none());
+        assert_eq!(bp.workshop.is_subscribed_in_view(b.app, b.item), Some(true));
+        begin_unsubscribe(&mut bp, b, 3.0);
+        assert_eq!(review_target(&bp, b.owner, b.app), Some(b));
+        assert_eq!(bp.workshop.unsubscribe_review_available(b), Some(true));
+        (bp, a, b, at)
+    }
+
+    #[test]
+    fn m46n_catalog_only_b_review_requires_fresh_exact_detail_after_a_receipt() {
+        let (mut bp, a, b, at) = m46n_other_receipt_fixture();
+        let now = Instant::now();
+        let old_visit = DetailVisit { owner: b.owner, app: b.app, item: b.item, launch_epoch: 3,
+            language: "english", page_epoch: bp.page_focus_epoch.wrapping_sub(1), parent: None };
+        let old = bp.workshop.start_detail_read(old_visit, now).unwrap();
+        bp.workshop.event(&Event::WorkshopMutationResult { ticket: at, result: Ok(()) });
+        assert_eq!(bp.workshop.is_subscribed_in_view(a.app, a.item), Some(false));
+        assert!(bp.workshop.sub_receipt.needs_initial_load() && bp.workshop.sub_items.is_empty());
+        assert_eq!(review_target(&bp, b.owner, b.app), Some(b));
+        assert_eq!(bp.workshop.unsubscribe_review_available(b), Some(false));
+        assert!(finish_unsubscribe(&mut bp, b, unsubscribe_choice(UnsubscribeChoice::Keep, b), 4.0).is_none());
+        assert_eq!(bp.page(), Page::Workshop(b.owner, b.app, Some(UNSUBSCRIBE_REVIEW)));
+        let visit = bp.workshop.confirm_unsubscribe.unwrap().visit;
+        bp.workshop.align_detail_visit(Some(visit));
+        let fresh = bp.workshop.start_detail_read(visit, now).unwrap();
+        assert_ne!(old, fresh);
+        assert!(bp.workshop.start_detail_read(visit, now).is_none());
+        let reply = Item { entry: file(b.item, b.app), subscribed: true, ..Default::default() };
+        bp.workshop.event(&Event::Hub(Response::WorkshopItem { ticket: old, result: Ok(reply.clone()) }));
+        bp.workshop.poll_detail_read(visit, now);
+        assert!(!bp.workshop.complete_unsubscribe_recheck(visit));
+        assert_eq!(bp.workshop.unsubscribe_review_available(b), Some(false));
+        bp.workshop.event(&Event::WorkshopMutationResult { ticket: at, result: Ok(()) });
+        bp.workshop.event(&Event::Hub(Response::WorkshopItem { ticket: fresh, result: Ok(reply) }));
+        bp.workshop.poll_detail_read(visit, now);
+        assert!(bp.workshop.complete_unsubscribe_recheck(visit));
+        assert!(!bp.workshop.complete_unsubscribe_recheck(visit));
+        assert_eq!(bp.workshop.unsubscribe_review_available(b), Some(true));
+        let Some(Command::WorkshopMutation(bt)) =
+            finish_unsubscribe(&mut bp, b, unsubscribe_choice(UnsubscribeChoice::Keep, b), 5.0)
+        else { panic!("only refreshed B may be admitted") };
+        assert_eq!((bt.owner, bt.app_id, bt.file_id, bt.subscribe), (b.owner, b.app, b.item, false));
+        assert_ne!(at, bt);
+        assert_eq!(bp.page(), Page::Workshop(b.owner, b.app, Some(b.item)));
+        assert_eq!(bp.focus.current, Some(subscription_row(b)));
+        assert!(finish_unsubscribe(&mut bp, b, unsubscribe_choice(UnsubscribeChoice::Keep, b), 6.0).is_none());
+        assert_eq!(bp.workshop.detail(b.app, b.item).unwrap().pending, Some(bt));
+    }
+
+    #[test]
+    fn m46n_review_timeout_cancel_and_access_retirement_do_not_admit_keep() {
+        for outcome in [WorkshopItemFailure::TimedOut, WorkshopItemFailure::Hidden] {
+            let (mut bp, _, b, at) = m46n_other_receipt_fixture();
+            bp.workshop.event(&Event::WorkshopMutationResult { ticket: at, result: Ok(()) });
+            let visit = bp.workshop.confirm_unsubscribe.unwrap().visit;
+            let now = Instant::now();
+            bp.workshop.align_detail_visit(Some(visit));
+            let fresh = bp.workshop.start_detail_read(visit, now).unwrap();
+            bp.workshop.event(&Event::Hub(Response::WorkshopItem { ticket: fresh, result: Err(outcome) }));
+            bp.workshop.poll_detail_read(visit, now);
+            assert!(!bp.workshop.complete_unsubscribe_recheck(visit));
+            assert!(finish_unsubscribe(&mut bp, b, unsubscribe_choice(UnsubscribeChoice::Keep, b), 4.0).is_none());
+            assert!(!bp.workshop.subscription_barriers.contains_key(&(b.app, b.item)));
+            if outcome == WorkshopItemFailure::TimedOut {
+                assert_eq!(bp.workshop.unsubscribe_review_available(b), Some(false));
+                let ctx = egui::Context::default();
+                let mut ui_textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(540.0, 360.0));
+                let keep = UnsubscribeChoice::Keep.focus_id(b);
+                let cancel = UnsubscribeChoice::Cancel.focus_id(b);
+                bp.focus.current = Some(keep);
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, true);
+                    let (_, decision) = draw_unsubscribe_confirmation(ui, &mut bp.focus, &ui::Theme::default(),
+                        true, pos2(10.0, 8.0), 480.0, 1.0, b, AccessState::Ready, false, true, None);
+                    assert!(decision.is_none());
+                    assert!(!bp.focus.exists(keep) && bp.focus.exists(cancel));
+                    bp.focus.end(&[cancel], cancel);
+                });
+                ui_textures.finish(&mut output);
+                assert!(finish_unsubscribe(&mut bp, b, UnsubscribeDecision::Cancel, 5.0).is_none());
+                assert_eq!(bp.page(), Page::Workshop(b.owner, b.app, Some(b.item)));
+                assert_eq!(bp.focus.current, Some(subscription_row(b)));
+            } else {
+                assert!(review_target(&bp, b.owner, b.app).is_none());
+                assert!(bp.workshop.confirm_unsubscribe.is_none());
+            }
+        }
+        // A success with no positive membership is not permission.
+        let (mut bp, _, b, at) = m46n_other_receipt_fixture();
+        bp.workshop.event(&Event::WorkshopMutationResult { ticket: at, result: Ok(()) });
+        let visit = bp.workshop.confirm_unsubscribe.unwrap().visit;
+        let now = Instant::now();
+        let ticket = bp.workshop.start_detail_read(visit, now).unwrap();
+        bp.workshop.event(&Event::Hub(Response::WorkshopItem { ticket,
+            result: Ok(Item { entry: file(b.item, b.app), subscribed: false, ..Default::default() }) }));
+        bp.workshop.poll_detail_read(visit, now);
+        assert!(!bp.workshop.complete_unsubscribe_recheck(visit));
+        assert_eq!(bp.workshop.unsubscribe_review_available(b), Some(false));
+        assert!(finish_unsubscribe(&mut bp, b, unsubscribe_choice(UnsubscribeChoice::Keep, b), 4.0).is_none());
+        assert!(finish_unsubscribe(&mut bp, b, UnsubscribeDecision::Cancel, 5.0).is_none());
+        let (mut bp, _, b, at) = m46n_other_receipt_fixture();
+        bp.workshop.event(&Event::WorkshopMutationResult { ticket: at, result: Ok(()) });
+        let old_visit = bp.workshop.confirm_unsubscribe.unwrap().visit;
+        bp.back(4.0);
+        begin_unsubscribe(&mut bp, b, 5.0);
+        assert_ne!(bp.workshop.confirm_unsubscribe.unwrap().visit, old_visit);
+        assert!(!bp.workshop.complete_unsubscribe_recheck(old_visit));
+        assert_ne!(bp.workshop.unsubscribe_review_available(b), Some(true));
+        bp.workshop.event(&Event::Link(client::Link::Offline));
+        assert!(bp.workshop.confirm_unsubscribe.is_none());
+        assert!(review_target(&bp, b.owner, b.app).is_none());
+    }
+
     #[test]
     fn disconnect_cancels_open_unsubscribe_without_dispatching_a_local_action() {
         let (mut history, target) = tracked_fixture();
-        history.confirm_unsubscribe = Some(target);
+        history.confirm_unsubscribe = Some(UnsubscribeReview { target,
+            visit: DetailVisit { owner: target.owner, launch_epoch: history.detail_launch_epoch,
+                app: target.app, item: target.item, language: history.language, page_epoch: 1, parent: None },
+            rechecking: false, recheck_positive: None });
         history.event(&Event::Link(client::Link::Offline));
         assert!(history.confirm_unsubscribe.is_none());
         assert!(history.track_command(target, Command::UnsubscribeWorkshop {
@@ -9376,6 +9658,57 @@ mod tests {
         assert!(h.browse_items.is_empty());
         assert!(h.sub_items.is_empty());
         assert!(h.submitted_search.is_empty());
+    }
+
+    #[test]
+    fn m46v_unsearched_subscribed_keeps_last_page_on_a_repeated_full_reply() {
+        let mut h = History::default();
+        h.bind(41);
+        h.set_language("english");
+        h.reset_catalog_for_app(620);
+        let tab = WorkshopTab::Subscribed;
+        h.active_tab = tab;
+        let first_ids = (1..=30).collect::<Vec<_>>();
+        let repeated = first_ids.iter().copied().rev().collect::<Vec<_>>();
+        let next_ids = (30..=59).collect::<Vec<_>>();
+        let reply = |request_id, total, ids: &[u64]| Event::WorkshopResults {
+            request_id,
+            total,
+            items: ids.iter().map(|&id| WorkshopEntry {
+                id, title: "Same title".into(), ..Default::default()
+            }).collect(),
+        };
+        let first = search_test_request(&mut h, tab, true, false, 1, "");
+        h.event(&reply(first, 60, &first_ids));
+        let anchor = ListAnchor { owner: 41, app: 620, item: 30, neighbor: Some(29) };
+        h.catalog_return = Some((tab, 1, anchor));
+
+        h.sub_page = 2;
+        let stale = search_test_request(&mut h, tab, true, true, 2, "");
+        h.event(&reply(stale, 90, &repeated));
+        assert!(h.sub_receipt.failed());
+        assert_eq!((h.sub_receipt.shown_page(), h.sub_page), (Some(1), 1));
+        assert_eq!((h.sub_revision, h.sub_total), (first, 60));
+        assert_eq!(h.sub_items.iter().map(|item| item.id).collect::<Vec<_>>(), first_ids);
+        assert_eq!(h.catalog_return, Some((tab, 1, anchor)));
+
+        let refresh = search_test_request(&mut h, tab, true, true, 1, "");
+        h.event(&reply(stale, 90, &repeated));
+        assert!(h.sub_receipt.loading());
+        h.event(&reply(refresh, 60, &first_ids));
+        assert_eq!(h.sub_revision, refresh);
+
+        h.sub_page = 2;
+        let next = search_test_request(&mut h, tab, true, true, 2, "");
+        h.event(&reply(next, 60, &next_ids));
+        assert_eq!((h.sub_receipt.shown_page(), h.sub_revision), (Some(2), next));
+        assert_eq!(h.sub_items.iter().map(|item| item.id).collect::<Vec<_>>(), next_ids);
+
+        h.sub_page = 1;
+        let back = search_test_request(&mut h, tab, true, true, 1, "");
+        h.event(&reply(back, 60, &first_ids));
+        assert_eq!((h.sub_receipt.shown_page(), h.sub_revision), (Some(1), back));
+        assert_eq!(h.sub_items.iter().map(|item| item.id).collect::<Vec<_>>(), first_ids);
     }
 
     #[test]

@@ -2333,16 +2333,27 @@ fn reconcile_wizard_test_rows(
     // A pointer started against the previous layout cannot activate the
     // re-painted row. Pad focus, however, is independent of list order.
     bp.focus.retire_drawer_pointer_for_repaint();
-    let focused = bp.focus.current.or(bp.settings.last_focus)
-        .and_then(|id| old.rows.iter().find(|row| row.id == id));
-    if focused.is_some_and(|row| !rows.contains(row)) {
-        let refresh = controller_calibration_row_id("ctrl-refresh");
-        bp.focus.take_press();
-        bp.settings.pending_step = None;
-        bp.focus.redirect_direction(refresh);
-        bp.settings.last_focus = Some(refresh);
-        bp.settings.rows_paused = None;
-    }
+    let focused = bp.focus.current.or(bp.settings.last_focus);
+    let Some(id) = focused else { return; };
+    let mut old_matches = old.rows.iter().filter(|row| row.id == id);
+    let Some(before) = old_matches.next() else { return; };
+    let mut new_matches = rows.iter().filter(|row| row.id == id);
+    let after = new_matches.next().filter(|_| new_matches.next().is_none());
+    let prior_unique = old_matches.next().is_none();
+    if prior_unique && after == Some(before) { return; }
+
+    // A caption/capability update is not a disconnect when the same unique,
+    // generation-bound endpoint still owns the row. Retire the old input
+    // presentation regardless; keeping focus never carries its activation.
+    bp.focus.take_press();
+    bp.settings.pending_step = None;
+    let same_connection = prior_unique
+        && before.generation.is_some_and(|generation| generation != 0)
+        && after.is_some_and(|row| row.generation == before.generation);
+    let target = if same_connection { id } else { controller_calibration_row_id("ctrl-refresh") };
+    bp.focus.redirect_direction(target);
+    bp.settings.last_focus = Some(target);
+    bp.settings.rows_paused = None;
 }
 
 pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, panel: ControllerPanel) -> Vec<Row> {
@@ -3434,6 +3445,47 @@ mod ui_w06_settings_controller {
         reconcile_wizard_test_rows(&mut bp, &ctx, visit, vec![row(key, 10), row(other, 8)]);
         assert_eq!(bp.focus.current, Some(refresh));
     }
+
+
+    #[test]
+    fn m46u_wizard_reorder_keeps_qualified_device_when_its_caption_refreshes() {
+        let ctx = Context::default();
+        let mut bp = fixture_page();
+        let panel = ControllerPanel::Calibration(controller_wizard::Step::RightStick);
+        let visit = controller_wizard::WizardVisit::capture(Some(panel), 1, 0, ctx.viewport_id()).unwrap();
+        let target = controller_calibration_row_id(&pad_details::controller_test_row_key(&fixture_pad("selected")));
+        let peer = controller_calibration_row_id(&pad_details::controller_test_row_key(&fixture_pad("other")));
+        let old = WizardTestRow { id: target, generation: Some(7), name: "Twin".into(), has_gyro: false };
+        let sibling = WizardTestRow { id: peer, generation: Some(8), name: "Twin".into(), has_gyro: false };
+        let renamed = WizardTestRow { name: "Twin Controller".into(), ..old.clone() };
+        bp.focus.current = Some(target);
+        bp.settings.last_focus = Some(target);
+        reconcile_wizard_test_rows(&mut bp, &ctx, visit, vec![old, sibling.clone()]);
+        reconcile_wizard_test_rows(&mut bp, &ctx, visit, vec![sibling.clone(), renamed.clone()]);
+        assert_eq!(bp.focus.current, Some(target), "same qualified connection owns the repainted row");
+        assert_eq!(bp.settings.last_focus, Some(target));
+        reconcile_wizard_test_rows(&mut bp, &ctx, visit, vec![sibling.clone()]);
+        let refresh = controller_calibration_row_id("ctrl-refresh");
+        assert_eq!(bp.focus.current, Some(refresh));
+        reconcile_wizard_test_rows(&mut bp, &ctx, visit, vec![sibling, renamed]);
+        assert_eq!(bp.focus.current, Some(refresh), "a removed target cannot inherit its old focus");
+    }
+
+    #[test]
+    fn m46u_wizard_never_retains_a_duplicated_live_row_identity() {
+        let ctx = Context::default();
+        let mut bp = fixture_page();
+        let panel = ControllerPanel::Calibration(controller_wizard::Step::Gyro);
+        let visit = controller_wizard::WizardVisit::capture(Some(panel), 1, 0, ctx.viewport_id()).unwrap();
+        let target = controller_calibration_row_id(&pad_details::controller_test_row_key(&fixture_pad("selected")));
+        let row = WizardTestRow { id: target, generation: Some(7), name: "Twin".into(), has_gyro: true };
+        let other_generation = WizardTestRow { generation: Some(9), ..row.clone() };
+        bp.focus.current = Some(target);
+        reconcile_wizard_test_rows(&mut bp, &ctx, visit, vec![row.clone()]);
+        reconcile_wizard_test_rows(&mut bp, &ctx, visit, vec![other_generation, row]);
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-refresh")));
+    }
+
 
     #[test]
     fn m27u_gyro_wizard_back_returns_to_deadzone_and_replacement_retires_last_focus() {

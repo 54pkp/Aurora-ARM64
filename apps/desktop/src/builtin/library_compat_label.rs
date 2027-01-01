@@ -102,4 +102,46 @@ mod tests {
             assert!(blank.odin3_runtime_note.contains("Odin 3 ARM64"));
         });
     }
+
+    #[test]
+    fn official_badge_and_filter_do_not_promote_unknown_wire_values() {
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let prefix = steam_deck_filter_heading();
+                assert_eq!(steam_deck_filter_chip(None), format!("{prefix} · {}", t!("All")));
+                for deck in u8::MIN..=u8::MAX {
+                    let expected = match deck {
+                        1 => t!("Unsupported"),
+                        2 => t!("Playable"),
+                        3 => t!("Verified"),
+                        _ => t!("Unknown"),
+                    };
+                    let label = format!("{prefix} · {expected}");
+                    assert_eq!(steam_deck_filter_chip(Some(deck)), label, "{lang:?}/{deck} filter");
+                    let summary = compatibility_summary(deck, None);
+                    assert_eq!(summary.official_deck_badge, label, "{lang:?}/{deck} summary");
+                    assert_eq!(summary.odin3_runtime_note, odin3_compatibility_disclaimer());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn native_arm_runtime_hint_never_certifies_unknown_deck_rating() {
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let on_deck = compatibility_summary(3, None);
+                let deck_unknown = steam_deck_filter_chip(Some(0));
+                assert_ne!(on_deck.official_deck_badge, deck_unknown);
+                let empty = compatibility_summary(0, Some(" \r\n\u{3000}\t "));
+                assert_eq!(empty.official_deck_badge, deck_unknown);
+                assert_eq!(empty.odin3_runtime_note, odin3_compatibility_disclaimer());
+
+                let hint = "Native ARM64";
+                let ready_to_try = compatibility_summary(0, Some(" \tNative ARM64\u{3000}"));
+                assert_eq!(ready_to_try.official_deck_badge, deck_unknown);
+                assert_eq!(ready_to_try.odin3_runtime_note, format!("{}: {hint}", odin3_runtime_note_label()));
+            });
+        }
+    }
 }

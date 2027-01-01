@@ -814,6 +814,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn w53_queued_older_edit_cannot_replace_confirmed_filter() {
+        use std::{pin::pin, sync::Arc};
+        for kind in [0u8, 3] {
+            for (stale_preflight, retire) in [(&[][..], false), (&[0x70, 1][..], false),
+                (&[0x70, 0][..], true)]
+            {
+                let lane = QueueReadLane::default();
+                let write = Query::new(kind, Some(displayed(kind, jp(), 4, false, true))).unwrap();
+                let current_visit = Arc::new(());
+                let (current_tx, current_rx) = oneshot::channel();
+                let (entered, mut paused) = oneshot::channel();
+                let (resume, wait) = oneshot::channel();
+                let current_wire = PausedExchange {
+                    wire: ConflictWire::new(i32::from(kind),
+                        settings(&[0x70, 0, 0x68, 0, 0xa2, 1, 2, 0xf0, 0x09]),
+                        settings(&[0x70, 1, 0x68, 0])),
+                    pause_on_ack: true, gate: Mutex::new(Some((entered, wait))),
+                };
+                let mut current = pin!(exchange_with_reply(
+                    &current_wire, &lane, write, Arc::downgrade(&current_visit), current_tx, || true,
+                ));
+                poll_pending_once(current.as_mut()).await;
+                paused.try_recv().expect("the current write is holding the queue lane");
+
+                // Another edit bound to the previously displayed value cannot
+                // overtake the current save, even with the same queue and intent.
+                let old_visit = Arc::new(());
+                let (old_tx, old_rx) = oneshot::channel();
+                let old_wire = ConflictWire::new(i32::from(kind),
+                    settings(stale_preflight), settings(&[]));
+                let mut old = pin!(exchange_with_reply(
+                    &old_wire, &lane, write, Arc::downgrade(&old_visit), old_tx, || true,
+                ));
+                poll_pending_once(old.as_mut()).await;
+                assert!(old_wire.calls.lock().unwrap().is_empty());
+                let _keep_old_visit = if retire { drop(old_visit); None } else { Some(old_visit) };
+
+                resume.send(()).unwrap();
+                current.await;
+                let saved = current_rx.await.unwrap().unwrap();
+                assert!(saved.matches_request(kind, Some((4, true))));
+                assert_eq!((saved.verification, saved.values[4]), (Verification::Matched, Some(true)));
+                assert_eq!(&*current_wire.wire.calls.lock().unwrap(), &["read", "change", "read"]);
+
+                old.await;
+                let error = old_rx.await.unwrap().unwrap_err();
+                if retire {
+                    assert_eq!(error, EXPIRED);
+                    assert!(old_wire.calls.lock().unwrap().is_empty());
+                } else {
+                    // Empty or now-equal preflight cannot replace the confirmed
+                    // value with Unknown or report a successful replay/no-op.
+                    assert_eq!(&*old_wire.calls.lock().unwrap(), &["read"]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn expired_preflight_cannot_send_or_publish() {
         let query = Query::new(0, Some(displayed(0, jp(), 0, false, true))).unwrap();
         let mut wire = Fixture::new([Some(false)]);

@@ -426,8 +426,8 @@ impl Scene {
             .or_else(|| cards.iter().position(|card| card.app_id != 0))
     }
 
-    fn reanchor_neutral_resume_gap(&mut self, now: f64, hold: bool, same_visible_resident: bool) {
-        if !same_visible_resident || !now.is_finite() {
+    fn reanchor_neutral_resume_gap(&mut self, now: f64, hold: bool, same_visible_composition: bool) {
+        if !same_visible_composition || !now.is_finite() {
             self.neutral_resume_pending = false;
         } else if self.neutral_resume_pending && !hold && self.paused_at.is_none()
             && let Some(previous) = self.raw_time
@@ -1089,11 +1089,14 @@ pub(super) fn paint(
         scene.raw_time = now.is_finite().then_some(now);
     }
     let raw_now = now;
-    let same_visible_resident = owns_surface && animate && !window_refocused
+    // A queued third card can own focus while the previous two art layers
+    // still own the visible blend. Returning to that same selection resumes
+    // those layers' clock, not the wall time spent away.
+    let same_visible_composition = owns_surface && animate && !window_refocused
         && scene.boundary == Some(boundary)
         && scene.selection.is_some_and(|(selected, _)| selected == app)
-        && scene.active.as_ref().is_some_and(|art| art.app == app);
-    scene.reanchor_neutral_resume_gap(raw_now, hold, same_visible_resident);
+        && scene.active.as_ref().is_some_and(|art| art.app == app || scene.inactive.is_some());
+    scene.reanchor_neutral_resume_gap(raw_now, hold, same_visible_composition);
     let now = scene.clock_scoped(now, hold || !animate, boundary);
     if !visible || !foreground || boundary_blocked {
         // Revoke the old completion witness before any hold/lease processing.
@@ -1373,7 +1376,8 @@ pub(super) fn paint(
         }
         scene.preloaded = None;
     }
-    if hold && same_visible_resident && painted_selected {
+    let painted_blend = scene.inactive.is_some() && (painted_active || painted_outgoing);
+    if hold && same_visible_composition && (painted_selected || painted_blend) {
         // A neutral focus on a still-visible Home may hold the admitted art.
         // Hidden, covered, reduced/static, and different-source paths never
         // acquire this extra return guard.
@@ -2733,6 +2737,84 @@ mod tests {
                 assert_eq!(delay, PAN_FRAME);
             }
         }
+    }
+
+    #[test]
+    fn m46n_hero_neutral_resume_keeps_pending_third_cards_painted_blend() {
+        let (ctx, loader, cards, urls, mut textures) = w28_still_fixture();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 320.0));
+        let [a, b, c] = urls.map(|url| home_hero_uri(&url, rect.size(), ctx.pixels_per_point()));
+        let shared = std::sync::Arc::new(egui::ColorImage::filled([64, 32], Color32::BLUE));
+        let set = |uri: &str, image| { loader.0.lock().unwrap().insert(uri.to_owned(), Some(image)); };
+        set(&a, std::sync::Arc::new(egui::ColorImage::filled([64, 32], Color32::RED)));
+        set(&b, shared.clone());
+        loader.set(&c, false);
+        let mut draw = |focus, t| {
+            let mut ids = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(t), screen_rect: Some(rect), ..Default::default() }, |ui| {
+                ids.clear();
+                ui.set_clip_rect(rect);
+                let mut shapes = Vec::new();
+                paint(ui, rect, &cards, focus, None, t, 1.0, true, true, true, 1, &mut shapes);
+                for shape in shapes {
+                    if let egui::Shape::Mesh(m) = &shape { ids.push(m.texture_id); }
+                    ui.painter().add(shape);
+                }
+            });
+            textures.with_frame(&mut out, |frame, output| {
+                let mut layers = Vec::new();
+                for item in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
+                    if let egui::epaint::Primitive::Mesh(m) = item.primitive
+                        && ids.contains(&m.texture_id)
+                    {
+                        let image = frame.image(m.texture_id).expect("submitted Hero texture must be resident");
+                        assert!(!m.indices.is_empty());
+                        let alpha = m.vertices.iter().map(|v| v.color.a()).max().unwrap();
+                        layers.push((m.texture_id, image.pixels[0], alpha, m.vertices));
+                    }
+                }
+                assert_eq!(layers.len(), ids.len());
+                layers
+            })
+        };
+        let a_only = draw(Some(0), 1.0);
+        let aid = a_only[0].0;
+        assert_eq!(a_only[0].2, 255);
+        assert_eq!(draw(Some(1), 1.0), a_only, "first B sample draws only resident A");
+        let ab = draw(Some(2), 1.1); // C is pending; the admitted A/B blend is visible.
+        assert_eq!(ab.len(), 2);
+        let bid = ab[1].0;
+        assert_eq!((ab[0].0, ab[0].1, ab[1].1), (aid, Color32::RED, Color32::BLUE));
+        assert!(ab[1].2 > 0 && ab[1].2 < 255);
+        assert_eq!(draw(None, 1.125), ab, "neutral focus holds the drawn blend");
+        set(&c, shared); // Same artwork as B, but C is a different card and texture.
+        assert_eq!(draw(Some(2), 10.0), ab);
+        let stalled = draw(Some(2), 20.0);
+        assert_eq!(stalled.len(), 2, "an unpresented return gap must not finish A/B or admit late C");
+        assert_eq!(stalled, ab, "texture IDs, alpha, UVs and pan all survive retargeted resume");
+        let advanced = draw(Some(2), 20.05);
+        assert_eq!(advanced.len(), 2);
+        assert!(advanced[1].2 > ab[1].2);
+        assert_eq!(draw(Some(2), 20.25).iter().map(|l| (l.0, l.2)).collect::<Vec<_>>(), [(bid, 255)]);
+        let bc = draw(Some(2), 20.32);
+        assert_eq!(bc.len(), 2);
+        let cid = bc[1].0;
+        assert_ne!(cid, bid);
+        assert_eq!((bc[0].0, bc[0].1, bc[1].1), (bid, Color32::BLUE, Color32::BLUE));
+        let back = draw(Some(0), 20.35);
+        assert_eq!(back.iter().map(|l| l.0).collect::<Vec<_>>(), [bid, cid]);
+        assert_eq!(draw(Some(0), 20.60).iter().map(|l| (l.0, l.2)).collect::<Vec<_>>(), [(cid, 255)]);
+        assert_eq!(draw(Some(0), 20.71).iter().map(|l| l.0).collect::<Vec<_>>(), [cid, aid]);
+        assert_eq!(draw(Some(0), 21.0).iter().map(|l| (l.0, l.2)).collect::<Vec<_>>(), [(aid, 255)]);
+
+        // A different selection on return must not inherit C's stalled-clock guard.
+        draw(Some(1), 22.0);
+        let ab = draw(Some(2), 22.12);
+        assert_eq!(ab.len(), 2);
+        assert_eq!(draw(None, 22.14), ab);
+        assert_eq!(draw(Some(0), 30.0), ab, "first return still holds the previous frame");
+        let different = draw(Some(0), 40.0);
+        assert_eq!(different.iter().map(|l| (l.0, l.2)).collect::<Vec<_>>(), [(bid, 255)]);
     }
 
     #[test]

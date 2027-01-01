@@ -5517,13 +5517,21 @@ mod tests {
     #[test]
     fn w07_home_status_pad_and_tap_open_the_exact_section_then_back_to_the_same_link() {
         use super::super::super::steam_skin_switch::ActiveSkin;
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
         let home = Page::Tab(Tab::Home);
-        for scale in [1.0, 1.25, 1.42, 1.5] {
-            let layout = re5_header_layout(
-                screen, scale, Re5Left::Icon,
-                Re5Indicators { battery: true, bluetooth: true, avatar: true, ..Default::default() },
-            );
+        for (width, scale, text_factor) in [
+            (1353.5, 1.0, 1.0), (1353.5, 1.25, 1.0), (1353.5, 1.42, 1.0), (1353.5, 1.5, 1.0),
+            (600.0, 1.5, 1.5), (720.0, 1.42, 1.5), (1353.5, 1.42, 1.5),
+        ] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 761.5));
+            let layout = if text_factor > 1.0 {
+                // Real Home link/Back route under the combined status layout.
+                m29yz_badge_layout(screen, scale, text_factor, PageChrome::Home)
+            } else {
+                re5_header_layout(
+                    screen, scale, Re5Left::Icon,
+                    Re5Indicators { battery: true, bluetooth: true, avatar: true, ..Default::default() },
+                )
+            };
             let links: Vec<_> = home_status_links(&layout, true).collect();
             assert_eq!(links.len(), 2);
             assert!(links[0].1.right() <= links[1].1.left());
@@ -5566,13 +5574,263 @@ mod tests {
                     } else {
                         run(&mut bp, vec![], true);
                     }
-                    assert_eq!(bp.page(), Page::Settings, "{link:?} tap={tap} scale={scale}");
+                    assert_eq!(bp.page(), Page::Settings, "{link:?} tap={tap} width={width} scale={scale} text={text_factor}");
                     assert_eq!(bp.settings.opened_section_for_test(), link.section());
                     bp.back(2.0);
                     assert_eq!(bp.page(), home);
                     assert_eq!(bp.focus.current, Some(link.id()));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn m46n_layout_contacts_passive_abort_and_recover_at_150_percent() {
+        use HeaderStatusAction as A;
+        use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+        for (w, s) in [(420.0, 1.5), (600.0, 1.5), (720.0, 1.42), (1353.5, 1.42)] {
+            let screen = Rect::from_min_size(pos2(9., 5.), vec2(w, 720.));
+            let ctx = egui::Context::default();
+            let mut gate = HeaderStatusGate::default();
+            let reason = "Couldn't connect to Steam. Still offline.";
+            let mut observed = None;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let nominal = re5_header_nominal_unit(s, header_height_with_text(screen, s, 1.5));
+                    let measure = |string: &str, n| {
+                        primitives::chrome_galley_bounds(&ui.painter().layout_no_wrap(
+                            string.into(),
+                            FontId::proportional(n * nominal * 1.5),
+                            Color32::WHITE,
+                        ))
+                        .width()
+                    };
+                    let layout = re5_header_layout_with_text(
+                        screen,
+                        s,
+                        Re5Left::Icon,
+                        Re5Indicators {
+                            controller: true,
+                            download: true,
+                            settings: true,
+                            support: true,
+                            bell: true,
+                            chat: true,
+                            recording: true,
+                            party: true,
+                            bluetooth: true,
+                            battery: true,
+                            avatar: true,
+                        },
+                        true,
+                        Some(measure(reason, 18.)),
+                        Re5Activity {
+                            cloud_sync: true,
+                            recording_save: true,
+                            clock_ink_width: Some(measure("11:59:59 PM (UTC+08:00)", 16.)),
+                        },
+                        Re5TextSizing {
+                            factor: 1.5,
+                            battery_ink_width: Some(measure("10%", 14.)),
+                            download_ink_width: Some(measure("42%", 14.)),
+                        },
+                    );
+                    let clip = layout.bar_rect.intersect(ui.clip_rect()).intersect(screen);
+                    let connection = header_connection_target(ui.painter(), &layout, reason, clip);
+                    let pill = steam_connection_badge(ui.painter(), &layout, reason)
+                        .unwrap()
+                        .0;
+                    assert!(layout.live.unwrap().reason.unwrap().contains_rect(pill));
+                    if let Some(hit) = connection {
+                        assert_eq!(hit, pill);
+                    }
+                    observed = Some((layout, connection));
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let (layout, connection) = observed.unwrap();
+            let live = layout.live.unwrap();
+            let shape_lanes = [
+                Some(layout.search_rect),
+                live.reason,
+                live.controller,
+                layout.download_rect,
+                live.cloud_sync,
+                live.settings,
+                live.support,
+                Some(layout.bell_rect),
+                live.chat,
+                live.recording_save,
+                layout.recording_rect,
+                live.party,
+                layout.bt_rect,
+                Some(layout.wifi_rect),
+                layout.battery_rect,
+                Some(layout.clock_rect),
+                live.avatar_hit,
+            ]
+            .map(Option::unwrap);
+            for (i, r) in shape_lanes.iter().enumerate() {
+                assert!(
+                    r.is_positive() && layout.bar_rect.contains_rect(*r),
+                    "{w} lane {i}"
+                );
+                assert!(
+                    shape_lanes[..i]
+                        .iter()
+                        .all(|o| !r.intersect(*o).is_positive())
+                );
+            }
+
+            let mut cells = [None; A::ALL.len()];
+            for (a, r) in [
+                (A::Search, layout.search_rect),
+                (A::Download, layout.download_rect.unwrap()),
+                (A::Settings, live.settings.unwrap()),
+                (A::Bell, layout.bell_rect),
+                (A::Voice, live.party.unwrap()),
+                (A::Avatar, live.avatar_hit.unwrap()),
+            ] {
+                cells[a as usize] = visible_header_target(r, layout.bar_rect, screen);
+            }
+            for (link, r) in home_status_links(&layout, true) {
+                cells[link.action() as usize] = visible_header_target(r, layout.bar_rect, screen);
+            }
+            cells[A::Connection as usize] = connection;
+            assert!(
+                A::ALL
+                    .into_iter()
+                    .filter(|&a| a != A::Connection)
+                    .all(|a| cells[a as usize].is_some())
+            );
+            // When squeezed below the status pill's deliberate minimum, the offline
+            // explanation stays passive. The separate Internet hit must still work.
+            assert_eq!(connection.is_some(), w >= 600.0);
+
+            let edge = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let mut run = |events, visit, ident: HeaderStatusIdentity| {
+                let mut actions = Vec::new();
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let p = gate.primary_for_frame(ui);
+                        gate.show_with_identity(
+                            ui.ctx().cumulative_frame_nr(),
+                            (visit, 7, 20),
+                            cells,
+                            p.pressed,
+                            ident,
+                        );
+                        gate.observe_primary(ui, &p);
+                        if p.released.is_some() {
+                            actions.extend(
+                                A::ALL
+                                    .into_iter()
+                                    .filter(|&a| gate.accepts(a, true, p.released))
+                                    .map(|a| a.id()),
+                            );
+                        }
+                        if !p.down {
+                            gate.pointer = None;
+                        }
+                    },
+                );
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                actions
+            };
+            let key = HeaderStatusIdentity {
+                connection: Some((SteamConnectionStatus::GoOnlineFailed, 1)),
+                download: Some(CapsuleWorker {
+                    owner: 7,
+                    app: 42,
+                    job: 1,
+                }),
+                bell: Some((7, 1)),
+                avatar: Some((7, 1)),
+                ..Default::default()
+            };
+            let pos = |a: A| cells[a as usize].unwrap().center();
+            assert!(run(vec![], 1, key).is_empty());
+            for a in A::ALL.into_iter().filter(|&a| cells[a as usize].is_some()) {
+                let at = pos(a);
+                assert!(run(vec![edge(at, true)], 1, key).is_empty());
+                assert_eq!(
+                    run(vec![edge(at, false)], 1, key),
+                    vec![a.id()],
+                    "{w}: {:?}",
+                    a.id()
+                );
+            }
+            for lane in [
+                layout.recording_rect,
+                layout.bt_rect,
+                Some(layout.clock_rect),
+                live.reason.filter(|_| connection.is_none()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let at = lane.center();
+                assert!(run(vec![edge(at, true)], 1, key).is_empty());
+                assert!(run(vec![edge(at, false)], 1, key).is_empty());
+            }
+            let b = pos(A::Battery);
+            let wifi = pos(A::Wifi);
+            assert!(run(vec![edge(b, true)], 1, key).is_empty());
+            assert!(
+                run(vec![edge(wifi, false)], 1, key).is_empty(),
+                "release onto adjacent action must cancel"
+            );
+            let escape = Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            assert!(run(vec![edge(b, true)], 1, key).is_empty());
+            assert!(
+                run(vec![escape, edge(b, false)], 1, key).is_empty(),
+                "Escape must cancel"
+            );
+            let d = pos(A::Download);
+            assert!(run(vec![edge(d, true)], 1, key).is_empty());
+            let replacement = HeaderStatusIdentity {
+                download: Some(CapsuleWorker {
+                    owner: 7,
+                    app: 42,
+                    job: 2,
+                }),
+                ..key
+            };
+            assert!(
+                run(vec![edge(d, false)], 1, replacement).is_empty(),
+                "same-cell worker replacement must cancel"
+            );
+            assert!(run(vec![edge(wifi, true)], 1, replacement).is_empty());
+            assert!(
+                run(vec![edge(wifi, false)], 2, replacement).is_empty(),
+                "navigation visit change must cancel"
+            );
+            assert!(run(vec![edge(wifi, true)], 2, replacement).is_empty());
+            assert_eq!(
+                run(vec![edge(wifi, false)], 2, replacement),
+                vec![A::Wifi.id()],
+                "fresh input must recover after cancellation"
+            );
         }
     }
 

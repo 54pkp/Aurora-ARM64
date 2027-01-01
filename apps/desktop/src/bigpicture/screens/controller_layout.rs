@@ -5520,6 +5520,53 @@ impl Picker {
         self.private_return_drain = true;
     }
 
+    fn apply_private_set_receipt_result(&mut self, mut edit: PrivateSetEdit, result: PrivateSetResult, frame: u64) {
+        let mut finish=true;
+        let mut added=None;
+        match result{
+            PrivateSetResult::BindingsUnverified => {
+                edit.failure=Some(if i18n::language()==i18n::Lang::SimplifiedChinese {
+                    "未更改动作层：无法核实当前布局、选中的动作集或已存绑定。"
+                } else { "Layer unchanged: the current layout, selected set, or saved bindings could not be verified." });
+                edit.confirm_after=frame;finish=false;
+            }
+            PrivateSetResult::Rejected=>{
+                edit.failure=Some(t!("Action set change not confirmed."));
+                edit.confirm_after=frame;finish=false;
+            }
+            PrivateSetResult::Unconfirmed => {
+                self.private_set_status = Some(t!("Action set change not confirmed."));
+                if matches!(&edit.op, PrivateSetOperation::Author(action_set_editor::Operation::DeleteLayer { .. })) {
+                    // A possibly published delete does not prove success. Reuse
+                    // the focus-only origin witness: the original enabled row on
+                    // the same checked source, otherwise the neutral rail.
+                    // Unlike after_saved it cannot choose a sibling or Add.
+                    self.cancel_private_set(Some(edit), false);
+                    return;
+                }
+            }
+            PrivateSetResult::AuthorSaved=>self.private_set_status=Some(t!("Saved")),
+            PrivateSetResult::LayerAdded(layer)=>{
+                self.private_set_status=Some(t!("Saved"));
+                added=Some((edit.proof.clone(),layer));
+            }
+            PrivateSetResult::StartupSaved=>self.private_set_status=Some(t!("Saved")),
+            PrivateSetResult::Saved{key,selected}=>{
+                self.private_set_status=Some(if selected{t!("Action set saved.")}else{t!("Action set saved; selection unavailable.")});
+                edit.op=PrivateSetOperation::Rename(key);
+            }
+        }
+        if finish{
+            let opener=match edit.op{
+                PrivateSetOperation::Author(author)=>
+                    PrivateSetOperation::Author(author.after_saved(&edit.source.document)),
+                op=>op,
+            };
+            self.switch(View::Browse);self.private_set_return=Some(opener);
+            self.private_layer_return=added;
+        }else{self.private_set_edit=Some(edit);}
+    }
+
     fn retire_private_cancel_origin(&mut self) {
         if self.private_cancel_origin.is_some() {
             self.private_cancel_origin = Some(PrivateCancelOrigin::Neutral);
@@ -13000,42 +13047,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             let result=if matches!(receipt.result,PrivateSetResult::BindingsUnverified|PrivateSetResult::Rejected|PrivateSetResult::Unconfirmed)
                 || pending.receipt_current(&receipt){receipt.result}else{PrivateSetResult::Unconfirmed};
             drop(pending);
-            if let Some(mut edit)=picker.private_set_edit.take(){
-                let mut finish=true;
-                let mut added=None;
-                match result{
-                    PrivateSetResult::BindingsUnverified => {
-                        edit.failure=Some(if i18n::language()==i18n::Lang::SimplifiedChinese {
-                            "未更改动作层：无法核实当前布局、选中的动作集或已存绑定。"
-                        } else { "Layer unchanged: the current layout, selected set, or saved bindings could not be verified." });
-                        edit.confirm_after=ui.ctx().cumulative_frame_nr();finish=false;
-                    }
-                    PrivateSetResult::Rejected=>{
-                        edit.failure=Some(t!("Action set change not confirmed."));
-                        edit.confirm_after=ui.ctx().cumulative_frame_nr();finish=false;
-                    }
-                    PrivateSetResult::Unconfirmed=>picker.private_set_status=Some(t!("Action set change not confirmed.")),
-                    PrivateSetResult::AuthorSaved=>picker.private_set_status=Some(t!("Saved")),
-                    PrivateSetResult::LayerAdded(layer)=>{
-                        picker.private_set_status=Some(t!("Saved"));
-                        added=Some((edit.proof.clone(),layer));
-                    }
-                    PrivateSetResult::StartupSaved=>picker.private_set_status=Some(t!("Saved")),
-                    PrivateSetResult::Saved{key,selected}=>{
-                        picker.private_set_status=Some(if selected{t!("Action set saved.")}else{t!("Action set saved; selection unavailable.")});
-                        edit.op=PrivateSetOperation::Rename(key);
-                    }
-                }
-                if finish{
-                    let opener=match edit.op{
-                        PrivateSetOperation::Author(author)=>
-                            PrivateSetOperation::Author(author.after_saved(&edit.source.document)),
-                        op=>op,
-                    };
-                    picker.switch(View::Browse);picker.private_set_return=Some(opener);
-                    picker.private_layer_return=added;
-                }else{picker.private_set_edit=Some(edit);}
-            }else{picker.switch(View::Browse);}
+            if let Some(edit) = picker.private_set_edit.take() {
+                picker.apply_private_set_receipt_result(edit, result, ui.ctx().cumulative_frame_nr());
+            } else { picker.switch(View::Browse); }
         }else{
             picker.private_save=Some(pending);saving=true;
         }
@@ -13878,11 +13892,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let options:Vec<_>=rows.iter().filter_map(|(_,t)|field.pct(*t)).collect();
                 let domain=options.first().copied().zip(options.last().copied());
                 let inherited=rows.iter().position(|(_,v)|field.pct(*v).is_none());
-                let current=proposed.and_then(|v|field.pct(v)).or_else(||{
-                    let o=ticket.tuning.triggers()[usize::from(field.right())];
-                    let (a,b)=proof.ranges[usize::from(field.right())]?.effective(o)?;
-                    Some(((if matches!(field,TriggerField::Start(_)){a}else{b})*100.0).round() as u8)
-                });
+                let current=field.marker_pct(ticket.tuning,proposed,proof);
                 if let Some((lo,hi))=domain {
                     if bp.focus.current.is_none() || first_view_frame {bp.focus.current=Some(slider);}
                     bp.focus.mark_steppable(slider);
@@ -13916,7 +13926,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         primitives::SpButtonKind::Neutral,None,scale);
                     ready && armed && hit.activated && ui.clip_rect().contains_rect(rect)
                 };
-                if button("inherit",0.0,t!("Inherit")){picker.trigger_draft=inherited;}
+                if let Some(index)=inherited && button("inherit",0.0,t!("Inherit")){
+                    picker.trigger_draft=Some(index);
+                }
                 let confirm=button("confirm",1.0,t!("Confirm"));
                 let cancel=button("cancel",2.0,t!("Cancel")) || shell.dismissed_outside
                     || ui.input(|i|i.key_pressed(egui::Key::Escape));
@@ -20525,6 +20537,88 @@ mod tests {
             assert_eq!(bp.focus.current,Some(rail));
         }
         assert_eq!(activations,vec![(false,false),(false,false),(true,false)]);
+    }
+
+    #[test]
+    fn m46n_delete_receipt_exact_unchanged_origin_or_neutral_without_confirmed_save() {
+        use action_set_editor::Operation as Op;
+        use cfg_paint::ConfiguratorNavTab as Tab;
+        use PrivateCancelDecision as Decision;
+        use sha2::{Digest, Sha256};
+
+        let mut doc = LayoutDocument::parse(r#""controller_mappings" {
+            "preset" {"id" "0" "name" "Walk"}
+            "preset" {"id" "1" "name" "Drive"}
+        }"#).unwrap();
+        let layer = Op::AddLayer { parent: "Walk".into() }.edit(&mut doc, "First").unwrap();
+        let sibling = Op::AddLayer { parent: "Walk".into() }.edit(&mut doc, "Next").unwrap();
+        Op::AddLayer { parent: "Drive".into() }.edit(&mut doc, "Other").unwrap();
+        let delete = Op::DeleteLayer { parent: "Walk".into(), key: layer };
+        let sibling_rename = Op::RenameLayer { parent: "Walk".into(), key: sibling };
+        let bytes = doc.write();
+        let (_, sets) = client::parse_vdf_summary(&bytes);
+        let visit = Visit { owner: 7, game: 42, opened: 1 };
+        let choice = BindingChoice::Custom(client::LayoutId::try_from("0123456789abcdef0123456789abcdef".to_owned()).unwrap());
+        let source = ActionSetContext {
+            document: doc, digest: format!("{:x}", Sha256::digest(bytes.as_bytes())),
+            device: None, endpoint: None, sets, choice: choice.clone(), revision: 7,
+            scope: serde_json::json!({"account": 7, "game": 42}), install: None,
+            root: PathBuf::from("synthetic-only"), preferences: 3, actor_login: 4, ui_login: 5,
+        };
+        let proof = DisplayKey {
+            visit, actor_login: 4, ui_login: 5, preferences: 3, revision: 7,
+            root: source.root.clone(), copy: None, choice, selected: None, endpoint: None,
+            roster: Vec::new(), auto_source: None, personal_turn: None,
+        };
+        let setup = || (
+            Picker { view: View::PrivateActionSetEdit, steam_nav_tab: Some(Tab::ActionSets), ..Default::default() },
+            PrivateSetEdit { save_owner: std::sync::Arc::new(()),
+                op: PrivateSetOperation::Author(delete.clone()), source: source.clone(), proof: proof.clone(),
+                draft: String::new(), startup_choice: None, field: Id::new("m46n-delete-fixture"),
+                keyboard: None, confirm_after: 1, failure: None },
+        );
+        let snapshot = |context: ActionSetContext| DisplayState::Ready(std::sync::Arc::new(DisplaySnapshot {
+            shared_document: std::sync::Arc::new(context.document.clone()), context, browse_default: false, personal: None,
+        }));
+        let (mut unknown, original_edit) = setup();
+        unknown.apply_private_set_receipt_result(original_edit, PrivateSetResult::Unconfirmed, 2);
+        assert!(unknown.view == View::Browse && unknown.private_return_drain);
+        assert_eq!(unknown.private_set_status, Some(t!("Action set change not confirmed.")));
+        let ticket = unknown.private_cancel_origin.as_ref().unwrap();
+        assert_eq!(ticket.op(), Some(&PrivateSetOperation::Author(delete.clone())));
+        assert_eq!(ticket.decide(Tab::ActionSets, Some(&proof), true, Some(&DisplayState::Checking)), Decision::Pending);
+        let prior = snapshot(source.clone());
+        assert_eq!(ticket.decide(Tab::ActionSets, Some(&proof), true, Some(&prior)), Decision::Exact);
+        let old_rows = action_set_editor::rows(&source);
+        assert_eq!(exact_private_cancel_row(&delete, &old_rows), Some(delete.clone()));
+        assert_eq!(ticket.decide(Tab::ActionSets, Some(&proof), false, Some(&prior)), Decision::Neutral);
+        let another_visit = DisplayKey { visit: Visit { opened: 2, ..visit }, ..proof.clone() };
+        assert_eq!(ticket.decide(Tab::ActionSets, Some(&another_visit), true, Some(&prior)), Decision::Neutral);
+
+        // The uncertain receipt might have changed persisted bytes, but this
+        // is not evidence to restore any surviving or identically named row.
+        let mut changed = source.clone();
+        delete.edit(&mut changed.document, "").unwrap();
+        let after = changed.document.write();
+        changed.revision += 1;
+        changed.digest = format!("{:x}", Sha256::digest(after.as_bytes()));
+        changed.sets = client::parse_vdf_summary(&after).1;
+        let new_rows = action_set_editor::rows(&changed);
+        assert!(exact_private_cancel_row(&delete, &new_rows).is_none());
+        assert_eq!(ticket.decide(Tab::ActionSets, Some(&proof), true, Some(&snapshot(changed))), Decision::Neutral);
+
+        // The existing confirmed-delete route still finds the surviving same-
+        // parent sibling. Rejection does not close the editor.
+        let (mut saved, original_edit) = setup();
+        saved.apply_private_set_receipt_result(original_edit, PrivateSetResult::AuthorSaved, 2);
+        assert!(saved.view == View::Browse && saved.private_cancel_origin.is_none());
+        assert_eq!(saved.private_set_status, Some(t!("Saved")));
+        assert_eq!(saved.private_set_return, Some(PrivateSetOperation::Author(sibling_rename.clone())));
+        assert_eq!(sibling_rename.return_target(&new_rows), Some(sibling_rename));
+        let (mut rejected, original_edit) = setup();
+        rejected.apply_private_set_receipt_result(original_edit, PrivateSetResult::Rejected, 2);
+        assert!(rejected.view == View::PrivateActionSetEdit && rejected.private_cancel_origin.is_none());
+        assert_eq!(rejected.private_set_edit.as_ref().unwrap().confirm_after, 2);
     }
 
     #[test]

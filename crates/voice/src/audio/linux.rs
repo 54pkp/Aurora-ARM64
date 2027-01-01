@@ -149,6 +149,7 @@ struct ChannelLayout {
     advertised: Option<Vec<String>>,
     advertised_channels: Option<u32>,
     invalid_advertised: bool,
+    invalid_current: bool,
     // Only the current raw Format is a negotiated map. EnumFormat is a
     // capability list; it does not say which channels current PCM uses.
     current: Vec<Vec<String>>,
@@ -172,19 +173,30 @@ impl ChannelLayout {
             invalid_advertised = true;
         }
         let mut current = Vec::new();
+        let mut invalid_current = false;
         for format in info["params"]["Format"].as_array().into_iter().flatten() {
             if format["mediaType"].as_str() != Some("audio") || format["mediaSubtype"].as_str() != Some("raw") { continue; }
-            if let Some(map) = endpoint_channels(&format["position"])
-                && !current.contains(&map) {
-                current.push(map);
-                if current.len() == 2 { break; } // conflicting current formats: pending, never grant
+            let position = &format["position"];
+            match endpoint_channels(position) {
+                Some(map) if !current.contains(&map) => {
+                    current.push(map);
+                    if current.len() == 2 { break; } // conflicting current formats: pending, never grant
+                }
+                // Missing/empty maps may use identifiable wires. A nonempty
+                // negotiated array with an unreadable lane is not mapless:
+                // do not join an old partial frame across this graph change.
+                None if position.as_array().is_some_and(|lanes| !lanes.is_empty()) => {
+                    invalid_current = true;
+                    break;
+                }
+                _ => {}
             }
         }
-        Self { advertised, advertised_channels, invalid_advertised, current }
+        Self { advertised, advertised_channels, invalid_advertised, invalid_current, current }
     }
 
     fn ambiguous(&self) -> bool {
-        self.invalid_advertised || self.current.len() > 1
+        self.invalid_advertised || self.invalid_current || self.current.len() > 1
     }
 }
 
@@ -3935,6 +3947,88 @@ mod tests {
         assert_eq!(damped, jittered + (PERIOD - PERIOD / 8));
         let settled = cadence.next_tick(damped);
         assert_eq!(settled, damped + PERIOD);
+    }
+
+
+    #[test]
+    fn m46v_partial_channel_map_during_short_capture_retires_only_old_pipe() {
+        use serde_json::json;
+        let mut entries = rebind_fixture(Direction::Input, 12, "mic.usb");
+        let mic = entries.iter().position(|n| n["id"] == 12).unwrap();
+        let raw = json!({"mediaType":"audio","mediaSubtype":"raw","rate":48000,"channels":2});
+        entries[mic]["info"]["params"]["Format"] = json!([raw]);
+        let clean = rebind_graph(&entries);
+        let old = rebind_pipe(&clean, Direction::Input, None);
+        let mut rows = entries.clone();
+        rows[mic]["info"]["params"]["Format"][0]["position"] = json!(["FL", null]);
+        let partial = rebind_graph(&rows);
+
+        struct Changing<'a> { old: &'a Running, partial: &'a Graph, reads: usize }
+        impl Read for Changing<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                if self.reads == 1 {
+                    out[0] = 0x11; // One byte from the previous capture profile.
+                    let _ = self.old.check_live_graph(self.partial, self.old.link.unwrap());
+                    return Ok(1);
+                }
+                out.fill(0x22);
+                Ok(out.len())
+            }
+        }
+        let received = Arc::new(AtomicU64::new(0));
+        let count = received.clone();
+        let mut callback: OnFrame = Box::new(move |frame| {
+            // If admitted, this frame contains the old low byte and new high byte.
+            assert_eq!(frame[0], f32::from(i16::from_ne_bytes([0x11, 0x22])) / 32768.0);
+            assert!(frame[1..].iter().all(|&s| s == f32::from(0x2222_i16) / 32768.0));
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut reader = Changing { old: &old, partial: &partial, reads: 0 };
+        let mut bytes = [0; FRAME_BYTES];
+        let mut pcm = [0.0; FRAME];
+        let keep = capture_one_frame(&mut reader, &mut callback, &old.signal, &mut bytes, &mut pcm, || false).unwrap();
+        assert_eq!((keep, reader.reads, received.load(Ordering::Relaxed)), (false, 1, 0));
+        assert!(old.failure().is_some() && old.route().is_none());
+        let _ = old.check_live_graph(&clean, old.link.unwrap());
+        assert!(!old.signal.verify());
+
+        // Only a separately opened stream with fresh proof can deliver new PCM.
+        rows[mic]["info"]["params"]["Format"][0]["position"] = json!(["FL","FR"]);
+        let fresh = rebind_pipe(&rebind_graph(&rows), Direction::Input, Some("mic.usb"));
+        let mut verified: OnFrame = Box::new(|frame| assert!(frame.iter().all(|&x| x == 0.25)));
+        let clean_bytes = 8192i16.to_ne_bytes().repeat(FRAME);
+        assert!(capture_one_frame(&mut Cursor::new(clean_bytes), &mut verified, &fresh.signal,
+            &mut bytes, &mut pcm, || false).unwrap());
+        assert_eq!(fresh.signal.pulse.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn m46v_partial_report_is_not_a_mapless_format_or_a_capability() {
+        use serde_json::json;
+        for (direction, endpoint, id) in [(Direction::Input, 12, "mic.usb"), (Direction::Output, 13, "sink.usb")] {
+            for node in [endpoint, 32] {
+                let mut rows = rebind_fixture(direction, endpoint, id);
+                let at = rows.iter().position(|e| number(&e["id"]) == Some(node)).unwrap();
+                let raw = json!({"mediaType":"audio","mediaSubtype":"raw","channels":2,"rate":48000});
+                rows[at]["info"]["params"]["EnumFormat"] = json!([{"position":["FL",null]}]);
+                rows[at]["info"]["params"]["Format"] = json!([raw]);
+                let check = |rows: &[Value]| Signal::default()
+                    .check_wiring(&rebind_graph(rows), direction, 32, endpoint).unwrap();
+                assert!(check(&rows), "missing map may use identified wires, never EnumFormat");
+                for absent in [Value::Null, json!([])] {
+                    rows[at]["info"]["params"]["Format"][0]["position"] = absent;
+                    assert!(check(&rows), "unpositioned formats retain wire-based validation");
+                }
+                // The readable first row cannot erase a partially decoded second row.
+                rows[at]["info"]["params"]["Format"] = json!([raw, raw]);
+                rows[at]["info"]["params"]["Format"][0]["position"] = json!(["FL","FR"]);
+                rows[at]["info"]["params"]["Format"][1]["position"] = json!(["FL"," "]);
+                assert!(!check(&rows), "incomplete raw channel position must not grant: {direction:?} {node}");
+                rows[at]["info"]["params"]["Format"][1]["position"] = json!(["FL","FR"]);
+                assert!(check(&rows), "complete identical rows are not a conflict");
+            }
+        }
     }
 
 }

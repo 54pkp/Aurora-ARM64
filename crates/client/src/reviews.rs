@@ -79,7 +79,7 @@ pub async fn load_filtered(app_id: AppId, language: &str, cursor: &str, filter: 
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
     // Validate against the exact sent selector, including the "all" and
     // empty-language compatibility paths; never read the live locale again.
-    parse_requested(&v, app_id, input["languages"][0].as_str().unwrap_or_default(), cursor)
+    parse_requested(&v, app_id, input["languages"][0].as_str().unwrap_or_default(), cursor, filter.kind)
 }
 
 fn review_number(value: &Value) -> Option<u64> {
@@ -89,7 +89,7 @@ fn review_number(value: &Value) -> Option<u64> {
 /// Only a response consistent with the current read may advance its cursor.
 /// Keep the compatibility parser permissive for optional metadata; rejected
 /// reads use the existing history's error/retry path instead of merging rows.
-fn parse_requested(v: &Value, app_id: AppId, language: &str, cursor: &str) -> Result<AppReviews, String> {
+fn parse_requested(v: &Value, app_id: AppId, language: &str, cursor: &str, kind: ReviewKind) -> Result<AppReviews, String> {
     let response = v.get("response").unwrap_or(v);
     let incomplete = || "Steam didn't return reviews for this game".to_string();
     // App identity is not supplied on every review record. An explicitly
@@ -104,18 +104,27 @@ fn parse_requested(v: &Value, app_id: AppId, language: &str, cursor: &str) -> Re
     if !matches_app(response) {
         return Err(incomplete());
     }
+    let requested_vote = match kind {
+        ReviewKind::All => None,
+        ReviewKind::Positive => Some(true),
+        ReviewKind::Negative => Some(false),
+    };
     if let Some(rows) = response["reviews"].as_array() {
         for row in rows {
+            let vote = row["voted_up"].as_bool();
             if !matches_app(row)
                 || row.get("language").filter(|field| !field.is_null()).is_some_and(|field| {
                     field.as_str().is_none_or(|actual| actual.is_empty() || (language != "all" && actual != language))
                 })
                 || review_number(&row["recommendationid"]).is_none_or(|id| id == 0)
                 || row["review"].as_str().is_none()
-                || row["voted_up"].as_bool().is_none()
+                || vote.is_none()
+                || requested_vote.is_some_and(|expected| vote != Some(expected))
             {
                 // No silent omission of incomplete rows, fabricated negative
-                // votes, or mixed-game reviews into the current visit.
+                // votes, or reviews inconsistent with the current filter.
+                // Check even duplicate IDs before deduplication; otherwise a
+                // conflicting row could still advance or exhaust the cursor.
                 return Err(incomplete());
             }
         }
@@ -393,7 +402,7 @@ mod tests {
     #[test]
     fn m44d_requested_page_rejects_incomplete_empty_or_unusable_continuation() {
         use serde_json::json;
-        let read = |v: &serde_json::Value, cursor| super::parse_requested(v, 570, "english", cursor);
+        let read = |v: &serde_json::Value, cursor| super::parse_requested(v, 570, "english", cursor, model::ReviewKind::All);
         let row = json!({"recommendationid": "8", "review": "valid", "voted_up": false});
         let advancing_empty = json!({"response":{"reviews":[],"cursor":"next"}});
         assert!(read(&advancing_empty, "*").is_err());
@@ -430,14 +439,14 @@ mod tests {
         let optional_absent = json!({"recommendationid":43,"review":"","voted_up":false});
         let page = json!({"response":{"appid":570,"reviews":[good.clone(),optional_absent],
             "cursor":"next","query_summary":{"total_reviews":3}}});
-        let result = super::parse_requested(&page, 570, "english", "*").unwrap();
+        let result = super::parse_requested(&page, 570, "english", "*", model::ReviewKind::All).unwrap();
         assert_eq!(result.items.iter().map(|r| (r.id.as_str(), r.text.as_str(), r.recommended))
             .collect::<Vec<_>>(), [("42", "expected", true), ("43", "", false)]);
         assert_eq!(result.items[0].author, 0); // optional metadata remains optional
         assert_eq!(result.cursor.as_deref(), Some("next"));
         let mut wrong_envelope = page.clone();
         wrong_envelope["response"]["appid"] = json!(571);
-        assert!(super::parse_requested(&wrong_envelope,570,"english","*").is_err());
+        assert!(super::parse_requested(&wrong_envelope,570,"english","*", model::ReviewKind::All).is_err());
         for invalid_row in [
             json!({"recommendationid":42,"appid":571,"review":"wrong app duplicate","voted_up":true}),
             json!({"recommendationid":44,"app_id":"571","review":"wrong app","voted_up":true}),
@@ -448,14 +457,66 @@ mod tests {
             json!({"review":"missing id","voted_up":true}),
         ] {
             let bad = json!({"reviews":[good.clone(), invalid_row], "cursor":"next"});
-            assert!(super::parse_requested(&bad,570,"english","prev").is_err(), "{bad}");
+            assert!(super::parse_requested(&bad,570,"english","prev", model::ReviewKind::All).is_err(), "{bad}");
         }
         // An explicit all-language selector accepts a different valid
         // language, still requiring the same game and complete review row.
         let mixed = json!({"reviews":[good.clone(), {"recommendationid":44,"language":"french",
             "review":"autre","voted_up":true}, good]});
-        let all = super::parse_requested(&mixed,570,"all","prev").unwrap();
+        let all = super::parse_requested(&mixed,570,"all","prev", model::ReviewKind::All).unwrap();
         assert_eq!(all.items.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["42","44"]);
+    }
+
+
+    #[test]
+    fn requested_review_kind_rejects_a_conflicting_page_even_for_a_duplicate_id() {
+        use model::{ReviewFilter, ReviewKind, ReviewOrder};
+        use serde_json::json;
+        for (kind, expected_vote, selector) in [
+            (ReviewKind::Positive, true, 1),
+            (ReviewKind::Negative, false, 2),
+        ] {
+            let filter = ReviewFilter { kind, order: ReviewOrder::Funny, all_languages: true, ..Default::default() };
+            let read = |v: &serde_json::Value, cursor| {
+                let sent = super::request_input(570, "schinese", cursor, filter);
+                assert_eq!(sent["review_type"], selector);
+                assert_eq!(sent["filter"], 3);
+                assert_eq!(sent["cursor"], cursor);
+                super::parse_requested(v, 570, sent["languages"][0].as_str().unwrap(), cursor, filter.kind)
+            };
+            let good = json!({"recommendationid":"42","review":"","language":"schinese","voted_up":expected_vote});
+            let wrong = json!({"recommendationid":42,"review":"opposite vote","language":"french","voted_up":!expected_vote});
+            let first = json!({"reviews":[good.clone(), wrong.clone()], "cursor":"p2",
+                "query_summary":{"total_reviews":3}});
+            let tail = json!({"reviews":[good.clone(), wrong], "cursor":"p2"});
+            assert!(read(&first, "*").is_err(), "incompatible filter must not publish first page");
+            assert!(read(&tail, "p2").is_err(), "incompatible filter must not exhaust the retained cursor");
+            let corrected = read(&json!({"reviews":[good],"cursor":"p2"}), "p2").unwrap();
+            assert_eq!(corrected.items[0].text, "");
+            assert_eq!(corrected.items[0].recommended, expected_vote);
+            assert_eq!(corrected.cursor, None);
+        }
+    }
+
+    #[test]
+    fn valid_review_pages_keep_service_order_empty_body_and_long_multilingual_text() {
+        use model::{ReviewFilter, ReviewKind, ReviewOrder};
+        use serde_json::json;
+        let filter = ReviewFilter { kind: ReviewKind::All, order: ReviewOrder::Recent, all_languages: true, ..Default::default() };
+        let long = "简体中文 · Français · Русский · Español ".repeat(400);
+        let row = |id, review: &str, helpful, voted_up| json!({
+            "recommendationid":id, "review":review, "votes_up":helpful, "voted_up":voted_up,
+        });
+        let request = super::request_input(570, "schinese", "*", filter);
+        assert_eq!(request["filter"], 1);
+        let page = super::parse_requested(&json!({
+            "reviews":[row(90, "", 1, false), row(2, &long, 100, true), row(90, "duplicate", 300, false)],
+            "cursor":"opaque+/=", "query_summary":{"total_reviews":3}
+        }), 570, request["languages"][0].as_str().unwrap(), "*", filter.kind).unwrap();
+        assert_eq!(page.items.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["90", "2"]);
+        assert_eq!(page.items[0].text, "");
+        assert_eq!(page.items[1].text, long.trim());
+        assert_eq!(page.cursor.as_deref(), Some("opaque+/="));
     }
 
     /// Live check against Steam: `cargo test -p client live_review_feed -- --ignored`.

@@ -5541,3 +5541,155 @@ fn w53_m28w_install_same_volume_multi_library_insufficient_and_removal() {
     details.observe("1 · Main", "4.0 GB free", None, true, false, false);
     assert_eq!(details.resolve(true), None);
 }
+
+#[cfg(test)]
+mod m46q_install_space_regression {
+    use super::*;
+
+    fn probe(path: &Path, mount: u64, available: u64, allocation_unit: u64) -> Probe {
+        Ok((serde_json::from_value(serde_json::json!({
+            "root": path, "canonical": path, "boot": "m46q-synthetic",
+            "mount": mount, "unique_mount": mount, "mount_point": path,
+            "device": mount, "root_inode": 2, "apps_inode": 3, "apps_device": mount,
+        })).unwrap(), Space { available, allocation_unit }))
+    }
+
+    fn observe(picker: &mut Picker, rows: Vec<(PathBuf, Probe)>) {
+        picker.rows = Arc::new(Results::new());
+        picker.rows.set(rows).unwrap();
+    }
+
+    #[test]
+    fn largest_exact_peak_and_one_byte_short_or_overflow_stay_distinct() {
+        let root = Path::new("/synthetic/m46q/A");
+        let estimated = u64::MAX - INSTALL_MAX_SAFETY_MARGIN;
+        let complete = InstallDepotEstimate { lower_bound: estimated, total: Some(estimated) };
+        let equal = probe(root, 11, u64::MAX, 4096);
+        let mut picker = Picker::default();
+        let mut chosen = PathBuf::new();
+        picker.select(&mut chosen, root, &equal);
+        observe(&mut picker, vec![(root.to_owned(), equal.clone())]);
+
+        let exact = install_location_readout_with(complete, &picker, &chosen, false);
+        assert_eq!((exact.estimated_bytes, exact.required_bytes, exact.available_bytes),
+            (estimated, Some(u64::MAX), Some(u64::MAX)));
+        assert!(exact.ready && exact.issue.is_none());
+        let (usable, status) = preflight_target_status(false, &equal, estimated);
+        assert!(usable);
+        assert_eq!(status, t!("{free} free", free = capacity_bound(u64::MAX, false)));
+
+        let short = probe(root, 11, u64::MAX - 1, 4096);
+        observe(&mut picker, vec![(root.to_owned(), short.clone())]);
+        let denied = install_location_readout_with(complete, &picker, &chosen, false);
+        assert!(!denied.ready);
+        let why = denied.issue.unwrap();
+        let need = capacity_bound(u64::MAX, true);
+        let free = capacity_bound(u64::MAX - 1, false);
+        assert_ne!(need, free);
+        assert!(why.contains(&need) && why.contains(&free));
+        withdraw_unavailable_approval(&mut picker, &mut chosen, Some(&short), denied.ready);
+
+        observe(&mut picker, vec![(root.to_owned(), equal.clone())]);
+        assert!(!install_location_readout_with(complete, &picker, &chosen, false).ready);
+        picker.select(&mut chosen, root, &equal);
+        let too_large = InstallDepotEstimate { lower_bound: estimated + 1, total: Some(estimated + 1) };
+        let overflow = install_location_readout_with(too_large, &picker, &chosen, false);
+        assert_eq!((overflow.required_bytes, overflow.available_bytes), (None, Some(u64::MAX)));
+        assert!(!overflow.ready);
+        assert_eq!(overflow.issue.as_deref(), Some(install_storage::message(StorageError::SizeOverflow)));
+    }
+
+    #[test]
+    fn exact_known_subtotal_does_not_approve_unknown_total_or_unmeasured_drive() {
+        let root = Path::new("/synthetic/m46q/A");
+        let partial = InstallDepotEstimate { lower_bound: 97 << 20, total: None };
+        let needed = install_required_bytes(partial.lower_bound).unwrap();
+        let known_free = probe(root, 11, needed, 4096);
+        let mut picker = Picker::default();
+        let mut chosen = PathBuf::new();
+        picker.select(&mut chosen, root, &known_free);
+        observe(&mut picker, vec![(root.to_owned(), known_free)]);
+        let read = install_location_readout_with(partial, &picker, &chosen, false);
+        assert_eq!((read.estimated_bytes, read.required_bytes, read.available_bytes), (0, Some(needed), Some(needed)));
+        assert_eq!(read.issue.as_deref(), Some(t!("Unknown")));
+        assert_eq!(confirmation(Some(Id::unique("m46q-painted")), read.ready, false, "windows"), Location::Review);
+
+        let unmeasured = probe(root, 11, needed, 0);
+        observe(&mut picker, vec![(root.to_owned(), unmeasured)]);
+        let complete = InstallDepotEstimate { lower_bound: partial.lower_bound, total: Some(partial.lower_bound) };
+        let read = install_location_readout_with(complete, &picker, &chosen, false);
+        assert_eq!(read.available_bytes, None);
+        assert_eq!(read.issue.as_deref(), Some(install_storage::message(StorageError::SpaceUnknown)));
+        assert_eq!(confirmation(Some(Id::unique("m46q-painted")), read.ready, false, "windows"), Location::Review);
+    }
+
+    #[test]
+    fn same_size_reordered_disks_need_a_new_painted_footer_witness_without_retargeting() {
+        let a = Path::new("/synthetic/m46q/A");
+        let b = Path::new("/synthetic/m46q/B");
+        let mut estimate = CurrentInstallEstimate { owner: 7, login: 11, app: 42, ..Default::default() };
+        estimate.request.lower_bound = 100 << 20;
+        estimate.request.total = Some(100 << 20);
+        let needed = install_required_bytes(estimate.bytes().lower_bound).unwrap();
+        let pa = probe(a, 11, needed, 4096);
+        let pb = probe(b, 12, needed, 4096);
+        let mut picker = Picker::default();
+        let mut chosen = PathBuf::new();
+        picker.select(&mut chosen, a, &pa);
+        observe(&mut picker, vec![(a.to_owned(), pa.clone()), (b.to_owned(), pb.clone())]);
+        let mut ordinals = InstallOrdinals::default();
+        let initial: Vec<_> = picker.rows.get().unwrap().iter().map(|(p, _)| ordinals.number(p)).collect();
+        assert_eq!(initial, [1, 2]);
+        let presentation = |frame, path: &Path, probe: &Probe, number| {
+            let row = Id::unique(("bp-install-lib", estimate.owner, estimate.app, frame, path));
+            let title = install_target_title(path, a, probe, number);
+            let (_, status) = preflight_target_status(false, probe, estimate.bytes().lower_bound);
+            install_readable_presentation(row, &title, &status, 580.0, 1.0, &estimate, false)
+        };
+        let old_batch = picker.rows.clone();
+        let old_a = presentation(20_u64, a, &pa, 1);
+        let old = Seen {
+            owner: estimate.owner, app: estimate.app, review: (11, 7, "windows", 100 << 20),
+            estimate: estimate.clone(), frame: 20, first: 20, batch: Arc::downgrade(&old_batch),
+            presented: Some(old_a), target_rows: Arc::default(),
+        };
+        let old_reviewed = reviewed_footer_target(Some(old_a), old.presented, false, true);
+        assert!(matches!(confirmation(old_reviewed, true, false, "windows"), Location::Stable(_)));
+
+        observe(&mut picker, vec![(b.to_owned(), pb.clone()), (a.to_owned(), pa.clone())]);
+        let rows = picker.rows.get().unwrap();
+        assert_eq!(rows.iter().map(|(p, _)| ordinals.number(p)).collect::<Vec<_>>(), [2, 1]);
+        assert!(picker.marks_selected(&chosen, a, &pa));
+        assert!(!picker.marks_selected(&chosen, b, &pb));
+        let read = scoped_install_location_readout(estimate.clone(), &picker, &chosen, false);
+        assert!(read.ready, "same confirmed location remains a capacity candidate only");
+        let mut next = Seen {
+            frame: 21, first: 21, batch: Arc::downgrade(&picker.rows), presented: None, ..old.clone()
+        };
+        next.follow(&old);
+        assert_eq!(next.presented, None);
+        assert_eq!(next.first, 21);
+        assert!(old_batch.set(vec![(b.to_owned(), pb.clone())]).is_err());
+        let new_a = presentation(next.first, a, &pa, 1);
+        let new_b = presentation(next.first, b, &pb, 2);
+        assert_ne!(old_a, new_a);
+        assert_ne!(new_a, new_b);
+        assert_eq!(confirmation(
+            reviewed_footer_target(Some(new_a), next.presented, false, true),
+            read.ready, false, "windows"), Location::Review);
+        next.presented = Some(new_a); // synthetic frame supplies the reviewed row
+        let mut adjacent = Seen { frame: 22, first: 22, presented: None, ..next.clone() };
+        adjacent.follow(&next);
+        assert!(matches!(confirmation(
+            reviewed_footer_target(Some(new_a), adjacent.presented, false, true),
+            read.ready, false, "windows"), Location::Stable(_)));
+        assert_eq!(reviewed_footer_target(Some(new_b), adjacent.presented, false, true), None);
+
+        observe(&mut picker, vec![(b.to_owned(), pb)]);
+        let removed = scoped_install_location_readout(estimate, &picker, &chosen, false);
+        withdraw_unavailable_approval(&mut picker, &mut chosen, None, removed.ready);
+        assert_eq!(&chosen, a);
+        assert!(!removed.ready);
+        assert_eq!(confirmation(Some(new_b), removed.ready, false, "windows"), Location::Review);
+    }
+}

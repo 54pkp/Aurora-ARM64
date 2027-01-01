@@ -4148,6 +4148,189 @@ mod tests {
     }
 
     #[test]
+    fn m46n_qam_last_unread_cancel_recovers_empty_and_requires_fresh_confirm() {
+        use crate::bigpicture::focus::Dir;
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(450.0, 640.0));
+        let span = Rangef::new(72.0, 428.0);
+        let notice = |id| model::Notification {
+            id,
+            time: 1_767_225_602,
+            text: Some(format!("Offline notice {id}")),
+            ..Default::default()
+        };
+        let mut inbox = model::Notifications {
+            items: vec![notice(42)],
+            unread: 1,
+            ..Default::default()
+        };
+        let settings = qa_id("notification-preferences");
+        let mut focus = Focus::default();
+        focus.current = Some(notice_id(42, 0));
+        let mut time = 1.0;
+        let mut frame = |focus: &mut Focus,
+                         inbox: Option<&model::Notifications>,
+                         refresh,
+                         direction,
+                         confirm,
+                         events| {
+            time += 0.1;
+            let window = NoticeWindow::new(inbox);
+            let mut model = w27_live_notice_fixture();
+            model.items = window
+                .rows()
+                .map(|(index, notice)| NotificationRowItem {
+                    id: notice.id,
+                    index,
+                    time: notice.time,
+                    read: notice.read,
+                    invite_identity: None,
+                    is_chat: false,
+                    preview_text: notice.text.clone().unwrap_or_default(),
+                    age_label: String::new(),
+                })
+                .collect();
+            model.refresh = refresh;
+            model.service_available = inbox.is_some();
+            model.unread = inbox.map_or(0, |inbox| inbox.unread);
+            let mut result = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    focus.begin(ui, direction, confirm);
+                    let mut pictures = Vec::new();
+                    let (_, action) = draw_notifications_in_window(
+                        ui,
+                        focus,
+                        pane,
+                        span,
+                        80.0,
+                        1.5,
+                        true,
+                        Place::Page,
+                        &model,
+                        &window,
+                        false,
+                        |_, id, _, rect| pictures.push((id, rect.center())),
+                    );
+                    result = Some((
+                        action,
+                        pictures,
+                        existing_notice_press(ui).map(|press| press.0),
+                    ));
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            let contains = |label| {
+                output
+                    .shapes
+                    .iter()
+                    .any(|entry| has_text(&entry.shape, label))
+            };
+            (
+                result.unwrap(),
+                contains("0 unread"),
+                contains("You're all caught up."),
+                contains("Notifications unavailable"),
+            )
+        };
+
+        let ((_, pictures, _), _, _, _) = frame(&mut focus, Some(&inbox), 1, None, false, vec![]);
+        let pos = pictures.iter().find(|(id, _)| *id == 42).unwrap().1;
+        let touch = |phase| Event::Touch {
+            device_id: TouchDeviceId(1),
+            id: TouchId(8),
+            phase,
+            pos,
+            force: None,
+        };
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut focus,
+            Some(&inbox),
+            1,
+            None,
+            false,
+            vec![Event::PointerMoved(pos)],
+        );
+        let (down, _, _, _) = frame(
+            &mut focus,
+            Some(&inbox),
+            1,
+            None,
+            false,
+            vec![touch(TouchPhase::Start), button(true)],
+        );
+        assert_eq!((down.0, down.2), (None, Some(notice_id(42, 0))));
+
+        inbox.items.clear();
+        inbox.unread = 0;
+        let ((action, pictures, held), zero, empty, unavailable) = frame(
+            &mut focus,
+            Some(&inbox),
+            2,
+            None,
+            true,
+            vec![touch(TouchPhase::Cancel), button(false), Event::PointerGone],
+        );
+        assert_eq!(
+            (action, held),
+            (None, None),
+            "neither canceled touch nor simultaneous A may act"
+        );
+        assert!(pictures.is_empty() && zero && empty && !unavailable);
+        assert_eq!(
+            focus.current,
+            Some(settings),
+            "last removal keeps a reachable fallback"
+        );
+
+        let ((action, _, _), zero, empty, unavailable) =
+            frame(&mut focus, None, 2, None, false, vec![]);
+        assert_eq!(action, None);
+        assert!(
+            !zero && !empty && unavailable,
+            "disconnect must not claim a successful clear"
+        );
+        let ((action, _, _), zero, empty, unavailable) =
+            frame(&mut focus, Some(&inbox), 3, None, false, vec![]);
+        assert_eq!(action, None);
+        assert!(zero && empty && !unavailable && focus.current == Some(settings));
+
+        inbox.items.push(notice(99));
+        inbox.unread = 1;
+        let ((action, pictures, held), _, _, _) =
+            frame(&mut focus, Some(&inbox), 4, None, false, vec![]);
+        assert_eq!((action, held), (None, None));
+        assert!(pictures.iter().any(|(id, _)| *id == 99));
+        assert_eq!(focus.current, Some(settings));
+        let ((action, _, _), _, _, _) =
+            frame(&mut focus, Some(&inbox), 4, Some(Dir::Down), false, vec![]);
+        assert_eq!(action, None);
+        assert_eq!(focus.current, Some(notice_id(99, 0)));
+        let ((action, _, _), _, _, _) = frame(&mut focus, Some(&inbox), 4, None, true, vec![]);
+        assert_eq!(
+            action,
+            Some(ActivityAction::OpenNotification { id: 99, index: 0 })
+        );
+    }
+
+    #[test]
     fn w53_m43c_notice_window_cap_is_not_a_source_removal() {
         let mut inbox = model::Notifications {
             items: (1..=MAX_NOTIFICATIONS as u64).map(|id| model::Notification {

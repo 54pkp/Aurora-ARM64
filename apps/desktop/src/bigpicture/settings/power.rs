@@ -228,6 +228,7 @@ struct PowerPreferenceIo {
     sleep_read_finished_frame: Option<u64>,
     failure: Option<PowerPreferenceFailure>,
     charge_confirmed_at: Option<Instant>,
+    sleep_readback_at: Option<Instant>,
     charge_authority: u64,
     charge_follow: Option<SavedChargeApply>,
     charge_follow_retired: Option<(ChargeScope, PowerPreferenceReadback)>,
@@ -243,6 +244,7 @@ impl PowerPreferenceIo {
             self.last_read = None;
             self.failure = None;
             self.charge_confirmed_at = None;
+            self.sleep_readback_at = None;
             self.cancel_charge_follow();
         }
         self.frame = Some(frame);
@@ -294,6 +296,12 @@ impl PowerPreferenceIo {
         (self.boundary == Some(scope.boundary()) && self.view_live(self.view, frame)
             && self.pending.is_none() && self.charge_follow.is_none())
             .then_some((self.view, self.next_id, self.charge_authority))
+    }
+
+    // A save (including the read after a failed save) samples only sleep policy.
+    // It cannot extend the shared passive read lease for other preferences.
+    fn sleep_readback_live(&self, sampled: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(self.sleep_readback_at.unwrap_or(sampled)) < POWER_PREFERENCE_LEASE
     }
 
     fn idle_review_browse_only(&self, now: Instant, frame: u64) -> bool {
@@ -437,19 +445,23 @@ fn observe_power_preferences(
         let old = d.get_temp::<PowerPreferenceReadback>(preference_key());
         let mut observed = old.unwrap_or(empty);
         let expired = now.saturating_duration_since(observed.sampled) >= POWER_PREFERENCE_LEASE;
-        if changed || expired {
-            if expired { io.failure = None; }
+        let sleep_expired = !io.sleep_readback_live(observed.sampled, now);
+        if changed || expired || sleep_expired {
             let previous = observed;
-            // An accepted charge save refreshes only charge evidence; it
-            // does not make unrelated sleep evidence younger.
-            if io.charge_confirmed_at.is_none_or(|at| now.saturating_duration_since(at) >= POWER_PREFERENCE_LEASE) {
-                observed.charge = None;
+            if changed || expired {
+                if matches!(io.failure, Some(PowerPreferenceFailure::Battery)) { io.failure = None; }
+                if io.charge_confirmed_at.is_none_or(|at| now.saturating_duration_since(at) >= POWER_PREFERENCE_LEASE) {
+                    observed.charge = None;
+                }
+                d.remove::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR));
             }
-            observed.sleep = None;
+            if changed || sleep_expired {
+                if matches!(io.failure, Some(PowerPreferenceFailure::Sleep(_))) { io.failure = None; }
+                observed.sleep = None;
+            }
             observed.visit = visit;
             observed.wake = wake;
             observed.revise_from(Some(previous));
-            d.remove::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR));
         }
         if let Some((ticket, result)) = io.take(now, frame) {
             if matches!(&ticket.work, PowerPreferenceWork::Read) {
@@ -461,6 +473,7 @@ fn observe_power_preferences(
                 PowerPreferenceResult::Read { charge, sleep, battery_known } => {
                     observed.charge = charge;
                     observed.sleep = sleep;
+                    io.sleep_readback_at = None;
                     io.charge_confirmed_at = None;
                     refreshed = true;
                     if matches!(io.failure, Some(PowerPreferenceFailure::Battery)) && battery_known
@@ -473,6 +486,7 @@ fn observe_power_preferences(
                 }
                 PowerPreferenceResult::Sleep { observed: actual, error } => {
                     observed.sleep = actual;
+                    io.sleep_readback_at = Some(ticket.requested);
                     io.failure = error.map(PowerPreferenceFailure::Sleep);
                     if error.is_none() { bump_sleep_preference_revision(d); }
                 }
@@ -507,6 +521,7 @@ fn observe_power_preferences(
                         // A rejected/panicked read observed neither preference. Do not
                         // roll a previous save, failure or retry back onto this visit.
                         observed.sleep = None;
+                        io.sleep_readback_at = None;
                         observed.charge = None;
                         io.charge_confirmed_at = None;
                         io.cancel_charge_follow();
@@ -2346,9 +2361,18 @@ fn append_idle_policy_readback(out: &mut Vec<Row>, sp: Option<PowerSleepPolicy>,
 }
 
 fn sleep_edit_current(bp: &BigPicture, ctx: &egui::Context, prefs: PowerPreferenceReadback, expected: PowerSleepPolicy) -> bool {
-    bp.settings.power_sleep_policy.sanitized() == expected
-        && preference_view_current(bp, ctx, prefs.visit).is_some_and(|readback|
-            readback.same_sleep(prefs) && readback.sleep == Some(expected))
+    if bp.page_focus_epoch != prefs.visit || bp.page() != Page::Settings || bp.settings.section != super::POWER
+        || bp.settings.power_sleep_policy.sanitized() != expected {
+        return false;
+    }
+    let now = power_now(ctx);
+    let wake = super::system::current_wake_epoch();
+    ctx.data(|d| {
+        let Some(readback) = d.get_temp::<PowerPreferenceReadback>(preference_key()) else { return false; };
+        readback.wake == wake && readback.same_sleep(prefs) && readback.sleep == Some(expected)
+            && d.get_temp::<PowerPreferenceIo>(power_io_key()).is_some_and(|io|
+                io.sleep_readback_live(readback.sampled, now))
+    })
 }
 
 fn read_sleep_pref(path: &std::path::Path) -> std::io::Result<Option<PowerSleepPolicy>> {
@@ -2535,7 +2559,8 @@ mod a04_idle_preference_tests {
                 (1.0, "power-ac-sleep", IdlePowerSource::Ac, IdleTimer::Sleep),
                 (1.5, "power-battery-dim", IdlePowerSource::Battery, IdleTimer::Dim),
             ] {
-                for case in ["same", "touch", "back", "changed", "read-error", "no-receipt", "expired", "unplugged"] {
+                for case in ["same", "touch", "back", "changed", "read-error", "no-receipt", "expired", "unplugged",
+                    "late-save-failure", "late-save-success"] {
                     lane += 1;
                     with_power_fixture(BigPicture::default, |bp| {
                         exercise_idle_picker_case(
@@ -2655,6 +2680,36 @@ mod a04_idle_preference_tests {
         assert!(!drive(bp, 20, true, vec![], vec![]));
         assert!(!drive(bp, 200, false, vec![], vec![]));
         let saved_focus = bp.settings.listed_dropdown.focus.current;
+        if matches!(case, "late-save-failure" | "late-save-success") {
+            assert!(!drive(bp, 230, false, vec![(Press::Move(Dir::Up), false)], vec![]));
+            assert!(!drive(bp, 600, false, vec![], vec![]));
+            assert!(drive(bp, 2_900, false, a(), vec![]));
+            let save = pending().expect("one Never/Disabled save");
+            let mut disabled = before;
+            *timer.field(source, &mut disabled) = 0;
+            assert!(matches!(&save.work, PowerPreferenceWork::Sleep { before: old, after }
+                if *old == before && *after == disabled));
+            let error = (case == "late-save-failure").then_some(std::io::ErrorKind::PermissionDenied);
+            let actual = if error.is_some() { before } else { disabled };
+            complete_power_preference(&ctx, save.id, PowerPreferenceResult::Sleep {
+                observed: Some(actual), error,
+            });
+            for ms in [6_020, 6_040] {
+                assert!(!drive(bp, ms, false, vec![], vec![]));
+                assert_eq!(preference_readback(ctx).unwrap().sleep, Some(actual));
+                assert_eq!(bp.settings.power_sleep_policy, actual);
+                assert!(bp.settings.power_sleep_loaded);
+                assert_eq!(ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key()).unwrap().failure),
+                    error.map(PowerPreferenceFailure::Sleep));
+                assert!(pending().is_none());
+            }
+            assert!(!drive(bp, 6_060, true, vec![], vec![]));
+            assert!(bp.settings.listed_dropdown.is_open(), "fresh readback can open a new selector");
+            assert!(!drive(bp, 6_080, false, vec![(Press::B, false)], vec![]));
+            assert!(!bp.settings.listed_dropdown.is_open());
+            assert_eq!((bp.focus.current, bp.settings.last_focus), (Some(row), Some(row)));
+            return;
+        }
         assert!(!drive(bp, 230, false, vec![(Press::Move(Dir::Down), false)], vec![]));
         assert!(!drive(bp, 600, false, vec![], vec![]));
         let focus = bp.settings.listed_dropdown.focus.current.expect("candidate after Down");

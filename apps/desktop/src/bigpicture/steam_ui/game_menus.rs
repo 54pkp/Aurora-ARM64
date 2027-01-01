@@ -9024,7 +9024,11 @@ impl PropertiesRailScroll {
             // Reveal just enough to show the selected tab. If even one row does
             // not fit, align its top; do not reduce its logical hit target.
             let top = anchor as f32 * row_h;
-            self.offset = self.offset.clamp((top + row_h.min(height) - height).max(0.0), top);
+            // Subtract nonnegative slack first. Adding and subtracting the
+            // same fractional height may round above top when a row cannot
+            // fit (e.g. 36.2 pt of rail for a 44 pt row), inverting clamp bounds.
+            let slack = (height - row_h).max(0.0);
+            self.offset = self.offset.clamp((top - slack).max(0.0), top);
         }
         self.anchor = Some(anchor);
         self.height = height;
@@ -9088,15 +9092,18 @@ fn paint_properties_left_rail(
     );
 
     let rows_top = (layout.nav_rect.top() + chrome_delta + 52.0 * s).min(layout.nav_rect.bottom());
-    let rows_bottom = (layout.nav_rect.bottom() - 8.0 * s).max(rows_top);
-    let rows = Rect::from_min_max(pos2(layout.nav_rect.left(), rows_top), pos2(layout.nav_rect.right(), rows_bottom));
-    let avail_h = rows.height();
     let ppp = ui.ctx().pixels_per_point();
     let floor = if odin_wide && ppp.is_finite() && ppp > 0.0 {
         paint::MIN_HIT_TARGET_PX / ppp
     } else {
         paint::MIN_HIT_TARGET_PX
     };
+    // Keep the fixed title, but sacrifice unused bottom padding before
+    // clipping the last few points of an otherwise complete focus target.
+    // If even this cannot fit one full row, do not shrink the hit floor.
+    let rows_bottom = profile.rows_bottom(rows_top, layout.nav_rect.bottom(), s, floor);
+    let rows = Rect::from_min_max(pos2(layout.nav_rect.left(), rows_top), pos2(layout.nav_rect.right(), rows_bottom));
+    let avail_h = rows.height();
     // Preserve the established 44–48px targets up to 1x; on OdinWide lock
     // to the exact 42 CSS px pitch (59.64 px at 1.42×) across HiDPI densities.
     if tabs.is_empty() { return None; }
@@ -9130,26 +9137,56 @@ fn paint_properties_left_rail(
     let offset = ui.ctx().data_mut(|d| {
         d.get_temp_mut_or_default::<PropertiesRailScroll>(scroll_id).update(anchor, tabs.len(), row_h, avail_h, wheel)
     });
-    let mut y = rows_top - offset;
     // Neither the pointer nor a scrolling row may cover the fixed game title.
     let nav_p = nav_p.with_clip_rect(clip);
     let mut chosen: Option<GamePropertiesTab> = None;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut tool_nav = qa_tool_properties::Nav::start(ui, app_id, qa_tool_properties::Phase::Properties, !locked_tab);
 
-    for &tab in tabs {
+    for (index, &tab) in tabs.iter().enumerate() {
+        let y = rows_top + (index as f32 * row_h - offset);
         let rect = Rect::from_min_size(
             pos2(layout.nav_rect.left(), y),
             vec2(layout.nav_rect.width(), row_h),
         );
         let tab_id = tab.id();
-        let enter_on_a = !locked_tab && tab == active_tab && focus.controller_press_on(tab_id);
+        // Register the logical row for directional navigation even if clipped.
+        // A partial paint must not donate a pointer target or activate/enter
+        // a form. Preserve the same complete-row boundary as form actions.
+        let complete = complete_row_clip(rect, clip) && ui.is_enabled()
+            && ui.is_visible() && ui.opacity() >= 0.99 && !ui.ctx().will_discard();
+        let enter_on_a = !locked_tab && complete && tab == active_tab && focus.controller_press_on(tab_id);
+        // A press on old geometry must not be replayed after the rail shrinks,
+        // scrolls, or is occluded and subsequently becomes visible again.
+        // Reuse the complete-row pointer witness without altering controller
+        // directional selection or the host's ordinary Back behavior.
+        let key = ui.make_persistent_id(("properties-rail-pointer", app_id, tab_id));
+        let frame = ui.ctx().cumulative_frame_nr();
+        let (down, pressed, released, inside, scrolling) = ui.input(|i| (
+            i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.primary_released(),
+            i.pointer.interact_pos().is_some_and(|p| rect.contains(p)),
+            wheel != 0.0 || i.smooth_scroll_delta != Vec2::ZERO
+                || i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if *delta != Vec2::ZERO)),
+        ));
+        let signature = (complete && !locked_tab).then(|| key.with((
+            rect.min.x.to_bits(), rect.min.y.to_bits(), rect.max.x.to_bits(), rect.max.y.to_bits(),
+            ui.ctx().viewport_id(), ui.ctx().pixels_per_point().to_bits(),
+        )));
+        let pointer = ui.ctx().data_mut(|d| {
+            let mut gate = d.get_temp::<CompleteRowInput>(key).unwrap_or_default();
+            let ready = gate.observe(signature, frame, down, pressed && inside, released, scrolling);
+            let accepted = ready && released && inside && gate.pointer_press && !scrolling;
+            if released { gate.consume(frame); }
+            d.insert_temp(key, gate);
+            accepted
+        });
         let hit = if locked_tab {
             // Keep the category marker, not a second focusable target under a review.
             focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
         } else {
-            let hit = focus.item(ui, tab_id, rect, clip, Place::Bar);
-            record_qa_focus_label(tab_id, rect, clip, hit.focused, tab.label());
+            focus.witness_next_pointer_click(tab_id, pointer.then_some(rect));
+            let hit = focus.item(ui, tab_id, rect, if complete { clip } else { Rect::NOTHING }, Place::Bar);
+            if complete { record_qa_focus_label(tab_id, rect, clip, hit.focused, tab.label()); }
             hit
         };
         // The rail has consumed A: entering the form must not submit its first row.
@@ -9202,12 +9239,11 @@ fn paint_properties_left_rail(
 
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(nav) = &mut tool_nav {
-            nav.row(tool_ink, ui, tab_id, rect, clip, qa_tool_properties::tab_action(tab), hit.focused && !hit.activated && active_tab == tab);
+            if complete { nav.row(tool_ink, ui, tab_id, rect, clip, qa_tool_properties::tab_action(tab), hit.focused && !hit.activated && active_tab == tab); }
         }
-        if !locked_tab && (hit.activated || (hit.focused && !focus.by_pointer && active_tab != tab)) {
+        if !locked_tab && complete && (hit.activated || (hit.focused && !focus.by_pointer && active_tab != tab)) {
             chosen = Some(tab);
         }
-        y += row_h;
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -29726,6 +29762,85 @@ mod tests {
         assert_eq!(selected, Some(tail));
         assert_eq!(focus.current, Some(tail.id()));
     }
+
+    #[test]
+    fn w53_m46v_properties_fractional_short_rail_reveals_full_row_and_retires_occluded_press() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = Box::new(BigPicture::default());
+        bp.open(Page::Game(440), 1.0);
+        bp.open(Page::GameManage(440), 2.0);
+        let scale = 1.42;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 235.0));
+        let view = Rect::from_min_max(
+            pos2(0.0, chrome::header_height(screen, scale)),
+            pos2(screen.right(), screen.bottom() - chrome::footer_height(screen, scale)));
+        let layout = compute_properties_layout(view, scale);
+        let tabs = visible_property_tabs(false, false);
+        let controller = GamePropertiesTab::Controller;
+        let mut active = GamePropertiesTab::General;
+        bp.focus.current = Some(active.id());
+        let mut frame = |bp: &mut BigPicture, active: &mut GamePropertiesTab, tick: u32,
+                         parent_clip: Rect, press: bool, events: Vec<egui::Event>| {
+            let mut result = (None, None);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(tick as f64 / 60.0),
+                events, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(parent_clip);
+                bp.focus.begin(ui, None, press);
+                result.0 = paint_properties_left_rail(ui, &mut bp.focus, layout,
+                    (440, &"Long synthetic game title ".repeat(20)), *active, tabs,
+                    false, (scale, scale), RailProfile::Existing);
+                if let Some(tab) = result.0 { *active = tab; }
+                result.1 = ui.ctx().read_response(controller.id());
+                bp.focus.end(&[active.id()], active.id());
+            });
+            textures.finish(&mut out);
+            (result, out.shapes)
+        };
+        let _ = frame(&mut bp, &mut active, 1, screen, false, vec![]);
+        bp.focus.redirect_direction(controller.id());
+        let ((selected, response), shapes) = frame(&mut bp, &mut active, 2, screen, false, vec![]);
+        assert_eq!(selected, Some(controller));
+        let hit = response.expect("short rail borrows only empty lower padding").interact_rect;
+        assert!((hit.height() - paint::MIN_HIT_TARGET_PX).abs() < 1e-3);
+        assert!(layout.nav_rect.contains_rect(hit));
+        assert!(hit.top() >= layout.nav_rect.top() + 52.0 * scale - 0.001);
+        assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text() == controller.label() && s.clip_rect.top() >= hit.top() - 0.001)));
+        let pos = hit.center();
+        let touch = |down| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: down, modifiers: egui::Modifiers::NONE }];
+        let clipped = Rect::from_min_max(screen.min, pos2(screen.right(), hit.bottom() - 7.8));
+        let _ = frame(&mut bp, &mut active, 3, screen, false, vec![]);
+        assert_eq!(frame(&mut bp, &mut active, 4, screen, false, touch(true)).0.0, None);
+        let ((chosen, _), _) = frame(&mut bp, &mut active, 5, clipped, false, vec![]);
+        assert_eq!(chosen, None);
+        assert!(!ctx.interactive_rects_last_pass().iter().any(|r| r.is_positive() && hit.contains_rect(*r)), "36.2pt is not a complete 44pt pointer target");
+        assert_eq!(frame(&mut bp, &mut active, 6, screen, false, touch(false)).0.0, None,
+            "old release cannot activate after a clipped pass");
+        let ((chosen, _), _) = frame(&mut bp, &mut active, 7, clipped, true, vec![]);
+        assert_eq!(chosen, None, "occluded controller A does not enter the form");
+        assert!(!ctx.interactive_rects_last_pass().iter().any(|r| r.is_positive() && hit.contains_rect(*r)));
+        let _ = frame(&mut bp, &mut active, 8, screen, false, vec![]);
+        assert_eq!(frame(&mut bp, &mut active, 9, screen, false, touch(true)).0.0, None);
+        assert_eq!(frame(&mut bp, &mut active, 10, screen, false, touch(false)).0.0, Some(controller));
+        assert_eq!(bp.page(), Page::GameManage(440));
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Game(440));
+    }
+
+    #[test]
+    fn w53_m46v_fractional_scroll_clamp_keeps_44pt_logical_pitch() {
+        let mut state = PropertiesRailScroll::default();
+        let height = 36.199997_f32;
+        assert_eq!(state.update(0, 9, 44.0, height, 0.0), 0.0);
+        assert_eq!(state.update(5, 9, 44.0, height, 0.0), 220.0);
+        assert_eq!(state.update(8, 9, 44.0, 0.0, 0.0), 352.0);
+        assert_eq!(state.update(8, 9, 44.0, 600.0, 0.0), 0.0);
+    }
+
 
     #[test]
     fn properties_compatibility_hosts_launch_preview_cleanly_and_soundtrack_is_readonly() {

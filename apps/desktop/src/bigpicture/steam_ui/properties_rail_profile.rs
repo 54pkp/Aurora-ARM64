@@ -55,6 +55,12 @@ impl RailProfile {
         }
     }
 
+    /// Preserve the title/header even in an extremely short body, borrowing
+    /// only the bottom padding when a complete minimum target will fit.
+    pub(crate) fn rows_bottom(self, rows_top: f32, nav_bottom: f32, s: f32, floor: f32) -> f32 {
+        let preferred = (nav_bottom - 8.0 * s).max(rows_top);
+        preferred.max((rows_top + floor).min(nav_bottom))
+    }
     /// Logical leading inset and em scale; selected type grows from its own
     /// leading edge, not about the center of the hit target.
     /// Aligned to `tb1d2.properties.*` (1353×761 @ 1.42 DPR): selected x=30.0 CSS px

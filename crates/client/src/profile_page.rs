@@ -163,10 +163,11 @@ fn in_common(right: &str, section: &str, entries: &[&str]) -> String {
 fn parse_friends(html: &str) -> Vec<PageFriend> {
     let mut friends = Vec::new();
     for f in blocks(html, "class=\"friendBlock persona ") {
+        let Some(f) = div_fragment(f) else { continue };
         let status = after(f, "class=\"friendBlock persona ").and_then(|s| s.split('"').next()).unwrap_or_default().trim().to_string();
         let account: u64 = attr(f, "data-miniprofile").and_then(|a| a.parse().ok()).unwrap_or(0);
         let level = between(f, "friendPlayerLevelNum\">", "<").and_then(|n| n.trim().parse().ok()).unwrap_or(0);
-        let avatar = after(f, "<img").and_then(|i| attr(i, "src")).map(String::from);
+        let avatar = first_img_src(f).map(String::from);
         let content = between(f, "friendBlockContent\">", "<span class=\"friendSmallText\">").unwrap_or_default();
         let name = text(content.split("<br>").next().unwrap_or_default());
         let small = after(f, "<span class=\"friendSmallText\">").unwrap_or_default();
@@ -176,6 +177,56 @@ fn parse_friends(html: &str) -> Vec<PageFriend> {
         }
     }
     friends
+}
+
+
+/// Bound a class-marker fragment to the div that owns it, rather than the
+/// next sibling of the same class (which may be absent on an empty page).
+fn div_fragment(fragment: &str) -> Option<&str> {
+    fn tag_end(s: &str) -> Option<usize> {
+        let mut quote = None;
+        for (i, c) in s.char_indices() {
+            if let Some(q) = quote {
+                if c == q { quote = None; }
+            } else if matches!(c, '"' | '\'') {
+                quote = Some(c);
+            } else if c == '>' {
+                return Some(i + 1);
+            }
+        }
+        None
+    }
+    // The fragment begins at a class marker *inside* the opening div tag.
+    let start = fragment.find('>')? + 1;
+    let mut pos = start;
+    let mut depth = 1usize;
+    while let Some(i) = fragment[pos..].find('<') {
+        let at = pos + i;
+        let rest = &fragment[at..];
+        if rest.starts_with("<!--") {
+            pos = at + rest.find("-->")? + 3;
+            continue;
+        }
+        let end = tag_end(rest)?;
+        let tag = &rest[..end];
+        let named = |prefix: &str| tag.strip_prefix(prefix).is_some_and(|r|
+            r.starts_with('>') || r.starts_with(char::is_whitespace));
+        if named("<div") {
+            depth += 1;
+        } else if named("</div") {
+            depth -= 1;
+            if depth == 0 { return Some(&fragment[..at]); }
+        }
+        pos = at + end;
+    }
+    None
+}
+
+/// Never take src from a later image when this image has no src.
+fn first_img_src(s: &str) -> Option<&str> {
+    let img = after(s, "<img")?;
+    let tag = &img[..img.find('>')?];
+    attr(tag, "src").filter(|src| !src.is_empty())
 }
 
 // ---------- the page ----------
@@ -262,8 +313,9 @@ pub fn parse(html: &str) -> ProfilePage {
     let starts: Vec<usize> = right.match_indices("class=\"profile_group").map(|(i, m)| i + m.len()).filter(|i| matches!(right.as_bytes().get(*i), Some(b'"' | b' '))).collect();
     for (n, start) in starts.iter().enumerate() {
         let g = &right[*start..starts.get(n + 1).copied().unwrap_or(right.len())];
+        let Some(g) = div_fragment(g) else { continue };
         let url = after(g, "<a ").and_then(|a| attr(a, "href")).unwrap_or_default().to_string();
-        let avatar = after(g, "<img").and_then(|i| attr(i, "src")).map(String::from);
+        let avatar = first_img_src(g).map(String::from);
         let name = between(g, "class=\"whiteLink\"", "</a>").and_then(|s| s.split_once('>').map(|x| text(x.1))).unwrap_or_default();
         let members = between(g, "profile_group_membercount\">", "</div>").map(text).unwrap_or_default();
         if !name.is_empty() {
@@ -425,7 +477,7 @@ fn workshop(html: &str) -> Vec<model::PageWorkshop> {
         .into_iter()
         .map(|b| {
             let b = &b[..b.find("class=\"profile_customization\"").unwrap_or(b.len())];
-            let avatar = after(b, "<img").and_then(|i| attr(i, "src")).filter(|s| s.starts_with("https://")).map(String::from);
+            let avatar = div_fragment(b).and_then(first_img_src).filter(|s| s.starts_with("https://")).map(String::from);
             let name = after(b, "class=\"myworkshop_playerName\"").unwrap_or_default();
             let title = name.split_once('>').map(|x| text(&x.1[..x.1.find("</a>").unwrap_or(x.1.len())])).unwrap_or_default();
             let url = b.find("class=\"myworkshop_playerName\"").and_then(|i| b[..i].rfind("<a ").map(|a| &b[a..])).and_then(|a| attr(a, "href")).unwrap_or_default().to_string();
@@ -607,4 +659,24 @@ Member since 23 November, 2014."><a href="https://steamcommunity.com/id/x/badges
         let stats: Vec<(&str, &str, &str)> = w.stats.iter().map(|s| (s.value.as_str(), s.label.as_str(), s.url.as_str())).collect();
         assert_eq!(stats, [("4", "Submissions", "https://steamcommunity.com/id/duck/myworkshopfiles/"), ("1", "Followers", "")]);
     }
+
+    #[test]
+    fn empty_profile_media_does_not_borrow_neighbors() {
+        let groups = r#"<div class="profile_rightcol"><div class="profile_group"><div class="profile_group_avatar"><a href="https://example.invalid/group/one"></a></div><a class="whiteLink" href="https://example.invalid/group/one">One</a></div><div class="friendBlock persona online" data-miniprofile="12"><div class="playerAvatar"><img src="https://example.invalid/neighbor.jpg"></div><div class="friendBlockContent">Friend<br><span class="friendSmallText">Online</span></div></div></div><div class="profile_leftcol"></div>"#;
+        let friends = r#"<div class="profile_rightcol"><div class="friendBlock persona offline" data-miniprofile="13"><div class="playerAvatar"><img alt="absent"></div><div class="friendBlockContent">Thirteen<br><span class="friendSmallText">Offline</span></div></div><div class="unrelated"><img src="https://example.invalid/unrelated.jpg"></div></div><div class="profile_leftcol"></div>"#;
+        let workshop = r#"<div class="profile_customization"><div class="myworkshop_showcase_header"><div class="playerAvatar"></div><a href="https://example.invalid/workshop" class="myworkshop_playerName">Workshop</a></div><div class="myworkshop_showcase"><div class="workshop_showcase_multiitem" data-publishedfileid="1" data-appid="42"><img class="workshop_showcase_item_image" src="https://example.invalid/item.png"></div></div></div>"#;
+        let g=super::parse(groups);
+        assert_eq!(g.groups[0].name, "One");
+        assert_eq!(g.groups[0].avatar,None);
+        assert_eq!(g.friends[0].avatar.as_deref(),Some("https://example.invalid/neighbor.jpg"));
+        let f=super::parse(friends);
+        assert_eq!(f.friends[0].steam_id, super::BASE_ID+13);
+        assert_eq!(f.friends[0].avatar,None);
+        let w=super::parse(workshop);
+        assert_eq!(w.workshop[0].avatar,None);
+        assert_eq!(w.workshop[0].items[0].image,"https://example.invalid/item.png");
+        let again=super::parse("");
+        assert!(again.groups.is_empty() && again.friends.is_empty() && again.workshop.is_empty());
+    }
+
 }

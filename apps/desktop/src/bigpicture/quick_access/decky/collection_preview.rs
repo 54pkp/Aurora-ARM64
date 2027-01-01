@@ -1940,6 +1940,81 @@ mod tests {
     }
 
     #[test]
+    fn m46q_empty_reload_requires_fresh_selection_and_cancel_does_not_make_a_plan() {
+        let owner = 718;
+        let visible = BTreeSet::from([11, 22, 33]);
+        let shelf = ExistingCollection {
+            name: "Synthetic existing shelf".into(),
+            appids: BTreeSet::from([33]),
+        };
+        let existing = [shelf.clone()];
+        let row = |category: &str, appids| CandidateInput {
+            name: "Synthetic collection".into(),
+            category: Some(category.into()),
+            appids,
+        };
+        let make = |inputs: &[CandidateInput]| {
+            ManualPreview::new(owner, Some(owner), "Tech Collections", &visible, &existing, inputs)
+                .unwrap()
+        };
+        let mut before = make(&[row("Rendering", vec![11])]);
+        before.set_filter(PreviewFilter { query: "synthetic".into(), ..Default::default() });
+        let id = before.candidates()[0].id.clone();
+        assert!(before.toggle(&id));
+        let prior = before.focused_candidate(|c| c.id == id).unwrap().clone();
+        assert!(prior.selected);
+        let mut input = ReviewInput::default();
+        input.replace(1, false);
+        assert!(!input.presented(2, true, false, false));
+        assert!(input.presented(3, true, true, true));
+
+        let mut empty = make(&[]);
+        empty.set_filter(before.filter().clone());
+        before.cancel();
+        input.replace(4, true);
+        input.queue_return_focus(empty.return_candidate(&prior));
+        assert_eq!(input.take_return_focus(), Some(None)); // Refresh, never an index
+        assert_eq!((empty.owner(), empty.plugin()), (owner, "Tech Collections"));
+        assert!(empty.candidates().is_empty()); // not just hidden by a filter
+        let summary = empty.summary();
+        assert_eq!((summary.total_candidates, summary.visible_candidates, summary.selected_candidates),
+            (0, 0, 0));
+        assert!(!empty.toggle(&id));
+        assert_eq!(empty.commit_plan(owner, &[]), Err(PreviewError::NothingSelected));
+        assert!(!input.presented(4, true, true, false));
+        assert!(!input.presented(5, true, true, false));
+        assert!(!input.presented(6, true, true, false)); // even after a continuous paint
+
+        // Same key and members, but a changed category changes the caption.
+        // An old row's identity/description must not become the recovered row's.
+        let mut recovered = make(&[row("Compatibility", vec![11])]);
+        recovered.set_filter(empty.filter().clone());
+        empty.cancel();
+        input.replace(7, true);
+        assert_eq!(recovered.candidates()[0].id, id);
+        assert!(recovered.return_candidate(&prior).is_none());
+        assert!(!input.presented(7, true, true, false));
+        assert!(!input.presented(8, true, true, false));
+        assert!(!input.presented(9, true, false, true)); // retired release
+        assert_eq!(recovered.selected_count(), 0);
+        let shown = recovered.focused_candidate(|c| c.id == id).unwrap();
+        assert_eq!((shown.name.as_str(), shown.category.as_deref(), shown.appids.len()),
+            ("Synthetic collection", Some("Compatibility"), 1));
+        assert_eq!((recovered.owner(), recovered.plugin()), (owner, "Tech Collections"));
+        assert!(input.presented(10, true, true, true));
+        assert!(input.presented(11, true, false, true));
+        assert!(recovered.toggle(&id)); // only after a fresh contact
+        recovered.cancel();
+        input.retire();
+        assert!(!recovered.toggle(&id));
+        assert_eq!(recovered.selected_count(), 0);
+        assert_eq!(recovered.commit_plan(owner, &[]), Err(PreviewError::Cancelled));
+        assert_eq!(before.commit_plan(owner, &[]), Err(PreviewError::Cancelled));
+        assert_eq!(empty.commit_plan(owner, &[]), Err(PreviewError::Cancelled));
+        assert_eq!(existing, [shelf]);
+    }
+
+    #[test]
     fn m42k_preview_source_switch_then_clear_retires_old_focus_and_contact() {
         use super::super::{DrawerRows, TechPanel, icons, qa_id};
         use crate::bigpicture::focus::{Focus, Place};

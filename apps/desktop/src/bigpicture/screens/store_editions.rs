@@ -838,8 +838,17 @@ fn unavailable_reason(
     let wallet = state.wallet.map(|w| w.1);
     if let (Some(code), Some(price)) = (wallet, details.price.as_ref()) {
         let currency = price.currency.trim();
-        if !currency.is_empty() && !model::currency(code).0.eq_ignore_ascii_case(currency) {
-            return EditionCopy::CurrencyUnavailable;
+        if currency.len() == 3 && currency.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+            let wallet_iso = model::currency(code).0;
+            if wallet_iso.is_empty() {
+                // A wallet can select a market without having an ISO mapping.
+                // Keep quotes blocked, but don't report a conflict without evidence.
+                if price.final_.is_some() {
+                    return EditionCopy::TermsUnknown;
+                }
+            } else if !wallet_iso.eq_ignore_ascii_case(currency) {
+                return EditionCopy::CurrencyUnavailable;
+            }
         }
     }
     if let Some(comparison) = comparison {
@@ -3064,5 +3073,63 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn w53_editions_unmapped_wallet_iso_draws_unverified_copy_not_region_conflict() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(640.0, 360.0));
+        let lang = i18n::Lang::English;
+        let mut cases = Vec::new();
+
+        crate::builtin::with_language(lang, || {
+            for (wallet, market, declared) in [(29, "HK", "HKD"), (16, "KR", "KRW"), (9, "NO", "NOK")] {
+                let mut online = state();
+                online.wallet = Some((100, wallet));
+                let product = details(42, declared);
+                assert_eq!(browse_market(&online, 42, false, 9).as_deref(), Some(market));
+                assert_eq!(model::currency(wallet).0, "");
+                let SectionPlan::Fallback { scope: None, reason } =
+                    plan_section(true, &online, &product, 42, false, 9, 1, "english", false)
+                else {
+                    panic!("an unverified denomination must not expose comparison rows");
+                };
+
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        let mut y = 24.0;
+                        paint_fallback(ui.painter(), 24.0, 560.0, 1.0, 1.5, reason, lang, &mut y);
+                        assert!(y > 24.0 && y < screen.height());
+                    },
+                );
+                textures.with_frame(&mut out, |_, output| {
+                    let texts: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if !t.galley.elided => Some(t.galley.job.text.clone()),
+                        _ => None,
+                    }).collect();
+                    assert!(texts.iter().any(|s| *s == format!("{}: {}", t!("Price"), t!("Unknown"))));
+                    assert!(texts.iter().any(|s| s == quote_note()));
+                    assert!(!texts.iter().any(|s| s.contains(declared) || s.contains("99.99") || s.contains(inspect_note())));
+                    cases.push((market, reason, texts));
+                });
+            }
+
+            for (_, reason, texts) in &cases {
+                assert_eq!(*reason, EditionCopy::TermsUnknown, "fallbacks: {cases:?}");
+                assert!(texts.iter().any(|s| s == EditionCopy::TermsUnknown.text(lang)));
+                assert!(!texts.iter().any(|s| s == EditionCopy::CurrencyUnavailable.text(lang)));
+            }
+        });
+
+        let mut online = state();
+        online.wallet = Some((100, 29));
+        let mut missing_amount = details(42, "HKD");
+        missing_amount.price.as_mut().unwrap().final_ = None;
+        assert!(matches!(
+            plan_section(true, &online, &missing_amount, 42, false, 9, 1, "english", false),
+            SectionPlan::Fallback { scope: None, reason: EditionCopy::PriceMissing, .. }
+        ));
     }
 }

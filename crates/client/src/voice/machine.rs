@@ -2869,4 +2869,79 @@ mod tests {
         assert!(m.muted());
         assert!(!m.microphone_authorized());
     }
+
+    #[test]
+    fn m46t_same_room_reentry_retires_old_report_and_keeps_local_mutes_after_output_loss() {
+        let mut m = scoped_machine();
+        let room = VoiceOp::JoinRoom { group: 10, room: 20 };
+        m.settings.people_muted.insert(FRIEND);
+        m.settings.set_volume(FRIEND, 0.5);
+
+        assert_eq!(op(&mut m, room.clone()), [Action::Connect]);
+        let old = m.call_scope().unwrap();
+        assert_eq!(link_up(&mut m), [Action::JoinRoom { group: 10, room: 20 }]);
+        assert_eq!(reply(&mut m, Reply::Joined(Ok(77))), [Action::Report { voice_chat: 77, session: SESSION }]);
+        assert_eq!(op(&mut m, VoiceOp::Leave), [
+            Action::Transmit(false), Action::StopEngine, Action::RetireRoom(old),
+            Action::Ended(CallEnd::Finished),
+        ]);
+
+        assert_eq!(op(&mut m, room.clone()), [Action::Connect]);
+        assert!(op(&mut m, room).is_empty(), "a repeated tap must not replace this attempt");
+        let fresh = m.call_scope().unwrap();
+        assert_eq!((fresh.session, fresh.target), (old.session, old.target));
+        assert!(fresh.generation > old.generation);
+        assert_eq!(link_up(&mut m), [Action::JoinRoom { group: 10, room: 20 }]);
+        assert!(m.handle_call(old, Input::Reply(Reply::Joined(Ok(77)))).is_empty());
+        assert!(m.expects_chat_receipt(fresh, true));
+        assert_eq!(reply(&mut m, Reply::Joined(Ok(78))), [Action::Report { voice_chat: 78, session: SESSION }]);
+        for stale in [
+            Input::Reply(Reply::Reported(Ok(()))),
+            Input::Reply(Reply::Reported(Err("old report failure".into()))),
+            Input::Engine(EngineEvent::Failed("old engine closed".into())),
+        ] {
+            assert!(m.handle_call(old, stale).is_empty());
+        }
+        assert_eq!(phase(&m), Some(CallPhase::Connecting));
+        assert!(m.muted() && !m.microphone_authorized());
+        assert_eq!(reply(&mut m, Reply::Reported(Ok(()))), [
+            Action::Transmit(false),
+            Action::SendStatus { voice_chat: 78, muted: true, deaf: false, no_mic: true },
+        ]);
+        assert!(reply(&mut m, Reply::Reported(Ok(()))).is_empty());
+
+        let member = ReceiveMember { who: FRIEND, revision: 1, ssrc: 500, gain: 0.5, muted: true };
+        assert_eq!(notice(&mut m, Notice::Remote {
+            kind: "answer".into(), version: 1, streams: vec![(500, 2)],
+        }), [Action::RefreshReceive]);
+        assert_eq!(m.receive_members(), [member.clone()]);
+
+        m.handle_call(fresh, Input::Engine(EngineEvent::NoSpeakers("output unavailable".into())));
+        assert!(m.handle_call(fresh, Input::Engine(EngineEvent::MediaLost)).contains(&Action::Transmit(false)));
+        assert_eq!(phase(&m), Some(CallPhase::Reconnecting));
+        assert!(m.receive_members().is_empty());
+        assert!(!m.confirmed_device(old, false) && !m.confirmed_device(fresh, false));
+        assert!(m.handle_call(old, Input::Engine(EngineEvent::MediaBack)).is_empty());
+        assert_eq!(phase(&m), Some(CallPhase::Reconnecting));
+        let back = m.handle_call(fresh, Input::Engine(EngineEvent::MediaBack));
+        assert_eq!(back, [
+            Action::RefreshReceive,
+            Action::SendStatus { voice_chat: 78, muted: true, deaf: false, no_mic: true },
+        ]);
+        assert_eq!(phase(&m), Some(CallPhase::InCall));
+        assert!(!m.confirmed_device(old, false));
+        assert_eq!(m.state().call.unwrap().speaker_problem.as_deref(), Some("output unavailable"));
+        assert!(m.confirmed_device(fresh, false));
+        assert!(m.state().call.unwrap().speaker_problem.is_none());
+        assert_eq!(m.receive_members(), [member]);
+        assert!(m.muted() && !m.microphone_authorized());
+
+        let failure = Input::Engine(EngineEvent::Failed("current transport closed".into()));
+        assert_eq!(m.handle_call(fresh, failure.clone()), [
+            Action::Transmit(false), Action::StopEngine, Action::RetireRoom(fresh),
+            Action::Ended(CallEnd::Failed("current transport closed".into())),
+        ]);
+        assert!(m.handle_call(fresh, failure).is_empty());
+        assert!(m.call_scope().is_none() && m.settings.muted_for_me(FRIEND));
+    }
 }

@@ -366,7 +366,12 @@ pub fn recording_in_scope(name: &std::ffi::OsStr, wanted: Option<u32>) -> Option
     let parsed = name.to_str().and_then(parse_aurora_recording_filename);
     let app = parsed.and_then(|(app, _)| app);
     if wanted.filter(|id| *id != 0).is_some_and(|id| app != Some(id)) { return None; }
-    Some((app, parsed.map(|(_, time)| time).filter(|time| *time != 0)))
+    // An unrepresentable filename time is unknown, not a sort key. Keep
+    // the parsed game so the caller can still use the file's modified time.
+    let timestamp = parsed.map(|(_, time)| time).filter(|&time| {
+        time != 0 && UNIX_EPOCH.checked_add(std::time::Duration::from_secs(time)).is_some()
+    });
+    Some((app, timestamp))
 }
 
 /// True when `path` has any supported media extension (screenshot or clip).
@@ -2970,5 +2975,94 @@ mod tests {
             merged.iter().filter(|i| i.kind == MediaKind::Clip).count(),
             2
         );
+    }
+
+    #[test]
+    fn recording_scope_keeps_game_when_capture_time_cannot_be_represented() {
+        use std::ffi::OsStr;
+        let huge = u64::MAX;
+        assert!(UNIX_EPOCH.checked_add(std::time::Duration::from_secs(huge)).is_none());
+        let name = OsStr::new("aurora_clip_42_18446744073709551615.mp4");
+        assert_eq!(recording_in_scope(name, Some(42)), Some((Some(42), None)));
+        assert_eq!(recording_in_scope(name, Some(99)), None);
+        assert_eq!(
+            recording_in_scope(OsStr::new("aurora_clip_42_1700000000.mp4"), Some(42)),
+            Some((Some(42), Some(1_700_000_000)))
+        );
+    }
+
+    #[test]
+    fn refresh_keeps_same_second_recordings_and_sorts_invalid_time_by_mtime() {
+        use std::time::Duration;
+        let tmp = TempMediaDir::new("m46r-recording-refresh");
+        let root = tmp.path().join("recordings");
+        let clips = [
+            "aurora_clip_42_1700000000_a.mp4",
+            "aurora_clip_42_1700000000_b.mp4",
+            "aurora_clip_42_18446744073709551615.mp4",
+            "aurora_clip_42_0.mp4",
+        ];
+        for index in [1, 0, 2, 3] {
+            let path = tmp.write_file(&format!("recordings/{}", clips[index]), &indexed_movie(2, index as u8));
+            if index >= 2 {
+                let time = if index == 2 {
+                    UNIX_EPOCH + Duration::from_secs(1_699_999_999)
+                } else {
+                    UNIX_EPOCH - Duration::from_secs(1)
+                };
+                fs::OpenOptions::new().write(true).open(path).unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(time)).unwrap();
+            }
+        }
+        tmp.write_file("recordings/aurora_clip_43_1700000001.mp4", &indexed_movie(2, 4));
+        tmp.write_file("recordings/aurora_clip_42_1700000001.tmp.mp4", &indexed_movie(2, 5));
+
+        let scan = || scan_recordings_dir(&root, Some(42)).unwrap();
+        let before = scan();
+        assert_eq!(before, scan(), "fast rescan must not change stable rows");
+        let names = |rows: &[LocalMediaItem]| rows.iter().map(|i| {
+            i.file_path.file_name().unwrap().to_str().unwrap().to_owned()
+        }).collect::<Vec<_>>();
+        assert_eq!(names(&before), clips);
+        assert_eq!(
+            before.iter().map(|i| i.captured_epoch_secs).collect::<Vec<_>>(),
+            [1_700_000_000, 1_700_000_000, 1_699_999_999, 0]
+        );
+        assert!(before.iter().all(|i| {
+            i.app_id == Some(42) && i.local_only && i.thumbnail_path.is_none()
+        }));
+        assert_ne!(before[0].id, before[1].id);
+
+        fs::remove_file(&before[0].file_path).unwrap();
+        let after = scan();
+        assert_eq!(names(&after), clips[1..]);
+        assert_eq!(after[0].id, before[1].id, "remaining same-second row keeps its ID");
+    }
+
+    #[test]
+    fn same_name_screenshots_keep_independent_thumbnail_and_filter_state() {
+        let tmp = TempMediaDir::new("m46r-screenshot-refresh");
+        let root = tmp.path().join("shots");
+        let leaf = "20260415183045_1.png";
+        let a = tmp.write_file(&format!("shots/42/{leaf}"), b"a");
+        let b = tmp.write_file(&format!("shots/43/{leaf}"), b"b");
+        let thumb = tmp.write_file(&format!("shots/42/thumbnails/{leaf}"), b"preview");
+        let shots = scan_screenshot_dir(&root).unwrap();
+        assert_eq!(shots.len(), 2);
+        assert_eq!(shots[0].captured_epoch_secs, shots[1].captured_epoch_secs);
+        assert_ne!(shots[0].id, shots[1].id);
+        assert_eq!(shots[0].file_path, fs::canonicalize(&a).unwrap());
+        assert_eq!(shots[0].thumbnail_path, Some(fs::canonicalize(&thumb).unwrap()));
+        assert_eq!(shots[1].file_path, fs::canonicalize(&b).unwrap());
+        assert_eq!(shots[1].thumbnail_path, None);
+
+        fs::remove_file(&thumb).unwrap();
+        let again = scan_media_roots(Some(&root), None, Some(42));
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].id, shots[0].id);
+        assert_eq!(again[0].thumbnail_path, None);
+        assert_eq!(query_media(&shots, &MediaFilter {
+            app_id: Some(43), kind: Some(MediaKind::Screenshot), ..Default::default()
+        }), vec![shots[1].clone()]);
     }
 }

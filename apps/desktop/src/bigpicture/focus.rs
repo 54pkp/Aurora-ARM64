@@ -2763,6 +2763,70 @@ mod tests {
     }
 
     #[test]
+    fn m46n_held_navigation_popup_release_and_back_keep_the_drawer_bookmark() {
+        use egui::{Event, Modifiers, PointerButton, pos2, vec2};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 220.0));
+        let ids = [Id::unique("m46n-before"), Id::unique("m46n-opener")];
+        let rows = [
+            Rect::from_min_size(pos2(16.0, 36.0), vec2(170.0, 32.0)),
+            Rect::from_min_size(pos2(16.0, 98.0), vec2(170.0, 32.0)),
+        ];
+        let edge = |pressed| Event::PointerButton {
+            pos: rows[1].center(), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let draw = |focus: &mut Focus, scroll: &mut Scroller, dir, press, events: Vec<Event>| {
+            let mut hits = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                focus.begin_drawer(ui, dir, press, |_| false, false);
+                for (&id, &rect) in ids.iter().zip(&rows) {
+                    if focus.item(ui, id, rect, screen, Place::Page).activated { hits.push(id); }
+                }
+                focus.end(&ids, ids[0]);
+                scroll.follow_drawer(focus, screen, false);
+                assert!(!focus.take_press(), "no second action after row registration");
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            hits
+        };
+        let mut parent = Focus { current: Some(ids[0]), ..Default::default() };
+        let mut scroll = Scroller { pos: 48.0, target: 48.0, ..Default::default() };
+        assert!(draw(&mut parent, &mut scroll, None, false, vec![]).is_empty());
+        assert!(draw(&mut parent, &mut scroll, Some(Dir::Down), false, vec![]).is_empty());
+        assert!(draw(&mut parent, &mut scroll, Some(Dir::Down), false, vec![]).is_empty());
+        assert_eq!(parent.current, Some(ids[1]));
+        assert!(draw(&mut parent, &mut scroll, None, false,
+            vec![Event::PointerMoved(rows[1].center()), edge(true)]).is_empty());
+        let bookmark = (parent.current, scroll.pos, scroll.root_drawer_bookmark_target());
+        assert_eq!(bookmark, (Some(ids[1]), 48.0, 48.0));
+
+        // The cover keeps the logical opener while its independently mounted
+        // Focus reuses the same IDs/geometry. A release from before the cover
+        // cannot authorize the popup's first row or a coincident confirm.
+        parent.pause_frame();
+        let mut popup = Focus { current: Some(ids[1]), ..Default::default() };
+        let mut popup_scroll = Scroller::default();
+        assert!(draw(&mut popup, &mut popup_scroll, None, true, vec![edge(false)]).is_empty());
+        assert_eq!(popup.current, Some(ids[1]));
+        assert!(draw(&mut popup, &mut popup_scroll, Some(Dir::Up), false, vec![]).is_empty());
+        assert_eq!(popup.current, Some(ids[0]), "fresh input stays local to the popup");
+        assert_eq!(draw(&mut popup, &mut popup_scroll, None, true, vec![]), [ids[0]]);
+
+        // B is consumed by the parent router. The restored Focus sees the
+        // residual directional/confirm batch during its first live paint.
+        // It must not move the scroll bookmark or spend a confirmation.
+        assert!(draw(&mut parent, &mut scroll, Some(Dir::Up), true, vec![]).is_empty());
+        assert_eq!((parent.current, scroll.pos, scroll.root_drawer_bookmark_target()), bookmark);
+        assert!(draw(&mut parent, &mut scroll, Some(Dir::Up), false, vec![]).is_empty());
+        assert_eq!(parent.current, Some(ids[1]), "old return repeat is not fresh");
+        assert!(draw(&mut parent, &mut scroll, None, false, vec![]).is_empty());
+        assert_eq!(draw(&mut parent, &mut scroll, None, true, vec![]), [ids[1]]);
+        assert_eq!((parent.current, scroll.pos, scroll.root_drawer_bookmark_target()), bookmark);
+    }
+
+    #[test]
     fn w52_new_popup_owner_cannot_inherit_same_frame_release_or_confirm() {
         use egui::{Event, Modifiers, PointerButton, pos2, vec2};
         let ctx = egui::Context::default();

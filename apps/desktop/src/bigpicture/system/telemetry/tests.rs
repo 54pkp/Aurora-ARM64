@@ -915,3 +915,101 @@ fn w52_hud_sensor_cache_keeps_zero_and_rejects_old_generations() {
     assert_eq!(sample.at(before_expiry, 7).unwrap().0.cpu_clock_hz,
         Some((300_000_000, 3_456_789_000)));
 }
+
+#[test]
+fn m46n_fixed_host_parse_receipt_hud_roundtrip() {
+    use super::super::super::perf_hud_layout::{
+        HudCorner, HudLocale, PerfHudSnapshot, PerfOverlayLevel, compute_perf_hud_layout,
+    };
+
+    let start = Instant::now();
+    let stamp = |offset| HostReadStamp { started: start + Duration::from_secs(offset), wake_epoch: 7 };
+    let mut load = HostLoad::default();
+    let mut temperatures = None::<HostTemperatureSample>;
+    let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+    let show = |load: &HostLoad, temperatures: HostTemperatureSample, now, wake, visible,
+                cpu: &str, gpu: &str| {
+        let (cpu_percent, gpu_percent) = load.at(now, wake);
+        let (cpu_temp_c, gpu_temp_c) = temperatures.for_hud(now, wake, visible);
+        let snapshot = PerfHudSnapshot {
+            native_fps: Some(60.0),
+            cpu_percent: cpu_percent.map(|v| v as f32),
+            gpu_percent: gpu_percent.map(|v| v as f32),
+            cpu_temp_c,
+            gpu_temp_c,
+            ..Default::default()
+        };
+        for level in [PerfOverlayLevel::FpsOnly, PerfOverlayLevel::HorizontalBar,
+                      PerfOverlayLevel::DetailVertical, PerfOverlayLevel::FullVertical] {
+            let layout = compute_perf_hud_layout(level, &snapshot, viewport, HudCorner::TopLeft,
+                HudLocale::En).expect("visible HUD level");
+            assert_eq!(layout.level, level);
+            let segments: Vec<_> = layout.rows.iter().flat_map(|row| &row.segments).collect();
+            let values = |label| segments.iter().filter(|s| s.label == label)
+                .map(|s| s.value.as_str()).collect::<Vec<_>>();
+            assert_eq!(values("Native FPS"), ["60"]);
+            if level == PerfOverlayLevel::FpsOnly {
+                assert!(values("CPU").is_empty() && values("GPU").is_empty());
+            } else {
+                assert_eq!(values("CPU"), [cpu], "{level:?}");
+                assert_eq!(values("GPU"), [gpu], "{level:?}");
+            }
+        }
+    };
+
+    for (offset, cpu, gpu, cpu_temp, gpu_temp, expected_cpu, expected_gpu) in [
+        (0, "cpu 100 0 10 100 0 0 0 0 10 0", "82 100", "61000", "75000", "-- 61°C", "82% 75°C"),
+        (1, "cpu 101 0 10 101 0 0 0 0 11 0", "NaN %", "62000", "0", "50% 62°C", "-- --"),
+        (2, "cpu 102 0 10 102 0 0 0 0 12 0", "0 %", "63000", "64000", "50% 63°C", "0% 64°C"),
+    ] {
+        let sample = stamp(offset);
+        let parsed_cpu = cpu_ticks(cpu);
+        assert!(parsed_cpu.is_some());
+        assert!(sample.can_publish(load.last, sample.started, 7, HOST_LOAD_MAX_AGE));
+        load.update(sample, parsed_cpu, gpu_load(gpu));
+
+        let mut scan = OdinThermalReadings::default();
+        scan.record("cpuss-0", Some(&[0, 0, 0, 8, 0, 0, 0, 1]), Some(cpu_temp));
+        scan.record("gpuss-0", Some(&[0, 0, 0, 8, 0, 0, 0, 2]), Some(gpu_temp));
+        assert!(sample.can_publish(temperatures.map(|s| s.stamp),
+            sample.started, 7, HOST_TEMPERATURE_MAX_AGE));
+        temperatures = Some(HostTemperatureSample { stamp: sample, celsius: scan.celsius() });
+        show(&load, temperatures.unwrap(), sample.started, 7, true, expected_cpu, expected_gpu);
+    }
+
+    let last = stamp(2);
+    // Duplicate delivery and an older in-flight receipt cannot restore withdrawn display values.
+    for rejected in [stamp(1), last] {
+        assert!(!rejected.can_publish(load.last, last.started, 7, HOST_LOAD_MAX_AGE));
+        assert!(!rejected.can_publish(temperatures.map(|s| s.stamp),
+            last.started, 7, HOST_TEMPERATURE_MAX_AGE));
+    }
+    let temperatures = temperatures.unwrap();
+    assert_eq!(temperatures.for_hud(last.started, 7, false), (None, None));
+    show(&load, temperatures, last.started, 8, true, "-- --", "-- --");
+    let after_expiry = last.started + HOST_LOAD_MAX_AGE.max(HOST_TEMPERATURE_MAX_AGE)
+        + Duration::from_nanos(1);
+    show(&load, temperatures, after_expiry, 7, true, "-- --", "-- --");
+}
+
+#[test]
+fn m46n_cpu_baseline_recovers_without_recounting_invalid_or_guest_ticks() {
+    let mut load = HostLoad::default();
+    let start = Instant::now();
+    for (offset, raw, expected) in [
+        (0, "cpu 100 0 10 100 0 0 0 0 10 0", None),
+        (1, "cpu 101 0 10 101 0 0 0 0 11 0", Some(50.0)),
+        (2, "cpu 101 0 10 101 0 0 0 0 11 0", None), // repeated counters, not another interval
+        (3, "cpu invalid", None),
+        (4, "cpu 109 0 10 102 0 0 0 0 17 0", None), // a first valid baseline is not a delta
+        (5, "cpu 110 0 10 105 0 0 0 0 18 0", Some(25.0)),
+    ] {
+        let stamp = HostReadStamp {
+            started: start + Duration::from_secs(offset),
+            wake_epoch: 7,
+        };
+        assert!(stamp.can_publish(load.last, stamp.started, 7, HOST_LOAD_MAX_AGE));
+        load.update(stamp, cpu_ticks(raw), None);
+        assert_eq!(load.at(stamp.started, 7), (expected, None));
+    }
+}

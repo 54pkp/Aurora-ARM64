@@ -110,7 +110,15 @@ fn prepare_move(
 fn confirm_readback(action: Action, expected: &[(AppId, u64)], items: &[WireItem]) -> Reply {
     let list = wishlist_in_order(items);
     match action {
-        Action::Change(id, add) if list.iter().any(|(i, _)| *i == id) != add => Err(()),
+        // A successful write plus target membership alone does not establish
+        // a fresh full snapshot. A delayed or partial reply can otherwise
+        // erase or resurrect other rows and grant another Ready ticket.
+        // Permit ranking changes of the target and shifted priority numbers,
+        // but require all other rows to retain their identity, date and order.
+        Action::Change(id, add)
+            if list.iter().any(|(i, _)| *i == id) != add
+                || list.iter().filter(|(i, _)| *i != id)
+                    .ne(expected.iter().filter(|(i, _)| *i != id)) => Err(()),
         Action::Move(..) if list != expected => Err(()),
         _ => Ok(list),
     }
@@ -419,6 +427,91 @@ mod tests {
         w.finish(project(action, &after, exact_wire()), &send);
         assert_eq!(published(), [after.to_vec()]);
         assert_eq!(w.confirmed, after);
+    }
+
+    #[test]
+    fn change_readback_does_not_overwrite_other_confirmed_rows() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let send: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let project = |action, expected: &[(AppId, u64)], rows| {
+            checked_wishlist_items(rows).and_then(|rows| confirm_readback(action, expected, &rows))
+        };
+        let published = || {
+            rx.try_iter().filter_map(|event| match event {
+                Event::Wishlist(rows) => Some(rows),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let mut w = Worker::default();
+        w.connected(&send);
+        let Status::Initial(load) = w.status.clone() else { panic!() };
+        assert!(w.begin(Action::Load, &load, &send));
+        let row = |id, priority, added| wire_item(Some(id), priority, added);
+        let initial = || vec![row(7, 1, 17), row(8, 2, 18)];
+        w.finish(project(Action::Load, &[], initial()), &send);
+        assert_eq!(published(), [vec![(7, 17), (8, 18)]]);
+
+        // A successful add must not erase other rows. A retry is read-only.
+        let add = Action::Change(9, true);
+        let good = || vec![row(9, 3, 19), row(8, 2, 18), row(7, 1, 17)];
+        let Status::Ready(ticket) = w.status.clone() else { panic!() };
+        assert!(w.begin(add, &ticket, &send));
+        let expected = std::mem::take(&mut w.confirmed);
+        assert!(!w.begin(add, &ticket, &send));
+        w.finish(project(add, &expected, vec![row(9, 3, 19)]), &send);
+        let Status::Unconfirmed(retry) = w.status.clone() else { panic!("partial add was confirmed") };
+        assert!(published().is_empty());
+        assert!(!w.begin(add, &retry, &send));
+        assert!(w.begin(Action::Load, &retry, &send));
+        w.finish(project(Action::Load, &[], initial()), &send);
+        assert_eq!(published(), [expected]);
+        assert!(!w.begin(add, &ticket, &send));
+
+        let Status::Ready(ticket) = w.status.clone() else { panic!() };
+        assert!(w.begin(add, &ticket, &send));
+        let expected = std::mem::take(&mut w.confirmed);
+        w.finish(project(add, &expected, good()), &send);
+        let all = vec![(7, 17), (8, 18), (9, 19)];
+        assert_eq!(published(), [all.clone()]);
+
+        // All these distinct-ID responses satisfy the requested removal, but
+        // none proves the rest of the last confirmed list is still present.
+        for wrong in [
+            vec![],
+            vec![row(8, 1, 18)],
+            vec![row(8, 1, 18), row(10, 2, 20), row(9, 3, 19)],
+            vec![row(8, 1, 28), row(9, 2, 19)],
+            vec![row(9, 1, 19), row(8, 2, 18)],
+            vec![row(8, 1, 18), row(8, 2, 18), row(9, 3, 19)],
+        ] {
+            let remove = Action::Change(7, false);
+            let Status::Ready(stale) = w.status.clone() else { panic!() };
+            assert!(w.begin(remove, &stale, &send));
+            let expected = std::mem::take(&mut w.confirmed);
+            w.finish(project(remove, &expected, wrong), &send);
+            let Status::Unconfirmed(check) = w.status.clone() else { panic!("bad removal was confirmed") };
+            assert!(published().is_empty());
+            assert!(!w.begin(remove, &check, &send));
+            assert!(w.begin(Action::Load, &check, &send));
+            w.finish(project(Action::Load, &[], good()), &send);
+            assert_eq!(published(), [all.clone()]);
+            assert!(!w.begin(remove, &stale, &send));
+        }
+
+        // Valid removal of the last two and then the last one is not rejected.
+        for (id, rows, after) in [
+            (7, vec![row(9, 2, 19), row(8, 1, 18)], vec![(8, 18), (9, 19)]),
+            (8, vec![row(9, 1, 19)], vec![(9, 19)]),
+            (9, vec![], vec![]),
+        ] {
+            let Status::Ready(ticket) = w.status.clone() else { panic!() };
+            let remove = Action::Change(id, false);
+            assert!(w.begin(remove, &ticket, &send));
+            let expected = std::mem::take(&mut w.confirmed);
+            w.finish(project(remove, &expected, rows), &send);
+            assert!(matches!(w.status, Status::Ready(_)));
+            assert_eq!(published(), [after]);
+        }
     }
 
     #[test]

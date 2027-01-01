@@ -84,7 +84,17 @@ impl Gallery {
         {
             return None;
         }
-        let room = (clip_bottom - clip_top - self.height).max(0.0);
+        let clip_height = clip_bottom - clip_top;
+        if clip_height < self.height {
+            // Both edges cannot fit. Keep the queued offset if the artwork
+            // already spans the viewport; otherwise reveal its nearest edge.
+            // Repeated requests for this card must not alternate between ends.
+            let page_top = cover_top + pos;
+            let leading = page_top - clip_top;
+            let trailing = page_top + self.height - clip_bottom;
+            return Some(target.max(leading).min(trailing).max(0.0));
+        }
+        let room = clip_height - self.height;
         let head = self.leading_space().min(room * 0.5);
         let foot = (72.0 * self.u).min(room * 0.5);
         let top_at_target = cover_top + pos - target;
@@ -315,5 +325,36 @@ mod tests {
             dated_bucket(Some((2027, 1)), now, Section::Unknown),
             Section::Unknown
         );
+    }
+
+    #[test]
+    fn m46u_short_viewport_reveal_is_stable_on_the_same_card() {
+        for (width, unit) in [(1920., 1.), (960., 0.5)] {
+            for album in [false, true] {
+                let grid = Gallery::fit(width, unit, album).unwrap();
+                let t = 186.0 * unit;
+                let b = t + grid.height * 0.6;
+                for count in [1, 8] {
+                    let packed = Shelves::pack(grid, [Section::Flat; 8].into_iter().take(count));
+                    let index = packed.page(Some((count - 1).min(5)), true, 1).unwrap();
+                    assert_eq!(index, count - 1);
+                    assert_eq!(packed.page(Some(index), true, 1), Some(index));
+                    let page_top = grid.top(t) + packed.cells[index].y;
+                    let leading = page_top - t;
+                    let trailing = page_top + grid.height - b;
+                    let midway = (leading + trailing) / 2.0;
+                    for (target, expected) in [(0., leading), (midway, midway), (trailing + grid.height, trailing)] {
+                        let next = grid.reveal(target, 0.0, page_top, t, b).unwrap();
+                        assert!((next - expected).abs() < 0.001);
+                        for pos in [0.0, next * 0.5, next] {
+                            let repeated = grid.reveal(next, pos, page_top - pos, t, b).unwrap();
+                            assert!((repeated - next).abs() < 0.001);
+                            assert!(page_top - repeated <= t + 0.001);
+                            assert!(page_top - repeated + grid.height >= b - 0.001);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

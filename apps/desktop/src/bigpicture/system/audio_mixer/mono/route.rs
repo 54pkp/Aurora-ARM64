@@ -259,6 +259,11 @@ impl Graph {
     }
 
     fn playback_readback(&self, target: &Target, inlet: &Node, outlet: &Node) -> Readback {
+        self.playback_probe(target, inlet, outlet, false)
+    }
+
+    fn playback_probe(&self, target: &Target, inlet: &Node, outlet: &Node,
+        awaiting_default: bool) -> Readback {
         // The owned pair is already proven. Prove the *upstream* side as
         // well: the default is not evidence for an independently routed app.
         let mut nodes = BTreeMap::new();
@@ -324,7 +329,9 @@ impl Graph {
             let source = integer(&info["output-node-id"]);
             let sink = integer(&info["input-node-id"]);
             if sink == Some(target.node.id) {
-                if source != Some(outlet.id) { return Readback::Revoked; }
+                // While the default write propagates, a player may still
+                // feed the previous physical sink. No other sink is expected.
+                if source != Some(outlet.id) && !awaiting_default { return Readback::Revoked; }
             } else if sink.is_some_and(|id| hardware.contains(&id)) {
                 // Preserve decisive foreign hardware edges even when another
                 // destination is torn, regardless of enumeration order.
@@ -641,25 +648,22 @@ impl Plan {
         outlet: Option<&Node>,
         saw_inlet_default: &mut bool,
     ) -> Readback {
-        let graph = match self.readable_probe(graph, !*saw_inlet_default) {
-            Ok(graph) => graph,
-            Err(reason) => return reason,
-        };
+        let Some(graph) = graph else { return Readback::Unavailable };
+        let defaults = self.readable_probe(Some(graph), !*saw_inlet_default);
+        if matches!(defaults, Err(Readback::Revoked)) { return Readback::Revoked; }
         let (Some(inlet), Some(outlet)) = (inlet, outlet) else { return Readback::Revoked };
-        if !self.same_target(graph)
-            || graph.owned(&self.inlet, "Audio/Sink", &self.group, pid).as_ref() != Some(inlet)
+        if graph.owned(&self.inlet, "Audio/Sink", &self.group, pid).as_ref() != Some(inlet)
             || graph.owned(&self.outlet, "Stream/Output/Audio", &self.group, pid).as_ref()
                 != Some(outlet)
         {
             return Readback::Revoked;
         }
-        if graph.default != self.inlet {
-            // The exact previous default can still be visible before the
-            // permitted write propagates, not after our inlet was observed.
-            return if !*saw_inlet_default && graph.default == self.target.node.name {
-                Readback::Unavailable
-            } else {
-                Readback::Revoked
+        if defaults.is_err() || graph.default != self.inlet {
+            // Old/old and old/inlet are allowed propagation, not evidence
+            // that an already observed move to a third output can be undone.
+            return match graph.playback_probe(&self.target, inlet, outlet, true) {
+                Readback::Revoked => Readback::Revoked,
+                _ => Readback::Unavailable,
             };
         }
         *saw_inlet_default = true;
@@ -855,6 +859,14 @@ mod runtime {
                 if let Some(graph) = sample {
                     if !self.plan.same_target(graph) { return false; }
                     if let Some((inlet,outlet)) = graph.pair(&self.plan,pid,&self.plan.target) {
+                        // Do not publish a default over an already-observed
+                        // independent output. Ordinary previous-sink playback
+                        // can still be waiting for this first write.
+                        let mut saw_inlet_default = false;
+                        if self.plan.activation_readback(Some(graph), pid, Some(&inlet),
+                            Some(&outlet), &mut saw_inlet_default) == Readback::Revoked {
+                            return false;
+                        }
                         self.inlet = Some(inlet);
                         self.outlet = Some(outlet);
                         if !current() { return false; }
@@ -870,7 +882,6 @@ mod runtime {
                         let confirm_until = Instant::now() + RECEIPT_AGE;
                         self.restore_deadline = confirm_until;
                         let confirm_current = || current() && Instant::now() < confirm_until;
-                        let mut saw_inlet_default = graph.default == self.plan.inlet;
                         while confirm_current() && self.alive() {
                             let observed = observe(&self.peer, &confirm_current);
                             let readback = self.plan.activation_readback(
@@ -1959,5 +1970,87 @@ mod tests {
         assert_eq!(hot_switch.observe(classify(&split)),Readback::Revoked);
         assert!(hot_switch.release_target(&plan,&recovered,44,Some(&inlet),Some(&outlet)).is_none());
     }
+
+    #[test]
+    fn m46l_activation_does_not_reacquire_a_replaced_mono_node_while_defaults_propagate() {
+        let previous = "alsa_output.card.stereo";
+        let mut rows = graph_rows();
+        let plan = Plan::new(&graph(&rows, previous).unwrap(), "replug").unwrap();
+        create(&mut rows, &plan);
+        let current = graph(&rows, &plan.inlet).unwrap();
+        let (i, o) = current.pair(&plan, 44, &plan.target).unwrap();
+        let sample = |wire: &str, pulse: &str, replaced: Option<u32>| {
+            let mut rows = rows.clone();
+            rows[2]["metadata"][0]["value"]["name"] = json!(wire);
+            if let Some(object) = replaced {
+                let node = rows.iter_mut().find(|r| id(r) == Some(object)).unwrap();
+                node["info"]["props"]["object.serial"] = json!(987);
+            }
+            Graph::sample(&serde_json::to_vec(&rows).unwrap(), 7, pulse).unwrap()
+        };
+        let poll = |g: &Graph| {
+            plan.activation_readback(Some(g), 44, Some(&i), Some(&o), &mut false)
+        };
+        for (wire, pulse) in [(previous, plan.inlet.as_str()), (plan.inlet.as_str(), previous)] {
+            assert_eq!(poll(&sample(wire, pulse, None)), Readback::Unavailable);
+            for object in [i.id, o.id] {
+                // Both labels and the child PID still match. The node birth no longer does.
+                let changed = sample(wire, pulse, Some(object));
+                let mut restore = RestoreAuthority::default();
+                restore.published();
+                assert_eq!(restore.observe(poll(&changed)), Readback::Revoked);
+                assert_eq!(poll(&current), Readback::Confirmed); // late otherwise-good sample
+                assert!(restore.release_target(&plan, &current, 44, Some(&i), Some(&o)).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn m46l_independent_playback_switch_retires_a_pending_default_without_moving_the_stream() {
+        let previous = "alsa_output.card.stereo";
+        let mut rows = graph_rows();
+        let plan = Plan::new(&graph(&rows, previous).unwrap(), "foreign-output").unwrap();
+        create(&mut rows, &plan);
+        let current = graph(&rows, &plan.inlet).unwrap();
+        let (i, o) = current.pair(&plan, 44, &plan.target).unwrap();
+        rows.extend([
+            json!({"id":20,"type":"PipeWire:Interface:Device","info":{"props":{"object.serial":200,"device.api":"alsa"}}}),
+            json!({"id":21,"type":"PipeWire:Interface:Node","info":{"props":{"object.serial":210,
+                "device.id":20,"media.class":"Audio/Sink","node.name":"alsa_output.dock"}}}),
+            port(22,21,"FL","in"), port(23,21,"FR","in"),
+            json!({"id":24,"type":"PipeWire:Interface:Node","info":{"state":"running",
+                "props":{"object.serial":240,"media.class":"Stream/Output/Audio","node.name":"player"},
+                "params":{"Props":[{"mute":false,"channelVolumes":[0.25,0.75]}]}}}),
+            port(25,24,"FL","out"), port(26,24,"FR","out"),
+        ]);
+        let sample = |dest: u32, ports: [u32;2], wire: &str, pulse: &str| {
+            let mut rows = rows.clone();
+            rows[2]["metadata"][0]["value"]["name"] = json!(wire);
+            for (index, port) in ports.into_iter().enumerate() {
+                rows.push(json!({"id":30+index,"type":"PipeWire:Interface:Link","info":{
+                    "state":"active","output-node-id":24,"output-port-id":25+index,
+                    "input-node-id":dest,"input-port-id":port}}));
+            }
+            Graph::sample(&serde_json::to_vec(&rows).unwrap(), 7, pulse).unwrap()
+        };
+        let poll = |g: &Graph| {
+            plan.activation_readback(Some(g), 44, Some(&i), Some(&o), &mut false)
+        };
+        let late = sample(i.id, [11,12], &plan.inlet, &plan.inlet);
+        assert_eq!(poll(&late), Readback::Confirmed);
+        for (wire, pulse) in [(previous, previous), (previous, plan.inlet.as_str()),
+            (plan.inlet.as_str(), previous)] {
+            let old = sample(plan.target.node.id, [6,7], wire, pulse);
+            assert_eq!(poll(&old), Readback::Unavailable); // player has not migrated yet
+            let foreign = sample(21, [22,23], wire, pulse);
+            let mut restore = RestoreAuthority::default();
+            restore.published();
+            assert_eq!(restore.observe(poll(&foreign)), Readback::Revoked);
+            assert!(restore.release_target(&plan, &late, 44, Some(&i), Some(&o)).is_none());
+            assert_eq!(foreign.node_row("player").unwrap()["info"]["params"]["Props"][0],
+                json!({"mute":false,"channelVolumes":[0.25,0.75]}));
+        }
+    }
+
 
 }

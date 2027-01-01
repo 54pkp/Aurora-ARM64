@@ -395,4 +395,68 @@ mod tests {
         assert!(!s.take(1, &key, true));
         assert!(s.take(1, &fresh, true));
     }
+
+    #[test]
+    fn w53_m46t_review_cross_app_failed_write_and_retry_keep_both_scopes() {
+        let (sink,rx)=fixture_sink();
+        let mut s=Scope::default();
+        let a=42;
+        let b=43;
+        let (ao,_)=s.begin_own_read(a).unwrap();
+        let (bo,_)=s.begin_own_read(b).unwrap();
+        let at=Arc::new(());
+        let bt=Arc::new(());
+        for (app,order,ticket) in [(a,ao,&at),(b,bo,&bt)] {
+            let result=Completion::Own{origin:origin(),app,order,event:Some(
+                Event::MyReview{app_id:app,ticket:ticket.clone(),result:Ok(None)})};
+            assert_eq!(s.finish(result,Some(origin()),&sink),None);
+            assert!(matches!(rx.try_recv().unwrap(),Event::MyReview{app_id,ticket:ref got,result:Ok(None)}
+                if app_id==app && Arc::ptr_eq(ticket,got)));
+        }
+        // Switching to B cannot use A's read ticket, nor clear B's ticket.
+        assert!(s.begin_own_write(b,&at,false).is_none());
+        assert!(s.begin_own_write(a,&bt,false).is_none());
+        let aw=s.begin_own_write(a,&at,false).unwrap();
+        assert!(s.begin_own_read(a).is_none());
+        assert!(s.begin_own_read(a).is_none());
+        let (br,_)=s.begin_own_read(b).unwrap();
+        assert_eq!(s.finish(Completion::Own{origin:origin(),app:b,order:br,event:Some(
+            Event::MyReview{app_id:b,ticket:Arc::new(()),result:Err("synthetic B refresh failed".into())}
+        )},Some(origin()),&sink),None);
+        assert!(matches!(rx.try_recv().unwrap(),Event::MyReview{app_id:43,result:Err(_),..}));
+        let bw=s.begin_own_write(b,&bt,false).unwrap();
+        let ar=Arc::new(());
+        let failure=Event::ReviewSaved{app_id:a,request:ar.clone(),deleted:false,
+            result:Err("synthetic uncertain A write".into())};
+        assert_eq!(s.finish(Completion::Own{origin:origin(),app:a,order:aw,event:Some(failure.clone())},
+            Some(Origin{viewer:7,login:9}),&sink),None);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(s.finish(Completion::Own{origin:origin(),app:a,order:aw,event:Some(failure.clone())},
+            Some(origin()),&sink),Some(a));
+        assert!(matches!(rx.try_recv().unwrap(),Event::ReviewSaved{app_id:42,request:ref got,result:Err(_),..}
+            if Arc::ptr_eq(got,&ar)));
+        assert!(s.begin_own_write(a,&at,false).is_none());
+        assert!(s.begin_own_write(b,&bt,false).is_none());
+        assert!(!s.deferred_reads.contains(&b));
+        let (fresh_order,_)=s.begin_own_read(a).unwrap();
+        assert_eq!(s.finish(Completion::Own{origin:origin(),app:a,order:aw,event:Some(failure)},
+            Some(origin()),&sink),None);
+        assert!(rx.try_recv().is_err());
+        let br=Arc::new(());
+        assert_eq!(s.finish(Completion::Own{origin:origin(),app:b,order:bw,event:Some(
+            Event::ReviewSaved{app_id:b,request:br.clone(),deleted:false,result:Ok(())}
+        )},Some(origin()),&sink),None);
+        assert!(matches!(rx.try_recv().unwrap(),Event::ReviewSaved{app_id:43,request:ref got,result:Ok(()),..}
+            if Arc::ptr_eq(got,&br)));
+        let fresh=Arc::new(());
+        assert_eq!(s.finish(Completion::Own{origin:origin(),app:a,order:fresh_order,event:Some(
+            Event::MyReview{app_id:a,ticket:fresh.clone(),result:Ok(None)}
+        )},Some(origin()),&sink),None);
+        assert!(matches!(rx.try_recv().unwrap(),Event::MyReview{app_id:42,result:Ok(None),..}));
+        assert!(s.begin_own_write(b,&fresh,false).is_none());
+        assert!(s.begin_own_write(a,&at,false).is_none());
+        assert!(s.begin_own_write(a,&fresh,false).is_some());
+        assert!(s.begin_own_write(a,&fresh,false).is_none());
+        assert!(rx.try_recv().is_err());
+    }
 }

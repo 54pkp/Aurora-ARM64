@@ -744,7 +744,35 @@ impl OskPreferences {
             None => return Err(stale()),
         };
         if before.enabled_languages != next.enabled_languages {
-            record["enabled_languages"] = serde_json::to_value(&next.enabled_languages).map_err(|_| invalid())?;
+            let mut known = next.enabled_languages.iter().map(|layout| {
+                serde_json::to_value(layout).map_err(|_| invalid())
+            });
+            let mut merged = Vec::new();
+            let mut seen = Vec::new();
+            if let Some(previous) = record.get("enabled_languages").and_then(|rows| rows.as_array()) {
+                for row in previous {
+                    match serde_json::from_value::<OskInputLanguage>(row.clone()) {
+                        // This build cannot display or edit that identifier.
+                        Err(_) => merged.push(row.clone()),
+                        // Fill only retained, distinct known slots in the new
+                        // visible order. Removed known rows and duplicates
+                        // must not count as anchors for unavailable rows.
+                        Ok(layout) if next.enabled_languages.contains(&layout)
+                            && !seen.contains(&layout) =>
+                        {
+                            seen.push(layout);
+                            if let Some(row) = known.next() {
+                                merged.push(row?);
+                            }
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+            for row in known {
+                merged.push(row?);
+            }
+            record["enabled_languages"] = serde_json::Value::Array(merged);
         }
         // Commit the final current choice alongside the checklist. Even if
         // its projected value is unchanged, membership edits can re-enable
@@ -1960,4 +1988,48 @@ fn m44z_italian_opt_in_reorder_select_reopen_and_remove_without_legacy_drift() {
     assert_eq!((removed.enabled_languages.as_slice(), removed.current_layout), (&[DeDeQwertz][..], Some(DeDeQwertz)));
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(record["future"]["retain"], 1);
+}
+
+#[cfg(test)]
+#[test]
+fn m46u_legacy_layout_edit_keeps_current_and_unavailable_rows() {
+    use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(OSK_PREFS_FILENAME);
+    let raw = r#"{"enabled_languages":["FormerLayout","ZhCnPinyin","EnUsQwerty","EnUsQwerty","FutureLayout"],"current_layout":"ZhCnPinyin","opacity_pct":89}"#;
+    std::fs::write(&path, raw).unwrap();
+
+    let before = OskPreferences::load_for_settings_at(&path).unwrap();
+    assert_eq!(before.enabled_languages, [Zh, En]);
+    assert_eq!(before.selected_layout_for_field(true), Some(Zh));
+    assert_eq!(before.selected_layout_for_field(false), Some(En));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+
+    let en = OskPreferences::save_globe_layout_confirmed_at(&path, &before, En).unwrap();
+    assert_eq!(en.current_layout, Some(En));
+    assert!(OskPreferences::save_globe_layout_confirmed_at(&path, &before, En).is_err());
+    let reviewed = OskPreferences::load_for_settings_at(&path).unwrap();
+    assert_eq!(reviewed.selected_layout_for_field(true), Some(En));
+    assert_eq!(reviewed, en);
+
+    let mut next = reviewed.clone();
+    assert!(next.toggle_language(Zh));
+    assert!(!next.toggle_language(En), "the final known layout must remain selectable");
+    OskPreferences::save_layout_set_confirmed_at(&path, &reviewed, &next).unwrap();
+    let reopened = OskPreferences::load_for_settings_at(&path).unwrap();
+    assert_eq!(reopened, next);
+    assert_eq!(reopened.enabled_languages, [En]);
+    assert_eq!(reopened.selected_layout_for_field(true), Some(En));
+    assert_eq!(reopened.selected_layout_for_field(false), Some(En));
+
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        serde_json::json!({
+            "enabled_languages": ["FormerLayout", "EnUsQwerty", "FutureLayout"],
+            "current_layout": "EnUsQwerty",
+            "opacity_pct": 89
+        }),
+        "the checklist only owns known rows; a downgrade must not delete unavailable rows"
+    );
 }

@@ -321,4 +321,75 @@ mod tests {
         assert_eq!(select_recently_played(account.clone(), local.clone(), None), expected);
         assert_eq!(select_recently_played(account.into_iter().rev(), local.into_iter().rev(), None), expected);
     }
+
+    #[test]
+    fn refresh_sort_keeps_distinct_app_ids_with_equal_multilingual_titles() {
+        let mut rows = [
+            Row { id: 30, name: "冒険 Ａ", last_played: Some(60), playtime_minutes: None, installed_size_bytes: None },
+            Row { id: 20, name: "冒険 A", last_played: None, playtime_minutes: None, installed_size_bytes: None },
+            Row { id: 10, name: "冒険 A", last_played: Some(0), playtime_minutes: None, installed_size_bytes: None },
+            Row { id: 40, name: "冒険 B", last_played: Some(60), playtime_minutes: None, installed_size_bytes: None },
+        ];
+        let selected_id = 20;
+        let mut alphabetical = rows.clone();
+        sort_slice(&mut alphabetical, SortMode::Alphabetical, key);
+        assert_eq!(alphabetical.map(|row| row.id), [10, 20, 30, 40]);
+
+        // No source-order dependency even when unplayed is reported as 0 on
+        // one app and absent on its identically named neighbor.
+        sort_slice(&mut rows, SortMode::RecentlyPlayed, key);
+        assert_eq!(rows.clone().map(|row| row.id), [30, 40, 10, 20]);
+        let old_index = rows.iter().position(|row| row.id == selected_id).unwrap();
+        rows.reverse();
+        sort_slice(&mut rows, SortMode::RecentlyPlayed, key);
+        assert_eq!(rows.clone().map(|row| row.id), [30, 40, 10, 20]);
+        assert_eq!(rows[old_index].id, selected_id);
+
+        // A refresh with new evidence moves the selected app, not its
+        // same-title neighbor. The caller's AppId stays meaningful.
+        rows[old_index].last_played = Some(100);
+        rows.reverse();
+        sort_slice(&mut rows, SortMode::RecentlyPlayed, key);
+        assert_eq!(rows.clone().map(|row| row.id), [20, 30, 40, 10]);
+        assert_eq!(rows.iter().position(|row| row.id == selected_id), Some(0));
+        assert_ne!(rows[old_index].id, selected_id);
+        let mut empty = [];
+        sort_slice(&mut empty, SortMode::RecentlyPlayed, key);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn recent_refresh_excludes_hidden_and_unknown_in_either_source_order_and_empty() {
+        let account = [
+            (20, "冒険 A".to_owned(), 40),
+            (21, "冒険 A".to_owned(), 50),
+            (20, "冒険 Ａ".to_owned(), 40),
+            (99, "冒険 A".to_owned(), u64::MAX),
+            (50, "未知".to_owned(), 0),
+            (0, "Invalid identity".to_owned(), u64::MAX),
+        ];
+        let local = [
+            (20, "Local title".to_owned(), 50),
+            (21, "Duplicate install".to_owned(), 3),
+            (99, "Hidden in both sources".to_owned(), 42),
+            (51, "未知".to_owned(), 0),
+        ];
+        let hidden = BTreeSet::from([99]);
+        let expected = vec![(20, "冒険 A".into(), 50), (21, "冒険 A".into(), 50)];
+        for (account, local) in [
+            (account.to_vec(), local.to_vec()),
+            (account.iter().cloned().rev().collect(), local.iter().cloned().rev().collect()),
+        ] {
+            assert_eq!(select_recently_played(account, local, Some(&hidden)), expected);
+        }
+
+        let all_hidden = BTreeSet::from([20, 21, 99]);
+        assert!(select_recently_played(account, local, Some(&all_hidden)).is_empty());
+        assert!(select_recently_played([], [], Some(&hidden)).is_empty());
+        // The same AppIds can be rediscovered after an empty refresh.
+        assert_eq!(
+            select_recently_played([(21, "冒険 A".into(), 50)], [(20, "冒険 A".into(), 50)], Some(&hidden)),
+            expected,
+        );
+    }
 }

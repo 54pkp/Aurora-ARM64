@@ -2364,6 +2364,121 @@ mod tests {
     }
 
     #[test]
+    fn m46r_reopened_explicit_off_and_missing_override_launch_distinct_hud_and_caps() {
+        use FpsLimit::{Fps24, Fps40, Fps60, Fps90, Off};
+        use ProfilePersistenceStatus::{Pending, Verified};
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let path = sandbox.path().join(PROFILES_FILENAME);
+        let (a, b, absent) = (41, 42, 43);
+        let mut store = ProfileStore::default();
+        store.update_active(None, |p| {
+            p.fps_limit = Fps60;
+            p.overlay_level = OverlayLevel::HorizontalBar;
+        });
+        assert!(store.set_per_game_enabled(a, true));
+        assert!(store.update_active(Some(a), |p| {
+            p.fps_limit = Fps24;
+            p.overlay_level = OverlayLevel::Off;
+        }));
+        assert!(store.update_active(Some(a), |p| p.fps_limit = Off));
+        assert!(store.set_per_game_enabled(b, true));
+        assert!(store.update_active(Some(b), |p| {
+            p.fps_limit = Fps40;
+            p.overlay_level = OverlayLevel::Detailed;
+        }));
+
+        let baseline_env = BTreeMap::from([
+            ("DXVK_HDR".to_owned(), "1".to_owned()),
+            ("ODIN_NPU_POWER_MODE".to_owned(), "original".to_owned()),
+            ("MANGOHUD_CONFIG".to_owned(), "position=top-left".to_owned()),
+        ]);
+        let baseline = RuntimeEnvBaseline::from(baseline_env.clone());
+        let assert_launch = |saved: &ProfileStore, app, cap: FpsLimit, hud: OverlayLevel| {
+            let profile = saved.launch_profile(Some(app), None);
+            assert_eq!((profile.fps_limit, profile.overlay_level), (cap, hud));
+            let cap_text = cap.as_u32().map(|fps| fps.to_string());
+            let projected = transition_runtime_env(saved, Some(app), &baseline);
+            assert_eq!(projected.get("AURORA_PERF_FPS_LIMIT"), cap_text.as_ref());
+            assert_eq!(projected.get("DXVK_FRAME_RATE"), cap_text.as_ref());
+            assert_eq!(projected.get("AURORA_PERF_OVERLAY").map(String::as_str), hud.as_env_value());
+            assert_eq!(projected.get("DXVK_HDR"), baseline_env.get("DXVK_HDR"));
+            assert_eq!(projected.get("ODIN_NPU_POWER_MODE"), baseline_env.get("ODIN_NPU_POWER_MODE"));
+            if cap == Off && hud == OverlayLevel::Off {
+                assert_eq!(projected, baseline_env);
+            }
+
+            let mut cmd = Command::new("synthetic-never-spawned");
+            let record = apply_profile_to_command_recording_limit(
+                &mut cmd, &profile, &baseline_env, &[], None, |_| false,
+            );
+            let child = cmd_env_map(&cmd);
+            assert_eq!(child["AURORA_PERF_FPS_LIMIT"], cap_text);
+            assert_eq!(child.get("DXVK_FRAME_RATE"), cap_text.as_ref().map(|_| &child["AURORA_PERF_FPS_LIMIT"]));
+            assert_eq!(child["AURORA_PERF_OVERLAY"].as_deref(), hud.as_env_value());
+            assert_eq!((record.dxvk, record.mangohud), (cap.as_u32(), cap.as_u32()));
+            assert!(!child.contains_key("DXVK_HDR") && !child.contains_key("ODIN_NPU_POWER_MODE"));
+
+            // An explicit user limit is never replaced by either scope. The
+            // selected value and the caps actually injected are different facts.
+            let mut reserved = Command::new("synthetic-never-spawned");
+            reserved.env("DXVK_FRAME_RATE", "57");
+            let record = apply_profile_to_command_recording_limit(
+                &mut reserved, &profile, &baseline_env, &[], None, |_| false,
+            );
+            let child = cmd_env_map(&reserved);
+            assert_eq!(child["DXVK_FRAME_RATE"].as_deref(), Some("57"));
+            assert_eq!(child["AURORA_PERF_FPS_LIMIT"].as_deref(), cap_text.as_deref());
+            assert_eq!((record.dxvk, record.mangohud), (None, None));
+        };
+
+        save_to_path_verified(&path, &store).unwrap();
+        let (mut store, status) = load_from_path(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        let mut tracker = ProfilePersistenceTracker::default();
+        tracker.load(&store, status, 20);
+        assert_launch(&store, a, Off, OverlayLevel::Off);
+        assert_launch(&store, absent, Fps60, OverlayLevel::HorizontalBar);
+        assert_eq!(store.remembered_fps(Some(a)), Some(Fps24));
+
+        assert!(store.set_per_game_enabled(a, false));
+        tracker.record_selection(21, &store, false);
+        let disabled = store.clone();
+        assert_eq!(tracker.status(&store, None), Verified);
+        assert_eq!(tracker.status(&store, Some(a)), Pending);
+        assert!(store.update_active(Some(a), |p| p.fps_limit = Fps90));
+        assert_eq!(disabled.changed_scopes(&store), vec![ProfileScope::Global]);
+        tracker.record_selection(22, &store, false);
+        let global_readback = save_to_path_verified(&path, &store).unwrap();
+        let (mut reopened, status) = load_from_path(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        assert_eq!(reopened.active_scope(Some(a)), ProfileScope::Global);
+        assert_ne!(reopened.scope_snapshot(ProfileScope::PerGame(a)), reopened.scope_snapshot(ProfileScope::PerGame(absent)));
+        for app in [a, absent] {
+            assert_launch(&reopened, app, Fps90, OverlayLevel::HorizontalBar);
+        }
+        assert_launch(&reopened, b, Fps40, OverlayLevel::Detailed);
+        assert_eq!(transition_runtime_env(&reopened, None, &baseline), baseline_env);
+
+        assert!(reopened.set_per_game_enabled(a, true));
+        tracker.record_selection(23, &reopened, false);
+        assert!(tracker.accept_verified(22, global_readback));
+        assert_eq!(tracker.status(&reopened, None), Verified);
+        assert_eq!(tracker.status(&reopened, Some(a)), Pending);
+        assert!(!tracker.accept_verified(21, disabled));
+        assert_launch(&reopened, a, Off, OverlayLevel::Off);
+        assert_eq!(reopened.remembered_fps(Some(a)), Some(Fps24));
+        assert!(tracker.accept_verified(23, save_to_path_verified(&path, &reopened).unwrap()));
+        let (again, status) = load_from_path(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        assert_eq!(tracker.status(&again, Some(a)), Verified);
+        assert_launch(&again, a, Off, OverlayLevel::Off);
+        assert_launch(&again, absent, Fps90, OverlayLevel::HorizontalBar);
+        assert_launch(&again, b, Fps40, OverlayLevel::Detailed);
+    }
+
+
+    #[test]
     fn w52_m27a_explicit_cap_removal_and_known_wrapper_scaler_are_not_reinjected() {
         let profile = PerformanceProfile { fps_limit: FpsLimit::Fps40,
             scaling_filter: ScalingFilter::Fsr, sharpness: 3,

@@ -123,10 +123,19 @@ fn status_receipt(r:CPlayerGetPostedStatusResponse, app_id:AppId, actor:SteamId,
     (!text.is_empty()).then_some(text)
 }
 
+// Wire keys identify achievements; localized/truncated display titles do not.
+fn achievement_keys(event: &UserNewsEvent) -> Vec<&str> {
+    let mut keys: Vec<_> = event.achievement_names.iter().map(String::as_str)
+        .filter(|key| !key.is_empty()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 fn basic_kind(event:&UserNewsEvent, names:&std::collections::HashMap<String,String>) -> Option<AppUserNewsKind> {
     use AppUserNewsKind::*;
     match event.eventtype? {
-        2 => Some(AchievementUnlocked(event.achievement_names.iter().filter_map(|k|names.get(k)).take(12).cloned().collect())),
+        2 => Some(AchievementUnlocked(achievement_keys(event).into_iter().filter_map(|key| names.get(key)).take(12).cloned().collect())),
         3 => Some(ReceivedNewGame), 9 => Some(AddedGameToWishlist), 10 => Some(RecommendedGame),
         11 | 13 | 21 => Some(PostedScreenshot),
         12 | 14 => Some(PostedVideo),
@@ -180,14 +189,11 @@ enum NewsDedupKey {
     Other(SteamId, u64, std::mem::Discriminant<AppUserNewsKind>),
 }
 
-fn news_dedup_key(actor: SteamId, time: u64, kind: &AppUserNewsKind) -> NewsDedupKey {
+fn news_dedup_key(event: &UserNewsEvent, actor: SteamId, time: u64, kind: &AppUserNewsKind) -> NewsDedupKey {
     match kind {
-        AppUserNewsKind::AchievementUnlocked(names) => {
-            let mut normalized = names.clone();
-            normalized.sort();
-            normalized.dedup();
-            NewsDedupKey::Achievement(actor, time, normalized)
-        }
+        AppUserNewsKind::AchievementUnlocked(_) => NewsDedupKey::Achievement(
+            actor, time, achievement_keys(event).into_iter().map(str::to_owned).collect(),
+        ),
         _ => NewsDedupKey::Other(actor, time, std::mem::discriminant(kind)),
     }
 }
@@ -248,7 +254,7 @@ where
         } else {
             // Preserve ordinary rows even after the status budget expires.
             let Some(kind) = basic_kind(&event, names) else { continue; };
-            if !seen_kinds.insert(news_dedup_key(actor, time, &kind)) {
+            if !seen_kinds.insert(news_dedup_key(&event, actor, time, &kind)) {
                 continue;
             }
             Some(kind)
@@ -1248,5 +1254,66 @@ mod tests {
                 },
             ]
         );
+    }
+
+
+    #[test]
+    fn m46r_same_rollup_ignores_repeated_wire_keys_and_arrival_order() {
+        let names = std::collections::HashMap::from([
+            ("A".to_owned(), "First".to_owned()),
+            ("B".to_owned(), "Second".to_owned()),
+        ]);
+        let event = |keys: &[&str]| UserNewsEvent {
+            eventtype: Some(2),
+            achievement_names: keys.iter().map(|key| (*key).to_owned()).collect(),
+            ..Default::default()
+        };
+        let expected = Some(AppUserNewsKind::AchievementUnlocked(
+            vec!["First".into(), "Second".into()],
+        ));
+        assert_eq!(basic_kind(&event(&["B", "A", "", "B"]), &names), expected);
+        assert_eq!(basic_kind(&event(&["A", "B"]), &names), expected);
+    }
+
+    #[tokio::test]
+    async fn m46r_news_same_second_achievement_rollups_use_wire_keys_not_titles() {
+        use std::future::ready;
+        let actor = model::account_to_steam_id(7);
+        let ach = |app, actor, list: &[&str]| UserNewsEvent {
+            eventtype: Some(2),
+            gameid: Some(u64::from(app)),
+            steamid_actor: Some(actor),
+            eventtime: Some(200),
+            achievement_names: list.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        };
+        let names = std::collections::HashMap::from([
+            ("ACH_A".to_owned(), "Same title".to_owned()),
+            ("ACH_B".to_owned(), "Same title".to_owned()),
+            ("ACH_C".to_owned(), "Third title".to_owned()),
+        ]);
+        let collect = |events: Vec<UserNewsEvent>| hydrate_news(
+            events, &names, 42, || true,
+            |_, _| ready(Ok(CPlayerGetPostedStatusResponse::default())),
+            tokio::time::Instant::now() + NEWS_HYDRATION_BUDGET,
+        );
+        let rows = collect(vec![
+            ach(42u32, actor, &["ACH_A"]),
+            ach(42u32, actor, &["ACH_B"]),
+            ach(42u32, actor, &["ACH_C", "ACH_A", "ACH_A"]),
+            ach(42u32, actor, &["ACH_A", "ACH_C"]),
+            ach(99u32, actor, &["ACH_B"]),
+            ach(42u32, 0, &["ACH_B"]),
+            activity_fixture(30, 42, actor, 300),
+        ]).await.unwrap();
+        assert_eq!(rows.len(), 4, "two same-title wire identities survive transport");
+        assert_eq!(rows[0].time, 300);
+        assert!(rows.iter().all(|row| row.app_id == 42 && row.actor == actor));
+        assert_eq!(rows[1].kind, AppUserNewsKind::AchievementUnlocked(vec!["Same title".into()]));
+        assert_eq!(rows[2].kind, rows[1].kind);
+        assert_eq!(rows[3].kind, AppUserNewsKind::AchievementUnlocked(vec!["Same title".into(), "Third title".into()]));
+        let refresh = collect(vec![ach(42u32, actor, &["ACH_A", "ACH_C"])]).await.unwrap();
+        assert_eq!(rows[3], refresh[0], "wire order and repeats cannot change the projected rollup");
+        assert!(collect(vec![ach(99u32, actor, &["ACH_A"])]).await.unwrap().is_empty());
     }
 }

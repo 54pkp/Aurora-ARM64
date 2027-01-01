@@ -428,10 +428,16 @@ fn compute_home_carousel_layout_with_gap(
         max_featured_w / ((1.0 / SpMetrics::CAPSULE_PORTRAIT_ASPECT) * SpMetrics::HOME_FEATURED_ASPECT);
     let max_portrait_by_h =
         ((safe_vp.height() * 0.55).max(120.0 * s)) * SpMetrics::CAPSULE_PORTRAIT_ASPECT;
+    // Keep the normal minimum only when it fits the actual reveal viewport.
+    // An oversized card can never pass Home's settled, fully visible confirm
+    // check, even at the end of both scrollers. Cap the shared height so both
+    // the wide leading card and portraits (including the Library tail) fit.
+    let reveal_h = safe_vp.height().min(avail_w / SpMetrics::HOME_FEATURED_ASPECT);
     let portrait_w = base_portrait_w
         .min(max_portrait_by_w)
         .min(max_portrait_by_h)
-        .max(64.0 * s);
+        .max(64.0 * s)
+        .min(reveal_h * SpMetrics::CAPSULE_PORTRAIT_ASPECT);
     let card_h = portrait_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT;
     let featured_w = card_h * SpMetrics::HOME_FEATURED_ASPECT;
 
@@ -995,6 +1001,73 @@ mod w53_m43f_home_missing_title_tests {
                     });
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod m46q_recents_carousel_extent_tests {
+    use super::*;
+
+    #[test]
+    fn narrow_scaled_recent_featured_can_be_fully_revealed() {
+        let view = Rect::from_min_size(pos2(17.0, 44.0), vec2(320.0, 240.0));
+        let layout = compute_home_carousel_layout(view, view.top(), 4, 0.0, 1.5);
+        let featured = layout.cards[0];
+        let hit_view = layout.strip_rect.intersect(view);
+        assert!(
+            featured.rect.right() <= hit_view.right() + 0.005,
+            "leading card width {} cannot be revealed in inner width {}",
+            featured.rect.width(),
+            hit_view.width(),
+        );
+        assert!((featured.rect.width() / featured.rect.height() - SpMetrics::HOME_FEATURED_ASPECT).abs() < 0.001);
+        assert_eq!(featured.index, 0);
+        assert!(!featured.is_go_to_library);
+    }
+
+    #[test]
+    fn short_scaled_recent_last_game_and_library_tail_fit_after_reveal() {
+        let view = Rect::from_min_size(pos2(17.0, 44.0), vec2(560.0, 150.0));
+        let count = 4;
+        let initial = compute_home_carousel_layout(view, view.top(), count, 0.0, 1.5);
+        // Alignment after ordinary vertical and horizontal scroller reveal.
+        let top = view.top() - (initial.strip_rect.top() - view.top());
+        let max_scroll = (initial.content_width - initial.strip_rect.width()).max(0.0);
+        let settled = compute_home_carousel_layout(view, top, count, max_scroll, 1.5);
+        let rail = settled.strip_rect.intersect(view);
+        let game = settled.cards[count - 1];
+        let tail = settled.cards[count];
+        assert_eq!(game.index, count - 1);
+        assert!(!game.is_go_to_library);
+        assert!(tail.is_go_to_library);
+        for card in [game, tail] {
+            assert!(
+                rail.expand(0.005).contains_rect(card.rect),
+                "card {} is not fully reachable at scroll bounds: {:?} vs {:?}",
+                card.index, card.rect, rail,
+            );
+            assert!((card.rect.width() / card.rect.height() - SpMetrics::CAPSULE_PORTRAIT_ASPECT).abs() < 0.001);
+        }
+        assert!(game.rect.right() < tail.rect.left());
+        // An earlier scroll position changes visibility, not the tail's ownership or sizing.
+        let partial = compute_home_carousel_layout(view, top, count, max_scroll - tail.rect.width() / 2.0, 1.5);
+        let partial_tail = partial.cards[count];
+        assert_eq!(partial_tail.index, tail.index);
+        assert!((partial_tail.rect.width() - tail.rect.width()).abs() < 0.001);
+        let visible = partial_tail.rect.intersect(partial.strip_rect).intersect(view);
+        assert!(visible.is_positive() && visible.width() < partial_tail.rect.width());
+        assert!(!visible.contains(partial_tail.rect.right_center()));
+    }
+
+    #[test]
+    fn ordinary_recent_carousel_preserves_portrait_preset() {
+        let view = Rect::from_min_size(pos2(0.0, 60.0), vec2(1280.0, 600.0));
+        for scale in [1.0, 1.5] {
+            let layout = compute_home_carousel_layout(view, view.top(), 4, 0.0, scale);
+            assert_eq!(layout.cards[1].rect.width(), 144.0 * scale);
+            assert!((layout.cards[1].rect.height() - 216.0 * scale).abs() < 0.001);
+            assert!((layout.cards[1].rect.left() - layout.cards[0].rect.right() - 12.0 * scale).abs() < 0.001);
         }
     }
 }

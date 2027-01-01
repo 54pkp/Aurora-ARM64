@@ -1055,6 +1055,26 @@ fn summary(
         (pair, x, detail, detail_y, height)
     });
     let rect = rows.next_rect(measured.as_ref().map_or(82., |(_, _, _, _, h)| *h / rows.s));
+    if record_label && actionable && rows.active {
+        // egui can classify a small movement beyond the hit edge as a click
+        // on the widget that owned the down. A physical release must end in
+        // this row's actual hit region. Leave non-pointer activation alone.
+        let visible = rect.intersect(rows.clip).intersect(rows.ui.clip_rect());
+        let terminal = rows.ui.input(|input| {
+            let mut ups = input.raw.events.iter().filter_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: false, ..
+                } => Some(*pos),
+                _ => None,
+            });
+            let up = ups.next()?;
+            Some((ups.next().is_none() && visible.is_positive() && visible.is_finite()
+                && visible.contains(up)).then_some(visible))
+        });
+        if let Some(released_rect) = terminal {
+            rows.focus.witness_next_pointer_click(id, released_rect);
+        }
+    }
     let hit = if !actionable {
         // A diagnostic card retains its layout, but never registers a
         // directional item or pointer target (even with an empty clip).
@@ -2345,6 +2365,111 @@ mod tests {
         item.version = Some("2.0.0".to_owned());
         assert!(!unique_row(&[item], id));
         assert!(!unique_row(&[], id));
+    }
+
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+    #[test]
+    fn m46q_steam_bottom_catalog_row_pointer_bounds() {
+        check_bottom_catalog_row(ActiveSkin::SteamGameMode);
+    }
+
+    #[test]
+    fn m46q_aurora_bottom_catalog_row_pointer_bounds() {
+        check_bottom_catalog_row(ActiveSkin::AuroraDefault);
+    }
+
+    fn check_bottom_catalog_row(skin: ActiveSkin) {
+        use crate::bigpicture::focus::{Focus, Place};
+        use egui::{Event, Modifiers, PointerButton};
+
+        let size = egui::vec2(440., 440.);
+        let screen = Rect::from_min_size(pos2(0., 0.), size);
+        let clip = Rect::from_min_max(pos2(20., 40.), pos2(420., 360.));
+        let theme = ui::Theme::default();
+        let names = (0..12).map(|i| format!("Synthetic Plugin {i:02}")).collect::<Vec<_>>();
+        let make_catalog = |swapped: bool| {
+            let mut entries = names.iter().map(|name| entry(name, false)).collect::<Vec<_>>();
+            if swapped { entries.swap(10, 11); }
+            Catalog::new(Inventory::default(),
+                manage::Snapshot::test_snapshot("v3.3.1", entries, false), None, &[])
+        };
+        let original = make_catalog(false);
+        let reordered = make_catalog(true);
+        let last = selected_id(&original.entries()[11]);
+        let neighbor = selected_id(&original.entries()[10]);
+        let button = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+        let mut focus = Focus::default();
+        focus.current = Some(last);
+        let mut paint = |catalog: &Catalog, y: f32, active: bool, a: bool, events: Vec<Event>| {
+            let mut result = None;
+            let mut row = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                focus.begin_drawer(ui, None, a && active, |_| false, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip, span: clip.x_range().shrink(8.),
+                    y, s: 1., active, place: Place::Page, open_style: true,
+                };
+                result = plugin_list(&mut rows, catalog, &SearchTerms(Vec::new()));
+                row = rows.focus.focused().map(|(rect, _)| rect);
+                rows.focus.end(&[last], last);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let index = match result {
+                Some(Intent::Select(Selection::Loader(i))) => Some(i),
+                None => None,
+                _ => panic!("unexpected management intent"),
+            };
+            let target = crate::test_textures::last_pass_widget(&ctx, last).map(|w| w.interact_rect);
+            (index, row, target, focus.current)
+        };
+
+        let (_, row, _, _) = paint(&original, clip.top(), true, false, vec![]);
+        let last_rect = row.expect("bottom row must register its logical reveal geometry");
+        assert!(last_rect.top() >= clip.bottom(), "fixture must exceed the viewport");
+        let y = clip.top() + clip.bottom() - 24. - last_rect.top();
+        let (_, measured, hit, _) = paint(&original, y, true, false, vec![]);
+        let measured = measured.expect("last row keeps focus while partially revealed");
+        assert!(measured.bottom() > clip.bottom());
+        let hit = hit.expect("visible fragment must remain a pointer target");
+        assert_eq!(hit, measured.intersect(clip));
+
+        // egui remembers the widget from down. The release two points
+        // farther out is still within its click slop, not the drawer.
+        let inside = pos2(hit.center().x, clip.bottom() - 1.);
+        let outside = pos2(inside.x, clip.bottom() + 1.);
+        assert_eq!(paint(&original, y, true, false, vec![Event::PointerMoved(inside), button(inside, true)]).0, None);
+        assert_eq!(
+            paint(&original, y, true, false, vec![Event::PointerMoved(outside), button(outside, false)]).0,
+            None, "{skin:?}: bottom row must reject a release beyond its actual drawer clip"
+        );
+        assert_eq!(paint(&original, y, true, false, vec![Event::PointerMoved(inside), button(inside, true)]).0, None);
+        assert_eq!(paint(&original, y, true, false, vec![button(inside, false)]).0, Some(11));
+
+        // A release cannot select a replacement at the old coordinates
+        // after a reorder, or activate on an inactive page transition.
+        paint(&original, y, true, false, vec![Event::PointerMoved(inside), button(inside, true)]);
+        assert_eq!(paint(&reordered, y, true, false, vec![button(inside, false)]).0, None);
+        let (_, _, _, current) = paint(&reordered, y, true, false, vec![]);
+        assert_eq!(current, Some(last));
+        assert_ne!(last, neighbor);
+
+        let (_, _, visible, _) = paint(&reordered, y, true, false, vec![]);
+        let center = visible.expect("reordered focused row should be visible").center();
+        assert!(clip.contains(center));
+        paint(&reordered, y, true, false, vec![Event::PointerMoved(center), button(center, true)]);
+        assert_eq!(paint(&reordered, y, false, false, vec![button(center, false)]).0, None);
+        assert_eq!(paint(&reordered, y, true, false, vec![]).0, None);
+        assert_eq!(paint(&reordered, y, true, true, vec![]).0, Some(10));
+
     }
 
     #[test]

@@ -21,7 +21,8 @@ fn key_cue(key: &str) -> String {
 }
 
 fn distinguish_labels(all_label: &str, options: &mut [(String, String, Choice)]) {
-    let mut counts = HashMap::from([(all_label.to_lowercase(), 1usize)]);
+    let all_order = all_label.to_lowercase();
+    let mut counts = HashMap::from([(all_order.clone(), 1usize)]);
     for (order, _, _) in options.iter() {
         *counts.entry(order.clone()).or_default() += 1;
     }
@@ -36,8 +37,10 @@ fn distinguish_labels(all_label: &str, options: &mut [(String, String, Choice)])
         let cue = key_cue(key);
         // The lead (checkbox) band alone can be visible and actionable for a
         // wrapped row. Do not leave a long label's only distinction below it.
-        // Keep the established key suffix for short captions and cues.
-        if row.label.chars().chain(cue.chars()).nth(32).is_some() {
+        // In particular the clear row can be visibly identical to a real
+        // option at the viewport edge, even if both captions are short.
+        // Mark that option in its first band; keep the clear caption unchanged.
+        if *order == all_order || row.label.chars().chain(cue.chars()).nth(32).is_some() {
             let slot = leading_slots.entry(order.as_str()).or_default();
             loop {
                 // Choices are already sorted by original caption and canonical
@@ -193,5 +196,106 @@ mod tests {
             ("portuguese", "葡萄牙语（葡萄牙）"), ("brazilian", "葡萄牙语（巴西）")] {
             assert_eq!(chinese.iter().find(|r| r.id == id(key)).unwrap().label, label);
         }
+    }
+
+    #[test]
+    fn w53_language_clear_caption_collision_is_distinct_at_the_painted_lead() {
+        let inventory = [
+            "all_languages",
+            "[1] All languages",
+            "zh-CN",
+            "schinese",
+            "zh-Hant",
+            "zh-HK",
+            "de",
+            "de-AT",
+            "de-CH",
+            "Schweizer Hochdeutsch – Region Zürich",
+        ]
+        .map(str::to_owned);
+        let selected = "zh-Hant";
+        let rows = choices_from_inventory(&inventory, Some(selected), Lang::English);
+        let find = |key| {
+            rows.iter()
+                .find(|row| row.id == Id::unique(("gap16-language", key)))
+                .unwrap()
+        };
+        let sentinel = &rows[0];
+        let retained = find("all_languages");
+        assert_eq!(sentinel.label, "All languages");
+        assert_eq!(find("[1] all languages").label, "[1] All languages");
+        assert_eq!(sentinel.action, Some(LibraryAction::SetFacetLanguage(None)));
+        assert_eq!(
+            retained.action,
+            Some(LibraryAction::SetFacetLanguage(Some(
+                "all_languages".into()
+            )))
+        );
+        assert!(find("tchinese").checked && !find("schinese").checked && !find("zh-hk").checked);
+        assert_ne!(find("de-at").action, find("de-ch").action);
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for (frame, (width, scale)) in [(220.0, 1.5), (260.0, 1.5)].into_iter().enumerate() {
+            let viewport = Rect::from_min_size(Pos2::ZERO, vec2(width, 120.0));
+            let clip = Rect::from_min_size(Pos2::ZERO, vec2(width, 44.0));
+            let mut leads = Vec::new();
+            for (i, choice) in [sentinel, retained].into_iter().enumerate() {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        time: Some((frame * 2 + i + 1) as f64),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let p = ui.painter().with_clip_rect(clip);
+                        let h = checkbox_height(&p, viewport, 29.0 * scale, scale, choice);
+                        let layout = FacetCheckboxLayout::new(viewport, viewport.top(), h, scale);
+                        assert!(actionable(layout.row, clip));
+                        wrapped_row_text(
+                            &p.with_clip_rect(layout.label.intersect(clip)),
+                            layout.label,
+                            &choice.label,
+                            14.0 * scale,
+                            Color32::WHITE,
+                        );
+                    },
+                );
+                textures.finish(&mut out);
+                let (painted, clip) = out
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        Shape::Text(t) if t.galley.job.text == choice.label => {
+                            Some((t, shape.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .expect("real language text shape");
+                let first = &painted.galley.rows[0];
+                assert!(clip.contains(painted.pos + first.pos.to_vec2()));
+                leads.push(
+                    first
+                        .glyphs
+                        .iter()
+                        .map(|glyph| glyph.chr)
+                        .collect::<String>(),
+                );
+            }
+            assert_ne!(
+                leads[0].trim_end(),
+                leads[1].trim_end(),
+                "clear and real facet share the actionable lead at {width}pt: {leads:?}"
+            );
+        }
+        assert!(retained.label.starts_with("[2] "));
+        let reversed = inventory.into_iter().rev().collect::<Vec<_>>();
+        let refreshed = choices_from_inventory(&reversed, Some(selected), Lang::English);
+        assert!(
+            rows.iter()
+                .map(|r| (r.id, &r.label, r.checked, &r.action))
+                .eq(refreshed
+                    .iter()
+                    .map(|r| (r.id, &r.label, r.checked, &r.action)))
+        );
     }
 }

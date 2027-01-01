@@ -137,6 +137,11 @@ pub(crate) enum LibraryTab {
     Soundtracks,
 }
 
+// Retire outgoing body ink as soon as the visible tab order changes.
+fn library_body_motion_scope(motion: Option<(Id, bool)>, visible_tabs: &[LibraryTab]) -> Option<Id> {
+    motion.map(|(visit, _)| visit.with(visible_tabs))
+}
+
 impl LibraryTab {
     // The Installed tab itself is an installation filter. Elsewhere keep
     // the wait reason only for views with an explicit local install facet.
@@ -3374,7 +3379,7 @@ fn draw_inner(
     };
     let body_view = clip.intersect(Rect::from_min_max(
         pos2(view.left(), shown_tabs.bottom()), view.right_bottom()));
-    let (transition, block_pointer) = BodyPaint::begin(ui, Id::new("mt14-library"), input.motion.map(|m| m.0), None,
+    let (transition, block_pointer) = BodyPaint::begin(ui, Id::new("mt14-library"), library_body_motion_scope(input.motion, &visible_tabs), None,
         view, body_view, input.now, model.active_tab as u32, switch,
         input.motion.is_some_and(|m| m.1));
     // Existing Focus retains its controller/semantic path. Only prevent the
@@ -22438,5 +22443,148 @@ mod m29l_library_facets_tests {
                 source: ImportOrigin::Card(import_src),
             }))
         );
+    }
+}
+
+#[cfg(test)]
+mod m46n_body_motion_tests {
+    use super::*;
+
+    fn frame(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        motion: Option<(Id, bool)>,
+        tabs: &[LibraryTab],
+        now: f64,
+        current: LibraryTab,
+        next: Option<(LibraryTab, f32)>,
+        color: Color32,
+    ) -> (bool, Vec<(f32, Color32)>) {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let body = Rect::from_min_max(pos2(0.0, 150.0), view.right_bottom());
+        let ink = Rect::from_min_size(pos2(230.0, 210.0), vec2(50.0, 40.0));
+        let mut moving = false;
+        let mut fenced = false;
+        let mut output = ctx.run_ui(egui::RawInput {
+            time: Some(now),
+            screen_rect: Some(view),
+            ..Default::default()
+        }, |ui| {
+            let (paint, block_pointer) = BodyPaint::begin(
+                ui, Id::new("mt14-library"), library_body_motion_scope(motion, tabs), None,
+                view, body, now, current as u32, next.map(|(tab, dir)| (tab as u32, dir)),
+                motion.is_some_and(|m| m.1),
+            );
+            moving = paint.is_some();
+            fenced = block_pointer;
+            ui.painter().rect_filled(ink, 0.0, color);
+            if let Some(paint) = paint {
+                paint.finish(ui, false);
+            }
+        });
+        textures.finish(&mut output);
+        assert!(!fenced, "no pointer input was supplied");
+        let visible_ink = output.shapes.iter().filter_map(|entry| match &entry.shape {
+            egui::Shape::Rect(shape)
+                if shape.rect.top() == ink.top() && shape.rect.size() == ink.size()
+                    && shape.rect.intersect(entry.clip_rect).is_positive() =>
+            {
+                Some((shape.rect.left(), shape.fill))
+            }
+            _ => None,
+        }).collect();
+        (moving, visible_ink)
+    }
+
+    #[test]
+    fn removed_library_source_drops_its_ink_and_does_not_revive() {
+        use LibraryTab::{AllGames, RemotePlay};
+        let present = LibraryTabCounts { remote_play: 1, ..Default::default() };
+        let absent = LibraryTabCounts::default();
+        let before = present.visible_tabs(RemotePlay);
+        let removed = absent.visible_tabs(AllGames);
+        let restored = present.visible_tabs(AllGames);
+        assert_eq!(before, restored);
+        assert!(before.contains(&RemotePlay) && !removed.contains(&RemotePlay));
+        assert!(removed.contains(&AllGames));
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let visit = Some((Id::new("library-removal-visit"), false));
+        assert!(frame(&ctx, &mut textures, visit, &before, 1.0, RemotePlay,
+            Some((AllGames, 1.0)), Color32::RED).0);
+        assert_eq!(frame(&ctx, &mut textures, visit, &removed, 1.04, AllGames,
+            None, Color32::GREEN), (false, vec![(230.0, Color32::GREEN)]));
+        assert_eq!(frame(&ctx, &mut textures, visit, &restored, 1.06, AllGames,
+            None, Color32::GREEN), (false, vec![(230.0, Color32::GREEN)]));
+        assert!(frame(&ctx, &mut textures, visit, &restored, 1.08, AllGames,
+            Some((RemotePlay, -1.0)), Color32::GREEN).0);
+        let fresh = frame(&ctx, &mut textures, visit, &restored, 1.12, RemotePlay,
+            None, Color32::BLUE);
+        assert!(fresh.0 && fresh.1.iter().any(|(_, c)| c.g() > 0 && c.r() == 0));
+        assert!(fresh.1.iter().all(|(_, c)| c.r() == 0));
+    }
+
+    #[test]
+    fn library_body_distinguishes_same_size_replacement_and_reordering() {
+        use LibraryTab::{AllGames, RemotePlay};
+        let before = LibraryTabCounts { remote_play: 1, ..Default::default() }
+            .visible_tabs(RemotePlay);
+        let replaced = LibraryTabCounts { favorites: 1, ..Default::default() }
+            .visible_tabs(AllGames);
+        let mut reordered = before.clone();
+        reordered.swap(0, 1);
+        for changed in [replaced, reordered] {
+            assert_eq!(before.len(), changed.len());
+            assert_ne!(before, changed);
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let visit = Some((Id::new("library-reordered-visit"), false));
+            assert!(frame(&ctx, &mut textures, visit, &before, 2.0, RemotePlay,
+                Some((AllGames, -1.0)), Color32::RED).0);
+            assert_eq!(frame(&ctx, &mut textures, visit, &changed, 2.04, AllGames,
+                None, Color32::GREEN), (false, vec![(230.0, Color32::GREEN)]));
+        }
+    }
+
+    #[test]
+    fn unchanged_library_tabs_preserve_exit_and_entry_easing() {
+        use LibraryTab::{AllGames, RemotePlay};
+        let counts = LibraryTabCounts { remote_play: 1, ..Default::default() };
+        let before = counts.visible_tabs(RemotePlay);
+        let after = counts.visible_tabs(AllGames);
+        assert_eq!(before, after);
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let visit = Some((Id::new("library-normal-visit"), false));
+        assert!(frame(&ctx, &mut textures, visit, &before, 3.0, RemotePlay,
+            Some((AllGames, 1.0)), Color32::RED).0);
+        let exit = frame(&ctx, &mut textures, visit, &after, 3.04, AllGames,
+            None, Color32::GREEN);
+        assert!(exit.0 && exit.1.iter().any(|(x, c)| *x < 230.0 && c.r() > 0 && c.g() == 0));
+        let entry = frame(&ctx, &mut textures, visit, &after, 3.18, AllGames,
+            None, Color32::GREEN);
+        assert!(entry.0 && entry.1.iter().any(|(x, c)| *x > 230.0 && c.g() > 0 && c.r() == 0));
+        assert_eq!(frame(&ctx, &mut textures, visit, &after, 3.45, AllGames,
+            None, Color32::GREEN), (false, vec![(230.0, Color32::GREEN)]));
+    }
+
+    #[test]
+    fn library_body_retires_previous_visit_and_honors_disabled_motion() {
+        use LibraryTab::{AllGames, RemotePlay};
+        let tabs = LibraryTabCounts { remote_play: 1, ..Default::default() }
+            .visible_tabs(AllGames);
+        let visit = Some((Id::new("library-first-visit"), false));
+        for next_visit in [Some((Id::new("library-other-visit"), false)), None] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            assert!(frame(&ctx, &mut textures, visit, &tabs, 4.0, RemotePlay,
+                Some((AllGames, 1.0)), Color32::RED).0);
+            assert_eq!(frame(&ctx, &mut textures, next_visit, &tabs, 4.04, AllGames,
+                None, Color32::GREEN), (false, vec![(230.0, Color32::GREEN)]));
+        }
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        assert_eq!(frame(&ctx, &mut textures, None, &tabs, 4.0, RemotePlay,
+            Some((AllGames, 1.0)), Color32::RED), (false, vec![(230.0, Color32::RED)]));
     }
 }

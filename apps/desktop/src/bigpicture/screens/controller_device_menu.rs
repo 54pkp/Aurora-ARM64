@@ -798,3 +798,86 @@ fn w52_device_gear_retire_restores_safe_target_without_stealing_modal_or_other_g
     assert_eq!(bp.preferred, Some(fallback));
     assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (64.0, 72.0));
 }
+
+#[cfg(test)]
+#[test]
+fn m46q_preset_back_rechecks_the_explicit_selection_after_refresh() {
+    use crate::bigpicture::steam_ui::{controller, game_menus};
+    use egui::RawInput;
+
+    type Endpoint = (&'static str, u32, &'static str);
+    const APP: AppId = 83;
+    const OWNER: model::SteamId = 701;
+    const A: Endpoint = ("port-a", 7, "producer");
+    const B: Endpoint = ("port-b", 8, "producer");
+
+    #[derive(Clone)]
+    struct Roster {
+        rows: Vec<(&'static str, Endpoint)>,
+        selected: Endpoint,
+    }
+
+    fn key() -> Id {
+        Id::unique("m46q synthetic roster")
+    }
+
+    fn selected(bp: &BigPicture, ctx: &Context) -> Option<Endpoint> {
+        assert_eq!(bp.page(), Page::GameManage(APP));
+        let roster = ctx.data(|d| d.get_temp::<Roster>(key()))?;
+        // A stale explicit selection cannot fall back to the sole same-name pad.
+        let mut matching = roster.rows.iter().filter(|(_, endpoint)| *endpoint == roster.selected);
+        let (_, endpoint) = matching.next()?;
+        matching.next().is_none().then_some(*endpoint)
+    }
+
+    fn snapshot(ctx: &Context, rows: &[Endpoint], selected: Endpoint) {
+        let roster = Roster {
+            rows: rows.iter().map(|&endpoint| ("Same model", endpoint)).collect(),
+            selected,
+        };
+        ctx.data_mut(|d| d.insert_temp(key(), roster));
+    }
+
+    let _skin = crate::bigpicture::SteamSkinFrameGuard::enter(true);
+    let gear = controller::settings_id(APP);
+    let fallback = controller::choose_layout_id(APP);
+    assert_ne!(gear, fallback);
+    for (label, opened, refreshed_rows, current, expected) in [
+        ("explicit switch while old pad is still connected", A, &[B, A][..], B, fallback),
+        ("hot unplug retaining stale explicit id", A, &[B][..], A, fallback),
+        ("second same-name pad stays selected after first unplugs", B, &[B][..], B, gear),
+    ] {
+        let ctx = Context::default();
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.open(Page::Controller(APP), 1.0);
+        let session = Some((OWNER, 13, 17));
+        snapshot(&ctx, &[A, B], opened);
+        let visit = ControllerCalibrationVisit {
+            owner: OWNER, actor_login: 13, login: 17, app: APP,
+            opened: bp.page_since.to_bits(), playing_revision: None, wake: None,
+        };
+        let epoch = bp.page_focus_epoch;
+        let proof = Id::unique(("m46q synthetic live gear", label));
+        let mut frame = ctx.run_ui(RawInput { time: Some(2.0), focused: true, ..Default::default() }, |ui| {
+            open_preset(&mut bp, ui, visit, epoch, ctx.viewport_id(), proof, 2.0, opened, selected);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut frame);
+        assert_eq!(bp.page(), Page::GameManage(APP), "{label}");
+        assert_eq!(selected(&bp, &ctx), Some(opened), "{label}");
+
+        // Physical Back before first paint must use the refreshed selection,
+        // not a matching model label or mere membership in the roster.
+        snapshot(&ctx, refreshed_rows, current);
+        let mut frame = ctx.run_ui(RawInput { time: Some(2.1), focused: true, ..Default::default() }, |_| {
+            refresh_preset(&mut bp, &ctx, session, None, true);
+            assert!(game_menus::consume_properties_physical_back(&mut bp, &ctx, Some(OWNER)), "{label}");
+        });
+        crate::test_textures::finish_frame(&ctx, &mut frame);
+        assert_eq!(bp.page(), Page::Controller(APP), "{label}");
+        assert_eq!(bp.focus.current, Some(expected), "{label}");
+        assert_eq!(bp.preferred, Some(expected), "{label}");
+        assert!(!bp.focus.take_press(), "{label}");
+        assert!(bp.settings.controller_device_menu.preset.is_none(), "{label}");
+    }
+}

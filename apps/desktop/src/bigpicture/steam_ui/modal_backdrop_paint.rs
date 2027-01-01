@@ -1067,6 +1067,183 @@ mod tests {
             |list| list.all_entries().cloned().collect()))
     }
 
+
+    #[test]
+    fn m46u_nested_switch_drops_old_veil_with_offset_clip_and_real_dpr() {
+        use egui::{RawInput, Shape, ViewportId, pos2};
+        let rect = |x0, y0, x1, y1| Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+        let root = rect(11.25, 19.5, 444.75, 291.5);
+        let cropped = rect(28.75, 40.25, 418.5, 263.75);
+        let parent = rect(15.75, 53.75, 348.25, 232.5);
+        let nested = rect(201.75, 97.25, 427.5, 275.5);
+        let body = rect(root.left(), 54.5, root.right(), 221.25);
+        let footer = rect(root.left(), body.bottom(), root.right(), root.bottom());
+        let panel_left = 319.25;
+        let exposed = rect(body.left(), body.top(), panel_left, body.bottom());
+        let initial = parent.intersect(cropped);
+        let replacement = nested.intersect(cropped);
+        let qam = exposed.intersect(cropped);
+        let qam_footer = footer.intersect(cropped);
+        let d01 = 217;
+        let glass = 179;
+        for dpr in [1.25_f32, 1.5, 2.0] {
+            for has_glow in [false, true] {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let raw = || {
+                    let mut raw = RawInput {
+                        screen_rect: Some(root),
+                        ..Default::default()
+                    };
+                    raw.viewports
+                        .get_mut(&ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(dpr);
+                    raw
+                };
+                let make = |blur: BackdropBlur| -> Option<Arc<DrawCallback>> {
+                    has_glow.then(|| Arc::new(blur) as Arc<DrawCallback>)
+                };
+                let check_markers = |shapes: &[egui::epaint::ClippedShape],
+                                     expected: &[(Rect, f32)]| {
+                    let markers: Vec<_> = shapes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, s)| {
+                            if let Shape::Callback(marker) = &s.shape {
+                                Some((i, s.clip_rect, marker))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    assert_eq!(markers.len(), if has_glow { expected.len() } else { 0 });
+                    for ((i, clip, marker), (bounds, sigma)) in markers.into_iter().zip(expected) {
+                        let blur = marker.callback.downcast_ref::<BackdropBlur>().unwrap();
+                        assert_eq!(
+                            (marker.rect, clip, blur.sigma_points()),
+                            (*bounds, *bounds, *sigma)
+                        );
+                        assert!(blur.preserve_destination_alpha);
+                        assert_eq!(
+                            blur.kernel(dpr).unwrap().radius,
+                            (3.0 * sigma * dpr).ceil() as usize
+                        );
+                        assert!(m40u_alpha_at(&shapes[..i], bounds.center()).is_empty());
+                    }
+                };
+                let mut retired_ticket = None;
+                let mut old_shapes = Vec::new();
+                let mut switched = ctx.run_ui(raw(), |ui| {
+                    let p = ui.painter().with_clip_rect(cropped);
+                    let slots = [p.add(Shape::Noop), p.add(Shape::Noop)];
+                    paint_dialog_backdrop_at(&p, parent, 1.25, 1.0, Some(slots), make);
+                    old_shapes = m40u_snapshot(&p);
+                    retired_ticket = owned_d01_slot_ticket(&p, slots);
+                    let retired = retired_ticket.as_ref().unwrap();
+                    // A parent is cancelled during a same-pass nested-dialog switch.
+                    assert!(retire_owned_d01_slots(&p, slots, retired));
+                    paint_dialog_backdrop_at(&p, nested, 1.25, 1.0, Some(slots), make);
+                    assert!(!retire_owned_d01_slots(&p, slots, retired));
+                    paint_launcher_qam_backdrop_with_footer(
+                        &p,
+                        body,
+                        panel_left,
+                        footer,
+                        1.25,
+                        1.0,
+                        |_, blur| make(blur),
+                    );
+                });
+                textures.finish(&mut switched);
+                assert_eq!(switched.pixels_per_point, dpr);
+                m40u_check_max(&old_shapes, root, &[(initial, d01)]);
+                check_markers(&old_shapes, &[(initial, 3.75)]);
+                m40u_check_max(
+                    &switched.shapes,
+                    root,
+                    &[(replacement, d01), (qam, glass), (qam_footer, glass)],
+                );
+                check_markers(&switched.shapes, &[(replacement, 3.75)]);
+
+                // The next egui frame closes the dialog. Its old coverage must not
+                // suppress the new glass or leave a dim in the former dialog-only strip.
+                let mut returned = ctx.run_ui(raw(), |ui| {
+                    let p = ui.painter().with_clip_rect(cropped);
+                    let slots = [p.add(Shape::Noop), p.add(Shape::Noop)];
+                    assert!(!retire_owned_d01_slots(
+                        &p,
+                        slots,
+                        retired_ticket.as_ref().unwrap()
+                    ));
+                    paint_launcher_qam_backdrop_with_footer(
+                        &p,
+                        body,
+                        panel_left,
+                        footer,
+                        1.25,
+                        1.0,
+                        |_, blur| make(blur),
+                    );
+                });
+                textures.finish(&mut returned);
+                assert_eq!(returned.pixels_per_point, dpr);
+                m40u_check_max(&returned.shapes, root, &[(qam, glass), (qam_footer, glass)]);
+                check_markers(&returned.shapes, &[(qam, 10.0), (qam_footer, 10.0)]);
+
+                // A stale footer from the prior layout must not be reused on
+                // resize. The next valid footer must reclaim its new aperture.
+                let resized_body = rect(root.left(), body.top(), root.right(), 234.5);
+                let resized_footer = rect(
+                    root.left(),
+                    resized_body.bottom(),
+                    root.right(),
+                    root.bottom(),
+                );
+                let resized_qam = rect(body.left(), body.top(), panel_left, resized_body.bottom())
+                    .intersect(cropped);
+                let mut stale = ctx.run_ui(raw(), |ui| {
+                    let p = ui.painter().with_clip_rect(cropped);
+                    paint_launcher_qam_backdrop_with_footer(
+                        &p,
+                        resized_body,
+                        panel_left,
+                        footer,
+                        1.25,
+                        1.0,
+                        |_, blur| make(blur),
+                    );
+                });
+                textures.finish(&mut stale);
+                m40u_check_max(&stale.shapes, root, &[(resized_qam, glass)]);
+                check_markers(&stale.shapes, &[(resized_qam, 10.0)]);
+                let mut restored = ctx.run_ui(raw(), |ui| {
+                    let p = ui.painter().with_clip_rect(cropped);
+                    paint_launcher_qam_backdrop_with_footer(
+                        &p,
+                        resized_body,
+                        panel_left,
+                        resized_footer,
+                        1.25,
+                        1.0,
+                        |_, blur| make(blur),
+                    );
+                });
+                textures.finish(&mut restored);
+                let restored_footer = resized_footer.intersect(cropped);
+                m40u_check_max(
+                    &restored.shapes,
+                    root,
+                    &[(resized_qam, glass), (restored_footer, glass)],
+                );
+                check_markers(
+                    &restored.shapes,
+                    &[(resized_qam, 10.0), (restored_footer, 10.0)],
+                );
+            }
+        }
+    }
+
     #[test]
     fn w53_d01_qam_bidirectional_per_pixel_coverage() {
         use egui::{RawInput, Shape, pos2};

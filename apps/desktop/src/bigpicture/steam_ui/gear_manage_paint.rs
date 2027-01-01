@@ -1,6 +1,7 @@
 //! Shared rendering for Gear Manage's active child aperture and passive parent.
 //! Real capability filtering, row IDs, action dispatch, and modal input stay in the host.
 
+use egui::emath::GuiRounding;
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, Stroke, pos2, vec2};
 
 use super::{SpPalette, SpTypography, paint, w};
@@ -193,9 +194,28 @@ pub(super) fn paint_bounded_label(
         job.wrap.overflow_character = None;
         p.layout_job(job)
     };
+    let pixels_per_point = p.ctx().pixels_per_point();
+    let anchor = match align {
+        Align2::RIGHT_CENTER => cell.right_center(),
+        Align2::CENTER_CENTER => cell.center(),
+        _ => cell.left_center(),
+    };
+    let origin_limits = |galley: &egui::Galley| {
+        // Advance bounds do not include glyph overhang (e.g. the hook of
+        // Inter's j). Fit the outline plus the advance box, and leave an
+        // origin on the raster grid that still fits after text snapping.
+        let footprint = galley.rect.union(galley.mesh_bounds);
+        let edge = |origin: egui::Pos2, round: fn(f32) -> f32| {
+            let snap = |v| round(v * pixels_per_point) / pixels_per_point;
+            pos2(snap(origin.x), snap(origin.y))
+        };
+        let min = edge(cell.min - footprint.min.to_vec2(), f32::ceil);
+        let max = edge(cell.max - footprint.max.to_vec2(), f32::floor);
+        (min.x <= max.x && min.y <= max.y).then_some((min, max))
+    };
     let fits = |galley: &egui::Galley| {
         !galley.elided && (1..=2).contains(&galley.rows.len())
-            && galley.size().x <= cell.width() && galley.size().y <= cell.height()
+            && origin_limits(galley).is_some()
     };
     let mut galley = layout(font.size);
     if !fits(&galley) {
@@ -224,7 +244,7 @@ pub(super) fn paint_bounded_label(
             let full = p.layout_job(egui::text::LayoutJob::simple_singleline(
                 label.to_owned(), font.clone(), ink,
             ));
-            let size = full.size();
+            let size = full.rect.union(full.mesh_bounds).size();
             let factor = (cell.width() / size.x.max(f32::MIN_POSITIVE))
                 .min(cell.height() / size.y.max(f32::MIN_POSITIVE)).min(1.0);
             let mut shape = egui::epaint::TextShape::new(pos2(0.0, 0.0), full, ink);
@@ -233,14 +253,19 @@ pub(super) fn paint_bounded_label(
         }
     }
 
-    let x = if align == Align2::RIGHT_CENTER {
-        cell.right()
-    } else if align == Align2::CENTER_CENTER {
-        cell.center().x
+    let origin = align.anchor_size(anchor, galley.size()).min - galley.rect.min.to_vec2();
+    let shifted = if let Some((min, max)) = origin_limits(&galley) {
+        let snapped = origin.round_to_pixels(pixels_per_point);
+        anchor + (snapped.clamp(min, max) - snapped)
     } else {
-        cell.left()
+        // The subpixel-scale fallback may have no whole raster point.
+        // Contain it in the same cell, never extend the clipping aperture.
+        let footprint = galley.rect.union(galley.mesh_bounds);
+        let min = cell.min - footprint.min.to_vec2();
+        let max = (cell.max - footprint.max.to_vec2()).max(min);
+        anchor + (origin.clamp(min, max) - origin)
     };
-    paint::line_galley(&p.with_clip_rect(clip), pos2(x, cell.center().y), align, label, galley, ink);
+    paint::line_galley(&p.with_clip_rect(clip), shifted, align, label, galley, ink);
 }
 
 /// Existing inline Local only label; return the width to reserve for its text.
@@ -450,4 +475,80 @@ fn w52_gear_flat_edge_matches_core_and_scrolled_tail_without_widening_clip() {
     assert!(clipped.edge(3, 1) > bottom - 1.0);
     let incomplete = FlatGearRows::new((top, bottom - 1.0), true, 0.0, (row, gap), (3, 1), None);
     assert!(incomplete.edge(3, 1) > bottom - 1.0, "a genuine crop is not anchored as a fit");
+}
+
+#[cfg(test)]
+#[test]
+fn m46l_gear_caption_and_passive_chevron_keep_raster_ink_inside_reserved_cells() {
+    use egui::emath::GuiRounding;
+    use std::sync::Arc;
+
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "m46l-inter".into(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"
+        ))),
+    );
+    fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap()
+        .insert(0, "m46l-inter".into());
+    ctx.set_fonts(fonts);
+    const LABEL: &str = "j Adjust local controller layout for this device";
+    const TITLE: &str = "j Adventure in the starship and the collector editions";
+    let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(340.0, 180.0));
+    let viewport = Rect::from_min_size(pos2(30.0, 77.0), vec2(260.0, 72.0));
+    let clipped = Rect::from_min_max(pos2(0.0, 97.0), bounds.max);
+    for (dpr, clip) in [(1.0, bounds), (1.5, bounds), (1.5, clipped)] {
+        let mut raw = egui::RawInput { screen_rect: Some(bounds), ..Default::default() };
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+        let mut frame = ctx.run_ui(
+            raw,
+            |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                paint_bounded_label(&p, Rect::from_min_size(pos2(42.0, 0.0), vec2(185.0, 68.0)),
+                    Align2::CENTER_CENTER, TITLE, w::font(18.0 * 1.5 * 1.5), Color32::WHITE);
+                paint_parent_with_type(
+                    &p, bounds, viewport, 72.0, 3.0, 1.5, 2.25,
+                    [ParentRow { label: LABEL, manage: false, submenu: true, gap_after: false }],
+                );
+            },
+        );
+        crate::test_textures::finish_frame(&ctx, &mut frame);
+        let mut arrow = None;
+        let mut label = None;
+        let mut title = None;
+        for item in &frame.shapes {
+            match &item.shape {
+                egui::Shape::Path(path) if path.points.len() == 3 => arrow = Some(path),
+                egui::Shape::Text(t) if t.galley.text() == LABEL => label = Some((item.clip_rect, t)),
+                egui::Shape::Text(t) if t.galley.text() == TITLE => title = Some((item.clip_rect, t)),
+                _ => (),
+            }
+        }
+        let (label_clip, label) = label.expect("passive row retained its entire string");
+        let ink = |t: &egui::epaint::TextShape| {
+            t.galley.mesh_bounds.translate(t.pos.round_to_pixels(frame.pixels_per_point).to_vec2())
+        };
+        let lane = Rect::from_min_max(
+            pos2(viewport.left() + 14.0 * 1.5, viewport.top()),
+            pos2(viewport.right() - 36.0 * 1.5, viewport.bottom()),
+        );
+        assert_eq!(label_clip, lane.intersect(clip));
+        assert!(lane.expand(0.001).contains_rect(ink(label)),
+            "view {dpr}: passive label {} escapes its own lane {}", ink(label), lane);
+        let arrow = arrow.expect("passive submenu arrow");
+        let arrow_left = arrow.points.iter().map(|point| point.x).fold(f32::INFINITY, f32::min);
+        assert!(ink(label).right() < arrow_left - arrow.stroke.width);
+        assert!(!label.galley.elided);
+        if clip == bounds {
+            let (title_clip, title) = title.expect("game caption retained its entire string");
+            assert!(!title.galley.elided);
+            assert!(title_clip.expand(0.001).contains_rect(ink(title)),
+                "view {dpr}: caption {} escapes its own lane {}", ink(title), title_clip);
+        } else {
+            assert!(title.is_none(), "fully offscreen caption has no text shape");
+            assert!(!label_clip.contains_rect(lane), "scroll/host clipping was not widened");
+        }
+    }
 }

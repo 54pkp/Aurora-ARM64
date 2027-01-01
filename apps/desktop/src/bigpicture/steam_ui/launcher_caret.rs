@@ -367,6 +367,81 @@ mod tests {
     }
 
     #[test]
+    fn m46n_search_current_clipped_galley_keeps_fullwidth_and_emoji_boundaries() {
+        use super::super::{
+            expanded_search_editor_caret_with_text, expanded_search_editor_clip, home_css_unit,
+            install_chrome_footer_test_fonts, search_label_unit, search_query_ink,
+        };
+        use egui::{Rect, pos2, vec2};
+
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        let prefix = "long search draft ".repeat(12);
+        let start = prefix.chars().count() + 3;
+        let end = start + 3;
+        // Fullwidth punctuation before/after a keycap, then a distinct ZWJ sequence.
+        let query = format!("{prefix}\u{4f60}\u{597d}\u{ff0c}1\u{fe0f}\u{20e3}\u{3002}\u{1f642}\u{200d}\u{2194}\u{fe0f}X");
+        let draft_caret = query.chars().count();
+        assert_eq!(osk_cluster(&query, start, false), Some((start, end)));
+        assert_eq!(launcher_selection_bounds(&query, end - 1..start), Some(start..end));
+        let saved = ActivityCursor::capture(&query, end - 1, Some(start), false);
+        assert!(saved.current(&query));
+        assert!(!saved.current(&query.replace('\u{3002}', "\u{ff01}")));
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 350.0));
+        let field = Rect::from_min_size(pos2(48.0, 45.0), vec2(255.0, 44.0));
+        let loose = Rect::from_min_max(pos2(83.0, 46.0), pos2(292.0, 87.0));
+        let forced = Rect::from_min_max(pos2(136.0, 50.0), pos2(268.0, 82.0));
+        let mut covered = [false; 2];
+        for (dpr, text, limit) in [
+            (1.0, 1.0, loose),
+            (1.42, 1.42, forced),
+            (1.5, 1.5, forced),
+            (1.0, 1.0, loose),
+        ] {
+            ctx.set_pixels_per_point(dpr);
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    let p = ui.painter().with_clip_rect(limit);
+                    let layout_scale = 1.0;
+                    let fitted = search_label_unit(field, layout_scale, text);
+                    let band = expanded_search_editor_clip(&p, field, layout_scale);
+                    let text_x = field.left() + 40.0 * home_css_unit(layout_scale);
+                    let (galley, origin, caret_px) =
+                        search_query_ink(&p, field, text_x, layout_scale, fitted, &query, draft_caret);
+                    assert_eq!(galley.rows.len(), 1);
+                    assert!(origin.x < band.left(), "fixture must scroll the actual shaped line");
+                    let pick = |at| {
+                        expanded_search_editor_caret_with_text(
+                            &p, field, layout_scale, text, &query, draft_caret, at,
+                        )
+                    };
+                    let at = |i| pos2(origin.x + galley.pos_from_cursor(
+                        egui::text::CCursor::new(i)).min.x, band.center().y);
+                    let caret = pos2(origin.x + caret_px, band.center().y);
+                    assert!(band.contains(caret));
+                    assert_eq!(pick(caret), draft_caret);
+                    for i in [start - 1, start, end, end + 1, draft_caret] {
+                        if band.contains(at(i)) {
+                            assert_eq!(pick(at(i)), i, "visible punctuation/cluster stop shifted");
+                        }
+                    }
+                    for i in start + 1..end {
+                        if band.contains(at(i)) {
+                            let picked = pick(at(i));
+                            assert!([start, end].contains(&picked));
+                            covered[usize::from(limit == forced)] = true;
+                        }
+                    }
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        }
+        assert_eq!(covered, [true, true], "exercise internal keycap hits before and during clipping");
+    }
+
+    #[test]
     fn m45d_mixed_reverse_cursor_rejects_equal_length_replacement_and_collapsed_anchors() {
         // Adjacent flag pairs must stay separate; the following ZWJ emoji is one stop.
         let text = "e\u{301}\u{1f1fa}\u{1f1f8}\u{1f1e8}\u{1f1f3}\u{1f469}\u{200d}\u{1f680}Z";

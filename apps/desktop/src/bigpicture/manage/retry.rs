@@ -607,6 +607,16 @@ fn can_reselect_after_capacity(
         && original_volume_verified && capacity_review_library(destination, libraries).is_some()
 }
 
+// A previous failure with an exact destination may not open a new install
+// review if its discovery root disappeared or now denotes a different volume.
+fn install_retry_target_is_current<V: Eq>(
+    old_target: Option<&Path>, libraries: &[PathBuf], expected: Option<&V>,
+    live: impl FnOnce(&Path) -> Option<V>,
+) -> bool {
+    old_target.is_none_or(|target| expected.is_some_and(|expected|
+        capacity_review_library(Some(target), libraries).and_then(live).as_ref() == Some(expected)))
+}
+
 fn retry_row_id(
     scope: (model::SteamId, u64, u64, u64, AppId), choice: Choice,
     old_target: Option<&Path>, displayed_target: Option<&Path>,
@@ -621,6 +631,10 @@ struct RetryInput<V> {
     volume: V,
     frame: u64,
     first: u64,
+}
+
+fn retry_dispatch_available(last_queued: Option<Id>, receipt: Id) -> bool {
+    last_queued != Some(receipt)
 }
 
 fn retry_input_first<V: PartialEq>(
@@ -736,11 +750,28 @@ pub(super) fn show(
     });
 
     let focus_key = Id::unique(("bp-manage-retry-row", st.steam_id, st.launch_epoch, id, bp.page_focus_epoch));
+    let input_key = focus_key.with(("readback", ctx.viewport_id()));
+    // Once locally queued, do not resubmit an unchanged failed receipt even
+    // after a frame debounce, a return to Manage or a change to row geometry.
+    // Only evidence of this same game's work (not an unrelated revision), or
+    // a different visible failure, can offer another dispatch.
+    let stamp_key = Id::unique(("bp-manage-retry-queued", st.steam_id, st.launch_epoch, id));
+    let receipt = failed.map(|status| Id::unique(("bp-manage-retry-failure",
+        status.app_id, status.install_dir.as_deref(), status.error.as_deref())));
+    if primary_tracker_sample && matches!(lifecycle,
+        TransferLifecycle::Active | TransferLifecycle::Paused | TransferLifecycle::Finishing)
+    {
+        ctx.data_mut(|data| data.remove::<Id>(stamp_key));
+    }
     let local_worker = worker && !transfer_worker;
     if local_worker {
         retire_retry_focus(bp, ui, focus_key);
     }
     if lifecycle == TransferLifecycle::Cancelled {
+        // A late Failed report must repaint a new Retry input observation.
+        if primary_tracker_sample {
+            ctx.data_mut(|data| data.remove::<RetryInput<Option<local::odin_storage::LibraryId>>>(input_key));
+        }
         if !local_worker {
             focus_downloads_after_retry(bp, ui, focus_key, downloads_recovery_id(st.steam_id, st.launch_epoch, id));
         }
@@ -846,9 +877,11 @@ pub(super) fn show(
             if fresh_capacity_review && action == Choice::InstallOptions { None } else { failure_kind },
         )
     };
-    // The retry path is not a mount identity. An Update row must be
-    // associated with the exact scanned volume before it can accept input.
-    let action = if action == Choice::Update && volume.is_none() {
+    // A path is not a mount identity. Updates and install reviews with an
+    // old destination require the exact scanned volume before taking input.
+    let action = if (action == Choice::Update && volume.is_none())
+        || (action == Choice::InstallOptions && old_target.is_some() && input_volume.is_none())
+    {
         Choice::CheckLocation
     } else {
         action
@@ -902,8 +935,12 @@ pub(super) fn show(
     if cooldown > 0 {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
+    let already_queued = action == Choice::Update && receipt.is_some_and(|receipt|
+        !retry_dispatch_available(ctx.data(|data| data.get_temp::<Id>(stamp_key)), receipt));
     let row_status = if action == Choice::ReviewLanguage {
         t!("Download failed").to_owned()
+    } else if already_queued {
+        t!("Review the pending task in Downloads first.").to_owned()
     } else if cooldown > 0 {
         t!("Retry available in {s} s", s = cooldown)
     } else {
@@ -914,25 +951,23 @@ pub(super) fn show(
     let row = retry_row_id(
         (st.steam_id, st.launch_epoch, bp.page_focus_epoch, st.download_consent_revision(), id),
         action, old_target, path.map(|g| g.install_dir.as_path()),
-    ).with(&settings);
-    let ctx = ui.ctx();
-    let stamp_key = focus_key.with(("readback", ctx.viewport_id()));
+    ).with((&settings, failed.map(|status| status.error.as_deref())));
     let frame = ctx.cumulative_frame_nr();
     let visible = rect.is_positive() && ui.clip_rect().intersect(f.view).contains_rect(rect);
     let primary = ctx.current_pass_index() == 0 && !ctx.will_discard();
     let (key, shown, prior_focus) = ctx.data_mut(|data| {
         type Readback = RetryInput<Option<local::odin_storage::LibraryId>>;
-        let previous = data.get_temp::<Readback>(stamp_key);
+        let previous = data.get_temp::<Readback>(input_key);
         let first = retry_input_first(previous.as_ref(), row, rect, &input_volume, frame);
         // A held pointer/touch release cannot migrate across a new ID after
         // a frame gap, storage replacement or geometry change.
         let key = row.with(first);
         let prior_focus = data.get_temp::<Id>(focus_key);
         if primary && visible {
-            data.insert_temp(stamp_key, RetryInput { row, rect, volume: input_volume.clone(), frame, first });
+            data.insert_temp(input_key, RetryInput { row, rect, volume: input_volume.clone(), frame, first });
             data.insert_temp(focus_key, key);
         } else if primary {
-            data.remove::<Readback>(stamp_key);
+            data.remove::<Readback>(input_key);
         }
         (key, frame > first, prior_focus)
     });
@@ -1009,17 +1044,29 @@ pub(super) fn show(
                 return true;
             }
             let library = game.library.clone();
-            // Dispatch is not acceptance. Keep the old failure and its focus
-            // until the engine publishes new work or a different outcome.
-            with_library(f.app, f.actions, |lib, cx| {
-                lib.queue_update_game(cx, id, library)
+            if receipt.is_some_and(|receipt| !retry_dispatch_available(
+                ctx.data(|data| data.get_temp::<Id>(stamp_key)), receipt))
+            {
+                return false;
+            }
+            // Queued is a local dispatch, not engine acceptance. Rejected
+            // input does not spend this choice. Keep failure/focus until
+            // there is new evidence rather than replaying the old request.
+            let queued = with_library(f.app, f.actions, |lib, cx| {
+                lib.try_queue_update_copy(cx, id, library)
             });
+            if matches!(queued, Some(crate::builtin::library::CopyUpdateOutcome::Queued { .. }))
+                && let Some(receipt) = receipt
+            {
+                ctx.data_mut(|data| data.insert_temp(stamp_key, receipt));
+            }
             false
         }
         Choice::InstallOptions => {
-            if fresh_capacity_review && !input_volume.as_ref().is_some_and(|expected|
-                capacity_review_library(old_target, &f.app.local.libraries)
-                    .is_some_and(|library| local::odin_storage::scanned_library(library).as_ref() == Ok(expected)))
+            if !install_retry_target_is_current(
+                old_target, &f.app.local.libraries, input_volume.as_ref(),
+                |library| local::odin_storage::scanned_library(library).ok(),
+            )
             {
                 f.actions.push(extensions::Action::Toast(t!("Install folder unavailable").into()));
                 ui.ctx().request_repaint();
@@ -1121,6 +1168,24 @@ mod tests {
         let duplicate = [old.library.clone(), old.library.clone()];
         assert!(!can_reselect_after_capacity(capacity, false, target, &duplicate, &[], true));
         assert_eq!(StorageRecovery::detail("no space: library is offline"), Some(StorageRecovery::Mount));
+    }
+
+    #[test]
+    fn m46q_retry_rechecks_original_volume_and_spends_only_an_exact_dispatch() {
+        let game = sample();
+        let roots = [game.library.clone()];
+        let target = Some(game.install_dir.as_path());
+        for live in [None, Some(4)] {
+            assert!(!install_retry_target_is_current(target, &roots, Some(&5), |_| live));
+        }
+        assert!(!install_retry_target_is_current(target, &[], Some(&5), |_| Some(5)));
+        assert!(install_retry_target_is_current(target, &roots, Some(&5), |_| Some(5)));
+        assert!(install_retry_target_is_current::<u32>(None, &roots, None, |_| panic!("new install has no old root")));
+        let old = Id::unique("m46q-previous-failure");
+        let next = Id::unique("m46q-next-failure");
+        assert!(retry_dispatch_available(None, old));
+        assert!(!retry_dispatch_available(Some(old), old));
+        assert!(retry_dispatch_available(Some(old), next));
     }
 
     #[test]

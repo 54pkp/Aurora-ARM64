@@ -1216,6 +1216,12 @@ pub fn libraries_accounted_storage_with_media(
             usage.categories = None;
             app_usage_complete = false;
         }
+        // An empty or staging-only alias may not set the file ledger's
+        // duplicate bit. Its shared directory identity still makes per-root
+        // app attribution ambiguous, without invalidating volume capacity.
+        if member_scans.iter().any(|scan| root_id_counts.get(&scan.root_id) != Some(&1)) {
+            app_usage_complete = false;
+        }
         let roots = members.iter().map(|&i| requests[i].0.clone()).collect();
         // Legacy consumers use Some(free) as the gate for ALL classifications
         // and cannot express a partial result. Fail closed rather than claim
@@ -2538,6 +2544,88 @@ mod tests {
         assert!(detailed.orphaned.orphaned_shader_apps.is_empty());
         assert_eq!(detailed.breakdown.workshop_bytes, 0);
         assert_eq!(detailed.per_game[&100].workshop_bytes, 0);
+    }
+
+
+    #[test]
+    fn m46r_duplicate_empty_root_never_attests_per_app_readout() {
+        let tmp = TempDir::new("duplicate-empty-root");
+        let library = tmp.path().join("Library");
+        let apps = library.join("steamapps");
+        fs::create_dir_all(apps.join("shadercache/840")).unwrap();
+        write_bytes(&apps.join("downloading/840/staging.bin"), 8192);
+
+        let duplicated =
+            libraries_accounted_storage(&[(library.clone(), vec![840]), (library.clone(), vec![])]);
+        assert_eq!(duplicated.volumes.len(), 1);
+        let volume = &duplicated.volumes[0];
+        assert!(volume.usage.capacity.is_some());
+        assert_eq!(volume.usage.categories.unwrap().games, 0);
+        assert!(!volume.app_usage_complete, "aliased root must not attest independent app results just because it has zero counted files");
+        assert_eq!(duplicated.libraries.len(), 2);
+        for detail in &duplicated.libraries {
+            assert_eq!(detail.breakdown.free_space_bytes, None);
+            assert_eq!(detail.orphaned.evidence(), OrphanedStorageEvidence::Unverified);
+        }
+
+        let recovered = libraries_accounted_storage(&[(library, vec![840])]);
+        assert!(recovered.volumes[0].app_usage_complete);
+        assert!(recovered.libraries[0].breakdown.free_space_bytes.is_some());
+        assert_eq!(recovered.libraries[0].orphaned.evidence(), OrphanedStorageEvidence::ConfirmedEmpty);
+    }
+
+    #[test]
+    fn m46r_install_payload_and_parallel_staging_never_double_charge_volume() {
+        let tmp = TempDir::new("same-app-install-and-downloading");
+        let library = tmp.path().join("Library");
+        let apps = library.join("steamapps");
+        write_bytes(&apps.join("common/Game/payload.bin"), 2048);
+        write_bytes(&apps.join("downloading/840/payload.bin"), 8192);
+        write_bytes(&apps.join("common/Game/resume.SIRPART"), 3072);
+        write_bytes(&apps.join("common/.aurora-restore-840-1/pending.bin"), 4096);
+        write_bytes(&apps.join("workshop/downloads/840/staging.pak"), 512);
+        write_bytes(&apps.join("workshop/content/840/installed.pak"), 256);
+        write_bytes(&apps.join("shadercache/840/pipeline.bin"), 128);
+
+        let read = || libraries_accounted_storage(&[(library.clone(), vec![840])]);
+        let during = read();
+        let cats = during.volumes[0].usage.categories.expect("one authoritative volume category receipt");
+        assert_eq!((cats.games, cats.workshop, cats.shaders), (2048, 256, 128));
+        assert_eq!(during.libraries[0].breakdown.checked_used_bytes(), Some(2432));
+        assert_eq!(during.libraries[0].per_game[&840].workshop_bytes, 256);
+        fs::remove_file(apps.join("downloading/840/payload.bin")).unwrap();
+        fs::remove_file(apps.join("common/Game/resume.SIRPART")).unwrap();
+        let cancelled = read();
+        assert_eq!(cancelled.volumes[0].usage.categories.unwrap(), cats);
+        assert_eq!(cancelled.libraries[0].breakdown.checked_used_bytes(), Some(2432));
+    }
+
+    #[test]
+    fn m46r_cross_category_overflow_and_unknown_capacity_do_not_guess_totals() {
+        let mut games = AccountingLedger::new(1);
+        let mut workshop = AccountingLedger::new(1);
+        assert!(games.add(synthetic_id(1, 1), 0, u64::MAX));
+        assert!(workshop.add(synthetic_id(1, 2), 4, 1));
+        let full = VolumeCapacity::measured(u64::MAX, 0);
+        let (large, complete) = fold_volume([(full, &games, None)]);
+        assert!(complete);
+        assert_eq!(large.categories.unwrap().games, u64::MAX);
+        assert_eq!(large.category_fraction(u64::MAX), Some(1.0));
+
+        let (overflow, complete) = fold_volume([(full, &games, None), (full, &workshop, None)]);
+        assert!(!complete);
+        assert_eq!(overflow.capacity, full);
+        assert_eq!(overflow.categories, None);
+        assert_eq!(overflow.category_fraction(1), None);
+
+        for observations in [
+            [(full, &games, None), (None, &workshop, None)],
+            [(None, &workshop, None), (full, &games, None)],
+        ] {
+            let (unknown, complete) = fold_volume(observations);
+            assert_eq!(unknown, VolumeStorageUsage::default());
+            assert!(!complete);
+        }
     }
 
     #[test]

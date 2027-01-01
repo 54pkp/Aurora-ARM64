@@ -36,8 +36,9 @@ struct Arm {
     // A new compositor grant may renew focus, never follow a replacement
     // process, surface or seat with the old selection.
     target: Option<(String, u32, u32)>,
-    // Packet-source revision only: explicit bias transitions cannot reuse
-    // the old packet even when Start/Cancel returns to the same numeric bias.
+    // Non-reused motion/packet-source revision: explicit bias transitions
+    // cannot reuse the old packet or the relative scope even when
+    // Start/Cancel returns to the same numeric bias within one reader poll.
     source_revision: u64,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     bias: GameBias,
@@ -1124,10 +1125,9 @@ pub fn odin_gyro_game_calibration(
         let state = arm.bias.control(action, epoch, now);
         if before != state || matches!(action, BiasAction::Cancel | BiasAction::Clear) {
             arm.source_revision = if arm.source_revision != 0 { arm.source_revision.checked_add(1).unwrap_or(0) } else { 0 };
-        }
-        if before != state {
-            // Expiry/foreground loss seen during Inspect is fail-closed too;
-            // it never starts or renews sampling.
+            // An explicit Cancel/Clear also invalidates an in-flight motion
+            // request when its numerical bias was already unchanged.
+            // Expiry/foreground loss seen during Inspect is fail-closed too.
             out.cancel_pending_relative();
             if epoch.is_some() {
                 out.receipt = pads::GyroOutputReceipt::Idle;
@@ -1337,6 +1337,7 @@ pub(super) mod motion {
     #[derive(Default)]
     pub(crate) struct Lane {
         epoch: Option<u64>,
+        source_revision: Option<u64>,
         reports: Reports,
         events: HostEvents,
         aim: AimStream,
@@ -1468,6 +1469,31 @@ pub(super) mod motion {
             self.changed = None;
         }
 
+        // New grant/reader resets everything as before. An explicit control
+        // revision inside that same grant can change and return to the same
+        // numerical bias before the next poll; it still owns a boundary.
+        // Retain the same-reader transport ordering while retiring its motion.
+        fn reconcile_source_boundary(
+            &mut self, s: Selection, out: &mut pads::GyroOutputState,
+            bias: pads::gyro::GyroBias, epoch: u64, revision: u64,
+        ) -> bool {
+            if self.epoch != Some(epoch) {
+                *self = Self::default();
+                self.epoch = Some(epoch);
+                self.source_revision = Some(revision);
+                self.apply_bias(s, out, bias);
+                return true;
+            }
+            if self.source_revision != Some(revision) {
+                self.source_revision = Some(revision);
+                self.pause_motion(out);
+                self.events.discard_game_boundary(&mut self.reports);
+                self.apply_bias(s, out, bias);
+                return true;
+            }
+            false
+        }
+
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         pub(crate) fn poll(
             &mut self,
@@ -1504,12 +1530,19 @@ pub(super) mod motion {
                 out.clear();
                 return Some(None);
             };
-            if self.epoch != Some(epoch) {
+            if arm.source_revision == 0 {
+                // Exhausted source revision cannot regain motion authority.
+                arm.bias = GameBias::Idle;
+                out.clear();
                 *self = Self::default();
-                self.epoch = Some(epoch);
-                self.apply_bias(s, &mut out, arm.bias.bias());
-                // Throw away the entire pre-focus queue before activation.
-                return self.reports.drain(file, Instant::now()).map(Some);
+                return Some(None);
+            }
+            if self.reconcile_source_boundary(s, &mut out, arm.bias.bias(), epoch, arm.source_revision) {
+                // The initial queue, including a same-grant calibration or
+                // control change, is only a transport drain, never output.
+                let result = self.reports.drain(file, Instant::now());
+                self.events.discard_game_boundary(&mut self.reports);
+                return result.map(Some);
             }
 
             let mut fd = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -1684,6 +1717,93 @@ pub(super) mod motion {
             lane.changed = Some(Instant::now());
             assert!(lane.apply_bias(s, &mut out, Default::default()));
             assert!(lane.scope.is_none() && lane.changed.is_none(), "clear retires old motion anchor");
+        }
+
+        #[test]
+        fn m46l_same_grant_control_pair_first_motion_must_be_neutral() {
+            let base=Instant::now();
+            let at=|ms|base+Duration::from_millis(ms);
+            let s=Selection { generation:7,key:(1,2,3,4),config:config() };
+            let mut lane=Lane::default();
+            let mut out=pads::GyroOutputState::default();
+            let (tx,rx)=mpsc::channel();
+            out.observe(3,7,"fixture",true);
+            out.target=Some(pads::GyroOutputTarget{
+                epoch:1,session:4,app:3,device:7,id:"fixture".into(),
+                expires:base+Duration::from_secs(5),
+                relative:Some(Arc::new(move|x,y,layer|{
+                    assert!(layer.is_none());
+                    tx.send((x,y)).unwrap();
+                    let (ack,proof)=mpsc::sync_channel(1);
+                    let now=Instant::now();ack.send(Some(now)).unwrap();
+                    Some(pads::GyroRelativePending::new(now+Duration::from_secs(5),proof,
+                        Arc::new(AtomicBool::new(true))))
+                }))
+            });
+            let mut bias=GameBias::default();
+            assert!(lane.reconcile_source_boundary(s,&mut out,bias.bias(),1,1));
+            let tick=|lane:&mut Lane,out:&mut pads::GyroOutputState,ms|{
+                lane.consume(s,out,at(ms),Some(GyroTriggerState {
+                    button_hold:true,..Default::default()
+                }),Some(OdinGyroSample { generation:7,received_at:at(ms),
+                    host_event_ns:ms*1_000_000,degrees_per_second:[0.,-105.,0.] }));
+            };
+            tick(&mut lane,&mut out,1);tick(&mut lane,&mut out,2);tick(&mut lane,&mut out,12);
+            assert_eq!(rx.try_recv().unwrap(),(6,0));
+            assert_eq!(bias.control(BiasAction::Start,Some(1),at(13)),BiasState::Waiting);
+            assert_eq!(bias.control(BiasAction::Cancel,Some(1),at(14)),BiasState::Idle);
+            assert_eq!(bias.bias(),pads::gyro::GyroBias::default());
+            out.cancel_pending_relative();
+            // Both controls happened before the reader poll. The grant and
+            // numerical bias/config happen to equal the old ones.
+            assert!(lane.reconcile_source_boundary(s,&mut out,bias.bias(),1,3));
+            assert!(!lane.reconcile_source_boundary(s,&mut out,bias.bias(),1,3),"same revision is not a recurring reset");
+            assert!(lane.scope.is_none() && lane.changed.is_none());
+            tick(&mut lane,&mut out,22);
+            assert!(rx.try_recv().is_err(),"first held sample after control boundary emitted stale relative delta");
+            tick(&mut lane,&mut out,23);
+            assert!(rx.try_recv().is_err(),"scope/timestamp acquisition must remain neutral");
+            tick(&mut lane,&mut out,33);
+            assert_eq!(rx.try_recv().unwrap(),(6,0));
+        }
+
+        #[test]
+        fn m46l_same_grant_revision_retires_pending_relative_ack() {
+            let base=Instant::now();
+            let at=|ms|base+Duration::from_millis(ms);
+            let s=Selection{generation:7,key:(1,2,3,4),config:config()};
+            let mut lane=Lane::default();
+            let mut out=pads::GyroOutputState::default();
+            let (sent,received)=mpsc::channel();
+            out.observe(3,7,"fixture",true);
+            out.target=Some(pads::GyroOutputTarget {
+                epoch:1,session:4,app:3,device:7,id:"fixture".into(),expires:base+Duration::from_secs(5),
+                relative:Some(Arc::new(move |x,y,layer|{
+                    assert!(layer.is_none());
+                    let gate=Arc::new(AtomicBool::new(true));
+                    let (ack,proof)=mpsc::sync_channel(1);
+                    sent.send(((x,y),gate.clone(),ack)).unwrap();
+                    Some(pads::GyroRelativePending::new(base+Duration::from_secs(5),proof,gate))
+                }))
+            });
+            assert!(lane.reconcile_source_boundary(s,&mut out,Default::default(),1,1));
+            for ms in [1,2,12] {
+                lane.consume(s,&mut out,at(ms),Some(GyroTriggerState{button_hold:true,..Default::default()}),
+                    Some(OdinGyroSample{generation:7,received_at:at(ms),host_event_ns:ms*1_000_000,
+                        degrees_per_second:[0.,-105.,0.]}));
+            }
+            let (motion,gate,ack)=received.try_recv().unwrap();
+            assert_eq!(motion,(6,0));
+            assert!(gate.load(Ordering::Acquire));
+            assert!(out.pending_relative.is_some());
+            assert!(lane.reconcile_source_boundary(s,&mut out,Default::default(),1,2));
+            assert!(!gate.load(Ordering::Acquire));
+            assert!(out.pending_relative.is_none() && out.last_write.is_none());
+            assert!(out.target.is_some() && lane.scope.is_none() && lane.changed.is_none());
+            let _=ack.send(Some(at(13)));
+            lane.settle_quiet(&mut out,at(13));
+            assert!(out.last_write.is_none());
+            assert_eq!(out.receipt,pads::GyroOutputReceipt::Idle);
         }
 
         #[test]

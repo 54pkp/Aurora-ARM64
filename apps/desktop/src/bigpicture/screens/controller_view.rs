@@ -715,9 +715,15 @@ fn same_parent_visit(previous: &ViewOrigin, current: &ViewOrigin) -> bool {
 }
 
 fn invalidate_for_origin(bp: &mut BigPicture, origin: Option<&ViewOrigin>) {
-    let restore = bp.is_steam_skin() && bp.settings.layout_view.active.as_ref().zip(origin)
-        .is_some_and(|(view, current)| same_parent_visit(&view.origin, current));
-    finish_view(bp, restore);
+    let parent = origin.filter(|current| bp.is_steam_skin()
+        && bp.settings.layout_view.active.as_ref()
+            .is_some_and(|view| same_parent_visit(&view.origin, current)));
+    finish_view(bp, parent.is_some());
+    // This read was revoked, but the checked overview still owns the same
+    // visit. Only its current revision may consume the neutral return ticket.
+    if let (Some(ticket), Some(current)) = (bp.settings.layout_view.return_to.as_mut(), parent) {
+        *ticket = current.clone();
+    }
     bp.settings.layout_view.retire_read();
     bp.settings.layout_view.assets = None;
 }
@@ -2100,6 +2106,77 @@ mod tests {
         apply_return_for_origin(&mut bp, Some(&origin));
         assert!(bp.settings.layout_view.return_to.is_none());
         assert_eq!(bp.focus.current, Some(new_focus));
+    }
+
+    #[test]
+    fn w53_view_revision_retirement_returns_only_to_rechecked_parent_and_device() {
+        let ctx = Context::default();
+        let opener = opener_id(42);
+        for (revision, swapped, covered, newer_revision, new_visit) in [
+            (false, false, false, false, false),
+            (true, true, false, false, false),
+            (true, false, true, false, false),
+            (true, false, false, true, false),
+            (true, false, false, false, true),
+            (true, false, false, false, false),
+        ] {
+            let mut bp = Box::<BigPicture>::default();
+            let origin = prepare_virtual_host(&mut bp, &ctx, ActiveSkin::SteamGameMode);
+            let choice = BindingChoice::Auto;
+            virtual_open(&ctx, &mut bp, &origin, &choice);
+            let pad = ("fixture".into(), "SDL3", 1, 2, Some(7), client::pads::ConnectionKind::Wired);
+            let original = ViewDevices(vec![pad]);
+            let mut observed = original.clone();
+            if swapped {
+                observed.0[0].4 = Some(8);
+            }
+            let view = bp.settings.layout_view.active.as_mut().unwrap();
+            view.devices = Some(original);
+            let old_scope = view.scope.surface_id(ViewSurface::Gamepad);
+            let mut at_retirement = origin.clone();
+            if revision {
+                at_retirement.binding_revision += 1;
+                at_retirement.preference_revision += 1;
+            }
+            if new_visit {
+                at_retirement.visit.opened += 1;
+            }
+            let mut retired = ctx.run_ui(fixture_input(vec![]), |_| {
+                invalidate_for_origin(&mut bp, Some(&at_retirement));
+                assert!(!is_open(&bp));
+                assert!(transition_frame(&bp, &ctx));
+                assert_eq!(bp.focus.current, Some(old_scope));
+                let scroll = bp.scroller("page");
+                assert_eq!((scroll.pos, scroll.target), (0.0, 0.0));
+            });
+            finish_frame(&ctx, &mut retired);
+
+            let fresh = Id::unique("w53-new-parent-or-overlay-focus");
+            if covered {
+                bp.root_return_frame = Some(ctx.cumulative_frame_nr());
+                bp.focus.current = Some(fresh);
+            }
+            let mut current = at_retirement;
+            if newer_revision {
+                current.binding_revision += 1;
+            }
+            let mut checked = false;
+            apply_return_with(&mut bp, Some(&current), |_, ticket| {
+                checked = true;
+                ticket.devices.can_restore(&observed)
+            });
+            let may_restore = !covered && !newer_revision && !new_visit;
+            assert_eq!(checked, may_restore);
+            assert_eq!(bp.focus.current, Some(if may_restore { opener } else if covered { fresh } else { old_scope }));
+            let scroll = bp.scroller("page");
+            assert_eq!((scroll.pos, scroll.target),
+                if may_restore && !swapped { (28.0, 40.0) } else { (0.0, 0.0) });
+            assert!(bp.settings.layout_view.return_to.is_none());
+            assert!(bp.settings.layout_view.return_device.is_none());
+            bp.focus.current = Some(fresh);
+            apply_return_with(&mut bp, Some(&current), |_, _| panic!("return replayed"));
+            assert_eq!(bp.focus.current, Some(fresh));
+        }
     }
 
     #[test]

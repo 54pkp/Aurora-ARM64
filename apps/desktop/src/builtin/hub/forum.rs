@@ -623,6 +623,134 @@ mod tests {
     const TOPIC: &str = "https://steamcommunity.com/app/42/discussions/0/123/";
 
     #[test]
+    fn m46v_late_thread_page_cannot_replace_empty_topic_or_spend_list_return() {
+        use super::super::{ReaderAdmission, ReaderVisit, native_reader_owner, note_reader_login};
+        use client::{Command, Event, Link, State, state::Phase};
+        use client::hub::{Request, Response, TopicPage};
+
+        const OTHER: &str = "https://steamcommunity.com/app/42/discussions/0/456/";
+        const LIST_OFFSET: f32 = 284.0;
+        let mut state = State::default();
+        state.phase = Phase::LoggedIn;
+        state.link = Link::Online;
+        state.steam_id = 991;
+        state.account = "fixture-only".into();
+        note_reader_login(&Event::LoggedIn { steam_id: state.steam_id, account: state.account.clone() }, &state);
+        let (_, generation) = native_reader_owner(&state).expect("synthetic login");
+        let visit = ReaderVisit { app: 42, generation, token: 7 };
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let theme = Theme::default();
+        let no_input = |_: &Ui, _: &egui::Response| ReaderAdmission::None;
+        let req = |commands: &[Command]| {
+            commands.iter().find_map(|c| match c {
+                Command::Hub(Request::Reader(ticket)) => Some(ticket.clone()),
+                _ => None,
+            })
+        };
+        let accept = |state: &mut State, ticket, data| {
+            state.hub.apply(&Response::Reader { ticket, result: Ok(data) });
+        };
+        let mut hv = HubView::default();
+        let list = parent(OTHER).unwrap();
+        let from = View::Thread(TOPIC.into());
+        let empty = View::Thread(OTHER.into());
+        let topic = hub::Topic { id: 456, url: OTHER.into(), ..Default::default() };
+        hv.open(list.clone(), true);
+        hv.pages.insert(page_key(&list).unwrap(), 2);
+        hv.open(from.clone(), false);
+        hv.pages.insert(page_key(&from).unwrap(), 2);
+        let from_body = hv.reader_body_identity().unwrap();
+
+        let draw = |hv: &mut HubView, state: &State, url: &str| {
+            let mut commands = Vec::new();
+            let mut focus = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 520.0))),
+                ..Default::default()
+            }, |ui| {
+                let mut witness = |_: &Ui, r: &egui::Response| {
+                    focus.push(r.id);
+                    ReaderAdmission::None
+                };
+                let mut io = Io::new_witnessed_reader(state, visit, &mut witness, 0.0);
+                let view = hv.current().unwrap().clone();
+                hv.reader_scroll_area(ui, &view, Some(visit)).show(ui, |ui| {
+                    thread(hv, ui, &theme, &mut io, url);
+                });
+                let (cmd, choice) = io.finish_reader(visit);
+                assert!(choice.is_none());
+                commands = cmd;
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let labels = out.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            (req(&commands), focus, labels)
+        };
+
+        let (old_ticket, _, _) = draw(&mut hv, &state, TOPIC);
+        let old_ticket = old_ticket.expect("initial thread request");
+        assert_eq!(old_ticket.target, ReaderTarget::Thread { url: TOPIC.into(), page: 2 });
+        hv.stack.pop();
+        let mut input = no_input;
+        let io = Io::new_witnessed_reader(&state, visit, &mut input, 0.0);
+        hv.topic_return = TopicReturn::capture(list.clone(), &topic, 2, &io, LIST_OFFSET, 62.0);
+        hv.open(empty.clone(), false);
+        assert_ne!(hv.reader_body_identity(), Some(from_body));
+
+        let (new_ticket, _, _) = draw(&mut hv, &state, OTHER);
+        let new_ticket = new_ticket.expect("fresh topic request");
+        assert_eq!(new_ticket.target, ReaderTarget::Thread { url: OTHER.into(), page: 1 });
+        let late = hub::Thread { title: "Old page two".into(), total: 16, page_size: 15,
+            posts: vec![hub::Post { id: 1239, html: "Stale reply".into(), ..Default::default() }], ..Default::default() };
+        accept(&mut state, old_ticket.clone(), ReaderPage::Thread(late));
+        assert!(matches!(state.hub.reader(&old_ticket),
+            Some(Ok(ReaderPage::Thread(old))) if old.title == "Old page two"));
+        let (retry, _, labels) = draw(&mut hv, &state, OTHER);
+        assert!(retry.is_none());
+        assert!(!labels.iter().any(|s| s == "Old page two" || s == "Stale reply"));
+        let zero = hub::Thread { title: "Current empty topic".into(), page_size: 15,
+            op: hub::Post { id: 456, name: "Current author".into(), html: "Current original".into(), ..Default::default() },
+            ..Default::default() };
+        accept(&mut state, new_ticket, ReaderPage::Thread(zero));
+        let (retry, focus, labels) = draw(&mut hv, &state, OTHER);
+        assert!(retry.is_none() && !focus.is_empty());
+        assert!(labels.iter().any(|s| s == "Current empty topic"));
+        assert!(!labels.iter().any(|s| s == "Old page two" || s == "Stale reply" || s == "#16"));
+        assert_eq!(hv.pages.get(OTHER).copied().unwrap_or(1), 1);
+
+        hv.stack.pop();
+        hv.observe_topic_return(&list);
+        assert_eq!(hv.current(), Some(&list));
+        let mut input = no_input;
+        let mut io = Io::new_witnessed_reader(&state, visit, &mut input, 0.0);
+        let list_target = ReaderTarget::Topics { forum: "discussions/0/".into(), page: 2 };
+        assert!(hv.reader_page(&mut io, 42, list_target, false).is_none());
+        let list_ticket = req(&io.cmds).unwrap();
+        let check_return = |hv: &mut HubView, state: &State| {
+            let mut input = no_input;
+            let io = Io::new_witnessed_reader(state, visit, &mut input, 0.0);
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                result = ready_return(hv, ui, &io, &list);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            result
+        };
+        assert!(check_return(&mut hv, &state).is_none());
+        let page = TopicPage { topics: vec![topic], total: 16, page_size: 15, ..Default::default() };
+        accept(&mut state, list_ticket, ReaderPage::Topics(page));
+        let after = check_return(&mut hv, &state).expect("only fresh list may restore");
+        assert_eq!(after.offset, LIST_OFFSET);
+        assert_eq!(after.row, Some((456, OTHER.into(), 62.0)));
+        assert!(check_return(&mut hv, &state).is_none());
+        note_reader_login(&Event::LoginCancelled, &state);
+    }
+
+
+    #[test]
     fn w53_forum_native_existing_reply_without_visible_body_is_honest() {
         use super::super::{ReaderAdmission, ReaderVisit};
 

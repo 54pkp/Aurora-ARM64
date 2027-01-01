@@ -9440,18 +9440,6 @@ fn draw_panel(
                 tint.step(dir,layout.columns);
                 ui.ctx().request_repaint();
             }
-            let tint_p = osk_popup_painter(ui, &p, clip);
-            steam_osk::paint_emoji_tint_popup(&tint_p,&layout,tint.selected,s);
-            for (item,pill) in tint.variants.iter().zip(&layout.pills) {
-                let ink=if layout.pills.get(tint.selected)==Some(pill) {Color32::from_rgb(0x0e,0x14,0x1b)}else{Color32::WHITE};
-                steam_osk::paint_emoji_label(&tint_p,pill.shrink2(vec2(3.0*s,5.0*s)),item.0,item.1,s,ink);
-            }
-            if !state.preview_only {
-                let visible_tint = layout.panel.intersect(clip);
-                if visible_tint.is_positive() {
-                    reserve_keyboard_rect(ui.ctx(), visible_tint);
-                }
-            }
             let conflict=input.lt || input.rt || input.x || input.y || input.lb || input.rb || input.l3;
             let selected=layout.pills.get(tint.selected).copied();
             let mut dismiss=false;
@@ -9478,8 +9466,23 @@ fn draw_panel(
                     }
                 } else {tint.pointer_capture=None;}
             } else if !down {tint.pointer_capture=None;}
-            if tint_chosen.is_none() && !dismiss {state.emoji_tint_popup=Some(tint);}
-            else {ui.ctx().request_repaint();}
+            // Resolve this input batch first. The modal still owns its closing edge,
+            // but retired pills must not enter the retained tooltip layer or shell cover.
+            if tint_chosen.is_none() && !dismiss {
+                let tint_p = osk_popup_painter(ui, &p, clip);
+                steam_osk::paint_emoji_tint_popup(&tint_p,&layout,tint.selected,s);
+                for (item,pill) in tint.variants.iter().zip(&layout.pills) {
+                    let ink=if layout.pills.get(tint.selected)==Some(pill) {Color32::from_rgb(0x0e,0x14,0x1b)}else{Color32::WHITE};
+                    steam_osk::paint_emoji_label(&tint_p,pill.shrink2(vec2(3.0*s,5.0*s)),item.0,item.1,s,ink);
+                }
+                if !state.preview_only {
+                    let visible_tint = layout.panel.intersect(clip);
+                    if visible_tint.is_positive() {
+                        reserve_keyboard_rect(ui.ctx(), visible_tint);
+                    }
+                }
+                state.emoji_tint_popup=Some(tint);
+            } else {ui.ctx().request_repaint();}
         } else {
             // A changed owner, page, scale or incomplete layout owns this
             // closing batch; never retarget to a new base or candidate.
@@ -16721,15 +16724,35 @@ mod tests {
         let mut state=OskState {instant_menus:true,nav_sounds:false,..OskState::local_draft()};
         state.select_emoji_category(5);
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,720.0));
+        let base_cover = std::cell::Cell::new(None);
         let run=|state:&mut OskState, at:f64, events:Vec<egui::Event>, input:OskInput| {
+            // Sample the incoming popup in the very same retained egui frame as its
+            // accepted selection/dismissal. A clean following repaint is not enough.
+            let prior = state.emoji_tint_popup.as_ref().map(|tint| {
+                let scale = effective_steam_osk_scale(&ctx, screen, 1.0, state);
+                steam_osk::layout_emoji_tint_popup(tint.anchor_rect, screen, scale).unwrap().panel
+            });
+            let mut cover = None;
             let mut outer=Some(input);
             let mut result=Vec::new();
             let mut rendered=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(at),events,..Default::default()},|ui|{
                 if let Some(input)=outer.take() {
                     result=draw_overlay(state,ui,&Theme::default(),1.0,screen,at,"Done",input);
+                    cover=painted_keyboard_rect(ui.ctx());
                 }
             });
             crate::test_textures::finish_frame(&ctx, &mut rendered);
+            if let Some(panel) = prior {
+                let live = state.emoji_tint_popup.is_some();
+                let submitted = rendered.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Rect(r) if r.rect == panel)
+                });
+                assert_eq!(submitted, live, "the closing edge must not submit the old tint panel");
+                let base: Rect = base_cover.get().expect("steady keyboard before opening the tint popup");
+                assert_eq!(cover, Some(if live { base.union(panel) } else { base }));
+            } else if state.emoji_tint_popup.is_none() && cover.is_some() {
+                base_cover.set(cover);
+            }
             result
         };
         let edge=|pos,pressed| vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
@@ -16773,6 +16796,17 @@ mod tests {
         assert!(run(&mut state,3.9,vec![egui::Event::PointerMoved(screen.left_top()),
             egui::Event::PointerMoved(pos)],idle()).is_empty());
         assert!(run(&mut state,4.0,edge(pos,false),OskInput{rt:true,..idle()}).is_empty());
+        // A fresh hold followed by a clean outside tap dismisses without typing.
+        assert!(run(&mut state,4.1,vec![],idle()).is_empty());
+        let pos=ctx.read_response(plain.id()).unwrap().interact_rect.center();
+        assert!(run(&mut state,4.2,edge(pos,true),idle()).is_empty());
+        assert!(run(&mut state,4.7,vec![],idle()).is_empty());
+        assert!(state.emoji_tint_popup.is_some());
+        assert!(run(&mut state,4.8,edge(pos,false),idle()).is_empty());
+        let outside = screen.left_top() + vec2(4.0, 4.0);
+        assert!(run(&mut state,4.9,edge(outside,true),idle()).is_empty());
+        assert!(run(&mut state,5.0,edge(outside,false),idle()).is_empty());
+        assert!(state.emoji_tint_popup.is_none());
     }
 
     // The real ordinary owner-bound Steam overlay, with one texture consumer

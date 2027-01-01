@@ -2288,6 +2288,104 @@ mod tests {
     }
 
     #[test]
+    fn m46u_two_group_reopen_keeps_reader_after_overlapping_and_late_history() {
+        use super::super::ChatTarget;
+        use crate::app::chat_tab_restore::ReaderPosition;
+        use model::{ChatGroup, ChatRoleActions, ChatRoomChannel, GroupMessage};
+
+        const A: (u64, u64) = (8, 9);
+        const B: (u64, u64) = (18, 19);
+        let now = Instant::now();
+        let clip = (2.0, 52.0);
+        let login = 6;
+        let launch = 2;
+        let owner = 11;
+        let scope = |(group, room), visit| super::super::Id::unique((
+            reader_scope(owner, login, launch, ChatTarget::Group(group, room)), visit,
+        ));
+        let group = |(id, room)| ChatGroup {
+            id, my_rank: 20, time_joined: 1, default_role_id: 7,
+            role_actions: vec![ChatRoleActions { role_id: 7, can_view_history: true, ..Default::default() }],
+            rooms: vec![ChatRoomChannel { id: room, ..Default::default() }],
+            ..Default::default()
+        };
+        let message = |(group_id, chat_id), time, ordinal| GroupMessage {
+            group_id, chat_id, from: 12, time, ordinal, text: "synthetic".into(), invite: None,
+            group_invite: None, deleted: false, server_msg: None, reactions: vec![],
+            mentioned_me: false, media: vec![],
+        };
+        let page = |(group_id, chat_id), prepend, messages| client::Event::GroupHistory {
+            group_id, chat_id, prepend, more: true, messages,
+        };
+        let laid = |state: &client::State, (g, r)| {
+            state.group_messages.get(&(g, r)).unwrap().iter()
+                .filter(|m| super::super::chat_invites::visible(m))
+                .enumerate().map(|(index, m)| AnchorRow {
+                    key: oldest_cursor(g, r, m)
+                        .filter(|&(_, ordinal)| ordinal != 0 && m.from != 0 && m.server_msg.is_none())
+                        .map(|cursor| (cursor, m.from)),
+                    top: index as f32 * 40.0,
+                    height: 40.0,
+                }).collect::<Vec<_>>()
+        };
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: owner, account: String::new() });
+        state.apply(&client::Event::ChatGroups(vec![group(A), group(B)]));
+        // The two groups intentionally share server row IDs, so time/ordinal
+        // alone cannot certify the scope of a pending read or paint.
+        let seed = |room| vec![message(room,30,1), message(room,30,2), message(room,31,1)];
+        state.apply(&page(A,false,seed(A)));
+        state.apply(&page(B,false,seed(B)));
+        let a_view = laid(&state,A);
+        let a_anchors = visible_anchors(a_view.into_iter(),45.0,clip);
+        let bookmark = ReaderPosition { pos:45.0, anchors:a_anchors };
+        assert_eq!(bookmark.anchors[0].unwrap().row, ((30,2),12));
+
+        let mut history = History::default();
+        assert!(history.bind_scope(scope(A,20)));
+        let before = page_cursor(&state,A.0,A.1).unwrap();
+        history.begin_prepend(before,now);
+        history.remember_prepend(a_anchors);
+        history.remember_reading(20,45.0,a_anchors,false);
+        assert!(history.bind_scope(scope(B,21)));
+        assert!(history.older.is_none() && history.prepend.is_none());
+        assert!(history.take_reading(21,false).is_none());
+
+        let b_before = page_cursor(&state,B.0,B.1).unwrap();
+        history.begin_prepend(b_before,now);
+        history.remember_prepend(visible_anchors(laid(&state,B).into_iter(),5.0,clip));
+        let pending = history.older;
+        // A cached reply may become available while B is active. It only
+        // advances A's frontier and must not consume B's own prepend.
+        state.apply(&page(A,true,vec![message(A,20,1),message(A,30,1),message(A,30,1)]));
+        assert_eq!(page_cursor(&state,A.0,A.1),Some((20,1)));
+        let b_cursor = page_cursor(&state,B.0,B.1);
+        assert_eq!(b_cursor,Some(b_before));
+        assert_eq!(history.earlier(now,&Step::Ready,b_cursor,true),Earlier::Pending(RETRY_AFTER));
+        history.reconcile_prepend(true,pending,b_cursor,now,21,false);
+        assert!(history.take_prepend(21,false).is_none());
+        assert_eq!(laid(&state,A).len(),4);
+        assert_eq!(laid(&state,B).len(),3);
+
+        assert!(history.bind_scope(scope(A,22)));
+        assert!(history.older.is_none() && history.prepend.is_none());
+        // Use the authorized tab-session candidate for the new visit, not
+        // the retired request. Duplicate overlapping rows remain unique.
+        history.bookmark = Some(bookmark);
+        let restored = history.bookmark_candidate(Some(bookmark),false,false).unwrap();
+        assert_eq!(relocated_scroll(laid(&state,A).into_iter(),restored.anchors,clip),Some(85.0));
+        state.apply(&page(B,true,vec![message(B,10,1),message(B,30,1)]));
+        assert_eq!(relocated_scroll(laid(&state,A).into_iter(),restored.anchors,clip),Some(85.0));
+        assert!(history.bookmark_candidate(Some(bookmark),false,true).is_none());
+
+        state.apply(&client::Event::ChatGroupRemoved(A.0));
+        state.apply(&page(A,true,vec![message(A,10,1)]));
+        assert!(state.group_messages.get(&A).is_none());
+        assert!(page_cursor(&state,A.0,A.1).is_none());
+        assert_eq!(laid(&state,B).len(),4);
+    }
+
+    #[test]
     fn w52_history_head_requires_a_recent_paint_on_the_same_visit() {
         let mut history = History::default();
         let room = super::super::Id::unique("synthetic-room");

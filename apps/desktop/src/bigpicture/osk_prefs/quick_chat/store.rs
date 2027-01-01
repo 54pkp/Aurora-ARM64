@@ -93,11 +93,20 @@ impl Record {
         if !after.slots.iter().all(|text| valid(text)) {
             return Err(denied(io::ErrorKind::InvalidInput));
         }
+        // A numbered editor changes at most one effective value. Swapping
+        // two distinct rows changes two; an equal-value swap changes none.
+        // Keep legacy bytes and intentional permutations unchanged. Only
+        // a valid, newly edited all-blank value can use the default reset.
+        let single_edit = before.slots.iter().zip(&after.slots)
+            .filter(|(old, new)| old != new).take(2).count() == 1;
         let default = defaults(before.stamp.language);
         let mut next = self.clone();
         for i in 0..SLOT_COUNT {
             if after.slots[i] != before.slots[i] {
-                next.raw[i] = if after.slots[i].trim().is_empty() || after.slots[i] == default[i] {
+                let text = &after.slots[i];
+                let visual_blank = single_edit && text.contains('\u{200B}')
+                    && text.chars().all(|c| c.is_whitespace() || c == '\u{200B}');
+                next.raw[i] = if visual_blank || text.trim().is_empty() || *text == default[i] {
                     String::new()
                 } else { after.slots[i].clone() };
             }
@@ -434,6 +443,49 @@ mod native {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 
+
+    #[cfg(test)]
+    #[test]
+    fn m46t_visual_blank_eighth_native_publish_and_reload() {
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir().unwrap();
+        let engine = Engine::default();
+        let language = i18n::Lang::English;
+        let prepare = |phrase: &str| {
+            let mut cache = engine.cache.lock().unwrap();
+            let before = cache.ready(language).unwrap();
+            let mut after = before.clone();
+            after.slots[7] = phrase.into();
+            let (base, desired, epoch) = cache.prepare_save(17, &before, &after, language).unwrap();
+            (base, desired.unwrap(), epoch)
+        };
+        let publish = |base: &Record, expected: &Record, epoch| {
+            let dir = locked_under(temp.path(), true, true).unwrap().unwrap();
+            match publish_locked(dir, 17, base, expected, &engine, epoch).unwrap() {
+                Publication::Verified(verified) => {
+                    assert!(verified == *expected);
+                    engine.cache.lock().unwrap().phase = Phase::Ready(verified);
+                }
+                _ => panic!("synthetic publication must verify"),
+            }
+        };
+        {
+            let mut cache = engine.cache.lock().unwrap();
+            cache.select(17);
+            cache.phase = Phase::Ready(Record::blank(17));
+        }
+        let (base, custom, epoch) = prepare("synthetic initial eighth");
+        publish(&base, &custom, epoch);
+        let (base, fixed, epoch) = prepare("\u{200B}");
+        publish(&base, &fixed, epoch);
+        let dir = locked_under(temp.path(), false, false).unwrap().unwrap();
+        let reopened = read_at(&dir, 17).unwrap();
+        assert_eq!(reopened.revision, 2);
+        assert!(reopened.raw[7].is_empty());
+        assert_eq!(reopened.snapshot(epoch, language).slots[7], default_for(7, language));
+    }
+
     // Durable confirmation only: pin and lock the existing directory,
     // synchronize it, and read the exact record. Never create or rename.
     pub(super) fn confirm(owner: u64) -> io::Result<Record> {
@@ -688,5 +740,88 @@ mod tests {
         assert_eq!(chinese.slots[1], "kept sibling");
         assert_eq!(chinese.slots[last], mixed);
         assert_eq!(english.slots[last], mixed);
+    }
+
+    #[test]
+    fn m46t_visual_blank_eighth_save_round_trips_localized_default() {
+        use std::io::{Read, Seek, Write};
+
+        let language = i18n::Lang::English;
+        let wire = json!({"owner":17,"version":1,"revision":7,
+            "slots":["\u{200B}","","","","","","e\u{301} 👩\u{200D}💻","saved eighth"],
+            "future":{"keep":7}});
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        let readback = |file: &mut std::fs::File| {
+            let mut bytes = Vec::new();
+            file.rewind().unwrap();
+            file.read_to_end(&mut bytes).unwrap();
+            Record::decode(17, &bytes).unwrap()
+        };
+        let base = readback(&mut file);
+        let mut cache = Cache::default();
+        cache.select(17);
+        cache.phase = Phase::Ready(base.clone());
+        let before = cache.ready(language).unwrap();
+        let mut after = before.clone();
+        after.slots[7] = " \u{200B}\u{3000}".into();
+        assert!(readback(&mut file) == base, "editing and cancel do not publish");
+        assert_eq!(before.slots[7], "saved eighth");
+        assert!(matches!(cache.prepare_save(29, &before, &after, language), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        let (_, desired, epoch) = cache.prepare_save(17, &before, &after, language).unwrap();
+        let desired = desired.unwrap();
+        let bytes = desired.bytes().unwrap();
+        file.rewind().unwrap();
+        file.set_len(0).unwrap();
+        file.write_all(&bytes).unwrap();
+        file.sync_all().unwrap();
+        let published = finish_published(&desired, || Ok(()), || Ok(readback(&mut file)));
+        let Publication::Verified(verified) = published else { panic!("exact readback must verify") };
+        cache.phase = Phase::Ready(verified.clone());
+        let shown = cache.ready(language).unwrap();
+        assert_eq!(shown, verified.snapshot(epoch, language));
+        assert_eq!(shown.slots[7], default_for(7, language), "new visual blank must reset its numbered slot");
+        assert_eq!(shown.slots[..7], before.slots[..7]);
+        assert_eq!(shown.slots[0], "\u{200B}", "existing legacy bytes are not normalized on read");
+        assert_eq!(verified.wire["future"], wire["future"]);
+        assert_eq!(verified.revision, 8);
+        assert!(verified.raw[7].is_empty());
+        assert_eq!(verified.snapshot(epoch, i18n::Lang::SimplifiedChinese).slots[7],
+            default_for(7, i18n::Lang::SimplifiedChinese));
+        assert!(matches!(cache.prepare_save(17, &before, &after, language), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        assert!(Record::decode(29, &bytes).is_err());
+    }
+
+    #[test]
+    fn m46t_visual_blank_keeps_legacy_permutations_and_visible_unicode() {
+        let language = i18n::Lang::English;
+        let wire = json!({"owner":17,"controller_chat_radial_menu_option_0":"\u{200B}",
+            "controller_chat_radial_menu_option_6":"same","controller_chat_radial_menu_option_7":"same"});
+        let base = Record::decode(17, &serde_json::to_vec(&wire).unwrap()).unwrap();
+        let before = base.snapshot(1, language);
+        let mut duplicate = before.clone();
+        duplicate.slots.swap(6, 7);
+        assert!(base.edited(&before, &duplicate).unwrap().is_none());
+        let mut reorder = before.clone();
+        reorder.slots.swap(0, 7);
+        let next = base.edited(&before, &reorder).unwrap().unwrap();
+        assert_eq!(next.snapshot(1, language).slots, reorder.slots);
+        for value in ["e\u{301} 👩\u{200D}💻", "a\u{200B}b"] {
+            let mut edit = before.clone();
+            edit.slots[7] = value.into();
+            let next = base.edited(&before, &edit).unwrap().unwrap();
+            assert_eq!(Record::decode(17, &next.bytes().unwrap()).unwrap().snapshot(1, language).slots[7], value);
+        }
+        for value in ["\n\u{200B}".to_owned(), "\u{200B}".repeat(MAX_SLOT_SCALARS + 1)] {
+            let mut invalid = before.clone();
+            invalid.slots[7] = value;
+            assert!(matches!(base.edited(&before, &invalid), Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+        }
+        let defaults = Record::blank(17);
+        let before = defaults.snapshot(1, language);
+        let mut edit = before.clone();
+        edit.slots[7] = "\u{200B}".into();
+        assert!(defaults.edited(&before, &edit).unwrap().is_none(), "already-default reset must not write");
     }
 }

@@ -212,6 +212,7 @@ pub(crate) struct DetailVisit {
     opener: Option<Id>,
     current_rows: Vec<RowProof>,
     owned_ids: Vec<Id>,
+    clipped_back_focus: Option<Id>,
     visible: bool,
 }
 impl DetailVisit {
@@ -224,7 +225,8 @@ impl DetailVisit {
             offered: false,
             detail_discovery: if host == Host::Detail { DetailDiscovery::First } else { DetailDiscovery::Finished },
             stage: Stage::Hidden, revision: 0, presented: None,
-            intent: None, opener: None, current_rows: Vec::new(), owned_ids: Vec::new(), visible: false }
+            intent: None, opener: None, current_rows: Vec::new(), owned_ids: Vec::new(),
+            clipped_back_focus: None, visible: false }
     }
     fn set_stage(&mut self, stage: Stage) {
         if self.stage != stage {
@@ -236,6 +238,7 @@ impl DetailVisit {
         self.revision = self.revision.wrapping_add(1);
         self.presented = None;
         self.intent = None;
+        self.clipped_back_focus = None;
     }
     pub(crate) fn withdraw(&mut self) {
         self.detail_discovery = DetailDiscovery::Finished;
@@ -427,6 +430,9 @@ impl DetailVisit {
         // Do not let a press armed on Close become a new read.
         if intent == Intent::Retry { id.with("feedback-recheck") } else { id }
     }
+    fn has_back_surface(&self, focus: Option<Id>) -> bool {
+        self.visible || self.clipped_back_focus.is_some_and(|id| Some(id) == focus)
+    }
     fn stage_owns_focus(&self, id: Id) -> bool {
         self.controls().into_iter().enumerate()
             .any(|(index, (_, _, intent))| self.action_row_id(index, intent) == id)
@@ -551,6 +557,7 @@ impl DetailVisit {
     /// A layout measured from the full text; every row lives in the existing
     /// detail scroller rather than a fixed-height modal that can crop actions.
     pub(super) fn paint(&mut self, bp: &mut BigPicture, ui: &Ui, app: AppId, area: Rect, clip: Rect, s: f32, active: bool) -> f32 {
+        self.clipped_back_focus = None;
         if self.stage == Stage::Hidden || self.scope.app != app || self.scope.visit != bp.page_focus_epoch
             || bp.page() != self.host.page(app) || self.scope.viewport != ui.ctx().viewport_id() {
             self.visible = false; return 0.0;
@@ -611,6 +618,13 @@ impl DetailVisit {
             let id = self.action_row_id(index, intent);
             self.owned_ids.push(id);
             let complete = row.is_positive() && clip.contains_rect(row);
+            if active && !complete && bp.focus.current == Some(id)
+                && row.intersect(clip).is_positive()
+            {
+                // Back may unwind the focused editor even while a row is
+                // clipped. This is not a widget, press witness, or approval.
+                self.clipped_back_focus = Some(id);
+            }
             let controller = active && first && bp.recording_fresh_a && bp.focus.controller_press_on(id)
                 && bp.focus.last_dir.is_none() && !bp.focus.moved;
             let hit = if active && complete {
@@ -700,7 +714,8 @@ pub(in crate::bigpicture) fn consume_back(bp: &mut BigPicture) -> bool {
     let Some(mut visit) = bp.detail_compat_feedback.take() else { return false; };
     let owns = uncovered(bp) && bp.page() == Page::Game(visit.scope.app)
         && bp.steam_detail_tab == DetailTab::Activity
-        && bp.page_focus_epoch == visit.scope.visit && visit.visible && visit.stage != Stage::Hidden
+        && bp.page_focus_epoch == visit.scope.visit && visit.has_back_surface(bp.focus.current)
+        && visit.stage != Stage::Hidden
         && (!matches!(visit.stage, Stage::Offer | Stage::InitialUnavailable)
             || bp.focus.current.is_some_and(|id| visit.current_rows.iter().any(|row| row.id == id)));
     if owns && !edit_reasons(bp, &mut visit) { close(bp, &mut visit); }
@@ -1648,7 +1663,8 @@ fn consume_properties_back(bp: &mut BigPicture) -> bool {
     let Some(mut visit) = bp.properties_compat_feedback.take() else { return false; };
     let owns = properties_uncovered(bp) && visit.selected && !visit.blocked
         && bp.page() == Page::GameManage(visit.flow.scope.app) && bp.page_focus_epoch == visit.flow.scope.visit
-        && bp.manage.property_tab == GamePropertiesTab::Feedback && visit.flow.visible
+        && bp.manage.property_tab == GamePropertiesTab::Feedback
+        && visit.flow.has_back_surface(bp.focus.current)
         && matches!(visit.flow.stage, Stage::Reasons(_) | Stage::Confirm(_) | Stage::Rechecking | Stage::Result);
     if owns && !edit_reasons(bp, &mut visit.flow) {
         visit.flow.dismissed = visit.flow.unverified;
@@ -3022,6 +3038,76 @@ mod tests {
             assert_eq!(bp.preferred, Some(opener));
             assert!(!consume_back(&mut bp), "closed feedback must not intercept another Back");
         });
+    }
+
+
+    #[test]
+    fn m46n_clipped_focused_feedback_back_unwinds_only_current_review() {
+        for host in [Host::Detail, Host::Properties] {
+            let (mut bp, state, mut visit) = property_fixture();
+            if host == Host::Detail {
+                bp.stack.pop();
+                bp.stack.push(Page::Game(42));
+                bp.steam_detail_tab = DetailTab::Activity;
+                visit.flow.host = Host::Detail;
+            }
+            let choice = choice_for_reasons(0b1_1111);
+            visit.flow.event = Event::Ready(State {
+                prompt: Some(true), eligible: Some(true), existing: None,
+            });
+            visit.flow.set_stage(Stage::Confirm(choice)); // projection, not a real Review
+            let review = visit.flow.action_row_id(0, Intent::Confirm);
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut last_row = None;
+            feedback_frame(&ctx, &mut textures, vec![], |ui, area, viewport| {
+                bp.focus.begin(ui, None, false);
+                visit.flow.paint(&mut bp, ui, 42, area, viewport, 1.5, true);
+                last_row = visit.flow.current_rows.iter().find(|proof| proof.id == review).copied();
+            });
+            let row = last_row.expect("uncut review should have a real painted row").rect;
+            let mut paint_clip = |bp: &mut BigPicture, flow: &mut DetailVisit, bottom: f32, active: bool| {
+                bp.focus.current = Some(review);
+                feedback_frame(&ctx, &mut textures, vec![], |ui, area, mut viewport| {
+                    viewport.max.y = bottom;
+                    bp.recording_fresh_a = true;
+                    bp.focus.begin(ui, None, true);
+                    flow.paint(bp, ui, 42, area, viewport, 1.5, active);
+                    assert!(flow.current_rows.is_empty());
+                    assert!(flow.intent.is_none());
+                });
+            };
+
+            for (bottom, active, change_visit, change_focus, expected) in [
+                (row.top(), true, false, false, false),
+                (row.center().y, false, false, false, false),
+                (row.center().y, true, true, false, false),
+                (row.center().y, true, false, true, false),
+                (row.center().y, true, false, false, true),
+            ] {
+                paint_clip(&mut bp, &mut visit.flow, bottom, active);
+                if change_visit { bp.page_focus_epoch += 1; }
+                if change_focus { bp.focus.current = Some(DetailTab::Activity.id()); }
+                if host == Host::Detail {
+                    let PropertiesVisit { flow, eligible, selected, blocked, surface_clear, initial_discovery } = visit;
+                    bp.detail_compat_feedback = Some(flow);
+                    assert_eq!(consume_back(&mut bp), expected,
+                        "only a same-visit, active, focused and partly visible row owns Back");
+                    let flow = bp.detail_compat_feedback.take().unwrap();
+                    visit = PropertiesVisit { flow, eligible, selected, blocked, surface_clear, initial_discovery };
+                } else {
+                    bp.properties_compat_feedback = Some(visit);
+                    assert_eq!(consume_back(&mut bp), expected,
+                        "only a same-visit, active, focused and partly visible row owns Back");
+                    visit = bp.properties_compat_feedback.take().unwrap();
+                }
+                if change_visit { bp.page_focus_epoch -= 1; }
+                assert!(visit.flow.intent.is_none() && visit.flow.review.is_none());
+            }
+            assert!(visit.flow.stage == Stage::Reasons(0b1_1111));
+            assert!(visit.flow.presented.is_none());
+            assert!(visit.flow.apply(&state, Intent::Confirm).is_none());
+        }
     }
 
     #[test]

@@ -55,7 +55,7 @@ pub(super) struct Presented {
     focused:Option<Id>,
     actionable:bool,
     tap:super::chat_emoticons::VisibleTap,
-    consumed:Option<u64>,
+    consumed:Option<(u64,Id)>,
 }
 pub(super) struct InputGate {
     key:Id,
@@ -101,13 +101,13 @@ impl InputGate {
         }
         let ready=self.active&&self.previous.actionable&&presented&&self.previous.rows.get(&id)==Some(&rect);
         let enabled=hit.response.as_ref().is_some_and(|r|r.enabled());
-        if !ready||!enabled||!hit.activated||self.current.consumed==Some(self.current.frame){return false;}
+        if !ready||!enabled||!hit.activated||self.current.consumed.is_some_and(|(frame,_)|frame==self.current.frame){return false;}
         let clicked=hit.response.as_ref().is_some_and(|r|r.clicked());
         let touch=self.released==Some(id)
             &&hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
         let controller=!clicked&&!self.busy&&hit.focused&&self.previous.focused==Some(id);
         if touch||controller{
-            self.current.consumed=Some(self.current.frame);true
+            self.current.consumed=Some((self.current.frame,id));true
         }else{false}
     }
     pub(super) fn finish(mut self,ui:&Ui){
@@ -122,6 +122,16 @@ impl InputGate {
         }
         ui.data_mut(|d|d.insert_temp(self.key,self.current));
     }
+}
+
+// The accepted ID is used only as a return-position hint, never as an
+// activation witness on another frame. The originating projection supplies
+// its own presentation frame, so Players or a later visit cannot lend an ID.
+fn admitted_row_at(ui: &Ui, frame: u64) -> Option<Id> {
+    let key = Id::unique(("native-friend-category-presented", ui.ctx().viewport_id()));
+    ui.data(|d| d.get_temp::<Presented>(key))
+        .and_then(|old| old.consumed.filter(|&(accepted_at, _)| accepted_at == frame))
+        .map(|(_, id)| id)
 }
 
 /// Count is separately reserved, so a long group name cannot obscure it.

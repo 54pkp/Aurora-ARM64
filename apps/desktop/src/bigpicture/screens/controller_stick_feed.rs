@@ -516,4 +516,62 @@ mod m42m_feed_tests {
             );
         }
     }
+    #[test]
+    fn m46l_same_visit_requalifies_calibration_only_on_fresh_selected_axes() {
+        let now = Instant::now();
+        let live = |id: &str| { assert_eq!(id, "id-A"); Some(7) };
+        let proof = |pad: &client::DetectedController| { assert_eq!(pad.id, "id-A"); Some(21u32) };
+        let key = client::pads::device_calibration_key(1, 2, "Synthetic pad");
+        let lookup = |k: Option<&str>| {
+            assert_eq!(k, Some(key.as_str()));
+            Some(SelectedStickCalibration::SavedDeviceKey([0.30, 0.05]))
+        };
+        let mut feed = ReadOnlyStickFeed::new(now, Some(ReadOnlyStickTarget::synthetic("id-A", 7, 21)));
+        let a = report("id-A", [0.75, -0.25, -0.25, 0.5]);
+        let noisy_same_model = report("id-B", [1.0, 1.0, -1.0, -1.0]);
+        feed.ingest(&a, now, live, proof);
+        let first = feed.read_with_calibration(now, live, proof, lookup).unwrap();
+        assert_eq!((first.observation, first.left, first.right),
+            (1, Some((0.75, 0.25)), Some((-0.25, -0.5))));
+        assert_eq!(first.calibration, Some(SelectedStickCalibration::SavedDeviceKey([0.30, 0.05])));
+
+        let shared_at = now + Duration::from_millis(10);
+        let mut shared = noisy_same_model.clone();
+        shared.controllers.extend(a.controllers.clone()); // B first, same HID model, not selected.
+        feed.ingest(&shared, shared_at, live, proof);
+        let shared_sample = feed.read_with_calibration(shared_at, live, proof, |k| {
+            assert!(k.is_none());
+            Some(selected_stick_calibration(k, || panic!("ambiguous model must not read a saved setting")))
+        }).unwrap();
+        assert_eq!((shared_sample.observation, shared_sample.left, shared_sample.right),
+            (2, first.left, first.right));
+        assert_eq!(shared_sample.calibration, Some(SelectedStickCalibration::SharedModel));
+
+        // The UI visit remains open through the quiet source. Repaint renews
+        // permission, not observation and not the previous model comparison.
+        let gap = shared_at + CAL_SAMPLE_MAX_AGE + Duration::from_millis(1);
+        feed.permitted_at = gap;
+        assert!(feed.read_with_calibration(gap, live, proof, |_| panic!("expired source")).is_none());
+        assert!(!feed.retired);
+        let restored = gap + Duration::from_millis(1);
+        assert!(feed.read_with_calibration(restored, live, proof, |_| panic!("no new beat")).is_none());
+        let mut reversed = report("id-A", [-0.5, 0.125, 0.875, -0.75]);
+        reversed.controllers[0].live.pad_test.axes[2] = None;
+        feed.ingest(&reversed, restored, live, proof); // B gone; only fresh left data.
+        let left_only = feed.read_with_calibration(restored, live, proof, lookup).unwrap();
+        assert_eq!((left_only.observation, left_only.left, left_only.right),
+            (3, Some((-0.5, -0.125)), None));
+        assert_eq!(left_only.calibration, first.calibration);
+        // The old right point was not resurrected by the requalified model.
+        reversed.controllers[0].live.pad_test.axes[0] = None;
+        reversed.controllers[0].live.pad_test.axes[2] = Some(true);
+        let right_at = restored + Duration::from_millis(1);
+        feed.ingest(&reversed, right_at, live, proof);
+        let right_only = feed.read_with_calibration(right_at, live, proof, lookup).unwrap();
+        assert_eq!((right_only.observation, right_only.left, right_only.right),
+            (4, None, Some((0.875, 0.75))));
+        assert_eq!(right_only.calibration, first.calibration);
+        assert!(feed.read_with_calibration(right_at, |_| Some(8), proof, |_| panic!("replacement")).is_none());
+        assert!(feed.retired);
+    }
 }

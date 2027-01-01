@@ -169,6 +169,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m46r_same_name_groups_rename_and_member_removal_are_independent() {
+        let owner = model::account_to_steam_id(1);
+        let removed = model::account_to_steam_id(2);
+        let retained = model::account_to_steam_id(3);
+        let scope = Scope::current(owner, 70, 2, true).unwrap();
+        let both = HashMap::from([
+            (removed, Relationship::Friend),
+            (retained, Relationship::Friend),
+        ]);
+        let remaining = HashMap::from([(retained, Relationship::Friend)]);
+        let observed = |turn, first_label: &str| {
+            FriendGroupsReceipt::observed(
+                scope,
+                turn,
+                Some(vec![
+                    FriendGroup { id: 7, name: first_label.into(), members: vec![removed, retained] },
+                    FriendGroup { id: 9, name: "同名".into(), members: vec![removed] },
+                ]),
+            )
+        };
+        let mut read = ReadState::default();
+        let snapshot = |state: &ReadState| {
+            let snap = state.current(owner, 70, true).unwrap();
+            let groups = snap.groups().iter().map(|g|
+                (g.id(), g.name().to_owned(), g.members().to_vec())).collect::<Vec<_>>();
+            (snap.revision_key(), groups, snap.classified_members().to_vec())
+        };
+        read.receive(&FriendGroupsReceipt::bound(scope), owner, 70, true, &both);
+        read.receive(&observed(1, "同名"), owner, 70, true, &both);
+        let (initial, groups, union) = snapshot(&read);
+        assert_eq!(groups, [
+            (7, "同名".into(), vec![removed, retained]),
+            (9, "同名".into(), vec![removed]),
+        ]);
+        assert_eq!(union, [removed, retained]);
+        read.receive(&observed(3, "已改名"), owner, 70, true, &both);
+        let (renamed, groups, union) = snapshot(&read);
+        assert_ne!(renamed, initial);
+        assert_eq!(groups, [
+            (7, "已改名".into(), vec![removed, retained]),
+            (9, "同名".into(), vec![removed]),
+        ]);
+        assert_eq!(union, [removed, retained]);
+
+        read.prune(&remaining);
+        let (pruned, groups, union) = snapshot(&read);
+        assert_ne!(pruned, renamed);
+        assert_eq!(groups, [
+            (7, "已改名".into(), vec![retained]),
+            (9, "同名".into(), vec![]),
+        ]);
+        assert_eq!(union, [retained]);
+        // The friend is back in the relation roster, not in the groups.
+        // Neither an older turn nor a repeat of the last accepted turn
+        // may undo the rename or restore pruned membership.
+        read.prune(&both);
+        read.receive(&observed(2, "同名"), owner, 70, true, &both);
+        read.receive(&observed(3, "已改名"), owner, 70, true, &both);
+        assert_eq!(snapshot(&read), (pruned, groups, union));
+
+        // A genuinely fresh complete group observation is independent of
+        // the old snapshot and may establish the now-current membership.
+        read.receive(&observed(4, "已改名"), owner, 70, true, &both);
+        let (fresh, groups, union) = snapshot(&read);
+        assert_ne!(fresh, pruned);
+        assert_eq!(groups[1], (9, "同名".into(), vec![removed]));
+        assert_eq!(union, [removed, retained]);
+    }
+
+    #[test]
     fn w53_m28v_successful_block_retires_category_before_transport_roster() {
         use crate::{Event, Link, State};
 

@@ -6253,6 +6253,75 @@ mod tests {
     }
 
     #[test]
+    fn m46v_same_room_rejoin_ignores_queued_talk_silence_and_mute_from_old_call() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let call = ptt::PadCall {
+            target: ptt::PadTarget::Room { group: 10, room: 20 },
+            ..proof_context(1).call
+        };
+        let next = ptt::PadCall { generation: call.generation + 1, ..call };
+        let member = ReceiveMember { who: 42, revision: 1, ssrc: 7, gain: 1.0, muted: false };
+        let muted = ReceiveMember { muted: true, ..member };
+        let packet = w40_numeric_packet();
+        let sample = |e: &Engine, at: Instant| {
+            e.shared.with_talking_generation(|generation, rx, _| {
+                let EngineEvent::TalkingScoped { roster, active, me, .. } =
+                    rx.talking_event_at(false, generation, at) else { panic!("expected scoped sample") };
+                assert_eq!(roster, [(member.who, member.revision, member.ssrc)]);
+                assert!(!me);
+                (generation, !active.is_empty())
+            }).unwrap()
+        };
+        // Real local mixer and dated activity: no microphone, socket or system output.
+        let speak = |e: &Engine, at: Instant| {
+            let mut rx = e.shared.receive.lock().unwrap();
+            let revision = rx.version;
+            for seq in 1..9 { assert!(rx.receive(revision, member.ssrc, seq, &packet)); }
+            for _ in 0..6 { rx.mix.pull_at(&mut [0.0; FRAME], at); }
+        };
+        let (old, old_backend, _) = engine_bound(EngineConfig::default(), Some(call));
+        wait_for(|| w17_active(&old) == Some(0));
+        assert!(old.set_receive_members(call, vec![member]));
+        let at = Instant::now();
+        let quiet = sample(&old, at);
+        speak(&old, at);
+        let active = sample(&old, at);
+        assert!(!quiet.1 && active.1);
+        old.retire_call();
+        let (current, backend, _) = engine_bound(EngineConfig::default(), Some(next));
+        wait_for(|| w17_active(&current) == Some(0));
+        assert!(current.set_receive_members(next, vec![member]));
+        let at = Instant::now();
+        let fresh_quiet = sample(&current, at);
+        assert_eq!(quiet, fresh_quiet, "identical counters, roster and levels are not call identity");
+
+        let mut visible = false;
+        assert!(old.with_current_talking(call, active.0, |_| visible = active.1).is_none());
+        assert!(current.with_current_talking(call, active.0, |_| visible = active.1).is_none());
+        assert!(!visible, "a retired positive cannot light the new quiet room");
+        assert!(!current.set_receive_members(call, vec![muted]));
+        assert!(current.shared.receive.lock().unwrap().has_member_controls(member));
+
+        speak(&current, at);
+        let fresh_active = sample(&current, at);
+        assert!(fresh_active.1);
+        assert!(current.with_current_talking(next, fresh_active.0, |_| visible = fresh_active.1).is_some());
+        assert!(current.with_current_talking(call, quiet.0, |_| visible = quiet.1).is_none());
+        assert!(visible, "a delayed empty snapshot cannot extinguish new speech");
+        assert!(current.set_receive_members(next, vec![muted]));
+        assert!(!current.set_receive_members(call, vec![member]));
+        assert!(current.shared.receive.lock().unwrap().has_member_controls(muted));
+        let fresh_muted = sample(&current, at);
+        assert!(!fresh_muted.1 && current.with_current_talking(next, fresh_active.0, |_| ()).is_none());
+        assert!(current.with_current_talking(next, fresh_muted.0, |_| visible = fresh_muted.1).is_some());
+        assert!(!visible);
+        assert!(current.set_receive_members(next, vec![member]));
+        assert_eq!(old_backend.opens.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 0);
+    }
+
+
+    #[test]
     fn voice_v7_roster_both_ways() {
         let mut r=Roster::default();r.set([(10,111),(20,222)]);
         assert_eq!(r.ssrcs(),vec![10,20]);assert_eq!(r.account(20),Some(222));assert_eq!(r.ssrc_of(111),Some(10));

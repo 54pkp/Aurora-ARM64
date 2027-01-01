@@ -1562,6 +1562,111 @@ mod tests {
         assert!(!is_current_frame(&ctx, 42, &next.uri, next.handle.id()));
     }
 
+
+    #[test]
+    fn m46n_hero_corrupt_replacement_falls_back_before_retiring_cancelled_decode() {
+        use std::cell::RefCell;
+
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let root = tempfile::tempdir().unwrap();
+        let grid = root.path().join("userdata/7/config/grid");
+        fs::create_dir_all(&grid).unwrap();
+        let primary = grid.join("42_hero.png");
+        let alternate = grid.join("42_hero.gif");
+        let make_png = |bytes: [u8; 4]| {
+            let img = image::RgbaImage::from_pixel(8, 4, image::Rgba(bytes));
+            let mut encoded = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut encoded, image::ImageFormat::Png).unwrap();
+            encoded.into_inner()
+        };
+        fs::write(&primary, make_png([255, 0, 0, 255])).unwrap();
+        let mut blue = GIF_ZERO.to_vec();
+        blue[13..16].copy_from_slice(&[0, 0, 255]);
+        fs::write(&alternate, blue).unwrap();
+        fs::write(grid.join("43_hero.png"), make_png([0, 255, 0, 255])).unwrap();
+
+        let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let jobs = RefCell::new(VecDeque::<Box<dyn FnOnce() + Send>>::new());
+        let key = |app| (root.path().to_owned(), 7, app);
+        let poll = |textures: &mut crate::test_textures::FrameTextures, app, retire_after_read| {
+            let mut shown = Err(());
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ctx.clone();
+                let primary = primary.clone();
+                let alternate = alternate.clone();
+                shown = frame_with_refresh_sample(
+                    ui.ctx(), key(app), Paint::Still, [Some(42), Some(43)], &POOL,
+                    |job| jobs.borrow_mut().push_back(job),
+                    move |k, play, live, poster, prior| {
+                        let found = read_version(&k.0, k.1, k.2, play, live, poster, prior);
+                        if retire_after_read {
+                            assert_eq!(k.2, 42);
+                            assert!(matches!(&found, Some(Load::New(_))), "worker read valid replacement bytes before cancellation");
+                            fs::remove_file(primary).unwrap();
+                            fs::remove_file(alternate).unwrap();
+                            invalidate_app(&ctx, k.2);
+                            assert!(!live(), "retiring this app invalidates the in-flight worker");
+                        }
+                        found
+                    },
+                );
+            });
+            textures.finish(&mut out);
+            shown
+        };
+        let finish = || {
+            let job = jobs.borrow_mut().pop_front().expect("expected a real queued job");
+            job();
+        };
+        let expire = || {
+            let cache = ctx.data(|d| d.get_temp::<CacheCell>(cache_id())).unwrap();
+            let mut cache = cache.lock().unwrap();
+            let slot = cache.entries.iter_mut().find(|e| e.key == key(42)).unwrap();
+            slot.stamp = Some(Instant::now() - VISIBLE_RECHECK - Duration::from_secs(1));
+        };
+        let pixel = |tex: &crate::test_textures::FrameTextures, f: &Frame| {
+            tex.image(f.handle.id()).unwrap().pixels[0]
+        };
+
+        assert!(poll(&mut textures, 42, false).is_err());
+        finish();
+        let first = poll(&mut textures, 42, false).unwrap().unwrap();
+        assert_eq!(pixel(&textures, &first), egui::Color32::RED);
+        assert!(poll(&mut textures, 43, false).is_err());
+        finish();
+        let peer = poll(&mut textures, 43, false).unwrap().unwrap();
+        assert_eq!(pixel(&textures, &peer), egui::Color32::GREEN);
+
+        // A malformed replacement has no frame, but another same-AppID
+        // source does. Never borrow the other game's already admitted art.
+        fs::write(&primary, b"not a complete hero image").unwrap();
+        expire();
+        assert_eq!(poll(&mut textures, 42, false).unwrap().unwrap().handle.id(), first.handle.id());
+        finish();
+        let fallback = poll(&mut textures, 42, false).unwrap().unwrap();
+        assert!(fallback.uri.ends_with("/42_hero.gif"));
+        assert_ne!(fallback.handle.id(), first.handle.id());
+        assert_ne!(fallback.handle.id(), peer.handle.id());
+        assert_eq!(pixel(&textures, &fallback), egui::Color32::BLUE);
+        assert!(!is_current_frame(&ctx, 42, &first.uri, first.handle.id()));
+
+        // Revoke while another real decode has its bytes, but before its
+        // final publication. A held GPU handle is not a valid custom frame.
+        fs::write(&primary, make_png([255, 255, 0, 255])).unwrap();
+        expire();
+        assert_eq!(poll(&mut textures, 42, true).unwrap().unwrap().handle.id(), fallback.handle.id());
+        finish();
+        assert!(!is_current_frame(&ctx, 42, &fallback.uri, fallback.handle.id()));
+        assert!(is_current_frame(&ctx, 43, &peer.uri, peer.handle.id()));
+        assert!(poll(&mut textures, 42, false).is_err(), "fresh generation is not a cached miss");
+        finish();
+        assert!(poll(&mut textures, 42, false).unwrap().is_none(), "confirmed miss lets the host try stock");
+        assert!(poll(&mut textures, 42, false).unwrap().is_none(), "old custom art cannot return on the next pass");
+        assert_eq!(poll(&mut textures, 43, false).unwrap().unwrap().handle.id(), peer.handle.id());
+        assert!(jobs.borrow().is_empty());
+    }
+
     #[test]
     fn w52_hero_valid_first_frame_survives_a_bad_tail_without_reupload() {
         use std::cell::RefCell;

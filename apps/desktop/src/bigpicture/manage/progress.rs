@@ -3257,3 +3257,138 @@ mod m44z_archive_progress_tests {
         assert!(s.restoring.is_none() && !s.backing_up.contains_key(&42));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn w53_m46q_download_readout_keeps_success_zero_and_unknown_separate_across_games() {
+    use crate::builtin::downloads::{NativeTransfer, NativeTransferResult};
+    use std::path::Path;
+
+    let (owner, epoch, a, b, job) = (71u64, 4u64, 41u32, 42u32, 9u64);
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let target = Path::new("/fixture/shared/display-name");
+    let status = |id, phase, downloaded, download_total| DownloadStatus {
+        app_id: id, phase, downloaded, download_total,
+        install_dir: Some(target.to_owned()),
+        ..Default::default()
+    };
+    let complete = NativeTransferResult {
+        owner, login_epoch: epoch, app: a, job, outcome: NativeTransferOutcome::Completed,
+    };
+    let mut tick = |id, d: &DownloadStatus, admitted: bool, last_result: Option<NativeTransferResult>| {
+        let worker = Some((id, job));
+        let metrics = client::download::transfer_readback(d, true, None);
+        let frame = NativeQueueFrame {
+            worker,
+            current: admitted.then_some(NativeTransfer {
+                owner, login_epoch: epoch, app: id, job, metrics,
+                cancellable: false, pausable: false, resumable: false,
+            }),
+            upcoming: Vec::new(), queue_published: true, catalog_ready: true, last_result,
+        };
+        let download = current_download(Some(d).filter(|status| status.app_id == id), false, false, true);
+        let transfer = scoped_worker_transfer(owner, epoch, id, worker, Some(&frame), true, None);
+        let summary = Summary::read(None, download, None, None, transfer);
+        let mut result = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let lifecycle = observe_lifecycle(ui.ctx(), owner, epoch, id, download, false, true);
+            let readout = match transfer {
+                Some(TransferPresentation::Observed(metrics)) => download
+                    .and_then(|d| managed_download_sample(d, metrics))
+                    .map(|sample| observe_job_receipt(
+                        ui.ctx(),
+                        egui::Id::unique(("bp-manage-download-receipt", owner, epoch, id)),
+                        job, download.and_then(|d| d.install_dir.as_deref()), sample,
+                    )),
+                _ => None,
+            };
+            let bytes = if lifecycle.shows_progress_bar() {
+                readout.map_or_else(|| summary.and_then(Summary::bytes), |r| r.bytes)
+            } else {
+                None
+            };
+            let received = readout.map_or_else(|| summary.and_then(Summary::received_bytes), |r| r.received);
+            result = Some((summary, bytes, bytes.map(readout_fraction), received));
+        });
+        textures.finish(&mut out);
+        result.unwrap()
+    };
+
+    let a_active = status(a, DownloadPhase::Downloading, 24, 32);
+    assert_eq!(tick(a, &a_active, true, None).1, Some((24, 32)));
+    let a_done = status(a, DownloadPhase::Done, 32, 32);
+    let (summary, bytes, fraction, received) = tick(a, &a_done, false, Some(complete));
+    assert_eq!(summary, Some(Summary::PendingTransfer("Finishing…")));
+    assert_eq!((bytes, fraction, received), (None, None, None));
+
+    // B has the same synthetic path and numerical job to isolate AppId; an
+    // old terminal receipt neither grants B a result nor hides its fresh zeros.
+    let (summary, bytes, _, received) = tick(b, &a_done, false, Some(complete));
+    assert_eq!(summary, Some(Summary::PendingTransfer("Preparing…")));
+    assert_eq!((bytes, received), (None, None));
+    let b_unknown = status(b, DownloadPhase::Downloading, 0, 0);
+    let (summary, bytes, fraction, received) = tick(b, &b_unknown, true, Some(complete));
+    assert!(matches!(summary, Some(Summary::TransferReceived(_, 0))));
+    assert_eq!((bytes, fraction, received), (None, None, Some(0)));
+    let b_zero = status(b, DownloadPhase::Downloading, 0, 64);
+    let (_, bytes, fraction, _) = tick(b, &b_zero, true, Some(complete));
+    assert_eq!((bytes, fraction), (Some((0, 64)), Some(0.0)));
+    let b_active = status(b, DownloadPhase::Downloading, 16, 64);
+    assert_eq!(tick(b, &b_active, true, Some(complete)).2, Some(0.25));
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m46q_move_keeps_missing_total_distinct_from_a_fresh_zero() {
+    use local::manage::MovePhase::{Completed, Copying};
+    use std::path::Path;
+
+    let dst = Some(Path::new("/fixture/destination"));
+    let mut a = ReceiptWatermark::default();
+    let mut b = ReceiptWatermark::default();
+    let active = |pair| move_sample(Copying, MoveReceiptStage::Active, pair).unwrap();
+    assert_eq!(a.observe(9, dst, active((15, 20))).bytes, Some((15, 20)));
+    let awaiting = move_sample(Completed, move_receipt_stage(Completed, true), (20, 20)).unwrap();
+    assert_eq!(a.observe(9, dst, awaiting).bytes, None);
+    assert!(move_sample(Completed, move_receipt_stage(Completed, false), (20, 20)).is_none());
+
+    let unknown = b.observe(9, dst, active((0, 0)));
+    assert_eq!((unknown.bytes, unknown.received, unknown.stale_stage), (None, None, false));
+    let known_zero = b.observe(9, dst, active((0, 64)));
+    assert_eq!(known_zero.bytes, Some((0, 64)));
+    assert_eq!(known_zero.bytes.map(readout_fraction), Some(0.0));
+    assert!(a.observe(9, dst, active((16, 20))).stale_stage);
+    assert_eq!(b.observe(9, dst, active((8, 64))).bytes, Some((8, 64)));
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m46q_back_from_downloads_never_restores_the_previous_game_opener() {
+    use crate::bigpicture::{BigPicture, Page, Tab, tab_id};
+
+    let (owner, epoch, a, b) = (71, 4, 41, 42);
+    let mut bp = BigPicture { active: true, ..Default::default() };
+    bp.tab = Tab::Library;
+    for (i, id) in [a, b].into_iter().enumerate() {
+        let t = (i + 1) as f64 * 10.0;
+        let opener = downloads_recovery_id(owner, epoch, id);
+        bp.open(Page::Game(id), t);
+        bp.open(Page::GameManage(id), t + 1.0);
+        bp.focus.current = Some(opener);
+
+        assert!(open_downloads_recovery(&mut bp, t + 2.0));
+        assert_eq!(bp.page(), Page::Tab(Tab::Downloads));
+        assert_eq!(bp.focus.current, Some(tab_id(Tab::Downloads)));
+        bp.back(t + 3.0);
+        assert_eq!(bp.page(), Page::GameManage(id));
+        assert_eq!(bp.focus.current, Some(opener));
+        if id == b {
+            assert_ne!(bp.focus.current, Some(downloads_recovery_id(owner, epoch, a)));
+        }
+        bp.back(t + 4.0);
+        assert_eq!(bp.page(), Page::Game(id));
+        bp.back(t + 5.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Library));
+    }
+}

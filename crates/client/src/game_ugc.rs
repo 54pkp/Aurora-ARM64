@@ -124,6 +124,44 @@ pub fn item(d: &PublishedFileDetails) -> UgcItem {
     }
 }
 
+// A list receipt belongs to one consumer app. ID-only and unsuccessful
+// individual rows can omit the app; an explicit different app is contradictory.
+// Keep wire ordering and paging, but cannot choose a winner among different rows
+// with the same published ID: this reply has no receipt for which row is newer.
+fn query_list_reply(consumer: AppId, total: u32, details: &[PublishedFileDetails], cursor: String) -> Reply {
+    use std::collections::{HashMap, hash_map::Entry};
+
+    let unverified = || Reply::UgcResults {
+        eresult: eresult::FAIL,
+        total: 0,
+        items: Vec::new(),
+        cursor: String::new(),
+    };
+    let mut by_id = HashMap::with_capacity(details.len());
+    let mut ordered = Vec::with_capacity(details.len());
+    for row in details {
+        let id = row.publishedfileid();
+        if id == 0 || row.consumer_appid.is_some_and(|app| app != consumer) {
+            return unverified();
+        }
+        match by_id.entry(id) {
+            Entry::Vacant(slot) => {
+                slot.insert(row);
+                ordered.push(row);
+            }
+            Entry::Occupied(slot) if *slot.get() != row => return unverified(),
+            Entry::Occupied(_) => {}
+        }
+    }
+
+    Reply::UgcResults {
+        eresult: eresult::OK,
+        total,
+        items: ordered.into_iter().map(item).collect(),
+        cursor,
+    }
+}
+
 pub async fn query(conn: &Connection, app_id: AppId, q: &UgcQuery) -> Reply {
     let language = crate::hub::language_id(if q.language.is_empty() { "english" } else { &q.language });
     let consumer = if q.consumer_app == 0 { app_id } else { q.consumer_app };
@@ -182,7 +220,7 @@ pub async fn query(conn: &Connection, app_id: AppId, q: &UgcQuery) -> Reply {
                 ..Default::default()
             };
             match conn.call::<_, CPublishedFileGetUserFilesResponse>("PublishedFile.GetUserFiles#1", &req).await {
-                Ok(r) => ok(r.total(), &r.publishedfiledetails, String::new()),
+                Ok(r) => query_list_reply(consumer, r.total(), &r.publishedfiledetails, String::new()),
                 Err(e) => fail(e),
             }
         }
@@ -222,7 +260,7 @@ pub async fn query(conn: &Connection, app_id: AppId, q: &UgcQuery) -> Reply {
                 ..Default::default()
             };
             match conn.call::<_, CPublishedFileQueryFilesResponse>("PublishedFile.QueryFiles#1", &req).await {
-                Ok(r) => ok(r.total(), &r.publishedfiledetails, r.next_cursor().to_string()),
+                Ok(r) => query_list_reply(consumer, r.total(), &r.publishedfiledetails, r.next_cursor().to_string()),
                 Err(e) => fail(e),
             }
         }
@@ -788,6 +826,67 @@ pub async fn delete_item(conn: &Connection, app_id: AppId, id: u64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn list_row(id: u64, app: Option<AppId>, title: &str) -> PublishedFileDetails {
+        PublishedFileDetails {
+            publishedfileid: Some(id),
+            consumer_appid: app,
+            title: Some(title.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn list_receipt_rejects_cross_app_and_preserves_a_verified_retry() {
+        let current = list_row(7, Some(42), "current");
+        let foreign = list_row(7, Some(23), "old");
+        for rows in [[current.clone(), foreign.clone()], [foreign, current.clone()]] {
+            assert!(matches!(
+                query_list_reply(42, 101, &rows, "stale cursor".into()),
+                Reply::UgcResults { eresult: eresult::FAIL, total: 0, items, cursor }
+                    if items.is_empty() && cursor.is_empty()
+            ));
+        }
+        assert!(matches!(
+            query_list_reply(42, 101, &[current], "next cursor".into()),
+            Reply::UgcResults { eresult: eresult::OK, total: 101, items, cursor }
+                if items.len() == 1 && items[0].title == "current" && cursor == "next cursor"
+        ));
+    }
+
+    #[test]
+    fn list_receipt_deduplicates_identical_entries_in_first_seen_order() {
+        let first = list_row(8, None, "id only");
+        let second = list_row(3, Some(42), "other");
+        assert!(matches!(
+            query_list_reply(42, 140, &[first.clone(), first, second], "next".into()),
+            Reply::UgcResults { eresult: eresult::OK, total: 140, items, cursor }
+                if items.iter().map(|item| item.id).eq([8, 3]) && cursor == "next"
+        ));
+    }
+
+    #[test]
+    fn list_receipt_rejects_conflicting_duplicate_and_missing_identity() {
+        let one = list_row(5, Some(42), "one");
+        let two = list_row(5, Some(42), "two");
+        let zero = list_row(0, None, "unusable");
+        for rows in [vec![one.clone(), two.clone()], vec![two, one], vec![zero], vec![PublishedFileDetails::default()]] {
+            assert!(matches!(
+                query_list_reply(42, 20, &rows, "unsafe next".into()),
+                Reply::UgcResults { eresult: eresult::FAIL, total: 0, items, cursor }
+                    if items.is_empty() && cursor.is_empty()
+            ));
+        }
+    }
+
+    #[test]
+    fn verified_empty_list_keeps_server_total_and_cursor() {
+        assert!(matches!(
+            query_list_reply(42, 140, &[], "empty next".into()),
+            Reply::UgcResults { eresult: eresult::OK, total: 140, items, cursor }
+                if items.is_empty() && cursor == "empty next"
+        ));
+    }
 
     #[test]
     fn maps_steamworks_enums() {

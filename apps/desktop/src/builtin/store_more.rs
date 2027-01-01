@@ -867,7 +867,7 @@ impl Store {
                         }
                         for it in &safe {
                             let key = ("browse-item", ctx.state.steam_id, it.app_id, it.package_id);
-                            if ui.push_id(key, |ui| self.result_row(ui, t, ctx, it, None)).inner {
+                            if ui.push_id(key, |ui| self.result_row(ui, t, ctx, it, None, ResultRowQuote::Browse)).inner {
                                 self.open(View::App(it.app_id));
                             }
                             ui.add_space(6.0);
@@ -1018,7 +1018,7 @@ impl Store {
     /// One game in a list (Browse or Wishlist): rank column when reorderable,
     /// header art, title, clickable tags, platforms/release date, review bar,
     /// price/discount expiry, Add to Cart, and Wishlist heart. Returns true when clicked.
-    fn result_row(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, it: &QueryItem, rank: Option<(usize, usize)>) -> bool {
+    fn result_row(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, it: &QueryItem, rank: Option<(usize, usize)>, quote: ResultRowQuote<'_, '_>) -> bool {
         let h = 144.0;
         let reorder = rank.is_some() && self.wish.reorderable;
         let sense = if reorder { Sense::click_and_drag() } else { Sense::click() };
@@ -1113,7 +1113,16 @@ impl Store {
         if self.wishlist_editable(ctx) && w::heart_button(&mut r, t, wished, heart).clicked() {
             self.toggle_wishlist(ctx, it.app_id, wished);
         }
-        if let Some(ends) = discount_ends_text(it.discount_ends) {
+        let (price, ends) = match quote {
+            ResultRowQuote::Browse => (result_row_price(it), discount_ends_text(it.discount_ends)),
+            ResultRowQuote::Wishlist { offer, now } => (
+                offer.map(|offer| offer.price.clone()),
+                offer.filter(|offer| offer.price.2 > 0)
+                    .and_then(|_| now)
+                    .and_then(|now| discount_ends_at(it.discount_ends, now.as_secs())),
+            ),
+        };
+        if let Some(ends) = ends {
             let ends_rect = Rect::from_min_max(pos2(side.left(), side.bottom() - 48.0), pos2(side.right(), side.bottom() - 32.0));
             let mut e = ui.new_child(egui::UiBuilder::new().max_rect(ends_rect).layout(Layout::right_to_left(Align::Center)));
             e.set_clip_rect(ends_rect.intersect(ui.clip_rect()));
@@ -1131,14 +1140,14 @@ impl Store {
                     w::button(&mut b, t, Some(icons::CART), label, w::Kind::Primary, w::Size::Sm).clicked()
                 };
                 if clicked {
-                    let price = result_row_price(it).map(|(p, orig, disc)| (p, orig.map(str::to_owned), disc));
+                    let price = price.as_ref().map(|(p, orig, disc)| (p.clone(), orig.map(str::to_owned), *disc));
                     self.add_to_cart(ctx, it.app_id, pkg, &it.name, price, owned);
                 }
             }
         }
         if it.coming_soon {
             b.label(w::text_semibold(t!("Coming soon"), 14.0, t.text_dim));
-        } else if let Some((label, original, discount)) = result_row_price(it) {
+        } else if let Some((label, original, discount)) = price {
             b.horizontal(|ui| {
                 w::price_tag(ui, t, &label, original, discount);
             });
@@ -1280,7 +1289,17 @@ impl Store {
                 return;
             }
         }
-        let on_sale = items.iter().filter(|i| i.price.discount > 0).count();
+        let quote_now = offer_clock();
+        let offers = wishlist_offers(&items, quote_now);
+        let on_sale = wishlist_sale_count(&offers);
+        if let Some(now) = quote_now
+            && let Some(next) = items.iter()
+                .filter(|it| it.discount_ends != 0 && offers.contains_key(&it.app_id))
+                .filter_map(|it| Duration::from_secs(it.discount_ends).checked_sub(now))
+                .min()
+        {
+            ui.ctx().request_repaint_after(next);
+        }
 
         let side_w = 240.0;
         ui.horizontal_wrapped(|ui| {
@@ -1310,32 +1329,7 @@ impl Store {
         });
         ui.add_space(10.0);
 
-        let q = self.wish.query.trim().to_lowercase();
-        let mut shown: Vec<_> = items
-            .into_iter()
-            .filter(|i| model::contains_ignore_case(&i.name, &q))
-            .filter(|i| match self.wish.platform {
-                1 => i.platforms.0,
-                2 => i.platforms.1,
-                3 => i.platforms.2,
-                _ => true,
-            })
-            .filter(|i| !self.wish.on_sale || i.price.discount > 0)
-            .filter(|i| match self.wish.max_price {
-                Some(0) => i.is_free || i.price.final_ == Some(0),
-                Some(max) => i.is_free || i.price.final_.is_some_and(|p| p <= max),
-                None => true,
-            })
-            .collect();
-        match self.wish.sort {
-            WishSort::Rank => shown.sort_by_key(|i| rank_of.get(&i.app_id).copied().unwrap_or(usize::MAX)),
-            WishSort::Discount => shown.sort_by(|a, b| (std::cmp::Reverse(a.price.discount)).cmp(&(std::cmp::Reverse(b.price.discount))).then_with(|| model::cmp_ignore_case(&a.name, &b.name))),
-            WishSort::PriceLow => shown.sort_by(|a, b| (a.price.final_.unwrap_or(u64::MAX)).cmp(&(b.price.final_.unwrap_or(u64::MAX))).then_with(|| model::cmp_ignore_case(&a.name, &b.name))),
-            WishSort::PriceHigh => shown.sort_by(|a, b| (std::cmp::Reverse(a.price.final_.unwrap_or(0))).cmp(&(std::cmp::Reverse(b.price.final_.unwrap_or(0)))).then_with(|| model::cmp_ignore_case(&a.name, &b.name))),
-            WishSort::Name => shown.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name)),
-            WishSort::Released => shown.sort_by(|a, b| (std::cmp::Reverse(a.released)).cmp(&(std::cmp::Reverse(b.released))).then_with(|| model::cmp_ignore_case(&a.name, &b.name))),
-            WishSort::Reviews => shown.sort_by_key(|i| (std::cmp::Reverse(i.review_percent), std::cmp::Reverse(i.review_count))),
-        }
+        let shown = wishlist_shown(&items, &offers, &rank_of, &self.wish);
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 24.0;
@@ -1392,7 +1386,11 @@ impl Store {
                             for &it in row {
                                 let item = super::query_card(it.clone());
                                 let owned = self.owned.contains(&it.app_id);
-                                if self.store_card(ui, t, &item, cw, owned).clicked() {
+                                let price = offers.get(&it.app_id).map(|offer| {
+                                    let (label, original, discount) = &offer.price;
+                                    (label.clone(), original.map(str::to_owned), *discount)
+                                });
+                                if self.store_card_price(ui, t, &item, cw, owned, price).clicked() {
                                     self.open(View::App(it.app_id));
                                 }
                             }
@@ -1403,7 +1401,8 @@ impl Store {
                     for it in &shown {
                         let rank = if self.wish.reorderable { rank_of.get(&it.app_id).map(|&pos| (pos, total_ranked)) } else { None };
                         let key = ("wish-item", ctx.state.steam_id, it.app_id, it.package_id);
-                        if ui.push_id(key, |ui| self.result_row(ui, t, ctx, it, rank)).inner {
+                        let quote = ResultRowQuote::Wishlist { offer: offers.get(&it.app_id), now: quote_now };
+                        if ui.push_id(key, |ui| self.result_row(ui, t, ctx, it, rank, quote)).inner {
                             self.open(View::App(it.app_id));
                         }
                         ui.add_space(6.0);
@@ -2518,6 +2517,83 @@ fn wishlist_catalog<'a>(rank: &std::collections::HashMap<AppId, usize>, rows: &'
     rows.iter().filter(|it| rank.contains_key(&it.app_id) && seen.insert(it.app_id)).collect()
 }
 
+
+// One validated price snapshot feeds summary, filters, sort, list, and grid.
+// Unknown offers do not affect membership, even when a sale filter hides them.
+struct WishlistOffer<'a> {
+    price: (String, Option<&'a str>, u8),
+    amount: Option<u64>,
+}
+
+enum ResultRowQuote<'quote, 'item> {
+    Browse,
+    Wishlist { offer: Option<&'quote WishlistOffer<'item>>, now: Option<Duration> },
+}
+
+fn wishlist_offers<'a>(
+    items: &[&'a QueryItem], now: Option<Duration>,
+) -> HashMap<AppId, WishlistOffer<'a>> {
+    items.iter().filter_map(|&it| {
+        let (label, quote_discount) = native_query_offer_at(it, now)?;
+        // A displayable amount without a numeric net price cannot independently
+        // substantiate a discount. An explicitly free title is still zero.
+        let discount = if it.price.final_.is_some() { quote_discount } else { 0 };
+        let amount = it.price.final_.or_else(|| {
+            (it.is_free || it.formatted_price.as_deref()
+                .is_some_and(|text| crate::builtin::free_price_key(text.trim()).is_some()))
+                .then_some(0)
+        });
+        let original = (discount > 0).then_some(it.formatted_original.as_deref()).flatten();
+        Some((it.app_id, WishlistOffer { price: (label, original, discount), amount }))
+    }).collect()
+}
+
+fn wishlist_sale_count(offers: &HashMap<AppId, WishlistOffer<'_>>) -> usize {
+    offers.values().filter(|offer| offer.price.2 > 0).count()
+}
+
+fn wishlist_shown<'a>(
+    items: &[&'a QueryItem],
+    offers: &HashMap<AppId, WishlistOffer<'_>>,
+    rank_of: &HashMap<AppId, usize>,
+    wish: &WishView,
+) -> Vec<&'a QueryItem> {
+    use std::cmp::Reverse;
+    let q = wish.query.trim().to_lowercase();
+    let offer = |it: &QueryItem| offers.get(&it.app_id);
+    let amount = |it: &QueryItem| offer(it).and_then(|offer| offer.amount);
+    let discount = |it: &QueryItem| offer(it).map_or(0, |offer| offer.price.2);
+    let rank = |it: &QueryItem| rank_of.get(&it.app_id).copied().unwrap_or(usize::MAX);
+    let mut shown: Vec<_> = items.iter().copied()
+        .filter(|i| model::contains_ignore_case(&i.name, &q))
+        .filter(|i| match wish.platform {
+            1 => i.platforms.0,
+            2 => i.platforms.1,
+            3 => i.platforms.2,
+            _ => true,
+        })
+        .filter(|i| !wish.on_sale || discount(i) > 0)
+        .filter(|i| wish.max_price.is_none_or(|max| amount(i).is_some_and(|p| p <= max)))
+        .collect();
+    shown.sort_by(|a, b| {
+        let by_name = || model::cmp_ignore_case(&a.name, &b.name);
+        let primary = match wish.sort {
+            WishSort::Rank => rank(a).cmp(&rank(b)),
+            WishSort::Discount => Reverse(discount(a)).cmp(&Reverse(discount(b))).then_with(by_name),
+            WishSort::PriceLow => (amount(a).is_none(), amount(a))
+                .cmp(&(amount(b).is_none(), amount(b))).then_with(by_name),
+            WishSort::PriceHigh => (amount(a).is_none(), Reverse(amount(a)))
+                .cmp(&(amount(b).is_none(), Reverse(amount(b)))).then_with(by_name),
+            WishSort::Name => by_name(),
+            WishSort::Released => Reverse(a.released).cmp(&Reverse(b.released)).then_with(by_name),
+            WishSort::Reviews => (Reverse(a.review_percent), Reverse(a.review_count))
+                .cmp(&(Reverse(b.review_percent), Reverse(b.review_count))),
+        };
+        primary.then_with(|| rank(a).cmp(&rank(b))).then_with(|| a.app_id.cmp(&b.app_id))
+    });
+    shown
+}
+
 fn wishlist_filter_count(v: &WishView) -> usize {
     usize::from(v.platform != 0) + usize::from(v.max_price.is_some()) + usize::from(v.on_sale) + usize::from(!v.query.trim().is_empty())
 }
@@ -2634,6 +2710,71 @@ mod tests {
             demo: None,
             discount_ends: 0,
         }
+    }
+
+
+    #[test]
+    fn m46v_wishlist_ties_follow_rank_not_catalog_arrival() {
+        let mut first = sample_query_item();
+        first.app_id = 91;
+        first.name = "Same Name".into();
+        first.price.final_ = Some(800);
+        first.price.discount = 20;
+        first.formatted_price = Some("$8.00".into());
+        let mut second = first.clone();
+        second.app_id = 17;
+        second.name = "same name".into();
+        let rank = [(91, 0), (17, 1)].into_iter().collect();
+        for items in [[&first, &second], [&second, &first]] {
+            let offers = super::wishlist_offers(&items, Some(std::time::Duration::from_secs(1)));
+            for sort in [WishSort::Name, WishSort::Discount] {
+                let wish = WishView { sort, on_sale: true, ..Default::default() };
+                let shown = super::wishlist_shown(&items, &offers, &rank, &wish);
+                assert_eq!(shown.iter().map(|it| it.app_id).collect::<Vec<_>>(), [91, 17]);
+            }
+        }
+    }
+
+    #[test]
+    fn m46v_wishlist_uses_same_fresh_offer_for_sale_and_numeric_price() {
+        let mut paid = sample_query_item();
+        paid.app_id = 7;
+        paid.price.final_ = Some(800);
+        paid.price.discount = 20;
+        paid.formatted_price = Some("$8.00".into());
+        paid.formatted_original = Some("$10.00".into());
+        let mut expired = paid.clone();
+        expired.app_id = 8;
+        expired.discount_ends = 42;
+        let mut absent = paid.clone();
+        absent.app_id = 9;
+        absent.formatted_price = None;
+        let mut label_only = paid.clone();
+        label_only.app_id = 10;
+        label_only.price.final_ = None;
+        let mut free = sample_query_item();
+        free.app_id = 11;
+        free.is_free = true;
+        let rank = [(8, 0), (9, 1), (10, 2), (11, 3), (7, 4)].into_iter().collect();
+        let items = [&expired, &absent, &label_only, &free, &paid];
+        let now = Some(std::time::Duration::from_secs(42));
+        assert_eq!(super::wishlist_sale_count(&super::wishlist_offers(
+            &items, Some(std::time::Duration::from_secs(41))
+        )), 2);
+        let offers = super::wishlist_offers(&items, now);
+        assert_eq!(super::wishlist_sale_count(&offers), 1);
+        assert!(!offers.contains_key(&8) && !offers.contains_key(&9));
+        assert_eq!(offers[&10].price.2, 0);
+        assert_eq!(offers[&7].price, ("$8.00".into(), Some("$10.00"), 20));
+        let ids = |wish| {
+            super::wishlist_shown(&items, &offers, &rank, &wish)
+                .iter().map(|it| it.app_id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(WishView { on_sale: true, ..Default::default() }), [7]);
+        assert_eq!(ids(WishView { max_price: Some(0), ..Default::default() }), [11]);
+        assert_eq!(ids(WishView { sort: WishSort::PriceHigh, ..Default::default() }), [7, 11, 8, 9, 10]);
+        assert_eq!(ids(WishView { sort: WishSort::PriceLow, ..Default::default() }), [11, 7, 8, 9, 10]);
+        assert_eq!(ids(WishView::default()), [8, 9, 10, 11, 7]);
     }
 
     #[test]

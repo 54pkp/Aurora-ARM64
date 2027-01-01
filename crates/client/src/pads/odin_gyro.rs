@@ -770,6 +770,19 @@ pub(super) mod evidence {
 
         pub(super) fn discard_same_report(&mut self) { self.same_report = None; }
 
+        /// Explicit control revision on the same reader is a packet boundary,
+        /// not a replacement transport. Discard any pending mouse or analog
+        /// packet and gate without resetting the monotonic clocks/sequence.
+        /// A caller may drain the pre-boundary queue in passive mode and call
+        /// this again; the next real game read must be newer.
+        pub(super) fn discard_game_boundary(&mut self, reports: &mut Reports) {
+            self.sample = None;
+            self.same_report = None;
+            reports.single = false;
+            reports.gravity = None;
+            reports.discard_game_motion();
+        }
+
         // Inspect exactly the same, still-live IMU observation as take(),
         // without consuming a game sample or granting an output capability.
         pub(super) fn current_sample(&self, generation: u64, now: Instant) -> Option<OdinGyroSample> {
@@ -2238,6 +2251,43 @@ mod tests {
                 assert_eq!((sample.host_event_ns, sample.received_at), (14, fresh));
             }
         }
+    }
+
+    #[test]
+    fn m46l_control_boundary_discards_mouse_and_analog_packets_but_retains_reader_order() {
+        let start=Instant::now();
+        let at=|ms| start+Duration::from_millis(ms);
+        let mut reports=Reports::default();
+        let mut events=super::evidence::HostEvents::default();
+        let config=held_mouse();
+        reports.drain(&mut Feed::one(frame(40,[1;3])),at(0)).unwrap();
+        for (seq,ms,raw) in [(41,1,[2;3]),(42,2,[3;3])] {
+            reports.drain_game(&mut Feed::one(mouse_frame(seq,raw,true)),at(ms),config).unwrap();
+            assert!(events.observe_game(&mut reports,7,at(ms),ms*1_000_000,at(ms),None));
+        }
+        assert!(events.current_sample(7,at(2)).is_some());
+        // Neither the last valid packet nor the held gate may escape a
+        // same-reader control revision, even with the same numeric bias.
+        events.discard_game_boundary(&mut reports);
+        assert!(events.take(7,at(2)).is_none());
+        assert!(events.take_same_report(7,at(2)).is_none());
+        assert!(reports.game_trigger.is_none() && !reports.single_source());
+        // Flush a pre-boundary packet in passive mode; its sequence still
+        // participates in real transport validation, never output.
+        reports.drain(&mut Feed::one(mouse_frame(43,[4;3],true)),at(3)).unwrap();
+        events.discard_game_boundary(&mut reports);
+        assert!(events.take(7,at(3)).is_none());
+        assert!(events.take_same_report(7,at(3)).is_none());
+        // Only a truly newer report can restart downstream motion.
+        reports.drain_game(&mut Feed::one(mouse_frame(44,[5;3],true)),at(4),config).unwrap();
+        assert!(events.observe_game(&mut reports,7,at(4),4_000_000,at(4),None));
+        assert!(reports.game_trigger.unwrap().button_hold);
+        assert!(events.take(7,at(4)).is_some());
+        let fresh=events.take_same_report(7,at(4)).expect("fresh exact analog source packet");
+        assert_eq!(fresh.fields.transport_sequence,44);
+        assert!(events.take_same_report(7,at(4)).is_none());
+        assert!(reports.drain_game(&mut Feed::one(mouse_frame(44,[6;3],true)),at(5),config).is_none(),
+            "old transport sequence must not re-anchor after control revision");
     }
 
     #[test]

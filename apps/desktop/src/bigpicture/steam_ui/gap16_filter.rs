@@ -4304,6 +4304,110 @@ mod w40_library_filter_tests {
     }
 
     #[test]
+    fn m46t_multilingual_tail_back_restores_key_and_rejects_stale_pointer() {
+        for scale in [1.0, 1.5] {
+            let m = model(LibraryTab::Installed, "");
+            let selection = FilterValues::from_model(&m, None);
+            let mut state = LibraryFilterDrawerState::new(0.0);
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 520.0));
+            let clip = Rect::from_min_size(pos2(80.0, 84.0), vec2(310.0, 190.0));
+            let tag = "tail-checked";
+            let id = drawer_tag_id(tag);
+            let tail = Choice {
+                id, label: "Édition multilingue — Русский — 冒険 — 繁體中文 ".repeat(36),
+                checked: true, action: Some(LibraryAction::ToggleTag(Some(tag.into()))),
+            };
+            let other = |name: &str| Choice {
+                id: drawer_tag_id(name), label: name.to_owned(), checked: false,
+                action: Some(LibraryAction::ToggleTag(Some(name.into()))),
+            };
+            let genre = Group::Genre;
+            state.gap16.remember_choices(&[(Group::Features, vec![other("feature")]),
+                (genre, vec![other("short"), tail.clone()])]);
+            state.gap16.anchors[genre as usize] = Some(id);
+            state.gap16.edit = Some(genre);
+            state.focus.current = Some(id);
+            let mut time = 1.0;
+            let mut frame = |state: &mut LibraryFilterDrawerState, y, events| {
+                time += 0.10;
+                let mut observed = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), focused: true, events,
+                    ..Default::default()
+                }, |ui| {
+                    let first = ui.ctx().current_pass_index() == 0;
+                    if first {
+                        state.gap16.live_input.begin(ui.ctx().cumulative_frame_nr(), true, &selection);
+                    }
+                    let suppress = first && std::mem::take(&mut state.gap16.suppress_input);
+                    let mut body = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+                    body.set_clip_rect(clip);
+                    state.focus.begin_drawer(&body, None, false, |_| false, false);
+                    let paint = body.painter().with_clip_rect(clip);
+                    let height = checkbox_height(&paint, clip, 44.0, scale, &tail);
+                    let rect = FacetCheckboxLayout::new(clip, y, height, scale).row;
+                    let hit = draw_checkbox(state, &body, &paint, clip, y, height, scale, INK, &tail, suppress || !first);
+                    let response = body.ctx().read_response(id);
+                    if first {
+                        observed = Some((rect, hit, state.gap16.live_input.painted.contains_key(&id),
+                            response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary))));
+                    }
+                    state.focus.end(&[id], id);
+                });
+                textures.finish(&mut out);
+                observed.expect("first production row pass")
+            };
+            let leading_y = clip.top() + 2.0;
+            let (row, hit, painted, _) = frame(&mut state, leading_y, vec![]);
+            assert!(!hit && painted && row.height() > clip.height());
+            assert!(clip.contains_rect(FilterControlPaint::leading_rect(row, clip)));
+            let contact = pos2(row.left() + 16.0, row.top() + 10.0);
+            let edge = |pressed| vec![egui::Event::PointerMoved(contact), egui::Event::PointerButton {
+                pos: contact, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            }];
+
+            // A genuine prior-frame egui press must not select a row after
+            // scrolling it completely out of the clip.
+            assert!(!frame(&mut state, leading_y, edge(true)).1);
+            let (_, hit, painted, _) = frame(&mut state, clip.bottom() + 6.0, edge(false));
+            assert!(!hit && !painted, "scrolled-out row must lose input authority");
+
+            let tail_only_y = clip.bottom() - row.height() - 2.0;
+            let (clipped, hit, painted, _) = frame(&mut state, tail_only_y, vec![]);
+            assert!(clipped.contains(contact), "only the oversized row's tail is under the pointer");
+            assert!(!hit && !painted);
+            assert!(!frame(&mut state, tail_only_y, edge(true)).1);
+            let (_, hit, painted, clicked) = frame(&mut state, tail_only_y, edge(false));
+            assert!(clicked, "the real egui tail returns a click that the production gate must reject");
+            assert!(!hit && !painted, "visible tail without its leading band is not a valid target");
+
+            // B leaves the entered group, and a reorder must not turn the
+            // selected key into the newly occupying ordinal on reentry.
+            assert!(!state.handle_press(Press::B, 2.0));
+            assert_eq!(state.gap16.edit, None);
+            assert_eq!(state.focus.current, Some(genre.id()));
+            assert_eq!(state.gap16.reveal, Some(genre.id()));
+            assert!(state.gap16.suppress_input);
+            let reordered = [tail.clone(), other("new"), other("short")];
+            assert_eq!(state.gap16.choice_anchor(genre, &reordered), Some(id));
+            state.gap16.edit = Some(genre);
+            state.focus.current = state.gap16.choice_anchor(genre, &reordered);
+            let mut scroll = Scroller::default();
+            scroll.pos = 630.0;
+            scroll.target = 630.0;
+            follow_centered_filter_row(&mut scroll, clipped, clip, 630.0);
+            assert_eq!(scroll.target, (clipped.top() - clip.top() + 630.0).max(0.0));
+            assert!(frame(&mut state, leading_y, vec![]).2);
+            assert!(!frame(&mut state, leading_y, edge(true)).1);
+            assert!(frame(&mut state, leading_y, edge(false)).1, "fresh visible contact must work");
+            assert!(!frame(&mut state, leading_y, vec![]).1, "only one activation");
+        }
+    }
+
+    #[test]
     fn w47_reflow_applies_one_anchor_delta_and_long_checkbox_stays_in_leading_hit() {
         let mut nav = Navigation::default();
         let id = Id::unique("w47-same-facet");
