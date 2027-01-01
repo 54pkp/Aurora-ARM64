@@ -524,6 +524,7 @@ impl super::BigPicture {
         reset_voice_ptt();
         drop(self.quick_access.take());
         self.menu = None;
+        self.guide_zoom = Default::default();
         menu_chords::clear_guide_visit(&mut self.guide_chord_sheet, &mut self.guide_chord_visit);
         self.cloud_conflict.close();
         self.queued.clear();
@@ -872,6 +873,35 @@ impl LibraryFilterRepeatHolds {
     }
 }
 
+/// Weak identity of one pad's uninterrupted, genuinely long Guide hold. Only
+/// its HeldDirections owns the strong reference: unplug, rebaseline or the
+/// next Guide press invalidates even a chord already in the ROOT mailbox.
+#[derive(Clone, Debug)]
+pub struct GuideSheetHold(std::sync::Weak<()>);
+impl PartialEq for GuideSheetHold {
+    fn eq(&self, other: &Self) -> bool { self.0.ptr_eq(&other.0) }
+}
+impl Eq for GuideSheetHold {}
+impl GuideSheetHold {
+    pub(super) fn live(&self) -> bool { self.0.strong_count() != 0 }
+}
+
+#[derive(Default)]
+struct SheetZoomEdges {
+    count: usize,
+    witness: Option<GuideSheetHold>,
+}
+impl SheetZoomEdges {
+    fn observe(&mut self, owner: Option<GuideSheetHold>, new_presses: &[Press]) {
+        let n = new_presses.iter().filter(|p| **p == Press::ToggleMagnifier).count();
+        if n != 0 { self.count += n; self.witness = owner; }
+    }
+    fn event(&mut self, published: Option<&GuideSheetHold>) -> Option<PadEvent> {
+        let key = self.witness.take()?;
+        (self.count == 1 && Some(&key) == published && key.live()).then_some(PadEvent::GuideSheetZoom(key))
+    }
+}
+
 pub enum PadEvent {
     // Actual producer batch generation, not a new action. A tester exit
     // retires events already in transit even if the old sender races ROOT.
@@ -910,7 +940,9 @@ pub enum PadEvent {
     /// How many controllers are connected now.
     Connected(usize),
     /// Whether a controller is holding Guide long enough to display the shortcut chord sheet.
-    GuideChordSheet(bool),
+    GuideChordSheet(bool, Option<GuideSheetHold>),
+    /// Fresh LB from the exact long hold, never a close/release edge.
+    GuideSheetZoom(GuideSheetHold),
 }
 
 // XInput / client::pads button bits.
@@ -1458,6 +1490,7 @@ pub(super) fn clear_quicktest_frame_input(bp: &mut super::BigPicture, ctx: &egui
     bp.flash = None;
     bp.modal_keys.clear();
     bp.handoff_tap = None;
+    bp.guide_zoom = Default::default();
     menu_chords::set_guide_sheet(ctx, &mut bp.guide_chord_sheet, &mut bp.guide_chord_visit,
         bp.page_focus_epoch, Some(false));
     bp.focus.take_press();
@@ -2105,6 +2138,7 @@ struct HeldDirections {
     /// Deadline after holding Guide for `CHORD_SHEET_HOLD_DELAY` to show the shortcut chord sheet.
     guide_sheet_deadline: Option<Instant>,
     guide_sheet_shown: bool,
+    guide_sheet_owner: Option<std::sync::Arc<()>>,
     /// Deterministic Steam Deck Guide chord recognizer (`Guide+LB`, `Guide+B` hold, `Guide+LS`).
     chords: GuideChordRecognizer,
     chord_origin: Option<Instant>,
@@ -2683,6 +2717,11 @@ impl HeldDirections {
         }
     }
 
+    fn shown_guide_hold(&self) -> Option<GuideSheetHold> {
+        if !self.guide_sheet_shown { return None; }
+        self.guide_sheet_owner.as_ref().map(|owner| GuideSheetHold(std::sync::Arc::downgrade(owner)))
+    }
+
     fn hide_guide_sheet(&mut self) {
         self.guide_sheet_deadline = None;
         self.guide_sheet_shown = false;
@@ -2694,6 +2733,7 @@ impl HeldDirections {
         if bit == BTN_GUIDE {
             let _ = self.chords.on_button(GamepadButton::Guide, pressed, now_ms);
             if pressed {
+                self.guide_sheet_owner = None;
                 self.guide_down = true;
                 // Only an overlapping X still in the chord window can be consumed.
                 let follows_held_x = self.prev_buttons & buttons & BTN_X != 0;
@@ -2869,6 +2909,7 @@ impl HeldDirections {
         {
             self.guide_sheet_deadline = None;
             if self.guide_down && !self.guide_chorded {
+                self.guide_sheet_owner = Some(std::sync::Arc::new(()));
                 self.guide_sheet_shown = true;
             }
         }
@@ -3270,6 +3311,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     let mut revoked_touches = false;
     let mut revoked_osk_x = false;
     let mut sheet_sent = false;
+    let mut sheet_owner = None;
     let mut presses = Vec::new();
     let mut force_quit = ForceQuitProof::default();
     let mut force_quit_raw = client::LauncherPadFrame::default();
@@ -3572,6 +3614,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     let mut multiple_glyph_sources = false;
                     let mut x_source = None;
                     let mut x_presses = 0;
+                    let mut sheet_zoom = SheetZoomEdges::default();
                     let mut trigger_source = None;
                     let mut trigger_sources_ambiguous = false;
                     let fps_inventory_unchanged = same_fps_inventory;
@@ -3597,6 +3640,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                                 HeldDirections::baseline(*sample)
                             }
                         });
+                        let sheet_before = state.shown_guide_hold();
                         let guide_was_down = state.guide_down;
                         let lb_was_pending = state.pending_lb.is_some();
                         state.fps_raw.observe(&raw_sample, &mut fps_pad_generation, active && known_pad && raw_sample.buttons & BTN_GUIDE == 0, fps_scope);
@@ -3606,6 +3650,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         navigation.update(state, sample, &mut presses);
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         state.update_sample(sample, &mut presses);
+                        sheet_zoom.observe(sheet_before, &presses[before..]);
                         if let Some(claim)=ReaderViewClaim::for_sample(reader_claim,&raw_sample,
                             reader_allowed&&reader_offer.is_some()) {
                             // Only this exact source's existing Guide+View chord
@@ -3693,6 +3738,12 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     if presses.is_empty()&&let Some(ticket)=reader_ticket
                         && !send(PadEvent::ReaderViewChord(ticket)){return;}
                     for p in presses.drain(..) {
+                        if sheet_sent && p == Press::ToggleMagnifier {
+                            // An anonymous or competing short chord cannot escape the
+                            // sheet as an ordinary press, even if close is in this drain.
+                            if let Some(e) = sheet_zoom.event(sheet_owner.as_ref()) && !send(e) { return; }
+                            continue;
+                        }
                         if !send(osk_x_hold.envelope(p, witnessed_x, x_current)) {
                             return;
                         }
@@ -3733,7 +3784,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 if !cfg!(test) { ACTIVE_PAD_GLYPH.store(0, Ordering::Relaxed); }
                 publish_guide_family(&ctx, 0);
                 if sheet_sent {
-                    send(PadEvent::GuideChordSheet(false));
+                    send(PadEvent::GuideChordSheet(false, None));
                 }
                 if confirm.owner.is_some() {
                     send(PadEvent::ConfirmDown(false, None, Instant::now()));
@@ -3798,9 +3849,15 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             ) } else { None };
             publish_guide_family(&ctx, active_glyph_code(source));
         }
-        if any_shown != sheet_sent {
+        let owner = if any_shown {
+            let mut shown = held.values().filter_map(HeldDirections::shown_guide_hold);
+            let first = shown.next();
+            first.filter(|_| shown.next().is_none())
+        } else { None };
+        if any_shown != sheet_sent || owner != sheet_owner {
             sheet_sent = any_shown;
-            if !send(PadEvent::GuideChordSheet(any_shown)) {
+            sheet_owner = owner.clone();
+            if !send(PadEvent::GuideChordSheet(any_shown, owner)) {
                 return;
             }
         }
@@ -4424,6 +4481,29 @@ fn keyboard_with_draft(ctx: &egui::Context, typing: bool, reserve_enter: bool, r
         if plain { out.push(Press::Rb); }
     });
     out
+}
+
+/// Synthetic, deterministic replay from the actual per-controller classifier.
+#[cfg(test)]
+pub(super) fn m43g_sheet_events() -> (impl Sized, PadEvent, PadEvent) {
+    let mut pad = HeldDirections::default();
+    let mut presses = Vec::new();
+    let t = Instant::now();
+    let sample = |buttons| client::LauncherPadSample { id: 23, buttons, ..Default::default() };
+    pad.update_sample_with_swap_at(&sample(BTN_GUIDE), &mut presses, false, t);
+    assert!(pad.due_chords(t + CHORD_SHEET_HOLD_DELAY - Duration::from_millis(1)).is_empty());
+    assert!(pad.shown_guide_hold().is_none());
+    assert!(pad.due_chords(t + CHORD_SHEET_HOLD_DELAY).is_empty());
+    let published = pad.shown_guide_hold().expect("the actual long-hold deadline must show the sheet");
+    let mut edges = SheetZoomEdges::default();
+    let before = pad.shown_guide_hold();
+    pad.update_sample_with_swap_at(&sample(BTN_GUIDE | BTN_LB), &mut presses, false,
+        t + CHORD_SHEET_HOLD_DELAY + Duration::from_millis(1));
+    edges.observe(before, &presses);
+    let chord = edges.event(Some(&published)).expect("fresh LB must keep its source");
+    assert!(edges.event(Some(&published)).is_none());
+    assert!(pad.shown_guide_hold().is_none());
+    (pad, PadEvent::GuideChordSheet(true, Some(published)), chord)
 }
 
 #[cfg(test)]
@@ -6235,6 +6315,40 @@ mod tests {
             step(&mut pad, &mut out, 1, 0, release);
             assert_eq!(out, [expected, Press::Lb]);
         }
+    }
+
+    #[test]
+    fn m43g_sheet_edges_reject_unpainted_peer_disconnect_release_and_duplicates() {
+        let (pad, show, edge) = super::m43g_sheet_events();
+        let PadEvent::GuideChordSheet(true, Some(hold)) = show else { panic!("missing hold") };
+        let PadEvent::GuideSheetZoom(edge) = edge else { panic!("missing chord") };
+        let mut route = menu_chords::GuideZoom::default();
+        route.sheet(true, Some(hold.clone()), Some(7_u64));
+        route.edge(&edge, true);
+        assert_eq!(route.take(), None, "never painted");
+        route.presented(true);
+        let (peer, _, other) = super::m43g_sheet_events();
+        let PadEvent::GuideSheetZoom(other) = other else { panic!("missing peer") };
+        route.edge(&other, true);
+        route.edge(&edge, false);
+        assert_eq!(route.take(), None, "wrong source or obsolete visit");
+        route.edge(&edge, true);
+        route.edge(&edge, true);
+        route.sheet(false, None, None);
+        assert_eq!(route.take(), Some(7));
+        assert_eq!(route.take(), None);
+        route.sheet(true, Some(hold.clone()), Some(9));
+        route.presented(true);
+        route.sheet(false, None, None);
+        route.edge(&edge, true);
+        assert_eq!(route.take(), None, "release alone cannot hand off");
+        route.sheet(true, Some(hold.clone()), Some(11));
+        route.presented(true);
+        route.edge(&edge, true);
+        drop(pad);
+        assert_eq!(route.take(), None, "source revoked with an edge already queued");
+        assert!(other.live());
+        drop(peer);
     }
 
     #[test]
