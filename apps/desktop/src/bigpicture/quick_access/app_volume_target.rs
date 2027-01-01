@@ -628,6 +628,8 @@ pub(in crate::bigpicture) struct TrackNoteIdentity {
     pub(in crate::bigpicture) numeric_id: u32,
     pub(in crate::bigpicture) serial: u64,
     pub(in crate::bigpicture) sink: u32,
+    // Focus follows a live track across routes; its terminal notice must not.
+    sink_serial: Option<u64>,
     pub(in crate::bigpicture) focus: Option<PulseTrackFocus>,
     pub(in crate::bigpicture) app_identity: PulseAppIdentity,
     pub(in crate::bigpicture) app_id: Option<AppId>,
@@ -658,6 +660,7 @@ impl TrackNoteIdentity {
         let Some(receipt) = stream.pulse_receipt else { return false };
         receipt.serial == self.serial
             && receipt.sink == self.sink
+            && receipt.track_owner.map(|owner| owner.sink_serial) == self.sink_serial
             && self.focus.is_some_and(|expected| receipt.focus_identity() == Some(expected))
     }
 }
@@ -764,6 +767,7 @@ impl Intent {
             numeric_id: self.binding.numeric_id,
             serial: self.binding.receipt.serial,
             sink: self.binding.receipt.sink,
+            sink_serial: self.binding.receipt.track_owner.map(|owner| owner.sink_serial),
             focus: self.binding.receipt.focus_identity(),
             app_identity: self.binding.app_identity.clone(),
             app_id: self.binding.app_id,
@@ -7784,6 +7788,117 @@ use crate::test_textures::FrameTextures;
                 }
             });
         }
+    }
+
+    fn m42m_twin(id: &str, sink: u32, sink_serial: u64, gain: u8) -> AppAudioStream {
+        let mut row = stream(id, "Twin", Some(42), gain);
+        row.secure_pid = Some(19);
+        let receipt = row.pulse_receipt.as_mut().unwrap();
+        receipt.process_pid = Some(19);
+        receipt.secure_pid = Some(19);
+        receipt.observed_mute = Some(false);
+        receipt.sink = sink;
+        receipt.track_owner = Some(PulseTrackOwner { daemon_cookie: 7, process_start: 732, sink_serial });
+        row
+    }
+
+    #[test]
+    fn m42m_terminal_readback_requires_original_sink_instance() {
+        let rows = [m42m_twin("41", 9, 500, 38), m42m_twin("42", 11, 601, 62)];
+        let visit = Arc::new(AtomicBool::new(true));
+        let now = Instant::now();
+        let change = TrackChange::Mute { was: false, set: true };
+        let note_for = |rows: &[AppAudioStream]| {
+            let intent = Intent::mixer_probe_fixture(w37_live_game(rows), change);
+            MixerTerminalNote::new(w15_owner(), visit.clone(), 3, 7, intent.note_identity(),
+                MixerTerminalKind::Unconfirmed, now).unwrap()
+        };
+        let valid = |note: &MixerTerminalNote, rows: &[AppAudioStream]| {
+            note.valid(Some(w15_owner()), Some(&visit), 3, Some(7), Some(w37_live_game(rows)), now)
+        };
+        let original = note_for(&rows);
+        assert!(!original.valid(Some(w15_owner()), Some(&visit), 4, Some(7), Some(w37_live_game(&rows)), now),
+            "a default-output cutover retires old receipts even when the rows look unchanged");
+        let peer = note_for(&[rows[1].clone(), rows[0].clone()]);
+        let mut current = rows.clone();
+        current[0].volume_pct = 47;
+        assert!(valid(&original, &current), "an ordinary readback is still the same route");
+        current[0].pulse_receipt.as_mut().unwrap().track_owner.as_mut().unwrap().sink_serial = 501;
+        assert_eq!(rows[0].pulse_receipt.unwrap().focus_identity(), current[0].pulse_receipt.unwrap().focus_identity(),
+            "navigation may follow the same track, unlike a terminal receipt");
+        assert!(!valid(&original, &current), "a recycled numeric sink must retire the old terminal notice");
+        assert!(valid(&peer, &current), "unchanged same-name peer keeps its own receipt");
+        let replacement = note_for(&current);
+        assert!(valid(&replacement, &current));
+        assert!(!valid(&replacement, &rows));
+    }
+
+    #[test]
+    fn m42m_held_game_gain_and_mixer_mute_reject_recycled_sink_or_pid() {
+        let _launch = SyntheticLaunch::new(w52_observed_launch());
+        let rows = [m42m_twin("41", 9, 500, 38), m42m_twin("42", 11, 601, 62)];
+        let live = w37_live_game(&rows);
+        let gain = TrackChange::Volume(48);
+        let mute = TrackChange::Mute { was: false, set: true };
+        let gain_for = |p: Publication<'_>, i: usize| {
+            let row = &p.streams[i];
+            Intent { binding: select_stream(Some(42), p, row).unwrap(),
+                visit: Arc::new(AtomicBool::new(true)), owner_lease: None, visible_lease: None,
+                gain_basis: Some(GainBasis { painted: row.observed_pulse_volume().unwrap(),
+                    mute: row.observed_pulse_mute(), relative: false }), change: gain }
+        };
+        let old = gain_for(live, 0);
+        let old_mute = Intent::mixer_probe_fixture(live, mute);
+        let peer = gain_for(live, 1);
+        assert_eq!(old.authorize(live), Some(("41", gain)));
+        assert_eq!(old_mute.authorize(live), Some(("41", mute)));
+        let changed = [m42m_twin("41", 9, 501, 19), rows[1].clone()];
+        let fresh = w37_live_game(&changed);
+        assert!(old.authorize(fresh).is_none() && old_mute.authorize(fresh).is_none());
+        assert!(!old.matches_current_track(fresh));
+        assert_eq!(gain_for(fresh, 0).binding.verified_stream(fresh).unwrap().observed_pulse_volume(), Some(19));
+        assert_eq!(peer.binding.verified_stream(fresh).unwrap().observed_pulse_volume(), Some(62));
+        assert_eq!(peer.authorize(fresh), Some(("42", gain)));
+        assert_eq!(gain_for(fresh, 0).authorize(fresh), Some(("41", gain)));
+        assert_eq!(Intent::mixer_probe_fixture(fresh, mute).authorize(fresh), Some(("41", mute)));
+        let mut reborn = rows.clone();
+        for row in &mut reborn {
+            row.pulse_receipt.as_mut().unwrap().track_owner.as_mut().unwrap().process_start = 901;
+        }
+        let p = w37_live_game(&reborn);
+        assert!(old.authorize(p).is_none() && old_mute.authorize(p).is_none());
+        assert!(gain_for(p, 0).authorize(p).is_none(), "old managed game launch cannot vouch for a reused PID");
+        let _new_launch = SyntheticLaunch::new(SteamLaunch { process: (19, 901), ..w52_observed_launch() });
+        for row in &mut reborn {
+            row.pulse_receipt.as_mut().unwrap().serial += 1000; // genuinely new nodes for the new process
+        }
+        let renewed = w37_live_game(&reborn);
+        assert_eq!(gain_for(renewed, 0).authorize(renewed), Some(("41", gain)));
+        assert!(old.authorize(renewed).is_none());
+    }
+
+    #[test]
+    fn m42m_drag_release_does_not_retarget_same_named_sibling_after_route_change() {
+        let _launch = SyntheticLaunch::new(w52_observed_launch());
+        let rows = [m42m_twin("41", 9, 500, 38), m42m_twin("42", 11, 601, 62)];
+        let live = w37_live_game(&rows);
+        let old_target = select_stream(Some(42), live, &rows[0]).unwrap();
+        let changed = [rows[1].clone(), m42m_twin("41", 9, 501, 19)];
+        let fresh = w37_live_game(&changed);
+        let replacement = select_stream(Some(42), fresh, &changed[1]).unwrap();
+        let mut gate = Gate::default();
+        let pointer = |pressed, down, released| Gesture::Pointer { pressed, down, released, captured: true };
+        assert!(gate.reduce(1, Some(&old_target), pointer(false, false, false), false, None).is_none());
+        let mut sent = gate.reduce(2, Some(&old_target), pointer(true, true, false), false, Some(48)).unwrap();
+        sent.gain_basis = Some(GainBasis { painted: 38, mute: Some(false), relative: false });
+        assert_eq!(sent.authorize(live), Some(("41", TrackChange::Volume(48))));
+        // Even with the old pointer capture still reported on the same numeric row.
+        assert!(gate.reduce(3, Some(&replacement), pointer(false, true, false), false, Some(52)).is_none());
+        assert!(!sent.active() && sent.authorize(fresh).is_none());
+        assert!(gate.reduce(4, Some(&replacement), pointer(false, false, true), false, Some(52)).is_none());
+        let mut new = gate.reduce(5, Some(&replacement), pointer(true, true, false), false, Some(31)).unwrap();
+        new.gain_basis = Some(GainBasis { painted: 19, mute: Some(false), relative: false });
+        assert_eq!(new.authorize(fresh), Some(("41", TrackChange::Volume(31))));
     }
 
     #[test]
