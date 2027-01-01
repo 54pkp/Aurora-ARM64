@@ -1011,6 +1011,70 @@ mod tests {
     }
 
     #[test]
+    fn w53_fractional_corner_focus_reversal_clears_old_edges_only_once() {
+        let size = [32_u32, 16];
+        let bounds = [32, 16];
+        let widths = [size[0] as f32, size[1] as f32];
+        let textures = TexturesDelta::default();
+        let layer = Some("guide");
+        for ppp in [1.25_f32, 1.42, 1.5] {
+            let mut damage = Damage::default();
+            // A corner contributes one physical pixel only when both of
+            // its axes cross the native half-pixel scissor threshold.
+            let frame = |reach: [[bool; 2]; 4], hidden_tint: u8| {
+                reach.into_iter().enumerate().map(|(corner, [x, y])| {
+                    let span = |positive: bool, reaches: bool, limit: f32| {
+                        let near = if reaches { 0.625 } else { 0.375 };
+                        if positive { [limit - near, limit + 1.25] }
+                        else { [-1.25, near] }
+                    };
+                    let [x0, x1] = span(corner & 1 != 0, x, widths[0]);
+                    let [y0, y1] = span(corner & 2 != 0, y, widths[1]);
+                    let clip_rect = Rect::from_min_max(
+                        Pos2::new(x0 / ppp, y0 / ppp),
+                        Pos2::new(x1 / ppp, y1 / ppp),
+                    );
+                    let mut mesh = Mesh::default();
+                    mesh.add_colored_rect(
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(32.0 / ppp, 16.0 / ppp)),
+                        if x && y { Color32::WHITE }
+                        else { Color32::from_rgb(hidden_tint, 20, 40) },
+                    );
+                    ClippedPrimitive { clip_rect, primitive: Primitive::Mesh(mesh) }
+                }).collect::<Vec<_>>()
+            };
+            let absent = [[true, false], [false, true], [true, false], [false, true]];
+            let diagonal_a = [[true, true], absent[1], absent[2], [true, true]];
+            let diagonal_b = [absent[0], [true, true], [true, true], absent[3]];
+            let pixels = [[0, 0, 1, 1], [31, 0, 32, 1], [0, 15, 1, 16], [31, 15, 32, 16]];
+            for (reach, must_prepare) in [
+                (absent, true), (absent, false), (diagonal_a, true), (diagonal_a, false),
+                (diagonal_b, true), (diagonal_a, true), (absent, true), (absent, false),
+            ] {
+                let scene = frame(reach, (damage.committed_frames + damage.suppressed_frames) as u8);
+                for (corner, item) in scene.iter().enumerate() {
+                    if reach[corner].into_iter().all(|axis| axis) {
+                        assert_eq!(viewport_raster_clip(item, ppp, bounds), Some(pixels[corner]));
+                    } else {
+                        assert!(viewport_empty_mesh_scissor(item, ppp, bounds));
+                    }
+                }
+                // The EGL painter receives the complete draw and clears the
+                // old buffer before painting. Reversal must not reuse the
+                // prior attachment merely because its visible area matches.
+                let prepared = damage.prepare_sized(scene, ppp, size, &textures, layer, true);
+                assert_eq!(prepared.is_some(), must_prepare, "scale {ppp}, reach {reach:?}");
+                if let Some(prepared) = prepared {
+                    assert_eq!(prepared.len(), 4, "send the original scene, not a scissor subset");
+                }
+            }
+            assert!(damage.prepare_sized(Vec::new(), ppp, size, &textures, layer, true).is_none());
+            assert_eq!((damage.committed_frames, damage.suppressed_frames), (5, 4));
+        }
+    }
+
+
+    #[test]
     fn w52_two_edge_regions_retire_their_last_pixels_in_one_wake() {
         let size = [96_u32, 64];
         let bounds = size.map(|v| v as i32);
