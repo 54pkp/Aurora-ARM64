@@ -337,7 +337,15 @@ impl BodyPaint {
         // stationary geometry. Different visits/hidden sets retire both.
         let was_moving = old.as_ref().is_some_and(|p| adjacent(p)
             && domain.as_ref().is_some_and(|d| contact_domain(d, &p.domain)));
-        let old = old.filter(|p| adjacent(p) && Some(&p.domain) == domain.as_ref());
+        // If geometry changes while the last presented pass was still showing the
+        // predecessor's exit, the logical current tab has supplied no visible
+        // source ink. A simultaneous redirect must snap to its new destination,
+        // not capture that unpresented intermediate page for another 80 ms.
+        let (old, lost_exit_source) = match old {
+            Some(p) if adjacent(&p) && Some(&p.domain) == domain.as_ref() => (Some(p), false),
+            Some(p) => (None, was_moving && matches!(p.timeline.sample(p.sampled_at), Phase::Exit(..))),
+            None => (None, false),
+        };
         // Scope retirement wins before pointer fencing. Modal, account,
         // viewport, native wake, reduced motion and reflow are independent
         // boundaries. A real pointer addressed to earlier translated ink
@@ -371,6 +379,7 @@ impl BodyPaint {
         }
         let transition = (|| {
             let domain = domain?;
+            if lost_exit_source { return None; }
             let make_pending = |to, dir, origin| Pending {
                 domain: domain.clone(), from: current, to,
                 timeline: Timeline::new(now, dir, origin), sampled_at: now, frame, pass,
@@ -683,6 +692,109 @@ fn translate_fade(c: &mut ClippedShape, body: Rect, dx: f32, alpha: f32) {
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+    #[test]
+    fn m42b_three_page_return_after_scale_or_reduced_motion_uses_live_mesh_and_fresh_click() {
+        for reduced in [false, true] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+            let mut textures = FrameTextures::default();
+            let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+            let key = Id::unique("m42b-three-tabs");
+            let scope = Id::unique("one-search-visit");
+            let covers = [egui::Color32::RED, egui::Color32::GREEN, egui::Color32::BLUE]
+                .map(|c| ctx.load_texture("m42b-cover", egui::ColorImage::filled([2, 2], c),
+                                          egui::TextureOptions::NEAREST));
+            let mut clicks = Vec::new();
+            let pos = egui::pos2(250.0, 230.0);
+            let edge = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            // Real Search paints the old tab only for is_start(); redirects or a snap
+            // instead draw the selected tab immediately. Its row input is disabled
+            // on a switch or a BodyPaint fence, while the rail commits the tab once.
+            for (i, (time, current, switch, events, expected)) in [
+                (1.000, 0, None, vec![], 0),
+                (1.010, 0, Some((1, 1.0)), vec![], 0),
+                (1.030, 1, Some((2, 1.0)), vec![], 0),
+                (1.055, 2, Some((0, -1.0)), vec![egui::Event::PointerMoved(pos), edge(true)], 0),
+                (1.068, 0, None, vec![edge(false)], 0),
+                (1.085, 0, None, vec![], 0),
+                (1.095, 0, None, vec![edge(true)], 0),
+                (1.110, 0, None, vec![edge(false)], 0),
+                (1.550, 0, None, vec![], 0),
+            ].into_iter().enumerate() {
+                let changed = i >= 3;
+                let ppp = if changed && !reduced { 1.5 } else { 1.0 };
+                crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, changed && reduced);
+                let scope = (!crate::bigpicture::paint::is_reduced_motion_ctx(&ctx)).then_some(scope);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(view), time: Some(time), events, ..Default::default()
+                };
+                input.viewports.entry(egui::ViewportId::ROOT).or_default()
+                    .native_pixels_per_point = Some(ppp);
+                let card = Rect::from_min_size(
+                    egui::pos2(if changed { 220.0 } else { 200.0 }, 200.0), vec2(96.0, 72.0));
+                let mut out = ctx.run_ui(input, |ui| {
+                    let (motion, fence) = BodyPaint::begin(ui, key, scope, None, view, view,
+                        time, current, switch, pointer_or_key(&ctx));
+                    let page = if motion.as_ref().is_some_and(BodyPaint::is_start) { current }
+                        else { switch.map_or(current, |(to, _)| to) };
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+                    if switch.is_some() || fence { child.disable(); }
+                    let hit = child.interact(card, Id::unique(("m42b-row", page)), egui::Sense::click());
+                    if hit.clicked() { clicks.push(page); hit.request_focus(); }
+                    egui::Image::from_texture(egui::load::SizedTexture::new(
+                        covers[page as usize].id(), vec2(2.0, 2.0))).paint_at(ui, card);
+                    if hit.has_focus() {
+                        ui.painter().rect_stroke(card, 0.0, (2.0, egui::Color32::YELLOW),
+                                                 egui::StrokeKind::Inside);
+                    }
+                    if let Some(motion) = motion { motion.finish(ui, false); }
+                });
+                textures.with_frame(&mut out, |frame, output| {
+                    let cover = covers[expected].id();
+                    let ours = |id| covers.iter().any(|h| h.id() == id);
+                    let brushes: Vec<_> = output.shapes.iter().filter_map(|s| {
+                        if let Shape::Rect(r) = &s.shape
+                            && let Some(b) = &r.brush && ours(b.fill_texture_id)
+                        { Some((b.fill_texture_id, r)) } else { None }
+                    }).collect();
+                    assert_eq!(brushes.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                               [cover], "frame {i}, reduced={reduced}: only presented tab ink");
+                    let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                    let ink: Vec<_> = meshes.iter().filter_map(|p| match &p.primitive {
+                        egui::epaint::Primitive::Mesh(m) if ours(m.texture_id) => Some(m),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(ink.len(), 1);
+                    assert!(ink[0].is_valid() && ink[0].texture_id == cover && !ink[0].indices.is_empty());
+                    assert_eq!(frame.image(cover).unwrap().pixels[0], egui::Color32::RED);
+                    if changed {
+                        let live = egui::emath::GuiRounding::round_to_pixels(card, output.pixels_per_point);
+                        assert_eq!(brushes[0].1.rect, live);
+                        assert_eq!(brushes[0].1.fill, egui::Color32::WHITE);
+                        let uv = brushes[0].1.brush.as_ref().unwrap().uv;
+                        assert_eq!(uv, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)));
+                        assert!(ink[0].vertices.iter().any(|v| v.color == egui::Color32::WHITE));
+                        assert!(ink[0].vertices.iter().all(|v| {
+                            live.expand(1.0).contains(v.pos)
+                                && (v.uv.x - (v.pos.x-live.left())/live.width()).abs() < 0.0002
+                                && (v.uv.y - (v.pos.y-live.top())/live.height()).abs() < 0.0002
+                        }));
+                    }
+                    if i == 8 {
+                        assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+                            if r.rect == card && r.stroke.color == egui::Color32::YELLOW)));
+                    }
+                });
+                if changed {
+                    assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+                    assert_eq!(&clicks[..], if i < 7 { &[][..] } else { &[0][..] });
+                }
+            }
+        }
+    }
+
     #[test]
     fn mt14_css_timeline() {
         assert_eq!(phase(0., 1.), Phase::Exit(0., 1.));
