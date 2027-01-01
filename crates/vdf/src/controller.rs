@@ -92,15 +92,23 @@ impl LayoutDocument {
     }
 
     pub fn title(&self) -> Option<&str> {
-        let raw = self.mappings().str("title").map(str::trim).filter(|title| !title.is_empty())?;
-        if let Some(token) = raw.strip_prefix('#') {
+        self.resolve_display_title(self.mappings().str("title")?.trim())
+    }
+
+    /// Resolve a caption using this document's localization table without
+    /// changing its source token or identity. Callers can supply a stable
+    /// display fallback when a title is blank or has no translation.
+    pub fn resolve_display_title<'a>(&'a self, raw: &'a str) -> Option<&'a str> {
+        let title = raw.trim();
+        if title.is_empty() { return None; }
+        if let Some(token) = title.strip_prefix('#') {
             if token.trim().is_empty() { return None; }
             if let Some(loc) = self.mappings().obj("localization") {
-                if let Some(val) = loc.obj("english").and_then(|lang| lookup_localized(lang, token, raw)) {
+                if let Some(val) = loc.obj("english").and_then(|lang| lookup_localized(lang, token, title)) {
                     return Some(val);
                 }
                 for (_, lang_val) in loc.iter() {
-                    if let Some(val) = lang_val.as_obj().and_then(|lang| lookup_localized(lang, token, raw)) {
+                    if let Some(val) = lang_val.as_obj().and_then(|lang| lookup_localized(lang, token, title)) {
                         return Some(val);
                     }
                 }
@@ -1481,5 +1489,143 @@ mod w52_authored_layer_tests {
         let before=doc.write();
         assert!(doc.remove_authored_layer("Walk",&key).is_err());
         assert_eq!(doc.write(),before);
+    }
+}
+
+#[cfg(test)]
+mod w53_local_template_profile_tests {
+    use super::*;
+
+    const TEMPLATE: &str = r##"
+        "controller_mappings"
+        {
+            "version" "3"
+            "controller_type" "controller_xboxone"
+            "title" "#template_title"
+            "localization"
+            {
+                "english" { "template_title" "   " }
+                "schinese" { "#template_title" " 桌面手柄模板 " "set_title" "探索模式" }
+            }
+            "actions"
+            {
+                "menu" { "title" "菜单 · 試験" "opaque" "保留" }
+                "explore" { "title" "#set_title" "future_field" { "codec" "v2" } }
+                "scratch" { "unsupported_field" "still here" }
+            }
+            "group"
+            {
+                "id" "9"
+                "mode" "four_buttons"
+                "inputs"
+                {
+                    "button_a"
+                    {
+                        "activators"
+                        {
+                            "full_press"
+                            {
+                                "bindings"
+                                {
+                                    "binding" "key_press Z"
+                                    "future_value" { "note" "不要丢弃" }
+                                    "binding" "key_press A"
+                                    "binding" "future_command opaque-payload"
+                                }
+                            }
+                            "full_press" { "bindings" { "binding" "key_press Z" } }
+                        }
+                    }
+                }
+            }
+            "preset" { "id" "1" "name" "menu" }
+            "preset" { "id" "0" "name" "explore" "group_source_bindings" { "9" "button_diamond active" } }
+            "preset" { "id" "2" "name" "scratch" }
+            "vendor_field" { "key" "甲" "key" "乙" }
+        }
+    "##;
+
+    #[test]
+    fn local_template_keeps_ordered_duplicate_commands_and_unrecognized_fields() {
+        let source = LayoutDocument::parse(TEMPLATE).unwrap();
+        let reopened = LayoutDocument::parse(&source.write()).unwrap();
+        for doc in [&source, &reopened] {
+            let input = doc
+                .mappings()
+                .path(&["group", "inputs", "button_a"])
+                .unwrap();
+            assert_eq!(
+                commands(input).collect::<Vec<_>>(),
+                [
+                    "key_press Z",
+                    "key_press A",
+                    "future_command opaque-payload",
+                    "key_press Z",
+                ],
+            );
+            let active = doc.legacy_map_for_set(Some("explore"), &[]).unwrap();
+            assert_eq!(
+                active.0.get(&Control::A).unwrap(),
+                &[Output::Key(0x5a), Output::Key(0x41), Output::Key(0x5a)],
+            );
+            assert!(
+                doc.legacy_map_for_set(Some("menu"), &[])
+                    .unwrap()
+                    .0
+                    .is_empty()
+            );
+            assert_eq!(
+                doc.mappings()
+                    .obj("vendor_field")
+                    .unwrap()
+                    .iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k, s)))
+                    .collect::<Vec<_>>(),
+                [("key", "甲"), ("key", "乙")],
+            );
+        }
+        assert_eq!(reopened, source);
+        assert_eq!(reopened.write(), source.write());
+    }
+
+    #[test]
+    fn local_template_preserves_localized_names_and_explicit_fallbacks() {
+        let source = LayoutDocument::parse(TEMPLATE).unwrap();
+        let reopened = LayoutDocument::parse(&source.write()).unwrap();
+        for doc in [&source, &reopened] {
+            assert_eq!(doc.title(), Some("桌面手柄模板"));
+            // Preserve imported caption tokens; consumer display resolution is separate.
+            assert_eq!(
+                doc.editable_action_sets().unwrap(),
+                [
+                    ("menu".into(), "菜单 · 試験".into()),
+                    ("explore".into(), "#set_title".into()),
+                    ("scratch".into(), "scratch".into()),
+                ],
+            );
+            assert_eq!(
+                doc.mappings()
+                    .path(&["localization", "schinese"])
+                    .unwrap()
+                    .str("set_title"),
+                Some("探索模式"),
+            );
+            assert_eq!(doc.effective_legacy_startup_key(), Some("explore"));
+        }
+
+        let missing = TEMPLATE.replacen(
+            r##""title" "#template_title""##,
+            r##""title" "#missing""##,
+            1,
+        );
+        let missing = LayoutDocument::parse(&missing).unwrap();
+        assert_eq!(missing.title(), None);
+        assert_eq!(
+            LayoutDocument::parse(&missing.write())
+                .unwrap()
+                .mappings()
+                .str("title"),
+            Some("#missing"),
+        );
     }
 }

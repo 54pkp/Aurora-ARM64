@@ -461,4 +461,119 @@ mod tests {
         assert_eq!(sample(7, 68, outer, 0), a | y);
         assert_eq!(sample(7, 69, 0, 0), 0);
     }
+
+    #[test]
+    fn m49s_menu_close_requires_new_ring_gesture_without_reclocking_trigger_stages() {
+        use super::super::{
+            ActionDeviceDuration, ActionDeviceInstant, NativeActivator, NativeCommand,
+            NativeCommandBank, NativeCommandProgram, NativeSourceGate, NativeTarget,
+            haptics::{DualStageTriggerConfig, TriggerResponseMode, apply_stick_curve},
+        };
+        use crate::{
+            input_config::{NativeMenuBinding, NativeMenuPage, NativeMenus},
+            vpad::VirtualPadState,
+        };
+        use NativeSource as S;
+        use NativeTarget as T;
+
+        let entries = std::collections::BTreeMap::from([
+            (S::RightStickRing, T::Up),
+            (S::RtSoft, T::X),
+            (S::RtFull, T::Y),
+        ]);
+        let commands = NativeCommandBank::from([(
+            S::LeftStickRing,
+            NativeCommandProgram {
+                commands: vec![
+                    NativeCommand {
+                        id: 1,
+                        target: T::A,
+                        activator: NativeActivator::Press,
+                        subcommands: vec![],
+                    },
+                    NativeCommand {
+                        id: 2,
+                        target: T::B,
+                        activator: NativeActivator::DoublePress { window_ms: 200 },
+                        subcommands: vec![],
+                    },
+                ],
+            },
+        )]);
+        let menus = NativeMenus::from([(
+            NativeMenuPage::Radial,
+            NativeMenuBinding {
+                source: Some(S::LeftStickClick),
+                targets: vec![T::Lb, T::Rb, T::Start, T::Back],
+            },
+        )]);
+        let lease = (1, 2, 3, 4);
+        let route = Some((lease, Some(7), None, &entries, &commands));
+        let menu_route = Some(((lease, 7), &menus));
+        let linear = StickCurveConfig {
+            inner_deadzone: 0.0,
+            outer_deadzone: 1.0,
+            ..Default::default()
+        };
+        let config = [DualStageTriggerConfig {
+            mode: TriggerResponseMode::SimpleThreshold,
+            soft_pull_threshold: 0.25,
+            full_pull_threshold: 0.90,
+            ..Default::default()
+        }; 2];
+        let mut gate = NativeSourceGate::default();
+        let start = ActionDeviceInstant::now();
+        let mut sample = |ms, lx: i16, rx: i16, rt, menu_down, expected_blocked, expected: u16| {
+            let now = start + ActionDeviceDuration::from_millis(ms);
+            let sticks = [lx, 0, rx, 0];
+            let shape = |x: i16| {
+                (apply_stick_curve(f32::from(x) / 32767.0, 0.0, &linear).0 * 32767.0).round()
+                    as i16
+            };
+            let mut out = VirtualPadState {
+                lx: shape(lx), rx: shape(rx), lt: 61, rt: 117, ..Default::default()
+            };
+            let buttons = if menu_down { 0x0040 } else { 0 };
+            let pads = [Default::default(); 2];
+            let (triggers, trigger_blocked) = gate.sample_native_sources(
+                route, buttons, [0, rt], config, 0.1, pads, [None; 2], [true; 2], now,
+            );
+            let held = super::super::NativeMenuGate::physical_held(buttons, pads);
+            let menu = gate.menu.project(menu_route, triggers, held, sticks, pads);
+            assert_eq!(menu.sticks, u8::from(menu_down), "frame {ms}: actual menu ownership");
+            let (rings, ring_blocked) = gate.sample_stick_rings(
+                route, sticks, out, menu.sticks, now, [linear; 2],
+            );
+            let projection = gate.project_programs(
+                route, triggers | rings, menu.reserved | trigger_blocked | ring_blocked, now,
+            );
+            menu.neutralize_sticks(&mut out);
+            projection.apply(&mut out);
+            menu.input.apply(&mut out);
+            assert_eq!(out.buttons, expected, "frame {ms}: mapped targets");
+            assert_eq!(ring_blocked, expected_blocked, "frame {ms}: retired rings");
+            assert_eq!((out.lt, out.rt), (61, 117), "frame {ms}: analog trigger preserved");
+            assert_eq!(out.rx, shape(rx), "frame {ms}: opposite stick is not consumed");
+            assert_eq!(out.lx, if menu_down { 0 } else { shape(lx) });
+        };
+        let (a, b, x, y, up, rb) =
+            (T::A.mask(), T::B.mask(), T::X.mask(), T::Y.mask(), T::Up.mask(), T::Rb.mask());
+        let left = S::LeftStickRing.bit();
+        let right = S::RightStickRing.bit();
+
+        sample(0,      0,      0,      0, false, left | right, 0);
+        sample(10, 26_214, 26_214, 29_491, false, 0, a | up | x | y);
+        sample(20, 22_936, 22_937, 28_835, false, 0, up | x | y); // prime left pair
+        sample(30, 26_214, 22_937, 28_835, true,  left, rb | up | x | y);
+        sample(40,-26_214, 22_937, 28_834, true,  left, rb | up | x);
+        sample(50,-26_214, 22_937, 29_490, false, left, up | x); // first after menu, still held
+        sample(60,  6_554, 22_937, 29_491, false, left, up | x | y); // not physically neutral
+        sample(70, 26_214, 22_937, 28_835, false, left, up | x | y);
+        sample(80,  6_553, 22_937, 28_835, false, left, up | x | y); // inert neutral witness
+        sample(90, 26_213, 22_937, 28_835, false, 0, up | x | y); // one count short
+        sample(100,26_214, 22_937, 28_835, false, 0, a | up | x | y); // old pair cannot replay
+        sample(110,22_936, 22_937, 28_835, false, 0, up | x | y);
+        sample(120,26_214, 22_937, 28_835, false, 0, a | b | up | x | y); // genuinely new pair
+        sample(130,    0,      0,      0, false, 0, 0);
+    }
 }

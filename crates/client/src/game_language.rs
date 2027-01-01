@@ -267,6 +267,12 @@ fn fallbacks(lang: &str) -> &'static [&'static str] {
         "sc_schinese" | "sc-schinese" => &["schinese", "tchinese"],
         "korean" => &["koreana"],
         _ => {
+            // A missing subtag makes this a malformed locale, not a
+            // platform-language alias. Preserve opaque saved keys and do
+            // not infer a supported variant from a broken UI locale.
+            if lang.split(['-', '_']).any(str::is_empty) {
+                return &[];
+            }
             let mut parts = lang.split(['-', '_']);
             match parts.next().unwrap_or("") {
                 "zh" => {
@@ -1016,6 +1022,38 @@ mod tests {
         assert_eq!(for_runtime(Some(&app), Some("fr"), Some("ja-JP")).current, "japanese");
         assert_eq!(resolve(Some(&app), "", None, Some("zh-HK")).current, "tchinese");
         assert_eq!(resolve(Some(&app), "", None, Some("zh-Hans-TW")).current, "schinese");
+    }
+
+    #[test]
+    fn m49r_missing_locale_subtag_never_becomes_a_game_language_choice() {
+        let app = title(&[
+            "english", "schinese", "tchinese", "portuguese", "brazilian",
+            "spanish", "latam", "koreana",
+        ]);
+        for (bad, good, expected) in [
+            ("zh--TW", "zh-Hant-TW", "tchinese"),
+            ("pt_BR_", "pt-Latn-BR", "brazilian"),
+            ("es--419", "es-Latn-419", "latam"),
+            ("ko--KR", "ko-KR", "koreana"),
+        ] {
+            let opaque = bad.to_ascii_lowercase();
+            assert_eq!(canonical_token(bad).as_deref(), Some(opaque.as_str()));
+            assert_eq!(canonical_token(good).as_deref(), Some(expected));
+
+            // Only real supported game keys are candidates. A malformed
+            // UI preference cannot favor either neighboring locale variant.
+            for selected in [
+                resolve(Some(&app), "", None, Some(bad)),
+                for_runtime(Some(&app), None, Some(bad)),
+            ] {
+                assert_eq!(selected.current, "english");
+                assert_eq!(selected.available, choices(&app));
+            }
+            let saved = resolve(Some(&app), bad, None, Some(good));
+            assert_eq!(saved.current, opaque);
+            assert!(!choices(&app).contains(&saved.current));
+            assert_eq!(for_runtime(Some(&app), Some(bad), Some("english")).current, "english");
+        }
     }
 
     #[test]

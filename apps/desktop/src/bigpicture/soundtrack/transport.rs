@@ -2754,4 +2754,169 @@ mod tests {
         assert_eq!(plan.after(PlaybackIntent::Album, 0), Some(plan.order[1]));
         assert!(active.claim_album_end(5, &grant, now));
     }
+
+    #[test]
+    fn m49l_next_previous_same_title_keeps_exact_generation_and_metadata() {
+        // No file is opened: the handle is a synthetic metadata sentinel.
+        // These entries deliberately have the same displayed title and length.
+        let tracks = [
+            Track { rel: "Disc 1/01.flac".into(), title: "Fixture".into(),
+                format: "flac", stamp: Stamp(1, 11, 42, 7, 8) },
+            Track { rel: "Disc 2/01.flac".into(), title: "Fixture".into(),
+                format: "flac", stamp: Stamp(1, 21, 42, 7, 8) },
+        ];
+        let grant = Grant { owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None) };
+        let token = 5;
+        let mut active = Active::new(grant.clone(), token);
+        let origin = active.grant_seen_at;
+        let at = |ms| origin.plus(Duration::from_millis(ms));
+        let plan = PlaybackPlan::new(tracks.len());
+        let snapshot = |idx: usize, generation: u64| {
+            let (can_next, can_previous) = plan.skip_availability(PlaybackIntent::Album, idx).unwrap();
+            Snapshot { app_id: grant.app_id, title: tracks[idx].title.clone(),
+                paused: false, can_next, can_previous, generation }
+        };
+        let values = |idx: usize| ClockValues::new(Some(1_000), Some(if idx == 0 { 10_000 } else { 20_000 }), true);
+        let settings = |idx: usize| PlayerSettings { mix: PlayerMix { volume: Some(if idx == 0 { 20 } else { 40 }),
+            muted: Some(idx == 1) }, album: true, can_shuffle: true, ..Default::default() };
+        let publish = |active: &mut Active, idx: usize, generation: u64, seen: ClockStamp| {
+            assert!(active.worker_clock_readback(token, &grant, generation, Some(snapshot(idx, generation)),
+                &tracks[idx].rel, Some(values(idx)), seen));
+            assert!(active.worker_settings_readback(token, &grant, generation, settings(idx), seen));
+        };
+        publish(&mut active, 0, 6, at(1));
+
+        for (idx, target, generation, successor, action, base_ms) in [
+            (0, 1, 6, 7, Transport::Next, 10),
+            (1, 0, 7, 8, Transport::Previous, 20),
+        ] {
+            assert!(active.published_view_at(at(base_ms)).is_some_and(|v| v.generation == generation));
+            let mut queued = None;
+            assert!(enqueue_transport(&mut active, generation, action, at(base_ms), |t, ticket| {
+                assert_eq!(t, token);
+                queued = Some(ticket);
+                true
+            }));
+            let queued = queued.unwrap();
+            let ticket = active.consume_pending(queued, at(base_ms + 1)).unwrap();
+            assert!(active.published_view_at(at(base_ms + 1)).is_none());
+
+            let prepared = prepare_skip(&plan, PlaybackIntent::Album, idx, action,
+                || active.skip_preflight_current(token, &grant, ticket, at(base_ms + 2)),
+                |requested| {
+                    assert_eq!(requested, target);
+                    let track = &tracks[requested];
+                    validate_entry(track, |rel| {
+                        assert_eq!(rel, tracks[target].rel.as_path());
+                        Ok((track.stamp, true, track.stamp))
+                    })
+                }).unwrap();
+            let next = prepared.handoff(generation, |retired| {
+                assert_eq!(retired, generation);
+                Ok(())
+            }, |prepared_idx, handle| {
+                assert_eq!(prepared_idx, target);
+                assert_eq!(handle, tracks[target].stamp);
+                assert!(active.skip_preflight_current(token, &grant, ticket, at(base_ms + 3)));
+                assert!(active.close_readback(generation));
+                Ok(successor)
+            }).unwrap();
+
+            // Even a fresh timestamp from the closed predecessor cannot make
+            // an old clock/toggle or output status visible during the handoff.
+            let late = at(base_ms + 4);
+            assert!(!active.worker_clock_readback(token, &grant, generation, Some(snapshot(idx, generation)),
+                &tracks[idx].rel, Some(values(idx)), late));
+            assert!(!active.worker_settings_readback(token, &grant, generation, settings(idx), late));
+            assert!(!active.note_output_unknown(token, &grant, generation, late));
+            assert!(active.clock_view(late).is_none());
+            publish(&mut active, target, next, at(base_ms + 5));
+            assert!(active.pending.is_none());
+            assert!(active.consume_pending(queued, at(base_ms + 6)).is_none());
+
+            for old in 6..next {
+                // In the return leg the first A's path and display title are
+                // identical to the new A. Only the new generation owns them.
+                let old_idx = if old == 6 { 0 } else { 1 };
+                assert!(!active.worker_clock_readback(token, &grant, old, Some(snapshot(old_idx, old)),
+                    &tracks[old_idx].rel, Some(values(old_idx)), at(base_ms + 7)));
+                assert!(!active.worker_settings_readback(token, &grant, old, settings(old_idx), at(base_ms + 7)));
+            }
+            let DetailReadback::Ready(view, clock, Some(mix)) = active.detail_view(grant.app_id, &grant.root,
+                |clock| clock.matches_track(&grant.root, &grant.root.join(&tracks[target].rel)), at(base_ms + 8)).unwrap()
+                else { panic!("the exact successor must supply positive readback") };
+            assert_eq!(view, snapshot(target, successor));
+            assert_eq!(clock.duration_ms, values(target).duration_ms);
+            assert_eq!(clock.generation, successor);
+            assert_eq!(mix, settings(target));
+            assert!(active.detail_view(grant.app_id, &grant.root,
+                |clock| clock.matches_track(&grant.root, &grant.root.join(&tracks[idx].rel)), at(base_ms + 8)).is_none());
+        }
+    }
+
+    #[test]
+    fn m49l_revoked_access_during_metadata_preflight_cannot_represent_playable() {
+        let grant = Grant { owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None) };
+        let track = Track { rel: "Disc 2/01.flac".into(), title: "Fixture".into(),
+            format: "flac", stamp: Stamp(1, 21, 42, 7, 8) };
+        for changed_entry in [false, true] {
+            let token = 5;
+            let mut active = Active::new(grant.clone(), token);
+            let at = active.grant_seen_at;
+            let now = |ms| at.plus(Duration::from_millis(ms));
+            let snapshot = Snapshot { app_id: grant.app_id, title: "Fixture".into(), paused: false,
+                can_next: true, can_previous: false, generation: 6 };
+            let values = ClockValues::new(Some(1_000), Some(10_000), true);
+            assert!(active.worker_clock_readback(token, &grant, 6, Some(snapshot.clone()),
+                Path::new("Disc 1/01.flac"), Some(values), now(1)));
+            let mut queued = None;
+            assert!(enqueue_transport(&mut active, 6, Transport::Next, now(2), |_, ticket| {
+                queued = Some(ticket);
+                true
+            }));
+            let ticket = active.consume_pending(queued.unwrap(), now(3)).unwrap();
+            let shared = Arc::new(Mutex::new(Some(active)));
+            let live = || shared.lock().unwrap().as_ref().is_some_and(|a|
+                a.skip_preflight_current(token, &grant, ticket, now(4)));
+            let opened = std::cell::Cell::new(0);
+            let prepared = prepare_skip(&PlaybackPlan::new(2), PlaybackIntent::Album, 0, Transport::Next,
+                live, |requested| {
+                    assert_eq!(requested, 1);
+                    opened.set(opened.get() + 1);
+                    validate_entry(&track, |rel| {
+                        assert_eq!(rel, track.rel.as_path());
+                        // A catalogue revocation while the exact metadata
+                        // request is outstanding clears the live grant.
+                        retain_grant(&mut shared.lock().unwrap(), |_| None);
+                        let stamp = if changed_entry { Stamp(1, 22, 42, 7, 8) } else { track.stamp };
+                        Ok((stamp, true, stamp))
+                    })
+                });
+            assert!(prepared.is_none());
+            assert_eq!(opened.get(), 1); // no fallback entry was inspected
+            assert!(!current(&shared, token));
+            assert!(shared.lock().unwrap().is_none());
+
+            // Same app/root, renewed catalog identity and a new token. Late
+            // old transport callbacks and old retirement cannot populate it.
+            let replacement = Grant { catalog_turn: grant.catalog_turn + 1, ..grant.clone() };
+            *shared.lock().unwrap() = Some(Active::new(replacement.clone(), 9));
+            retire(&shared, token);
+            let mut slot = shared.lock().unwrap();
+            let fresh = slot.as_mut().unwrap();
+            let seen = fresh.grant_seen_at.plus(Duration::from_millis(1));
+            assert!(!fresh.worker_clock_readback(token, &grant, 6, Some(snapshot.clone()),
+                &track.rel, Some(values), seen));
+            assert!(!fresh.worker_settings_readback(token, &grant, 6, PlayerSettings::default(), seen));
+            assert!(fresh.clock_view(seen).is_none());
+            assert!(fresh.detail_view(grant.app_id, &grant.root, |_| true, seen).is_none());
+            assert!(fresh.worker_clock_readback(9, &replacement, 10, Some(Snapshot {
+                generation: 10, ..snapshot.clone()
+            }), &track.rel, Some(values), seen));
+            assert!(fresh.clock_view(seen).is_some_and(|clock| clock.generation == 10
+                && clock.matches_track(&replacement.root, &replacement.root.join(&track.rel))));
+        }
+    }
 }

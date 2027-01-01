@@ -1405,4 +1405,50 @@ mod tests {
         assert_eq!(after_exit.active_transition_kind(), Some(TransitionKind::GameExit));
         assert_eq!(after_exit.repaint_wait_ms(135), Some(10));
     }
+
+    #[test]
+    fn m49l_exit_boundary_ignores_drawer_evidence_until_current_foreground() {
+        let mut w = ScanoutWatchdog::new(WatchdogConfig {
+            blank_frame_deadline_ms: 10,
+            ..Default::default()
+        });
+        w.begin_game_launch(100);
+        w.begin_overlay_drawer_close(105);
+        // Two repaint attempts for the old drawer window are not exit attempts.
+        assert_eq!(w.poll_deadline(110), SwapchainRecoveryAction::RequestCompositorRepaint);
+        assert_eq!(w.poll_deadline(130), SwapchainRecoveryAction::RequestCompositorRepaint);
+        w.begin_game_exit(125); // new owner, despite delayed delivery after timer
+        assert_eq!(w.active_transition_kind(), Some(TransitionKind::GameExit));
+        assert_eq!(w.repaint_wait_ms(130), Some(10));
+
+        // A queued old launch and rapid drawer churn cannot replace the exit.
+        w.begin_game_launch(124);
+        w.begin_overlay_drawer_close(131);
+        w.begin_display_transition(132);
+        w.begin_workspace_return(133);
+        w.begin_game_exit(134);
+        assert_eq!(w.active_transition_kind(), Some(TransitionKind::GameExit));
+        assert!(!w.confirm_drawer_window(12, 12));
+        assert_eq!(w.poll_deadline(139), SwapchainRecoveryAction::None);
+        assert_eq!(w.poll_deadline(140), SwapchainRecoveryAction::RequestCompositorRepaint);
+        // The old foreground callback arrives after that timer has fired.
+        w.record_present(PresentOutcome::OkForeground, 139);
+        assert_eq!(w.active_transition_kind(), Some(TransitionKind::GameExit));
+        assert_eq!(w.repaint_wait_ms(140), Some(20));
+
+        w.record_present(PresentOutcome::OkForeground, 141);
+        assert_eq!(w.active_transition_kind(), None);
+        assert_eq!(w.repaint_wait_ms(141), None);
+        assert_eq!(w.health_summary().healthy_presents, 0);
+
+        w.begin_overlay_drawer_close(142);
+        w.record_present(PresentOutcome::OkForeground, 143);
+        assert!(w.health_summary().transition_pending);
+        assert!(!w.confirm_drawer_window(12, 11));
+        assert!(w.confirm_drawer_window(12, 12));
+        assert!(!w.confirm_drawer_window(12, 12));
+        assert_eq!(w.health_summary().blank_frame_recoveries, 3);
+        assert_eq!(w.health_summary().total_recreate_events, 0);
+        assert!(!w.health_summary().safe_refresh_60hz_active);
+    }
 }

@@ -1876,4 +1876,96 @@ mod tests {
         assert!(m44r_menu_scene(&returned, None, super::super::MenuPhase::Returned).is_none(),
             "two overflowing edges do not prove a matching workspace bottom");
     }
+    #[test]
+    fn m49l_menu_witness_tracks_current_output_and_workspace_through_reflow() {
+        use super::super::MenuPhase::{Before, Exclusive, Returned};
+
+        let full = (-1536, 120, 1536, 864);
+        let double_titlebar = (-1536, 168, 1536, 816);
+        let before = m44r_menu_tree(full, full, true, false);
+        let original = m44r_menu_scene(&before, None, Before).expect("original fullscreen tile");
+
+        // A physical output can move in the array without changing its identity.
+        // A floating dialog on an inactive workspace is not a local co-resident.
+        let inactive = json!({
+            "id": 41, "type": "output", "name": "DP-2", "active": false,
+            "current_workspace": "8", "nodes": [{
+                "id": 42, "type": "workspace", "name": "8", "output": "DP-2",
+                "nodes": [], "floating_nodes": [floating(43, 801, false)]
+            }]
+        });
+        let mut covered = m44r_menu_tree(full, double_titlebar, false, true);
+        covered["nodes"].as_array_mut().unwrap().insert(0, inactive);
+        let covered_workspace = &mut covered["nodes"][1]["nodes"][0];
+        covered_workspace["nodes"][0]["nodes"][0]["deco_rect"]["height"] = json!(24);
+        covered_workspace["nodes"][0]["nodes"][0]["border"] = json!("normal");
+        assert!(m44r_menu_scene(&covered, Some(&original), Exclusive).is_some());
+        assert!(m44r_menu_scene(&covered, Some(&original), Returned).is_none());
+
+        let mut returned = covered.clone();
+        returned["nodes"][1]["nodes"][0]["nodes"][0]["nodes"][0]["focused"] = json!(true);
+        assert!(m44r_menu_scene(&returned, Some(&original), Returned).is_some());
+
+        let mut second_active_output = returned.clone();
+        second_active_output["nodes"][0]["active"] = json!(true);
+        assert!(m44r_menu_scene(&second_active_output, Some(&original), Returned).is_none());
+
+        let mut hidden_workspace = returned.clone();
+        hidden_workspace["nodes"][1]["nodes"][0]["visible"] = json!(false);
+        assert!(m44r_menu_scene(&hidden_workspace, Some(&original), Returned).is_none());
+
+        let mut on_other_workspace = returned.clone();
+        let output = &mut on_other_workspace["nodes"][1];
+        output["current_workspace"] = json!("2");
+        output["nodes"].as_array_mut().unwrap().push(workspace(33, "2", false, vec![], vec![]));
+        // A stale focused leaf, and even a stale root focus chain, cannot make
+        // workspace 1 current while the output reports workspace 2.
+        assert!(m44r_menu_scene(&on_other_workspace, Some(&original), Returned).is_none());
+
+        let mut popup = returned.clone();
+        popup["nodes"][1]["nodes"][0]["nodes"][0]["floating_nodes"] =
+            json!([floating(DIALOG.id, DIALOG.pid, false)]);
+        assert!(m44r_menu_scene(&popup, Some(&original), Returned).is_none());
+
+        let mut narrow = returned.clone();
+        narrow["nodes"][1]["nodes"][0]["nodes"][0]["nodes"][0]["rect"]["width"] = json!(1535);
+        assert!(m44r_menu_scene(&narrow, Some(&original), Returned).is_none());
+
+        let moved = (0, -240, 1280, 720);
+        let mut relocated = m44r_menu_tree(moved, (0, -192, 1280, 672), false, false);
+        relocated["nodes"][0]["name"] = json!("DP-1");
+        relocated["nodes"][0]["nodes"][0]["output"] = json!("DP-1");
+        assert!(m44r_menu_scene(&relocated, Some(&original), Returned).is_none());
+        let mut reopened = m44r_menu_tree(moved, moved, true, false);
+        reopened["nodes"][0]["name"] = json!("DP-1");
+        reopened["nodes"][0]["nodes"][0]["output"] = json!("DP-1");
+        let fresh = m44r_menu_scene(&reopened, None, Before).expect("fresh relocated scene");
+        assert!(m44r_menu_scene(&relocated, Some(&fresh), Returned).is_some());
+    }
+
+    #[test]
+    fn m49l_scaled_park_stacks_require_full_width_and_exact_titlebar_inset() {
+        let output = json!({
+            "id": 70, "transform": "270", "scale": 1.25,
+            "current_mode": {"width": 1080, "height": 1920},
+            "rect": {"x": 0, "y": 0, "width": 1536, "height": 864}
+        });
+        let geometry = ParkGeometry::from_output(&output).expect("exact physical-mode witness");
+        let tile = |top, width, height| json!({
+            "rect": {"x": 0, "y": top, "width": width, "height": height},
+            "deco_rect": {"height": 24}
+        });
+        for (top, width, height, expected) in [
+            (0, 1536, 864, true),
+            (24, 1536, 840, true),
+            (48, 1536, 816, true),
+            (47, 1536, 817, false),
+            (48, 1535, 816, false),
+            (48, 1536, 815, false),
+        ] {
+            let node = tile(top, width, height);
+            assert_eq!(geometry.stacked_tile(&node, super::rect(&node).unwrap()), expected,
+                "top={top}, width={width}, height={height}");
+        }
+    }
 }

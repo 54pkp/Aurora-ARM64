@@ -774,6 +774,36 @@ mod tests {
     }
 
     #[test]
+    fn m49r_revisit_refresh_retires_only_the_replaced_activity_lease() {
+        use crate::Event;
+        let mut s = fixture_news_state();
+        let a = news_read(s.refresh_app_user_news(42, "english").unwrap());
+        let b = news_read(s.refresh_app_user_news(43, "english").unwrap());
+        s.apply(&Event::DetailUserNews { read: a.clone(), result: Ok(fixture_news(42, 1)) });
+        let retained_a = s.detail_news_snapshot(42, "english").unwrap().clone();
+        assert!(retained_a.is_live());
+
+        // B's response may arrive after the UI returns to A, but revoking A's
+        // old evidence must not revoke B's independent in-flight read.
+        let a2 = news_read(s.refresh_app_user_news(42, "english").unwrap());
+        assert!(!retained_a.is_live());
+        assert!(s.detail_news_snapshot(42, "english").is_none());
+        s.apply(&Event::DetailUserNews { read: a.clone(), result: Ok(fixture_news(42, 9)) });
+        assert!(s.detail_news_snapshot(42, "english").is_none());
+        s.apply(&Event::DetailUserNews { read: b, result: Ok(fixture_news(43, 2)) });
+        let retained_b = s.detail_news_snapshot(43, "english").unwrap().clone();
+
+        s.apply(&Event::DetailUserNews { read: a2, result: Ok(fixture_news(42, 3)) });
+        let next_a = s.detail_news_snapshot(42, "english").unwrap();
+        assert!(next_a.is_live() && retained_b.is_live());
+        assert_ne!(next_a.serial, retained_a.serial);
+        assert_eq!(s.detail_news_snapshot(43, "english").unwrap().serial, retained_b.serial);
+        s.apply(&Event::DetailUserNews { read: a, result: Err("late synthetic failure".into()) });
+        assert_eq!(s.app_user_news.get(&(42, "english".into())), Some(&Some(Ok(fixture_news(42, 3)))));
+        assert_eq!(s.app_user_news.get(&(43, "english".into())), Some(&Some(Ok(fixture_news(43, 2)))));
+    }
+
+    #[test]
     fn w52_detail_news_rejects_mismatched_key_and_transport_or_login_before_readback() {
         use crate::{Event, Link};
         let mut s = fixture_news_state();

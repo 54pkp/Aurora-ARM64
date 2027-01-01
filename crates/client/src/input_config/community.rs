@@ -1612,6 +1612,81 @@ mod tests {
     }
 
     #[test]
+    fn m49r_cross_game_and_adjacent_review_keep_existing_choice_until_fresh_receipt() {
+        let owner = (1_u64 << 32) | 7;
+        let scope = (owner, 14, 0);
+        let preferences = 17;
+        let key_a = LayoutRequest { account: 7, app_id: 41, request_id: 10 };
+        let key_b = LayoutRequest { app_id: 73, request_id: 11, ..key_a };
+        let key_next = LayoutRequest { request_id: 12, ..key_b };
+        let key_retry = LayoutRequest { request_id: 13, ..key_b };
+        let mut selections = super::super::Selections::default();
+        let prior_a = BindingChoice::Community(100);
+        let prior_b = BindingChoice::Community(200);
+        super::super::update_selection(&mut selections, key_a.app_id, prior_a.clone());
+        super::super::update_selection(&mut selections, key_b.app_id, prior_b.clone());
+
+        let make_ticket = |key: LayoutRequest, id, handle| CommunityDownload {
+            key, id, owner, login: scope.1, revision: 1, preferences,
+            source_version: (7, handle, Some(4)),
+            retired: Arc::new(AtomicBool::new(false)), receipt: Arc::new(OnceLock::new()),
+        };
+        let detail = |id, handle| PublishedFileDetails {
+            publishedfileid: Some(id), creator: Some(7), hcontent_file: Some(handle),
+            time_updated: Some(4), title: Some("Same title".into()), ..Default::default()
+        };
+        let mut book = DownloadBook::default();
+        let a = make_ticket(key_a, 9, 700);
+        let b = make_ticket(key_b, 9, 701);
+        let neighbor = make_ticket(key_next, 10, 702);
+        let old = detail(9, 700);
+        let first = detail(9, 701);
+        let next = detail(10, 702);
+        assert!(a.matches_detail(&old) && b.matches_detail(&first) && neighbor.matches_detail(&next));
+        assert!(!b.matches_detail(&old), "same public id and title do not make the old details current");
+        assert!(!neighbor.matches_detail(&first), "adjacent card with the same title is not the reviewed card");
+
+        // Only this test's synchronous actor fixture attaches successful receipts.
+        // Use the actual reservations and keep the old game live in the book:
+        // opening another game is not by itself a transport retirement.
+        let stamp_a = book.begin(key_a, 9, scope).unwrap();
+        let callback_a = a.clone();
+        assert!(a.receipt.set(DownloadLease { key: key_a, id: 9, stamp: stamp_a.clone() }).is_ok());
+        a.retire_preview();
+        let stamp_b = book.begin(key_b, 9, scope).unwrap();
+        assert!(book.current(key_a, &stamp_a));
+        assert!(!callback_a.apply_in(owner, key_a, &BindingChoice::Community(9), &book, &mut selections, preferences),
+            "explicitly cancelled first-game preview cannot apply even before its lease drops");
+        assert!(!callback_a.apply_in(owner, key_b, &BindingChoice::Community(9), &book, &mut selections, preferences));
+        assert!(b.receipt.set(DownloadLease { key: key_b, id: 9, stamp: stamp_b.clone() }).is_ok());
+
+        let stamp_next = book.begin(key_next, 10, scope).unwrap();
+        assert!(!b.apply_in(owner, key_b, &BindingChoice::Community(9), &book, &mut selections, preferences),
+            "older success cannot replace the active game's previous choice after adjacent review");
+        book.end(key_b, &stamp_b);
+        assert!(book.current(key_next, &stamp_next), "old cleanup leaves the current review reserved");
+        // A failed fetch/version review does not attach a success receipt. A
+        // matching-looking confirmation must not update either choice/revision.
+        assert!(!neighbor.apply_in(owner, key_next, &BindingChoice::Community(10), &book, &mut selections, preferences));
+        assert_eq!(selections.choices[&key_a.app_id], prior_a);
+        assert_eq!(selections.choices[&key_b.app_id], prior_b);
+        assert_eq!(selections.revisions[&key_a.app_id], 1);
+        assert_eq!(selections.revisions[&key_b.app_id], 1);
+
+        let retry = make_ticket(key_retry, 10, 702);
+        let stamp_retry = book.begin(key_retry, 10, scope).unwrap();
+        assert!(retry.matches_detail(&next));
+        assert!(retry.receipt.set(DownloadLease { key: key_retry, id: 10, stamp: stamp_retry }).is_ok());
+        let choice = BindingChoice::Community(10);
+        assert!(retry.apply_in(owner, key_retry, &choice, &book, &mut selections, preferences));
+        assert!(!retry.apply_in(owner, key_retry, &choice, &book, &mut selections, preferences));
+        assert_eq!(selections.choices[&key_a.app_id], prior_a);
+        assert_eq!(selections.choices[&key_b.app_id], choice);
+        assert_eq!(selections.revisions[&key_a.app_id], 1);
+        assert_eq!(selections.revisions[&key_b.app_id], 2);
+    }
+
+    #[test]
     fn w52_first_poll_after_reconnect_never_reacquires_a_reused_request() {
         let key = LayoutRequest { account: 7, app_id: 41, request_id: 10 };
         let ticket = CommunityDownload {
