@@ -10638,6 +10638,8 @@ fn show_with_geometry(
                     let game_audio_gesture_allowed = child_pan_owner.is_some()
                         && !(pan_blocked || wheel_in_body || input.stick != 0.0);
                     let navigate = steam_quick_settings_rows(
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        ui,
                         &mut rows,
                         bp,
                         f,
@@ -16911,8 +16913,75 @@ fn steam_qam_output_row(
     consumed
 }
 
+// A stock-row reveal borrows the input frame, not the audio visit.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativeAudioPaint {
+    Inactive,
+    Reveal,
+    Live,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl NativeAudioPaint {
+    fn for_parent(parent_active: bool, current_visit: bool, input_clear: bool, revealing: bool) -> Self {
+        if !parent_active || !current_visit || !input_clear {
+            Self::Inactive
+        } else if revealing {
+            Self::Reveal
+        } else {
+            Self::Live
+        }
+    }
+}
+
+// Keep the real gain/mute row shapes (including long labels) on a passive paint.
+// The disabled child has its own focus collection: it cannot register anything
+// in the real drawer, add probe targets, or turn old pointer/axis input into a write.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn with_qam_mixer_rows<R>(
+    rows: &mut DrawerRows<'_>,
+    reveal_ui: Option<&Ui>,
+    draw: impl FnOnce(&mut DrawerRows<'_>) -> R,
+) -> R {
+    let Some(ui) = reveal_ui else { return draw(rows) };
+    debug_assert!(!ui.is_enabled());
+    let mut focus = Focus::default();
+    let mut passive = DrawerRows {
+        ui, focus: &mut focus, active: true, theme: rows.theme,
+        clip: rows.clip, span: rows.span, y: rows.y, s: rows.s,
+        place: rows.place, open_style: rows.open_style,
+    };
+    let result = draw(&mut passive);
+    rows.y = passive.y;
+    result
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn paint_qam_mixer_reveal(
+    mixer: &mut app_volume_target::Mixer,
+    passive: &mut DrawerRows<'_>,
+    publication: Option<app_volume_target::Publication<'_>>,
+    pending: bool,
+) {
+    debug_assert!(!passive.ui.is_enabled());
+    mixer.retire_route_gestures();
+    let intent = mixer.draw(passive, Step { item: None, delta: 0 }, publication, false, pending);
+    debug_assert!(intent.is_none() && mixer.probe_targets().is_empty());
+}
+
+// Native stock navigation owns its confirm through the landing paint. The
+// outer scroller receives the original content-relative offer exactly once.
+fn take_stock_row_reveal(ctx: &egui::Context, focus: &mut Focus) -> (Option<(Id, Rect)>, bool) {
+    let settled = quick_settings::row_reveal_focus_committed(ctx);
+    let offer = quick_settings::take_row_reveal(ctx);
+    if offer.is_some() || settled { focus.take_press(); }
+    (offer, settled)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn steam_quick_settings_rows(
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))] parent: &mut Ui,
     rows: &mut DrawerRows<'_>,
     bp: &mut BigPicture,
     f: &mut Frame<'_>,
@@ -17388,10 +17457,8 @@ fn steam_quick_settings_rows(
     // Consume exactly this native Quick Settings pass's row reveal once,
     // before any following host/audio/recording rows can consume the same A.
     // The outer scroller receives the already-content-relative rectangle.
-    *revealed_row_focused=quick_settings::row_reveal_focus_committed(&ctx);
-    *pending_row_reveal=quick_settings::take_row_reveal(&ctx);
-    let revealing=pending_row_reveal.is_some() || *revealed_row_focused;
-    if revealing { rows.focus.take_press(); }
+    (*pending_row_reveal, *revealed_row_focused) = take_stock_row_reveal(&ctx, rows.focus);
+    let revealing = pending_row_reveal.is_some() || *revealed_row_focused;
     if navigation_only { *action_admitted = true; }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
@@ -17421,12 +17488,30 @@ fn steam_quick_settings_rows(
         // a child must not republish an invocation on a blocked QAM frame.
         // Still paint each current child exactly once on a reveal, inert.
         let rows_were_active = rows.active;
-        rows.active = rows_were_active && audio_ready && input_clear && !revealing;
+        let owner = controls.presented_audio_owner();
+        let audio_paint = NativeAudioPaint::for_parent(rows_were_active, audio_ready && owner.is_some(),
+            input_clear && rows.ui.is_enabled() && rows.ui.is_visible()
+                && super::handoff::focused(&ctx) && !ctx.will_discard(), revealing);
+        // The parent usually already retires an invalid visit. In particular,
+        // a child can have been retired between that proof and this paint.
+        // Only a proved reveal must bypass the retire path.
+        if audio_ready && audio_paint == NativeAudioPaint::Inactive {
+            controls.sync_audio_scope(bp, f, false);
+        }
+        let owner = owner.filter(|_| audio_paint != NativeAudioPaint::Inactive);
+        rows.active = audio_paint == NativeAudioPaint::Live;
         free &= !steam_qam_output_row(rows, bp, f, step, drag_scope, qam_output,
             free && audio_ready);
-        free &= !controls.show_game_volume(rows, bp, f, step, free && audio_ready);
-        free &= !controls.show_mic_mute(rows, bp, f, step, free && audio_ready);
-        free &= !controls.show_mixer(rows, bp, f, step, free && audio_ready);
+        // These siblings consume the parent's proved owner. An inert child must
+        // neither revoke the shared visit nor publish a new one.
+        free &= !controls.show_game_volume(rows, bp, f, step, free && audio_ready, owner);
+        free &= !controls.show_mic_mute(rows, bp, f, step, free && audio_ready, owner);
+        let reveal_ui = (audio_paint == NativeAudioPaint::Reveal).then(|| {
+            let mut body = clipped_child(parent, rows.ui.max_rect(), rows.ui.clip_rect());
+            body.disable();
+            body
+        });
+        free &= !controls.show_mixer(rows, bp, f, step, free && audio_ready, reveal_ui.as_ref());
         rows.active = rows_were_active && !revealing;
         let recording_page_before = bp.page_focus_epoch;
         free &= !recording.show(rows, bp, f, free, drawer_instance, drawer_visit);
@@ -25454,6 +25539,162 @@ fn qam_banner_top(tabs_bottom: f32, pane_bottom: f32, s: f32, steam_skin: bool) 
 mod tests {
     use super::*;
 
+    #[test]
+    fn m42q_audio_paint_requires_live_parent_visit_even_during_stock_reveal() {
+        use NativeAudioPaint::*;
+        assert_eq!(NativeAudioPaint::for_parent(true, true, true, false), Live);
+        assert_eq!(NativeAudioPaint::for_parent(true, true, true, true), Reveal);
+        for (active, owner, clear) in [
+            (false, true, true), (true, false, true), (true, true, false),
+        ] {
+            assert_eq!(NativeAudioPaint::for_parent(active, owner, clear, true), Inactive);
+            assert_eq!(NativeAudioPaint::for_parent(active, owner, clear, false), Inactive);
+        }
+    }
+
+    #[test]
+    fn m42q_reveal_uses_private_focus_but_keeps_real_row_geometry() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let mut focus = Focus::default();
+        let anchor = Id::new("m42q-stock-anchor");
+        let opener = Id::new("m42q-synthetic-opener");
+        let clip = Rect::from_min_size(pos2(13.0, 20.0), vec2(300.0, 240.0));
+        let mut heights = Vec::new();
+        for reveal in [false, true, true, false] {
+            focus.current = Some(anchor);
+            let mut observed = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                let body = clipped_child(ui, clip, clip);
+                let passive = reveal.then(|| {
+                    let mut child = clipped_child(ui, clip, clip);
+                    child.disable();
+                    child
+                });
+                let mut rows = DrawerRows { ui: &body, focus: &mut focus, theme: &theme,
+                    clip, span: Rangef::new(clip.left(), clip.right()), y: clip.top(), s: 1.5,
+                    active: !reveal, place: Place::Page, open_style: true };
+                let result = with_qam_mixer_rows(&mut rows, passive.as_ref(), |paint| {
+                    let prior = paint.focus.current;
+                    paint.focus.current = Some(opener);
+                    let row = paint.next_rect(48.0);
+                    (prior, paint.ui.is_enabled(), row)
+                });
+                observed = Some((result, rows.focus.current, rows.y - clip.top()));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let ((prior, enabled, rect), after, height) = observed.unwrap();
+            assert_eq!(prior, if reveal { None } else { Some(anchor) });
+            assert_eq!(enabled, !reveal);
+            assert_eq!(after, Some(if reveal { anchor } else { opener }));
+            assert_eq!(rect.height(), 72.0);
+            heights.push(height);
+        }
+        assert!(heights.iter().all(|h| *h == 87.0));
+    }
+
+    #[test]
+    fn m42q_mixer_reveal_revokes_tail_track_gesture_without_collapsing_real_rows() {
+        use app_volume_target::{AudioScope, Mixer, Publication, StreamBackend, TrackChange,
+            stamp_gain_direction};
+        use super::super::system::audio_mixer::{AppAudioStream, PulseStreamReceipt, PulseTrackOwner};
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        let owner = AudioScope { account: 1, login: 2, playing: Some(42), playing_revision: 5 };
+        let track = AppAudioStream {
+            stream_id: "42".into(), app_identity: Default::default(),
+            app_name: "Long synthetic tail track".into(), binary_name: "fixture".into(),
+            app_id: Some(42), secure_pid: Some(19),
+            pulse_receipt: Some(PulseStreamReceipt {
+                sink: 7, serial: 342, game: Some(42), process_pid: Some(19), secure_pid: Some(19),
+                observed_gain: true, observed_mute: Some(false),
+                track_owner: Some(PulseTrackOwner { daemon_cookie: 9, process_start: 732, sink_serial: 33 }),
+            }),
+            volume_pct: 26, muted: false,
+        };
+        let publication = Publication { streams: std::slice::from_ref(&track), owner: Some(owner),
+            backend: StreamBackend::ObservedPulseSinkInput };
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
+            super::super::steam_skin_switch::ActiveSkin::SteamGameMode));
+        ui::install_fonts(&ctx);
+        let theme = Theme::default();
+        let pane = Rect::from_min_size(pos2(300.0, 20.0), vec2(430.0, 660.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0));
+        let mut focus = Focus::default();
+        let mut mixer = Mixer::default();
+        let mut now = 1.0;
+        let mut run = |mixer: &mut Mixer, mode: NativeAudioPaint, selected: Option<Id>,
+            delta: i32, fresh: bool, events: Vec<Event>| {
+            now += 0.05;
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(now), screen_rect: Some(screen),
+                events, ..Default::default() }, |ui| {
+                let body = clipped_child(ui, pane, pane);
+                if let Some(id) = selected { focus.current = Some(id); }
+                focus.begin_drawer(&body, None, false, |_| false, false);
+                if fresh { stamp_gain_direction(&ctx, delta); }
+                let start = pane.top() + 10.0;
+                let mut rows = DrawerRows { ui: &body, focus: &mut focus, theme: &theme,
+                    clip: pane, span: Rangef::new(pane.left()+16.0, pane.right()-16.0),
+                    y: start, s: 1.5, place: Place::Page, active: mode == NativeAudioPaint::Live,
+                    open_style: true };
+                let intent = if mode == NativeAudioPaint::Reveal {
+                    let mut disabled = clipped_child(ui, body.max_rect(), body.clip_rect());
+                    disabled.disable();
+                    with_qam_mixer_rows(&mut rows, Some(&disabled), |passive| {
+                        paint_qam_mixer_reveal(mixer, passive, Some(publication), false);
+                    });
+                    None
+                } else {
+                    mixer.draw(&mut rows, Step { item: selected, delta }, Some(publication), true, false)
+                };
+                let first = rows.focus.first_drawer_page_item();
+                if let Some(id) = first { rows.focus.end(&[id], id); }
+                result = Some((intent, rows.y - start, first,
+                    rows.focus.focused().map(|(r, _)| r.center()), mixer.probe_targets().len()));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            result.expect("actual Mixer draw")
+        };
+        let initial = run(&mut mixer, NativeAudioPaint::Live, None, 0, false, vec![]);
+        let gain = initial.2.expect("real single tail track is navigable");
+        let idle = run(&mut mixer, NativeAudioPaint::Live, Some(gain), 0, false, vec![]);
+        let old = run(&mut mixer, NativeAudioPaint::Live, Some(gain), 1, true, vec![]).0
+            .expect("fresh settled track edit");
+        assert_eq!(old.authorize(publication), Some(("42", TrackChange::Volume(31))));
+        let center = idle.3.expect("track has real geometry");
+        let touch = |down| vec![
+            Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1),
+                phase: if down { TouchPhase::Start } else { TouchPhase::End }, pos: center, force: None },
+            Event::PointerMoved(center),
+            Event::PointerButton { pos: center, button: PointerButton::Primary,
+                pressed: down, modifiers: Modifiers::NONE },
+        ];
+        // Real short contact begins before the reveal. Its terminal up and
+        // even a nominally fresh directional stamp during the passive paint
+        // must not acquire any current control or probe.
+        let _ = run(&mut mixer, NativeAudioPaint::Live, Some(gain), 0, false, touch(true));
+        let painted = run(&mut mixer, NativeAudioPaint::Reveal, Some(gain), 1, true, touch(false));
+        assert!(painted.0.is_none() && painted.2.is_none() && painted.4 == 0);
+        assert!((painted.1 - idle.1).abs() < 0.1);
+        assert!(old.authorize(publication).is_none(), "old execution lease retired");
+        for delta in [-1, 1] {
+            let passive = run(&mut mixer, NativeAudioPaint::Reveal, Some(gain), delta, false, vec![]);
+            assert!(passive.0.is_none() && passive.2.is_none() && passive.4 == 0);
+            assert!((passive.1 - idle.1).abs() < 0.1);
+        }
+        for _ in 0..2 {
+            let repeated = run(&mut mixer, NativeAudioPaint::Live, Some(gain), 1, false, vec![]);
+            assert_eq!(repeated.2, Some(gain));
+            assert!(repeated.0.is_none(), "held repeat cannot revive pre-reveal track proof");
+        }
+        let fresh = run(&mut mixer, NativeAudioPaint::Live, Some(gain), 1, true, vec![]).0
+            .expect("new direction on the same settled tail track");
+        assert_eq!(fresh.authorize(publication), Some(("42", TrackChange::Volume(31))));
+        assert!(old.authorize(publication).is_none());
+    }
     #[test]
     fn qam_localized_presets_and_hdr_keep_the_display_contract() {
         use super::super::color_pass::HdrColorGuard;
