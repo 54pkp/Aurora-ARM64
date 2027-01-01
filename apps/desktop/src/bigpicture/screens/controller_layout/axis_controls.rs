@@ -241,6 +241,19 @@ impl TriggerField {
         let frac=((x-left)/(right-left)).clamp(0.0,1.0);
         self.nearest(rows,lo+(frac*f32::from(hi-lo)).round() as u8)
     }
+    /// Preview the same complete proposal as the caption and confirmation.
+    /// An inherited draft has no explicit percentage: resolve its calibrated
+    /// endpoint using the draft, not the old saved override.
+    pub(super) fn marker_pct(self, saved: ScopedAxisTuning, proposed: Option<ScopedAxisTuning>,
+        proof: client::pads::NativeTriggerProof) -> Option<u8> {
+        proposed.and_then(|v| self.pct(v)).or_else(|| {
+            if !self.range_field() { return None; }
+            let i = usize::from(self.right());
+            let o = proposed.unwrap_or(saved).triggers()[i];
+            let (a, b) = proof.ranges[i]?.effective(o)?;
+            Some(((if matches!(self, Self::Start(_)) { a } else { b }) * 100.0).round() as u8)
+        })
+    }
     pub(super) fn checked_choices(self,t:ScopedAxisTuning,proof:client::pads::NativeTriggerProof)->Vec<(String,ScopedAxisTuning)>{
         let i=usize::from(self.right());
         let mut rows=self.choices(t,proof.caps);
@@ -1367,6 +1380,40 @@ fn w53_m44i_trigger_track_and_repeated_steps_roundtrip_each_calibrated_side() {
             let mut no_range = proof;
             no_range.ranges[side] = NativeTriggerRange::from_readback(f32::NAN, 0.9);
             assert!(field.checked_choices(shown, no_range).is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m46r_inherit_track_marker_follows_reviewed_draft_not_saved_override() {
+    use client::pads::{NativeTriggerProof, NativeTriggerRange};
+    let proof = NativeTriggerProof {
+        caps: [true; 2],
+        ranges: [NativeTriggerRange::from_readback(0.0, 0.90),
+                 NativeTriggerRange::from_readback(0.25, 0.94)],
+    };
+    for (right, floor, ceiling) in [(false, 0u8, 90u8), (true, 25, 94)] {
+        for (field, old, inherited) in [
+            (TriggerField::Start(right), 40u8, floor),
+            (TriggerField::End(right), 70u8, ceiling),
+        ] {
+            let mut saved = ScopedAxisTuning::default();
+            if matches!(field, TriggerField::Start(_)) {
+                saved.trigger_mut(right).start_pct = Some(old);
+            } else {
+                saved.trigger_mut(right).end_pct = Some(old);
+            }
+            saved.trigger_mut(!right).end_pct = Some(72);
+            let rows = field.checked_choices(saved, proof);
+            let proposal = rows.iter().find(|(_, v)| field.pct(*v).is_none()).unwrap().1;
+            assert_eq!(field.marker_pct(saved, Some(proposal), proof), Some(inherited));
+            assert_eq!(field.pct(proposal), None);
+            assert_eq!(proposal.triggers()[usize::from(!right)],
+                saved.triggers()[usize::from(!right)]);
+            assert_eq!(field.marker_pct(saved, None, proof), Some(old), "discard/reopen saved");
+            let next = rows.iter().find(|(_, v)| field.pct(*v) == Some(old + 1)).unwrap().1;
+            assert_eq!(field.marker_pct(saved, Some(next), proof), Some(old + 1));
         }
     }
 }

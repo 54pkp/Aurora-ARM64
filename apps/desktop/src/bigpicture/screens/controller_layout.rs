@@ -13892,11 +13892,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let options:Vec<_>=rows.iter().filter_map(|(_,t)|field.pct(*t)).collect();
                 let domain=options.first().copied().zip(options.last().copied());
                 let inherited=rows.iter().position(|(_,v)|field.pct(*v).is_none());
-                let current=proposed.and_then(|v|field.pct(v)).or_else(||{
-                    let o=ticket.tuning.triggers()[usize::from(field.right())];
-                    let (a,b)=proof.ranges[usize::from(field.right())]?.effective(o)?;
-                    Some(((if matches!(field,TriggerField::Start(_)){a}else{b})*100.0).round() as u8)
-                });
+                let current=field.marker_pct(ticket.tuning,proposed,proof);
                 if let Some((lo,hi))=domain {
                     if bp.focus.current.is_none() || first_view_frame {bp.focus.current=Some(slider);}
                     bp.focus.mark_steppable(slider);
@@ -13930,7 +13926,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         primitives::SpButtonKind::Neutral,None,scale);
                     ready && armed && hit.activated && ui.clip_rect().contains_rect(rect)
                 };
-                if button("inherit",0.0,t!("Inherit")){picker.trigger_draft=inherited;}
+                if let Some(index)=inherited && button("inherit",0.0,t!("Inherit")){
+                    picker.trigger_draft=Some(index);
+                }
                 let confirm=button("confirm",1.0,t!("Confirm"));
                 let cancel=button("cancel",2.0,t!("Cancel")) || shell.dismissed_outside
                     || ui.input(|i|i.key_pressed(egui::Key::Escape));
