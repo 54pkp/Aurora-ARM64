@@ -672,40 +672,60 @@ fn emit_movie_download_feedback(actions: &mut Vec<Action>, result: Result<(), ow
         actions.push(Action::Toast(notice.into()));
     }
 }
-fn cache_download_act(
-    scope: Scope,
-    stamp: Id,
-    item: MovieIdentity,
-    name: String,
-    thumbnail: Option<String>,
-) -> Act {
-    act(move |bp, f, ctx| {
-        if !still_current(scope, stamp, bp, f, ctx).is_some_and(|catalog| catalog.admits(&item)) {
-            changed_notice(f);
-            return;
-        }
-        if let Some(spec) = row_asset_spec(scope.owner, &item, &name, thumbnail.as_deref()) {
-            let result = owned_cache::request_download(f.app._rt.handle(), ctx, scope.login_scope(), spec);
-            emit_movie_download_feedback(f.actions, result);
-        }
-        ctx.request_repaint();
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheCta {
+    Download,
+    Cancel,
+    Retry,
 }
 
-fn cache_cancel_act(
+impl CacheCta {
+    fn admits(self, status: Option<CacheStatus>) -> bool {
+        Self::for_status(status) == Some(self)
+    }
+
+    fn for_status(status: Option<CacheStatus>) -> Option<Self> {
+        match status {
+            Some(CacheStatus::NotDownloaded) => Some(Self::Download),
+            Some(CacheStatus::Downloading) => Some(Self::Cancel),
+            Some(CacheStatus::Failed) => Some(Self::Retry),
+            Some(CacheStatus::Downloaded | CacheStatus::CachedOnly) | None => None,
+        }
+    }
+}
+
+fn cache_cta_act(
     scope: Scope,
     stamp: Id,
     item: MovieIdentity,
     name: String,
     thumbnail: Option<String>,
+    rendered: CacheCta,
 ) -> Act {
     act(move |bp, f, ctx| {
         if !still_current(scope, stamp, bp, f, ctx).is_some_and(|catalog| catalog.admits(&item)) {
             changed_notice(f);
             return;
         }
-        if let Some(spec) = row_asset_spec(scope.owner, &item, &name, thumbnail.as_deref()) {
-            owned_cache::cancel_download(scope.login_scope(), &spec.key());
+        let Some(spec) = row_asset_spec(scope.owner, &item, &name, thumbnail.as_deref()) else {
+            return;
+        };
+        let login = scope.login_scope();
+        // A worker receipt can change this control without moving the CM
+        // catalog stamp. An old Download/Retry/Cancel must not act as the
+        // control in its place. Leave the new control for a fresh input.
+        if !rendered.admits(owned_cache::status_of(login, &spec)) {
+            ctx.request_repaint();
+            return;
+        }
+        match rendered {
+            CacheCta::Download | CacheCta::Retry => {
+                let result = owned_cache::request_download(f.app._rt.handle(), ctx, login, spec);
+                emit_movie_download_feedback(f.actions, result);
+            }
+            CacheCta::Cancel => {
+                owned_cache::cancel_download(login, &spec.key());
+            }
         }
         ctx.request_repaint();
     })
@@ -957,53 +977,56 @@ fn append_movie_cards_with_cache(
                 ));
             }
             if online {
-                match status {
-                    Some(CacheStatus::NotDownloaded) => {
+                match CacheCta::for_status(status) {
+                    Some(CacheCta::Download) => {
                         out.push(row_button(
                             row.key(scope, "cache-download"),
                             icons::DOWNLOAD,
                             format!("{} · {}", t!("Download"), row.name),
                             false,
-                            cache_download_act(
+                            cache_cta_act(
                                 scope,
                                 stamp,
                                 item.clone(),
                                 row.name.clone(),
                                 row.thumbnail.clone(),
+                                CacheCta::Download,
                             ),
                         ));
                     }
-                    Some(CacheStatus::Downloading) => {
+                    Some(CacheCta::Cancel) => {
                         out.push(row_button(
                             row.key(scope, "cache-cancel"),
                             icons::X,
                             format!("{} · {}", t!("Cancel"), row.name),
                             false,
-                            cache_cancel_act(
+                            cache_cta_act(
                                 scope,
                                 stamp,
                                 item.clone(),
                                 row.name.clone(),
                                 row.thumbnail.clone(),
+                                CacheCta::Cancel,
                             ),
                         ));
                     }
-                    Some(CacheStatus::Failed) => {
+                    Some(CacheCta::Retry) => {
                         out.push(row_button(
                             row.key(scope, "cache-retry"),
                             icons::REFRESH,
                             format!("{} · {}", t!("Retry"), row.name),
                             false,
-                            cache_download_act(
+                            cache_cta_act(
                                 scope,
                                 stamp,
                                 item.clone(),
                                 row.name.clone(),
                                 row.thumbnail.clone(),
+                                CacheCta::Retry,
                             ),
                         ));
                     }
-                    Some(CacheStatus::Downloaded | CacheStatus::CachedOnly) | None => {}
+                    None => {}
                 }
             }
         } else {
@@ -1700,6 +1723,74 @@ mod tests {
                 (unavailable_key, false),
             ]
         );
+        owned_cache::clear_card_readouts();
+    }
+
+    #[test]
+    fn m42d_movie_grid_keeps_exact_preview_and_retires_stale_cache_cta() {
+        let scope = Scope { owner: 11, epoch: 2, visit: 5, since: 0 };
+        let saved = Selection { owner: scope.owner, id: 9, ..Selection::default() };
+        let mut catalog = synthetic_catalog();
+        let mut other = catalog.rows[0].clone();
+        other.id = 12;
+        other.playable.as_mut().unwrap().id = 12;
+        catalog.rows.push(other);
+
+        let row_keys = |catalog: &Catalog, scope: Scope, status: Option<CacheStatus>| {
+            owned_cache::clear_card_readouts();
+            let statuses = status.map_or_else(HashMap::new, |s| HashMap::from([(9, s)]));
+            let mut rows = Vec::new();
+            append_movie_cards_with_cache(
+                &mut rows, scope, catalog.stamp(), saved, saved.effective(scope.owner, catalog),
+                catalog, true, &statuses,
+            );
+            rows.into_iter().filter_map(|r| match r {
+                Row::Button { key, checked, .. } => Some((key, checked)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let movie = &catalog.rows[0];
+        let preview = (movie.key(scope, "preview"), false);
+        let select = (movie.key(scope, "select"), true);
+        let other_preview = (catalog.rows[1].key(scope, "preview"), false);
+        let download = row_keys(&catalog, scope, Some(CacheStatus::NotDownloaded));
+        assert_eq!(download[1], other_preview, "confirmed Not Downloaded moves the exact card");
+        assert_eq!(&download[2..4], &[select.clone(), preview.clone()]);
+        assert!(download.contains(&(movie.key(scope, "cache-download"), false)));
+
+        let cases = [
+            (None, None),
+            (Some(CacheStatus::NotDownloaded), Some((CacheCta::Download, "cache-download"))),
+            (Some(CacheStatus::Downloading), Some((CacheCta::Cancel, "cache-cancel"))),
+            (Some(CacheStatus::Failed), Some((CacheCta::Retry, "cache-retry"))),
+            (Some(CacheStatus::Downloaded), None),
+            (Some(CacheStatus::CachedOnly), None),
+        ];
+        for (status, expected) in cases {
+            let rows = row_keys(&catalog, scope, status);
+            assert!(rows.contains(&preview));
+            assert!(rows.contains(&select));
+            assert!(rows.contains(&other_preview));
+            assert_eq!(owned_cache::lookup_card_status(&select.0).map(|(s, _)| s), status);
+            let cache = rows.iter().filter(|(key, _)| key.contains("-cache-")).collect::<Vec<_>>();
+            assert_eq!(cache.len(), usize::from(expected.is_some()));
+            if let Some((_, verb)) = expected {
+                assert_eq!(cache[0], &(movie.key(scope, verb), false));
+            }
+            for rendered in [CacheCta::Download, CacheCta::Cancel, CacheCta::Retry] {
+                assert_eq!(rendered.admits(status), expected.is_some_and(|(cta, _)| cta == rendered));
+            }
+        }
+
+        let retired = Catalog { rows: vec![catalog.rows[1].clone()], ..catalog.clone() };
+        let rows = row_keys(&retired, scope, Some(CacheStatus::Downloading));
+        assert!(!rows.contains(&preview));
+        assert!(!rows.iter().any(|(_, checked)| *checked));
+        assert!(!preview_admitted(saved, saved, &retired, movie.playable.as_ref().unwrap()));
+        let reopened = row_keys(&catalog, Scope { visit: scope.visit + 1, ..scope }, None);
+        assert!(!reopened.contains(&preview));
+        assert!(!reopened.contains(&other_preview));
+        assert!(reopened.iter().any(|(_, checked)| *checked), "the saved choice survives a visit");
         owned_cache::clear_card_readouts();
     }
 
