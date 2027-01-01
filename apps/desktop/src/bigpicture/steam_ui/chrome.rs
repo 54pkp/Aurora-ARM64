@@ -762,24 +762,44 @@ fn steam_connection_badge(p: &Painter, layout: &TopBarLayout, text: &str)
     let s = live.nominal_unit.min(cell.height() / 24.0);
     let horizontal = (5.0 * s).min(cell.width() * 0.10);
     let vertical = (2.0 * s).min(cell.height() * 0.10);
-    let font = header_reason_font(header_label_unit(layout, s), cell.height());
+    let mut font = header_reason_font(header_label_unit(layout, s), cell.height());
     let ink = SpPalette::HIGH_EMPHASIS;
-    let available = (cell.width() - 4.0 * horizontal).max(0.0);
-    if available <= 0.0 { return None; }
-    // One line in the allocated positive cell, clipping/ellipsis for long
-    // localized reasons rather than silently dropping the whole status.
-    // Paint directly, not QA line recording: no private query or label log.
-    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, ink, available);
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('…');
-    let galley = p.layout_job(job);
+    let available = cell.width() - 4.0 * horizontal;
+    let available_h = cell.height() - 2.0 * vertical;
+    if available <= 0.0 || available_h <= 0.0 { return None; }
+    // egui may emit the ellipsis even when its glyph exceeds max_width.
+    // Keep the selected text size whenever it shows useful text that fits.
+    // Only compress an otherwise empty/clipped reading, without taking
+    // width from neighboring indicators or changing the full hover label.
+    let mut fit = None;
+    for _ in 0..6 {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font.clone(), ink, available);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        let galley = p.layout_job(job);
+        let bounds = primitives::chrome_galley_bounds(&galley);
+        let has_reading = !galley.elided || galley.rows.iter().any(|row| {
+            row.glyphs.iter().any(|glyph| !glyph.chr.is_whitespace() && glyph.chr != '…')
+        });
+        if bounds.width() <= available && bounds.height() <= available_h {
+            fit = Some((galley, bounds));
+            if has_reading || font.size <= 8.0 { break; }
+        }
+        let ratio = (available / bounds.width().max(1.0))
+            .min(available_h / bounds.height().max(1.0))
+            .min(if has_reading { 0.97 } else { 0.74 });
+        let next = (font.size * ratio).max(font.size.min(8.0));
+        if next >= font.size { break; }
+        font.size = next;
+    }
+    let (galley, bounds) = fit?;
     // A normal-height lane can fit a readable 24pt pill even if the measured
     // one-line label is shorter. Keep that floor independent of adjacent slots.
     let floor = if cell.height() >= 40.0 { 24.0 } else { 0.0 };
-    let width = (galley.size().x + 2.0 * horizontal).min(cell.width() - 2.0 * horizontal);
+    let width = (bounds.width() + 2.0 * horizontal).min(cell.width() - 2.0 * horizontal);
     let width = if cell.width() >= 32.0 { width.max(32.0) } else { width };
-    let size = vec2(width, (galley.size().y + 2.0 * vertical).max(floor).min(cell.height() - 2.0 * vertical));
+    let size = vec2(width, (bounds.height() + 2.0 * vertical).max(floor).min(available_h));
     if size.x <= 0.0 || size.y <= 0.0 { return None; }
     let r = Rect::from_center_size(cell.center(), size);
     Some((r,galley))
@@ -800,7 +820,7 @@ fn paint_steam_connection_reason(p: &Painter, layout: &TopBarLayout, text: &str)
     // their existing warning treatment, never paint a healthy-state badge.
     let unit = layout.live.map_or(layout.status_unit, |live| live.nominal_unit);
     p.rect_filled(r, primitives::corner_radius((4.0 * unit).min(r.height() * 0.5)), Color32::from_rgb(65,54,34));
-    let at=r.center()-galley.size()*0.5;
+    let at = r.center() - primitives::chrome_galley_bounds(&galley).center().to_vec2();
     p.galley(at,galley,SpPalette::HIGH_EMPHASIS);
     Some(r)
 }
@@ -12926,4 +12946,143 @@ mod w14_shell_footer_tests {
         state.personas.clear();
         assert_eq!(header_presence(&state), UserPresence::Offline, "a live link without a persona is neutral");
     }
+}
+
+#[test]
+fn m48j_offline_header_keeps_download_bell_recording_and_charge_in_their_own_cells() {
+    let ctx = egui::Context::default();
+    install_chrome_footer_test_fonts(&ctx);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let flags = Re5Indicators {
+        controller: true, download: true, settings: true, support: true, bell: true,
+        chat: true, recording: true, party: true, bluetooth: true, battery: true, avatar: true,
+    };
+    let active = Re5Activity {
+        cloud_sync: true, recording_save: true, clock_ink_width: Some(160.0),
+    };
+    // Model the observed header worker changing. The renderer admits only
+    // one already-elected capsule, never a second hit per queued transfer.
+    let mut frames = 0;
+    for (width, dpr) in [(440.0, 1.50), (720.0, 1.42), (1353.5, 1.0), (1920.0, 1.42)] {
+        let screen = Rect::from_min_size(pos2(13.25, 7.5), vec2(width, 630.0));
+        for text in [1.0_f32, 1.25, 1.5] {
+            for (phase, progress, charge, full) in [
+                (CapsulePhase::Network, (0.27, "27%"), 62, false),
+                (CapsulePhase::Disk, (0.91, "91%"), 100, true),
+            ] {
+                let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default()
+                    .native_pixels_per_point = Some(dpr);
+                let mut seen = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let p = ui.painter();
+                    let scale = 1.42;
+                    let bar_height = header_height_with_text(screen, scale, text);
+                    let nominal = re5_header_nominal_unit(scale, bar_height);
+                    let text_unit = nominal * text;
+                    let ink = |reading: &str, font| {
+                        let g = p.layout_no_wrap(reading.to_owned(), font, SpPalette::HIGH_EMPHASIS);
+                        primitives::chrome_galley_bounds(&g).width()
+                    };
+                    let reason = "Offline mode";
+                    let reason_width = ink(reason, header_reason_font(text_unit, bar_height)) + 20.0 * nominal;
+                    let layout = re5_header_layout_with_text(screen, scale, Re5Left::Icon, flags,
+                        true, Some(reason_width), active, Re5TextSizing {
+                            factor: text,
+                            battery_ink_width: header_battery_reserved_ink(ui.ctx(), true, true, text, text_unit),
+                            download_ink_width: Some(ink(progress.1, w::font_bold((SpTypography::BADGE_TINY + 1.5) * text_unit))),
+                        });
+                    let bar = layout.bar_rect;
+                    let live = layout.live.unwrap();
+                    let download = layout.download_rect.unwrap();
+                    let bell = layout.bell_rect;
+                    let recording = layout.recording_rect.unwrap();
+                    let battery = layout.battery_rect.unwrap();
+                    let reason_cell = live.reason.unwrap();
+                    let icon = header_battery_icon_cell(&layout, battery, nominal);
+                    let number = Rect::from_min_max(pos2(icon.right(), battery.top()), battery.max);
+                    let targets = [reason_cell, download, bell, recording, layout.wifi_rect, battery,
+                        layout.clock_rect, live.avatar_hit.unwrap()];
+                    assert!(targets.iter().all(|cell| cell.is_positive() && bar.contains_rect(*cell)));
+                    assert!(targets.windows(2).all(|pair| pair[0].right() <= pair[1].left()));
+                    assert_eq!(visible_header_target(download, bar, screen), Some(download));
+                    assert_eq!(visible_header_target(bell, bar, screen), Some(bell));
+                    assert_eq!(visible_header_target(battery, bar, screen), Some(battery));
+                    let trim = screen.with_min_x(download.center().x);
+                    assert_eq!(visible_header_target(download, bar, trim), None);
+                    assert_eq!(visible_header_target(bell, bar, trim), Some(bell));
+                    assert_eq!(visible_header_target(battery, bar, trim), Some(battery));
+
+                    let pill = paint_steam_connection_reason(p, &layout, reason).unwrap();
+                    let (_, reason_galley) = steam_connection_badge(p, &layout, reason).unwrap();
+                    assert!(reason_galley.rows.iter().any(|row| row.glyphs.iter().any(|glyph| glyph.chr == 'O')),
+                        "dense header must show actual status text, not a lone/clipped ellipsis");
+                    if width >= 1920.0 {
+                        assert!(!reason_galley.elided, "unconstrained label must remain complete");
+                    }
+                    let reason_target = header_connection_target(p, &layout, reason, screen);
+                    assert!(reason_cell.contains_rect(pill));
+                    if let Some(hit) = reason_target {
+                        assert_eq!(hit, pill);
+                        assert_eq!(header_connection_target(p, &layout, reason,
+                            screen.with_min_x(pill.center().x)), None);
+                    }
+                    let unit = primitives::fit_chrome_unit(download, nominal, vec2(36.0, 16.0)).unwrap();
+                    paint_download_capsule_with_text(&p.with_clip_rect(download), download,
+                        HeaderDownload::Task { phase, progress: Some(progress) }, true, unit, text_unit);
+                    paint_bell_cell(&p.with_clip_rect(bell), bell, 4, false, nominal);
+                    paint_recording_indicator(&p.with_clip_rect(recording), recording, nominal, HeaderRecording::Recording);
+                    paint_battery_indicator_observed(&p.with_clip_rect(icon), icon, charge, true, full, nominal);
+                    let percent = format!("{charge}%");
+                    assert!(paint_complete_header_text(&p.with_clip_rect(battery), number, &percent,
+                        w::font_medium(14.0 * text_unit), SpPalette::HIGH_EMPHASIS, false));
+                    seen = Some((pill, download, bell, recording, icon, number));
+                });
+                let (pill, download, bell, recording, icon, number) = seen.unwrap();
+                textures.with_frame(&mut out, |frame, output| {
+                    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                        if s.clip_rect == download && r.rect == download && r.fill == SpPalette::FOCUS_BG)));
+                    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c)
+                        if s.clip_rect == bell && c.fill == SpPalette::BLUE_8 && bell.contains(c.center))));
+                    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c)
+                        if s.clip_rect == recording && c.fill == SpPalette::DESTRUCTIVE_RED && recording.contains(c.center))));
+                    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                        if s.clip_rect == icon && r.fill == SpPalette::PLAY_GREEN && icon.contains_rect(r.rect))));
+                    let bolt = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m)
+                        if s.clip_rect == icon && m.vertices.len() == 6 && m.vertices.iter().all(|v| icon.contains(v.pos))));
+                    let check_strokes = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::LineSegment { points, .. }
+                        if s.clip_rect == icon && points.iter().all(|v| icon.contains(*v)))).count();
+                    assert_eq!((bolt, check_strokes), (!full, if full { 2 } else { 0 }));
+                    let number_shape = output.shapes.iter().find(|s| matches!(&s.shape, egui::Shape::Text(_))
+                        && s.clip_rect == number).expect("battery percent has an independent text clip");
+                    let egui::Shape::Text(number_text) = &number_shape.shape else { unreachable!() };
+                    assert_eq!(number_text.galley.text(), format!("{charge}%"));
+                    let reading = output.shapes.iter().find_map(|s| {
+                        if let egui::Shape::Text(t) = &s.shape && download.contains_rect(s.clip_rect)
+                            && t.galley.text() == progress.1 { Some(s.clip_rect) } else { None }
+                    }).expect("both elected progress readings are fully shown");
+                    assert!(!reading.intersect(bell).is_positive());
+                    // A sliver of a neighboring widget must not be accepted as a
+                    // download action or become the notification/battery focus.
+                    let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                    for cell in [pill, reading, bell, recording, icon, number] {
+                        let mut has_mesh = false;
+                        for item in meshes.iter().filter(|m| m.clip_rect == cell) {
+                            if let egui::epaint::Primitive::Mesh(m) = &item.primitive {
+                                assert!(frame.image(m.texture_id).is_some());
+                                // Antialiasing can extend by one logical point;
+                                // the renderer's clip must never move with it.
+                                assert!(m.vertices.iter().all(|v| cell.expand(1.0).contains(v.pos)),
+                                    "mesh escaped its own cell: {cell:?}, width={width}, text={text}, positions={:?}", m.vertices.iter().filter(|v| !cell.expand(1.0).contains(v.pos)).map(|v| v.pos).collect::<Vec<_>>());
+                                has_mesh = true;
+                            }
+                        }
+                        assert!(has_mesh, "no real mesh in {cell:?}");
+                    }
+                });
+                frames += 1;
+            }
+        }
+    }
+    assert_eq!(frames, 24);
 }

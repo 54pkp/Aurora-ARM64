@@ -10695,7 +10695,7 @@ impl SteamApp {
                 let target_app = (active != 0).then_some(active);
                 use crate::bigpicture::system::{armada_power, panel_refresh};
                 panel_refresh::reconcile_active_game_refresh_background(target_app);
-                armada_power::queue_game_power_transition(target_app);
+                armada_power::queue_game_power_transition(target_app, self.state.playing_revision);
             }
         }
         // Unlike the AppID-only input mirror, this observation must see
@@ -10705,6 +10705,12 @@ impl SteamApp {
         if !self.demo && client::store::preview_root().is_none()
             && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
         {
+            // Retire only display evidence on a same-AppID restart, even when
+            // both lifecycle events have been consumed before this frame.
+            // The existing AppID-only worker queue/restoration remains untouched.
+            crate::bigpicture::system::armada_power::observe_game_power_readback(
+                self.state.playing, self.state.playing_revision,
+            );
             let login = if self.state.phase == client::state::Phase::LoggedIn
                 && !self.login.cancelling && self.login.signing_in.is_none() {
                 self.state.launch_epoch

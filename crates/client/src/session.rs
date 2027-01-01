@@ -9381,6 +9381,7 @@ struct Online {
     // A reconnect can retain the login and app while replacing the connection.
     workshop_events: std::sync::Arc<login_events::LoginEvents>,
     workshop_attempts: crate::workshop::ItemAttempts,
+    game_ugc_reads: crate::game_ugc::DownloadReads,
     workshop_subscribed_reads: workshop_search::SubscribedReads,
     workshop_browse_reads: workshop_page::BrowseReads,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -12353,6 +12354,7 @@ async fn online(
         collection_epoch: (!offline_start).then(|| (crate::download::held::ticket(), login_events::LoginEvents::new(sink))),
         workshop_events: std::sync::Arc::new(login_events::LoginEvents::new(sink)),
         workshop_attempts: Default::default(),
+        game_ugc_reads: Default::default(),
         workshop_subscribed_reads: Default::default(),
         workshop_browse_reads: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -17142,6 +17144,7 @@ async fn online(
                     crate::pads::stop_virtual_pads(include_xbox);
                 }
                 st.network_privacy_launches.remove(&app_id);
+                st.game_ugc_reads.forget_app(app_id);
                 if let Some(token) = st.launch_tokens.remove(&app_id) {
                     launch::swap_exited(&token);
                     st.ipc.forget(&token);
@@ -21077,6 +21080,17 @@ impl Online {
         Some((*instance, cache))
     }
 
+    fn game_ugc_download_scope(&self, app_id: AppId, pid: u32, token: &str, item: u64, attempt: u64)
+        -> Option<crate::game_ugc::DownloadScope>
+    {
+        (self.link == Link::Online && self.launch_epoch != 0 && item != 0 && attempt != 0 && pid != 0
+            && qa_ipc_current(app_id, self.me, self.running.contains_key(&app_id),
+                self.launch_tokens.get(&app_id).map(String::as_str), token))
+            .then_some(crate::game_ugc::DownloadScope {
+                owner: self.me, epoch: self.launch_epoch, app: app_id, pid, item, attempt,
+            })
+    }
+
     /// A request from a game running with our steamclient DLL.
     fn ipc_call(&mut self, call: crate::ipc::Call, _sink: &Sink, chat_sink: &Sink, reads: &mut achievement_reads::Reads) {
         use crate::ipc::protocol::{Reply, Request};
@@ -21780,12 +21794,43 @@ impl Online {
                     let _ = reply.send(crate::game_inventory::promo_items(&conn, app_id, me).await);
                 });
             }
-            Request::UgcDownload { id } => {
+            Request::UgcDownload { id, attempt } => {
+                let readback = if let Some(attempt) = attempt {
+                    let admitted = self.game_ugc_download_scope(app_id, pid, &token, id, attempt)
+                        .and_then(|scope| self.game_ugc_reads.begin(scope, &token));
+                    let Some(readback) = admitted else {
+                        let _ = reply.send(Reply::UgcDownloaded { eresult: 2, folder: String::new(), size: 0, updated: 0 });
+                        return;
+                    };
+                    Some(readback)
+                } else { None };
                 let dir = self.launched_dirs.get(&app_id).cloned().unwrap_or_default();
                 let cell = self.download_cell.unwrap_or(self.cell_id);
                 tokio::spawn(async move {
-                    let _ = reply.send(crate::game_ugc::download(&conn, app_id, me, id, &dir, cell).await);
+                    let mut reply = reply;
+                    let job = crate::game_ugc::download(&conn, app_id, me, id, &dir, cell, readback.clone());
+                    tokio::pin!(job);
+                    let result = if let Some(before) = readback.as_ref() {
+                        tokio::select! {
+                            biased;
+                            _ = reply.closed() => {
+                                before.retire();
+                                // Do not change the existing installer when only its readback dies.
+                                let _ = job.await;
+                                return;
+                            }
+                            r = job.as_mut() => r,
+                        }
+                    } else { job.await };
+                    if let Some(after) = readback { after.retire(); }
+                    let _ = reply.send(result);
                 });
+            }
+            Request::UgcDownloadProgress { id, attempt } => {
+                let result = self.game_ugc_download_scope(app_id, pid, &token, id, attempt)
+                    .and_then(|scope| self.game_ugc_reads.sample(scope, &token))
+                    .map_or(Reply::Ok, |(received, total)| Reply::UgcDownloadProgress { id, attempt, received, total });
+                let _ = reply.send(result);
             }
             Request::Http { method, url, headers, params, body, timeout_ms } => {
                 tokio::spawn(async move {
@@ -22056,7 +22101,8 @@ mod w114_private_qa_session_tests {
             Request::Inventory(InventoryOp::Promo(vec![])),
             Request::LbFind{name:"board".into(),create:true,sort:0,display:0},
             Request::LbUpload{lb:1,method:1,score:2,details:vec![]},
-            Request::UgcDownload{id:3}, Request::UgcDeleteItem{id:3},
+            Request::UgcDownload{id:3, attempt:None}, Request::UgcDownloadProgress{id:3, attempt:1},
+            Request::UgcDeleteItem{id:3},
             Request::ItemDefs, Request::InputConfig, Request::InputLayout{known_revision:None},
             Request::CursorExchange(crate::ipc::protocol::CursorSetExchange { instance: 1, revision: 1,
                 digest: "a".repeat(64), device: 1, slot: 0, connection: 1, delivered: None }),
@@ -22100,7 +22146,7 @@ fn qa_ipc_request_allowed(req: &crate::ipc::protocol::Request, app_id: AppId) ->
         | LobbyCreate { .. } | LobbyJoin { .. } | LobbyLeave { .. } | LobbySetData { .. }
         | LobbyRefresh { .. } | LobbyChat { .. } | LobbySetOwner { .. } | LobbyInvite { .. }
         | Signal { .. } | LbFind { create:true,.. } | LbUpload { .. } | Http { .. }
-        | UgcSubscribe { .. } | UgcVote { .. } | UgcDownload { .. } | UgcCreateItem { .. }
+        | UgcSubscribe { .. } | UgcVote { .. } | UgcDownload { .. } | UgcDownloadProgress { .. } | UgcCreateItem { .. }
         | UgcUpdateItem(_) | UgcDeleteItem { .. } | Inventory(_) | ItemDefs
         | PlayedWith { .. } | InputConfig | InputLayout { .. } | InputLayoutApplied { .. }
         | InputActionContext { .. } | InputActionObserved(_) | CursorExchange(_) | NativeRightOpen { .. }
@@ -22285,6 +22331,7 @@ impl Online {
         self.workshop_subscribed_reads.retire();
         self.workshop_browse_reads.retire();
         self.workshop_attempts.retire_all();
+        self.game_ugc_reads.retire_transport();
         self.workshop_events = std::sync::Arc::new(login_events::LoginEvents::new(sink));
         self.recent_players_reads.retire();
         self.profile_read = None;
@@ -22359,6 +22406,7 @@ impl Online {
     fn reconnected(&mut self, conn: Connection, info: Logon, sink: &Sink) {
         tracing::info!("reconnected to Steam");
         self.workshop_attempts.retire_all();
+        self.game_ugc_reads.retire_transport();
         self.inspection_epoch.retire();
         self.retire_nickname();
         self.conn = conn;

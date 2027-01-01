@@ -119,14 +119,23 @@ impl PreviewHistory {
         }
         // A presented or preference-disabled version stays consumed. A dated
         // hide/expiry may be superseded only by a strictly newer wire version.
+        if receipts.iter().any(|(key, _)| self.seen.contains_key(key)) {
+            // A newer version or terminal denial has replaced an existing
+            // dated suppression. Age its receipt from this push, not the old
+            // suppression, or one unrelated push could evict a just-offered
+            // popup. Keep projected arrivals unique in the FIFO.
+            for (key, _) in &receipts {
+                self.seen.remove(key);
+            }
+            self.order.retain(|key| self.seen.contains_key(key));
+        }
         for (key, disposition) in receipts {
-            if self.seen.insert(key, disposition).is_none() {
-                self.order.push_back(key);
-                if self.order.len() > PREVIEW_HISTORY
-                    && let Some(oldest) = self.order.pop_front()
-                {
-                    self.seen.remove(&oldest);
-                }
+            self.seen.insert(key, disposition);
+            self.order.push_back(key);
+            if self.order.len() > PREVIEW_HISTORY
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.seen.remove(&oldest);
             }
         }
 
@@ -605,4 +614,73 @@ mod preview_tests {
         assert!(burst.iter().all(|n| !n.read()), "popup receipts cannot mutate inbox flags");
     }
 
+
+    #[test]
+    fn m48j_newer_popup_does_not_inherit_the_eviction_age_of_old_suppression() {
+        let version = |id, timestamp| proto::webui::SteamNotificationData {
+            timestamp: Some(timestamp),
+            ..row(id, false)
+        };
+        let now = Some(100);
+        for expired in [false, true] {
+            let mut history = PreviewHistory::default();
+            let mut denial = version(7, 10);
+            if expired {
+                denial.expiry = Some(100);
+            } else {
+                denial.hidden = Some(true);
+            }
+            assert!(history.popup_previews_at(3, &[denial], |_| None, now).is_empty());
+            // Fill the shared budget with other owners' disabled events.
+            // None of them authorizes a popup or alters a Feed read flag.
+            let others: Vec<_> = (8..8 + PREVIEW_HISTORY as u64 - 1)
+                .map(|id| version(id, 15))
+                .collect();
+            assert!(history.popup_previews_at(4, &others, |_| Some(0), now).is_empty());
+            assert_eq!(history.order.len(), PREVIEW_HISTORY);
+            assert!(history.popup_previews_at(3, &[version(7, 10)], |_| None, now).is_empty());
+
+            let fresh = version(7, 20);
+            let shown = history.popup_previews_at(3, &[fresh.clone(), fresh.clone()], |_| None, now);
+            assert_eq!(shown.iter().map(|n| (n.id, n.time)).collect::<Vec<_>>(), [(7, 20)]);
+            assert_eq!(history.popup_previews_at(4, &[fresh.clone()], |_| None, now)[0].id, 7);
+            let burst = [fresh.clone(), version(6, 20), version(5, 20), fresh];
+            assert_eq!(
+                history.popup_previews_at(3, &burst, |_| None, now).iter()
+                    .map(|n| (n.id, n.time)).collect::<Vec<_>>(),
+                [(6, 20), (5, 20)],
+                "the immediately previous receipt must survive and two distinct same-second IDs keep wire order",
+            );
+            assert!(history.popup_previews_at(3, &burst, |_| None, now).is_empty());
+            assert!(burst.iter().all(|n| !n.read()));
+            assert_eq!(history.order.len(), PREVIEW_HISTORY);
+            assert_eq!(history.seen.len(), PREVIEW_HISTORY);
+        }
+    }
+
+    #[test]
+    fn m48j_newer_dated_denial_is_kept_and_does_not_consume_a_later_live_version() {
+        let version = |timestamp| proto::webui::SteamNotificationData {
+            timestamp: Some(timestamp),
+            ..row(7, false)
+        };
+        let now = Some(100);
+        let mut history = PreviewHistory::default();
+        let hidden = |timestamp| proto::webui::SteamNotificationData {
+            hidden: Some(true),
+            ..version(timestamp)
+        };
+        assert!(history.popup_previews_at(3, &[hidden(10)], |_| None, now).is_empty());
+        let others: Vec<_> = (8..8 + PREVIEW_HISTORY as u64 - 1).map(|id| row(id, false)).collect();
+        assert!(history.popup_previews_at(3, &others, |_| Some(0), now).is_empty());
+        assert!(history.popup_previews_at(3, &[hidden(30)], |_| None, now).is_empty());
+        assert!(history.popup_previews_at(3, &[row(6, false)], |_| Some(0), now).is_empty());
+        assert!(history.popup_previews_at(3, &[version(20), version(30)], |_| None, now).is_empty());
+        let live = history.popup_previews_at(3, &[version(40)], |_| None, now);
+        assert_eq!(live.iter().map(|n| (n.id, n.time)).collect::<Vec<_>>(), [(7, 40)]);
+        assert!(history.popup_previews_at(3, &[version(50), row(8, false)], |_| Some(0), now).is_empty());
+        assert!(history.popup_previews_at(3, &[version(50)], |_| None, now).is_empty());
+        assert_eq!(history.order.len(), PREVIEW_HISTORY);
+        assert_eq!(history.seen.len(), PREVIEW_HISTORY);
+    }
 }

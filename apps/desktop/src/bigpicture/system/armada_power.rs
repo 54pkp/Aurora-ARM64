@@ -1666,15 +1666,15 @@ fn game_targets(store: &client::perf_profile::ProfileStore, game: Option<u32>) -
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn queue_game_power_transition(active: Option<u32>) {
-    queue_game_power(active.filter(|id| *id != 0), None);
+pub(crate) fn queue_game_power_transition(active: Option<u32>, revision: u64) {
+    queue_game_power(active.filter(|id| *id != 0), None, revision);
 }
 
 /// A live QAM edit uses the same baseline owner as launches and restores. A
 /// stale detail-page edit must never create a new foreground game transition.
 #[cfg(target_os = "linux")]
-pub(crate) fn queue_game_power_edit(game: u32, store: &client::perf_profile::ProfileStore) {
-    if game != 0 { queue_game_power(Some(game), Some(game_targets(store, Some(game)))); }
+pub(crate) fn queue_game_power_edit(game: u32, store: &client::perf_profile::ProfileStore, revision: u64) {
+    if game != 0 { queue_game_power(Some(game), Some(game_targets(store, Some(game))), revision); }
 }
 
 /// Evidence for one foreground transition, never a prediction from preferences.
@@ -1693,6 +1693,7 @@ const GAME_PROFILE_VALID: std::time::Duration = std::time::Duration::from_secs(1
 #[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy)]
 struct ProfileReadbackScope {
+    revision: u64,
     issued: std::time::Instant,
     wake: u64,
     ac: Option<bool>,
@@ -1739,15 +1740,23 @@ impl TransitionJournal {
             && edit_wake.is_none_or(|wake| wake == live_wake)
     }
 
-    fn for_game(&mut self, game: Option<u32>, wake: u64, ac: Option<bool>,
+    fn observe_playing(&mut self, game: Option<u32>, revision: u64) {
+        if self.scope.is_some_and(|scope| self.game != game || scope.revision != revision) {
+            // Only the display lease is retired. A worker already admitted
+            // for this AppID retains its original write/restoration ownership.
+            self.retire_readback_for(self.game);
+        }
+    }
+
+    fn for_game(&mut self, game: Option<u32>, revision: u64, wake: u64, ac: Option<bool>,
         now: std::time::Instant) -> Option<GamePowerReadout> {
         let scope = self.scope?;
         if self.game != game {
             return None;
         }
-        if scope.wake != wake || scope.ac != ac {
-            // An observed input-source edge (including loss of evidence) or
-            // wake retires the display only. A later equal value must not
+        if scope.revision != revision || scope.wake != wake || scope.ac != ac {
+            // A playing revision, input-source edge (including loss of
+            // evidence), or wake retires the display only. A later equal value must not
             // resurrect this ticket. Existing worker ownership is untouched.
             self.retire_readback_for(game);
             return None;
@@ -1783,14 +1792,20 @@ pub(crate) fn observed_profile_ac_source() -> Option<bool> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn game_power_readout(game: Option<u32>) -> Option<GamePowerReadout> {
-    let ac = observed_profile_ac_source();
-    GAME_TRANSITIONS.try_lock().ok()?.for_game(game,
-        game_profile_wake_epoch(), ac, std::time::Instant::now())
+pub(crate) fn observe_game_power_readback(game: Option<u32>, revision: u64) {
+    GAME_TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner())
+        .observe_playing(game.filter(|id| *id != 0), revision);
 }
 
 #[cfg(target_os = "linux")]
-fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
+pub(crate) fn game_power_readout(game: Option<u32>, revision: u64) -> Option<GamePowerReadout> {
+    let ac = observed_profile_ac_source();
+    GAME_TRANSITIONS.try_lock().ok()?.for_game(game,
+        revision, game_profile_wake_epoch(), ac, std::time::Instant::now())
+}
+
+#[cfg(target_os = "linux")]
+fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>, revision: u64) {
     use std::sync::{OnceLock, mpsc};
     type Work = (Option<u32>, Option<u32>, u64, Option<GameTargets>, Option<u64>);
     static QUEUE: OnceLock<Option<mpsc::Sender<Work>>> = OnceLock::new();
@@ -1801,7 +1816,7 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
         // suspend does not make a pre-wake or late observation fresh.
         let wake = game_profile_wake_epoch();
         let (from, ticket) = journal.advance(game, ProfileReadbackScope {
-            issued: std::time::Instant::now(), wake, ac: observed_profile_ac_source(),
+            revision, issued: std::time::Instant::now(), wake, ac: observed_profile_ac_source(),
         });
         // Only explicit queued edits expire across wake. Lifecycle transfers
         // and restorations still use their existing game/ticket ownership.
@@ -1895,24 +1910,24 @@ mod game_transition_tests {
         use super::{GamePowerReadout, ProfileReadbackScope, TransitionJournal};
         let mut j = TransitionJournal::default();
         let issued = std::time::Instant::now();
-        let scope = ProfileReadbackScope { issued, wake: 3, ac: None };
+        let scope = ProfileReadbackScope { revision: 1, issued, wake: 3, ac: None };
         let (_, a) = j.advance(Some(1), scope);
         let receipt = GamePowerReadout {
             requested_profile: Some(P::Eco), active_profile: Some(P::Eco), baseline_profile: Some(P::Balanced),
         };
         assert!(j.publish(Some(1), a, receipt));
         let (_, b) = j.advance(Some(2), scope);
-        assert_eq!(j.for_game(Some(1), 3, None, issued), None);
-        assert_eq!(j.for_game(Some(2), 3, None, issued), None);
+        assert_eq!(j.for_game(Some(1), 1, 3, None, issued), None);
+        assert_eq!(j.for_game(Some(2), 1, 3, None, issued), None);
         assert!(!j.publish(Some(1), a, receipt));
         let failed = GamePowerReadout { active_profile: None, ..receipt };
         assert!(j.publish(Some(2), b, failed));
-        assert_eq!(j.for_game(Some(2), 3, None, issued), Some(failed));
+        assert_eq!(j.for_game(Some(2), 1, 3, None, issued), Some(failed));
         let (_, next) = j.advance(Some(2), scope);
         assert!(!j.publish(Some(2), b, receipt));
         assert!(j.publish(Some(2), next, receipt));
         j.advance(None, scope);
-        assert_eq!(j.for_game(None, 3, None, issued), None);
+        assert_eq!(j.for_game(None, 1, 3, None, issued), None);
     }
 
     #[test]
@@ -1921,29 +1936,29 @@ mod game_transition_tests {
         use std::time::{Duration, Instant};
 
         let issued = Instant::now();
-        let scope = ProfileReadbackScope { issued, wake: 3, ac: None };
+        let scope = ProfileReadbackScope { revision: 1, issued, wake: 3, ac: None };
         let mut j = TransitionJournal::default();
         let (_, first) = j.advance(Some(7), scope);
         let old = GamePowerReadout {
             requested_profile: Some(P::Eco), active_profile: Some(P::Eco), baseline_profile: None,
         };
         assert!(j.publish(Some(7), first, old));
-        assert_eq!(j.for_game(Some(7), 3, None, issued + Duration::from_secs(1)), Some(old));
-        assert_eq!(j.for_game(Some(7), 3, None, issued + GAME_PROFILE_VALID), None);
+        assert_eq!(j.for_game(Some(7), 1, 3, None, issued + Duration::from_secs(1)), Some(old));
+        assert_eq!(j.for_game(Some(7), 1, 3, None, issued + GAME_PROFILE_VALID), None);
         j.retire_readback_for(Some(8));
-        assert_eq!(j.for_game(Some(7), 3, None, issued), Some(old));
-        assert_eq!(j.for_game(Some(7), 4, None, issued + Duration::from_secs(1)), None);
-        assert_eq!(j.for_game(Some(7), 3, None, issued), None); // no wake rollback
+        assert_eq!(j.for_game(Some(7), 1, 3, None, issued), Some(old));
+        assert_eq!(j.for_game(Some(7), 1, 4, None, issued + Duration::from_secs(1)), None);
+        assert_eq!(j.for_game(Some(7), 1, 3, None, issued), None); // no wake rollback
         j.retire_readback_for(Some(7));
         assert!(j.publish(Some(7), first, old)); // writer unchanged; receipt cannot return
-        assert_eq!(j.for_game(Some(7), 3, None, issued), None);
+        assert_eq!(j.for_game(Some(7), 1, 3, None, issued), None);
         let after = issued + Duration::from_secs(1);
-        let (_, next) = j.advance(Some(7), ProfileReadbackScope { issued: after, wake: 4, ac: None });
+        let (_, next) = j.advance(Some(7), ProfileReadbackScope { revision: 1, issued: after, wake: 4, ac: None });
         assert!(!j.publish(Some(7), first, old));
         let fresh = GamePowerReadout { active_profile: Some(P::Balanced), ..old };
         assert!(j.publish(Some(7), next, fresh));
-        assert_eq!(j.for_game(Some(7), 4, None, issued), None);
-        assert_eq!(j.for_game(Some(7), 4, None, after), Some(fresh));
+        assert_eq!(j.for_game(Some(7), 1, 4, None, issued), None);
+        assert_eq!(j.for_game(Some(7), 1, 4, None, after), Some(fresh));
     }
 
     #[test]
@@ -1958,19 +1973,69 @@ mod game_transition_tests {
         for from in [None, Some(false), Some(true)] {
             for to in [None, Some(false), Some(true)] {
                 let mut j = TransitionJournal::default();
-                let (_, first) = j.advance(Some(7), ProfileReadbackScope { issued, wake: 3, ac: from });
+                let (_, first) = j.advance(Some(7), ProfileReadbackScope { revision: 1, issued, wake: 3, ac: from });
                 assert!(j.publish(Some(7), first, receipt));
-                assert_eq!(j.for_game(Some(8), 3, to, issued), None);
-                let got = j.for_game(Some(7), 3, from, issued).unwrap();
+                assert_eq!(j.for_game(Some(8), 1, 3, to, issued), None);
+                let got = j.for_game(Some(7), 1, 3, from, issued).unwrap();
                 assert_eq!((got.requested_profile, got.active_profile), (Some(P::Performance), Some(P::Eco)));
-                assert_eq!(j.for_game(Some(7), 3, to, issued), (from == to).then_some(receipt));
+                assert_eq!(j.for_game(Some(7), 1, 3, to, issued), (from == to).then_some(receipt));
                 assert!(j.publish(Some(7), first, receipt)); // existing ownership still current
-                assert_eq!(j.for_game(Some(7), 3, from, issued), (from == to).then_some(receipt));
-                let (_, next) = j.advance(Some(7), ProfileReadbackScope { issued, wake: 4, ac: to });
+                assert_eq!(j.for_game(Some(7), 1, 3, from, issued), (from == to).then_some(receipt));
+                let (_, next) = j.advance(Some(7), ProfileReadbackScope { revision: 1, issued, wake: 4, ac: to });
                 assert!(!j.publish(Some(7), first, receipt)); // newer ticket
                 assert!(j.publish(Some(7), next, receipt));
-                assert_eq!(j.for_game(Some(7), 4, to, issued), Some(receipt));
+                assert_eq!(j.for_game(Some(7), 1, 4, to, issued), Some(receipt));
             }
+        }
+    }
+
+
+    #[test]
+    fn m48j_no_empty_frame_relaunch_retires_only_readback() {
+        use super::{GamePowerReadout, ProfileReadbackScope, TransitionJournal};
+        let mut state = client::State::default();
+        state.apply(&client::Event::GameStarted { app_id: 7 });
+        let game = state.playing;
+        let first_revision = state.playing_revision;
+        let issued = std::time::Instant::now();
+        for observe_before_render in [true, false] {
+            let mut j = TransitionJournal::default();
+            let (_, ticket) = j.advance(game, ProfileReadbackScope {
+                revision: first_revision, issued, wake: 3, ac: None,
+            });
+            let old = GamePowerReadout {
+                requested_profile: Some(P::Eco), active_profile: Some(P::Eco), baseline_profile: Some(P::Balanced),
+            };
+            assert!(j.publish(game, ticket, old));
+            j.observe_playing(game, first_revision);
+            assert_eq!(j.for_game(game, first_revision, 3, None, issued), Some(old));
+            assert!(j.work_current(game, ticket, None, 3));
+            // The watcher consumes both lifecycle events before the next app
+            // frame: AppID remains 7, but the actual State generation differs.
+            let mut next = state.clone();
+            next.apply(&client::Event::GameStopped { app_id: 7 });
+            next.apply(&client::Event::GameStarted { app_id: 7 });
+            assert_eq!(next.playing, game);
+            assert_ne!(next.playing_revision, first_revision);
+            let revision = next.playing_revision;
+            if observe_before_render {
+                j.observe_playing(game, revision);
+                // QAM closed: a late completion still owns its old worker,
+                // not a current readback. No new worker/ticket is created.
+                assert!(j.publish(game, ticket, old));
+            }
+            assert_eq!(j.for_game(game, revision, 3, None, issued), None);
+            assert!(j.work_current(game, ticket, None, 3), "display retirement does not transfer writer ownership");
+            assert!(j.publish(game, ticket, old));
+            assert_eq!(j.for_game(game, revision, 3, None, issued), None);
+            assert_eq!(j.for_game(game, first_revision, 3, None, issued), None);
+            let (_, fresh) = j.advance(game, ProfileReadbackScope { revision, issued, wake: 3, ac: None });
+            assert!(!j.publish(game, ticket, old));
+            assert_eq!(j.for_game(game, revision, 3, None, issued), None);
+            let current = GamePowerReadout { active_profile: Some(P::Balanced), ..old };
+            assert!(j.publish(game, fresh, current));
+            assert_eq!(j.for_game(game, revision, 3, None, issued), Some(current));
+            assert!(j.work_current(game, fresh, None, 3));
         }
     }
 
@@ -2095,7 +2160,7 @@ mod game_transition_tests {
                 true
             }).unwrap();
             let mut journal = TransitionJournal::default();
-            let scope = ProfileReadbackScope { issued, wake: 3, ac: None };
+            let scope = ProfileReadbackScope { revision: 1, issued, wake: 3, ac: None };
             let (_, ticket) = journal.advance(Some(7), scope);
             let wake = Cell::new(3);
             let current = || journal.work_current(Some(7), ticket, Some(scope.wake), wake.get());
@@ -2125,10 +2190,10 @@ mod game_transition_tests {
             assert_eq!((live.get(), state.pre_game_baseline, state.last_owned, state.pending),
                 (P::Performance, Some(P::Balanced), Some(P::Performance), None));
 
-            let (_, fresh) = journal.advance(Some(7), ProfileReadbackScope { issued, wake: 4, ac: None });
+            let (_, fresh) = journal.advance(Some(7), ProfileReadbackScope { revision: 1, issued, wake: 4, ac: None });
             assert!(journal.work_current(Some(7), fresh, Some(4), 4));
             assert!(!journal.work_current(Some(7), ticket, Some(3), 4));
-            let (_, exit) = journal.advance(None, ProfileReadbackScope { issued, wake: 4, ac: None });
+            let (_, exit) = journal.advance(None, ProfileReadbackScope { revision: 1, issued, wake: 4, ac: None });
             assert!(journal.work_current(None, exit, None, 5));
             let mut restore = ProfileDispatch::default();
             assert_eq!(state.reconcile(None, None, || Some(live.get()), |target|
@@ -2148,7 +2213,7 @@ mod game_transition_tests {
         let mut dispatch = ProfileDispatch::default();
         let mut journal = TransitionJournal::default();
         let (_, ticket) = journal.advance(Some(7), ProfileReadbackScope {
-            issued: std::time::Instant::now(), wake: 3, ac: None,
+            revision: 1, issued: std::time::Instant::now(), wake: 3, ac: None,
         });
         let wake = Cell::new(3);
         let current = || journal.work_current(Some(7), ticket, Some(3), wake.get());
@@ -2174,7 +2239,7 @@ mod game_transition_tests {
         }).unwrap();
         let issued = std::time::Instant::now();
         let mut journal = TransitionJournal::default();
-        let (_, ticket) = journal.advance(Some(7), ProfileReadbackScope { issued, wake: 3, ac: None });
+        let (_, ticket) = journal.advance(Some(7), ProfileReadbackScope { revision: 1, issued, wake: 3, ac: None });
         let wake = Cell::new(3);
         let current = || journal.work_current(Some(7), ticket, Some(3), wake.get());
         let mut dispatch = ProfileDispatch::default();
@@ -2194,7 +2259,7 @@ mod game_transition_tests {
         assert_eq!(state.reconcile_edit(Some(P::Eco), None, &mut dispatch, &current,
             || panic!("retired edit cannot read again"), |_, _, _| panic!("no repeated write")),
             Err("game power edit retired"));
-        let (_, exit) = journal.advance(None, ProfileReadbackScope { issued, wake: 4, ac: None });
+        let (_, exit) = journal.advance(None, ProfileReadbackScope { revision: 1, issued, wake: 4, ac: None });
         assert!(journal.work_current(None, exit, None, 4));
         assert_eq!(state.reconcile(None, None, || Some(live.get()), |target| {
             writes.set(writes.get() + 1);

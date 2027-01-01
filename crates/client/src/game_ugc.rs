@@ -434,16 +434,92 @@ fn workshop_receipt(library: &Path, app: AppId, item: u64) -> Result<(String, u6
     Err("Workshop item is missing from both the private cache and the library".into())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DownloadScope {
+    pub(crate) owner: u64,
+    pub(crate) epoch: u64,
+    pub(crate) app: AppId,
+    pub(crate) pid: u32,
+    pub(crate) item: u64,
+    pub(crate) attempt: u64,
+}
+
+struct DownloadEntry {
+    scope: DownloadScope,
+    launch: String,
+    readback: std::sync::Weak<crate::workshop::GameTransferReadback>,
+}
+
+/// Only the actor updates the bindings; the worker can populate its own sink
+/// but cannot rebind it, resurrect it, or give another launch access.
+#[derive(Default)]
+pub(crate) struct DownloadReads {
+    active: std::collections::HashMap<(AppId, u32), DownloadEntry>,
+}
+
+impl DownloadReads {
+    pub(crate) fn begin(&mut self, scope: DownloadScope, launch: &str)
+        -> Option<std::sync::Arc<crate::workshop::GameTransferReadback>>
+    {
+        if scope.owner == 0 || scope.epoch == 0 || scope.app == 0 || scope.pid == 0
+            || scope.item == 0 || scope.attempt == 0 || launch.is_empty() {
+            return None;
+        }
+        let key = (scope.app, scope.pid);
+        if self.active.get(&key).is_some_and(|prior| prior.launch == launch
+            && prior.scope.owner == scope.owner && prior.scope.epoch == scope.epoch
+            && prior.scope.attempt >= scope.attempt) {
+            return None;
+        }
+        if self.active.len() >= 256 && !self.active.contains_key(&key) { return None; }
+        let readback = std::sync::Arc::new(crate::workshop::GameTransferReadback::new(scope.item));
+        let replaced = self.active.insert(key, DownloadEntry { scope, launch: launch.to_owned(),
+            readback: std::sync::Arc::downgrade(&readback) });
+        if let Some(old) = replaced.and_then(|e| e.readback.upgrade()) { old.retire(); }
+        Some(readback)
+    }
+
+    pub(crate) fn sample(&self, scope: DownloadScope, launch: &str) -> Option<(u64, Option<u64>)> {
+        let exact = self.active.get(&(scope.app, scope.pid))?;
+        if exact.scope != scope || exact.launch != launch { return None; }
+        exact.readback.upgrade()?.sample()
+    }
+
+    pub(crate) fn retire_transport(&mut self) {
+        for entry in self.active.values_mut() {
+            if let Some(old) = entry.readback.upgrade() { old.retire(); }
+            // Retain the watermark while the launch still exists.
+            entry.readback = std::sync::Weak::new();
+        }
+    }
+
+    pub(crate) fn forget_app(&mut self, app: AppId) {
+        self.active.retain(|&(bound, _), entry| {
+            if bound != app { return true; }
+            if let Some(old) = entry.readback.upgrade() { old.retire(); }
+            false
+        });
+    }
+}
+
 /// Download (or update) one item for the game, through the same path (and
 /// `appworkshop_<app>.acf` record) as the library's Workshop downloads.
-pub async fn download(conn: &Connection, app_id: AppId, me: u64, id: u64, install_dir: &Path, cell_id: u32) -> Reply {
+pub(crate) async fn download(
+    conn: &Connection, app_id: AppId, me: u64, id: u64, install_dir: &Path, cell_id: u32,
+    readback: Option<std::sync::Arc<crate::workshop::GameTransferReadback>>,
+) -> Reply {
     let failed = |why: String| {
         tracing::info!("workshop item {id}: {why}");
         Reply::UgcDownloaded { eresult: eresult::FAIL, folder: String::new(), size: 0, updated: 0 }
     };
     if app_id == 0 || id == 0 { return failed("invalid Workshop app or item ID".into()); }
     let Some(library) = crate::workshop::library_of(install_dir) else { return failed("the game isn't in a Steam library folder".into()) };
-    match crate::workshop::sync(conn, me, app_id, &library, cell_id, vec![id], crate::workshop::SyncOptions::default()).await {
+    let downloaded = match readback {
+        Some(readback) => crate::workshop::sync_game_observed(conn, me, app_id, &library, cell_id, readback).await,
+        None => crate::workshop::sync(conn, me, app_id, &library, cell_id, vec![id],
+            crate::workshop::SyncOptions::default()).await,
+    };
+    match downloaded {
         Ok(r) if r.failed.is_empty() => match workshop_receipt(&library, app_id, id) {
             Ok((folder, size, updated)) => Reply::UgcDownloaded { eresult: eresult::OK, folder, size, updated },
             Err(e) => failed(e),

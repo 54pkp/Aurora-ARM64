@@ -584,9 +584,16 @@ impl BodyPaint {
                             list.mutate_shape(i, |c| *c = paint);
                         }
                     });
+                    if self.reverse_snapshot {
+                        // Only this reversal pass uses the captured image.
+                        // Drop its payload now even if a modal owns the next
+                        // frame and the live body never calls begin.
+                        self.pending.old = Vec::new();
+                        self.pending.snapshot_frame = None;
+                    }
                 }
                 Phase::Enter(off, alpha) => {
-                    self.pending.old.clear();
+                    self.pending.old = Vec::new();
                     self.pending.snapshot_frame = None;
                     ctx.graphics_mut(|g| {
                         let list = g.entry(self.layer);
@@ -692,6 +699,121 @@ fn translate_fade(c: &mut ClippedShape, body: Rect, dx: f32, alpha: f32) {
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+    #[test]
+    fn m48j_tab_reverse_releases_snapshot_after_its_last_paint() {
+        let ctx = Context::default();
+        ctx.options_mut(|opts| opts.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        let mut textures = FrameTextures::default();
+        let key = Id::unique("m48j-textured-reverse");
+        let scope = Some(Id::unique("m48j-owner"));
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let card = Rect::from_min_size(egui::pos2(280.0, 180.0), vec2(80.0, 48.0));
+        let cover = |name, size, color| {
+            ctx.load_texture(name, egui::ColorImage::filled(size, color), egui::TextureOptions::NEAREST)
+        };
+        let mut old_a = Some(cover("m48j-old-a", [32, 16], egui::Color32::RED));
+        let b = cover("m48j-b", [32, 16], egui::Color32::GREEN);
+        let old_id = old_a.as_ref().unwrap().id();
+        let mut fresh_a = None;
+        let mut peak_retained_mesh_bytes = 0;
+        let mut peak_resident_cover_bytes = 0;
+        let mut after_reverse = Vec::new();
+
+        // Switch, sample the textured exit, reverse, cover the body entirely,
+        // then return to a replacement cover at a new native pixel ratio.
+        for (step, (time, current, switch, expected_motion)) in [
+            (1.00, 0, Some((1, 1.0)), true),
+            (1.02, 1, None, true),
+            (1.04, 1, Some((0, -1.0)), true),
+            (1.05, 0, None, false),
+            (1.06, 0, None, false),
+            (1.10, 0, Some((1, 1.0)), true),
+            (1.15, 1, None, true),
+            (1.52, 1, None, false),
+        ].into_iter().enumerate() {
+            if step == 3 {
+                drop(old_a.take());
+            }
+            if step == 4 {
+                fresh_a = Some(cover("m48j-fresh-a", [48, 16], egui::Color32::BLUE));
+            }
+            let ppp = if step < 4 { 1.0 } else { 1.5 };
+            let mut input = egui::RawInput {
+                screen_rect: Some(view), time: Some(time), ..Default::default()
+            };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            let fresh_id = fresh_a.as_ref().map(egui::TextureHandle::id);
+            let known = [Some(old_id), Some(b.id()), fresh_id];
+            let expected = match step {
+                0..=2 => Some(old_id),
+                3 => None,
+                4..=6 => fresh_id,
+                _ => Some(b.id()),
+            };
+
+            let mut output = ctx.run_ui(input, |ui| {
+                assert_eq!(ui.ctx().pixels_per_point(), ppp);
+                if step == 3 {
+                    // A modal can own the whole frame, so the body is not
+                    // even mounted to clear its previous temporary state.
+                    ui.painter().rect_filled(card, 0.0, egui::Color32::GRAY);
+                    return;
+                }
+                let (motion, blocked) =
+                    BodyPaint::begin(ui, key, scope, None, view, view, time, current, switch, false);
+                assert_eq!((motion.is_some(), blocked), (expected_motion, false));
+                let textured_id = match step {
+                    0 => old_id, 1 | 2 | 6 | 7 => b.id(), _ => fresh_id.unwrap(),
+                };
+                let mut mesh = egui::epaint::Mesh::with_texture(textured_id);
+                mesh.add_rect_with_uv(card, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE);
+                ui.painter().add(Shape::mesh(mesh));
+                if let Some(motion) = motion { motion.finish(ui, false); }
+            });
+            textures.with_frame(&mut output, |frame, out| {
+                let mut actually_painted = BTreeSet::new();
+                for p in ctx.tessellate(out.shapes.clone(), out.pixels_per_point) {
+                    if let egui::epaint::Primitive::Mesh(mesh) = p.primitive
+                        && known.contains(&Some(mesh.texture_id))
+                    {
+                        assert!(mesh.is_valid() && !mesh.indices.is_empty());
+                        assert!(frame.image(mesh.texture_id).is_some(), "draw used a freed cover");
+                        actually_painted.insert(mesh.texture_id);
+                    }
+                }
+                assert_eq!(actually_painted, expected.into_iter().collect(), "frame {step}");
+                let bytes: usize = known.into_iter().flatten().filter_map(|id| frame.image(id))
+                    .map(|image| image.pixels.len() * std::mem::size_of::<egui::Color32>())
+                    .sum();
+                peak_resident_cover_bytes = peak_resident_cover_bytes.max(bytes);
+            });
+            if step >= 3 { assert!(textures.image(old_id).is_none()); }
+            let (count, capacity, mesh_bytes) = ctx.data_mut(|d| {
+                d.get_temp_mut_or_default::<Option<Pending>>(key).as_ref().map_or((0, 0, 0), |p| {
+                    let bytes = p.old.iter().map(|c| match &c.shape {
+                        Shape::Mesh(m) => m.vertices.len() * std::mem::size_of::<egui::epaint::Vertex>()
+                            + m.indices.len() * std::mem::size_of::<u32>(),
+                        _ => panic!("the saved body must contain only the synthetic cover mesh"),
+                    }).sum();
+                    (p.old.len(), p.old.capacity(), bytes)
+                })
+            });
+            peak_retained_mesh_bytes = peak_retained_mesh_bytes.max(mesh_bytes);
+            if step == 2 || step == 3 {
+                after_reverse.push((count, capacity, mesh_bytes));
+            } else {
+                assert_eq!(count, usize::from(matches!(step, 0 | 1 | 5 | 6)), "frame {step}");
+            }
+        }
+        let mesh_bytes = 4 * std::mem::size_of::<egui::epaint::Vertex>() + 6 * std::mem::size_of::<u32>();
+        assert_eq!(peak_retained_mesh_bytes, mesh_bytes);
+        assert_eq!(peak_resident_cover_bytes, (32 + 48) * 16 * std::mem::size_of::<egui::Color32>());
+
+        eprintln!("peak saved mesh payload={peak_retained_mesh_bytes} B; peak resident cover RGBA={peak_resident_cover_bytes} B; saved after reverse and omitted body={after_reverse:?}");
+        assert_eq!(after_reverse, [(0, 0, 0), (0, 0, 0)], "the single reversal paint spent the snapshot");
+    }
+
     #[test]
     fn m42b_three_page_return_after_scale_or_reduced_motion_uses_live_mesh_and_fresh_click() {
         for reduced in [false, true] {

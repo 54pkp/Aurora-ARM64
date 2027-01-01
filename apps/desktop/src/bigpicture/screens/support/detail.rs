@@ -312,17 +312,16 @@ pub(super) fn control(
     let top = *y;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).max(1.0);
-    let gap = (12.0 * f.s).max(8.0);
-    let (hit, row) = if f.is_steam_skin() {
-        let hit = super::support_row(bp, ui, f, id, y, icon, label, "");
-        let row = Rect::from_min_max(pos2(left, top), pos2(left + width, *y - gap));
-        (hit, row)
+    // Use the painted row's dimensions for return placement and hit gating.
+    // Reversing the Steam row's bottom + gap loses precision at some text
+    // scales: a fully visible bottom-aligned control can appear clipped.
+    let layout = super::layout_support_row(ui.painter(), width, f.s, ui.clip_rect().height(), label, "");
+    let row = control_rect(left, top, width, layout.height);
+    let hit = if f.is_steam_skin() {
+        super::support_row(bp, ui, f, id, y, icon, label, "")
     } else {
-        // The compact fallback's usual 62*s row can exceed a short page's
-        // whole aperture. Fit/wrap against the aperture, not the current
-        // clipped slice, so the row can actually be revealed and confirmed.
-        let layout = super::layout_support_row(ui.painter(), width, f.s, ui.clip_rect().height(), label, "");
-        let row = Rect::from_min_size(pos2(left, top), vec2(width, layout.height));
+        // Fit/wrap against the entire aperture, not the current clipped slice.
+        let gap = (12.0 * f.s).max(8.0);
         *y = row.bottom() + gap;
         let hit = super::support_hit(&mut bp.focus, ui, id, row);
         let visible = row.intersect(ui.clip_rect());
@@ -339,13 +338,17 @@ pub(super) fn control(
                 bp.focus.ring_around(row, 10.0 * f.s);
             }
         }
-        (hit, row)
+        hit
     };
     (
         hit.activated && row_reachable(row, ui.clip_rect(), ui.is_visible(), ui.is_sizing_pass(),
             ui.ctx().will_discard()),
         row,
     )
+}
+
+fn control_rect(left: f32, top: f32, width: f32, height: f32) -> Rect {
+    Rect::from_min_size(pos2(left, top), vec2(width, height))
 }
 
 fn row_reachable(row: Rect, clip: Rect, visible: bool, sizing: bool, discard: bool) -> bool {
@@ -524,6 +527,44 @@ mod tests {
             assert!(!row_reachable(shown, aperture, true, false, true));
             assert!(!row_reachable(shown.translate(vec2(0.0, 1.0)), aperture, true, false, false));
         }
+    }
+
+    #[test]
+    fn m48j_current_retry_and_close_use_painted_bounds_at_fractional_scale() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 420.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut rounded_outside = 0;
+            for scale in [1.0_f32, 1.06, 1.22, 1.42, 1.5] {
+                for label in ["Close", "Recheck install folders", "Installed files", "Unavailable"] {
+                    let width = 220.0;
+                    let layout = super::super::layout_support_row(ui.painter(), width, scale, 66.0, label, "");
+                    assert_eq!(layout.label.text(), label);
+                    assert!((paint::MIN_HIT_TARGET_PX..=66.0).contains(&layout.height));
+                    for edge in 320..1200 {
+                        let top = edge as f32 / 4.0;
+                        let painted = Rect::from_min_size(pos2(32.0, top), vec2(width, layout.height));
+                        let clip = Rect::from_min_max(pos2(32.0, painted.bottom() - 66.0), painted.max);
+                        let target = control_rect(32.0, top, width, layout.height);
+                        let gap = (12.0 * scale).max(8.0);
+                        let rounded = Rect::from_min_max(painted.min, pos2(painted.right(), (painted.bottom() + gap) - gap));
+                        if rounded.bottom() > painted.bottom() {
+                            rounded_outside += 1;
+                            assert!(!row_reachable(rounded, clip, true, false, false));
+                            assert!(row_reachable(target, clip, true, false, false), "a fully painted row must remain actionable: scale={scale} label={label} top={top}");
+                        }
+                        assert!(row_reachable(target, clip, true, false, false));
+                        assert!(super::super::support_opener_fraction(target, clip).is_some());
+                        assert!(!row_reachable(target.translate(vec2(0.0, 0.25)), clip, true, false, false));
+                        assert!(!row_reachable(target, clip, true, false, true));
+                        assert!(!row_reachable(target, clip, true, true, false));
+                    }
+                }
+            }
+            assert!(rounded_outside > 0, "exercise genuine rounded-out false clipping");
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]

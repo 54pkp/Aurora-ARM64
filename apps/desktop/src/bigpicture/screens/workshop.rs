@@ -3078,6 +3078,17 @@ fn item_header_with_size(id: u64, status: &str, title: &str, metadata_size: u64,
 fn transfer_text(transfer: ItemTransfer) -> String {
     let (phase, size) = match transfer {
         ItemTransfer::Downloading(size) => (t!("Downloading"), size),
+        ItemTransfer::Receiving { received, total } => {
+            let phase = t!("Downloading");
+            let have = format_bytes(received);
+            return match total.filter(|&n| n != 0 && n >= received) {
+                Some(total) => {
+                    let percent = (u128::from(received) * 100) / u128::from(total);
+                    format!("{phase} · {have} / {} ({percent}%)", format_bytes(total))
+                }
+                None => format!("{phase} · {have} · {}", t!("Current transfer size unknown")),
+            };
+        }
         ItemTransfer::UpdatePending(size) => (t!("Update pending"), size),
     };
     let measured = match size {
@@ -10546,6 +10557,22 @@ mod tests {
             assert!(h.unconfirmed(11, 8).is_none());
             assert_eq!(h.detail_status_label(11, 8), t!("Subscription unknown"));
             assert_eq!(h.catalog_row_hint(11, &row_entry, None), "4 KB");
+        }
+    }
+
+    #[test]
+    fn m48h_workshop_receiving_only_formats_percentage_for_known_wire_totals() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let label = transfer_text(ItemTransfer::Receiving { received: 23, total: Some(100) });
+                assert!(label.contains("23 B / 100 B (23%)"), "{label}");
+                for total in [None, Some(0), Some(22)] {
+                    let label = transfer_text(ItemTransfer::Receiving { received: 23, total });
+                    assert!(label.contains("23 B"));
+                    assert!(label.contains(t!("Current transfer size unknown")));
+                    assert!(!label.contains('%'), "{label}");
+                }
+            });
         }
     }
 

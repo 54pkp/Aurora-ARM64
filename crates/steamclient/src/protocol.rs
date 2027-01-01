@@ -93,7 +93,14 @@ pub enum Request {
     /// The player's vote: answered with [`Reply::UgcVote`].
     UgcGetVote { id: u64 },
     /// Download (or update) an item into the game's Workshop folder.
-    UgcDownload { id: u64 },
+    UgcDownload {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u64>,
+    },
+    /// Passive retrieval for the exact running download. This must be a
+    /// distinct request so a legacy host cannot treat a read as a download.
+    UgcDownloadProgress { id: u64, attempt: u64 },
     /// Create a new Workshop item (`ISteamUGC::CreateItem`): answered with [`Reply::UgcCreated`].
     UgcCreateItem { consumer_app: u32, file_type: i32 },
     /// Submit staged updates to a Workshop item (`ISteamUGC::SubmitItemUpdate`): answered with [`Reply::UgcUpdated`].
@@ -551,6 +558,8 @@ pub enum Reply {
     InputActionContext { instance: u64, layout_sha256: String },
     CursorPolicy(CursorSetPolicy),
     NativeRightEndpoint { address:String, host_pid:u32, epoch:u64, device:u32 },
+    /// Observed wire bytes only. None does not imply zero total.
+    UgcDownloadProgress { id: u64, attempt: u64, received: u64, total: Option<u64> },
     /// EResult, the item's folder, size on disk and last update time.
     UgcDownloaded { eresult: i32, folder: String, size: u64, updated: u32 },
     LbFound { found: bool, id: i32, count: i32, sort: i32, display: i32, name: String },
@@ -733,4 +742,19 @@ pub const fn capability_boundary(cap: InGameCapability, online: bool) -> Capabil
         | InGameCapability::ScreenshotCloudUpload
         | InGameCapability::GameServerOtherPlayerStats => CapabilityBoundary::OfficialClientRequired,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m48h_ugc_progress_wire_is_a_distinct_read_and_old_downloads_still_decode() {
+    let legacy: Request = serde_json::from_str(r#"{"t":"UgcDownload","id":7}"#).unwrap();
+    assert!(matches!(legacy, Request::UgcDownload { id: 7, attempt: None }));
+    let read = Request::UgcDownloadProgress { id: 7, attempt: 23 };
+    let encoded = serde_json::to_value(read).unwrap();
+    assert_eq!(encoded, serde_json::json!({"t":"UgcDownloadProgress","id":7,"attempt":23}));
+    let reply = serde_json::to_value(Reply::UgcDownloadProgress {
+        id: 7, attempt: 23, received: 4, total: None,
+    }).unwrap();
+    assert_eq!(reply["received"], 4);
+    assert!(reply["total"].is_null());
 }

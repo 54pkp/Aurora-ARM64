@@ -3381,6 +3381,79 @@ mod tests {
         });
     }
 
+
+    #[test]
+    fn w53_m48j_borrow_readout_retires_only_the_replaced_copy_pool() {
+        let key = (7, 91);
+        let sibling = (7, 94);
+        let (mut state, mut family) = w47_copy_fixture(&[8, 9]);
+        // Replacement owner is already a member, so only the catalogue row
+        // changes. The roster, connection, AppID and total copy count do not.
+        family.members.push(model::FamilyMember {
+            steam_id: 10, role: model::FamilyRole::Adult, ..Default::default()
+        });
+        family.shared.push(model::SharedApp {
+            app_id: sibling.1, owners: vec![8, 9], ..Default::default()
+        });
+        family.preferred.push((sibling.1, 8));
+        w47_copy_catalogue(&mut state, &family);
+        let busy_preferred = model::FamilyPlayingMember { member: 9, owner: 8 };
+        let busy_alternative = model::FamilyPlayingMember { member: 8, owner: 9 };
+        w47_copy_running(&mut state, key.1, vec![busy_preferred]);
+        w47_copy_running(&mut state, sibling.1, vec![busy_alternative]);
+        let before = Catalog::read(&state, key).expect("connected catalogue");
+        let other = Catalog::read(&state, sibling).expect("sibling catalogue");
+        assert_eq!(before.copy_use(8), CopyUse::InUse);
+        assert_eq!(before.copy_use(9), CopyUse::NotInUseByOther);
+        assert_eq!(before.occupancy_remedy(), Some(OccupancyRemedy::ReviewUnusedCopy));
+        assert_eq!(chooser_actions(&before), vec![9]);
+        assert_eq!(other.copy_use(8), CopyUse::NotInUseByOther);
+        assert_eq!(other.copy_use(9), CopyUse::InUse);
+        assert!(chooser_actions(&other).is_empty());
+
+        // A reorder alone cannot change which copy is held.
+        family.shared[0].owners.reverse();
+        w47_copy_catalogue(&mut state, &family);
+        assert!(Catalog::read(&state, key).unwrap().occupancy == before.occupancy);
+
+        family.shared[0].owners = vec![8, 10];
+        w47_copy_catalogue(&mut state, &family);
+        let waiting = Catalog::read(&state, key).expect("new pool, no exact live report");
+        assert_eq!(waiting.copies.len(), before.copies.len());
+        assert!(before.authority.as_ref().unwrap().get(&state).is_none());
+        assert!(waiting.waiting_for_exact_copy_use());
+        assert_eq!(waiting.copy_use(8), CopyUse::Unknown);
+        assert_eq!(waiting.copy_use(10), CopyUse::Unknown);
+        assert!(copy_use_detail(&state, &waiting, 10).contains(t!("Copy use not verified")));
+        assert!(chooser_actions(&waiting).is_empty());
+        let still_other = Catalog::read(&state, sibling).unwrap();
+        assert!(still_other.occupancy == other.occupancy);
+        assert_eq!(still_other.copy_use(9), CopyUse::InUse);
+
+        // A report for the withdrawn owner is not proof that the replacement
+        // is free, even though that former owner remains a family member.
+        w47_copy_running(&mut state, key.1, vec![busy_alternative]);
+        let invalid = Catalog::read(&state, key).unwrap();
+        assert!(invalid.waiting_for_exact_copy_use());
+        assert!(chooser_actions(&invalid).is_empty());
+
+        w47_copy_running(&mut state, key.1, vec![
+            busy_preferred, model::FamilyPlayingMember { member: 8, owner: 10 },
+        ]);
+        let full = Catalog::read(&state, key).unwrap();
+        assert_eq!(full.copy_use(10), CopyUse::InUse);
+        assert_eq!(full.occupancy_remedy(), Some(OccupancyRemedy::WaitForAvailability));
+        assert!(chooser_actions(&full).is_empty());
+
+        w47_copy_running(&mut state, key.1, vec![busy_preferred]);
+        let released = Catalog::read(&state, key).unwrap();
+        assert_eq!(released.copy_use(8), CopyUse::InUse);
+        assert_eq!(released.copy_use(10), CopyUse::NotInUseByOther);
+        assert_eq!(chooser_actions(&released), vec![10]);
+        assert_eq!(released.preferred, PreferredCopyState::Owner(8));
+        assert!(Catalog::read(&state, sibling).unwrap().occupancy == other.occupancy);
+    }
+
     fn chooser_fixture() -> (State, Family) {
         let (mut state, mut family) = w47_copy_fixture(&[8, 9, 10]);
         family.members.push(model::FamilyMember {

@@ -1579,6 +1579,114 @@ mod tests {
     }
 
     #[test]
+    fn w53_m48j_slider_help_and_back_repaint_across_sample_gap() {
+        use egui::{FontData, FontDefinitions};
+
+        let help_ready = "Adjust the deadzone, then save. Back discards unsaved changes.";
+        let help_missing = "Select an available controller with a unique calibration profile.";
+        let missing = i18n::t!("No live stick sample");
+
+        for (width, scale, dpr) in [(1353.5, 1.0, 1.0), (640.0, 1.25, 1.25),
+                                    (480.0, 1.42, 1.42), (390.0, 1.5, 1.5)] {
+            let view = Rect::from_min_size(pos2(17.0, 11.0), vec2(width, 960.0));
+            for (side, title) in [(StickCalibrationSide::Left, "Left Joystick Deadzone"),
+                                  (StickCalibrationSide::Right, "Right Joystick Deadzone")] {
+                let ctx = egui::Context::default();
+                let mut fonts = FontDefinitions::default();
+                for (name, bytes, family) in [
+                    ("cal-regular", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Regular.ttf")).as_slice(), w::font(1.0).family),
+                    ("cal-medium", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Medium.ttf")).as_slice(), w::font_medium(1.0).family),
+                    ("cal-bold", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Bold.ttf")).as_slice(), w::font_bold(1.0).family),
+                ] {
+                    let mut fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+                    fonts.font_data.insert(name.into(), FontData::from_static(bytes).into());
+                    fallback.insert(0, name.into());
+                    fonts.families.insert(family, fallback);
+                }
+                ctx.set_fonts(fonts);
+
+                let mut previous_position = None;
+                let mut previous_raw: Option<u16> = None;
+                for (raw, sample, help) in [
+                    (4915, Some((0.4, -0.3)), help_ready),
+                    (0, None, help_missing),
+                    (13_107, Some((-0.3, 0.5)), help_ready),
+                    (13_107, Some((0.0, 0.0)), help_ready),
+                ] {
+                    let mut input = egui::RawInput { screen_rect: Some(view), ..Default::default() };
+                    input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpr);
+                    let mut result = None;
+                    let mut output = ctx.run_ui(input, |ui| {
+                        result = Some(paint_calibration_page(
+                            ui.painter(), view, scale, "Calibration & Advanced Settings", side,
+                            false, sample.is_some(), &["Left Stick", "Right Stick"], raw,
+                            sample.unwrap_or((f32::NAN, f32::NAN)), title, help,
+                        ));
+                        paint_calibration_footer_prompts(
+                            ui.painter(), view, scale, paint::GlyphFamily::Xbox, "Menu", "Select", "Back",
+                        );
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut output);
+                    assert!((output.pixels_per_point - dpr).abs() < 0.01);
+                    let (layout, gauge) = result.expect("page did not paint");
+                    let slider = CalibrationSliderRail::new(layout.slider_card, scale).expect("slider rail");
+                    let expected_thumb = slider.thumb(raw, CALIBRATION_SLIDER_MAX_RAW);
+                    let text = |label: &str| {
+                        output.shapes.iter().find_map(|s| match &s.shape {
+                            Shape::Text(t) if t.galley.text() == label =>
+                                Some((t.galley.rect.translate(t.pos.to_vec2()), s.clip_rect, t.galley.elided)),
+                            _ => None,
+                        })
+                    };
+                    let checked = |label: &str, slot: Rect| {
+                        let (r, clip, elided) = text(label).unwrap_or_else(|| panic!("missing {label}, {width} @ {scale}"));
+                        assert!(!elided, "truncated {label}, {width} @ {scale}");
+                        assert!(slot.expand(0.5).contains_rect(r), "{label} outside its slot: {r:?}");
+                        assert!(clip.expand(0.5).contains_rect(r), "clipped {label}: {r:?}");
+                        r
+                    };
+                    let readout = checked(&raw.to_string(), layout.slider_card);
+                    if let Some(old) = previous_raw.filter(|old| *old != raw) {
+                        assert!(text(&old.to_string()).is_none(), "stale slider value: {old}");
+                    }
+                    previous_raw = Some(raw);
+                    let hint = checked(help, layout.slider_card);
+                    assert!(text(if sample.is_some() { help_missing } else { help_ready }).is_none());
+                    assert!(readout.bottom() < slider.track.top());
+                    assert!(hint.top() > slider.track.bottom());
+                    let footer = Rect::from_min_max(pos2(view.left(), view.bottom() - CALIBRATION_FOOTER_H_CSS * scale), view.max);
+                    let menu = checked("MENU", footer);
+                    let select = checked("SELECT", footer);
+                    let back = checked("BACK", footer);
+                    assert!(menu.right() < select.left() && select.right() < back.left());
+                    assert!(hint.bottom() < back.top());
+                    let has_circle = |fill, center, radius: f32| output.shapes.iter().any(|s|
+                        matches!(&s.shape, Shape::Circle(c)
+                            if c.fill == fill && c.center.distance(center) < 0.02 && (c.radius-radius).abs() < 0.02));
+                    assert!(has_circle(SpPalette::FOCUS_BG, expected_thumb, slider.thumb_radius));
+                    assert!(has_circle(CALIBRATION_OUTER_FILL, gauge.center, gauge.outer_radius));
+                    if sample.is_some() {
+                        let (x, y) = sample.unwrap();
+                        let position = gauge.center + vec2(x, y) * (gauge.outer_radius - gauge.dot_radius);
+                        assert!(has_circle(CALIBRATION_DOT_FILL, position, gauge.dot_radius));
+                        if let Some(old) = previous_position {
+                            assert!(!has_circle(CALIBRATION_DOT_FILL, old, gauge.dot_radius));
+                        }
+                        previous_position = Some(position);
+                        assert!(text(missing).is_none());
+                    } else {
+                        assert!(!output.shapes.iter().any(|s| matches!(&s.shape,
+                            Shape::Circle(c) if c.fill == CALIBRATION_DOT_FILL)));
+                        let notice = checked(missing, gauge.stage);
+                        assert!(notice.top() > gauge.center.y + gauge.outer_radius);
+                        assert!(notice.bottom() < layout.slider_card.top());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w52_nearby_localized_calibration_header_instructions_and_footer_stay_separate() {
         use egui::{FontData, FontDefinitions};
         let view = Rect::from_min_size(pos2(17.0, 11.0), vec2(480.0, 960.0));

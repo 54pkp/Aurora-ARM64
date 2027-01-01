@@ -1991,6 +1991,8 @@ pub(crate) struct Recovery {
     last_awake: Option<PreSleepSnapshot>,
     pre_sleep: Option<PreSleepSnapshot>,
     pending_reconcile: Option<PendingReconcile>,
+    // Once per hidden interval unless there is a new prepare edge.
+    hidden_focus_restore_issued: bool,
     reconnect: Option<ReconnectGrace>,
     deferred_connection_error: Option<DeferredConnectionError>,
     suppressed_network_popups: usize,
@@ -2008,6 +2010,9 @@ impl Recovery {
     /// the UI thread across a `PrepareForSleep(true)` -> `PrepareForSleep(false)`
     /// pair, wake reconciliation still knows whether a game was running.
     pub(crate) fn observe_awake(&mut self, snapshot: PreSleepSnapshot) {
+        if self.phase != Phase::Sleeping && !snapshot.launcher_hidden {
+            self.hidden_focus_restore_issued = false;
+        }
         // A replacement is not the pre-sleep game exiting during thaw.
         if self.pending_reconcile.is_some_and(|p| p.snapshot.superseded_by(snapshot)) {
             self.pending_reconcile = None;
@@ -2170,6 +2175,21 @@ impl Recovery {
         monitor_reconnect: bool,
     ) -> WakeEffects {
         let had_prepare = self.pre_sleep.is_some();
+        if had_prepare || overtook_prepare || !current.launcher_hidden {
+            self.hidden_focus_restore_issued = false;
+        }
+
+        // A resume without a new prepare edge can follow a monitor reconnect.
+        // It must carry the original game's deadline and any veto caused by
+        // a launcher-mode change, not reacquire the old focus authorization.
+        let carried_reconcile = if had_prepare || overtook_prepare {
+            None
+        } else {
+            self.pending_reconcile
+        };
+        let route_owned = carried_reconcile
+            .is_none_or(|pending| pending.restore_bigpicture_focus && now <= pending.deadline);
+        let may_restore_focus = route_owned && !self.hidden_focus_restore_issued;
         self.wake_epoch = self.wake_epoch.saturating_add(1);
         GLOBAL_WAKE_EPOCH.fetch_add(1, Ordering::AcqRel);
         #[cfg(test)]
@@ -2205,8 +2225,11 @@ impl Recovery {
                 } else if game_running_now {
                     self.pending_reconcile = Some(PendingReconcile {
                         snapshot,
-                        deadline: now + GAME_RECONCILE_WINDOW,
-                        restore_bigpicture_focus: snapshot.bigpicture_active && current.bigpicture_active,
+                        deadline: carried_reconcile
+                            .map_or(now + GAME_RECONCILE_WINDOW, |pending| pending.deadline),
+                        restore_bigpicture_focus: may_restore_focus
+                            && snapshot.bigpicture_active
+                            && current.bigpicture_active,
                     });
                     (
                         GameReconciliation::GameSurvived { app_id },
@@ -2215,7 +2238,9 @@ impl Recovery {
                     )
                 } else {
                     self.pending_reconcile = None;
-                    let restore = snapshot.bigpicture_active && current.bigpicture_active;
+                    let restore = may_restore_focus
+                        && snapshot.bigpicture_active
+                        && current.bigpicture_active;
                     let rec = if restore {
                         GameReconciliation::GameExitedRestoreBigPicture { app_id }
                     } else {
@@ -2247,6 +2272,7 @@ impl Recovery {
                     // A reconnected monitor can recheck devices, but hidden UI alone
                     // does not prove a sleep that should bring it to the foreground.
                     (!monitor_reconnect || had_prepare)
+                        && may_restore_focus
                         && !game_running_now
                         && snapshot.bigpicture_active
                         && current.bigpicture_active
@@ -2265,6 +2291,10 @@ impl Recovery {
                 (GameReconciliation::DesktopActive, pad_refresh, false)
             }
         };
+
+        if restore_bigpicture_focus && current.launcher_hidden {
+            self.hidden_focus_restore_issued = true;
+        }
 
         let expected_pads = self
             .pad_rebind
@@ -2353,9 +2383,15 @@ impl Recovery {
         if !current_game_running {
             self.pending_reconcile = None;
             self.retire_exited_game_last_awake(pending, current.playing_revision);
+            let restore_bigpicture_focus = pending.restore_bigpicture_focus
+                && current.bigpicture_active
+                && !self.hidden_focus_restore_issued;
+            if restore_bigpicture_focus && current.launcher_hidden {
+                self.hidden_focus_restore_issued = true;
+            }
             return Some(DelayedGameExit {
                 app_id: pending.snapshot.activity.app_id(),
-                restore_bigpicture_focus: pending.restore_bigpicture_focus,
+                restore_bigpicture_focus,
                 pad_refresh: if current.demo {
                     PadRefreshAction::None
                 } else {
@@ -3081,6 +3117,96 @@ mod tests {
         assert_eq!(outcome.app_id, Some(620));
         assert!(!outcome.restore_bigpicture_focus);
         assert!(!r.tick_game_reconciliation(t + Duration::from_millis(60), desktop).is_some());
+    }
+
+    #[test]
+    fn m48j_resume_during_reconnect_cannot_revive_revoked_route() {
+        let now = Instant::now();
+        let game = big_picture_state(Some(620), true);
+        let desktop_game = CurrentState { bigpicture_active: false, ..game };
+        let reconnecting_game = CurrentState {
+            is_online: false, is_reconnecting: true, ..game
+        };
+        let ended = CurrentState {
+            launcher_hidden: true,
+            is_reconnecting: true,
+            ..big_picture_state(None, false)
+        };
+        for exit_at_duplicate in [false, true] {
+            let mut recovery = Recovery::default();
+            recovery.on_prepare_for_sleep(game.as_snapshot());
+            recovery.on_monitor_lost();
+            let wake = recovery.on_reconnected(now, reconnecting_game);
+            assert!(wake.reconnect_grace_started);
+            assert!(recovery.next_reconcile_wait(now).is_some());
+            recovery.observe_awake(desktop_game.as_snapshot());
+            recovery.observe_awake(reconnecting_game.as_snapshot());
+            let duplicate_at = now + Duration::from_millis(200);
+            let live = if exit_at_duplicate { ended } else { reconnecting_game };
+            let duplicate = recovery.on_wake(duplicate_at, live, false);
+            assert!(duplicate.reconnect_grace_started);
+            assert!(recovery.network_popups_paused());
+            assert_eq!(recovery.dpms_toggles(), 0);
+            assert!(!duplicate.restore_bigpicture_focus, "repeat resume revived a revoked route");
+            if exit_at_duplicate {
+                assert_eq!(duplicate.reconciliation,
+                    GameReconciliation::GameExitedRestoreDesktop { app_id: Some(620) });
+                assert!(recovery.tick_game_reconciliation(duplicate_at, ended).is_none());
+            } else {
+                recovery.observe_awake(ended.as_snapshot());
+                let exit = recovery.tick_game_reconciliation(duplicate_at, ended).unwrap();
+                assert_eq!(exit.app_id, Some(620));
+                assert_eq!(exit.pad_refresh, PadRefreshAction::FullRescan);
+                assert!(!exit.restore_bigpicture_focus, "new waiter revived a revoked route");
+                assert!(recovery.tick_game_reconciliation(duplicate_at, ended).is_none());
+            }
+            // A fresh explicit Prepare can authorize the current Big Picture route.
+            recovery.on_prepare_for_sleep(game.as_snapshot());
+            assert!(recovery.on_wake(duplicate_at, ended, false).restore_bigpicture_focus);
+        }
+    }
+
+    #[test]
+    fn m48j_reconnect_restore_is_one_shot_while_launcher_stays_hidden() {
+        let now = Instant::now();
+        let hidden = CurrentState {
+            launcher_hidden: true, is_reconnecting: true, ..big_picture_state(None, false)
+        };
+        let mut recovery = Recovery::default();
+        recovery.on_prepare_for_sleep(hidden.as_snapshot());
+        recovery.on_monitor_lost();
+        let reconnect = recovery.on_reconnected(now, hidden);
+        assert!(reconnect.restore_bigpicture_focus);
+        assert!(reconnect.reconnect_grace_started);
+        let duplicate_at = now + Duration::from_millis(200);
+        let duplicate = recovery.on_wake(duplicate_at, hidden, false);
+        assert!(!duplicate.restore_bigpicture_focus, "duplicate refocused the hidden launcher");
+        assert!(duplicate.reconnect_grace_started);
+        assert!(recovery.network_popups_paused());
+        assert_eq!(recovery.dpms_toggles(), 0);
+        // An overtaken Prepare is a distinct sleep edge even if still hidden.
+        assert!(recovery.on_wake(duplicate_at, hidden, true).restore_bigpicture_focus);
+    }
+
+    #[test]
+    fn m48j_duplicate_resume_keeps_original_focus_deadline() {
+        let t = Instant::now();
+        let game = big_picture_state(Some(620), true);
+        let ended = CurrentState {
+            launcher_hidden: true, ..big_picture_state(None, true)
+        };
+        let mut recovery = Recovery::default();
+        recovery.on_prepare_for_sleep(game.as_snapshot());
+        recovery.on_monitor_lost();
+        recovery.on_reconnected(t, game);
+        let duplicate_at = t + GAME_RECONCILE_WINDOW - Duration::from_millis(100);
+        recovery.on_wake(duplicate_at, game, false);
+        let ended_at = t + GAME_RECONCILE_WINDOW + Duration::from_millis(50);
+        recovery.observe_awake(ended.as_snapshot());
+        assert!(recovery.tick_game_reconciliation(ended_at, ended).is_none(),
+            "duplicate resume extended the old route deadline");
+        assert!(recovery.next_reconcile_wait(ended_at).is_none());
+        assert_eq!(recovery.dpms_toggles(), 0);
     }
 
     #[test]

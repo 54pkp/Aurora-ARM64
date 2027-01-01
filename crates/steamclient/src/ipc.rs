@@ -90,6 +90,7 @@ fn request_name(request: &Request) -> &'static str {
         Request::UgcVote { .. } => "UgcVote",
         Request::UgcGetVote { .. } => "UgcGetVote",
         Request::UgcDownload { .. } => "UgcDownload",
+        Request::UgcDownloadProgress { .. } => "UgcDownloadProgress",
         Request::UgcCreateItem { .. } => "UgcCreateItem",
         Request::UgcUpdateItem(..) => "UgcUpdateItem",
         Request::UgcDeleteItem { .. } => "UgcDeleteItem",

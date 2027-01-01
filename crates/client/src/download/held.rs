@@ -3393,4 +3393,124 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m48j_sleep_wake_and_link_restore_do_not_steal_a_manual_hold() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let owner = 77;
+        let failure = super::super::Failure::from(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        ));
+        for wake_already_seen in [false, true] {
+            for terminal_before_online in [false, true] {
+                let mut q = live();
+                let mut req = request("public");
+                let game = app("public", 13);
+                assert!(q.dispatch(&mut req, &game));
+                let worker = q.worker().unwrap();
+                let mut origin = crate::TransferOrigin::default();
+                origin.observe(owner, Some(worker));
+                let mut throttle = super::super::WorkerThrottle::default();
+                let paused = AtomicBool::new(false);
+                let sleep = origin.control(crate::Command::sleep_download(owner, worker, false)).unwrap();
+                assert!(throttle.accept_sleep(&sleep, owner, Some(worker), false, &paused));
+                q.disconnected(true);
+                let wake = origin.control(crate::Command::sleep_download(owner, worker, true)).unwrap();
+                if wake_already_seen {
+                    assert!(throttle.accept_sleep(&wake, owner, Some(worker), false, &paused));
+                    assert!(!throttle.release_sleep(owner, Some(worker), false, &paused));
+                    assert!(throttle.pending_wake_is_current(owner, Some(worker)));
+                }
+                origin.manual(&crate::Command::PauseDownload { app_id: worker.0 });
+                throttle.manual(false, false);
+                q.manual_control(worker.0, true);
+
+                if !terminal_before_online { q.recovered(); }
+                assert!(q.worker_manually_paused(worker));
+                assert!(!throttle.accept_sleep(&wake, owner, Some(worker), false, &paused));
+                assert!(!throttle.release_sleep(owner, Some(worker), true, &paused));
+                assert!(paused.load(Ordering::Acquire));
+                q.complete(worker.0, Some(&req), Err(&failure));
+                if terminal_before_online { q.recovered(); }
+
+                assert!(!q.has_reconnect_wake());
+                assert_eq!(q.rows[0].paused_failure_cause(), Some(PausedFailureCause::Transfer));
+                assert!(q.rows[0].reconnect_ticket().is_none());
+                let mut pending = VecDeque::new();
+                let mut restored = restart(&q, &pending);
+                restored.disconnected(true);
+                restored.recovered();
+                restored.restore(&mut pending, |_| true);
+                assert!(pending.is_empty() && !restored.has_reconnect_wake());
+                assert_eq!(restored.rows[0].paused_failure_cause(), Some(PausedFailureCause::Transfer));
+            }
+        }
+    }
+
+    #[test]
+    fn m48j_accepted_cancel_retires_wake_and_old_queue_identity_without_poisoning_successors() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let owner = 77;
+        let failure = super::super::Failure::from(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        ));
+        for terminal_before_online in [false, true] {
+            let mut q = live();
+            let mut req = request("public");
+            let game = app("public", 13);
+            assert!(q.dispatch(&mut req, &game));
+            let worker = q.worker().unwrap();
+            let mut origin = crate::TransferOrigin::default();
+            origin.observe(owner, Some(worker));
+            let mut throttle = super::super::WorkerThrottle::default();
+            let paused = AtomicBool::new(false);
+            let sleep = origin.control(crate::Command::sleep_download(owner, worker, false)).unwrap();
+            assert!(throttle.accept_sleep(&sleep, owner, Some(worker), false, &paused));
+            q.disconnected(true);
+            let wake = origin.control(crate::Command::sleep_download(owner, worker, true)).unwrap();
+            assert!(throttle.accept_sleep(&wake, owner, Some(worker), false, &paused));
+
+            // Same state changes as the ordinary actor path after successful
+            // worker cancellation. Its late terminal has no active request.
+            origin.manual(&crate::Command::CancelDownload { app_id: worker.0 });
+            throttle.forget_sleep();
+            q.dismiss(&req);
+            q.manual_control(worker.0, false);
+            if !terminal_before_online { q.recovered(); }
+            assert!(!throttle.release_sleep(owner, Some(worker), true, &paused));
+            assert!(paused.load(Ordering::Acquire));
+            q.complete(worker.0, None, Err(&failure));
+            if terminal_before_online { q.recovered(); }
+
+            let old_generation = q.reconnect_generation().unwrap();
+            assert!(q.rows.is_empty() && !q.has_reconnect_wake());
+            assert!(q.skip_auto(worker.0, frozen(&req)));
+            assert!(!q.dispatch(&mut request("public"), &game));
+
+            // The actual account-local Queue replacement, not a shared map.
+            // Test both this owner's newer build and another owner's same App.
+            let mut other = live();
+            for (next_owner, next_queue, next_build) in [
+                (owner, &mut q, 14),
+                (owner + 1, &mut other, 13),
+            ] {
+                let mut next = request("public");
+                let catalog = app("public", next_build);
+                next_queue.pin(&mut next, Some(&catalog));
+                assert!(next_queue.dispatch(&mut next, &catalog));
+                let successor = next_queue.worker().unwrap();
+                assert_ne!(worker, successor);
+                assert!(!throttle.accept_sleep(&wake, next_owner, Some(successor), false, &paused));
+                next_queue.disconnected(true);
+                next_queue.complete(successor.0, Some(&next), Err(&failure));
+                next_queue.recovered();
+                let generation = next_queue.reconnect_generation().unwrap();
+                let key = next_queue.rows[0].reconnect_ticket_for_job(successor).unwrap();
+                assert_ne!(generation, old_generation);
+                assert!(next_queue.admits_reconnect(generation, key));
+                assert!(!next_queue.admits_reconnect(old_generation, key));
+                assert!(next_queue.rows[0].reconnect_ticket_for_job(worker).is_none());
+            }
+        }
+    }
 }

@@ -112,7 +112,18 @@ fn text_width(p: &Painter, text: &str, font: FontId) -> f32 {
 // Keep the mark inside its assigned badge even when the footer has already
 // compacted the cell. Font hinting (and the minimum design size used for
 // normal cells) can make the actual ink wider than the scaled rectangle.
-fn draw_fitted_badge_text(p: &Painter, rect: Rect, label: &str, mut font: FontId, ink: Color32) {
+fn draw_fitted_badge_text(p: &Painter, rect: Rect, label: &str, font: FontId, ink: Color32) {
+    draw_fitted_badge_text_aligned(p, rect, label, font, ink, false);
+}
+
+fn draw_fitted_badge_text_aligned(
+    p: &Painter,
+    rect: Rect,
+    label: &str,
+    mut font: FontId,
+    ink: Color32,
+    center_ink: bool,
+) {
     if label.is_empty() || !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
@@ -120,7 +131,14 @@ fn draw_fitted_badge_text(p: &Painter, rect: Rect, label: &str, mut font: FontId
     let room = rect.shrink2(vec2(rect.width() * 0.04, rect.height() * 0.04));
     for _ in 0..4 {
         let galley = p.layout_no_wrap(label.to_owned(), font.clone(), ink);
-        let anchor = Align2::CENTER_CENTER.anchor_size(center, galley.size()).min;
+        let logical_anchor = Align2::CENTER_CENTER.anchor_size(center, galley.size()).min;
+        let anchor = if center_ink && rect_is_finite(galley.mesh_bounds) {
+            // Keycap labels can mix caps, descenders and narrow symbols. Align
+            // the visible ink, not the line box, before checking the cell fit.
+            center - galley.mesh_bounds.center().to_vec2()
+        } else {
+            logical_anchor
+        };
         if !rect_is_finite(galley.mesh_bounds) {
             p.galley(anchor, galley, ink);
             return;
@@ -953,7 +971,7 @@ pub(crate) fn paint_glyph(
                 StrokeKind::Inside,
             );
             let font = w::font_bold((h * 0.48).max(6.0));
-            draw_fitted_badge_text(p, rect, cap, font, ink);
+            draw_fitted_badge_text_aligned(p, rect, cap, font, ink, true);
         }
     }
 }
@@ -1076,4 +1094,81 @@ pub(super) fn paint_prompt_item_inset(
     }
 
     item_rect
+}
+
+#[cfg(test)]
+mod m48j_controller_hint_tests {
+    use super::*;
+
+    #[test]
+    fn long_keyboard_chord_ink_centers_at_native_dpr_in_full_and_compacted_badges() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let label = "Shift+Ctrl+F12";
+        let glyph = SteamGlyph::key_chord(label).expect("configured chord");
+        let mut centers = Vec::new();
+        for dpr in [1.0, 1.25, 1.42, 1.5] {
+            for fraction in [1.0, 0.70] {
+                let mut badge = Rect::NOTHING;
+                let mut raw = egui::RawInput::default();
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 120.0)));
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let height = SpMetrics::FOOTER_GLYPH_HEIGHT;
+                    let width = measure_glyph(ui.painter(), glyph, GlyphFamily::Keyboard, height, 1.0);
+                    badge = Rect::from_center_size(pos2(174.3, 30.7), vec2(width * fraction, height));
+                    paint_glyph(ui.painter(), badge, glyph, GlyphFamily::Keyboard, GlyphStyle::FooterLight, 1.0);
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                assert!((out.pixels_per_point - dpr).abs() < 0.01);
+                let (ink, clip) = out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.job.text == label => Some((t.visual_bounding_rect(), s.clip_rect)),
+                    _ => None,
+                }).expect("non-blank complete chord");
+                assert!(ink.is_positive(), "real chord glyph ink");
+                assert!(badge.contains_rect(ink) && clip.contains_rect(ink), "{badge:?} {clip:?} {ink:?}");
+                centers.push((dpr, fraction, (ink.center() - badge.center()) * dpr));
+            }
+        }
+        assert!(centers.iter().all(|(_, _, offset)| offset.length() <= 0.85), "physical ink offsets: {centers:?}");
+    }
+
+    #[test]
+    fn live_family_switch_repaints_the_same_back_prompt_without_stale_keycap() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let keyboard = HintInputContext::observe(&[egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            modifiers: egui::Modifiers::NONE,
+            pressed: true,
+            repeat: false,
+        }], |k| k == egui::Key::Escape).expect("physical Back key");
+        let label = "Zurück";
+        for (pads, device, last, live, expected_family, expected_ink) in [
+            (1, Device::Pad, HintInputContext::Pad, Some(GlyphFamily::Xbox), GlyphFamily::Xbox, "B"),
+            (1, Device::Keyboard, keyboard, Some(GlyphFamily::Xbox), GlyphFamily::Keyboard, "Esc"),
+            (0, Device::Keyboard, HintInputContext::Neutral, None, GlyphFamily::Keyboard, "Esc"),
+            (1, Device::Pad, HintInputContext::Pad, Some(GlyphFamily::Nintendo), GlyphFamily::Nintendo, "A"),
+        ] {
+            let mode = effective_steam_pad_mode_for_input(ButtonHintMode::Auto, false, pads, device, false, last);
+            let presentation = PromptPresentation::capture(mode, true, || (live, false));
+            assert_eq!(presentation.family, expected_family);
+            let mut occupied = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let p = ui.painter();
+                let glyph = presentation.glyph(Press::B);
+                let width = measure_prompt_item(p, glyph, label, presentation.family, 1.5);
+                occupied = paint_prompt_item(p, pos2(20.0, 50.0), glyph, label, presentation.family, GlyphStyle::FooterLight, 1.5);
+                assert!((width - occupied.width()).abs() < 0.01);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let ink: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Text(t) if occupied.contains_rect(t.visual_bounding_rect()) =>
+                    Some(t.galley.job.text.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(ink, [expected_ink, "ZURÜCK"], "repainted Back only");
+        }
+    }
 }

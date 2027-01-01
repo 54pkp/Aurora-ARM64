@@ -468,6 +468,9 @@ impl DeferredAutomatic {
 
     pub(crate) fn deadline(&self) -> Option<std::time::SystemTime> {
         let unix = self.booking.as_ref()?.opening.unix.try_into().ok()?;
+        // A retained actor row is not the clock's owner after its Library
+        // publication has been retired or replaced. Do not wake on its timer.
+        if !self.intent.current(self.scope, self.request.app_id, Some(&self.release)) { return None; }
         std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(unix))
     }
 
@@ -476,7 +479,11 @@ impl DeferredAutomatic {
     fn arm(&mut self, rule: (&ThrottlePolicy, u64), now: i64, offset: impl Fn(i64) -> Option<i32>) -> bool {
         let window = plan_window(rule.0);
         if let (Some(plan), Some(window)) = (&self.booking, window)
-            && plan.revision == rule.1 && plan.opening.current(now, window, &offset) { return true; }
+            && plan.revision == rule.1 && plan.opening.current(now, window, &offset) {
+            if self.intent.current(self.scope, self.request.app_id, Some(&self.release)) { return true; }
+            self.unplan();
+            return false;
+        }
         self.unplan();
         let Some(opening) = window.and_then(|w| deferred_time::Opening::next(now, w, &offset)) else { return false; };
         let Some(book) = self.intent.0.rows.upgrade() else { return false; };
@@ -1182,5 +1189,79 @@ mod tests {
         // must not resurrect either original issue.
         assert!(sweep.issue(owner, login, visit, valid, phase(OPEN - 1)).is_none());
         assert!(sweep.issue(owner, login, visit, valid, |w| w.phase(&policy, 10, OPEN, utc)).is_none());
+    }
+
+    #[test]
+    fn m48j_revoked_publication_does_not_supply_actor_deadline_across_week() {
+        // Sunday 2027-01-03 UTC, followed by Monday; the policy is daily.
+        const H: i64 = 3600;
+        const SUN: i64 = 1_798_934_400;
+        let scope = sample_scope();
+        let release = release(77);
+        let utc = |_| Some(0);
+        let policy = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(22, 6)),
+            ..Default::default()
+        };
+        let mut book = AutomaticUpdateBook::default();
+        let rule = (&policy, 1);
+        let make = |book: &mut AutomaticUpdateBook, app| {
+            let intent = book.publish(scope.owner, scope.login_epoch, app, Some(release.clone())).unwrap();
+            let mut request = native_request();
+            request.app_id = app;
+            DeferredAutomatic::new(scope, intent, request, release.clone())
+        };
+        let deadline = |unix| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(unix));
+        let mut cancelled = make(&mut book, 42);
+        let mut survivor = make(&mut book, 43);
+        assert!(cancelled.arm(rule, SUN + 22*H - 1, utc));
+        assert!(survivor.arm(rule, SUN + 22*H - 1, utc));
+        assert_eq!(cancelled.deadline(), deadline((SUN + 22*H) as u64));
+        book.revoke(42); // current manual pause/cancel retires just this publication
+
+        // Still holding the old candidate in actor memory cannot wake its clock.
+        assert_eq!(cancelled.deadline(), None);
+        let mon_close = SUN + 30*H; // missed the entire opening while offline
+        assert!(survivor.arm(rule, mon_close, utc));
+        assert_eq!(survivor.deadline(), deadline((SUN + 46*H) as u64));
+        assert!(!cancelled.arm(rule, mon_close, utc));
+        let writes = Cell::new(0);
+        let admit = |c: &DeferredAutomatic| {
+            c.intent.admit(scope, c.request.app_id, Some(&c.release), || {
+                super::admit(&policy, || clock(22, 0), || writes.set(writes.get() + 1)).is_some()
+            })
+        };
+        assert!(!admit(&cancelled));
+        assert!(!survivor.arm(rule, SUN + 46*H, utc));
+        assert!(admit(&survivor));
+        assert!(!admit(&survivor));
+        assert_eq!(writes.get(), 1);
+    }
+
+    #[test]
+    fn m48j_matching_window_cannot_rearm_superseded_clock() {
+        let scope = sample_scope();
+        let old_release = release(77);
+        let new_release = release(78);
+        let now = 12*3600;
+        let utc = |_| Some(0);
+        let policy = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(22, 6)),
+            ..Default::default()
+        };
+        let mut book = AutomaticUpdateBook::default();
+        let rule = (&policy, 1);
+        let old = book.publish(scope.owner, scope.login_epoch, 42, Some(old_release.clone())).unwrap();
+        let mut old = DeferredAutomatic::new(scope, old, native_request(), old_release);
+        assert!(old.arm(rule, now, utc));
+        assert!(old.arm(rule, now + 30, utc)); // same live publication still coalesces
+        let next = book.publish(scope.owner, scope.login_epoch, 42, Some(new_release.clone())).unwrap();
+        let mut replacement = DeferredAutomatic::new(scope, next, native_request(), new_release);
+        assert!(replacement.arm(rule, now + 31, utc));
+        assert!(!old.arm(rule, now + 32, utc)); // old clock/revision are unchanged
+        assert_eq!(old.deadline(), None);
+        assert!(replacement.deadline().is_some()); // old retirement leaves replacement intact
+        book.clear();
+        assert_eq!(replacement.deadline(), None); // session end; candidate may not have polled
     }
 }

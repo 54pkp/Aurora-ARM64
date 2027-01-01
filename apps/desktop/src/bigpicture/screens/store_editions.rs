@@ -343,13 +343,16 @@ impl PresentedAction {
 // This opaque paint witness is not the focus ID or an offer cache. A
 // same-sized quote replacement invalidates the old edge, but not its row.
 fn quote_witness(
-    row: Id, name: &str, price: RowPriceState, free: bool, receipt: Option<DisplayReceipt<'_>>,
+    row: Id, group: (Option<&str>, Option<&str>), name: &str,
+    price: RowPriceState, free: bool, receipt: Option<DisplayReceipt<'_>>,
 ) -> Id {
     let terms = match receipt {
         Some(DisplayReceipt::Ready(terms)) => Some((terms.initial, terms.discount)),
         _ => None,
     };
-    row.with((name, price, free && price == RowPriceState::Quoted(0), terms))
+    // A package can move into another provider group without relocating its
+    // card. Keep focus identity, but retire the edge from the old grouping.
+    row.with((group, name, price, free && price == RowPriceState::Quoted(0), terms))
 }
 
 fn member_offer(row: Id, terms: DisplayTerms<'_>) -> Id {
@@ -738,7 +741,8 @@ fn layout_rows_with_evidence<'a, 'r>(p: &egui::Painter, comparison: &Comparison<
     }
     for group in comparison.groups {
         // A missing group title is not an inferred default edition.
-        if let Some(title) = group.title.as_deref().filter(|x| !x.trim().is_empty()) {
+        let group_title = group.title.as_deref().filter(|x| !x.trim().is_empty());
+        if let Some(title) = group_title {
             *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, title, true) + 5.0 * s;
         }
         for package in &group.packages {
@@ -821,7 +825,10 @@ fn layout_rows_with_evidence<'a, 'r>(p: &egui::Painter, comparison: &Comparison<
                     _ if known => PresentedAction::Read,
                     _ => PresentedAction::Unavailable,
                 };
-                let witness = quote_witness(id, name, state_kind, comparison.is_free, observation);
+                let witness = quote_witness(
+                    id, (group.key.as_deref(), group_title), name, state_kind,
+                    comparison.is_free, observation,
+                );
                 rows.push((id, package.package_id, row, name, action, witness));
             }
         }
@@ -1590,6 +1597,106 @@ mod tests {
                 bp.focus.current = Some(ids[1]);
                 assert_eq!(frame(&mut bp, 4400, vec![], true).0, Some(8),
                     "another offer's replacement must not eat the independent A");
+            });
+        }
+    }
+
+    #[test]
+    fn m48j_edition_equal_size_regroup_retires_old_a_and_touch() {
+        use crate::bigpicture::Page;
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        for (lang, title) in [
+            (i18n::Lang::English, "Regional edition"),
+            (i18n::Lang::SimplifiedChinese, "\u{5730}\u{533a}\u{7248}\u{672c}"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(840.0, 780.0));
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                bp.open(Page::StoreApp(42), 0.0);
+                let state = state();
+                let details = details(42, "USD");
+                let scope = Scope::current(&state, &details, 42, false, 9,
+                    bp.page_focus_epoch, lang.steam_name()).unwrap();
+                let ids = [scope.row_id(7), scope.row_id(8)];
+                let fallback = Id::unique("m48j ordinary Store action");
+                bp.focus.current = Some(ids[0]);
+                let mut tick = 0.0;
+                let mut frame = |bp: &mut BigPicture, group: &str, events: Vec<Event>, confirm| {
+                    let groups = [
+                        EditionGroup { key: Some(group.into()), title: Some(group.into()), packages: vec![
+                            package(7, Some(title), Some((1100, "USD"))),
+                        ] },
+                        EditionGroup { key: Some("unchanged".into()), title: None, packages: vec![
+                            package(8, Some(title), Some((3300, "USD"))),
+                        ] },
+                    ];
+                    let comparison = Comparison::from_scoped_reader(scope.clone(), |_, _, _| {
+                        Some(groups.as_slice())
+                    }).unwrap();
+                    tick += 0.1;
+                    let mut inspect = None;
+                    let mut main_activated = false;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(tick), events, focused: true,
+                        ..Default::default()
+                    }, |ui| {
+                        bp.focus.begin(ui, None, confirm);
+                        let clip = ui.clip_rect().intersect(screen);
+                        let mut y = 36.0;
+                        inspect = show_comparison(bp, ui, &mut y, &state, 42, fallback,
+                            Some(&comparison), Some(&scope), EditionCopy::PriceMissing,
+                            ComparisonPaint {
+                                start: 36.0, left: 20.0, width: 510.0, s: 1.0,
+                                text_factor: 1.5, clip,
+                            }, |_| None);
+                        let main = Rect::from_min_size(pos2(20.0, y), egui::vec2(300.0, 56.0));
+                        main_activated = bp.focus.item(ui, fallback, main, clip, Place::Page).activated;
+                        bp.focus.end(&ids, fallback);
+                    });
+                    let labels = textures.with_frame(&mut out, |_, output| {
+                        output.shapes.iter().filter_map(|entry| match &entry.shape {
+                            egui::Shape::Text(shape) if !shape.galley.elided &&
+                                shape.galley.rows.iter().any(|row| !row.glyphs.is_empty()) && entry.clip_rect.is_positive() =>
+                                Some(shape.galley.job.text.clone()),
+                            _ => None,
+                        }).collect::<Vec<_>>()
+                    });
+                    assert!(!main_activated && bp.store_handoff.is_none());
+                    assert!(labels.iter().any(|label| label.contains(&format_minor_units(1100, "USD"))));
+                    let memo = ctx.data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap();
+                    assert_eq!(memo.ids, ids);
+                    assert_eq!(memo.actions, [PresentedAction::Read; 2]);
+                    (inspect, memo.rects)
+                };
+                let (_, initial) = frame(&mut bp, "A", vec![], false);
+                frame(&mut bp, "A", vec![], false);
+                let point = initial[0].center();
+                let button = |pressed| Event::PointerButton {
+                    pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                };
+                let contact = |id, phase| Event::Touch {
+                    device_id: TouchDeviceId(43), id: TouchId(id), phase, pos: point, force: None,
+                };
+                let down = |id| vec![contact(id, TouchPhase::Start), Event::PointerMoved(point), button(true)];
+                let up = |id| vec![contact(id, TouchPhase::End), button(false)];
+
+                assert_eq!(frame(&mut bp, "A", down(1), false).0, None);
+                let (stale_a, regrouped) = frame(&mut bp, "B", vec![], true);
+                assert_eq!(initial, regrouped, "regrouping has the same hit geometry");
+                assert_eq!(stale_a, None, "old A must not read from the replacement group");
+                assert_eq!(frame(&mut bp, "B", up(1), false).0, None, "same contact retired");
+                assert_eq!(bp.focus.current, Some(ids[0]));
+                assert_eq!(frame(&mut bp, "B", down(2), false).0, None);
+                assert_eq!(frame(&mut bp, "B", up(2), false).0, Some(7), "fresh tap reads same package");
+
+                bp.focus.current = Some(ids[1]);
+                assert_eq!(frame(&mut bp, "C", vec![], true).0, Some(8),
+                    "another group's replacement must not eat the independent A");
             });
         }
     }

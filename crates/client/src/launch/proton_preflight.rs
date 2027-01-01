@@ -93,15 +93,19 @@ fn tool_label_zh(name: &str) -> &str {
     if displayable_missing_tool(name) { name } else { "当前所选工具" }
 }
 
-// Paths are diagnostic labels, never interpolated into shell commands.
-fn path_label_zh(path: &Path) -> String {
-    path.to_string_lossy().chars().take(512)
-        .map(|c| if unsafe_label_char(c) { '�' } else { c }).collect()
-}
-
 fn displayable_missing_tool(name: &str) -> bool {
-    !name.trim().is_empty() && name.chars().take(257).count() <= 256
-        && !name.chars().any(unsafe_label_char) && !name.contains(['/', '\\'])
+    let trimmed = name.trim();
+    // Reject Windows drive-relative paths even when running on Linux;
+    // e.g. "D:private-tool" carries a path without a slash.
+    let drive_relative = matches!(
+        trimmed.as_bytes(),
+        [drive, b':', ..] if drive.is_ascii_alphabetic()
+    );
+    !trimmed.is_empty()
+        && !drive_relative
+        && name.chars().take(257).count() <= 256
+        && !name.chars().any(unsafe_label_char)
+        && !name.contains(['/', '\\'])
 }
 
 /// Format a missing compatibility tool error using the pre-contracted `G05.04`
@@ -418,67 +422,51 @@ impl ToolPreflightError {
     /// Clear, actionable Chinese diagnostic message (`G05.04`).
     pub fn diagnostic_zh(&self) -> String {
         match self {
-            Self::MissingToolDir {
-                tool_name,
-                tool_dir,
-            } => format!(
-                "兼容工具“{}”目录不存在：{}。\n\
+            Self::MissingToolDir { tool_name, .. } => format!(
+                "兼容工具“{}”目录不存在或不是目录。\n\
                  建议操作：先确认存放工具的硬盘或 SD 卡已挂载；若工具已移除，请在当前游戏的“属性 -> 兼容性”中选回“自动”或已安装的版本。\n\
                  说明：本次预检未修改 Steam config.vdf 或其他游戏的兼容性配置。",
-                tool_label_zh(tool_name),
-                path_label_zh(tool_dir)
+                tool_label_zh(tool_name)
             ),
-            Self::MissingEntryBinary {
-                tool_name,
-                tool_dir,
-                expected_paths,
-            } => {
-                let candidates = expected_paths
-                    .iter()
-                    .take(DEFAULT_ENTRY_CANDIDATES.len())
-                    .map(|p| path_label_zh(p))
-                    .collect::<Vec<_>>()
-                    .join("、");
-                format!(
-                    "兼容工具“{}”缺少启动入口文件（目录：{}，已检查：{}）。\n\
-                     建议操作：目录存在，但工具安装不完整。请验证或重新安装该版本，或在当前游戏的“属性 -> 兼容性”中选择已安装的版本。\n\
-                     说明：本次预检未修改 Steam config.vdf 或其他游戏的兼容性配置。",
-                    tool_label_zh(tool_name),
-                    path_label_zh(tool_dir),
-                    candidates
-                )
-            }
+            Self::MissingEntryBinary { tool_name, .. } => format!(
+                "兼容工具“{}”缺少启动入口文件。\n\
+                 建议操作：目录存在，但工具安装不完整。请验证或重新安装该版本，或在当前游戏的“属性 -> 兼容性”中选择已安装的版本。\n\
+                 说明：本次预检未修改 Steam config.vdf 或其他游戏的兼容性配置。",
+                tool_label_zh(tool_name)
+            ),
             Self::MissingRuntimeEntry =>
                 "所选 Proton 依赖的 Steam Linux Runtime 入口不可用。先挂载原游戏库；若该依赖未安装，请联网安装后重试。离线首次启动不能补齐缺失的依赖。".into(),
             Self::EntryAccess =>
                 "无法检查兼容工具或其运行时的入口。请确认原游戏库已挂载并可读取，然后重试。".into(),
-            Self::EntryNotExecutable {
-                tool_name,
-                entry_path,
-            } => format!(
-                "兼容工具“{}”的启动入口文件不可执行：{}。\n\
-                 建议操作：请先确认所在存储卷没有以 noexec 挂载，且入口是所安装工具的可信文件。可重新安装该工具；在 Linux 上，确认仅缺少执行位时再使用 chmod +x。\n\
+            Self::EntryNotExecutable { tool_name, .. } => format!(
+                "兼容工具“{}”的启动入口文件不可执行。\n\
+                 建议操作：检查存储卷是否使用了 noexec 挂载，或重新安装该工具；在 Linux 上，确认入口可信且仅缺少执行位时才使用 chmod +x。\n\
                  说明：本次预检未修改 Steam config.vdf 或其他游戏的兼容性配置。",
-                tool_label_zh(tool_name),
-                path_label_zh(entry_path)
+                tool_label_zh(tool_name)
             ),
             Self::MissingArm64TranslationLayer {
                 tool_name,
                 target_arch,
                 binfmt_status,
-                detail,
-            } => format!(
-                "ARM64 Linux (aarch64) 缺少 x86 转译运行环境，无法通过“{}”启动 {} 目标程序。\n\
-                 检测结果：{}（binfmt_misc 状态：{}）。\n\
-                 建议操作：\n\
-                 1. 安装并启用 FEX 转译层及 binfmt_misc 注册（确保 /proc/sys/fs/binfmt_misc 处于 enabled 状态且存在可用的 FEX x86/x86-64 处理器）；或\n\
-                 2. 在当前游戏的“属性 -> 兼容性”中切换为 ARM64 原生 Proton（如 Proton ARM64）。\n\
-                 说明：本次预检不会自动修改 Steam config.vdf 或其他游戏的兼容工具设置。",
-                tool_name,
-                target_arch.label_zh(),
-                detail,
-                binfmt_status
-            ),
+                ..
+            } => {
+                // Probe evidence can contain mount paths, interpreter paths, and
+                // arbitrary file content. Keep it out of user-facing formatting.
+                let status_hint = if binfmt_status == "disabled" {
+                    "内核 binfmt_misc 已处于禁用状态。"
+                } else {
+                    "未检测到可用的 FEX 转译器或对应的 binfmt_misc 规则。"
+                };
+                format!(
+                    "ARM64 Linux (aarch64) 缺少 x86 转译运行环境，无法通过“{}”启动 {} 目标程序。\n\
+                     检测结果：{}\n\
+                     建议操作：检查 FEX 与 binfmt_misc 注册，或在当前游戏的兼容性设置中选择已安装的 ARM64 原生 Proton。\n\
+                     说明：本次预检不会自动修改 Steam config.vdf 或其他游戏的兼容工具设置。",
+                    tool_label_zh(tool_name),
+                    target_arch.label_zh(),
+                    status_hint
+                )
+            }
             Self::ToolArchMismatch { entry_arch } => format!(
                 "当前 x86-64 Linux 主机不能直接运行 {} 兼容工具。请在当前游戏的兼容性设置中选择已安装的 x86-64 工具。",
                 entry_arch.label_zh()
@@ -1711,6 +1699,85 @@ mod tests {
         }
         assert_eq!(missing_compat_tool_name("Unrelated error"), None);
         assert_eq!(missing_compat_tool_name(&format!("{msg} extra")), None);
+    }
+
+
+    #[test]
+    fn m48j_failed_preflight_formats_useful_copy_without_private_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("m48-private-library");
+        fs::create_dir_all(&root).unwrap();
+        let probe = HostTranslationProbe::for_arm64_linux(
+            Vec::new(),
+            root.join("m48-private-binfmt"),
+        );
+
+        let mut input = ToolPreflightInput::new("Proton Fixture", root.join("m48-private-tool"));
+        input.host_probe = probe.clone();
+        let missing_dir = validate_compat_tool_launch(&input).unwrap_err();
+        create_file(&input.tool_dir, b"not a directory", false);
+        let wrong_type_dir = validate_compat_tool_launch(&input).unwrap_err();
+
+        input.tool_dir = root.join("m48-private-installed");
+        fs::create_dir_all(&input.tool_dir).unwrap();
+        input.entry_binary = Some("m48-private-entry".into());
+        let missing_file = validate_compat_tool_launch(&input).unwrap_err();
+        let entry = input.tool_dir.join("m48-private-entry");
+        create_file(&entry, b"not an executable", false);
+        let non_executable = validate_compat_tool_launch(&input).unwrap_err();
+        create_file(&entry, &fake_elf(0x003e), true);
+        // Use actual failed probe text, including distinct values from each source.
+        fs::create_dir_all(&probe.binfmt_misc_dir).unwrap();
+        fs::write(probe.binfmt_misc_dir.join("status"), "m48-private-state").unwrap();
+        fs::write(
+            probe.binfmt_misc_dir.join("FEX-x86_64"),
+            "enabled\ninterpreter /m48-private-interpreter/FEXInterpreter\n",
+        ).unwrap();
+        let translation = validate_compat_tool_launch(&input).unwrap_err();
+        assert!(matches!(
+            &translation, ToolPreflightError::MissingArm64TranslationLayer {
+                binfmt_status, detail, ..
+            } if binfmt_status.contains("m48-private-state")
+                && detail.contains("m48-private-interpreter")
+        ));
+
+        create_file(&entry, &fake_elf(0x00b7), true);
+        input.host_probe = x86_64_host_probe();
+        let arch_mismatch = validate_compat_tool_launch(&input).unwrap_err();
+
+        for (error, code, chinese, reset) in [
+            (missing_dir, "G05.03_TOOL_DIR_MISSING", "目录不存在", Some("Proton Fixture")),
+            (wrong_type_dir, "G05.03_TOOL_DIR_MISSING", "目录不存在", Some("Proton Fixture")),
+            (missing_file, "G05.03_ENTRY_MISSING", "缺少启动入口文件", Some("Proton Fixture")),
+            (non_executable, "G05.03_ENTRY_NOT_EXECUTABLE", "不可执行", None),
+            (translation, "G05.04_ARM64_TRANSLATION_MISSING", "缺少 x86 转译", None),
+            (arch_mismatch, "G05.04_TOOL_ARCH_MISMATCH", "x86-64 Linux", None),
+        ] {
+            assert_eq!(error.code(), code);
+            assert!(error.diagnostic_zh().contains(chinese), "{code}");
+            assert_eq!(missing_compat_tool_name(&error.ui_message()), reset);
+            for rendered in [error.ui_message(), error.diagnostic_zh(), error.to_string()] {
+                assert!(!rendered.contains("m48-private-"), "{code} exposed fixture data");
+            }
+        }
+    }
+
+    #[test]
+    fn m48j_drive_relative_selector_never_becomes_a_rendered_label_or_reset() {
+        for name in ["D:m48-private-drive", " q:m48-private-drive "] {
+            let error = ToolPreflightError::MissingToolDir {
+                tool_name: name.into(),
+                tool_dir: "fixture".into(),
+            };
+            assert!(!error.ui_message().contains("m48-private-drive"));
+            assert!(!error.to_string().contains("m48-private-drive"));
+            let forged = format!("{MISSING_COMPAT_TOOL_PREFIX}{name}{MISSING_COMPAT_TOOL_SUFFIX}");
+            assert_eq!(missing_compat_tool_name(&forged), None);
+            assert_eq!(missing_compat_tool_name(&error.ui_message()), None);
+        }
+
+        let label = "Proton: 实验版";
+        assert_eq!(missing_compat_tool_name(&format_missing_compat_tool(label)), Some(label));
     }
 
     #[test]

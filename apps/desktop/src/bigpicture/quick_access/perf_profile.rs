@@ -4158,9 +4158,13 @@ impl ArmadaReadback {
             let timed_out = now.saturating_duration_since(ticket.issued) >= ARMADA_WORK_TIMEOUT;
             match result {
                 Ok(reply) if !timed_out => {
-                    let accepted = self.accept(ticket, reply.sample, now);
+                    // This read was initiated by a write against one exact
+                    // provider. A replacement requires its own passive probe;
+                    // the old operation must not reopen editing on its behalf.
+                    let sample = reply.sample.filter(|sample| sample.power.as_ref() == Some(&apply.provider));
+                    let accepted = self.accept(ticket, sample, now);
                     let matched = accepted && reply.ack && self.current_in_wake(now, wake).is_some_and(|sample|
-                        sample.power.as_ref() == Some(&apply.provider) && sample.preset() == Some(apply.target));
+                        sample.preset() == Some(apply.target));
                     return (!self.retire_if_woke(read_wake())).then_some((apply.target, matched));
                 }
                 Err(oneshot::error::TryRecvError::Empty) if !timed_out => self.apply = Some(apply),
@@ -6819,7 +6823,7 @@ impl Panel {
             }
             #[cfg(target_os = "linux")]
             if !isolated && !live_edit && active_app == live_context.running
-                && let Some(r) = armada_power::game_power_readout(active_app)
+                && let Some(r) = armada_power::game_power_readout(active_app, f.app.state.playing_revision)
             {
                 let label = |p: Option<ArmadaPowerProfile>| p.map_or_else(|| t!("Unknown"), |v| v.label(i18n::language()));
                 let mut readings = Vec::new();
@@ -6957,7 +6961,7 @@ impl Panel {
                 self.armada.apply = None;
                 self.armada.invalidate_probe();
                 self.armada_unconfirmed = None;
-                armada_power::queue_game_power_edit(game, &self.store);
+                armada_power::queue_game_power_edit(game, &self.store, f.app.state.playing_revision);
             } else {
                 self.armada_unconfirmed = requested.map(armada_from_preset);
             }
@@ -8565,6 +8569,68 @@ mod w22_armada_freshness_tests {
         assert_eq!(read.poll(|| at + ARMADA_WORK_TIMEOUT), Some((target, false)));
         assert!(tx.is_closed());
         assert!(read.apply.is_none());
+    }
+
+    #[test]
+    fn m48h_failed_preset_reply_cannot_arm_reconnected_provider() {
+        let t0 = Instant::now();
+        let a = view(42);
+        for replacement in [
+            None,
+            Some(ArmadaProvider { unique: ":1.9".into(), ..armada_fixture_provider(1) }),
+            Some(ArmadaProvider { bus: "reconnected-bus".into(), ..armada_fixture_provider(1) }),
+        ] {
+            let mut read = ArmadaReadback::default();
+            assert!(read.bind_view(Some(a), 1, false));
+            let (old, tx) = read.begin_apply(ArmadaPowerProfile::Eco, armada_fixture_provider(1), t0).unwrap();
+            let mut wrong = armada_fixture_sample(old, t0, t0, observed(ArmadaPowerProfile::Eco, 11));
+            wrong.power = replacement;
+            tx.send(ArmadaApplyReply { ack: true, sample: Some(wrong) }).unwrap();
+            assert_eq!(read.poll_with_wake(|| t0, || a.wake), Some((ArmadaPowerProfile::Eco, false)));
+            assert!(read.current_for(a.owner, t0).is_none(),
+                "the old apply must not seed the new provider's controls");
+            assert!(read.begin_probe(t0).is_none());
+            assert!(read.apply.is_none(), "failure is read-only and must not schedule a write");
+
+            let next = t0 + ARMADA_RETRY;
+            let (fresh, tx) = read.begin_probe(next).unwrap();
+            let mut sample = armada_fixture_sample(fresh, next, next, observed(ArmadaPowerProfile::Balanced, 12));
+            sample.power = Some(armada_fixture_provider(3));
+            tx.send(Some(sample)).unwrap();
+            assert_eq!(read.poll_with_wake(|| next, || a.wake), None);
+            assert_eq!(read.observed_power_policy_at(a.owner, next, a.wake), Some(ArmadaPowerProfile::Balanced));
+            assert!(read.apply.is_none(), "passive recovery alone does not retry");
+            // A fresh selection on the newly observed provider may take the existing path.
+            let explicit = next + Duration::from_millis(1);
+            let (ticket, tx) = read.begin_apply(ArmadaPowerProfile::Eco, armada_fixture_provider(3), explicit).unwrap();
+            let mut sample = armada_fixture_sample(ticket, explicit, explicit, observed(ArmadaPowerProfile::Eco, 12));
+            sample.power = Some(armada_fixture_provider(3));
+            tx.send(ArmadaApplyReply { ack: true, sample: Some(sample) }).unwrap();
+            assert_eq!(read.poll_with_wake(|| explicit, || a.wake), Some((ArmadaPowerProfile::Eco, true)));
+        }
+    }
+
+    #[test]
+    fn m48h_old_preset_apply_receipt_retires_on_scope_and_wake() {
+        let now = Instant::now();
+        let a = view(42);
+        let newer_a = ArmadaView { owner: PresetOwner { revision: a.owner.revision + 1, ..a.owner }, ..a };
+        let new_wake = ArmadaView { wake: a.wake + 1, ..a };
+        for after in [view(73), newer_a, new_wake,
+            ArmadaView { owner: PresetOwner { scope: ProfileScope::Global, ..a.owner }, ..a }] {
+            let mut read = ArmadaReadback::default();
+            read.bind_view(Some(a), 1, false);
+            let (old, tx) = read.begin_apply(ArmadaPowerProfile::Eco, armada_fixture_provider(1), now).unwrap();
+            tx.send(ArmadaApplyReply { ack: false, sample: Some(armada_fixture_sample(
+                old, now, now, observed(ArmadaPowerProfile::Eco, 11))) }).unwrap();
+            if after == new_wake {
+                assert_eq!(read.poll_with_wake(|| now, || after.wake), None);
+            }
+            assert!(read.bind_view(Some(after), 2, false));
+            assert_eq!(read.poll_with_wake(|| now, || after.wake), None);
+            assert!(read.current_in_wake(now, after.wake).is_none());
+            assert!(read.apply.is_none());
+        }
     }
 
     #[test]

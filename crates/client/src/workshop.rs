@@ -277,7 +277,16 @@ impl SyncTrigger {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ItemTransfer {
     Downloading(Option<u64>),
+    Receiving { received: u64, total: Option<u64> },
     UpdatePending(Option<u64>),
+}
+
+impl ItemTransfer {
+    fn received(received: u64, total: Option<u64>) -> Self {
+        // Counters can be sampled across a concurrent depot budget adjustment.
+        // An inconsistent denominator cannot justify a displayed percentage.
+        Self::Receiving { received, total: total.filter(|&n| n != 0 && n >= received) }
+    }
 }
 
 #[derive(Clone)]
@@ -298,11 +307,46 @@ impl TransferSource {
                 let phase = p.phase.try_lock().ok()?;
                 if *phase != depot::Phase::Downloading || p.ended.load(Relaxed)
                     || p.cancel.load(Relaxed) || p.paused.load(Relaxed) { return None; }
+                let received = p.downloaded.load(Relaxed);
                 let size = p.download_total.load(Relaxed);
-                if size == 0 && p.downloaded.load(Relaxed) == 0 { return None; } // pure disk reuse is not transfer
-                Some(ItemTransfer::Downloading((size > 0).then_some(size)))
+                if received != 0 { Some(ItemTransfer::received(received, Some(size))) }
+                else if size != 0 { Some(ItemTransfer::Downloading(Some(size))) }
+                else { None } // verified staged bytes are not transfer
             }
         }
+    }
+}
+
+/// An observation-only sink for one game-originated download. Its issuer is
+/// the authenticated session actor, not the client request or the writer.
+pub(crate) struct GameTransferReadback {
+    item: u64,
+    // Outer None permanently retires the sink; inner None is no current bytes.
+    slot: std::sync::Mutex<Option<Option<TransferSource>>>,
+}
+
+impl GameTransferReadback {
+    pub(crate) fn new(item: u64) -> Self {
+        Self { item, slot: std::sync::Mutex::new(Some(None)) }
+    }
+
+    fn observe(&self, item: u64, source: Option<TransferSource>) {
+        if (item == self.item || (item == 0 && source.is_none()))
+            && let Ok(mut slot) = self.slot.lock()
+            && let Some(current) = slot.as_mut()
+        {
+            *current = source;
+        }
+    }
+
+    pub(crate) fn sample(&self) -> Option<(u64, Option<u64>)> {
+        let slot = self.slot.try_lock().ok()?;
+        let ItemTransfer::Receiving { received, total } = slot.as_ref()?.as_ref()?.sample()? else { return None };
+        Some((received, total))
+    }
+
+    pub(crate) fn retire(&self) {
+        if let Ok(mut slot) = self.slot.lock() { *slot = None; }
     }
 }
 
@@ -463,11 +507,13 @@ pub(crate) struct SyncGate {
     publication: Option<PublicationLease>,
     scan: Option<Arc<dyn Fn() -> Result<(), SyncBlock> + Send + Sync>>,
     readback: Option<(SyncTicket, SyncCopy)>,
+    game_readback: Option<Arc<GameTransferReadback>>,
 }
 
 impl SyncGate {
     pub(crate) fn new(live: Arc<dyn Fn() -> Result<(), SyncBlock> + Send + Sync>) -> Self {
-        Self { live, terminal: std::sync::Mutex::new(None), scan: None, publication: None, readback: None }
+        Self { live, terminal: std::sync::Mutex::new(None), scan: None, publication: None,
+            readback: None, game_readback: None }
     }
 
     pub(crate) fn with_readback(mut self, ticket: SyncTicket, checked_copy: SyncCopy) -> Self {
@@ -478,6 +524,7 @@ impl SyncGate {
     }
 
     fn observe(&self, item: u64, source: Option<TransferSource>) {
+        if let Some(game) = &self.game_readback { game.observe(item, source.clone()); }
         let Some((ticket, checked_copy)) = &self.readback else { return };
         if let Ok(mut slot) = ticket.transfer.lock() {
             *slot = source.filter(|_| item != 0 &&
@@ -575,6 +622,27 @@ fn ensure_sync(gate: Option<&SyncGate>) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[test]
+fn m48h_game_sink_filters_other_items_and_cannot_be_revived() {
+    let sink = Arc::new(GameTransferReadback::new(7));
+    let mut gate = SyncGate::new(Arc::new(|| Ok(())));
+    gate.game_readback = Some(sink.clone());
+    let push = |item, received| gate.observe(item,
+        Some(TransferSource::Seen(ItemTransfer::received(received, Some(100)))));
+    push(8, 55);
+    assert_eq!(sink.sample(), None);
+    push(7, 23);
+    assert_eq!(sink.sample(), Some((23, Some(100))));
+    push(8, 55);
+    assert_eq!(sink.sample(), Some((23, Some(100))));
+    sink.retire();
+    push(7, 44);
+    assert_eq!(sink.sample(), None);
+    drop(gate);
+    assert_eq!(sink.sample(), None);
+}
+
+#[cfg(test)]
 fn readout_fixture_copy(name: &str) -> SyncCopy {
     let root = Path::new(if cfg!(windows) { "X:/" } else { "/" }).join(name);
     SyncCopy {
@@ -594,7 +662,7 @@ fn readout_fixture_copy(name: &str) -> SyncCopy {
 #[cfg(test)]
 #[tokio::test]
 async fn m35s_workshop_current_attempt_reads_real_progress_and_headers_never_catalogue_bytes() {
-    use ItemTransfer::{Downloading, UpdatePending};
+    use ItemTransfer::{Downloading, Receiving, UpdatePending};
     use std::{sync::atomic::Ordering::Relaxed, time::Instant};
     let now = Instant::now();
     let copy = readout_fixture_copy("A");
@@ -609,6 +677,9 @@ async fn m35s_workshop_current_attempt_reads_real_progress_and_headers_never_cat
     assert_eq!(read(), None, "Preparing/Checking is not Update pending");
     progress.set_phase(depot::Phase::Downloading);
     assert_eq!(read(), Some(Downloading(Some(4096))));
+    progress.downloaded.store(23, Relaxed);
+    assert_eq!(read(), Some(Receiving { received: 23, total: Some(4096) }));
+    progress.downloaded.store(0, Relaxed);
     assert_eq!(ticket.current_transfer(77,6,42,8,&view,now), None);
     assert_eq!(ticket.current_transfer(77,6,43,7,&view,now), None);
     assert_eq!(ticket.current_transfer(79,6,42,7,&view,now), None);
@@ -644,15 +715,20 @@ async fn m35s_workshop_current_attempt_reads_real_progress_and_headers_never_cat
         let body = fetch_legacy_observed(LegacyDiagContext { app_id:42, publishedfileid:7 },
             expected_metadata, true, Some(&gate), |_| {
                 let (seen,t,v) = (seen.clone(),ticket.clone(),view.clone());
-                let mut chunk = Some(vec![1,2,3,4]);
+                let mut chunks = vec![vec![1], vec![], vec![2,3,4]].into_iter();
                 std::future::ready(Ok(LegacyResponse { status:200, content_length:response_len,
                     content_range:None, etag:None, body:LegacyBody::Observe(Box::new(move || {
                         seen.lock().unwrap().push(t.current_transfer(77,6,42,7,&v,now));
-                        Ok(chunk.take())
+                        Ok(chunks.next())
                     })) }))
             }).await.unwrap();
         assert_eq!(body,[1,2,3,4]);
-        assert_eq!(*seen.lock().unwrap(),[Some(UpdatePending(response_len)),Some(Downloading(response_len))]);
+        assert_eq!(*seen.lock().unwrap(), [
+            Some(UpdatePending(response_len)),
+            Some(Receiving { received: 1, total: response_len }),
+            Some(Receiving { received: 1, total: response_len }),
+            Some(Receiving { received: 4, total: response_len }),
+        ]);
         assert_eq!(read(),None,"response ended");
     }
     gate.observe_update(7,77,Some(&old),UpdateReason::ManifestChanged);
@@ -1431,6 +1507,18 @@ pub async fn sync(
     options: SyncOptions,
 ) -> Result<Report, String> {
     sync_path(conn, me, app, library, cell_id, items, options, None).await
+}
+
+pub(crate) async fn sync_game_observed(
+    conn: &Connection, me: SteamId, app: AppId, library: &Path, cell_id: u32,
+    readback: Arc<GameTransferReadback>,
+) -> Result<Report, String> {
+    // No new install/scan/publication grant: this is the existing game sync
+    // path with only the worker's observation sink attached.
+    let mut gate = SyncGate::new(Arc::new(|| Ok(())));
+    let item = readback.item;
+    gate.game_readback = Some(readback);
+    sync_path(conn, me, app, library, cell_id, vec![item], SyncOptions::default(), Some(&gate)).await
 }
 
 pub(crate) async fn sync_guarded(
@@ -2841,13 +2929,10 @@ where
     for attempt in 0..MAX_LEGACY_ATTEMPTS {
         // An error/retry discards both the last phase and its byte source.
         let _end_response = EndItemReadback(gate);
-        let mut first_body = true;
-        let mut body_observed = |size| {
-            if first_body {
-                if let Some(gate) = gate {
-                    gate.observe(ctx.publishedfileid, Some(TransferSource::Seen(ItemTransfer::Downloading(size))));
-                }
-                first_body = false;
+        let body_observed = |received, total| {
+            if let Some(gate) = gate {
+                gate.observe(ctx.publishedfileid,
+                    Some(TransferSource::Seen(ItemTransfer::received(received, total))));
             }
         };
         if attempt > 0 {
@@ -2965,7 +3050,7 @@ where
                                 );
                                 return Err("Workshop item exceeded declared length".into());
                             }
-                            if !chunk.is_empty() { body_observed(response_size); }
+                            if !chunk.is_empty() { body_observed(bytes.len() as u64, response_size); }
                         }
                         Ok(None) => break,
                         Err(e) => {
@@ -3084,7 +3169,7 @@ where
                                 overflowed = true;
                                 break;
                             }
-                            if !chunk.is_empty() { body_observed(response_size); }
+                            if !chunk.is_empty() { body_observed(bytes.len() as u64, response_size); }
                         }
                         Ok(None) => break,
                         Err(e) => {
@@ -5474,6 +5559,53 @@ mod tests {
         assert_eq!(parse_content_range("BYTES  0-0/1"), Some((0, 0, 1)));
         assert_eq!(parse_content_range("bytes10-19/32"), None);
         assert_eq!(parse_content_range("items 10-19/32"), None);
+    }
+
+    #[tokio::test]
+    async fn m48h_legacy_206_reports_only_accepted_wire_bytes_of_current_response() {
+        use ItemTransfer::Receiving;
+        let now = std::time::Instant::now();
+        let copy = readout_fixture_copy("wire-progress");
+        let view = copy.view();
+        let ticket = SyncTicket::manual(77, 6, 42, Ok(copy.clone()), now).unwrap();
+        let gate = SyncGate::new(Arc::new(|| Ok(()))).with_readback(ticket.clone(), copy);
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut hop = 0;
+        let data = fetch_legacy_observed(
+            LegacyDiagContext { app_id: 42, publishedfileid: 7 },
+            Some(23), true, Some(&gate), |req| {
+                hop += 1;
+                let (status, length, range, chunks) = if hop == 1 {
+                    assert_eq!(req.range_start, None);
+                    (200, 23, None, vec![Ok(vec![1; 9]), Err("synthetic cut".into())])
+                } else {
+                    assert_eq!(req.range_start, Some(9));
+                    assert_eq!(req.if_range.as_deref(), Some("\"same\""));
+                    assert_eq!(ticket.current_transfer(77, 6, 42, 7, &view, now), None);
+                    (206, 14, Some("bytes 9-22/23".into()), vec![Ok(vec![2; 4]), Ok(vec![3; 10])])
+                };
+                let (ticket, view, observed) = (ticket.clone(), view.clone(), observed.clone());
+                let mut chunks = chunks.into_iter();
+                std::future::ready(Ok(LegacyResponse {
+                    status, content_length: Some(length), content_range: range,
+                    etag: Some("\"same\"".into()),
+                    body: LegacyBody::Observe(Box::new(move || {
+                        observed.lock().unwrap().push(ticket.current_transfer(77, 6, 42, 7, &view, now));
+                        chunks.next().transpose()
+                    })),
+                }))
+            },
+        ).await.unwrap();
+        assert_eq!(hop, 2);
+        assert_eq!(data, [vec![1; 9], vec![2; 4], vec![3; 10]].concat());
+        assert_eq!(*observed.lock().unwrap(), [
+            None,
+            Some(Receiving { received: 9, total: Some(23) }),
+            None,
+            Some(Receiving { received: 13, total: Some(23) }),
+            Some(Receiving { received: 23, total: Some(23) }),
+        ]);
+        assert_eq!(ticket.current_transfer(77, 6, 42, 7, &view, now), None);
     }
 
     #[tokio::test]

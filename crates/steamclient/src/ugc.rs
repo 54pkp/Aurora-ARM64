@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 const QUERY_COMPLETED: i32 = 3401;
 const REQUEST_DETAILS_RESULT: i32 = 3402;
@@ -133,14 +134,66 @@ struct UpdateState {
     total: u64,
 }
 
+const DOWNLOAD_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+const DOWNLOAD_SAMPLE_TTL: Duration = Duration::from_millis(500);
+
+struct ActiveDownload {
+    app: u32,
+    attempt: Option<u64>,
+    query_started: Option<Instant>,
+    in_flight: bool,
+    denied: bool,
+    wire: Option<(Instant, u64, Option<u64>)>,
+}
+
+impl ActiveDownload {
+    fn new(app: u32, attempt: Option<u64>) -> Self {
+        Self { app, attempt, query_started: None, in_flight: false, denied: false, wire: None }
+    }
+
+    fn poll_due(&mut self, now: Instant) -> Option<u64> {
+        let attempt = self.attempt?;
+        if self.in_flight || self.denied || self.query_started.is_some_and(|start|
+            now.saturating_duration_since(start) < DOWNLOAD_SAMPLE_INTERVAL) {
+            return None;
+        }
+        self.in_flight = true;
+        self.query_started = Some(now);
+        Some(attempt)
+    }
+
+    fn accept(&mut self, id: u64, attempt: u64, started: Instant, now: Instant, response: Option<Reply>) {
+        if self.attempt != Some(attempt) || self.query_started != Some(started) || !self.in_flight { return; }
+        self.in_flight = false;
+        self.wire = match response {
+            Some(Reply::UgcDownloadProgress { id: matched_item, attempt: matched_attempt, received, total })
+                if id == matched_item && attempt == matched_attempt && received != 0
+                    && now.saturating_duration_since(started) < DOWNLOAD_SAMPLE_TTL => {
+                Some((started, received, total.filter(|&n| n != 0 && n >= received)))
+            }
+            Some(Reply::Err { .. }) => {
+                // Includes legacy hosts rejecting the unknown read request.
+                self.denied = true;
+                None
+            }
+            _ => None,
+        };
+    }
+
+    fn snapshot(&self, now: Instant) -> (u64, u64) {
+        self.wire.filter(|(at, _, _)| now.saturating_duration_since(*at) < DOWNLOAD_SAMPLE_TTL)
+            .map_or((0, 0), |(_, received, total)| (received, total.unwrap_or(0)))
+    }
+}
+
 #[derive(Default)]
 struct Ugc {
     next: u64,
     queries: HashMap<u64, (UgcQuery, Vec<UgcItem>)>,
     updates: HashMap<u64, UpdateState>,
     subscribed: Option<Vec<u64>>,
-    /// Downloading now: item -> expected bytes.
-    downloading: HashMap<u64, u64>,
+    /// In-flight item attempts; installation facts are stored separately.
+    downloading: HashMap<u64, ActiveDownload>,
     queued: HashSet<u64>,
 }
 
@@ -933,10 +986,30 @@ extern "C" fn install_info(_t: This, id: u64, size: *mut u64, folder: *mut c_cha
 }
 
 extern "C" fn download_info(_t: This, id: u64, done: *mut u64, total: *mut u64) -> bool {
-    let Some(expected) = u().downloading.get(&id).copied() else { return false };
-    let have = item_dir(id).map(|d| dir_size(&d)).unwrap_or(0);
-    put(done, have.min(expected));
-    put(total, expected);
+    let now = Instant::now();
+    let app = app_id();
+    let attempt = {
+        let mut state = u();
+        let Some(current) = state.downloading.get_mut(&id) else { return false };
+        if current.app != 0 && current.app != app { return false; }
+        let (received, expected) = current.snapshot(now);
+        put(done, received);
+        put(total, expected);
+        current.poll_due(now)
+    };
+    if let Some(attempt) = attempt {
+        // Games may call this every frame. Do not block the calling thread on
+        // IPC or allow multiple reads at once for the same in-flight attempt.
+        fn finish(id: u64, app: u32, attempt: u64, started: Instant, response: Option<Reply>) {
+            if let Some(current) = u().downloading.get_mut(&id) && current.app == app {
+                current.accept(id, attempt, started, Instant::now(), response);
+            }
+        }
+        let worker = std::thread::Builder::new().name("ugc-readback".into()).spawn(move || {
+            finish(id, app, attempt, now, crate::ipc::request(Request::UgcDownloadProgress { id, attempt }));
+        });
+        if worker.is_err() { finish(id, app, attempt, now, None); }
+    }
     true
 }
 
@@ -950,17 +1023,23 @@ fn start_download(id: u64) -> bool {
     }
     std::thread::spawn(move || {
         // One at a time, like Steam's download queue.
-        static ONE: Mutex<()> = Mutex::new(());
-        let _turn = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        u().downloading.insert(id, 0);
+        static ONE: Mutex<Option<u64>> = Mutex::new(Some(1));
+        let mut turn = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let app = app_id();
+        let attempt = if app == 0 { None } else {
+            let issued = *turn;
+            *turn = issued.and_then(|n| n.checked_add(1));
+            issued
+        };
+        u().downloading.insert(id, ActiveDownload::new(app, attempt));
         crate::log!("ugc: downloading item {id}");
-        let r = crate::ipc::request(Request::UgcDownload { id });
+        let r = crate::ipc::request(Request::UgcDownload { id, attempt });
         {
             let mut u = u();
             u.downloading.remove(&id);
             u.queued.remove(&id);
         }
-        let app = app_id();
+        let app = if app == 0 { app_id() } else { app };
         let result = match &r {
             Some(Reply::UgcDownloaded { eresult, .. }) => *eresult,
             _ => FAIL,
@@ -1004,6 +1083,38 @@ extern "C" fn stop_playtime(_t: This) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m48h_sdk_progress_cache_keeps_only_current_exact_fresh_readback() {
+        let at = Instant::now();
+        let mut active = ActiveDownload::new(42, Some(7));
+        assert_eq!(active.poll_due(at), Some(7));
+        assert_eq!(active.poll_due(at), None);
+        active.accept(23, 6, at, at, Some(Reply::Ok));
+        assert!(active.in_flight, "old worker cannot overwrite the current attempt");
+        active.accept(23, 7, at, at, Some(Reply::UgcDownloadProgress {
+            id: 24, attempt: 7, received: 90, total: Some(100),
+        }));
+        assert_eq!(active.snapshot(at), (0, 0));
+        let at = at + DOWNLOAD_SAMPLE_INTERVAL;
+        assert_eq!(active.poll_due(at), Some(7));
+        active.accept(23, 7, at, at, Some(Reply::UgcDownloadProgress {
+            id: 23, attempt: 7, received: 23, total: None,
+        }));
+        assert_eq!(active.snapshot(at), (23, 0), "zero is the SDK's unknown-total sentinel");
+        let at = at + DOWNLOAD_SAMPLE_INTERVAL;
+        assert_eq!(active.poll_due(at), Some(7));
+        active.accept(23, 7, at, at, Some(Reply::UgcDownloadProgress {
+            id: 23, attempt: 7, received: 41, total: Some(100),
+        }));
+        assert_eq!(active.snapshot(at), (41, 100));
+        assert_eq!(active.snapshot(at + DOWNLOAD_SAMPLE_TTL), (0, 0));
+        let at = at + DOWNLOAD_SAMPLE_TTL;
+        assert_eq!(active.poll_due(at), Some(7));
+        active.accept(23, 7, at, at, Some(Reply::Err { message: "unsupported read request".into() }));
+        assert_eq!(active.poll_due(at + DOWNLOAD_SAMPLE_INTERVAL), None);
+        assert_eq!(active.snapshot(at), (0, 0));
+    }
 
     #[test]
     fn details_layout() {
