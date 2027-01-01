@@ -3598,6 +3598,84 @@ mod tests {
     }
 
     #[test]
+    fn m43q_chat_black_bird_keeps_one_edit_boundary_across_paste_backspace_and_room_switch() {
+        use super::super::osk::{OskState, edit_chat_physical};
+        use egui::{Event, Id, Key, Modifiers};
+
+        const BIRD: &str = "\u{1f426}\u{200d}\u{2b1b}";
+        let dm = Friend(2);
+        let room = Group(3, 4);
+        let mut d = Drafts::default();
+        d.bind(1);
+        assert!(d.try_select(Some(dm)));
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut osk = OskState::default();
+        let editor = |target| Id::unique(("bp-osk-chat", target));
+        let mut edit = |d: &mut Drafts, osk: &mut OskState, target, event| {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true,
+                events: vec![event],
+                ..Default::default()
+            }, |ui| {
+                result = Some(edit_chat_physical(osk, &mut d.text, ui.ctx(), false, target));
+            });
+            textures.finish(&mut out);
+            result.unwrap()
+        };
+
+        let full_prefix = "甲".repeat(MAX_DRAFT_CHARS - 2);
+        let raw = format!("{full_prefix}{BIRD}余");
+        assert_eq!(sanitize_draft(&raw).as_ref(), full_prefix);
+        assert_eq!(normalized_draft_caret(&raw, raw.chars().count()), MAX_DRAFT_CHARS - 2);
+        assert_eq!(crate::builtin::chat_render::chat_token_len(BIRD), Some(BIRD.len()));
+
+        // Only two scalar slots are free, with the existing suffix to the right.
+        let tight_prefix = "甲".repeat(MAX_DRAFT_CHARS - 3);
+        let tight = format!("{tight_prefix}乙");
+        d.text = tight.clone();
+        osk.sync_target(editor(dm), &d.text);
+        osk.caret = MAX_DRAFT_CHARS - 3;
+        assert_eq!(edit(&mut d, &mut osk, dm, Event::Paste(BIRD.into())), (false, 0));
+        assert_eq!(d.text, tight);
+        assert_eq!(osk.caret, MAX_DRAFT_CHARS - 3);
+
+        // Exactly three scalars are now available. The pasted overflow must
+        // leave the renderer-visible sequence and the existing suffix intact.
+        let prefix = "甲".repeat(MAX_DRAFT_CHARS - 4);
+        d.text = format!("{prefix}乙");
+        osk.sync_target(editor(dm), &d.text);
+        osk.caret = MAX_DRAFT_CHARS - 4;
+        assert_eq!(edit(&mut d, &mut osk, dm, Event::Paste(format!("{BIRD}余"))), (true, 0));
+        let composed = format!("{prefix}{BIRD}乙");
+        assert_eq!(d.text, composed);
+        assert_eq!(osk.caret, MAX_DRAFT_CHARS - 1);
+        d.render_connected(dm, true);
+        d.remember_caret(dm, osk.caret);
+
+        assert!(d.try_select(Some(room)));
+        assert!(d.text.is_empty());
+        osk.sync_target(editor(room), &d.text);
+        assert_eq!(edit(&mut d, &mut osk, room, Event::Text("新频道e\u{301}".into())), (true, 0));
+        d.render_connected(room, true);
+        d.remember_caret(room, 4); // inside e + combining acute, not a valid stop
+        assert!(d.try_select(Some(dm)));
+        assert_eq!(d.text, composed);
+        osk.sync_target(editor(dm), &d.text);
+        osk.caret = d.composer_caret(dm);
+        assert_eq!(osk.caret, MAX_DRAFT_CHARS - 1);
+        let backspace = Event::Key { key: Key::Backspace, physical_key: None,
+            pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        assert_eq!(edit(&mut d, &mut osk, dm, backspace), (true, 0));
+        assert_eq!(d.text, format!("{prefix}乙"));
+        assert_eq!(osk.caret, MAX_DRAFT_CHARS - 4);
+        assert!(d.try_select(Some(room)));
+        assert_eq!(d.text, "新频道e\u{301}");
+        assert_eq!(d.composer_caret(room), 5);
+    }
+
+    #[test]
     fn w52_over_budget_edit_cannot_revive_a_same_text_confirmation() {
         let target = Group(2, 2);
         let mut d = Drafts { owner: 1, ..Default::default() };
