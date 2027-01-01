@@ -565,3 +565,49 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+mod m49x_photo_wash_tests {
+    use super::*;
+
+    #[test]
+    fn fractional_translucent_wash_does_not_cover_panel_or_stale_dock_band() {
+        for dpr in [1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(13.37, 11.41), vec2(1353.5, 761.5));
+            let clip = screen.shrink2(vec2(11.21, 0.79));
+            for panel in [
+                layout_steam_osk_panel(screen, 0.95, SteamOskPanelMode::Standard, false).shell_rect,
+                layout_steam_osk_panel(screen, 0.95, SteamOskPanelMode::Emoji, true).shell_rect,
+                Rect::NOTHING,
+            ] {
+                let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                input.viewports.entry(egui::ViewportId::ROOT).or_default()
+                    .native_pixels_per_point = Some(dpr);
+                let mut out = ctx.run_ui(input, |ui| {
+                    let mut p = ui.painter().with_clip_rect(clip);
+                    p.set_opacity(0.61);
+                    // Translucent host path supplies its own panel fill; wash must only add gutters.
+                    paint_osk_wash(&p, screen, panel, 0.95, false, |_, _, _, _| {});
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                let gutters: Vec<_> = out.shapes.iter().filter_map(|item| match &item.shape {
+                    egui::Shape::Rect(face) if item.clip_rect == clip => Some(face),
+                    _ => None,
+                }).collect();
+                if !panel.is_finite() {
+                    assert!(gutters.is_empty(), "closed panel left stale wash");
+                    continue;
+                }
+                assert_eq!(gutters.len(), 2);
+                assert_eq!(gutters[0].rect.right(), panel.left());
+                assert_eq!(gutters[1].rect.left(), panel.right());
+                for gutter in gutters {
+                    assert_eq!((gutter.rect.top(), gutter.rect.bottom()), (panel.top(), panel.bottom()));
+                    assert_eq!(gutter.fill, OSK_GUTTER_BG.gamma_multiply(0.61));
+                    assert!(!gutter.rect.intersect(panel).is_positive(), "wash covered translucent interior");
+                }
+            }
+        }
+    }
+}

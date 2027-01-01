@@ -269,6 +269,92 @@ mod tests {
 
 
     #[test]
+    fn same_physical_identity_with_replaced_authority_retires_old_release() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use std::time::{Duration, Instant};
+        use crate::bigpicture::system::audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+        use egui::{Event, Modifiers, PointerButton};
+
+        let at = Instant::now();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let epoch = crate::bigpicture::system::Controls::settings_output_epoch();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let epoch = 0;
+        let first = PhysicalOutput {
+            target: SettingsAudioTarget {
+                server: SettingsAudioServer { cookie: 7, socket_device: 9, socket_inode: 11 },
+                kind: SettingsAudioKind::Output, index: 5, serial: 50, name: "same-output".into(),
+            },
+            port: Some("speaker".into()), epoch,
+            lease: Arc::new(AtomicBool::new(true)), sampled_at: at,
+        };
+        let now = at + Duration::from_millis(20);
+        let refresh = PhysicalOutput { sampled_at: now, ..first.clone() };
+        let replacement = PhysicalOutput {
+            lease: Arc::new(AtomicBool::new(true)), ..refresh.clone()
+        };
+        let actual = Observed {
+            failure: Some(MonoFailure::Cleanup), input_epoch: 4, ..Observed::default()
+        };
+
+        for (live, same_authority) in [(&refresh, true), (&replacement, false)] {
+            let ctx = egui::Context::default();
+            let pos = egui::pos2(100.0, 90.0);
+            let pointer = |pressed| Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            let mut fence = EdgeFence::default();
+            let draw = |fence: &mut EdgeFence, output: Option<&PhysicalOutput>, now, events| {
+                let known = fence.observe_output(actual, output, now);
+                let mut shown = None;
+                let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    let ctx = ui.ctx();
+                    let visit = known.then(|| Visit::for_frame(ctx, 1, 2));
+                    shown = fence.present_frame(visit, actual, ctx).0;
+                });
+                crate::test_textures::finish_frame(&ctx, &mut frame);
+                (shown, description(actual, true, known))
+            };
+            draw(&mut fence, Some(&first), at, vec![]);
+            let held = draw(&mut fence, Some(&first), at,
+                vec![Event::PointerMoved(pos), pointer(true)]).0.unwrap();
+            assert!(!held.blocked);
+
+            // Only the authority object changes; even both samples still being
+            // individually current cannot make a different lease the held one.
+            assert!(first.current(now) && live.current(now));
+            assert_eq!(fence.output_current(actual, Some(live), now), same_authority);
+            let release = draw(&mut fence, Some(live), now, vec![pointer(false)]).0.unwrap();
+            assert!(!release.actual.enabled && !release.actual.pending);
+            assert_eq!(release.blocked, !same_authority);
+            assert_eq!(fence.accept(held, actual, true), None);
+            assert_eq!(fence.accept(release, actual, true), same_authority.then_some(true));
+            assert_eq!(fence.accept(release, actual, true), None);
+
+            if !same_authority {
+                // A missing discovery result cannot report the retired setting
+                // as confirmed or offer an activatable retry. Returning with
+                // the new authority needs its own independent press/release.
+                let missing = draw(&mut fence, None, now, vec![]);
+                assert!(missing.0.is_none());
+                assert!(missing.1.contains(t!("Unavailable")));
+                assert!(!missing.1.contains(t!("Try again")));
+                let returned = draw(&mut fence, Some(live), now, vec![]);
+                assert!(returned.0.unwrap().blocked);
+                assert!(returned.1.contains(t!("Readback unavailable")) && returned.1.contains(t!("Try again")));
+                let down = draw(&mut fence, Some(live), now, vec![pointer(true)]).0.unwrap();
+                assert!(!down.blocked);
+                let up = draw(&mut fence, Some(live), now, vec![pointer(false)]).0.unwrap();
+                assert!(fence.output_current(actual, Some(live), now));
+                assert_eq!(fence.accept(up, actual, true), Some(true));
+                assert_eq!(fence.accept(up, actual, true), None);
+                live.lease.store(false, Ordering::Release);
+                assert!(!fence.output_current(actual, Some(live), now));
+            }
+        }
+    }
+
+    #[test]
     fn w53_m48v_mono_same_output_refresh_after_receipt_gap_retires_held_input() {
         use std::sync::{Arc, atomic::AtomicBool};
         use std::time::{Duration, Instant};

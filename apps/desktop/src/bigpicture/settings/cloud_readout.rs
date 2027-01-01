@@ -1244,7 +1244,15 @@ fn check_progress(request: u64, since: f64, now: f64, rejected: bool,
         return CheckProgress::Waiting { request, label: waiting_check_label(now, since) };
     };
     if !report.errors.is_empty() {
-        CheckProgress::Retry { request, label: t!("Check or sync failed") }
+        // This report belongs to the exact check. Preserve a typed outcome
+        // without making it a transfer, or changing whether Retry is offered.
+        let label = match CloudIssue::from_report(report) {
+            Some(issue @ (CloudIssue::Interrupted | CloudIssue::PermissionChanged |
+                CloudIssue::SessionChanged | CloudIssue::Cancelled | CloudIssue::Timeout)) =>
+                super::super::cloud_conflict::issue_reason(issue),
+            _ => t!("Check or sync failed"),
+        };
+        CheckProgress::Retry { request, label }
     } else if report.review_changed {
         CheckProgress::Review { request, label: t!("Files changed; review again") }
     } else if report.downloaded != 0 || report.uploaded != 0 {
@@ -3041,6 +3049,36 @@ mod tests {
         let malformed=check_progress(81,10.,12.,false,Some(&model::CloudReport {uploaded:1,..Default::default()}));
         assert!(matches!(malformed,CheckProgress::Review{..}));
         assert!(malformed.expected().is_none());
+    }
+
+    #[test]
+    fn exact_pending_check_retry_keeps_typed_failure_without_claiming_success() {
+        let checked = model::CloudReport::default();
+        for (reason, issue) in [
+            ("Steam Cloud disconnected during the check. Refresh after reconnecting.", CloudIssue::Interrupted),
+            (CloudIssue::PermissionChanged.interruption_reason(), CloudIssue::PermissionChanged),
+            (CloudIssue::SessionChanged.interruption_reason(), CloudIssue::SessionChanged),
+            (CloudIssue::Cancelled.interruption_reason(), CloudIssue::Cancelled),
+            ("Couldn't reach Steam Cloud: operation timed out", CloudIssue::Timeout),
+            ("opaque synthetic failure", CloudIssue::Failed),
+        ] {
+            let report = model::CloudReport {
+                app_id: 41,
+                errors: vec![("synthetic save".into(), reason.into())],
+                ..Default::default()
+            };
+            let expected = if issue == CloudIssue::Failed { t!("Check or sync failed") }
+                else { crate::bigpicture::cloud_conflict::issue_reason(issue) };
+            let progress = check_progress(81, 10., 12., false, Some(&report));
+            assert_eq!(progress, CheckProgress::Retry { request: 81, label: expected }, "{issue:?}");
+            assert_eq!(progress.expected(), Some(ExpectedCheck::Retry(81)));
+            let rejected = check_progress(82, 10., 12., true, Some(&report));
+            assert_eq!(rejected, CheckProgress::Retry { request: 82, label: t!("Cloud action unavailable") });
+        }
+        assert_eq!(check_progress(81, 10., 50., false, None).expected(), None);
+        assert_eq!(check_progress(81, 10., 12., false, Some(&checked)), CheckProgress::Checked { request: 81 });
+        let transferred = model::CloudReport { uploaded: 1, ..checked };
+        assert_eq!(check_progress(81, 10., 12., false, Some(&transferred)).expected(), None);
     }
 
     #[test]

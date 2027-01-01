@@ -358,6 +358,119 @@ mod tests {
     use crate::bigpicture::focus::Dir;
 
     #[test]
+    fn m49x_covered_rear_menu_reopens_with_only_the_current_subcommand() {
+        use egui::{Event, Modifiers, PointerButton};
+        crate::builtin::with_language(i18n::Lang::French, || {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut focus = Focus::default();
+            let u = 1.42;
+            let view = Rect::from_min_size(pos2(8., 80.), vec2(568. * u, 790. * u));
+            let grid = sheet(view.width(), view.height(), u).unwrap();
+            let key = Id::unique("m49x-rear-return");
+            let clear_row = rect(grid.row(3, u), view);
+            let sub_row = rect(grid.row(5, u), view);
+            let point = clear_row.center();
+            let button = |pressed| Event::PointerButton {
+                pos: point, pressed, modifiers: Modifiers::NONE, button: PointerButton::Primary,
+            };
+            let before = R5Program {
+                main: R5Button::B,
+                sub: R5Button::X,
+                press: super::super::R5Press::Long,
+                ..Default::default()
+            };
+            let mut frame = |rear, program: R5Program, shown, ready, opener, confirm, events| {
+                let mut outcome = Outcome::Idle;
+                let mut output = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(view), events, ..Default::default() },
+                    |ui| {
+                        focus.begin(ui, None, confirm);
+                        if shown {
+                            outcome = show(
+                                ui, &mut focus, view, grid, u, key, rear, program,
+                                super::super::preset_action_label("Quick Access"),
+                                true, opener, ready, false,
+                            );
+                        }
+                    },
+                );
+                textures.finish(&mut output);
+                (outcome, focus.current, output.shapes)
+            };
+            let row_id = |i: usize| Some(key.with(("r5-cmd", i)));
+            assert_eq!(frame(RearKey::R5, before, true, true, 3, false, vec![]).1, row_id(3));
+            assert!(matches!(frame(RearKey::R5, before, true, true, 3, false,
+                vec![Event::PointerMoved(point), button(true)]).0, Outcome::Idle));
+            // The controller overview covers the gear editor. Reopening the same
+            // onscreen row cannot inherit a down from a different rear button.
+            assert!(matches!(frame(RearKey::R5, before, false, false, 3, true, vec![]).0,
+                Outcome::Idle));
+            let (out, resumed, _) = frame(RearKey::L5, before, true, false, 3, true,
+                vec![button(false)]);
+            assert!(matches!(out, Outcome::Idle));
+            assert_eq!(resumed, row_id(3));
+
+            // Even a continuously painted, ready rebinding cannot transfer the
+            // previous rear button's contact when logical geometry is unchanged.
+            assert!(matches!(frame(RearKey::L5, before, true, true, 3, false, vec![]).0,
+                Outcome::Idle));
+            assert!(matches!(frame(RearKey::L5, before, true, true, 3, false, vec![button(true)]).0,
+                Outcome::Idle));
+            assert!(matches!(frame(RearKey::R5, before, true, true, 3, false, vec![button(false)]).0,
+                Outcome::Idle), "a held L5 contact must not clear the R5 mapping");
+            assert!(matches!(frame(RearKey::R5, before, true, true, 3, false, vec![button(true)]).0,
+                Outcome::Idle));
+            assert!(matches!(frame(RearKey::R5, before, true, true, 3, false, vec![button(false)]).0,
+                Outcome::Edit(3, R5Edit::Main(R5Button::Unbound))), "a fresh R5 contact remains actionable");
+
+            let esc = Event::Key { key: egui::Key::Escape, physical_key: None,
+                pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            assert!(matches!(frame(RearKey::R5, before, true, true, 3, true, vec![esc]).0,
+                Outcome::Back), "cancel beats the same-frame controller confirmation");
+
+            let mut picker = super::super::Picker::default();
+            picker.switch(super::super::View::R5(R5Page::Sub));
+            let mut committed = before;
+            apply(&mut picker, R5Page::Sub, committed, R5Edit::Sub(R5Button::Y), |candidate| {
+                assert_eq!(candidate, Some(R5Program { sub: R5Button::Y, ..before }));
+                false
+            });
+            assert!(picker.r5_save_failed);
+            assert!(picker.view == super::super::View::R5(R5Page::Sub));
+            apply(&mut picker, R5Page::Sub, committed, R5Edit::Sub(R5Button::Y), |candidate| {
+                committed = candidate.unwrap();
+                true
+            });
+            assert!(!picker.r5_save_failed);
+            assert!(picker.view == super::super::View::R5(R5Page::Menu));
+            assert_eq!(committed, R5Program { sub: R5Button::Y, ..before });
+
+            let mut assert_copy = |program, expected: &'static str| {
+                let (out, _, shapes) = frame(RearKey::R5, program, true, true, 5, false, vec![]);
+                assert!(matches!(out, Outcome::Idle));
+                let mut pair = shapes.iter().filter_map(|item| match &item.shape {
+                    egui::Shape::Text(t) if item.clip_rect == sub_row => {
+                        Some((&t.galley.job.text, t.galley.mesh_bounds.translate(t.pos.to_vec2())))
+                    }
+                    _ => None,
+                });
+                let (_, a) = pair.next().expect("localized subcommand label");
+                let (text, b) = pair.next().expect("effective subcommand value");
+                assert_eq!(text, expected);
+                assert!(a.is_positive() && b.is_positive());
+                assert!(sub_row.contains_rect(a) && sub_row.contains_rect(b));
+                assert!(a.right() < b.left(), "subcommand label must not obscure its value");
+            };
+            assert_copy(before, super::super::preset_action_label(R5Button::X.label()));
+            assert_copy(committed, super::super::preset_action_label(R5Button::Y.label()));
+        });
+    }
+
+
+
+    #[test]
     fn m49g_rebuilt_clear_cannot_spend_a_held_contact() {
         use egui::{Event, Modifiers, PointerButton};
         let ctx = egui::Context::default();

@@ -7,8 +7,32 @@ fn paint_capsule_resting_shadow(p: &Painter, shown: Rect, cr: CornerRadius, s: f
 }
 
 fn paint_unloaded_capsule_background(p: &Painter, shown: Rect, cr: CornerRadius) {
-    p.rect_filled(shown, cr, SpPalette::GREYNEUTRAL_6);
-    w::gradient(p, shown, SpPalette::GREYNEUTRAL_6, SpPalette::GREYNEUTRAL_3, false);
+    let top = SpPalette::GREYNEUTRAL_6;
+    let bottom = SpPalette::GREYNEUTRAL_3;
+    if cr == CornerRadius::ZERO {
+        w::gradient(p, shown, top, bottom, false);
+        return;
+    }
+
+    // The matte is one layer. A rectangular gradient over a rounded fill
+    // paints the cropped corners and double-blends a translucent card.
+    use egui::epaint::{RoundedRect, tessellator::{Path, path}};
+    let mut points = Vec::new();
+    path::rounded_rectangle(&mut points, RoundedRect::new(shown, cr));
+    let mut outline = Path::default();
+    outline.add_line_loop(&points);
+    let mut mesh = egui::Mesh::default();
+    outline.fill(1.0 / p.pixels_per_point(), Color32::WHITE, &mut mesh);
+    for vertex in &mut mesh.vertices {
+        if vertex.color.a() != 0 {
+            let t = ((vertex.pos.y - shown.top()) / shown.height()).clamp(0.0, 1.0);
+            let a = top.to_array();
+            let b = bottom.to_array();
+            let mix = |i: usize| (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * t).round() as u8;
+            vertex.color = Color32::from_rgb(mix(0), mix(1), mix(2));
+        }
+    }
+    p.add(mesh);
 }
 
 fn capsule_default_keyline(width: f32) -> Stroke {
@@ -259,6 +283,56 @@ mod w53_m46q_capsule_title_ink_tests {
                 2..=2,
                 true,
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod w53_m49x_capsule_matte_tests {
+    use super::*;
+
+    #[test]
+    fn cropped_fractional_matte_respects_card_corner_and_keeps_one_tint_layer() {
+        for dpr in [1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(430.0, 330.0));
+            let card = Rect::from_min_size(egui::pos2(37.37, 11.13), vec2(96.0, 142.0));
+            let clip = Rect::from_min_max(egui::pos2(37.76, 10.93), egui::pos2(80.4, 96.8));
+            for opacity in [0.58, 1.0] {
+                let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                input.viewports.entry(egui::ViewportId::ROOT).or_default()
+                    .native_pixels_per_point = Some(dpr);
+                let mut out = ctx.run_ui(input, |ui| {
+                    let mut painter = ui.painter().with_clip_rect(clip);
+                    painter.set_opacity(opacity);
+                    paint_unloaded_capsule_background(&painter, card, CornerRadius::same(12));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                let matte_meshes: Vec<_> = out.shapes.iter().filter_map(|item| {
+                    if item.clip_rect != clip { return None; }
+                    match &item.shape {
+                        egui::Shape::Mesh(mesh) => Some(mesh),
+                        _ => None,
+                    }
+                }).collect();
+                assert_eq!(matte_meshes.len(), 1);
+                let mesh = matte_meshes[0];
+                let corner_center = card.min + vec2(12.0, 12.0);
+                let mut colored = 0;
+                for v in &mesh.vertices {
+                    if v.color.a() == 0 { continue; }
+                    colored += 1;
+                    if v.pos.x < corner_center.x && v.pos.y < corner_center.y {
+                        assert!(v.pos.distance(corner_center) <= 12.0,
+                                "matte covers transparent corner at {dpr}: {:?}", v.pos);
+                    }
+                }
+                assert!(colored >= 12, "keep actual curved ink");
+                assert!(mesh.vertices.iter().any(|v| v.color == SpPalette::GREYNEUTRAL_6.gamma_multiply(opacity)));
+                assert!(mesh.vertices.iter().any(|v| v.color == SpPalette::GREYNEUTRAL_3.gamma_multiply(opacity)));
+                assert_eq!(out.shapes.iter().filter(|item| item.clip_rect == clip).count(), 1,
+                           "a translucent matte must not darken the card twice");
+            }
         }
     }
 }

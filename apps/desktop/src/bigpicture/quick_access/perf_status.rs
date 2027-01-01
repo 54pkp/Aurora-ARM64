@@ -6192,6 +6192,64 @@ POWER_SUPPLY_POWER_NOW=72433729";
     }
 
     #[test]
+    fn m49u_launcher_interlude_retires_ready_game_timing_before_poll_and_same_app_relaunch() {
+        use super::super::framegen_status::TIMING_SAMPLE_KEY;
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        let data_id = egui::Id::unique(TIMING_SAMPLE_KEY);
+        let wall = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let now = Instant::now();
+        let step = Duration::from_millis(10);
+        let owner = w38_fg_key();
+        let mut panel = Panel::default();
+        panel.observe_readback_owner(Some((owner.owner, owner.login_epoch)));
+        panel.observe_playing_at(Some(owner.launch.0), owner.launch.1, now, wall);
+        panel.observe_framegen_visit(Some(owner), 1, wall);
+
+        let old = TelemetrySnapshot {
+            display: DisplayTelemetry {
+                topology: DisplayTopology::Internal { refresh_mhz: Some(120_000) },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        panel.snapshot = Some(old.clone());
+        panel.last_updated = Some(now);
+        let timing = panel.timing_sample(&old, now, true).unwrap();
+        assert_eq!((timing.app, timing.revision, timing.refresh_mhz),
+            (Some(owner.launch.0), owner.launch.1, Some(120_000)));
+        panel.publish_timing(&ctx, Some(timing));
+        assert_eq!(ctx.data(|d| d.get_temp::<TimingSample>(data_id)), Some(timing));
+
+        // The old game worker already completed. The launcher edge must
+        // retire it and its published evidence before the next poll.
+        let (tx, rx) = oneshot::channel();
+        panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+        assert!(tx.send(old).is_ok());
+        panel.observe_playing_at(None, owner.launch.1 + 1, now + step, wall + step);
+        assert!(panel.pending.is_none());
+        assert!(panel.snapshot.is_none() && panel.last_updated.is_none());
+        assert!(panel.timing_sample(&TelemetrySnapshot::default(), now + step, true).is_none());
+        assert!(ctx.data(|d| d.get_temp::<TimingSample>(data_id)).is_none());
+
+        let next = QamFrameGenKey { launch: (owner.launch.0, owner.launch.1 + 2), ..owner };
+        panel.observe_playing_at(Some(next.launch.0), next.launch.1, now + 2*step, wall + 2*step);
+        panel.observe_framegen_visit(Some(next), 3, wall + 2*step);
+        assert!(panel.timing_sample(&TelemetrySnapshot::default(), now + 2*step, true).is_none());
+        let fresh = TelemetrySnapshot::default();
+        panel.snapshot = Some(fresh.clone());
+        panel.last_updated = Some(now + 3*step);
+        let timing = panel.timing_sample(&fresh, now + 3*step, true).unwrap();
+        assert_eq!((timing.app, timing.revision, timing.refresh_mhz, timing.direct),
+            (Some(next.launch.0), next.launch.1, None, false));
+        panel.publish_timing(&ctx, Some(timing));
+        let expired = panel.timing_sample(&fresh, now + 3*step + STATUS_MAX_AGE, true);
+        assert!(expired.is_none(), "a missing refresh rate never becomes a measured value");
+        panel.publish_timing(&ctx, expired);
+        assert!(ctx.data(|d| d.get_temp::<TimingSample>(data_id)).is_none());
+    }
+
+    #[test]
     fn w38_qam_counter_requires_recent_distinct_growth_not_a_requested_multiplier() {
         let mut panel = Panel::default();
         let key = w38_fg_key();

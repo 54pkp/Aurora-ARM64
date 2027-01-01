@@ -858,4 +858,78 @@ mod input_tests {
         assert_eq!(s.pointer_pick(Some(1), None, true, false), None);
         assert_eq!(s.pointer_pick(Some(1), None, true, true), Some(1));
     }
+
+    fn assert_preference_reprojection(mut store: Store) {
+        use super::super::RecommendationPreference;
+
+        let a = 51;
+        let b = 52;
+        let denied = 53;
+        let unknown = 54;
+        store.hidden.insert(3);
+        {
+            let mut ratings = store.ratings.lock().unwrap();
+            ratings.insert(a, vec![]);
+            ratings.insert(b, vec![]);
+            ratings.insert(denied, vec![3]);
+        }
+        {
+            let mut tags = store.recommendation_item_tags.lock().unwrap();
+            tags.insert(a, vec![17]);
+            for id in [b, denied, unknown] {
+                tags.insert(id, vec![23]);
+            }
+        }
+        assert!(!store.suggest.prepare("ab", 0.0, true));
+        store.suggest.rated.push(unknown); // A returned/omitted descriptor is still unknown.
+        let original = Arc::new(Mutex::new(Load::Ready(PopupSearchPage {
+            empty: PopupWindow::EmptyWindow,
+            items: [a, b, denied, unknown].into_iter().map(|id| {
+                let mut item = fixture(id, store::Price::default());
+                item.name = "same visible title".into();
+                item
+            }).collect(),
+        })));
+        store.suggest.slot = Some(original.clone());
+
+        // No preference proof: do not promote an unconfirmed tag or rating.
+        store.recommendation_preference = RecommendationPreference::Awaiting;
+        let (rows, status) = store.suggestions_for("ab", 1.0);
+        assert!(rows.is_empty());
+        assert_eq!(status, PopupStatus::ContentUnknown);
+
+        store.recommendation_preference = RecommendationPreference::Known(Arc::from([23]));
+        let (rows, _) = store.suggestions_for("ab", 1.01);
+        assert_eq!(rows.iter().map(|row| row.app_id).collect::<Vec<_>>(), [a]);
+        assert!(store.suggest.rows_changed(rows.iter().map(|row| row.app_id)));
+        store.suggest.sel = Some(0);
+        assert_eq!(store.suggest.pointer_pick(None, Some(0), false, true), None);
+
+        // Same query and same title at the same row: reproject the existing
+        // ranked data, but do not transfer contact/focus to the replacement.
+        store.recommendation_preference = RecommendationPreference::Known(Arc::from([17]));
+        let (rows, status) = store.suggestions_for("ab", 1.02);
+        assert_eq!(status, PopupStatus::ContentUnknown);
+        assert_eq!(rows.iter().map(|row| row.app_id).collect::<Vec<_>>(), [b]);
+        assert!(Arc::ptr_eq(store.suggest.slot.as_ref().unwrap(), &original));
+        let drift = store.suggest.rows_changed(rows.iter().map(|row| row.app_id));
+        assert!(drift && store.suggest.sel.is_none());
+        assert_eq!(store.suggest.pointer_pick(Some(0), None, false, !drift), None);
+        assert_eq!(store.suggest.pointer_pick(None, Some(0), false, true), None);
+        assert_eq!(store.suggest.pointer_pick(Some(0), None, false, true), Some(0));
+
+        // Even a fast round trip before the debounce cannot recover the
+        // previously ranked slot with the current preference or the old press.
+        assert!(!store.suggest.prepare("abc", 1.1, true));
+        assert!(!store.suggest.prepare("ab", 1.2, true));
+        let (rows, status) = store.suggestions_for("ab", 1.25);
+        assert!(rows.is_empty() && store.suggest.slot.is_none());
+        assert_eq!(status, PopupStatus::Pending);
+    }
+
+    #[test]
+    fn w53_popup_same_query_reprojects_preferences_without_inheriting_old_contact() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert_preference_reprojection(Store::new(rt.handle().clone(), egui::Context::default()));
+    }
 }

@@ -1146,6 +1146,69 @@ mod w37_tab_band_tests {
 
 
     #[test]
+    fn m49x_compact_tab_end_uses_visible_lane_not_hidden_ink() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 220.0));
+        let labels = ["Tous les jeux installés", "Colecciones", "Без категории", "Conținutul comunității"];
+        let tabs = labels.map(|label| SpTabItem {
+            id: Id::new(label), label, count: Some(12345), unread_dot: false,
+        });
+        for s in [1.0_f32, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let band = Rect::from_min_max(pos2(140.0, 14.0), pos2(320.0, 14.0 + 56.0 * s));
+            let parent = Rect::from_min_max(screen.min, pos2(screen.right() - 16.0, screen.bottom()));
+            let mut frame = |events, enabled: bool, focus: usize| {
+                let mut lanes = Vec::new();
+                let mut clicks = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    let p = ui.painter().with_clip_rect(parent);
+                    paint_tab_bar_in_viewport(
+                        &p, band, screen, &tabs, 0, GlyphFamily::SteamDeck, s,
+                        None, SpTabStyle::Library, false, [SteamGlyph::Lb, SteamGlyph::Rb],
+                        |i, lane, clip| {
+                            let visible = lane.intersect(clip);
+                            if enabled && visible.is_positive()
+                                && ui.interact(visible, tabs[i].id, egui::Sense::click()).clicked()
+                            {
+                                clicks.push(i);
+                            }
+                            lanes.push((lane, clip));
+                            TabState { focused: i == focus, glow: 0.0 }
+                        },
+                    );
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                (lanes, clicks, out.shapes)
+            };
+            let (lanes, _, ink) = frame(vec![], true, 3);
+            let (last, clip) = lanes[3];
+            assert_eq!(clip, band.intersect(parent));
+            let plate = ink.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG => Some((r.rect, shape.clip_rect)),
+                _ => None,
+            }).expect("focused tab plate");
+            assert_eq!((plate.0.left(), plate.0.right(), plate.1), (last.left(), last.right(), clip));
+            let hidden = pos2(last.right() - 2.0, last.center().y);
+            let visible = last.intersect(clip).center();
+            assert!(last.contains(hidden) && !clip.contains(hidden));
+            assert!(last.contains(visible) && clip.contains(visible));
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            for (pt, enabled, expect) in [
+                (hidden, true, None), (visible, false, None), (visible, true, Some(3)),
+            ] {
+                frame(vec![egui::Event::PointerMoved(pt)], enabled, 2);
+                assert!(frame(vec![button(pt, true)], enabled, 2).1.is_empty());
+                let (now, clicks, _) = frame(vec![button(pt, false)], enabled, 3);
+                assert_eq!(now, lanes, "source focus change must not retarget the visible lane");
+                assert_eq!(clicks, expect.into_iter().collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
     fn m49c_parent_clip_cannot_drop_compact_tabs_from_the_logical_band() {
         let labels = [
             "Installed games",

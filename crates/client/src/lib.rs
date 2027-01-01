@@ -5305,6 +5305,42 @@ pub struct Client {
     move_admissions: Arc<std::sync::Mutex<MoveAdmissionRegistry>>,
 }
 
+#[cfg(test)]
+mod m50k_boot_mailbox_tests {
+    use super::*;
+
+    #[test]
+    fn startup_mailbox_admission_distinguishes_closed_and_open_engine() {
+        for auto_connect in [false, true] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut client = Client::from_sender(mpsc::unbounded_channel().0);
+            client.tx = ClientTx::Engine(tx, session::CloudInbox::default());
+            assert!(client.try_startup_saved_login("fixture".into(), auto_connect));
+            let queued = rx.try_recv().expect("actual engine mailbox admission");
+            assert_eq!(queued.auto_connect, auto_connect);
+            assert!(queued.cloud_review.is_none());
+            assert!(rx.try_recv().is_err());
+            rx.close();
+            assert!(!client.try_startup_saved_login("fixture".into(), auto_connect));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn startup_mailbox_admission_keeps_legitimate_custom_transport() {
+        for auto_connect in [false, true] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let client = Client::from_sender(tx);
+            assert!(client.try_startup_saved_login("fixture".into(), auto_connect));
+            assert!(matches!(rx.try_recv(), Ok(Command::LoginSaved {account}) if account == "fixture"));
+            assert!(rx.try_recv().is_err());
+            rx.close();
+            assert!(!client.try_startup_saved_login("fixture".into(), auto_connect));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
 #[derive(Clone)]
 enum ClientTx {
     Engine(mpsc::UnboundedSender<session::Queued>, session::CloudInbox),
@@ -6167,16 +6203,30 @@ impl Client {
     /// Sign in with a saved account during initial app startup, allowing a
     /// bounded automatic retry loop if the OS network/DNS stack is still coming up.
     pub fn auto_login_saved(&self, account: String) {
+        let _ = self.try_startup_saved_login(account, true);
+    }
+
+    /// Report local queue admission for the saved-account boot wait only.
+    /// A Custom client may receive ordinary LoginSaved, just as send() does.
+    /// Admission is not a login result; the engine and its auth checks remain authoritative.
+    pub fn try_startup_saved_login(&self, account: String, auto_connect: bool) -> bool {
+        if !auto_connect {
+            // Match the ordinary LoginSaved send path's retirement and ordering.
+            self.voice_rooms.retire();
+        }
         let mut transfer = self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner());
         transfer.observe(0, None);
         let cmd = Command::LoginSaved { account };
+        if !auto_connect {
+            return self.send_with_review(cmd, None);
+        }
         match &self.tx {
             ClientTx::Engine(tx, inbox) => {
                 let mut queued = session::Queued::new(cmd, inbox);
                 queued.auto_connect = true;
-                let _ = tx.send(queued);
+                tx.send(queued).is_ok()
             }
-            ClientTx::Custom(tx) => { let _ = tx.send(cmd); }
+            ClientTx::Custom(tx) => tx.send(cmd).is_ok(),
         }
     }
 

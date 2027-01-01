@@ -261,6 +261,14 @@ impl Wait {
             && form.offline_once == crate::login::OfflineOnce::Normal
     }
 
+    /// Retire only this still-current splash if no command entered the mailbox.
+    fn retire_unadmitted(&self, form: &mut crate::login::LoginForm) -> bool {
+        if !self.owns(form) { return false; }
+        form.signing_in = None;
+        form.splash_offline_ready = false;
+        true
+    }
+
     fn check(&mut self, now: Instant, sample: impl FnOnce() -> RouteSample) -> Option<Duration> {
         if now >= self.deadline {
             return None; // allow the original attempt and normal offline/error handling
@@ -340,15 +348,16 @@ pub(super) fn finish_frame(app: &mut super::SteamApp, ctx: &egui::Context) {
         ctx.request_repaint_after(delay);
         return;
     }
-    wait.mark_dispatched();
     // If a default route arrived before the deadline, DNS resolution can still
     // lag a few seconds behind NetworkManager; allow bounded auto-connect retries.
     // If the route wait itself timed out, do a single attempt without doubling delay.
-    if now >= wait.deadline {
-        app.client.send(client::Command::LoginSaved { account: wait.account.clone() });
-    } else {
-        app.client.auto_login_saved(wait.account.clone());
+    if !app.client.try_startup_saved_login(wait.account.clone(), now < wait.deadline) {
+        if wait.retire_unadmitted(form) {
+            ctx.request_repaint();
+        }
+        return;
     }
+    wait.mark_dispatched();
     // Keep watching for a cold-boot TLS clock-skew ConnectionError within the
     // same bounded initial grace window.
     if now < wait.retry_deadline {
@@ -512,6 +521,35 @@ mod tests {
         form.offline_once = crate::login::OfflineOnce::Normal;
         let _ = form.cancel_login();
         assert!(!wait.owns(&form));
+    }
+
+    #[test]
+    fn m50k_unadmitted_splash_retirement_is_owned_and_single_use() {
+        let wait = Wait::new("fixture", 7, Instant::now());
+        let mut form = crate::login::LoginForm::default();
+        form.signing_in = Some("fixture".into());
+        form.saved_focus = Some(7);
+        form.splash_offline_ready = true;
+        assert!(wait.retire_unadmitted(&mut form));
+        assert!(form.signing_in.is_none());
+        assert!(!form.splash_offline_ready);
+        assert!(!wait.retire_unadmitted(&mut form));
+
+        for (account, owner, cancelling, manual) in [
+            ("other", 7, false, false),
+            ("fixture", 8, false, false),
+            ("fixture", 7, true, false),
+            ("fixture", 7, false, true),
+        ] {
+            form.signing_in = Some(account.into());
+            form.saved_focus = Some(owner);
+            form.splash_offline_ready = true;
+            form.cancelling = cancelling;
+            form.manual_connection_retry = manual;
+            assert!(!wait.retire_unadmitted(&mut form));
+            assert_eq!(form.signing_in.as_deref(), Some(account));
+            assert!(form.splash_offline_ready);
+        }
     }
 
     const TLS: &str = "TLS error: certificate verify failed";

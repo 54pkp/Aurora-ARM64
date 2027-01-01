@@ -1110,6 +1110,42 @@ mod tests {
     }
 
     #[test]
+    fn m49u_returned_copy_does_not_restore_the_retired_build_publication() {
+        let first = game(41);
+        let tail = game(42);
+        let replacement = InstalledGame {
+            install_dir: "sample/replacement".into(), ..first.clone()
+        };
+        let original = [&first, &tail];
+        let replaced = [&replacement, &tail];
+        let at = Instant::now();
+        let mut probe = Probe::default();
+        let mut request = None;
+        probe.poll(7, 12, &original, at, |job| request = Some(job));
+        request.unwrap().run(
+            |g| {
+                if g.app_id == tail.app_id {
+                    assert!(probe.get_fresh(7, 12, &first, at).is_none(),
+                        "first build is still queued, not published by poll");
+                    probe.poll(7, 12, &replaced, at, |_| panic!("old reader still owns the lane"));
+                    probe.poll(7, 12, &original, at, |_| panic!("return must wait for old reader retirement"));
+                    assert!(probe.get_fresh(7, 12, &first, at).is_none());
+                    assert!(probe.get_fresh(7, 12, &replacement, at).is_none());
+                }
+                (101, "old-branch".into())
+            },
+            || at,
+            || {},
+        );
+        probe.poll(7, 12, &original, at, |job| {
+            job.run(|g| (200 + u64::from(g.app_id), "new-branch".into()), || at, || {});
+        });
+        probe.poll(7, 12, &original, at, |_| panic!("new build evidence is fresh"));
+        assert_eq!(probe.get_fresh(7, 12, &first, at), Some(&(241, "new-branch".into())));
+        assert!(probe.get_fresh(7, 12, &replacement, at).is_none());
+    }
+
+    #[test]
     fn slow_card_does_not_delay_refresh_for_older_items_and_zero_owner_skips_probe() {
         let first = game(42);
         let mut card = first.clone();

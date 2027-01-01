@@ -1417,8 +1417,14 @@ fn check_open_backoff(now: StdInstant) -> Result<(), Failure> {
     check_guarded_connect_backoff(now)
 }
 
-fn finish_open_attempt(result: &Result<Session, Failure>, view_closed: bool, now: StdInstant) {
-    record_guarded_connect_outcome(result, view_closed, now);
+fn finish_open_attempt<T>(result: Result<T, Failure>, view_closed: bool, now: StdInstant) -> Result<T, Failure> {
+    // The opening may have completed in the same scheduling turn as retirement.
+    // Never publish, or reset shared recovery from, a retired view's outcome.
+    if view_closed {
+        return Err(Failure::Interrupted);
+    }
+    record_guarded_connect_outcome(&result, false, now);
+    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2489,6 +2495,55 @@ impl Drop for Session {
     }
 }
 
+// The resource reservation is local, fail-fast, and outside the shared
+// transport outcome recorder. Acquiring in this order preserves the foreground
+// lease's priority and drops it immediately when an old scan still owns SCAN.
+fn reserve_open_lanes<'a>(
+    connection: &'a tokio::sync::Mutex<()>,
+    scan: &'a tokio::sync::Semaphore,
+) -> Result<(MutexGuard<'a, ()>, tokio::sync::SemaphorePermit<'a>), Failure> {
+    let lease = connection.try_lock().map_err(|_| Failure::Busy)?;
+    let permit = scan.try_acquire().map_err(|_| Failure::Busy)?;
+    Ok((lease, permit))
+}
+
+#[cfg(test)]
+mod m50k_plugin_scan_tests {
+    use super::*;
+
+    #[test]
+    fn retiring_view_releases_transport_but_worker_holds_scan_until_finished() {
+        let connection = tokio::sync::Mutex::new(());
+        let scan = tokio::sync::Semaphore::new(1);
+        std::thread::scope(|scope| {
+            let (lease, permit) = reserve_open_lanes(&connection, &scan).unwrap();
+            let (release, wait) = std::sync::mpsc::channel();
+            let worker = scope.spawn(move || {
+                let _permit = permit;
+                wait.recv().unwrap();
+            });
+            drop(lease); // cancellation of the original opening
+            assert!(matches!(reserve_open_lanes(&connection, &scan), Err(Failure::Busy)));
+            assert!(connection.try_lock().is_ok());
+            release.send(()).unwrap();
+            worker.join().unwrap();
+            let (lease, scan_permit) = reserve_open_lanes(&connection, &scan).unwrap();
+            drop(scan_permit);
+            assert!(matches!(reserve_open_lanes(&connection, &scan), Err(Failure::Busy)));
+            assert_eq!(scan.available_permits(), 1);
+            drop(lease);
+            assert!(reserve_open_lanes(&connection, &scan).is_ok());
+        });
+    }
+
+    #[test]
+    fn closed_attempt_discards_both_its_success_and_its_error() {
+        let now = StdInstant::now();
+        assert_eq!(finish_open_attempt(Ok(42), true, now), Err(Failure::Interrupted));
+        assert_eq!(finish_open_attempt::<()>(Err(Failure::Auth), true, now), Err(Failure::Interrupted));
+    }
+}
+
 // Each Host owns one fresh receiver. Its closure permanently revokes this
 // generation, even before the renderer task drops its pending RPC futures.
 pub(in super::super) async fn open<T: Send + 'static>(
@@ -2502,16 +2557,18 @@ pub(in super::super) async fn open<T: Send + 'static>(
     if !HostSafetyPolicy::local_surface() { return Err(Failure::Session); }
     let identity = Identity::from_plugin(plugin, strict_consent)?;
     check_open_backoff(StdInstant::now())?;
-    let lease = CONNECTION.try_lock().map_err(|_| Failure::Busy)?;
+    // A cancelled view may still own a bounded blocking disk scan. Reserve
+    // that local lane before dialing; local Busy must not be recorded as a
+    // shared transport failure or create another frontend connection.
+    static SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let (lease, permit) = reserve_open_lanes(&CONNECTION, &SCAN)?;
     let view_probe = view.clone();
     let opening = async {
         let socket = connect().await?;
         let selection = (*plugin).clone();
         let current_installation = async move {
-            // A bounded blocking scan can outlive a cancelled open. Hold the
-            // permit in the worker so rapid tab switches cannot pile up scans.
-            static SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-            let permit = SCAN.try_acquire().map_err(|_| Failure::Busy)?;
+            // Keep ownership in the blocking worker even after cancellation.
+            // A successor must run its own exact selection check.
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 Inventory::scan().selection_is_current(&selection)
@@ -2533,8 +2590,10 @@ pub(in super::super) async fn open<T: Send + 'static>(
     .await
     .map_err(|_| Failure::Timeout)
     .and_then(|inner| inner);
-    finish_open_attempt(&result, view_probe.is_closed(), StdInstant::now());
-    result
+    // Keep the transport lease until the bounded dial/check returns or the
+    // existing local-check cancellation takes effect. A cancelled dial can
+    // have a blocking process probe outstanding; do not pile up such probes.
+    finish_open_attempt(result, view_probe.is_closed(), StdInstant::now())
 }
 
 async fn wait_cancelled_in_flight(in_flight: &mut BTreeMap<u64, InFlightCall>) -> u64 {
