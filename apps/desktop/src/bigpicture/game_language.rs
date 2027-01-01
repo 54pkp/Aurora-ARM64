@@ -407,11 +407,12 @@ fn next_update(bp: &BigPicture, f: &Frame, id: AppId, language: &str, busy: bool
     }
     let scope = preference_scope(f, id)?;
     let game = bp.installation(f.app, id)?;
-    let app = catalog_language_title(&f.app.state, id)?;
+    // Cached options can describe a preference, but cannot offer a download
+    // preview without a current catalog receipt for this title.
+    let app = current_catalog_language_title(&f.app.state, id)?;
     // Guard a real live request before it appears in Downloads, but not a
     // receipt for a different observed preference/copy/eligible catalog.
-    let catalog = f.app.state.has_current_catalog_license(id).then_some(app);
-    if active_language_phase(scope, language, catalog, Some(game)).is_some() {
+    if active_language_phase(scope, language, Some(app), Some(game)).is_some() {
         return None;
     }
     Update::plan(app, game, language, &bp.manage, scope)
@@ -503,6 +504,13 @@ fn catalog_language_title(state: &client::State, id: AppId) -> Option<&OwnedApp>
     state.apps.as_ref()?.get(&id).filter(|app| app.app_id == id && !app.is_dlc())
 }
 
+fn current_catalog_language_title(state: &client::State, id: AppId) -> Option<&OwnedApp> {
+    if !state.has_current_catalog_license(id) {
+        return None;
+    }
+    catalog_language_title(state, id)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PreferenceScope {
     owner: model::SteamId,
@@ -584,14 +592,15 @@ pub(super) fn choice_readback(
 ) -> (ChoiceReadback, Option<Id>) {
     use ChoiceReadback::{Available, Installed, Keep, Pending, Unavailable};
     if code.is_empty() { return (Keep, None); }
-    let catalog = catalog_language_title(&f.app.state, id);
-    let supported = catalog.is_some_and(|app| choices(app).iter().any(|token| token == code));
     if mounted.and_then(client::game_language::canonical_token).as_deref() == Some(code) {
         return (Installed, None);
     }
-    if !supported { return (Unavailable, None); }
+    let Some(app) = current_catalog_language_title(&f.app.state, id) else {
+        return (Pending, None);
+    };
+    if !choices(app).iter().any(|token| token == code) { return (Unavailable, None); }
     let Some(copy) = bp.installation(f.app, id) else { return (Available, None); };
-    let Some((app, scope)) = catalog.zip(preference_scope(f, id)) else { return (Pending, None); };
+    let Some(scope) = preference_scope(f, id) else { return (Pending, None); };
     if let Some(update) = Update::plan(app, copy, code, &bp.manage, scope) {
         return (ChoiceReadback::Update, Some(update.presentation_id(Id::new("language-choice-depots"))));
     }
@@ -775,7 +784,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let visit = Id::unique(("language-list", f.app.state.steam_id, f.app.state.launch_epoch,
         id, bp.page_since.to_bits(), bp.page_focus_epoch, ui.ctx().viewport_id()));
     let job = poll_language_progress(bp, f, ui, id, has_saved_readback.then_some(saved.as_str()), visit);
-    let current_catalog = owned.filter(|_| f.app.state.has_current_catalog_license(id));
+    let current_catalog = current_catalog_language_title(&f.app.state, id);
     let busy = busy || preference_scope(f, id).and_then(|scope|
         active_language_phase(scope, &saved, current_catalog, installed)).is_some();
     let update = next_update(bp, f, id, &saved, busy);
@@ -820,7 +829,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     if let Some(note) = job.toast {
         f.actions.push(extensions::Action::Toast(note.into()));
     }
-    if has_owned && !current.is_empty() && !current_in_options {
+    if current_catalog.is_some() && !current.is_empty() && !current_in_options {
         paragraph_at(
             ui,
             f,
@@ -1056,7 +1065,11 @@ fn current_review(bp: &mut BigPicture, f: &mut Frame, review: &Update, apply: bo
     use ReviewChange::{Changed, Waiting};
 
     let id = review.id;
-    if preference_scope(f, id) != Some(review.scope) || catalog_language_title(&f.app.state, id).is_none() {
+    if preference_scope(f, id) != Some(review.scope)
+        || current_catalog_language_title(&f.app.state, id).is_none()
+    {
+        // Even if all cached inputs match, this visit cannot re-arm when
+        // the license returns. Back and a fresh preview are still available.
         return Err(Changed);
     }
     let (choice, hold) = with_library(f.app, f.actions, |lib, cx| {
@@ -2367,6 +2380,30 @@ mod tests {
         assert!(catalog_language_title(&state, 42).is_none());
         state.apps = row(app);
         assert_eq!(catalog_language_title(&state, 42).unwrap().app_id, 42);
+    }
+
+    #[test]
+    fn m43f_cached_language_catalog_cannot_offer_an_update_or_revive_a_review() {
+        let id = 42;
+        let mut state = client::State::default();
+        let title = OwnedApp {
+            app_id: id,
+            supported_languages: vec!["english".into(), "schinese".into()],
+            ..Default::default()
+        };
+        state.apps = Some(std::collections::BTreeMap::from([(id, title)]));
+        assert!(catalog_language_title(&state, id).is_some());
+        assert!(current_catalog_language_title(&state, id).is_none());
+
+        let visit = Id::new("m43f-same-language-preview");
+        let open = ReviewLifetime::observe(None, visit, true);
+        let stale = ReviewLifetime::observe(
+            Some(open), visit, current_catalog_language_title(&state, id).is_some(),
+        );
+        let restored = ReviewLifetime::observe(Some(stale), visit, true);
+        assert!(!open.retired && stale.retired && restored.retired);
+        let reopened = ReviewLifetime::observe(Some(restored), Id::new("m43f-fresh-preview"), true);
+        assert!(!reopened.retired);
     }
 
     #[test]
