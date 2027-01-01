@@ -379,13 +379,40 @@ fn observe_pad_session_marked(session: &mut Option<CapturePadSession>, release: 
     }
 }
 
-// The keys held when opening the editor are not a new chord. Only a
-// committed, quiet, unmodified frame arms this exact draft. Never retain
-// the physical keys or let a blocked key become a candidate on another pass.
+// The keys held when opening or resetting the editor are not a new chord.
+// Observe real keyboard state, not just the edges that happened to arrive.
+fn capture_keyboard_neutral(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.keys_down.is_empty() && i.modifiers == egui::Modifiers::NONE)
+}
+
+fn pad_reset_will_apply(ctx: &egui::Context, draft: &Draft, edge: Option<DraftEdge>) -> bool {
+    edge == Some(DraftEdge::Reset) && draft.which.recording()
+        && ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && ctx.cumulative_frame_nr() > draft.frame && !menu_chords::waiting_release(ctx, draft)
+        && !ctx.input(|i| i.events.iter().any(|e|
+            matches!(e, egui::Event::Key { pressed: true, repeat: false, .. })))
+}
+
+fn settle_capture_release(ctx: &egui::Context, draft: &Draft, cleared: bool, reset: bool) {
+    if reset && !capture_keyboard_neutral(ctx) {
+        // Reuse the exact draft witness, including for an already-default value.
+        // No keyboard contents survive this boundary.
+        menu_chords::set_waiting_release(ctx, Some(draft));
+        ctx.request_repaint();
+    } else if cleared {
+        menu_chords::set_waiting_release(ctx, None);
+        ctx.request_repaint();
+    }
+}
+
+// Never retain the physical keys or let a blocked key become a candidate
+// on another pass. Cancel remains independent of the release fence.
 fn capture_edge(ctx: &egui::Context, draft: &mut Draft) -> (CaptureKeys, DraftEdge, bool, bool) {
     let waiting = menu_chords::waiting_release(ctx, draft);
     let keys = capture_key_batch(ctx);
-    let clear = waiting && keys == CaptureKeys::Quiet;
+    let clear = waiting && keys == CaptureKeys::Quiet && capture_keyboard_neutral(ctx)
+        && ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && ctx.cumulative_frame_nr() > draft.frame;
     if waiting && ctx.current_pass_index() == 0 && !ctx.will_discard()
         && ctx.cumulative_frame_nr() > draft.frame
     {
@@ -406,9 +433,10 @@ fn capture_edge(ctx: &egui::Context, draft: &mut Draft) -> (CaptureKeys, DraftEd
     let edge = menu_chords::take_draft_edge(ctx, draft);
     if let Some(previous) = waiting_snapshot {
         if edge != DraftEdge::Cancel {
-            // While held modifiers are still retiring, pad step/reset/confirm
-            // must not mutate or commit the draft.
+            // While held keys are still retiring, pad step/reset/confirm
+            // must not mutate or commit the draft or keep their drained edge.
             *draft = previous;
+            draft.retire_pad();
             return (CaptureKeys::Competing, DraftEdge::None, true, clear);
         }
         return (CaptureKeys::Competing, DraftEdge::Cancel, true, false);
@@ -645,7 +673,11 @@ fn paint_capture_review(ctx: &egui::Context, scale: f32, stick_scroll: f32,
                 ui.label(egui::RichText::new(t!("Configure shortcut")).size(24.0*scale).strong());
                 ui.label(egui::RichText::new(title(draft.which)).size(16.0*scale));
                 let instruction = if waiting_release {
-                    t!("Release the modifier keys to continue.").to_owned()
+                    if ctx.input(|i| i.keys_down.is_empty()) {
+                        t!("Release the modifier keys to continue.").to_owned()
+                    } else {
+                        t!("Release the keys to continue.").to_owned()
+                    }
                 } else if draft.which.recording() {
                     format!("Ctrl+Shift + A–Z / 0–9   ·   ← →   ·   Y {}   ·   B {}",
                         t!("Reset to default"), t!("Cancel"))
@@ -784,7 +816,9 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
     let before_reconnect = (reconnected && !fresh_pad).then(|| draft.clone());
     // The reducer applies draft-only pad edits and returns None, including
     // a no-op Reset. Inspect the same admitted pad edge before reducing.
-    let competing_pad = draft.current_pad_edge(ctx.cumulative_frame_nr(), mark).is_some();
+    let pad_edge = draft.current_pad_edge(ctx.cumulative_frame_nr(), mark);
+    let competing_pad = pad_edge.is_some();
+    let pad_reset = pad_reset_will_apply(ctx, &draft, pad_edge);
     let Some((key_batch, edge, waiting_release, clear_release)) =
         capture_edge_if_current(ctx, &mut draft, &before_capture, witness, mark)
     else { return; };
@@ -828,7 +862,9 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         return;
     }
     if ctx.will_discard() {
-        menu_chords::store_draft(ctx, Some(captured_draft));
+        let mut retained = if pad_reset { before_capture } else { captured_draft };
+        retained.retire_pad();
+        menu_chords::store_draft(ctx, Some(retained));
         ctx.request_repaint();
         return;
     }
@@ -838,17 +874,14 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         cancel_capture(bp, f, ctx, &draft);
         return;
     }
-    let edited = if let Some(edit) = proposed_edit
-        && owns_capture(&draft, Visit::current(bp, f, ctx).map(edit_scope), bp.focus.current)
-        && f.app.prefs.menu_chord_view(Some(draft.scope.owner)) == view
-    {
-        edit.apply(&mut draft);
-        true
-    } else { false };
-    if clear_release {
-        menu_chords::set_waiting_release(ctx, None);
-        ctx.request_repaint();
-    } else if waiting_release && ctx.input(|i| i.modifiers == egui::Modifiers::NONE) {
+    let applied_edit = proposed_edit.filter(|_| {
+        owns_capture(&draft, Visit::current(bp, f, ctx).map(edit_scope), bp.focus.current)
+            && f.app.prefs.menu_chord_view(Some(draft.scope.owner)) == view
+    });
+    if let Some(edit) = applied_edit { edit.apply(&mut draft); }
+    let edited = pad_reset || applied_edit.is_some();
+    settle_capture_release(ctx, &draft, clear_release, pad_reset || applied_edit == Some(DraftEdit::Reset));
+    if !clear_release && waiting_release && capture_keyboard_neutral(ctx) {
         // A mixed batch that ends unmodified is not itself neutral. Make
         // sure an idle launcher still paints the quiet frame that follows.
         ctx.request_repaint();
@@ -898,7 +931,8 @@ fn begin_row(key: &'static str, title: &str, visit: Option<Visit>, frame: u64,
             || f.app.prefs.menu_chord_view(Some(visit.owner))!=shown
         { return; }
         let draft = Draft::new(edit_scope(visit),which,shown.pair,frame);
-        let held = ctx.input(|i| capture_modified(&i.events, i.modifiers));
+        let held = !capture_keyboard_neutral(ctx)
+            || ctx.input(|i| capture_modified(&i.events, i.modifiers));
         let release = CaptureRelease::from(&draft);
         let pads_key = pad_session_key(ctx);
         let witness = witness_key(ctx);
@@ -1208,7 +1242,9 @@ mod tests {
         // The user's modifier was already down. Neither the next key nor
         // a queued pad A may borrow it, even after automatic repeat ages.
         for events in [vec![key(Key::J, Modifiers::SHIFT)],
-            vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::ModifiersChanged(Modifiers::NONE)]]
+            vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::ModifiersChanged(Modifiers::NONE),
+                Event::Key { key: Key::J, physical_key: None, pressed: false, repeat: false,
+                    modifiers: Modifiers::NONE }]]
         {
             let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
@@ -2137,4 +2173,79 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m43m_reset_uses_a_real_quiet_keyboard_before_another_binding() {
+        use egui::{Context, Event, Key, Modifiers, RawInput};
+        let mods = Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE };
+        let key = |key, pressed, modifiers| Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers,
+        };
+        for from_pad in [false, true] {
+            let ctx = Context::default();
+            let mut textures = FrameTextures::default();
+            let mut initial = menu_chords::MenuChords::default();
+            initial.set(Which::Recent, Some(serde_json::from_value(serde_json::json!({
+                "key": "R", "shift": true, "ctrl": true, "alt": false
+            })).unwrap()));
+            let mut draft = Draft::new(synthetic_draft().scope, Which::Recent, initial.clone(), 0);
+            let mut frame = |mut events: Vec<Event>, modifiers, op: &mut dyn FnMut(&egui::Context)| {
+                events.insert(0, Event::ModifiersChanged(modifiers));
+                let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                    if ui.ctx().current_pass_index() == 0 { op(ui.ctx()); }
+                });
+                textures.finish(&mut out);
+            };
+            // R is held even after releasing the modifier keys. Do not fake
+            // a repeat flag: egui builds held/repeat state from these frames.
+            frame(vec![key(Key::R, true, mods)], mods, &mut |_| {});
+            frame(vec![Event::ModifiersChanged(Modifiers::NONE)], Modifiers::NONE, &mut |ctx| {
+                draft.frame = ctx.cumulative_frame_nr() - 1;
+                if from_pad {
+                    menu_chords::store_draft(ctx, Some(draft.clone()));
+                    menu_chords::queue_draft_pad(ctx, DraftEdge::Reset);
+                    draft = menu_chords::draft(ctx).unwrap();
+                    let pad = draft.current_pad_edge(ctx.cumulative_frame_nr(),
+                        crate::bigpicture::input::capture_pad_mark(ctx));
+                    let reset = pad_reset_will_apply(ctx, &draft, pad);
+                    let (_, edge, _, _) = capture_edge(ctx, &mut draft);
+                    assert!(reset && edge == DraftEdge::None);
+                    settle_capture_release(ctx, &draft, false, reset);
+                } else {
+                    DraftEdit::Reset.apply(&mut draft);
+                    settle_capture_release(ctx, &draft, false, true);
+                }
+            });
+
+            let mut quiet_held = None;
+            frame(vec![], Modifiers::NONE, &mut |ctx| {
+                quiet_held = Some(capture_edge(ctx, &mut draft));
+            });
+            assert_eq!(quiet_held, Some((CaptureKeys::Competing, DraftEdge::None, true, false)));
+
+            let mut mixed = None;
+            frame(vec![key(Key::K, true, mods)], mods, &mut |ctx| {
+                mixed = Some(capture_edge(ctx, &mut draft));
+            });
+            assert_eq!(mixed, Some((CaptureKeys::Competing, DraftEdge::None, true, false)));
+            assert!(draft.value.is_none() && !draft.invalid && !draft.conflict);
+            assert_eq!(draft.initial, initial);
+
+            let mut released = None;
+            frame(vec![key(Key::R, false, Modifiers::NONE),
+                key(Key::K, false, Modifiers::NONE)], Modifiers::NONE, &mut |ctx| {
+                let r = capture_edge(ctx, &mut draft);
+                settle_capture_release(ctx, &draft, r.3, false);
+                released = Some(r);
+            });
+            assert_eq!(released, Some((CaptureKeys::Competing, DraftEdge::None, true, true)));
+
+            frame(vec![key(Key::K, true, mods)], mods, &mut |ctx| {
+                capture_edge(ctx, &mut draft);
+            });
+            assert_eq!(draft.value.as_ref().and_then(menu_chords::Chord::recording_symbol), Some('k'));
+            assert_eq!(draft.initial, initial);
+        }
+    }
+
 }
