@@ -138,6 +138,16 @@ pub(crate) enum LibraryTab {
 }
 
 impl LibraryTab {
+    // The Installed tab itself is an installation filter. Elsewhere keep
+    // the wait reason only for views with an explicit local install facet.
+    pub(crate) fn tracks_game_install_wait(self, scope: InstallScope) -> bool {
+        match self {
+            Self::Installed => matches!(scope, InstallScope::All | InstallScope::InstalledLocal),
+            Self::Favorites | Self::GreatOnDeck => matches!(scope, InstallScope::InstalledLocal | InstallScope::NotInstalled),
+            _ => false,
+        }
+    }
+
     /// Ordinary game grids that own the wide F3 sheet. Do not hijack special
     /// views (collections, Remote Play, soundtracks, etc.) or their controls.
     pub(crate) fn has_gap16_filter_sheet(self) -> bool {
@@ -568,6 +578,7 @@ pub(crate) struct LibraryTabCounts {
     /// The count is a lower bound while any visible game/scan is unresolved;
     /// the current filtered gallery can independently have a proved no match.
     pub installed_count_wait: Option<super::super::screens::library_search::LibraryInstallObservation>,
+    /// View-local wait after membership, readiness, other facets and query.
     pub installed_result_wait: Option<super::super::screens::library_search::LibraryInstallObservation>,
     /// Current folder receipt identity for retiring the old card contact when
     /// an equal AppID/equal-sized alternate copy replaces an old generation.
@@ -703,6 +714,11 @@ pub(crate) struct LibraryModel {
 }
 
 impl LibraryModel {
+    fn game_install_wait(&self) -> Option<super::super::screens::library_search::LibraryInstallObservation> {
+        self.active_tab.tracks_game_install_wait(self.install_scope)
+            .then_some(self.counts.installed_result_wait).flatten()
+    }
+
     fn current_sort(&self) -> LibrarySortMode {
         effective_sort(self.explicit_search_sort.unwrap_or(self.sort_mode))
     }
@@ -4170,8 +4186,7 @@ enum EmptyClearSelection {
 impl EmptyClearSelection {
     fn from_model(model: &LibraryModel) -> Option<Self> {
         model.filter_scope.filter(|scope| scope.owner != 0)?;
-        if loading_local_collection(model) || (model.active_tab == LibraryTab::Installed
-            && model.counts.installed_result_wait.is_some()) { return None; }
+        if loading_local_collection(model) || model.game_install_wait().is_some() { return None; }
         if model.active_tab == LibraryTab::NonSteam {
             (model.shortcut_view.active_count() > 0)
                 .then_some(Self::Shortcut(model.shortcut_view, model.shortcut_revision))
@@ -4931,11 +4946,9 @@ fn observe_empty_grid(
     if !old.empty && old.focused.map(|(id, _)| id) == bp.focus.current {
         let next = EmptyClearSelection::from_model(model).map(|_| Id::unique("bp-steam-lib-empty-clear-filters"))
             .or_else(|| old.collection.as_ref().map(|key| collection_back_id(key, scope)))
-            // An unresolved Installed projection has no actionable body row.
-            // Keep its own registered tab instead of letting Focus::end pick
-            // an unrelated rail item by distance from the vanished tile.
-            .or_else(|| (model.active_tab == LibraryTab::Installed
-                && model.counts.installed_result_wait.is_some()
+            // An unresolved install projection has no actionable body row.
+            // Keep its own registered tab rather than jumping to another rail.
+            .or_else(|| (model.game_install_wait().is_some()
                 && bp.focus.exists(model.active_tab.id())).then(|| model.active_tab.id()));
         bp.focus.take_press();
         bp.focus.suppress_drawer_pointer();
@@ -8242,12 +8255,11 @@ fn draw_empty_state(
             Some(O::Unavailable) => Some((t!("Unknown"), t!("Unavailable"))),
             _ => None,
         }).flatten();
-    let installed_wait = (model.active_tab == LibraryTab::Installed)
-        .then(|| match model.counts.installed_result_wait {
-            Some(O::Pending) => Some((t!("Checking install folders…"), "")),
-            Some(O::Unavailable) => Some((t!("Unknown"), t!("Unavailable"))),
-            _ => None,
-        }).flatten();
+    let installed_wait = match model.game_install_wait() {
+        Some(O::Pending) => Some((t!("Checking install folders…"), "")),
+        Some(O::Unavailable) => Some((t!("Unknown"), t!("Unavailable"))),
+        _ => None,
+    };
     let (title, subtitle) = if let Some(status) = discovery_empty.or(installed_wait).or(compat_empty).or(soundtrack_wait) {
         status
     } else if model.loading_library {

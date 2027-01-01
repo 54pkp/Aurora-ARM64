@@ -11611,9 +11611,7 @@ fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &
     let ordinary_scope_current = soundtrack_scope_current && !f.app.exiting;
     // Only use other facets to decide if an unresolved candidate could match.
     // This pass is passive and cannot admit a row or action.
-    let installed_other_facets = (active_tab == LibraryTab::Installed
-        && matches!(steam_filter.install_scope, library_search::LibraryInstallScope::All
-            | library_search::LibraryInstallScope::InstalledLocal)).then(|| {
+    let ordinary_install_other_facets = active_tab.tracks_game_install_wait(steam_filter.install_scope).then(|| {
         let mut filter = steam_filter.clone();
         filter.install_scope = library_search::LibraryInstallScope::All;
         filter
@@ -11650,7 +11648,7 @@ fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &
         folders.fingerprint, std::sync::Arc::as_ptr(&folders.ready) as usize, installed_map.is_some()));
     if !ordinary_scope_current || !ordinary_inventory_complete {
         counts.note_installed_wait(library_search::LibraryInstallObservation::Unavailable,
-            active_tab == LibraryTab::Installed && installed_other_facets.is_some());
+            active_tab == LibraryTab::Installed && ordinary_install_other_facets.is_some());
     }
     let mut genre_counts = HashMap::new();
 
@@ -11762,15 +11760,19 @@ fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &
             LibraryTab::NonSteam => false,
             LibraryTab::Soundtracks => soundtrack,
         };
-        let excluded_installed_wait = game && install_observation.unresolved()
-            && installed_other_facets.is_some();
-        if !in_tab && !count_collection_match && !excluded_installed_wait { continue; }
-        if !excluded_installed_wait && !steam_filter.allows_ready(ready_apps.contains(&e.app_id)) {continue;}
+        let unresolved_installed_member = active_tab == LibraryTab::Installed
+            && game && install_observation.unresolved() && ordinary_install_other_facets.is_some();
+        let excluded_ordinary_install_wait = unresolved_installed_member
+            || (in_tab && game && install_observation.unresolved() && ordinary_install_other_facets.is_some());
+        if !in_tab && !count_collection_match && !unresolved_installed_member { continue; }
+        // Keep the existing Installed-tab admission semantics. For Favorites
+        // and SteamOS, Ready-only is another independent negative witness.
+        if !unresolved_installed_member && !steam_filter.allows_ready(ready_apps.contains(&e.app_id)) {continue;}
 
         let excluded_soundtrack_wait=soundtrack&&install_observation.unresolved()
             && soundtrack_other_facets.is_some();
-        let observed_filter=if excluded_installed_wait {
-            installed_other_facets.as_ref().unwrap_or(&steam_filter)
+        let observed_filter=if excluded_ordinary_install_wait {
+            ordinary_install_other_facets.as_ref().unwrap_or(&steam_filter)
         }else if excluded_soundtrack_wait {
             soundtrack_other_facets.as_ref().unwrap_or(&steam_filter)
         }else{&steam_filter};
@@ -11801,9 +11803,9 @@ fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &
             account.copied(),
         );
         if !steam_filter.extra.history_matches(played.minutes, played.last, played.never) { continue; }
-        if excluded_installed_wait {
+        if excluded_ordinary_install_wait {
             counts.note_installed_wait(install_observation, true);
-            continue; // no unverified Installed card, hit or action
+            continue; // view-local reason only: no unverified card, hit or action
         }
         if excluded_soundtrack_wait {
             counts.note_soundtrack_install_wait(install_observation);
@@ -19797,6 +19799,167 @@ mod m30zp_screens_anchor_tests {
         });
         textures.finish(&mut out);
         result.unwrap()
+    }
+
+
+    #[test]
+    fn m43g_current_filtered_favorite_and_steamos_install_wait_never_admits_a_card() {
+        isolated_process("m43g_current_filtered_favorite_and_steamos_install_wait_never_admits_a_card",
+            None, |ctx, app, commands| {
+            use super::super::steam_ui::library::{self, LibraryAction};
+            use library_search::{LibraryInstallObservation as O, LibraryInstallScope as I, SteamOsFilter as S};
+
+            fn label(shape: &egui::Shape, expected: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(t) => t.galley.text() == expected,
+                    egui::Shape::Vec(shapes) => shapes.iter().any(|s| label(s, expected)),
+                    _ => false,
+                }
+            }
+
+            const APP: AppId = 42;
+            app.demo = true;
+            login(&mut app.state, OWNER, 4);
+            app.state.apps = Some([(APP, model::OwnedApp {
+                app_id: APP, name: "Synthetic game".into(), kind: "game".into(),
+                steamos_compat: 2, ..Default::default()
+            })].into());
+            app.local.games = vec![model::InstalledGame {
+                app_id: APP, name: "Synthetic game".into(),
+                install_dir: "synthetic/game".into(), library: "synthetic".into(),
+                size_on_disk: 42, last_updated: None, last_update_bytes: None,
+                last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+            }];
+            publish_active_skin(ctx, ActiveSkin::SteamGameMode);
+            let mut bp = boxed_screen_replay_page();
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.active = true;
+            bp.switch_tab(Tab::Library, 1.0, true);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1536.0, 900.0));
+            let view = Rect::from_min_max(pos2(0.0, 64.0), pos2(1536.0, 848.0));
+            let mut textures = crate::test_textures::FrameTextures::default();
+
+            let mut frame = |tab, steamos, scope, observation, negative: &str, paint| {
+                bp.steam_library_tab = tab;
+                bp.library_query = if negative == "query" { "does not match" } else { "" }.into();
+                app.exiting = negative == "interrupted";
+                app.state.apps.as_mut().unwrap().get_mut(&APP).unwrap().steamos_compat =
+                    if negative == "rating" { 1 } else { 2 };
+                let mut stamp = folder_probe_stamp(&app.state, app.demo, app.local_rev,
+                    app.apps_rev, folder_rows(app));
+                if negative == "old visit" { stamp.launch_epoch = 3; }
+                let check = FolderCheck { probe_stamp: stamp, fingerprint: 1,
+                    ready: Default::default(), folder_observations: Default::default(),
+                    all_ready: Default::default(), home_builds: Default::default(), hash_passes: 1,
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    ready_volumes: Default::default(),
+                };
+                if observation != O::Pending {
+                    check.folder_observations.set([(APP, observation)].into()).unwrap();
+                    check.ready.set(if observation == O::Verified {
+                        [(APP, 0)].into()
+                    } else { InstalledRows::new() }).unwrap();
+                }
+                let sources = SteamLibrarySources {
+                    collections_snapshot: Arc::new(crate::builtin::library::BpCollectionSnapshot {
+                        generation: 1, collection_rev: 1,
+                        favorites: Arc::new(if negative == "nonmember" {
+                            BTreeSet::new()
+                        } else { BTreeSet::from([APP]) }),
+                        hidden: Arc::new(if negative == "hidden" {
+                            BTreeSet::from([APP])
+                        } else { BTreeSet::new() }),
+                        collections: Arc::new(Vec::new()),
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        dynamic: Arc::new(Vec::new()),
+                    }),
+                    imported: None, discovered: Arc::new(Vec::new()), discovered_generation: 0,
+                    discovery_read: library::ShortcutDiscoveryRead::NoCapability,
+                    shortcut_rows: Vec::new(), shortcut_sort_names: HashMap::new(),
+                    shortcut_stops: Vec::new(), shortcut_history: HashMap::new(),
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    collection_catalog: None,
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    collection_catalog_version: 0,
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    manual_catalog: None,
+                };
+                let mut sources = Some(sources);
+                let filter = library_search::LibraryFilterState {
+                    steamos, install_scope: scope, ready_only: negative == "not ready",
+                    controller_full: negative == "controller", ..Default::default()
+                };
+                let mut result = None;
+                let mut action = None;
+                let mut actions = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    let mut page = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                    page.set_clip_rect(view);
+                    bp.preferred = None;
+                    if paint { bp.focus.begin(&page, None, true); }
+                    let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                        s: 1.0, view, pad: 24.0, now: 1.0, x: false, y: false, lb: false,
+                        rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                    let model = build_steam_library_projection(&mut bp, &page, &mut f, false, SteamLibraryInputs {
+                        folders: check.clone(), sources: sources.take().expect("one fixture pass"),
+                        draw_deck_badges: false, steam_filter: filter.clone(),
+                        explicit_search_sort: None, ready_apps: BTreeSet::new(),
+                        shortcut_view: Default::default(), shortcut_revision: 0, sort_now: None,
+                    });
+                    if paint {
+                        action = library::draw(&mut bp, &mut page, &mut f, view.top(), &model).1;
+                        let preferred: Vec<_> = bp.preferred.into_iter().collect();
+                        bp.focus.end(&preferred, model.active_tab.id());
+                    }
+                    result = Some(model);
+                });
+                textures.finish(&mut out);
+                assert!(actions.is_empty());
+                assert!(!matches!(action, Some(LibraryAction::OpenGame(_))));
+                let rendered = [
+                    t!("Checking install folders…"), t!("Unavailable"), t!("No matching games"),
+                ].map(|expected| out.shapes.iter().any(|s| label(&s.shape, expected)));
+                (result.unwrap(), rendered)
+            };
+
+            for tab in [LibraryTab::Favorites, LibraryTab::GreatOnDeck] {
+                for mode in S::MODES {
+                    for scope in [I::InstalledLocal, I::NotInstalled] {
+                        for observation in [O::Verified, O::Absent, O::Pending, O::Unavailable] {
+                            let (m, labels) = frame(tab, mode, scope, observation, "", observation.unresolved());
+                            let admitted = matches!((scope, observation), (I::InstalledLocal, O::Verified) | (I::NotInstalled, O::Absent));
+                            assert_eq!(m.active_tab, tab);
+                            assert_eq!(m.games.len(), usize::from(admitted));
+                            assert_eq!(m.counts.installed_result_wait, observation.unresolved().then_some(observation));
+                            if observation.unresolved() {
+                                assert_eq!(labels, [observation == O::Pending, observation == O::Unavailable, false]);
+                            }
+                        }
+                    }
+                }
+                for unrelated in ["hidden", "rating", "query", "controller", "not ready"] {
+                    let (m, _) = frame(tab, S::Compatible, I::InstalledLocal, O::Pending, unrelated, false);
+                    assert!(m.games.is_empty(), "{tab:?} {unrelated}");
+                    assert_eq!(m.counts.installed_result_wait, None, "{tab:?} {unrelated}");
+                }
+                for stale in ["old visit", "interrupted"] {
+                    let (m, labels) = frame(tab, S::Compatible, I::InstalledLocal, O::Verified, stale, true);
+                    assert!(m.games.is_empty(), "{tab:?} {stale}");
+                    assert_eq!(m.counts.installed_result_wait, Some(O::Unavailable), "{tab:?} {stale}");
+                    assert_eq!(labels, [false, true, false]);
+                }
+            }
+            let (m, _) = frame(LibraryTab::Favorites, S::All, I::NotInstalled, O::Pending, "nonmember", false);
+            assert!(m.games.is_empty());
+            assert_eq!(m.counts.installed_result_wait, None);
+            // Removing the local install facet must not hide an otherwise ordinary card.
+            let (m, _) = frame(LibraryTab::Favorites, S::All, I::All, O::Pending, "", false);
+            assert_eq!(m.games.len(), 1);
+            assert_eq!(m.counts.installed_result_wait, None);
+            assert!(commands.try_recv().is_err());
+        });
     }
 
     #[test]
