@@ -344,7 +344,18 @@ impl SortNameNativeIme {
             // If an earlier batch already cleared the preview, independent
             // physical editing wins even when the stale Commit arrives first
             // in this batch. Enter is reserved separately and is not an edit.
-            let mut prefer_physical = physical && self.retire_cleared();
+            // The native adapter can forward an empty Preedit after a
+            // previous composition or focus visit has retired. If no word
+            // is live here and the batch contains only empty preedit IME
+            // notifications, they do not own a fresh physical edit. Keep
+            // any owed terminal event fenced; it still cannot commit.
+            let idle_clear = self.preedit == SortNamePreedit::None
+                && input.events.iter().all(|event| match event {
+                    Event::Ime(ImeEvent::Preedit { text, .. }) => text.is_empty(),
+                    Event::Ime(_) => false,
+                    _ => true,
+                });
+            let mut prefer_physical = physical && (self.retire_cleared() || idle_clear);
             let mut accepted_commit = false;
             input.events.retain(|event| {
                 let Event::Ime(ime) = event else { return true };
@@ -1559,6 +1570,103 @@ mod tests {
     fn sort_preedit(text: &str) -> egui::Event {
         egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None })
     }
+
+    fn m44d_native_batch(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        ime: &mut SortNameNativeIme,
+        events: Vec<egui::Event>,
+        armed: bool,
+    ) -> (String, bool, bool, SortNameEnter) {
+        let mut observed = (String::new(), false, false, SortNameEnter::None);
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            reserve_enter(ui.ctx());
+            let enter = take_enter(ui.ctx());
+            let (committed, claimed) = ime.take(ui.ctx(), armed);
+            let physical = has_physical_sort_edit(ui.ctx());
+            let action = sort_name_enter(enter, false, false, claimed || physical, &ime.preedit);
+            observed = (committed, claimed, physical, action);
+            ime.offered = Some(ui.ctx().cumulative_frame_nr());
+        });
+        textures.finish(&mut output);
+        observed
+    }
+
+    #[test]
+    fn m44d_sort_name_idle_clear_preserves_physical_batch() {
+        use egui::Event;
+        for physical in [Event::Text("fresh".into()), Event::Paste("fresh".into()), Event::Key { key: egui::Key::ArrowLeft, physical_key: Some(egui::Key::ArrowLeft), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }] {
+            for physical_first in [false, true] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut ime = SortNameNativeIme::default();
+                m44d_native_batch(&ctx, &mut textures, &mut ime, vec![], true);
+                let mut events = vec![sort_preedit(""), physical.clone()];
+                if physical_first { events.reverse(); }
+                events.push(sort_enter(true));
+                let observed = m44d_native_batch(&ctx, &mut textures, &mut ime, events, true);
+                assert_eq!(observed, (String::new(), false, true, SortNameEnter::None));
+                assert_eq!(ime.preedit, SortNamePreedit::None);
+                m44d_native_batch(&ctx, &mut textures, &mut ime, vec![sort_enter(false)], true);
+                assert_eq!(m44d_native_batch(&ctx, &mut textures, &mut ime,
+                    vec![sort_enter(true)], true).3, SortNameEnter::Apply);
+            }
+        }
+    }
+
+    #[test]
+    fn m44d_sort_name_active_composition_still_owns_lifecycle_or_commit_batch() {
+        use egui::{Event, ImeEvent};
+        for clear_first in [false, true] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut ime = SortNameNativeIme::default();
+            m44d_native_batch(&ctx, &mut textures, &mut ime, vec![], true);
+            assert!(m44d_native_batch(&ctx, &mut textures, &mut ime,
+                vec![sort_preedit("wo")], true).1);
+            let mut terminal = vec![Event::Ime(ImeEvent::Commit("word".into())), Event::Text("echo".into()), sort_enter(true)];
+            if clear_first { terminal.insert(0, sort_preedit("")); }
+            let observed = m44d_native_batch(&ctx, &mut textures, &mut ime, terminal, true);
+            assert_eq!(observed, ("word".into(), true, false, SortNameEnter::None));
+        }
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut old = SortNameNativeIme::default();
+        m44d_native_batch(&ctx, &mut textures, &mut old, vec![], true);
+        m44d_native_batch(&ctx, &mut textures, &mut old, vec![sort_preedit("old")], true);
+        let mut next = SortNameNativeIme::default();
+        m44d_native_batch(&ctx, &mut textures, &mut next, vec![], false);
+        assert_eq!(m44d_native_batch(&ctx, &mut textures, &mut next, vec![
+            sort_preedit(""), Event::Text("new".into()),
+        ], true), (String::new(), false, true, SortNameEnter::None));
+        assert_eq!(m44d_native_batch(&ctx, &mut textures, &mut next, vec![
+            Event::Ime(ImeEvent::Commit("stale".into())),
+        ], true).0, "");
+        assert!(m44d_native_batch(&ctx, &mut textures, &mut next, vec![sort_preedit("fresh")], true).1);
+        assert_eq!(m44d_native_batch(&ctx, &mut textures, &mut next, vec![
+            Event::Ime(ImeEvent::Commit("fresh".into())),
+        ], true).0, "fresh");
+    }
+
+    #[test]
+    fn m44d_sort_name_idle_clear_keeps_editor_draft_and_enter_fence() {
+        use egui::Event;
+        for physical_first in [false, true] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut ed = ime_editor((7, 3, 42, 1, 0), "Draft");
+            sort_ime_frame(&ctx, &mut textures, &mut ed, vec![]);
+            let mut events = vec![sort_preedit(""), Event::Text("X".into())];
+            if physical_first { events.reverse(); }
+            events.push(sort_enter(true));
+            assert_eq!(sort_ime_frame(&ctx, &mut textures, &mut ed, events), SortNameEnter::None);
+            assert_eq!(ed.draft, "DraftX");
+            sort_ime_frame(&ctx, &mut textures, &mut ed, vec![sort_enter(false)]);
+            assert_eq!(sort_ime_frame(&ctx, &mut textures, &mut ed,
+                vec![sort_enter(true)]), SortNameEnter::Apply);
+        }
+    }
+
 
     #[test]
     fn w52_sort_name_candidate_and_platform_commit_are_not_apply() {
