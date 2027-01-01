@@ -998,3 +998,88 @@ fn w52_m27v_row_release_rejects_replacement_overlay_and_out_of_order_cancel() {
     assert!(!step(vec![touch(10, Start), mouse(true)], row_replaced, true));
     assert!(step(vec![touch(10, End), mouse(false)], row_replaced, true));
 }
+
+
+#[test]
+fn w53_m43r_same_name_reorder_retires_contact_before_fresh_tap() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 260.0));
+    let top = Rect::from_min_size(egui::pos2(20.0, 40.0), egui::vec2(300.0, 52.0));
+    let bottom = top.translate(egui::vec2(0.0, 64.0));
+    // Model the caller's opaque ticket IDs: physical identities are distinct
+    // despite identical names, and a link/action change replaces the ticket.
+    let a = Id::unique(("m43r", "Wireless Controller", 1_u8, "disconnect"));
+    let b = Id::unique(("m43r", "Wireless Controller", 2_u8, "connect"));
+    let b_connected = Id::unique(("m43r", "Wireless Controller", 2_u8, "disconnect"));
+    let before = [(a, top), (b, bottom)];
+    let reordered = [(b_connected, top), (a, bottom)];
+    let touch = |id, phase, rect: Rect| {
+        let pos = rect.center();
+        vec![
+            Event::Touch {
+                device_id: TouchDeviceId(1),
+                id: TouchId(id),
+                phase,
+                pos,
+                force: None,
+            },
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: phase == TouchPhase::Start,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+
+    for release_at in [top, bottom] {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut step = |rows: &[(Id, Rect)], events, eligible| {
+            let mut receipts = Vec::new();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    for &(id, row) in rows {
+                        if current_row_release(ui, id, row, screen, eligible) {
+                            receipts.push(id);
+                        }
+                    }
+                },
+            );
+            textures.finish(&mut output);
+            receipts
+        };
+
+        assert!(step(&before, vec![], true).is_empty());
+        assert!(step(&before, touch(1, TouchPhase::Start, top), true).is_empty());
+        // An old release at its original position hits the now-connected
+        // twin; following the original row to its new position is also stale.
+        assert!(
+            step(&reordered, touch(1, TouchPhase::End, release_at), true).is_empty()
+        );
+        assert!(
+            step(&reordered, touch(1, TouchPhase::End, release_at), true).is_empty()
+        );
+
+        // Cover the list during a new gesture (e.g. Forget confirmation).
+        // Cancelling the overlay cannot turn that stale up into another action.
+        assert!(step(&reordered, touch(2, TouchPhase::Start, bottom), true).is_empty());
+        assert!(step(&reordered, vec![], false).is_empty());
+        assert!(step(&reordered, touch(2, TouchPhase::End, bottom), true).is_empty());
+
+        assert!(step(&reordered, touch(3, TouchPhase::Start, bottom), true).is_empty());
+        assert_eq!(step(&reordered, touch(3, TouchPhase::End, bottom), true), vec![a]);
+        assert!(step(&reordered, touch(4, TouchPhase::Start, top), true).is_empty());
+        assert_eq!(
+            step(&reordered, touch(4, TouchPhase::End, top), true),
+            vec![b_connected],
+        );
+    }
+}
