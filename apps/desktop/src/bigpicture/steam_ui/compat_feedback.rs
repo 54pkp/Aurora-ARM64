@@ -609,8 +609,20 @@ impl DetailVisit {
             let complete = row.is_positive() && clip.contains_rect(row);
             let controller = active && first && bp.recording_fresh_a && bp.focus.controller_press_on(id)
                 && bp.focus.last_dir.is_none() && !bp.focus.moved;
-            let hit = active.then(|| bp.focus.item(ui, id, row, clip, Place::Page));
-            let focused = hit.as_ref().is_some_and(|h| h.focused);
+            let hit = if active && complete {
+                Some(bp.focus.item(ui, id, row, clip, Place::Page))
+            } else {
+                if active {
+                    // Keep the full row in D-pad/scroll order, but never
+                    // register a clickable fragment or activate a covered row.
+                    // A fresh A on the logical row may reveal it, not confirm it.
+                    if controller { bp.focus.redirect_direction(id); }
+                    bp.focus.passive_page_geometry(ui, std::iter::once((id, row)));
+                }
+                None
+            };
+            let focused = hit.as_ref().is_some_and(|h| h.focused)
+                || (active && !complete && bp.focus.current == Some(id));
             p.rect_filled(row, 4.0, if focused { SpPalette::GREYNEUTRAL_8 } else { SpPalette::GREYNEUTRAL_6 });
             p.galley(pos2(row.left() + pad, row.center().y - galley.size().y * 0.5), galley, SpPalette::HIGH_EMPHASIS);
             if complete {
@@ -2872,6 +2884,80 @@ mod tests {
         assert!(!continuing(Some(&old),9,&[RowProof{id,rect:rect.translate(vec2(0.0,1.0))}]));
         assert!(!continuing(Some(&old),9,&[RowProof{id:id.with(1),rect}]));
     }
+    #[test]
+    fn m42n_detail_feedback_clipped_review_keeps_scroll_focus_without_a_widget() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let (mut bp, state, mut flow) = detail_fixture();
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let opener = DetailTab::Activity.id();
+            bp.focus.current = Some(opener);
+            let mut draw = |bp: &mut BigPicture, flow: &mut DetailVisit, events, scale,
+                            bottom: Option<f32>, confirm| {
+                feedback_frame(&ctx, &mut textures, events, |ui, area, viewport| {
+                    let mut clip = viewport;
+                    if let Some(bottom) = bottom { clip.max.y = bottom; }
+                    bp.recording_fresh_a = confirm;
+                    bp.focus.begin(ui, None, confirm);
+                    bp.focus.item(ui, opener,
+                        Rect::from_min_size(pos2(20.0, 18.0), vec2(190.0, 24.0)),
+                        viewport, Place::Page);
+                    flow.paint(bp, ui, 42, area, clip, scale, true);
+                    bp.focus.end(&[opener], opener);
+                })
+            };
+            draw(&mut bp, &mut flow, vec![], 1.0, None, false);
+            assert_eq!(flow.opener, Some(opener));
+
+            // This is a projected review, not an approved client Review or SET.
+            let choice = choice_for_reasons(0b1_1111);
+            flow.set_stage(Stage::Confirm(choice));
+            let review = flow.action_row_id(0, Intent::Confirm);
+            let painted = draw(&mut bp, &mut flow, vec![], 1.5, None, false);
+            for reason in REASONS {
+                assert!(painted.contains(reason_label(reason)));
+            }
+            assert!(painted.contains(t!("Recorded opinion")));
+            let row = flow.current_rows.iter().find(|r| r.id == review).unwrap().rect;
+            assert!(row.height() + 0.01 >= 72.0);
+            let above_cover = pos2(row.center().x, row.top() + row.height() * 0.25);
+            let pointer = |pressed| egui::Event::PointerButton { pos: above_cover,
+                button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            // Hold a real egui contact before the sticky/viewport clip changes.
+            draw(&mut bp, &mut flow, vec![pointer(true)], 1.5, None, false);
+            let bottom = Some(row.center().y);
+            draw(&mut bp, &mut flow, vec![pointer(false)], 1.5, bottom, false);
+            bp.focus.current = Some(review);
+            draw(&mut bp, &mut flow, vec![], 1.5, bottom, true);
+            assert!(flow.intent.is_none());
+            assert!(flow.current_rows.iter().all(|r| r.id != review));
+            assert!(ctx.read_response(review).is_none(), "the partly clipped row is not a pointer widget");
+            assert_eq!(bp.focus.current, Some(review));
+            assert!(bp.focus.focused().is_some_and(|(rect, _)| rect == row));
+            assert!(bp.focus.moved, "A may request reveal without confirming a clipped row");
+
+            // A held edge on the first newly revealed frame is still stale.
+            draw(&mut bp, &mut flow, vec![], 1.5, None, true);
+            assert!(flow.intent.is_none());
+            draw(&mut bp, &mut flow, vec![], 1.5, None, false);
+            draw(&mut bp, &mut flow, vec![], 1.5, None, true);
+            assert_eq!(flow.intent.take(), Some(Intent::Confirm));
+            assert!(flow.apply(&state, Intent::Confirm).is_none(), "no real Review; no vote");
+
+            bp.detail_compat_feedback = Some(flow);
+            assert!(consume_back(&mut bp));
+            let mut flow = bp.detail_compat_feedback.take().unwrap();
+            assert!(flow.stage == Stage::Reasons(0b1_1111) && flow.intent.is_none());
+            draw(&mut bp, &mut flow, vec![], 1.5, None, false);
+            bp.detail_compat_feedback = Some(flow);
+            assert!(consume_back(&mut bp));
+            assert_eq!(bp.focus.current, Some(opener));
+            assert_eq!(bp.preferred, Some(opener));
+            assert!(!consume_back(&mut bp), "closed feedback must not intercept another Back");
+        });
+    }
+
     #[test]
     fn w52_store_feedback_detail_long_reasons_wrap_at_narrow_scale() {
         let ctx = egui::Context::default();
