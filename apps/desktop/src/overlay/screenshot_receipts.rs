@@ -306,10 +306,20 @@ fn g17_screenshot_receipt_rejects_stale_launch_and_deduplicates_vulkan_wayland()
 const POST_GAME_SHOT_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 type ShotLaunch = (AppId, u32, std::time::Instant);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ManagedTerminalOrder {
+    Fresh,
+    Superseded,
+    Replay,
+}
+
 #[derive(Default)]
 pub(super) struct PostGameShots {
     saved: Option<ShotLaunch>,
     ended: Option<EndedShot>,
+    // Keep the latest managed feedback for this exact launch across its
+    // transition to idle. It does not authorize saving or opening Media.
+    managed_terminal: Option<(ShotLaunch, u64)>,
 }
 
 struct EndedShot {
@@ -326,6 +336,26 @@ pub(super) struct LateSavedShot {
 }
 
 impl PostGameShots {
+    /// Call only after the original authority has admitted this terminal.
+    /// The ROOT may report a newer failure before an older committed worker
+    /// reaches the UI. Order their feedback by the original request serial,
+    /// not delivery order, file name, or capture timestamp.
+    pub(super) fn managed_terminal(&mut self, key: CaptureKey, serial: u64) -> ManagedTerminalOrder {
+        let Some(launch) = key.launch else { return ManagedTerminalOrder::Replay; };
+        if key.game == 0 || key.owner == 0 || serial == 0 {
+            return ManagedTerminalOrder::Replay;
+        }
+        let scope = (key.game, key.owner, launch);
+        if let Some((original, latest)) = self.managed_terminal
+            && original == scope
+        {
+            if serial < latest { return ManagedTerminalOrder::Superseded; }
+            if serial == latest { return ManagedTerminalOrder::Replay; }
+        }
+        self.managed_terminal = Some((scope, serial));
+        ManagedTerminalOrder::Fresh
+    }
+
     pub(super) fn record(&mut self, game: AppId, account: u32, launch: std::time::Instant) {
         if client::ingame::parent_screenshot_allowed() && game != 0 && account != 0 { self.saved = Some((game, account, launch)); }
     }
@@ -387,6 +417,38 @@ impl PostGameShots {
             open_gallery: std::mem::take(&mut ended.gallery_pending),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_managed_shot_feedback_orders_root_and_worker_terminals() {
+    use ManagedTerminalOrder::{Fresh, Replay, Superseded};
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let key = CaptureKey { game: 42, owner: 7, launch: Some(t) };
+    let mut shots = PostGameShots::default();
+
+    // ROOT failure B is current while A's already committed file is still
+    // queued. A must not replace B's feedback or replay a success sound.
+    assert_eq!(shots.managed_terminal(key, 2), Fresh);
+    assert_eq!(shots.managed_terminal(key, 1), Superseded);
+    assert_eq!(shots.managed_terminal(key, 2), Replay);
+    assert_eq!(shots.managed_terminal(key, 0), Replay);
+    assert_eq!(shots.managed_terminal(CaptureKey { launch: None, ..key }, 3), Replay);
+    // Stopping may separately retain the exact launch's gallery lease; it
+    // must not retire the terminal order or make A a new announcement.
+    shots.stopped(key.game, key.owner, key.launch, true, true, t);
+    if client::ingame::parent_screenshot_allowed() {
+        assert_eq!(shots.managed_terminal(key, 1), Superseded);
+        assert!(shots.late_saved_effects(key.game, key.owner, key.launch, key.owner, true, t).open_gallery);
+        assert!(!shots.late_saved_effects(key.game, key.owner, key.launch, key.owner, true, t).open_gallery);
+    }
+    assert_eq!(shots.managed_terminal(key, 3), Fresh);
+    assert_eq!(shots.managed_terminal(key, 4), Fresh);
+    assert_eq!(shots.managed_terminal(key, 3), Superseded);
+    let relaunch = CaptureKey { launch: Some(t + Duration::from_secs(1)), ..key };
+    assert_eq!(shots.managed_terminal(relaunch, 5), Fresh);
+    assert_eq!(shots.managed_terminal(relaunch, 5), Replay);
 }
 
 #[cfg(test)]

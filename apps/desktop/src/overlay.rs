@@ -4450,6 +4450,14 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
         let ended = app.overlay.post_game_shots.accepts_ended(origin_app, origin_account, launch,
             current_account, idle, receipt_now);
         if !(current || launcher_shot || ended) { continue; }
+        use screenshot_receipts::ManagedTerminalOrder;
+        let terminal = match source {
+            ShotOrigin::NativeGameFrame { ticket } | ShotOrigin::PublicPerformanceHud { ticket, .. } =>
+                app.overlay.post_game_shots.managed_terminal(key, ticket.request_id()),
+            _ => ManagedTerminalOrder::Fresh,
+        };
+        if terminal == ManagedTerminalOrder::Replay { continue; }
+        let superseded = terminal == ManagedTerminalOrder::Superseded;
         // Worker success is only a candidate. A current/ended route may
         // observe its own generated path, but a missing, empty or replaced
         // non-regular result must not consume late-success/gallery effects.
@@ -4475,19 +4483,23 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                 // Post-game management has its own opt-in lease; it must not
                 // repopulate the retired in-game receipt log. A known duplicate
                 // named success must not replay a toast or overwrite newer feedback.
-                let newly_saved=(current||launcher_shot)
+                let newly_saved=(current||launcher_shot) && !superseded
                     && app.overlay.screenshot_receipts.record_persisted(origin_app,origin_account,&saved);
                 if newly_saved {
                     app.overlay.last_shot_origin=Some((key,source));
-                    if current && let Some(start)=launch {
-                        app.overlay.post_game_shots.record(origin_app,origin_account,start);
-                    }
+                }
+                // A once-delivered, witnessed save still exists even if its
+                // feedback is superseded. Allow only the existing owned
+                // refresh/launch lease; do not replace latest status.
+                let current_save = current && (newly_saved || superseded);
+                if current_save && let Some(start)=launch {
+                    app.overlay.post_game_shots.record(origin_app,origin_account,start);
                 }
                 if late.open_gallery && app.prefs.bp_manage_screenshots_after_game && !app.demo
                     && app.state.phase == client::state::Phase::LoggedIn {
                     app.bigpicture.open_post_game_screenshots(origin_app, now);
                 }
-                app.overlay.screenshots_dirty |= current && newly_saved;
+                app.overlay.screenshots_dirty |= current_save;
                 let detail = if current {
                     String::new()
                 } else if origin_app == 0 {
@@ -4495,11 +4507,12 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                 } else {
                     app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
                 };
-                if newly_saved || late.open_gallery || native_late_saved {
-                    present_saved_screenshot(app, key, source, now, &detail, Some(path));
+                if newly_saved || late.open_gallery || native_late_saved || current_save {
+                    present_saved_screenshot(app, key, source, now, &detail, Some(path), !superseded);
                 }
             }
             Err(e) => {
+                if superseded { continue; }
                 tracing::warn!("streamed screenshot save failed");
                 let (record, notify) = failed_shot_disposition(current, ended, launcher_shot);
                 if record && !ended {
@@ -4907,10 +4920,10 @@ fn play_local_achievement_sound(app: &SteamApp) {
 
 // Only a completed, owner/launch-validated screenshot receipt reaches this function.
 fn present_saved_screenshot(app: &mut SteamApp, key: screenshot_receipts::CaptureKey,
-    origin: ShotOrigin, now: f64, detail: &str, _saved_path: Option<&std::path::Path>) {
+    origin: ShotOrigin, now: f64, detail: &str, _saved_path: Option<&std::path::Path>, announce: bool) {
     use crate::app::ScreenshotNoticeReceipt;
     if key.game == 0 {
-        app.toast_screenshot_result(now, true, detail);
+        if announce { app.toast_screenshot_result(now, true, detail); }
     } else if let Some(launch) = key.launch {
         let receipt = match origin {
             ShotOrigin::NativeGameFrame { ticket } | ShotOrigin::PublicPerformanceHud { ticket, .. } => {
@@ -4936,7 +4949,9 @@ fn present_saved_screenshot(app: &mut SteamApp, key: screenshot_receipts::Captur
             app.bigpicture.note_local_screenshot_saved(ticket.identity.owner, ticket.identity.login,
                 &app.local.steam_root, key.game, path);
         }
-        app.toast_verified_screenshot(now, key.game, launch, receipt, detail);
+        if announce {
+            app.toast_verified_screenshot(now, key.game, launch, receipt, detail);
+        }
     }
 }
 
@@ -5166,7 +5181,16 @@ fn shot_root_feedback(app: &mut SteamApp, ctx: &egui::Context, ticket: shot_rout
         && app.state.phase == client::state::Phase::LoggedIn
     {
         if let Some(proof) = shot_failure_scope(app, ticket) {
-            app.toast_root_shot_feedback(ctx.input(|i| i.time), proof, feedback);
+            let key = screenshot_receipts::CaptureKey {
+                game: ticket.identity.app,
+                owner: model::account_id(ticket.identity.owner),
+                launch: Some(ticket.launch),
+            };
+            if app.overlay.post_game_shots.managed_terminal(key, ticket.request_id())
+                == screenshot_receipts::ManagedTerminalOrder::Fresh
+            {
+                app.toast_root_shot_feedback(ctx.input(|i| i.time), proof, feedback);
+            }
         }
     }
 }
