@@ -1982,7 +1982,14 @@ pub(crate) struct Gap5Catalog {
     missing_runtime_entries: std::collections::HashSet<AppId>,
     // Only an exact completed runtime starts this sheet-local, read-only recheck.
     runtime_rechecks: std::collections::HashMap<AppId, f64>,
-    runtime_input_fence: Option<u64>,
+    runtime_input_fence: Option<(u64, bool)>, // last fenced paint, contact still held
+}
+
+#[cfg(test)]
+impl Gap5Catalog {
+    pub(crate) fn fixture_missing_runtime(id: AppId) -> Self {
+        Self { missing_runtime_entries: [id].into_iter().collect(), ..Self::default() }
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2142,11 +2149,20 @@ impl Gap5Tools {
 
     // Applies to both the adaptive Steam picker and its legacy overlay. A
     // release from before proof returned is never the new deliberate choice.
-    pub(crate) fn runtime_input_blocked(&mut self, restored: bool, frame: u64, contact: bool) -> bool {
-        if restored { self.catalog.runtime_input_fence = Some(frame); }
-        let blocked = self.catalog.runtime_input_fence.is_some_and(|seen| frame == seen || contact);
-        if !blocked { self.catalog.runtime_input_fence = None; }
-        blocked
+    pub(crate) fn runtime_input_blocked(&mut self, restored: bool, frame: u64, held: bool, contact: bool) -> bool {
+        if restored {
+            self.catalog.runtime_input_fence = Some((frame, held));
+        }
+        let Some((seen, inherited)) = self.catalog.runtime_input_fence else { return false };
+        if seen == frame { return true; }
+        if inherited && contact {
+            // Quarantine the old release (including another pass of this frame),
+            // but not a later independent press just because there's no idle frame.
+            self.catalog.runtime_input_fence = Some((frame, held));
+            return true;
+        }
+        self.catalog.runtime_input_fence = None;
+        false
     }
 
     pub(crate) fn show_all(&self) -> bool { self.catalog.show_all }

@@ -4613,6 +4613,15 @@ fn properties_dropdown_choice_deliberate(
     ready && !moved && (controller == Some(idx) || pointer == Some(idx))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn runtime_confirmation_contact(ui: &Ui) -> (bool, bool) {
+    ui.input(|i| {
+        let held = i.pointer.any_down() || i.any_touches() || i.key_down(egui::Key::Enter);
+        (held, held || i.pointer.any_released() || i.key_released(egui::Key::Enter)
+            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })))
+    })
+}
+
 fn properties_dropdown_pointer(ui: &Ui) -> (bool, bool, bool) {
     ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.primary_released()))
 }
@@ -13426,10 +13435,8 @@ fn draw_properties_inner(
                 |runtime| f.app.state.downloads.get(&runtime).map(|job| job.phase),
                 client::runtime_config::missing_properties_compat_runtime_entries);
             if pending { ui.ctx().request_repaint_after(std::time::Duration::from_secs(1)); }
-            let contact = ui.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.any_touches()
-                || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))
-                || i.key_down(egui::Key::Enter) || i.key_released(egui::Key::Enter));
-            let runtime_input_blocked = sheet.runtime_input_blocked(restored, frame, contact);
+            let (held, contact) = runtime_confirmation_contact(ui);
+            let runtime_input_blocked = sheet.runtime_input_blocked(restored, frame, held, contact);
             let work: Vec<_> = sheet.options.iter().map(|(key, _)|
                 sheet.work(key.as_deref(), &f.app.state)).collect();
             let row_labels: Vec<_> = sheet.options.iter().zip(&work).map(|((_, label), work)| {
@@ -25099,6 +25106,80 @@ mod tests {
         assert!(!pending.current(Some(scope), 3, 5, egui::ViewportId::from_hash_of("other"), 21));
         assert!(!pending.current(Some(scope), 3, 5, root, 19));
         assert!(!pending.current(Some(scope), 3, 5, root, 22));
+    }
+
+    #[test]
+    fn m45p_runtime_done_accepts_first_fresh_enter_but_not_an_inherited_touch() {
+        use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        use model::DownloadPhase::{Done, Downloading, Queued};
+        const RUNTIME: AppId = 1_628_350;
+        let id = Id::new("m45p-visible-properties-runtime");
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let key = |pressed| Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed,
+            repeat: false, modifiers: Modifiers::NONE };
+        for old_touch in [false, true] {
+            let ctx = w09_h6_picker_context();
+            let mut focus = Focus::default();
+            let mut input = PropertiesDropdownInput::default();
+            let mut sheet = manage::Gap5Tools {
+                owner: 7, id: 42, path: None, current: None, properties_generation: 3,
+                options: vec![(None, "Automatic".into()), (Some("fixture".into()), "Fixture".into())],
+                registrations: vec![], catalog: manage::Gap5Catalog::fixture_missing_runtime(RUNTIME),
+                armed: true, initial_index: 0,
+            };
+            let mut entry_seen = false;
+            let mut draw = |phase, id_done, entry: bool, dir, events: Vec<Event>| {
+                let mut selected = None;
+                let mut pos = None;
+                let raw = egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    let (restored, _) = sheet.refresh_completed_runtimes(frame as f64,
+                        |which| (which == id_done).then_some(phase),
+                        |ids| { assert_eq!(ids, [RUNTIME]); if entry { Default::default() }
+                                else { [RUNTIME].into_iter().collect() } });
+                    entry_seen |= restored;
+                    let (held, contact) = runtime_confirmation_contact(ui);
+                    let fenced = sheet.runtime_input_blocked(restored, frame, held, contact);
+                    let enter = crate::bigpicture::input::keyboard(ui.ctx(), false).into_iter()
+                        .any(|press| matches!(press, Press::A));
+                    focus.begin(ui, dir, enter);
+                    let labels = ["Automatic", if entry_seen { "Fixture" } else { "Fixture - waiting" }];
+                    let gesture = id.with(labels);
+                    // The named row can remain focused across the repaint; no write or launch
+                    // occurs here. The independent registration/authority check remains downstream.
+                    let outcome = show_properties_adaptive_picker_impl(ui, &mut focus, screen, id,
+                        super::super::gap5_geometry::Menu::Proton, &labels, Some(0), 1.0,
+                        "Compatibility tool", &mut input, Some((gesture, Some(1))));
+                    if entry_seen && !fenced && let SpDropdownOutcome::Selected(i) = outcome {
+                        selected = Some(i);
+                    }
+                    pos = ui.ctx().read_response(id.with(1_usize)).filter(|r| r.interact_rect.is_positive())
+                        .map(|r| r.interact_rect.center());
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                (selected, pos)
+            };
+            assert_eq!(draw(Queued, RUNTIME, false, None, vec![]).0, None);
+            let (_, pos) = draw(Downloading, RUNTIME, false, Some(Dir::Down), vec![]);
+            let at = pos.expect("visible named row");
+            let pointer = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE };
+            let touch = |phase| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(5), phase,
+                pos: at, force: None };
+            assert_eq!(draw(Done, RUNTIME + 1, true, None, vec![]).0, None);
+            let down = if old_touch { vec![Event::PointerMoved(at), pointer(true), touch(TouchPhase::Start)] }
+                else { vec![] };
+            assert_eq!(draw(Done, RUNTIME, false, None, down).0, None);
+            assert_eq!(draw(Done, RUNTIME, true, None, vec![]).0, None);
+            if old_touch {
+                assert_eq!(draw(Done, RUNTIME, true, None, vec![pointer(false), touch(TouchPhase::End)]).0, None);
+                // The adaptive sheet has its own pointer-up quarantine independent of the runtime guard.
+                assert_eq!(draw(Done, RUNTIME, true, None, vec![]).0, None);
+            }
+            assert_eq!(draw(Done, RUNTIME, true, None, vec![key(true)]).0, Some(1),
+                "new explicit Enter after the restored paint selects the original row");
+        }
     }
 
     #[test]
