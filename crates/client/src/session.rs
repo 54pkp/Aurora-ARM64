@@ -7776,6 +7776,67 @@ enum CloudWork {
     Upload,
 }
 
+impl CloudWork {
+    // Only the unattended exit path has no caller awaiting a failure. Never
+    // convert a manual Upload, conflict choice, deletion, or launch into this.
+    fn revoked_exit_receipt(&self, owner: SteamId, epoch: u64, app_id: AppId, read: u64) -> Option<Event> {
+        matches!(self, Self::Upload).then_some(Event::CloudExitUploadRetired { owner, epoch, app_id, read })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_revoked_exit_retires_only_its_open_read_without_a_result() {
+    use crate::cloud::{CloudRunResult, CloudRuntimeSummary, CloudRuntimeView, Mode};
+    let mut st = crate::State::default();
+    st.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    st.apply(&Event::Link(crate::Link::Online));
+    st.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+    st.cloud_pending.insert(42);
+    let cell = std::sync::Arc::new(std::sync::Mutex::new(CloudRuntimeSummary {
+        owner: 7, pending: Some([42].into_iter().collect()), ..Default::default()
+    }));
+    let view = CloudRuntimeView(std::sync::Arc::downgrade(&cell));
+    let emit = |st: &mut crate::State, event| {
+        view.observe(st, &event);
+        st.apply(&event);
+    };
+    let begin = |st: &mut crate::State, app_id, read| {
+        emit(st, Event::CloudSyncing { app_id });
+        emit(st, Event::CloudQuotaReadStarted { owner: 7, epoch: 9, app_id, read });
+    };
+    let retired = |owner, epoch, app, read| CloudWork::Upload.revoked_exit_receipt(owner, epoch, app, read).unwrap();
+    assert!(CloudWork::Sync(Mode::Upload, vec![], vec![], None).revoked_exit_receipt(7, 9, 42, 10).is_none());
+    assert!(CloudWork::Delete(vec![]).revoked_exit_receipt(7, 9, 42, 10).is_none());
+    begin(&mut st, 42, 10);
+    begin(&mut st, 8, 20);
+    begin(&mut st, 42, 11);
+    for ev in [retired(7, 9, 42, 10), retired(8, 9, 42, 11),
+        retired(7, 8, 42, 11), retired(7, 9, 8, 11), retired(7, 9, 42, 0)] {
+        emit(&mut st, ev);
+        assert!(st.pending_cloud_read_matches(7, 9, 42, 11) && st.pending_cloud_read_matches(7, 9, 8, 20));
+        assert_eq!(view.snapshot().unwrap().active.len(), 2);
+    }
+    emit(&mut st, retired(7, 9, 42, 11));
+    emit(&mut st, retired(7, 9, 42, 11));
+    assert!(st.cloud_pending_readout_stamp(42).is_none() && st.cloud_readout_stamp(42).is_none());
+    assert!(!st.cloud_syncing.contains(&42) && !st.cloud.contains_key(&42) && st.cloud_pending.contains(&42));
+    assert!(st.pending_cloud_read_matches(7, 9, 8, 20));
+    let summary = view.snapshot().unwrap();
+    assert_eq!(summary.active, [8].into_iter().collect());
+    assert_eq!(summary.pending, Some([42].into_iter().collect()));
+    assert!(summary.last.is_none() && summary.last_transfer.is_none());
+
+    begin(&mut st, 42, 12);
+    emit(&mut st, Event::CloudReport { report: model::CloudReport {
+        app_id: 42, finished: 31, uploaded: 1, ..Default::default()
+    }, held_launch: None });
+    emit(&mut st, retired(7, 9, 42, 12));
+    assert_eq!(st.cloud_readout_stamp(42).unwrap().quota_read, 12);
+    assert_eq!(st.cloud[&42].uploaded, 1);
+    assert_eq!(view.snapshot().unwrap().last, Some((42, 31, CloudRunResult::Transferred)));
+}
+
 struct FailedCloudLaunch {
     ticket: crate::CloudFailureTicket,
     source: crate::CloudReportSource,
@@ -22534,6 +22595,12 @@ impl Online {
         let accepted = self.cloud_choices.remove(&app_id);
         let (_, turn) = self.cloud_active.remove(&app_id)?;
         if !permit.valid() {
+            if let Some(retired) = work.revoked_exit_receipt(owner, login_epoch, app_id, read) {
+                // The old worker still holds its original lock. Retire its
+                // spinner, not the replacement's pending save or status.
+                sink(retired);
+                return None;
+            }
             let reason = permit.interruption_issue().interruption_reason();
             if let Some((ticket, _)) = accepted {
                 if !ticket.revoked() { sink(Event::CloudChoiceReceipt { ticket: ticket.clone(),

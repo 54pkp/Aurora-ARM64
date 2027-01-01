@@ -2115,6 +2115,13 @@ impl State {
                     self.cloud_remote_overlap_turns.insert(*app_id, self.cloud_readout_turn);
                 }
             }
+            Event::CloudExitUploadRetired { owner, epoch, app_id, read } => {
+                if self.pending_cloud_read_matches(*owner, *epoch, *app_id, *read) {
+                    self.cloud_syncing.remove(app_id);
+                    self.cloud_readouts.remove(app_id);
+                    self.cloud_remote_overlap_turns.remove(app_id);
+                }
+            }
             Event::CloudQuotaReadStarted { owner, epoch, app_id, read } => {
                 if *owner != 0 && self.online() && self.phase == Phase::LoggedIn && self.steam_id == *owner
                     && *epoch == self.launch_epoch && *read != 0
@@ -3513,6 +3520,12 @@ impl State {
     pub fn cloud_pending_readout_stamp(&self, app: AppId) -> Option<CloudReadoutStamp> {
         self.cloud_readouts.get(&app)
             .filter(|s| self.cloud_stamp_current(s) && !s.finished && self.cloud_syncing.contains(&app)).copied()
+    }
+
+    pub(crate) fn pending_cloud_read_matches(&self, owner: SteamId, epoch: u64, app: AppId, read: u64) -> bool {
+        owner != 0 && epoch != 0 && app != 0 && read != 0
+            && self.cloud_pending_readout_stamp(app).is_some_and(|s|
+                s.owner == owner && s.epoch == epoch && s.app_id == app && s.quota_read == read)
     }
 
     /// Exact current display readout. No cache or a disconnected generation is not zero.
