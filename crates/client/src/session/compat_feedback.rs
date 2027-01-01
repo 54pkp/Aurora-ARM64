@@ -563,7 +563,52 @@ pub struct View {
     observed: Option<Visit>,
     bound: Option<std::sync::Arc<Request>>,
 }
+/// Opaque, non-owning test witness for the exact still-live View that
+/// minted an Open. Available only to native unit/desktop test fixtures.
+/// No command contents, ownership, action constructor or claim escapes.
+#[cfg(any(test, feature = "desktop-chat-roster-test"))]
+#[doc(hidden)]
+pub struct TestOpenProof {
+    scope: Scope,
+    life: Weak<()>,
+    deadline: std::time::Instant,
+}
+
+#[cfg(any(test, feature = "desktop-chat-roster-test"))]
+impl TestOpenProof {
+    pub fn matches(&self, command: &crate::Command) -> bool {
+        self.matches_at(command, std::time::Instant::now)
+    }
+
+    fn matches_at(&self, command: &crate::Command, now: impl FnOnce() -> std::time::Instant) -> bool {
+        let crate::Command::CompatibilityFeedback(dispatch) = command else { return false; };
+        // The same mutex used by the actor's sole claim. Observe only a
+        // currently present, unclaimed Open, and drop the guard on return.
+        dispatch.0.lock().ok().is_some_and(|slot| slot.as_ref().is_some_and(|work|
+            matches!(&work.action, Action::Open)
+                && (work.scope.owner, work.scope.epoch, work.scope.app)
+                    == (self.scope.owner, self.scope.epoch, self.scope.app)
+                && Weak::ptr_eq(&self.life, &work.life)
+                && work.life.strong_count() != 0
+                && work.deadline == self.deadline && now() < work.deadline
+                && !work.outbox.is_closed()))
+    }
+}
+
 impl View {
+    #[cfg(any(test, feature = "desktop-chat-roster-test"))]
+    #[doc(hidden)]
+    pub fn test_open_proof(&self, owner: SteamId, epoch: u64, app: AppId) -> Option<TestOpenProof> {
+        if (owner, epoch, app) != (self.scope.owner, self.scope.epoch, self.scope.app) || !matches!(self.event, Event::Loading) || std::time::Instant::now() >= self.deadline {
+            return None;
+        }
+        Some(TestOpenProof {
+            scope: self.scope,
+            life: std::sync::Arc::downgrade(self.life.as_ref()?),
+            deadline: self.deadline,
+        })
+    }
+
     pub(crate) fn open(state: &crate::State, app: AppId) -> Option<(Self, crate::Command)> {
         let scope = Scope {
             owner: state.steam_id,
@@ -1076,6 +1121,68 @@ mod tests {
             }))
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn w53_open_proof_rejects_same_slot_confirm_claimed_expired_and_other_view() {
+        let s = page_state(OWNER, 11);
+        let (mut view, opening) = s.open_compatibility_feedback(APP).unwrap();
+        let (mut other, foreign) = s.open_compatibility_feedback(APP).unwrap();
+        let proof = view.test_open_proof(OWNER, 11, APP).unwrap();
+        assert!(view.test_open_proof(OWNER + 1, 11, APP).is_none());
+        assert!(view.test_open_proof(OWNER, 12, APP).is_none());
+        assert!(view.test_open_proof(OWNER, 11, APP + 1).is_none());
+
+        // Same original synthetic slot/outer enum/length, no second command
+        // appended. Inspect its sealed payload through the very same helper
+        // used by the desktop actor queue. Neither proof nor queue inspection
+        // claims the command, even after repeated positive checks.
+        let at_slot = |cmd: &crate::Command, now| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            tx.send(cmd.clone()).unwrap();
+            assert_eq!(rx.len(), 1);
+            let cmd = rx.try_recv().unwrap();
+            let matches = proof.matches_at(&cmd, || now);
+            assert!(rx.is_empty());
+            matches
+        };
+        let now = std::time::Instant::now();
+        assert!(at_slot(&opening, now));
+        assert!(at_slot(&opening, now));
+        assert!(proof.matches(&opening));
+        assert!(other.test_open_proof(OWNER, 11, APP).unwrap().matches(&foreign));
+        assert!(!at_slot(&foreign, now)); // still live, same app/login, different View
+        let deadline = view.deadline;
+        assert!(!at_slot(&opening, deadline)); // exact payload, deterministic expiry boundary
+        assert!(proof.matches(&opening)); // time-bound observation has not spent it
+        let (_unrelated_view, unrelated) = s.open_compatibility_feedback(APP + 1).unwrap();
+        assert!(!at_slot(&unrelated, now));
+        assert_eq!(other.withdraw(), Event::Cancelled);
+        assert!(!at_slot(&foreign, now));
+
+        // Claim through the genuine actor-side fake transport and keep
+        // the old clone in that same input slot: the outer enum is intact,
+        // but the single-claim cell is empty. Produce a legitimate Confirm
+        // from this exact View only after a real read and explicit review.
+        let tape = Arc::new(Tape::new(&[FRESH]));
+        drive(opening.clone(), OWNER, 11, true, &tape).await;
+        assert!(matches!(view.poll(&s, APP), Event::Ready(_)));
+        assert!(!at_slot(&opening, now));
+        let review = view.review(&s, APP, Choice::Agree).unwrap();
+        let confirmed = view.confirm(&s, APP, review).unwrap();
+        assert!(matches!(&confirmed, crate::Command::CompatibilityFeedback(_)));
+        assert!(!at_slot(&confirmed, std::time::Instant::now()));
+        assert!(view.test_open_proof(OWNER, 11, APP).is_none());
+        // Reject a legitimate queued Confirm without dispatching it, no SET.
+        assert_eq!(view.poll(&s, APP), Event::Submitting);
+        tape.check(&[Call::Read]);
+
+        let (mut withdrawn, stale) = s.open_compatibility_feedback(APP).unwrap();
+        let stale_proof = withdrawn.test_open_proof(OWNER, 11, APP).unwrap();
+        assert!(stale_proof.matches(&stale));
+        withdrawn.withdraw();
+        assert!(!stale_proof.matches(&stale));
+        assert!(withdrawn.test_open_proof(OWNER, 11, APP).is_none());
     }
 
     #[tokio::test]
