@@ -2233,7 +2233,9 @@ impl Drawer {
         self.keys.retain(|p| *p != Press::A);
     }
     fn revoke_input(&mut self) {
+        self.sheet.pointer_hint = None;
         if let Some(rt)=&self.runtime {
+            super::steam_ui::chrome::retire_native_guide_footer(&rt.ctx);
             clear_qam_configure_generation(&rt.ctx);
             nav_sound::clear_input_policy(&rt.ctx);
         }
@@ -3158,6 +3160,7 @@ impl Drawer {
                 if let Some(qa) = bp.quick_access.as_mut() { qa.retire_group_visit(); }
             }
             if let Some(editor) = &mut self.editor {
+                super::steam_ui::chrome::retire_native_guide_footer(ui.ctx());
                 let editor_owned = sound_front && self.keyboard_owner == Some(owner)
                     && editor.qa_public_keys();
                 let policy = nav_sound::set_input_policy(ui.ctx(),
@@ -3219,6 +3222,7 @@ impl Drawer {
                 return;
             }
             if bp.surface == PictureSurface::Pages {
+                super::steam_ui::chrome::retire_native_guide_footer(ui.ctx());
                 if let Some(view) = replay_view.filter(|_| native_replay_uncovered(bp)) {
                     publish_native_replay_gate(ui.ctx(), view, None, notice_now, true);
                 }
@@ -3315,6 +3319,19 @@ impl Drawer {
             if !report_input_owned && let Some((_, from_keyboard)) = presses.last() {
                 bp.device = if *from_keyboard { Device::Keyboard } else { Device::Pad };
             }
+            // Snapshot presentation once for both delivery and ink. Real keyboard /
+            // bridge input retains priority and is never synthesized from a touch.
+            let guide_presentation = super::steam_ui::glyphs::PromptPresentation::capture(
+                bp.device != Device::Keyboard, true, || (input::active_pad_glyph_family(), input::swapped_ab()));
+            let guide_host = (ordinary_back_scope && sound_front && !self.closing && !saw_input
+                && presses.is_empty() && critical.is_none() && app.overlay.ingame.is_none()
+                && !root.recording_drawer_blocked() && !root.launch_modal_owns_input()
+                && root.game_gear_menu.is_none() && root.library_filter_drawer.is_none()
+                && !root.chat_emoticon_picker && super::handoff::focused(ui.ctx()))
+                .then(|| egui::Id::new(((self.native_instance, self.input_epoch, app.state.steam_id,
+                    app.qam_identity_epochs(), app.state.launch_epoch, app.state.playing, app.state.playing_revision),
+                    (w, h, target_ppp.to_bits(), view_multiplier.to_bits(), merged_scale_pct, merged_hc))));
+            super::steam_ui::chrome::drain_native_guide_footer(bp, ui, guide_host, guide_presentation, now, policy);
             // Capture the whole post-shield producer batch before consuming
             // any Guide; a same-batch ToggleOsk cannot become a reopen.
             let mut guide_batch = NativeGuideBatch::new(bp, &presses);
@@ -3554,21 +3571,9 @@ impl Drawer {
                         None=>voice,
                     });
                 }
-                let footer = if menu::is_steam_skin(ui.ctx())
-                    && let Some(menu) = bp.menu.as_ref().filter(|menu| menu.on_running_game_stack())
-                {
-                    let hints = menu.running_game_footer_hints();
-                    let pad = bp.device != Device::Keyboard;
-                    super::steam_ui::chrome::draw_footer_items(bp, ui, s, screen, pad, now, &hints);
-                    let h = super::steam_ui::chrome::footer_height(screen, s);
-                    if let Some(status) = &overlay_status {
-                        super::paint::line(
-                            ui.painter(), egui::pos2(screen.left() + 18.0 * s, screen.bottom() - h * 0.5),
-                            egui::Align2::LEFT_CENTER, status, ui::widgets::font_medium(12.0 * s),
-                            super::steam_skin::SpPalette::BLUE_8, (screen.width() * 0.45 - 18.0 * s).max(1.0),
-                        );
-                    }
-                    h
+                let footer = if menu::is_steam_skin(ui.ctx()) && bp.menu.is_some() && bp.quick_access.is_none() {
+                    super::steam_ui::chrome::draw_native_guide_footer(bp, ui, s, screen,
+                        f32::from(merged_scale_pct)/100.0, guide_host, guide_presentation, overlay_status.as_deref())
                 } else {
                     let qam_select = bp.quick_access.as_ref().filter(|_| bp.menu.is_none())
                         .map(|qam| qam.help_guide_allows_select_hint(ui.ctx()));
@@ -3591,7 +3596,9 @@ impl Drawer {
                 {
                     // The current QAM paint witness reserves exactly its own
                     // footer strip; no legacy 56px minimum on this path.
-                    let footer = if bp.menu.is_none() && qam_footer.is_some() { footer } else { footer.max(56.0) };
+                    let calibrated = bp.menu.is_none() && qam_footer.is_some()
+                        || menu::is_steam_skin(ui.ctx()) && bp.menu.is_some() && bp.quick_access.is_none();
+                    let footer = if calibrated { footer } else { footer.max(56.0) };
                     let notices = select_native_notices_for_height(
                         ui, notice_screen, &app.toasts, notice_now, direct_scanout_toast_suppressed(),
                         &app.prefs.theme, app.prefs.hide_chat_previews, footer, corner, occupied,
@@ -3906,6 +3913,7 @@ fn drawer_should_close(
 }
 
 fn reset_drawer_sheet_on_close(sheet: &mut BigPicture) {
+    sheet.pointer_hint = None;
     sheet.menu = None;
     sheet.quick_access = None;
     sheet.stack.clear();
