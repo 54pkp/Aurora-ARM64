@@ -397,7 +397,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     fn route(id: &str) -> DeviceRoute {
-        DeviceRoute { id: id.to_owned(), serial: if id == "fixture-mic" { 1 } else { 2 }, instance: 3 }
+        DeviceRoute { id: id.to_owned(), serial: match id { "fixture-mic" => 1, "fixture-mic-next" => 3, _ => 2 }, instance: 3 }
     }
 
     struct FakeStream {
@@ -446,6 +446,7 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
+        input_device: Option<&'static str>,
         capture: Mutex<Option<OnFrame>>,
         pull: Mutex<Option<Pull>>,
         input_retired: Arc<AtomicBool>,
@@ -456,6 +457,7 @@ mod tests {
         fail_input_on_confirm: bool,
     }
     impl Fake {
+        fn input_device(&self) -> &str { self.input_device.unwrap_or("fixture-mic") }
         fn emit(&self, data: &[f32]) { (self.capture.lock().unwrap().as_mut().unwrap())(data); }
         fn play(&self) -> [f32; SAMPLES] {
             let mut out = [0.9; SAMPLES];
@@ -465,17 +467,17 @@ mod tests {
     }
     impl Backend for Fake {
         fn resolve_input(&self, device: Option<&str>) -> Result<Option<DeviceRoute>, String> {
-            assert_eq!(device, Some("fixture-mic"));
-            Ok(Some(route("fixture-mic")))
+            assert_eq!(device, Some(self.input_device()));
+            Ok(Some(route(self.input_device())))
         }
         fn open_input_pinned(&self, device: Option<&str>, expected: Option<&DeviceRoute>, mut on: OnFrame)
             -> Result<Box<dyn Stream>, String> {
-            assert_eq!(device, Some("fixture-mic"));
-            assert_eq!(expected, Some(&route("fixture-mic")));
+            assert_eq!(device, Some(self.input_device()));
+            assert_eq!(expected, Some(&route(self.input_device())));
             on(&[0.9; SAMPLES]); // pre-ready PCM must never be metered or queued
             *self.capture.lock().unwrap() = Some(on);
             Ok(Box::new(FakeStream {
-                route: route("fixture-mic"),
+                route: route(self.input_device()),
                 input: true,
                 retired: self.input_retired.clone(),
                 input_failure: self.input_failure.clone(),
@@ -632,6 +634,73 @@ mod tests {
         raced.stop_complete.store(true, Ordering::Release);
         assert!(raced.released());
     }
+
+    #[test]
+    fn w53_m43t_local_mic_input_switch_starts_with_independent_readback() {
+        let old_start = PcmTime::now();
+        for playback in [false, true] {
+            let old = Fake::default();
+            let old_gate = Arc::new(Gate::fixture(true, old_start));
+            let old_worker = WorkerDone(old_gate.clone());
+            let old_pair = open_pair(&old, old_gate.clone(), "fixture-mic", Some("fixture-out")).unwrap();
+            old.emit(&[0.92; SAMPLES]);
+            assert_eq!(old_gate.readback(old_start), Readback {
+                phase: Phase::Running, level: Some(92), monitoring: true, released: false,
+            });
+
+            let new_start = after(old_start, TICK);
+            old_gate.stop(Phase::Stopped);
+            assert_eq!(old_gate.readback(new_start), Readback {
+                phase: Phase::Stopped, level: None, monitoring: false, released: false,
+            });
+            drop(old_pair);
+            assert!(!old_gate.released());
+            drop(old_worker);
+            assert!(old_gate.released());
+
+            let fresh = Fake { input_device: Some("fixture-mic-next"), ..Fake::default() };
+            let fresh_gate = Arc::new(Gate::fixture(playback, new_start));
+            let fresh_worker = WorkerDone(fresh_gate.clone());
+            assert_eq!(fresh_gate.readback(new_start), Readback {
+                phase: Phase::Starting, level: None, monitoring: false, released: false,
+            });
+            let fresh_pair = open_pair(&fresh, fresh_gate.clone(), "fixture-mic-next",
+                playback.then_some("fixture-out")).unwrap();
+            assert_eq!(fresh_pair.input.as_ref().map(|(_, route)| route), Some(&route("fixture-mic-next")));
+
+            // The previous route can deliver a final callback after the replacement
+            // is ready. Neither its loud peak nor its prior playback mode transfers.
+            old.emit(&[1.0; SAMPLES]);
+            assert_eq!(old.play(), [0.0; SAMPLES]);
+            assert_eq!(fresh_gate.readback(new_start), Readback {
+                phase: Phase::Running, level: None, monitoring: playback, released: false,
+            });
+            assert_eq!(fresh.output_opens.load(Ordering::Relaxed), usize::from(playback));
+
+            let measured = after(new_start, TICK);
+            fresh_gate.capture_at(&[0.27; SAMPLES], measured);
+            old.emit(&[0.99; SAMPLES]);
+            if playback {
+                let mut pcm = [1.0; SAMPLES];
+                fresh_gate.pull_at(&mut pcm, measured);
+                assert!(pcm.iter().all(|&sample| (sample - 0.27 * MONITOR_GAIN).abs() < 0.0001));
+            }
+            let valid = after(measured, SAMPLE_AGE - Duration::from_millis(1));
+            assert_eq!(fresh_gate.readback(valid), Readback {
+                phase: Phase::Running, level: Some(27), monitoring: playback, released: false,
+            });
+            let expires = after(measured, SAMPLE_AGE);
+            assert_eq!(fresh_gate.readback(expires), Readback {
+                phase: Phase::Stopped, level: None, monitoring: false, released: false,
+            });
+            assert!(fresh.input_retired.load(Ordering::Acquire));
+            assert_eq!(fresh.output_retired.load(Ordering::Acquire), playback);
+            drop(fresh_pair);
+            drop(fresh_worker);
+            assert!(fresh_gate.released());
+        }
+    }
+
 
     fn after(at: PcmTime, delta: Duration) -> PcmTime {
         PcmTime { monotonic: at.monotonic + delta, wall: at.wall + delta }
