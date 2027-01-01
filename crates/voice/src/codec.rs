@@ -359,4 +359,91 @@ mod tests {
         assert!(d.decode(&vec![0; MAX_PACKET_BYTES + 1], &mut good).is_err());
         assert_eq!(d.decode(&p[..n], &mut good).unwrap(), FRAME);
     }
+
+    // Exercise the actual decoder with ordinary legal packets of differing
+    // durations. The local microphone contract remains exactly 20ms.
+    #[test]
+    fn m43t_codec_duration_switch_and_loss_recovery_survive_short_output() {
+        const SENTINEL: f32 = 9.0;
+        let encoder = Encoder::new().unwrap();
+        let (mut decoder, mut reference) = (Decoder::new().unwrap(), Decoder::new().unwrap());
+        let identity = decoder.allocation_identity();
+        let mut packet = [0u8; MAX_PACKET_BYTES];
+        let mut actual = [SENTINEL; MAX_DECODED + FRAME];
+        let mut expected = [SENTINEL; MAX_DECODED + FRAME];
+        let lengths = [
+            FRAME, FRAME / 8, FRAME / 4, FRAME / 2, FRAME * 2, FRAME * 3,
+            MAX_DECODED, FRAME, FRAME, FRAME, FRAME / 2, FRAME, FRAME * 2, FRAME,
+        ];
+        let mut lost = false;
+        for (tick, len) in lengths.into_iter().enumerate() {
+            let mut input = [0.0; MAX_DECODED];
+            for (idx, chunk) in input.chunks_mut(FRAME).enumerate() {
+                chunk.copy_from_slice(&synthetic_speech(tick * 6 + idx));
+            }
+            // SAFETY: valid mono Opus duration, sufficient finite PCM and
+            // writable bounded payload; uniquely owned test encoder.
+            let count = unsafe {
+                sys::opus_encode_float(
+                    encoder.0,
+                    input.as_ptr(),
+                    len as c_int,
+                    packet.as_mut_ptr(),
+                    packet.len() as c_int,
+                )
+            };
+            assert!(count > 0 && count as usize <= packet.len());
+            let p = &packet[..count as usize];
+            assert_eq!(packet_sample_count(p), Some(len), "packet {tick}");
+
+            if tick == 7 {
+                // Ordinary missing 20ms packet; only the encoder sees it.
+                lost = true;
+                continue;
+            }
+            if lost {
+                actual.fill(SENTINEL);
+                expected.fill(SENTINEL);
+                // Reject a short output without consuming the FEC/PLC state.
+                assert!(decoder.recover(p, &mut actual[..FRAME - 1]).is_err());
+                assert!(actual.iter().all(|&s| s == SENTINEL));
+                assert_eq!(decoder.recover(p, &mut actual).unwrap(), FRAME);
+                assert_eq!(reference.recover(p, &mut expected).unwrap(), FRAME);
+                assert_eq!(actual, expected);
+                assert!(actual[..FRAME].iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+                assert!(actual[FRAME..].iter().all(|&s| s == SENTINEL));
+                lost = false;
+            }
+            if tick == 11 {
+                // A short packet preceded this ordinary 20ms loss interval.
+                // The encoder advanced, but only PLC advances the decoder.
+                actual.fill(SENTINEL);
+                expected.fill(SENTINEL);
+                assert!(decoder.conceal(&mut actual[..FRAME - 1]).is_err());
+                assert!(actual.iter().all(|&s| s == SENTINEL));
+                assert_eq!(decoder.conceal(&mut actual).unwrap(), FRAME);
+                assert_eq!(reference.conceal(&mut expected).unwrap(), FRAME);
+                assert_eq!(actual, expected);
+                assert!(actual[..FRAME].iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+                assert!(actual[FRAME..].iter().all(|&s| s == SENTINEL));
+                continue;
+            }
+            actual.fill(SENTINEL);
+            expected.fill(SENTINEL);
+            // For a valid long packet, a 20ms output passes the wrapper's
+            // minimum check but cannot fit the actual decoded duration.
+            // Retrying on the same decoder must not skip or alter the frame.
+            let short_cap = if len > FRAME { FRAME } else { FRAME - 1 };
+            assert!(decoder.decode(p, &mut actual[..short_cap]).is_err(), "packet {tick}");
+            assert!(actual.iter().all(|&s| s == SENTINEL), "packet {tick}: short output");
+            assert_eq!(decoder.decode(p, &mut actual).unwrap(), len, "packet {tick}");
+            assert_eq!(reference.decode(p, &mut expected).unwrap(), len);
+            assert_eq!(actual, expected, "packet {tick}: decode state after rejected output");
+            assert!(actual[..len].iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            assert!(actual[len..].iter().all(|&s| s == SENTINEL), "packet {tick}: exact output boundary");
+
+            assert_eq!(decoder.allocation_identity(), identity);
+        }
+        assert!(!lost);
+    }
 }
