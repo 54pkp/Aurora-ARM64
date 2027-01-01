@@ -55,9 +55,30 @@ struct WireToken {
 
 fn canonical_language(language: &str) -> Option<String> {
     let language = language.trim();
-    (!language.is_empty() && language.len() <= 32 && language.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
-        .then(|| language.to_ascii_lowercase())
+    if language.is_empty() || language.len() > 32 || !language.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    let language = language.to_ascii_lowercase();
+    // Treat only recognized locale spellings as the same Steam language.
+    // In particular, do not substitute Simplified for Traditional Chinese,
+    // Portuguese for Brazilian Portuguese or Spanish for Latin American Spanish.
+    // Keep unrecognized game-owned language keys exact rather than guessing.
+    let locale = language.replace('_', "-");
+    let alias = match locale.as_str() {
+        "en" | "en-us" | "en-gb" | "en-ca" | "en-au" | "en-nz" => "english",
+        "fr" | "fr-fr" | "fr-ca" | "fr-be" | "fr-ch" => "french",
+        "zh-cn" | "zh-sg" | "zh-hans" | "zh-hans-cn" | "zh-hans-sg" | "sc-schinese" => "schinese",
+        "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" | "zh-hant-tw" | "zh-hant-hk" | "zh-hant-mo" => "tchinese",
+        "pt" | "pt-pt" => "portuguese",
+        "pt-br" => "brazilian",
+        "es" | "es-es" => "spanish",
+        "es-419" | "es-mx" | "es-ar" | "es-cl" | "es-co" | "es-pe" | "es-latam" => "latam",
+        "ko" | "ko-kr" | "korean" => "koreana",
+        _ => return Some(language),
+    };
+    Some(alias.to_owned())
 }
 
 fn canonical_token(token: &str) -> Option<String> {
@@ -74,8 +95,9 @@ fn select_dictionary(response: LocalizationResponse, appid: i32, language: &str)
     if response.appid != appid {
         return None;
     }
+    let language = canonical_language(language)?;
     let mut matching = response.token_lists.into_iter()
-        .filter(|list| list.language.eq_ignore_ascii_case(language));
+        .filter(|list| canonical_language(&list.language).as_deref() == Some(language.as_str()));
     let list = matching.next()?;
     if matching.next().is_some() || list.tokens.len() > MAX_TOKENS {
         return None;
@@ -316,6 +338,10 @@ impl Resolver<'_> {
         result
     }
 
+    fn parameter(&self, name: &str) -> Option<&String> {
+        self.params.get(name).or_else(|| self.params.get(&name.to_ascii_lowercase()))
+    }
+
     fn expand_template(&mut self, mut input: &str, output: &mut String, allow_tokens: bool) -> Option<()> {
         while let Some(index) = input.find(['{', '%']) {
             Self::push(output, &input[..index])?;
@@ -333,11 +359,24 @@ impl Resolver<'_> {
                 && valid_name(&tail[..end])
             {
                 let name = &tail[..end];
-                let value = self.params.get(name)
-                    .or_else(|| self.params.get(&name.to_ascii_lowercase()))?;
-                // A remote player-supplied parameter is literal display data.
-                Self::push(output, value)?;
-                input = &tail[end + 1..];
+                if let Some(value) = self.parameter(name) {
+                    // A remote player-supplied parameter is literal display data.
+                    Self::push(output, value)?;
+                    input = &tail[end + 1..];
+                } else if allow_tokens && name.bytes().all(|b| !b.is_ascii_alphanumeric())
+                    && let Some((next_name, _)) = tail[end + 1..].split_once('%')
+                    && valid_name(next_name) && self.parameter(next_name).is_some()
+                {
+                    // A literal percent plus punctuation may abut a real
+                    // parameter: 100%-%map%. Do not consume its opening '%'
+                    // as the closing delimiter of an undeclared punctuation
+                    // name. Real missing names (including lone punctuation
+                    // names) still fail closed.
+                    Self::push(output, "%")?;
+                    input = tail;
+                } else {
+                    return None;
+                }
             } else {
                 Self::push(output, &input[..1])?;
                 input = &input[1..];
@@ -396,6 +435,63 @@ mod tests {
             ("#b".into(), "x".into()),
         ]);
         assert_eq!(resolve_rich_presence("#a", &args, &repetitive), None);
+    }
+
+    #[test]
+    fn m44d_literal_percent_no_placeholder_overlap() {
+        let tokens = Tokens::from([
+            ("#status".into(), "{#mode} 100%-%map% / {#mode} 99%.%map%".into()),
+            ("#mode".into(), "Ready 就绪".into()),
+        ]);
+        let args = HashMap::from([("map".into(), "地图{#literal}%raw%".into())]);
+        assert_eq!(
+            resolve_rich_presence("#status", &args, &tokens).as_deref(),
+            Some("Ready 就绪 100%-地图{#literal}%raw% / Ready 就绪 99%.地图{#literal}%raw%")
+        );
+        // A real declared punctuation parameter retains its existing meaning.
+        let declared = Tokens::from([("#status".into(), "%-%".into())]);
+        let punctuation = HashMap::from([("-".into(), "declared".into())]);
+        assert_eq!(resolve_rich_presence("#status", &punctuation, &declared).as_deref(), Some("declared"));
+        assert_eq!(resolve_rich_presence("#status", &args, &declared), None);
+        // Genuine missing parameters still fail closed, even before a
+        // valid parameter. Untrusted parameter content is never reparsed.
+        let missing = Tokens::from([("#status".into(), "%unknown%map%".into())]);
+        assert_eq!(resolve_rich_presence("#status", &args, &missing), None);
+        assert_eq!(resolve_rich_presence("#status", &HashMap::new(), &tokens), None);
+        let repeated = Tokens::from([
+            ("#status".into(), "{#mode}".repeat(MAX_EXPANSIONS - 1)),
+            ("#mode".into(), "X".into()),
+        ]);
+        assert_eq!(resolve_rich_presence("#status", &args, &repeated), Some("X".repeat(MAX_EXPANSIONS - 1)));
+    }
+
+    #[test]
+    fn m44d_same_steam_language_aliases_keep_dictionary_identity() {
+        let list = |language: &str, value: &str| LanguageTokens {
+            language: language.into(),
+            tokens: vec![WireToken { name: "#status".into(), value: value.into() }],
+        };
+        for (requested, wire, wrong) in [
+            ("schinese", "ZH_hans_CN", "zh-Hant-TW"),
+            ("tchinese", "zh-HK", "zh-CN"),
+            ("fr-CA", "french", "english"),
+            ("english", "en-GB", "fr-FR"),
+            ("brazilian", "pt-BR", "pt-PT"),
+            ("latam", "es-419", "es-ES"),
+        ] {
+            let response = LocalizationResponse {
+                appid: 42, token_lists: vec![list(wrong, "wrong"), list(wire, "right")],
+            };
+            assert_eq!(select_dictionary(response.clone(), 42, requested).unwrap()["#status"], "right");
+            assert!(select_dictionary(response.clone(), 43, requested).is_none());
+            let only_wrong = LocalizationResponse { appid: 42, token_lists: vec![list(wrong, "wrong")] };
+            assert!(select_dictionary(only_wrong, 42, requested).is_none());
+            let ambiguous = LocalizationResponse {
+                appid: 42, token_lists: vec![list(wire, "one"), list(requested, "two")],
+            };
+            assert!(select_dictionary(ambiguous, 42, requested).is_none());
+        }
+        assert_eq!(canonical_language("fr-custom"), Some("fr-custom".into()));
     }
 
     fn dictionary() -> Tokens {
