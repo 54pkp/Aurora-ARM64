@@ -414,6 +414,7 @@ fn account_event(event: &Event) -> bool {
             | CloudPendingOwned { .. }
             | CloudSkipped { .. }
             | CloudSyncing { .. }
+            | CloudExitUploadRetired { .. }
             | CloudReport { .. }
             | HeldCloudCheckReceipt { .. }
             | CloudQuotaReadStarted { .. }

@@ -3556,6 +3556,9 @@ pub enum Event {
     InstallScript { app_id: AppId, step: Option<String> },
     /// Steam Cloud is syncing a game's saves (before launch or after exit).
     CloudSyncing { app_id: AppId },
+    /// A revoked automatic exit upload released this read. No sync outcome,
+    /// retry, pending-queue change, or user-visible error is implied.
+    CloudExitUploadRetired { owner: SteamId, epoch: u64, app_id: AppId, read: u64 },
     /// Result of a Steam Cloud sync. `held_launch` is set when the game
     /// wasn't started because of conflicts (its launch arguments).
     CloudReport { report: model::CloudReport, held_launch: Option<LaunchArgs> },

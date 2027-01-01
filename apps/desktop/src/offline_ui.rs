@@ -737,7 +737,7 @@ fn bind_cloud_event(app: &SteamApp, event: &Event) {
         Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginFailed(_) |
         Event::LoginCancelled | Event::Connecting | Event::ConnectionError { .. } => None,
         Event::CloudPendingPaired(_) | Event::Link(_) |
-        Event::CloudSyncing { .. } | Event::CloudReport { .. }
+        Event::CloudSyncing { .. } | Event::CloudReport { .. } | Event::CloudExitUploadRetired { .. }
             if !app.demo => session_owner(&app.state),
         _ => return,
     };

@@ -722,6 +722,10 @@ impl CloudRuntimeView {
                 s.conflicts.remove(app_id);
                 s.active.insert(*app_id);
             }
+            Event::CloudExitUploadRetired { owner, epoch, app_id, read }
+                if before.pending_cloud_read_matches(*owner, *epoch, *app_id, *read) => {
+                s.active.remove(app_id);
+            }
             Event::CloudReport { report, .. } if before.online() && report.app_id != 0 => {
                 s.online = true;
                 s.active.remove(&report.app_id);
