@@ -497,6 +497,18 @@ pub(crate) struct RootReturnWake {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl RootReturnWake {
+    pub(crate) fn publish(&mut self, ctx: &egui::Context, quiet: bool, game_running: bool) {
+        let is_root = ctx.viewport_id() == egui::ViewportId::ROOT;
+        let restore = ctx.input(|i| self.observe(
+            is_root, quiet, game_running, i.raw.focused, i.viewport().focused, i.viewport().occluded,
+        ));
+        if restore {
+            // This is a one-shot logic-to-UI wake, not an animation. A
+            // zero-delay request would arm egui's additional empty pass.
+            ctx.request_repaint_after_for(Duration::from_nanos(1), egui::ViewportId::ROOT);
+        }
+    }
+
     pub(crate) fn observe(
         &mut self, is_root: bool, quiet: bool, game_running: bool,
         raw_focused: bool, viewport_focused: Option<bool>, occluded: Option<bool>,
@@ -748,6 +760,108 @@ fn min_opt(current: Option<u64>, candidate: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_m43v_private_surfaces_then_root_restore_repaint_only_once() {
+        use std::sync::{Arc, Mutex};
+
+        let surfaces = std::array::from_fn::<_, 4, _>(|_| egui::Context::default());
+        let root = egui::ViewportId::ROOT;
+        let callbacks = Arc::new(Mutex::new(Vec::new()));
+        let mut textures = std::array::from_fn::<_, 4, _>(|_| crate::test_textures::FrameTextures::default());
+        for (surface, ctx) in surfaces.iter().enumerate() {
+            let callbacks = callbacks.clone();
+            ctx.set_request_repaint_callback(move |info| {
+                callbacks.lock().unwrap().push((surface, info.delay))
+            });
+        }
+        let mut wake = RootReturnWake::default();
+        let mut pacer = FramePacerState::new();
+        let dt = NATIVE_120HZ_INTERVAL.as_secs_f64();
+        let anchor = Instant::now();
+        let mut pass = |tick: u64, surface: usize, covered, focused, overlay, slow, motion| {
+            let ctx = &surfaces[surface];
+            callbacks.lock().unwrap().clear();
+            let now = tick as f64 * dt;
+            let start = anchor + NATIVE_120HZ_INTERVAL * tick as u32;
+            let mut raw = egui::RawInput {
+                time: Some(now),
+                predicted_dt: dt as f32,
+                focused: false, // viewport focus can lead raw focus on return
+                ..Default::default()
+            };
+            let info = raw.viewports.entry(root).or_default();
+            info.occluded = Some(covered);
+            info.focused = Some(focused);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let current = ui.ctx();
+                let mut draw = || {
+                    let obscured = current.input(|i| {
+                        root_obscured(i.raw.focused, i.viewport().focused, i.viewport().occluded, true)
+                    });
+                    let quiet = background_root_plan(true, true, obscured, overlay).is_some();
+                    pacer.begin_frame();
+                    if slow {
+                        pacer.set_clock_boundary_ms(45_000);
+                    }
+                    let _cap = enter_frame_cap_wait_at(Some(current), None, start);
+                    pacer.plan_repaint((now * 1000.0) as u64).apply_root_backdrop_at(current, start, false);
+                    // Only SteamApp ROOT invokes the ROOT wake publisher;
+                    // each native private surface has its own egui context.
+                    if surface == 0 {
+                        wake.publish(current, quiet, true);
+                    }
+                    if motion {
+                        let (_, next) = visible_motion_sample(0.01, 0.1, NATIVE_120HZ_INTERVAL, true);
+                        if let Some(next) = next {
+                            current.request_repaint_after(next);
+                        }
+                    }
+                };
+                if surface == 0 {
+                    draw();
+                } else {
+                    with_drawer_pass(draw);
+                }
+            });
+            textures[surface].finish(&mut out);
+            let delay = out.viewport_output.get(&root).unwrap().repaint_delay;
+            (delay, std::mem::take(&mut *callbacks.lock().unwrap()))
+        };
+
+        // Let genuine egui initialization settle separately on all surfaces.
+        for surface in 0..surfaces.len() {
+            let i = surface as u64 * 3;
+            for tick in i..i + 3 {
+                let _ = pass(tick, surface, false, true, false, false, false);
+            }
+        }
+        // Existing visible ROOT minute wake, then long foreground game idle.
+        assert_eq!(pass(20, 0, false, true, false, true, false).0, Duration::from_secs(45));
+        assert_eq!(pass(21, 0, true, false, false, false, false).0, Duration::MAX);
+
+        // Independent left drawer, OSK, then right drawer.
+        for surface in 1..surfaces.len() {
+            let tick = 7200 + (surface as u64 - 1) * 4;
+            let (delay, sent) = pass(tick, surface, false, true, true, false, true);
+            assert_eq!(delay, NATIVE_120HZ_INTERVAL);
+            assert_eq!(sent, [(surface, NATIVE_120HZ_INTERVAL)]);
+            assert!(pass(tick + 1, 0, true, true, true, false, false).1.is_empty());
+            let (delay, sent) = pass(tick + 2, surface, false, true, true, false, false);
+            assert_eq!(delay, Duration::MAX);
+            assert!(sent.is_empty(), "finished overlay cannot lend a root wake");
+        }
+
+        // A fresh visible ROOT return beats the older minute clock without
+        // leaving egui's zero-delay fallback armed for another empty frame.
+        let (first, sent) = pass(7212, 0, false, true, false, true, false);
+        assert!(first < NATIVE_120HZ_INTERVAL);
+        assert!(sent.iter().any(|&(surface, delay)| surface == 0 && delay == first));
+        let (settled, sent) = pass(7213, 0, false, true, false, false, false);
+        assert_eq!(settled, Duration::MAX, "idle frame after root restore must not schedule another");
+        assert!(sent.is_empty(), "the restore must not arm a second empty repaint");
+    }
+
 
     #[test]
     fn w53_pacer_root_scroll_rejects_other_context_viewport_and_frame() {
