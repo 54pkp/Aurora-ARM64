@@ -3941,6 +3941,38 @@ impl super::ambient_light::Iio for NativeIio {
     }
 }
 
+// Resolve the launcher's default frontend at both ends of the pinned read.
+// Identical names on two daemon/socket generations are not interchangeable.
+fn mono_frontend_matches(first: &str, last: &str, peer: &(String, u64, u64),
+    after: Option<&(String, u64, u64)>, proof: &super::SettingsOutputWitness, epoch: u64) -> bool
+{
+    let parse = super::super::audio_mixer::settings_audio_server_info;
+    let Some(a) = parse(first) else { return false };
+    after == Some(peer) && (peer.1, peer.2) == (proof.target.server.socket_device, proof.target.server.socket_inode)
+        && epoch == proof.host_epoch && a.0 == proof.target.server.cookie
+        && a.1 == Some(proof.target.name.as_str()) && parse(last) == Some(a)
+}
+
+#[test]
+fn w53_m43f_mono_frontend_requires_stable_server_default_socket_and_epoch_at_both_ends() {
+    let peer = ("unix:/fixture".to_owned(), 22, 33);
+    for (sink, port) in [("fixture-speaker", "speaker"), ("fixture-headphones", "jack")] {
+        let (_, proof) = super::m43f_mono_fixture(Instant::now(), 10, sink, port);
+        let info = format!("Server Name: PulseAudio (on PipeWire)\nCookie: 00:0b\nDefault Sink: {sink}\n");
+        let ok = |a: &str, b: &str, p, e| mono_frontend_matches(a, b, &peer, p, &proof, e);
+        assert!(ok(&info, &info, Some(&peer), proof.host_epoch));
+        for broken in [info.replace("00:0b", "00:0c"), info.replace(sink, "other"),
+            info.replace("PipeWire", "other"), format!("{info}Default Sink: {sink}\n")] {
+            assert!(!ok(&broken, &info, Some(&peer), proof.host_epoch));
+            assert!(!ok(&info, &broken, Some(&peer), proof.host_epoch));
+        }
+        let moved = (peer.0.clone(), peer.1, peer.2 + 1);
+        assert!(!ok(&info, &info, Some(&moved), proof.host_epoch));
+        assert!(!ok(&info, &info, None, proof.host_epoch));
+        assert!(!ok(&info, &info, Some(&peer), proof.host_epoch.wrapping_add(1)));
+    }
+}
+
 impl<E: Executor> Backend for Host<E> {
     fn ambient_lux(&mut self, valid: &dyn Fn() -> bool) -> Result<super::ambient_light::Sample, super::AmbientIssue> {
         let observation = super::ambient_light::observe(&mut NativeIio, valid);
@@ -4004,6 +4036,21 @@ impl<E: Executor> Backend for Host<E> {
         &mut self, switch: &super::QamPulseSwitch, allowed: &dyn Fn() -> bool,
     ) -> (Option<Audio>, bool) {
         self.qam_port_switch(switch, allowed)
+    }
+
+    fn mono_output_read(&mut self) -> Option<(Target, super::SettingsOutputWitness)> {
+        // Never call audio()/settings_audio_read(): those publish OUTPUT_SAMPLE
+        // for the ordinary hotplug policy. Only return exact passive evidence
+        // for this Mono visit, with no fallback to an alias or another daemon.
+        let started = Instant::now();
+        let peer = self.exec.qam_pulse_peer()?;
+        let first = self.exec.command("pactl", &["info"])?;
+        let (obs, mut proof) = self.pinned_settings_output()?;
+        let last = self.exec.command("pactl", &["info"])?;
+        if !mono_frontend_matches(&first, &last, &peer, self.exec.qam_pulse_peer().as_ref(),
+            &proof, settings_output_epoch()) { return None; }
+        proof.observed_at = started; // parsing/scheduling cannot renew an old sample
+        Some((obs.audio.current.target, proof))
     }
 
     fn settings_audio_read(&mut self) -> (Option<Audio>,Option<super::SettingsOutputWitness>) {
