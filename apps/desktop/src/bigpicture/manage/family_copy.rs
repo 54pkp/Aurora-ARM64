@@ -1520,6 +1520,8 @@ struct BlockButtons {
     close: Rect,
     review: Option<Rect>,
     held: Option<BlockAction>,
+    // A scroll frame can vouch for the logical Review row, never for an input.
+    scroll_only: bool,
 }
 
 impl BlockButtons {
@@ -1527,6 +1529,35 @@ impl BlockButtons {
         self.frame.checked_add(1) == Some(next.frame) && self.viewport == next.viewport
             && self.wake == next.wake && self.scale_bits == next.scale_bits
             && self.close == next.close && self.review == next.review
+    }
+
+    fn prior_for(
+        self, previous: Option<Self>, active: bool, same_action: bool,
+        close_id: Id, focused: Option<Id>,
+    ) -> (Option<Self>, Id) {
+        let adjacent = previous.filter(|p| active && same_action && p.follows(self));
+        let review_id = close_id.with("review");
+        let fallback = if adjacent.is_some_and(|p| p.scroll_only)
+            && self.review.is_some() && focused == Some(review_id)
+        {
+            review_id
+        } else {
+            close_id
+        };
+        (adjacent.filter(|p| !p.scroll_only), fallback)
+    }
+
+    fn after_paint(
+        mut self, active: bool, scrolling: bool, retain_review: bool,
+    ) -> Option<Self> {
+        if !active || (scrolling && !retain_review) {
+            return None;
+        }
+        self.scroll_only = scrolling;
+        if scrolling {
+            self.held = None;
+        }
+        Some(self)
     }
 
     fn gesture(self, pointer: &OwnerPointer, action: BlockAction, down_on_row: bool) -> (bool, bool) {
@@ -1869,18 +1900,22 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
             && !f.app.demo && !f.app.exiting && bp.menu.is_none() && bp.quick_access.is_none()
             && !bp.launch_dialog && !bp.pin_modal_open() && close_visible;
         let mut next = BlockButtons { frame: ctx.cumulative_frame_nr(), scale_bits: s.to_bits(), close,
-            review: secondary_rect, viewport: ctx.viewport_id(), wake, held: None };
-        let prior = sheet.last_buttons.filter(|prior| active
-            && sheet.last_secondary == active_secondary && prior.follows(next));
-        if prior.is_none() {
+            review: secondary_rect, viewport: ctx.viewport_id(), wake, held: None, scroll_only: false };
+        let (prior, fallback) = next.prior_for(
+            sheet.last_buttons, active, sheet.last_secondary == active_secondary, id, bp.focus.current,
+        );
+        if current && prior.is_none() {
             bp.focus.take_press();
-            bp.focus.current = Some(id);
+            bp.focus.current = Some(fallback);
             bp.focus.moved = true;
         }
         bp.preferred = Some(id);
         zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, false);
         let scrolling = super::move_ui::paint_move_review_body(ui, body, id.with("text"),
             rows, text_h, gap, f.stick_scroll, active, false, &mut sheet.offset);
+        if scrolling {
+            bp.focus.take_press();
+        }
         let pointer = ui.input(|i| OwnerPointer::from_events(&i.events, prior.is_some_and(|p| p.held.is_some())));
         let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(card));
         if !active || scrolling { buttons.disable(); }
@@ -1930,10 +1965,13 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
             }
         }
         if current {
-            if active && prior.is_none() { ctx.request_repaint(); }
-            let keep = active && !scrolling && !started_recheck;
-            sheet.last_buttons = keep.then_some(next);
-            sheet.last_secondary = keep.then_some(active_secondary).flatten();
+            if active && (prior.is_none() || scrolling) { ctx.request_repaint(); }
+            let review_id = id.with("review");
+            let retain_review = active_secondary == Some(BlockAction::Review)
+                && bp.focus.current == Some(review_id)
+                && (prior.is_some() || fallback == review_id);
+            sheet.last_buttons = next.after_paint(active && !started_recheck, scrolling, retain_review);
+            sheet.last_secondary = sheet.last_buttons.and(active_secondary);
         }
     } else {
         sheet.last_buttons = None;
@@ -2235,7 +2273,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             action_with_geometry(bp,ui,f,y,left,width,confirm_id,icons::CHECK,
             t!("Confirm preferred copy"),"",t!("Confirm"),true);
         let mut painted = BlockButtons { frame, scale_bits: f.s.to_bits(), viewport: ui.ctx().viewport_id(), wake,
-            close: cancel_rect.unwrap_or(Rect::NOTHING), review: confirm_rect, held: None };
+            close: cancel_rect.unwrap_or(Rect::NOTHING), review: confirm_rect, held: None, scroll_only: false };
         let prior = review.buttons.filter(|old| !review_retired && frame > review.frame
             && confirm_rect.is_some() && old.follows(painted));
         let pointer = ui.input(|i| OwnerPointer::from_events(&i.raw.events, prior.is_some_and(|p| p.held.is_some())));
@@ -3621,7 +3659,7 @@ mod tests {
         assert!(names[0].starts_with("#8 ") && names[1].starts_with("#9 "));
         let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 50.0));
         sheet.last_buttons = Some(BlockButtons { frame: 20, scale_bits: 1.5_f32.to_bits(), viewport: egui::ViewportId::ROOT,
-            wake: None, close: rect, review: None, held: Some(BlockAction::Close) });
+            wake: None, close: rect, review: None, held: Some(BlockAction::Close), scroll_only: false });
 
         w47_copy_running(&mut state, key.1, vec![held]);
         assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::PreferredLenderBusy));
@@ -3656,7 +3694,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 50.0));
         let buttons = BlockButtons { frame: 20, scale_bits: 1.0_f32.to_bits(),
             viewport: egui::ViewportId::ROOT, wake: None, close: rect, review: None,
-            held: Some(BlockAction::Close) };
+            held: Some(BlockAction::Close), scroll_only: false };
         sheet.last_buttons = Some(buttons);
 
         // A contradictory same-game update retires the actual report.
@@ -3800,7 +3838,7 @@ mod tests {
         let close = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 50.0));
         let review = close.translate(vec2(0.0, 60.0));
         let previous = BlockButtons { frame: 3, scale_bits: 1.5_f32.to_bits(), viewport: egui::ViewportId::ROOT, wake: None,
-            close, review: None, held: Some(BlockAction::Close) };
+            close, review: None, held: Some(BlockAction::Close), scroll_only: false };
         let current = BlockButtons { frame: 4, review: Some(review), held: None, ..previous };
         assert!(!previous.follows(current), "new actions retire prior geometry");
         let same = BlockButtons { frame: 5, ..current };
@@ -3817,6 +3855,132 @@ mod tests {
         assert_eq!(current.gesture(&down, BlockAction::Review, true), (false, true));
         let bound = BlockButtons { held: Some(BlockAction::Review), ..current };
         assert_eq!(bound.gesture(&stale, BlockAction::Review, false), (true, false));
+    }
+
+    #[test]
+    fn w53_m44p_scrolled_block_review_retires_touch_but_keeps_the_logical_row() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        for (scale, scroll) in [(1.0_f32, false), (1.0, true), (1.5, true)] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let view = Rect::from_min_size(pos2(8.0, 8.0), vec2(380.0, 255.0));
+            let close_id = Id::unique(("m44p-close", scroll, scale.to_bits()));
+            let review_id = close_id.with("review");
+            let mut focus = close_id;
+            let mut history: Option<BlockButtons> = None;
+            let mut offset = 0.0;
+            let mut pos = None;
+            let mut releases = [false; 6];
+            let mut controller_ready = [false; 6];
+            let mut selected = [close_id; 6];
+            let touch = |pos, pressed| {
+                let event = Event::Touch {
+                    device_id: TouchDeviceId(1), id: TouchId(1), pos, force: None,
+                    phase: if pressed { TouchPhase::Start } else { TouchPhase::End },
+                };
+                let pointer = Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                };
+                vec![Event::PointerMoved(pos), event, pointer]
+            };
+            for n in 0..6 {
+                let events = match (n, pos) {
+                    (1 | 4, Some(pos)) => touch(pos, true),
+                    (3 | 5, Some(pos)) => touch(pos, false),
+                    _ => Vec::new(),
+                };
+                if n == 1 {
+                    focus = review_id; // Deliberate navigation to the already painted Review.
+                }
+                let raw = egui::RawInput { screen_rect: Some(view), events, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let gap = 8.0 * scale;
+                    let rows: Vec<_> = (0..14).map(|i| {
+                        let ink = egui::Color32::WHITE;
+                        (ui.painter().layout_no_wrap(format!("Synthetic borrower {i}"),
+                            egui::FontId::proportional(18.0 * scale), ink), ink)
+                    }).collect();
+                    let text_h = rows.iter().map(|(g, _)| g.size().y).sum::<f32>()
+                        + gap * rows.len().saturating_sub(1) as f32;
+                    let (_, body, close, review) = block_sheet_layout(view, scale, text_h, true);
+                    let mut next = BlockButtons {
+                        frame: ctx.cumulative_frame_nr(), scale_bits: scale.to_bits(),
+                        viewport: ctx.viewport_id(), wake: None, close, review,
+                        held: None, scroll_only: false,
+                    };
+                    let (prior, fallback) = next.prior_for(history, review.is_some(), true, close_id, Some(focus));
+                    if prior.is_none() {
+                        focus = fallback;
+                    }
+                    let scrolling = super::super::move_ui::paint_move_review_body(
+                        ui, body, close_id.with("body"), rows, text_h, gap,
+                        if n == 2 && scroll { 60.0 } else { 0.0 }, true, false, &mut offset,
+                    );
+                    if let Some(review) = review {
+                        pos = Some(review.center());
+                        if !scrolling {
+                            let button = ui.interact(review, review_id, egui::Sense::click());
+                            let pointer = ui.input(|input| OwnerPointer::from_events(
+                                &input.events, prior.is_some_and(|p| p.held.is_some()),
+                            ));
+                            if let Some(prior) = prior {
+                                let (released, held) = prior.gesture(
+                                    &pointer, BlockAction::Review, button.is_pointer_button_down_on(),
+                                );
+                                next.held = held.then_some(BlockAction::Review);
+                                releases[n] = released && button.clicked();
+                                controller_ready[n] = focus == review_id;
+                            }
+                        }
+                    }
+                    let retain_review = focus == review_id && (prior.is_some() || fallback == review_id);
+                    history = next.after_paint(review.is_some(), scrolling, retain_review);
+                    selected[n] = focus;
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+            }
+            assert!(pos.is_some(), "the real compact layout must fit the Review button");
+            assert_eq!(offset > 0.0, scroll, "the stick must actually move the overflow body");
+            assert_eq!(selected[3], review_id, "first stable paint must keep exact logical Review");
+            assert_eq!(releases[3], !scroll, "scroll retires the previous physical contact only");
+            assert_eq!(controller_ready[3], !scroll, "no A edge on an unarmed recovery paint");
+            assert!(controller_ready[4] && releases[5], "fresh controller or touch may act after recovery");
+        }
+    }
+
+    #[test]
+    fn w53_m44p_block_review_scroll_witness_never_follows_a_replacement() {
+        let close_id = Id::unique("m44p-close");
+        let review_id = close_id.with("review");
+        let close = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 50.0));
+        let before = BlockButtons {
+            frame: 10, scale_bits: 1.0_f32.to_bits(), viewport: egui::ViewportId::ROOT,
+            wake: None, close, review: Some(close.translate(vec2(0.0, 60.0))),
+            held: Some(BlockAction::Review), scroll_only: false,
+        };
+        let scrolled = before.after_paint(true, true, true).unwrap();
+        assert!(scrolled.held.is_none(), "focus-only state must not save a held touch");
+        assert!(before.after_paint(true, true, false).is_none());
+        assert!(before.after_paint(false, true, true).is_none());
+        let stable = BlockButtons { frame: 11, held: None, ..before };
+        let check = |current: BlockButtons, active, same_action, focus| {
+            let (prior, fallback) = current.prior_for(Some(scrolled), active, same_action, close_id, focus);
+            assert!(prior.is_none());
+            fallback
+        };
+        assert_eq!(check(stable, true, true, Some(review_id)), review_id);
+        // Bad report, all copies busy or a replacement sheet/action: the live
+        // draw either resets history, changes the action or has no Review row.
+        assert_eq!(check(stable, true, false, Some(review_id)), close_id);
+        assert_eq!(check(BlockButtons { review: None, ..stable }, true, true, Some(review_id)), close_id);
+        assert_eq!(check(stable, false, true, Some(review_id)), close_id); // Covered/disabled.
+        assert_eq!(check(stable, true, true, Some(close_id)), close_id); // Never steals focus.
+        assert_eq!(check(BlockButtons { frame: 12, ..stable }, true, true, Some(review_id)), close_id);
+        assert_eq!(check(BlockButtons { scale_bits: 1.5_f32.to_bits(), ..stable }, true, true, Some(review_id)), close_id);
+        let (prior, fallback) = stable.prior_for(None, true, true, close_id, Some(review_id));
+        assert!(prior.is_none());
+        assert_eq!(fallback, close_id); // Account/family/source invalidation retired history.
     }
 
     #[test]
@@ -3840,7 +4004,7 @@ mod tests {
         let pointer = |pressed| Event::PointerButton { pos, button: PointerButton::Primary,
             pressed, modifiers: Modifiers::NONE };
         let before = BlockButtons { frame: 10, scale_bits: 1.5_f32.to_bits(), viewport: egui::ViewportId::ROOT,
-            wake: Some(input.stamp()), close, review: Some(review), held: None };
+            wake: Some(input.stamp()), close, review: Some(review), held: None, scroll_only: false };
         let down = filter(vec![touch(TouchPhase::Start), pointer(true)], false);
         assert_eq!(before.gesture(&down, BlockAction::Review, true), (false, true));
         let held = BlockButtons { held: Some(BlockAction::Review), ..before };
@@ -4588,6 +4752,18 @@ mod tests {
         assert!(sheet.observe(&state).is_some());
         assert_eq!(sheet.offset, 0.0);
         assert!(sheet.presentation(&state).2);
+        let (_, _, close, review) = block_sheet_layout(compact, 1.0, 400.0, true);
+        assert!(review.is_some());
+        let close_id = Id::unique(("family-block-close", sheet.key, sheet.visit, sheet.opened));
+        let before = BlockButtons {
+            frame: 10, scale_bits: 1.0_f32.to_bits(), viewport: egui::ViewportId::ROOT,
+            wake: None, close, review, held: Some(BlockAction::Review), scroll_only: false,
+        };
+        let next = BlockButtons { frame: 11, held: None, ..before };
+        sheet.last_buttons = before.after_paint(true, true, true);
+        sheet.last_secondary = Some(BlockAction::Review);
+        let (prior, fallback) = next.prior_for(sheet.last_buttons, true, true, close_id, Some(close_id.with("review")));
+        assert!(prior.is_none() && fallback == close_id.with("review"));
 
         // Another member re-borrows copy 9 -> transitions back to blocked prompt.
         sheet.offset = 24.0;
@@ -4595,6 +4771,9 @@ mod tests {
         assert!(sheet.observe(&state).is_some());
         assert_eq!(sheet.offset, 0.0);
         assert!(!sheet.presentation(&state).2);
+        assert!(sheet.last_secondary.is_none() && sheet.last_buttons.is_none());
+        let (prior, fallback) = next.prior_for(sheet.last_buttons, true, false, close_id, Some(close_id.with("review")));
+        assert!(prior.is_none() && fallback == close_id, "reborrow must retire the focus-only proof");
 
         // Temporary invisibility (contradictory row) keeps wait state, never idle.
         w47_copy_running(&mut state, key.1, vec![hold_8, hold_8]);
