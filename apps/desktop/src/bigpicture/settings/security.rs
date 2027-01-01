@@ -244,9 +244,15 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
 struct PersonalPresentation {
     floor: u64,
     scope: Option<family_pin::PinSessionScope>,
-    persona: bool,
-    wallet: bool,
+    persona: Option<(String, model::PersonaState)>,
+    wallet: Option<(i64, i32)>,
     link: Option<client::Link>,
+}
+
+#[derive(Default)]
+struct PersonalPresentationChange {
+    identity: bool,
+    account_readout: bool,
 }
 
 impl PersonalPresentation {
@@ -259,16 +265,31 @@ impl PersonalPresentation {
         (self.scope == Some(scope)).then_some(scope)
     }
 
-    fn observe(&mut self, state: &client::State, event: &client::Event) -> bool {
+    fn persona_current(&self, state: &client::State) -> bool {
+        let Some(scope) = self.scope_for(state) else { return false };
+        !matches!(state.link, client::Link::Reconnecting { .. })
+            && state.me().is_some_and(|me| me.steam_id == scope.owner
+                && self.persona.as_ref().is_some_and(|(name, presence)|
+                    *name == me.name && *presence == me.state))
+    }
+
+    fn wallet_current(&self, state: &client::State) -> bool {
+        self.scope_for(state).is_some() && state.online()
+            && self.wallet.is_some_and(|(balance, currency)|
+                state.wallet == Some((balance, currency))
+                    && state.market_currency() == Some(currency))
+    }
+
+    fn observe(&mut self, state: &client::State, event: &client::Event) -> PersonalPresentationChange {
         use client::Event;
         if matches!(event, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
             | Event::ConnectionError { .. } | Event::LoginFailed(_) | Event::LoginCancelled) {
             self.floor = self.floor.max(state.launch_epoch);
             self.scope = None;
-            self.persona = false;
-            self.wallet = false;
+            self.persona = None;
+            self.wallet = None;
             self.link = Some(state.link);
-            return true;
+            return PersonalPresentationChange { identity: true, account_readout: false };
         }
         match event {
             Event::LaunchEpoch { owner, epoch } => {
@@ -276,19 +297,19 @@ impl PersonalPresentation {
                 if *epoch > self.floor && expected.is_some() && Self::raw_scope(state) == expected {
                     self.floor = *epoch;
                     self.scope = expected;
-                    self.persona = false;
-                    self.wallet = false;
+                    self.persona = None;
+                    self.wallet = None;
                     self.link = Some(state.link);
-                    return true;
+                    return PersonalPresentationChange { identity: true, account_readout: false };
                 }
             }
             Event::Link(link) => {
                 if self.link != Some(*link) {
-                    self.wallet = false;
+                    self.wallet = None;
                     // A confirmed offline owner may keep its current profile
                     // name, but reconnecting or a fresh online link cannot
                     // reuse prior presence/readback.
-                    if *link != client::Link::Offline { self.persona = false; }
+                    if *link != client::Link::Offline { self.persona = None; }
                 }
                 self.link = Some(*link);
             }
@@ -299,19 +320,34 @@ impl PersonalPresentation {
                     // A late payload while reconnecting is not a fresh
                     // presentation for that owner. In particular, going
                     // Offline afterward must not make it visible again.
-                    self.persona = !matches!(state.link, client::Link::Reconnecting { .. })
-                        && state.me().is_some_and(|persona| persona.steam_id == scope.owner);
+                    let next = (!matches!(state.link, client::Link::Reconnecting { .. }))
+                        .then(|| state.me())
+                        .flatten()
+                        .filter(|me| me.steam_id == scope.owner);
+                    let changed = match (self.persona.as_ref(), next) {
+                        (Some((name, presence)), Some(me)) => *name != me.name || *presence != me.state,
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    if changed {
+                        self.persona = next.map(|me| (me.name.clone(), me.state));
+                        return PersonalPresentationChange { identity: false, account_readout: true };
+                    }
                 }
             }
             Event::Wallet { balance, currency, .. } => {
                 if self.scope_for(state).is_some() {
-                    self.wallet = state.online() && state.market_currency() == Some(*currency)
-                        && state.wallet == Some((*balance, *currency));
+                    let next = (state.online() && state.market_currency() == Some(*currency)
+                        && state.wallet == Some((*balance, *currency))).then_some((*balance, *currency));
+                    if self.wallet != next {
+                        self.wallet = next;
+                        return PersonalPresentationChange { identity: false, account_readout: true };
+                    }
                 }
             }
             _ => {}
         }
-        false
+        PersonalPresentationChange::default()
     }
 }
 
@@ -329,17 +365,11 @@ fn personal_pin_scope_current(scope: Option<family_pin::PinSessionScope>) -> boo
 }
 
 pub(super) fn personal_persona_current(state: &client::State) -> bool {
-    PERSONAL_PRESENTATION.with(|slot| {
-        let live = slot.borrow();
-        live.scope_for(state).is_some() && live.persona
-    })
+    PERSONAL_PRESENTATION.with(|slot| slot.borrow().persona_current(state))
 }
 
 pub(super) fn personal_wallet_current(state: &client::State) -> bool {
-    PERSONAL_PRESENTATION.with(|slot| {
-        let live = slot.borrow();
-        live.scope_for(state).is_some() && live.wallet
-    })
+    PERSONAL_PRESENTATION.with(|slot| slot.borrow().wallet_current(state))
 }
 
 thread_local! {
@@ -930,54 +960,54 @@ mod persistence_tests {
         }]);
         let send = |state: &mut client::State, projection: &mut PersonalPresentation, event: Event| {
             state.apply(&event);
-            projection.observe(state, &event)
+            projection.observe(state, &event).identity
         };
         assert!(send(&mut state, &mut projection, login(7)));
         assert!(projection.scope_for(&state).is_none());
         assert!(send(&mut state, &mut projection, Event::LaunchEpoch { owner: 7, epoch: 4 }));
         assert_eq!(projection.scope_for(&state).unwrap().owner, 7);
-        assert!(!projection.persona && !projection.wallet);
+        assert!(projection.persona.is_none() && projection.wallet.is_none());
         send(&mut state, &mut projection, Event::Link(Link::Online));
         send(&mut state, &mut projection, persona(7, "caller fixture"));
         send(&mut state, &mut projection, Event::Wallet { balance: 12, currency: 23, pending: 0 });
-        assert!(projection.persona && projection.wallet);
+        assert!(projection.persona.is_some() && projection.wallet.is_some());
         // State's same-owner relogin deliberately retains the old epoch and
         // persona allocation; a new presentation must not borrow either.
         assert!(send(&mut state, &mut projection, login(7)));
         assert_eq!(state.launch_epoch, 4);
         assert!(state.me().is_some());
         assert!(projection.scope_for(&state).is_none());
-        assert!(!projection.persona && !projection.wallet);
+        assert!(projection.persona.is_none() && projection.wallet.is_none());
         send(&mut state, &mut projection, persona(7, "uncorrelated old fixture"));
-        assert!(!projection.persona);
+        assert!(projection.persona.is_none());
         assert!(!send(&mut state, &mut projection, Event::LaunchEpoch { owner: 7, epoch: 4 }));
         assert!(projection.scope_for(&state).is_none());
         assert!(send(&mut state, &mut projection, Event::LaunchEpoch { owner: 7, epoch: 5 }));
-        assert!(!projection.persona && !projection.wallet);
+        assert!(projection.persona.is_none() && projection.wallet.is_none());
         send(&mut state, &mut projection, persona(8, "another fixture"));
-        assert!(!projection.persona);
+        assert!(projection.persona.is_none());
         send(&mut state, &mut projection, persona(7, "fresh fixture"));
-        assert!(projection.persona);
+        assert!(projection.persona.is_some());
         send(&mut state, &mut projection, Event::Link(Link::Reconnecting { attempt: 1, retry_in: 1 }));
-        assert!(!projection.persona && !projection.wallet);
+        assert!(projection.persona.is_none() && projection.wallet.is_none());
         assert!(projection.scope_for(&state).is_some(), "known same owner connection status remains");
         send(&mut state, &mut projection, Event::Link(Link::Online));
-        assert!(!projection.persona && !projection.wallet);
+        assert!(projection.persona.is_none() && projection.wallet.is_none());
         send(&mut state, &mut projection, persona(7, "current offline fixture"));
         send(&mut state, &mut projection, Event::Link(Link::Offline));
-        assert!(projection.persona && !projection.wallet, "confirmed same owner profile remains offline");
+        assert!(projection.persona.is_some() && projection.wallet.is_none(), "confirmed same owner profile remains offline");
         send(&mut state, &mut projection, login(8));
         assert!(projection.scope_for(&state).is_none());
         send(&mut state, &mut projection, Event::LaunchEpoch { owner: 8, epoch: 6 });
         assert_eq!(projection.scope_for(&state).unwrap().owner, 8);
         send(&mut state, &mut projection, persona(7, "retired fixture"));
-        assert!(!projection.persona);
+        assert!(projection.persona.is_none());
         send(&mut state, &mut projection, persona(8, "current fixture"));
-        assert!(projection.persona);
+        assert!(projection.persona.is_some());
         assert!(!send(&mut state, &mut projection, Event::LaunchEpoch { owner: 8, epoch: 6 }));
-        assert!(projection.persona, "duplicate epoch is not a new presentation");
+        assert!(projection.persona.is_some(), "duplicate epoch is not a new presentation");
         send(&mut state, &mut projection, Event::LoggedOut { reason: String::new() });
-        assert!(projection.scope_for(&state).is_none() && !projection.persona && !projection.wallet);
+        assert!(projection.scope_for(&state).is_none() && projection.persona.is_none() && projection.wallet.is_none());
     }
 
     #[test]
@@ -1117,6 +1147,81 @@ mod persistence_tests {
     }
 
     #[test]
+    fn w53_personal_same_session_readback_retires_only_the_stale_account_visit() {
+        use client::{Event, Link};
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut state = client::State::default();
+        let previous = PERSONAL_PRESENTATION.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        let generation = personal_action_generation();
+        let nickname = "很长的展示名字".repeat(20);
+        let person = |owner, name: &str| Event::Personas(vec![model::Persona {
+            steam_id: owner, name: name.into(), ..Default::default()
+        }]);
+        let wallet = |balance, pending| Event::Wallet { balance, currency: 23, pending };
+        let send = |bp: &mut BigPicture, state: &mut client::State, event: Event| {
+            state.apply(&event);
+            retire_personal_review(&mut bp.settings, state, &event);
+        };
+        for event in [
+            Event::LoggedIn { steam_id: 7, account: "fixture".into() },
+            Event::LaunchEpoch { owner: 7, epoch: 4 },
+            Event::Link(Link::Online),
+            person(7, "before"),
+            wallet(12, 0),
+        ] { send(&mut bp, &mut state, event); }
+        let row = Id::unique(("bp-set-row", ACCOUNT, "acct-status"));
+        bp.settings.section = ACCOUNT;
+        let arm = |bp: &mut BigPicture| {
+            bp.focus.current = Some(row);
+            bp.settings.last_focus = Some(row);
+            bp.settings.pending_step = Some((row, 1));
+            bp.settings.root_row_ids = vec![row];
+            bp.settings.root_rendered = true;
+            bp.settings.confirm_until = 12.0;
+            bp.settings.signout_guard = Some(ConfirmModal::open(DestructiveAction::SignOut));
+        };
+        arm(&mut bp);
+        let step = menu_step(["fixture online", "fixture away"], Some(0),
+            |_, _, _, _| panic!("a retired account choice must not act"));
+        let origin = ListedChoiceOrigin {
+            section: ACCOUNT, row, title: "fixture status".into(),
+            value: "fixture online".into(), options: step.menu.clone().unwrap()
+        };
+        bp.settings.listed_dropdown.route_row(&ctx, origin, step, true);
+        assert!(bp.settings.listed_dropdown.is_open());
+        send(&mut bp, &mut state, wallet(12, 5)); // pending amount is not drawn here
+        send(&mut bp, &mut state, person(8, "other owner"));
+        assert!(bp.settings.signout_guard.is_some());
+        assert!(bp.settings.listed_dropdown.is_open());
+        send(&mut bp, &mut state, person(7, &nickname));
+        assert!(personal_persona_current(&state));
+        assert!(personal_wallet_current(&state));
+        assert!(bp.settings.signout_guard.is_none());
+        assert!(bp.settings.pending_step.is_none());
+        assert!(bp.settings.listed_dropdown.closed_this_frame(&ctx));
+        assert!(!bp.settings.root_rendered);
+        retire_personal_focus_on_render(&mut bp);
+        assert_eq!(bp.focus.current, Some(nav_id(ACCOUNT)));
+        arm(&mut bp);
+        send(&mut bp, &mut state, person(7, &nickname));
+        assert!(bp.settings.signout_guard.is_some()); // no continuous focus hijack
+        send(&mut bp, &mut state, wallet(13, 0));
+        assert!(personal_wallet_current(&state));
+        assert!(bp.settings.signout_guard.is_none());
+        assert!(bp.settings.pending_step.is_none());
+        assert_eq!(personal_action_generation(), generation, "readouts are not new link/PIN grants");
+
+        bp.settings.section = SECURITY;
+        arm(&mut bp);
+        send(&mut bp, &mut state, wallet(15, 0));
+        assert!(bp.settings.root_rendered);
+        assert!(bp.settings.pending_step.is_some());
+        assert_eq!(personal_scope(&state).unwrap().session, 4);
+        PERSONAL_PRESENTATION.with(|slot| *slot.borrow_mut() = previous);
+    }
+
+    #[test]
     fn w52_personal_reconnect_payload_cannot_reappear_on_offline_transition() {
         use client::{Event,Link};
         let mut projection=PersonalPresentation::default();
@@ -1124,7 +1229,7 @@ mod persistence_tests {
         let mut send=|event:Event| {
             state.apply(&event);
             projection.observe(&state,&event);
-            projection.persona
+            projection.persona.is_some()
         };
         let persona=|name:&str| Event::Personas(vec![model::Persona{
             steam_id:7,name:name.into(),..Default::default()}]);
@@ -1409,14 +1514,21 @@ fn retire_personal_picker(state: &mut SettingsState) -> Option<(usize, Id)> {
 
 fn retire_personal_review(state: &mut SettingsState, live: &client::State, event: &client::Event) {
     use client::Event;
-    let identity_transition = PERSONAL_PRESENTATION.with(|slot| slot.borrow_mut().observe(live, event));
+    let change = PERSONAL_PRESENTATION.with(|slot| slot.borrow_mut().observe(live, event));
     let personal = matches!(state.section, ACCOUNT | SECURITY | FAMILY_READOUT);
-    let transition = identity_transition || matches!(event,Event::Link(_));
-    let retired_picker = if transition { retire_personal_picker(state) } else { None };
-    if transition {
+    let transition = change.identity || matches!(event,Event::Link(_));
+    // The account rows (including the confirm panel) may now be laid out
+    // with a different nickname or balance. Retire only that old Account
+    // choice/review; don't turn a readout refresh into a new session or
+    // cancel a separately submitted offline-mode operation.
+    let account_replaced = change.account_readout && state.section == ACCOUNT;
+    let replacing_account_picker = account_replaced && state.listed_dropdown.opened.as_ref()
+        .is_some_and(|(origin, _)| origin.section == ACCOUNT);
+    let retired_picker = if transition || replacing_account_picker { retire_personal_picker(state) } else { None };
+    if transition || account_replaced {
         state.confirm_until=0.0;
         state.signout_guard=None;
-        if matches!(state.section, ACCOUNT) {
+        if transition && state.section == ACCOUNT {
             crate::bigpicture::quick_access::steam_offline_switch::cancel_surface(
                 crate::bigpicture::quick_access::steam_offline_switch::Surface::Account);
         }
@@ -1427,7 +1539,7 @@ fn retire_personal_review(state: &mut SettingsState, live: &client::State, event
         }
     }
     let picker_in_section = retired_picker.filter(|(section,_)| *section==state.section);
-    if personal && (identity_transition || picker_in_section.is_some()) {
+    if personal && (change.identity || account_replaced || picker_in_section.is_some()) {
         state.last_focus=None;
         state.last_row_index=None;
         state.nav_paused=None;
