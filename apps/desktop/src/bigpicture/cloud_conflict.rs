@@ -8666,6 +8666,196 @@ mod tests {
         });
     }
 
+
+    #[test]
+    fn w53_m42d_projected_sources_require_new_consent_after_version_or_capacity_change() {
+        use ConflictAction::*;
+        use ReviewControl::{Action, Continue};
+        use model::RestoreSpace::Measured;
+
+        // Neither version renewal needs a new path, size or opaque review
+        // token. A capacity-only refresh can arrive on precisely that token.
+        for (lang, width, text_s) in [
+            (i18n::Lang::French, 960.0, 1.5),
+            (i18n::Lang::SimplifiedChinese, 760.0, 1.5),
+        ] {
+            crate::builtin::with_language(lang, || {
+                for choice in [UseCloudWithBackup, KeepLocalUpload] {
+                    for change in 0..3 {
+                        let mut old = w46_compare_fixture();
+                        old.bind_restore_space(Measured { required: 8_192, available: 65_536 });
+                        let mut next = old.clone();
+                        match change {
+                            0 => next.conflicts[0].local_time += 1,
+                            1 => {
+                                next.conflicts[0].cloud_time += 1;
+                                next.files[0].time += 1;
+                            }
+                            _ => next.bind_restore_space(Measured { required: 12_288, available: 65_536 }),
+                        }
+                        assert!(report_ready(&old) && report_ready(&next));
+                        assert_eq!(same_live_report(&old, &next), change == 2);
+
+                        let mut modal = ReviewModal::default();
+                        let dir = PathBuf::from("fixture/install");
+                        modal.open_manual(7, 440, dir.clone(), old.clone(), DriveLocation::Internal, 10);
+                        let ctx = egui::Context::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        ui::install_fonts(&ctx);
+
+                        // Exercise the real compact reading, measured translated footer,
+                        // painted target admission, pointer identity and press router.
+                        // No app, account, file read or cloud transport is involved.
+                        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 850.0));
+                        let theme = ui::Theme::daylight();
+                        let cancel = Action(Cancel);
+                        let source = Action(choice);
+                        let mut pass = |modal: &mut ReviewModal, frame: u64,
+                                        events: Vec<egui::Event>, presses: &[(Press, bool)]| {
+                            let mut shot = None;
+                            let mut output = ctx.run_ui(egui::RawInput {
+                                screen_rect: Some(screen), focused: true, time: Some(frame as f64 / 10.0),
+                                events, ..Default::default()
+                            }, |ui| {
+                                let Some(session) = modal.session.as_mut() else { return };
+                                let inner = screen.shrink(32.0);
+                                let labels: Vec<_> = session.footer_controls().into_iter()
+                                    .map(|control| (control, if control == cancel { session.cancel_label() }
+                                        else { control.label() })).collect();
+                                let (buttons, height, restricted) = fit_review_footer(
+                                    ui, &labels, inner.width(), 1.0, text_s, true, 240.0, 240.0);
+                                let offset = vec2(inner.left(), inner.bottom() - height - 8.0);
+                                let body = review_body(inner, inner.top() + 66.0, offset.y - 40.0,
+                                    12.0, 1_500.0, 60.0);
+                                let Some(strip) = body.source_strip else { return };
+                                let cloud = Rect::from_min_max(strip.min, pos2(strip.center().x - 8.0, strip.bottom()));
+                                let local = Rect::from_min_max(pos2(strip.center().x + 8.0, strip.top()), strip.max);
+                                let targets = painted_review_targets(session,
+                                    [(UseCloudWithBackup, cloud), (KeepLocalUpload, local)],
+                                    strip, &buttons, offset, inner, !restricted);
+                                let recovered = session.reconcile_painted_focus(&targets);
+                                let ready = session.armed(frame) && !restricted && !recovered;
+                                let identity = session.presentation_identity(0, session.owner,
+                                    session.login_epoch, inner, 1.0, true);
+                                let painted = ReviewPresentation::Painted(&targets);
+                                let reading = session.reading_id();
+                                review_scroller(ui, body.reading, reading, 0, 0, 1.0, |ui| {
+                                    session.reading.reflow(true, ui.available_width(), text_s, 0.0);
+                                    paint_conflict_content(ui, &session.report, &mut session.reading,
+                                        text_s, theme.text, theme.text_dim, theme.accent);
+                                });
+                                let mut clicked = None;
+                                for (control, rect, title) in [(Action(UseCloudWithBackup), cloud, t!("Cloud saves")),
+                                    (Action(KeepLocalUpload), local, t!("Local saves"))] {
+                                    let galley = review_wrapped(ui.painter(), title, w::font(17.0 * text_s),
+                                        theme.text, rect.width() - 28.0);
+                                    ui.painter().galley(rect.min + vec2(14.0, 8.0), galley, theme.text);
+                                    if ready && painted.contains(control) && ui.interact(rect,
+                                        session.pointer_control_id(identity, control, rect), Sense::click()).clicked() {
+                                        clicked = Some(control);
+                                    }
+                                }
+                                for button in &buttons {
+                                    let rect = button.local.translate(offset);
+                                    let enabled = painted.contains(button.control);
+                                    let state = if !enabled { zoo::ZooButtonState::Disabled }
+                                        else if session.focused_control() == button.control { zoo::ZooButtonState::Focused }
+                                        else { zoo::ZooButtonState::Idle };
+                                    if let Some(galley) = button.steam_label.clone() {
+                                        paint_review_footer_button(ui.painter(), rect, galley, state, 1.0);
+                                    }
+                                    if ready && enabled && ui.interact(rect,
+                                        session.pointer_control_id(identity, button.control, rect), Sense::click()).clicked() {
+                                        clicked = Some(button.control);
+                                    }
+                                }
+                                let hardware = session.route_review_press_in_presentation(presses, frame,
+                                    session.armed(frame), ready, painted, || {});
+                                let result = apply_review_pointer(session, hardware, !presses.is_empty(), clicked, frame);
+                                shot = Some((targets, result, session.focused_control(), session.selected_source()));
+                            });
+                            textures.finish(&mut output);
+                            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                                egui::Shape::Text(text) if text.galley.job.text == old.conflicts[0].name
+                                    && !text.galley.elided)), "long multilingual path must remain painted");
+                            shot.expect("production compact comparison")
+                        };
+                        let press = |p| [(p, false)];
+                        let point = |targets: &[ReviewTarget], control| targets.iter()
+                            .find(|(target, _)| *target == control).unwrap().1.center();
+
+                        // Pad navigation takes the painted card, then an independent
+                        // Down step to the measured Continue button. A stages only.
+                        let first = pass(&mut modal, 11, vec![], &press(Press::Move(Dir::Up)));
+                        assert!(is_source(match first.2 { Action(a) => a, Continue => Cancel }));
+                        let mut frame = 12;
+                        if first.2 != source {
+                            let dir = if choice == UseCloudWithBackup { Dir::Left } else { Dir::Right };
+                            let moved = pass(&mut modal, frame, vec![], &press(Press::Move(dir)));
+                            assert_eq!(moved.2, source);
+                            frame += 1;
+                        }
+                        let staged = pass(&mut modal, frame, vec![], &press(Press::A));
+                        assert_eq!(staged.1, None);
+                        assert_eq!(staged.3, Some(choice));
+                        frame += 1;
+                        let down = pass(&mut modal, frame, vec![], &press(Press::Move(Dir::Down)));
+                        assert_eq!(down.2, Continue);
+                        let at = point(&down.0, Continue);
+                        let touch = |phase| egui::Event::Touch {
+                            device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase, pos: at, force: None,
+                        };
+                        let edge = |pressed| egui::Event::PointerButton { pos: at,
+                            button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+                        frame += 1;
+                        let contact = pass(&mut modal, frame,
+                            vec![touch(egui::TouchPhase::Start), egui::Event::PointerMoved(at), edge(true)], &[]);
+                        assert_eq!(contact.1, None);
+                        assert_eq!(contact.3, Some(choice));
+
+                        // The old source must fail the production dispatch guard even
+                        // before the next comparison is projected.
+                        assert!(!modal.session.as_ref().unwrap().admits_dispatch(choice, 7, true, Some(&next)));
+                        frame += 1;
+                        modal.open_manual(7, 440, dir, next.clone(), DriveLocation::Internal, frame);
+                        let refreshed = pass(&mut modal, frame, vec![], &press(Press::A));
+                        assert_eq!((refreshed.1, refreshed.2, refreshed.3), (None, cancel, None));
+                        assert!(!refreshed.0.iter().any(|(control, _)| *control == Continue));
+                        frame += 1;
+                        let released = pass(&mut modal, frame,
+                            vec![touch(egui::TouchPhase::End), edge(false), egui::Event::PointerGone], &[]);
+                        assert_eq!((released.1, released.2, released.3), (None, cancel, None));
+                        assert!(modal.session.as_ref().unwrap().admits_dispatch(choice, 7, true, Some(&next)));
+
+                        frame += 1;
+                        let repeat = pass(&mut modal, frame, vec![], &[(Press::A, true)]);
+                        assert_eq!((repeat.1, repeat.2, repeat.3), (None, cancel, None));
+
+                        // A fresh selection on the replacement is allowed.
+                        // Back still vetoes A over the newly staged Continue.
+                        frame += 1;
+                        let fresh = pass(&mut modal, frame, vec![], &press(Press::Move(Dir::Up)));
+                        if fresh.2 != source {
+                            frame += 1;
+                            let dir = if choice == UseCloudWithBackup { Dir::Left } else { Dir::Right };
+                            let moved = pass(&mut modal, frame, vec![], &press(Press::Move(dir)));
+                            assert_eq!(moved.2, source);
+                        }
+                        frame += 1;
+                        let fresh = pass(&mut modal, frame, vec![], &press(Press::A));
+                        assert_eq!(fresh.1, None);
+                        assert_eq!(fresh.3, Some(choice));
+                        frame += 1;
+                        assert_eq!(pass(&mut modal, frame, vec![], &press(Press::Move(Dir::Down))).2, Continue);
+                        frame += 1;
+                        let back = pass(&mut modal, frame, vec![], &[(Press::A, false), (Press::B, false)]);
+                        assert_eq!((back.1, back.2, back.3), (Some(Cancel), cancel, None));
+                    }
+                }
+            });
+        }
+    }
+
     #[test]
     fn w52_m28e_late_cross_volume_space_reply_updates_once_without_oscillation_and_resets_to_cancel() {
         use ConflictAction::*;
