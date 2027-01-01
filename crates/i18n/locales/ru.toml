@@ -7751,6 +7751,8 @@
 "Filter paused during direct scanout." = "Фильтр приостановлен при прямом выводе."
 "Filter paused while HDR is active." = "Фильтр приостановлен, пока активен HDR."
 "Only approximate color tint is available." = "Доступен только приблизительный оттенок цвета."
+"No effect at 0% filter strength." = "При интенсивности 0 % фильтр не действует."
+"Restore Default Filter Strength" = "Восстановить исходную интенсивность фильтра"
 "Copy availability recheck failed." = "Не удалось повторно проверить доступность копии."
 "No verified CPU, GPU or system power-limit range or readback." = "Для ЦП, ГП и системы не подтверждены ни диапазон лимита мощности, ни его текущее значение по данным устройства."
 "Use a performance profile for policy, not watts." = "Профиль производительности задаёт политику энергопотребления, а не лимит мощности в ваттах."

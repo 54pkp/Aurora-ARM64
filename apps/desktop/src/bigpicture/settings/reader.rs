@@ -665,15 +665,23 @@ fn public_row_label(
             .map(|(_, caption)| caption.as_str());
         let mode = cfg.colorblind_mode.label(i18n::language());
         if selected != Some(mode) || value.as_str() != mode
-            || note.as_str() != filter_row_note(filter_feedback)
-            || (cfg.colorblind_mode == accessibility::ColorblindFilterMode::None && filter_feedback.is_some()) {
+            || note.as_str() != accessibility_filter_note(cfg, filter_feedback)
+            || ((cfg.colorblind_mode == accessibility::ColorblindFilterMode::None || filter_strength_is_zero(cfg))
+                && filter_feedback.is_some()) {
             return None;
         }
         let mut label = label_for_key(key, cfg, reduced_motion, shown_text_pct)?;
-        if let Some(feedback) = filter_feedback {
-            label.push_str(&format!(" · {}", feedback.reason()));
+        if filter_strength_is_zero(cfg) || filter_feedback.is_some() {
+            label.push_str(&format!(" · {}", accessibility_filter_note(cfg, filter_feedback)));
         }
         label
+    } else if key == RESTORE_FILTER_STRENGTH_ROW {
+        let name = restore_filter_strength_label();
+        if !filter_strength_is_zero(cfg) || filter_feedback.is_some()
+            || !matches!(row, Row::Button { label, danger: false, checked: false, .. } if label == name) {
+            return None;
+        }
+        name.to_owned()
     } else if key == "disp-acc-mono-audio" {
         // Mono Audio is owned by the live mixer. Its painted toggle carries
         // the routing readback. A locked row can be pending or unsupported,
@@ -1852,6 +1860,39 @@ mod tests{
                 assert!(public_row_label(&row, &cfg, false, 125, None, None).is_none());
             }
         }
+        cfg.colorblind_mode = Mode::Tritanopia;
+        cfg.colorblind_strength = 0.0;
+        let zero = make_row(Mode::Tritanopia, filter_zero_strength_note());
+        let spoken = format!("{} · {}", base(Mode::Tritanopia), filter_zero_strength_note());
+        assert_eq!(public_row_label(&zero, &cfg, false, 125, None, None), Some((id, spoken.clone())));
+        use crate::bigpicture::focus::reader as focus_reader;
+        let scope = focus_reader::Scope { owner: 1, login: 2, visit: 3, layer: focus_reader::Layer::Page };
+        for visible in [true, false] {
+            let ctx = egui::Context::default();
+            focus_reader::begin(&ctx, true);
+            focus_reader::begin_layer(&ctx, Some(scope));
+            publish_label_map(&ctx, vec![(id, spoken.clone())]);
+            focus_reader::offer_accessibility(&ctx, id, visible);
+            focus_reader::select_with_scope(&ctx, Some(scope), Some(id));
+            assert_eq!(focus_reader::end(&ctx, true), if visible {
+                focus_reader::Effect::Speak(spoken.clone())
+            } else { focus_reader::Effect::None });
+        }
+        let general = make_row(Mode::Tritanopia, filter_row_note(None));
+        assert!(public_row_label(&general, &cfg, false, 125, None, None).is_none());
+        assert!(public_row_label(&zero, &cfg, false, 125, None, Some(Status::Approximate)).is_none());
+        let restore = action_row(RESTORE_FILTER_STRENGTH_ROW, icons::REFRESH,
+            restore_filter_strength_label(), act(|_, _, _| panic!("reader never edits strength")));
+        let restore_id = Id::unique(("bp-set-row", ACCESSIBILITY, RESTORE_FILTER_STRENGTH_ROW));
+        assert_eq!(public_row_label(&restore, &cfg, false, 125, None, None),
+            Some((restore_id, restore_filter_strength_label().into())));
+        let wrong_restore = action_row(RESTORE_FILTER_STRENGTH_ROW, icons::REFRESH,
+            "private fixture", act(|_, _, _| {}));
+        assert!(public_row_label(&wrong_restore, &cfg, false, 125, None, None).is_none());
+        cfg.colorblind_strength = accessibility::DEFAULT_COLORBLIND_STRENGTH;
+        assert!(public_row_label(&zero, &cfg, false, 125, None, None).is_none());
+        assert!(public_row_label(&restore, &cfg, false, 125, None, None).is_none());
+
         cfg.colorblind_mode = Mode::None;
         let wrong = make_row(Mode::None, filter_row_note(Some(Status::HdrPaused)));
         assert!(public_row_label(&wrong, &cfg, false, 125, None, Some(Status::HdrPaused)).is_none());

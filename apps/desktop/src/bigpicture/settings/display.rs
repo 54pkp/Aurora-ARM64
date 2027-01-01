@@ -4682,6 +4682,45 @@ fn filter_row_note(feedback: Option<FilterOutputFeedback>) -> &'static str {
     feedback.map_or_else(|| t!("Changes how the display separates colors."), FilterOutputFeedback::reason)
 }
 
+const RESTORE_FILTER_STRENGTH_ROW: &str = "disp-acc-colorblind-restore-strength";
+
+fn filter_strength_is_zero(cfg: &accessibility::AccessibilityConfig) -> bool {
+    cfg.colorblind_mode != accessibility::ColorblindFilterMode::None && cfg.colorblind_strength == 0.0
+}
+
+fn filter_zero_strength_note() -> &'static str {
+    t!("No effect at 0% filter strength.")
+}
+
+fn restore_filter_strength_label() -> &'static str {
+    t!("Restore Default Filter Strength")
+}
+
+fn accessibility_filter_note(cfg: &accessibility::AccessibilityConfig, feedback: Option<FilterOutputFeedback>) -> &'static str {
+    // This describes the saved preference, never a hardware output receipt.
+    if filter_strength_is_zero(cfg) { filter_zero_strength_note() } else { filter_row_note(feedback) }
+}
+
+fn restore_filter_strength(
+    live: &mut accessibility::AccessibilityConfig,
+    painted_mode: accessibility::ColorblindFilterMode,
+    persist: impl FnOnce(&accessibility::AccessibilityConfig, &accessibility::AccessibilityConfig)
+        -> std::io::Result<accessibility::AccessibilityConfig>,
+) -> std::io::Result<bool> {
+    if live.colorblind_mode != painted_mode || !filter_strength_is_zero(live) {
+        return Ok(false);
+    }
+    let expected = live.clone().sanitized();
+    let mut desired = expected.clone();
+    desired.colorblind_strength = accessibility::DEFAULT_COLORBLIND_STRENGTH;
+    let confirmed = persist(&expected, &desired)?;
+    if confirmed.colorblind_strength != desired.colorblind_strength {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "filter strength readback differed"));
+    }
+    *live = confirmed;
+    Ok(true)
+}
+
 impl NightOutputProtection {
     fn at_wake(self, painted: u64, current: u64) -> Self {
         if painted == current { self } else { Self::UnknownOutput }
@@ -8377,7 +8416,8 @@ fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_
         choice(
             "disp-acc-colorblind",
             t!("Colorblind Filter"),
-            if steam_ui { filter_row_note(filter_feedback) }
+            if steam_ui && !unavailable { accessibility_filter_note(&bp.settings.accessibility_cfg, filter_feedback) }
+            else if steam_ui { filter_row_note(filter_feedback) }
             else { t!("Accessibility") },
             cb_mode.label(i18n::language()).to_string(),
             cb_idx == 0,
@@ -8407,6 +8447,37 @@ fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_
             }),
         ),
     ];
+    if native_appearance && !unavailable && ticket.is_some() && filter_strength_is_zero(&bp.settings.accessibility_cfg) {
+        rows.push(action_row(RESTORE_FILTER_STRENGTH_ROW, icons::REFRESH, restore_filter_strength_label(),
+            act(move |bp, f, ctx| {
+                if settings_dropdown_open(bp) || !appearance_edit_allowed(bp, f, ctx, ticket) { return; }
+                match restore_filter_strength(&mut bp.settings.accessibility_cfg, cb_mode,
+                    display_ergonomics::commit_accessibility_appearance)
+                {
+                    Ok(true) => {
+                        let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
+                            ctx, &f.app.prefs, &bp.settings.accessibility_cfg,
+                        );
+                        let restore = Id::unique(("bp-set-row", ACCESSIBILITY, RESTORE_FILTER_STRENGTH_ROW));
+                        if bp.focus.current.or(bp.settings.last_focus) == Some(restore) {
+                            let filter = Id::unique(("bp-set-row", ACCESSIBILITY, "disp-acc-colorblind"));
+                            bp.focus.take_press();
+                            bp.focus.redirect_direction(filter);
+                            bp.settings.last_focus = Some(filter);
+                            bp.settings.last_row_index = None;
+                            bp.settings.rows_paused = None;
+                            bp.settings.pending_step = None;
+                        }
+                        ctx.request_repaint();
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        recheck_appearance_after_failed_save(bp, f, ctx, ticket);
+                        display_save_error(f.actions, t!("Could not save accessibility settings."), error);
+                    }
+                }
+            })));
+    }
     if let Some(ctx) = ctx && bp.settings.section == ACCESSIBILITY {
         if unavailable {
             retire_accessibility_scale_preview(bp, ctx);
@@ -8532,6 +8603,37 @@ mod w52_filter_output_feedback_tests {
     }
 
     #[test]
+    fn m44z_zero_filter_preference_is_local_and_explicitly_restored_after_readback() {
+        let mut cfg = accessibility::AccessibilityConfig::default();
+        cfg.colorblind_mode = Mode::Tritanopia;
+        cfg.colorblind_strength = 0.0;
+        cfg.set_ui_text_scale_pct(125);
+        let zero = cfg.clone();
+        assert_eq!(filter_output_feedback(cfg.colorblind_mode, cfg.colorblind_strength, sdr()), None);
+        assert_eq!(accessibility_filter_note(&cfg, None), filter_zero_strength_note());
+        assert!(!restore_filter_strength(&mut cfg, Mode::Protanopia, |_, _| panic!("stale filter edit")).unwrap());
+        assert_eq!(cfg, zero);
+        assert!(restore_filter_strength(&mut cfg, Mode::Tritanopia, |_, _|
+            Err(std::io::ErrorKind::WouldBlock.into())).is_err());
+        assert!(restore_filter_strength(&mut cfg, Mode::Tritanopia, |expected, _|
+            Ok(expected.clone())).is_err());
+        assert_eq!(cfg, zero);
+        assert!(restore_filter_strength(&mut cfg, Mode::Tritanopia, |expected, desired| {
+            assert_eq!(*expected, zero);
+            let mut only_strength = zero.clone();
+            only_strength.colorblind_strength = accessibility::DEFAULT_COLORBLIND_STRENGTH;
+            assert_eq!(*desired, only_strength);
+            Ok(only_strength)
+        }).unwrap());
+        assert_eq!(accessibility_filter_note(&cfg, Some(Status::Approximate)), Status::Approximate.reason());
+        assert!(!restore_filter_strength(&mut cfg, Mode::Tritanopia, |_, _| panic!("duplicate restore")).unwrap());
+        cfg.colorblind_mode = Mode::None;
+        cfg.colorblind_strength = 0.0;
+        assert_eq!(accessibility_filter_note(&cfg, None), filter_row_note(None));
+        assert!(!restore_filter_strength(&mut cfg, Mode::None, |_, _| panic!("disabled filter")).unwrap());
+    }
+
+    #[test]
     fn w52_filter_output_reasons_fit_native_dropdown_note_at_each_scale() {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
@@ -8547,7 +8649,7 @@ mod w52_filter_output_feedback_tests {
                     let room = cols.label_right - cols.label_left;
                     assert!(room > 0.0 && cols.label_right < cols.selector_left);
                     for reason in [
-                        filter_row_note(None), Status::HdrPaused.reason(), Status::ProtectionOnly.reason(),
+                        filter_row_note(None), filter_zero_strength_note(), Status::HdrPaused.reason(), Status::ProtectionOnly.reason(),
                         Status::Unconfirmed.reason(), Status::DirectScanoutPaused.reason(), Status::Approximate.reason(),
                         "Seule une teinte approximative des couleurs de l'écran est disponible.",
                     ] {

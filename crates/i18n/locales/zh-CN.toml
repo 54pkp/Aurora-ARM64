@@ -7631,6 +7631,8 @@
 "Filter paused during direct scanout." = "直接扫描输出期间滤镜暂停。"
 "Filter paused while HDR is active." = "HDR 生效期间滤镜暂停。"
 "Only approximate color tint is available." = "仅可使用近似色调。"
+"No effect at 0% filter strength." = "滤镜强度为 0%，不产生效果。"
+"Restore Default Filter Strength" = "恢复默认滤镜强度"
 "Copy availability recheck failed." = "未能重新检查副本是否可用。"
 "No verified CPU, GPU or system power-limit range or readback." = "CPU、GPU 和系统的功耗上限范围及当前上限读数均未得到验证。"
 "Use a performance profile for policy, not watts." = "用性能配置选择电源策略，而不是设置具体瓦数。"

@@ -7634,6 +7634,8 @@
 "Filter paused during direct scanout." = "Le filtre est suspendu pendant l’affichage direct."
 "Filter paused while HDR is active." = "Le filtre est suspendu tant que le HDR est actif."
 "Only approximate color tint is available." = "Seule une teinte approximative est disponible."
+"No effect at 0% filter strength." = "À 0 %, le filtre n’a aucun effet."
+"Restore Default Filter Strength" = "Rétablir l’intensité par défaut du filtre"
 "Copy availability recheck failed." = "Impossible de vérifier à nouveau la disponibilité de l’exemplaire."
 "No verified CPU, GPU or system power-limit range or readback." = "Pour le CPU, le GPU et le système, ni la plage de réglage de la limite de puissance ni sa valeur mesurée ne sont vérifiées."
 "Use a performance profile for policy, not watts." = "Un profil de performances sert à choisir une politique d’alimentation, pas à fixer une limite en watts."
