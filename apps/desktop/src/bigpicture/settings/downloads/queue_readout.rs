@@ -233,7 +233,7 @@ fn read_snapshot_with_cancelled_history(
                     format!("{} · {}", t!("The last download did not finish."), issue.label())),
             Outcome::Cancelled => t!("Download canceled.").to_owned(),
         })
-    }, rate, sampled, waiting_membership, cancelled_history, frame.worker);
+    }, rate, sampled, waiting_membership, cancelled_history, frame.worker, frame.queue_published);
     disclose_warning(rows, warning, mode == SnapshotMode::Ready, state.online())
 }
 
@@ -845,7 +845,21 @@ fn project_with_terminal_and_waiting(
     waiting_membership: impl Fn(AppId) -> bool,
 ) -> Vec<Row> {
     project_with_cancelled_history(state,held,worker,mode,queue_order,terminal,rate,sampled,
-        waiting_membership,&[],None)
+        waiting_membership,&[],None,true)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn unresolved_queue_ids(
+    raw: &[AppId], visible: &BTreeSet<AppId>, mode: SnapshotMode, queue_published: bool,
+) -> bool {
+    raw.iter().any(|id| {
+        // Before the new online queue has published, retained same-owner raw
+        // IDs alone describe loading, not a contradiction in current data.
+        // A published mismatch, an offline count, and an invalid zero ID
+        // still fail closed; the independent row conflict checks are unchanged.
+        *id == 0 || ((mode != SnapshotMode::CatalogPending || queue_published)
+            && !visible.contains(id))
+    })
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -857,6 +871,7 @@ fn project_with_cancelled_history(
     waiting_membership: impl Fn(AppId) -> bool,
     cancelled_history: &[crate::builtin::downloads::NativeCancelledObservation],
     worker_ticket: Option<(AppId,u64)>,
+    queue_published: bool,
 ) -> Vec<Row> {
     // Held wins the ordinary row's display precedence, not the authority to
     // claim a complete queue. Check both observed queue views before either
@@ -972,11 +987,8 @@ fn project_with_cancelled_history(
     let unresolved = snapshot_conflict || state.downloads.iter().any(|(&id, d)| {
         id == 0 || id != d.app_id || !visible.contains(&id)
             || (d.error.is_some() && d.phase != Phase::Failed)
-    }) || held.contains_key(&0) || state.download_queue.iter().any(|id| {
-        // An unpublished raw AppID is not a row, but its absence prevents
-        // a complete preview count. Keep the identity hidden until admitted.
-        *id == 0 || !visible.contains(id)
-    });
+    }) || held.contains_key(&0)
+        || unresolved_queue_ids(&state.download_queue, &visible, mode, queue_published);
     let status = if mode == SnapshotMode::CatalogPending {
             if unresolved { format!("{} · {}", t!("Loading…"), t!("Unknown")) }
             else { t!("Loading…").to_owned() }
@@ -2150,6 +2162,62 @@ mod tests {
             vec![(t!("Downloads"), t!("Read-only")), ("#73", t!("Queued"))]);
     }
 
+
+
+    #[test]
+    fn w53_same_owner_unpublished_queue_cache_is_loading_not_current_conflict() {
+        use crate::builtin::downloads::NativeQueueFrame;
+        use client::{Event, Link};
+        let mut state = session();
+        state.account = "fixture".into();
+        state.launch_epoch = 8;
+        state.link = Link::Online;
+        state.apply(&Event::DownloadQueue(vec![72]));
+        // Same account, new login/launch epoch: State deliberately keeps the
+        // raw cache but the new native queue publication has not arrived.
+        state.apply(&Event::LoggedIn { steam_id: 5, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 5, epoch: 9 });
+        assert_eq!((state.steam_id, state.launch_epoch), (5, 9));
+        assert_eq!(state.download_queue, vec![72]);
+
+        let mut frame = NativeQueueFrame { worker: None, current: None, upcoming: vec![],
+            queue_published: false, catalog_ready: true, last_result: None };
+        let render = |state: &client::State, frame: &NativeQueueFrame| read_snapshot(
+            state, true, Some(frame), None, BTreeMap::new,
+            |_| panic!("no worker"), |_| panic!("no live rate"), |_| panic!("no sample"),
+        );
+        assert_eq!(read(&render(&state, &frame)), vec![(t!("Downloads"), t!("Loading…"))]);
+
+        // Offline readout has no loading gate, so a hidden raw orphan must
+        // still prevent a false complete preview (M46L invariant).
+        state.link = Link::Offline;
+        let offline = uncertain_status(false);
+        assert_eq!(read(&render(&state, &frame)), vec![(t!("Downloads"), offline.as_str())]);
+
+        // A *current* queue disagreement during catalog refresh is distinct
+        // from waiting for the first publication; retain the exact Unknown.
+        state.link = Link::Online;
+        frame.catalog_ready = false;
+        frame.queue_published = true;
+        let uncertain = format!("{} · {}", t!("Loading…"), t!("Unknown"));
+        assert_eq!(read(&render(&state, &frame)), vec![(t!("Downloads"), uncertain.as_str())]);
+        frame.catalog_ready = true;
+        assert_eq!(read(&render(&state, &frame)), vec![(t!("Downloads"), t!("Unknown"))]);
+
+        // The newly published current queue replaces the old raw cache.
+        state.apply(&Event::DownloadQueue(vec![73]));
+        frame.upcoming = vec![73];
+        assert_eq!(read(&render(&state, &frame)),
+            vec![(t!("Downloads"), t!("Read-only")), ("#73", t!("Queued"))]);
+        assert_eq!(state.download_queue, vec![73]);
+
+        // A zero ID remains an invalid observation, not an ordinary stale
+        // queue AppID. Do not erase the pre-existing zero-ID guard.
+        frame.queue_published = false;
+        frame.upcoming.clear();
+        state.download_queue = vec![0];
+        assert_eq!(read(&render(&state, &frame)), vec![(t!("Downloads"), uncertain.as_str())]);
+    }
 
     #[test]
     fn storage_gate_is_not_a_failed_transfer_and_distinct_holds_are_localized() {
