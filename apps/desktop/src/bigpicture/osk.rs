@@ -4836,7 +4836,7 @@ pub(super) fn paint_single_line_selection(
 
 /// Bound the actual caret stroke (including its width) to the owner field.
 /// Preserve the original minimum height whenever its local geometry permits.
-fn single_line_caret_stroke(inner: Rect, caret_x: f32) -> Option<(f32, std::ops::RangeInclusive<f32>, f32)> {
+pub(super) fn single_line_caret_stroke(inner: Rect, caret_x: f32) -> Option<(f32, std::ops::RangeInclusive<f32>, f32)> {
     if !inner.is_finite() || inner.width() < 4.0 || inner.height() < 4.0 || !caret_x.is_finite() {
         return None;
     }

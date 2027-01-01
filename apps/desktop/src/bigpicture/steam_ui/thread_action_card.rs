@@ -411,10 +411,13 @@ impl Actions {
             osk::paint_single_line_selection(&p, inner, &self.draft, t!("Reply"), font.clone(), theme,
                 now, true, ed.keyboard.caret, ed.keyboard.activity_selection_range(&self.draft));
             if offer_ime {
-                let cursor_rect = osk::single_line_ime_cursor_rect(
+                let column = osk::single_line_ime_cursor_rect(
                     &p.with_clip_rect(inner), inner, &self.draft, font, theme.text, ed.keyboard.caret,
                 );
-                ime_target = Some((inner, cursor_rect));
+                let clip = inner.intersect(p.clip_rect());
+                if let Some((x, y, width)) = osk::single_line_caret_stroke(clip, column.left()) {
+                    ime_target = reply_ime_stroke(clip, x, y, width).map(|cursor| (inner, cursor));
+                }
             }
         }
         if let Some((field, inner)) = detail_field {
@@ -443,7 +446,8 @@ impl Actions {
                 Color32::from_rgb(255, 183, 160), notice.width());
         }
         if let Some((rect, cursor_rect)) = ime_target
-            && rect.is_finite() && rect.is_positive() && cursor_rect.is_finite()
+            && rect.is_finite() && rect.is_positive() && rect.contains_rect(cursor_rect)
+            && cursor_rect.is_finite() && cursor_rect.is_positive()
         {
             let to_global = ctx.layer_transform_to_global(ui.layer_id()).unwrap_or_default();
             ctx.output_mut(|out| {
@@ -502,6 +506,17 @@ fn reply_scroll_y(previous: f32, body: f32, view: f32, top: f32, bottom: f32) ->
     offset.clamp(0.0, (body - view).max(0.0))
 }
 
+// The native candidate window needs the area of the painted stroke. A galley
+// insertion column has zero width even when the caret is fully visible.
+fn reply_ime_stroke(clip: Rect, x: f32, y: std::ops::RangeInclusive<f32>, width: f32) -> Option<Rect> {
+    let stroke = Rect::from_min_max(
+        pos2(x - width * 0.5, *y.start()), pos2(x + width * 0.5, *y.end()),
+    );
+    if !clip.is_finite() || !stroke.is_finite() { return None; }
+    let visible = stroke.intersect(clip);
+    visible.is_positive().then_some(visible)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_wrapped_reply(
     p: &egui::Painter, inner: Rect, text: &str, font: egui::FontId,
@@ -556,13 +571,31 @@ fn paint_wrapped_reply(
     };
     let x = caret.left().clamp(inner.left() + pad, (inner.right() - pad).max(inner.left() + pad));
     let y = caret.top().max(inner.top())..=caret.bottom().min(inner.bottom());
-    if !y.is_empty() {
-        p.vline(x, y, egui::Stroke::new(stroke_width, accent.gamma_multiply(blink)));
+    if y.is_empty() { return None; }
+    p.vline(x, y.clone(), egui::Stroke::new(stroke_width, accent.gamma_multiply(blink)));
+    reply_ime_stroke(clip, x, y, stroke_width)
+}
+
+#[cfg(test)]
+#[test]
+fn w53_reply_native_cursor_uses_only_visible_caret_ink() {
+    let field = Rect::from_min_max(pos2(15.25, 10.5), pos2(60.75, 33.5));
+    for column in [field.left(), field.center().x, field.right()] {
+        let (x, y, width) = osk::single_line_caret_stroke(field, column).unwrap();
+        let cursor = reply_ime_stroke(field, x, y.clone(), width).unwrap();
+        assert!(field.contains_rect(cursor) && cursor.is_positive());
+        assert_eq!(cursor.center().x, x);
+        assert_eq!(cursor.width(), width);
+        assert_eq!((cursor.top(), cursor.bottom()), (*y.start(), *y.end()));
     }
-    let cx = x.clamp(clip.left(), clip.right());
-    let top = caret.top().clamp(clip.top(), clip.bottom());
-    let bottom = caret.bottom().clamp(top, clip.bottom());
-    Some(Rect::from_min_max(pos2(cx, top), pos2(cx, bottom)))
+    // Wrapped caret partially revealed on a fractional clip. Never move an
+    // offscreen caret to the edge and present it as an active input target.
+    assert_eq!(reply_ime_stroke(field, 15., 4.0..=29., 2.),
+        Some(Rect::from_min_max(field.min, pos2(16., 29.))));
+    for (x, y, width) in [(14., 12.0..=24., 2.), (32., 0.0..=10.5, 2.),
+        (32., 20.0..=20., 2.), (32., 12.0..=25., 0.), (f32::NAN, 12.0..=25., 2.)] {
+        assert_eq!(reply_ime_stroke(field, x, y, width), None);
+    }
 }
 
 #[cfg(test)]
