@@ -592,6 +592,8 @@ impl IndexedCopy {
     }
 }
 
+type MemberIncarnations = BTreeMap<SteamId, (FamilyRole, u64)>;
+
 /// Reducer-owned index of one coherent, signed-in roster and copy snapshot.
 /// Different family, role, member, catalogue or preference retires authority.
 /// Borrowed reports and changed owner pools retire affected occupancy too;
@@ -601,7 +603,7 @@ pub struct TrustedCopyIndex {
     scope: FamilyGuardScope,
     revision: std::sync::Arc<()>,
     // A same-ID, same-role rejoin is a different membership incarnation.
-    members: BTreeMap<SteamId, (FamilyRole, u64)>,
+    members: std::sync::Arc<MemberIncarnations>,
     apps: BTreeMap<AppId, IndexedCopy>,
     // Negative-only provenance: a reported or retired app is not a never-seen row.
     missing_fenced: BTreeSet<AppId>,
@@ -611,7 +613,7 @@ impl TrustedCopyIndex {
     fn from_state(state: &State) -> Option<Self> {
         let (me, group) = verified_family(state)?;
         let scope = family_guard_scope(state)?;
-        let members: BTreeMap<_, _> = group.members.iter()
+        let members: MemberIncarnations = group.members.iter()
             .map(|m| (m.steam_id, (m.role, m.joined))).collect();
         // Index the preferred reply once rather than scanning the catalogue for each app.
         let verified = group.preferred_lenders_verified();
@@ -645,7 +647,7 @@ impl TrustedCopyIndex {
         let missing_fenced = observed.iter().filter_map(|(&id, row)|
             row.as_ref().is_none_or(|copy| copy.rejected_selection).then_some(id)).collect();
         let apps = observed.into_iter().filter_map(|(id, row)| row.map(|row| (id, row))).collect();
-        Some(Self { scope, revision: std::sync::Arc::new(()), members, apps, missing_fenced })
+        Some(Self { scope, revision: std::sync::Arc::new(()), members: members.into(), apps, missing_fenced })
     }
 }
 
@@ -997,6 +999,9 @@ struct FamilyRecheckKey {
     group: u64,
     app: AppId,
     source: CopySource,
+    // Compare the verified roster by value: actor and UI reduce it independently.
+    // A repeat of the same owner/holder IDs after a rejoin is not the old read.
+    members: std::sync::Arc<MemberIncarnations>,
     owners: Vec<SteamId>,
     // None is an omitted/retired app row, never an observed empty row.
     holders: Option<Vec<FamilyPlayingMember>>,
@@ -1033,7 +1038,7 @@ impl FamilyRecheckKey {
         }
         Some(Self { kind, owner: index.scope.steam_id, epoch: state.launch_epoch,
             group: index.scope.family_id, app, source: status.source,
-            owners: row.owners.clone(), holders: report.map(|(rows, _)| rows.to_vec()) })
+            members: index.members.clone(), owners: row.owners.clone(), holders: report.map(|(rows, _)| rows.to_vec()) })
     }
 }
 
@@ -3115,6 +3120,93 @@ mod tests {
         assert_eq!(inspect(&s, app_a).copy_counts(), None);
         assert!(copy_occupancy(&s, app_a).is_none());
         assert!(!offer_a.matches(&s));
+    }
+
+
+    #[test]
+    fn w53_m43h_busy_recheck_cannot_cross_a_holder_rejoin() {
+        let (me, group, app) = (7, 42, 947);
+        let mut catalogue = make_family(group, &[me, 8, 9, 10], vec![
+            SharedApp { app_id: app, owners: vec![8, 9], ..Default::default() },
+        ], vec![(app, 8)]);
+        let mut ui = logged_in_state(me, catalogue.clone());
+        ui.launch_epoch = 31;
+        let actor = FamilyLaunchSnapshot::connected(me, 31);
+        let publish = |ui: &mut State, event: Event| {
+            ui.apply(&event);
+            actor.observe(&event);
+        };
+        let library = |status| Event::Family { steam_id: me, result: Ok(status) };
+        let running = |players| Event::FamilyRunningApps { steam_id: me, family_id: group,
+            apps: vec![FamilyRunningApp { app_id: app, playing_members: players }] };
+        let busy = || running(vec![FamilyPlayingMember { member: 10, owner: 8 }]);
+        publish(&mut ui, library(catalogue.clone()));
+        publish(&mut ui, busy());
+        let old = FamilyRecheckOffer::current(&ui, app).unwrap();
+        let (pending, _keep_popup_alive, _) = FamilyRecheckRequest::new(old.clone());
+        assert!(actor.authorizes_recheck(&pending));
+
+        // Reordering an equivalent catalogue or the old holder going offline
+        // does not release copy 8. Copy 9 is free, not a substitute.
+        catalogue.family.as_mut().unwrap().members.reverse();
+        publish(&mut ui, library(catalogue.clone()));
+        publish(&mut ui, Event::Personas(vec![Persona { steam_id: 10,
+            state: PersonaState::Offline, ..Default::default() }]));
+        assert!(old.matches(&ui) && actor.authorizes_recheck(&pending));
+        assert_eq!(copy_occupancy(&ui, app).unwrap().reported_holder(8), Some(10));
+        assert_eq!(inspect(&ui, app).copy_counts(), Some((1, 2)));
+        assert_eq!(actor.worker_block_reason(me, 31, app), Some("Preferred copy in use"));
+
+        // The hidden popup still owns its lease. The same player ID re-joins,
+        // then an identical report arrives before the popup paints again.
+        let holder = catalogue.family.as_mut().unwrap().members.iter_mut()
+            .find(|member| member.steam_id == 10).unwrap();
+        holder.joined += 1;
+        publish(&mut ui, library(catalogue));
+        assert!(copy_occupancy(&ui, app).is_none());
+        assert_eq!(inspect(&ui, app).availability, Availability::Unknown);
+        publish(&mut ui, busy());
+        assert!(!old.matches(&ui));
+        assert!(!actor.authorizes_recheck(&pending), "old holder incarnation must not own the new read");
+        let fresh = FamilyRecheckOffer::current(&ui, app).unwrap();
+        let (new_read, lease, _) = FamilyRecheckRequest::new(fresh);
+        assert!(actor.authorizes_recheck(&new_read));
+        assert_eq!(actor.worker_block_reason(me, 31, app), Some("Preferred copy in use"));
+        drop(lease);
+        assert!(!actor.authorizes_recheck(&new_read));
+
+        publish(&mut ui, running(vec![]));
+        assert_eq!(copy_occupancy(&ui, app).unwrap().reported_holder(8), None);
+        assert_eq!(inspect(&ui, app).copy_counts(), Some((2, 2)));
+        assert_eq!(actor.worker_block_reason(me, 31, app), None);
+    }
+
+    #[test]
+    fn w53_m43h_missing_copy_recheck_cannot_cross_a_viewer_role_change() {
+        let (me, app) = (7, 948);
+        let mut catalogue = make_family(42, &[me, 8], vec![
+            SharedApp { app_id: app, owners: vec![8], ..Default::default() },
+        ], vec![]);
+        let mut ui = logged_in_state(me, catalogue.clone());
+        ui.launch_epoch = 32;
+        let actor = FamilyLaunchSnapshot::connected(me, 32);
+        let library = |status| Event::Family { steam_id: me, result: Ok(status) };
+        actor.observe(&library(catalogue.clone()));
+        let old = FamilyRecheckOffer::current_availability(&ui, app).unwrap();
+        let (pending, _keep_popup_alive, _) = FamilyRecheckRequest::new(old.clone());
+        assert!(actor.authorizes_recheck(&pending));
+        catalogue.role = FamilyRole::Child;
+        catalogue.family.as_mut().unwrap().members[0].role = FamilyRole::Child;
+        let updated = library(catalogue);
+        ui.apply(&updated);
+        actor.observe(&updated);
+        assert!(!old.matches(&ui));
+        assert!(!actor.authorizes_recheck(&pending), "missing row is not the old viewer's read");
+        let new = FamilyRecheckOffer::current_availability(&ui, app).unwrap();
+        let (current, _lease, _) = FamilyRecheckRequest::new(new);
+        assert!(actor.authorizes_recheck(&current));
+        assert_eq!(inspect(&ui, app).availability, Availability::Unknown);
+        assert_eq!(actor.worker_block_reason(me, 32, app), Some("Game is unavailable"));
     }
 
     #[test]
