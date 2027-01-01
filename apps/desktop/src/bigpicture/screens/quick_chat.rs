@@ -1099,6 +1099,233 @@ mod tests {
         println!("{DONE}");
     }
 
+
+    #[test]
+    fn w53_quick_chat_live_slot_readback_rejects_late_edges_and_accepts_one_fresh_edit() {
+        const CHILD: &str = "AURORA_W53_QUICK_SLOT_REVISION_CHILD";
+        const DONE: &str = "W53_QUICK_SLOT_REVISION_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_quick_chat_live_slot_readback_rejects_late_edges_and_accepts_one_fresh_edit");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"]
+            {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        with_quick_chat_replay_fixture(
+            || crate::app::SteamApp::new(
+                &eframe::CreationContext::_new_kittest(egui::Context::default()), None),
+            run_quick_chat_slot_revision_cases,
+        );
+        println!("{DONE}");
+    }
+
+    // Like the frozen chat-history replay fixture, park heavyweight values
+    // across a ready await in a pinned heap frame. Build the empty frame
+    // before polling so packing, construction and painting do not stack up.
+    // No executor, extra thread or test-runner stack override is needed.
+    #[inline(never)]
+    fn quick_chat_replay_frame<T>(
+        make: impl FnOnce() -> T,
+        visit: impl FnOnce(&mut T),
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()>>> {
+        Box::pin(async move {
+            let mut value = make();
+            std::future::ready(()).await;
+            visit(&mut value);
+        })
+    }
+
+    fn with_quick_chat_replay_fixture<T>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T)) {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let mut frame = quick_chat_replay_frame(make, visit);
+        match frame.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(()) => {}
+            Poll::Pending => unreachable!("quick-chat replay has no pending work"),
+        }
+    }
+
+    #[inline(never)]
+    fn run_quick_chat_slot_revision_cases(app: &mut crate::app::SteamApp) {
+        assert!(app.demo);
+        app.demo = false;
+        with_quick_chat_replay_fixture(client::State::default, |fresh| {
+            std::mem::swap(&mut app.state, fresh);
+        });
+        let account = 41;
+        let target = ChatTarget::Friend(42);
+        app.state.steam_id = account;
+        app.state.launch_epoch = 17;
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.link = client::Link::Online;
+        app.state.friends.insert(42, model::Relationship::Friend);
+
+        let emoji = "\u{1f469}\u{1f3fd}\u{200d}\u{1f680} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        // A cleared override reads the localized default, not the old phrase
+        // or an empty string. Exercise both routes independently.
+        for (replacement, late_touch) in [(emoji, true), ("", false)] {
+            with_quick_chat_replay_fixture(BigPicture::default, |bp| {
+                replay_quick_chat_slot_revision_case(
+                    app, bp, account, target, emoji, replacement, late_touch,
+                );
+            });
+        }
+
+        #[inline(never)]
+        fn replay_quick_chat_slot_revision_case(
+            app: &mut crate::app::SteamApp,
+            bp: &mut BigPicture,
+            account: u64,
+            target: ChatTarget,
+            emoji: &str,
+            replacement: &str,
+            late_touch: bool,
+        ) {
+            use crate::bigpicture::{Page, osk::ActivityCursor, osk_prefs::quick_chat::{
+                VisitRead, snapshot, visit_fixture::Fixture, visit_snapshot,
+            }};
+            use egui::{Event, RawInput, TouchPhase};
+
+            let enter = |pressed, repeat| Event::Key {
+                key: egui::Key::Enter, physical_key: None, pressed, repeat,
+                modifiers: egui::Modifiers::NONE,
+            };
+
+            let prefs = Fixture::warm(account);
+            let reload = |value| {
+                prefs.external_edit(account, value);
+                let visit = VisitRead::default();
+                assert!(visit_snapshot(account, &visit).is_none());
+                prefs.take_load().expect("synthetic owner-local reload")();
+                assert_eq!(visit_snapshot(account, &visit), snapshot(account));
+                snapshot(account).expect("published synthetic snapshot")
+            };
+            let before = reload("old synthetic phrase");
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts_with(&ctx, false);
+            let mut textures = FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 480.0));
+            let view = screen.shrink2(vec2(24.0, 24.0));
+            let scale = 1.5;
+            let ((_, rects, _), _) = fit_slot_layout(view, scale).unwrap();
+            let touch = |phase| Event::Touch {
+                device_id: egui::TouchDeviceId(9), id: egui::TouchId(3),
+                phase, pos: rects[0].center(), force: None,
+            };
+
+            let original = "draft e\u{301} / ";
+            bp.active = true;
+            bp.open(Page::Chat(target), 1.0);
+            bp.chat_for = Some(target);
+            bp.drafts.bind(account);
+            bp.drafts.select(Some(target));
+            bp.drafts.text = original.into();
+            let editor = Id::unique(("bp-osk-chat", target));
+            bp.osk.sync_target(editor, original);
+            bp.osk.restore_activity_cursor(original,
+                ActivityCursor::capture(original, original.chars().count(), None, false));
+
+            let mut paint = |bp: &mut BigPicture, set: &QuickSet, open, back, events: Vec<Event>| {
+                let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                let mut actions = Vec::new();
+                let mut drawn = false;
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(now),
+                    events, focused: true, ..Default::default() }, |ui| {
+                    let confirm = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    bp.focus.begin(ui, None, confirm);
+                    bp.drafts.observe_reader(ui.ctx(), &app.state, 1, bp.page_focus_epoch, target, true);
+                    bp.drafts.render_connected(target, true);
+                    if back {
+                        bp.back(now);
+                        bp.drafts.cancel_quick_chat(ui.ctx(), &app.state, target, &mut bp.osk);
+                    }
+                    if open && let Some(cursor) = bp.osk.activity_cursor(editor, &bp.drafts.text) {
+                        bp.chat_emoticon_picker = bp.drafts.begin_quick_chat(ui.ctx(), &app.state,
+                            target, set.clone(), cursor, bp.osk.composing());
+                        if bp.chat_emoticon_picker {
+                            bp.focus.redirect_direction(slot_id(target, 0));
+                        }
+                    }
+                    if bp.chat_emoticon_picker {
+                        let f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                            s: scale, view, pad: 0.0, now, x: false, y: false,
+                            lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                        drawn = draw(bp, ui, &f, target, set, view.left(), view.right(),
+                            view.bottom(), view.top()).is_some();
+                    }
+                });
+                textures.finish(&mut out);
+                assert!(actions.is_empty(), "fixture cannot enqueue a send or external action");
+                drawn
+            };
+
+            assert!(!paint(bp, &before, false, false, vec![]));
+            assert!(paint(bp, &before, true, false, vec![]));
+            assert!(paint(bp, &before, false, false, vec![]));
+            if late_touch {
+                assert!(paint(bp, &before, false, false, vec![touch(TouchPhase::Start)]));
+            }
+            let after = reload(replacement);
+            assert_ne!(before, after);
+            assert_ne!(before.slots[0], after.slots[0]);
+            if replacement.is_empty() {
+                assert!(!after.slots[0].is_empty(), "clearing an override restores the default");
+            } else {
+                assert_eq!(after.slots[0], emoji);
+            }
+            let late = if late_touch { touch(TouchPhase::End) } else { enter(true, false) };
+            // Touch: host still holds the previous paint snapshot, so only the
+            // final edit's authoritative reread can reject the release.
+            // Keyboard: host already sees the cleared/replaced projection.
+            let host_read = if late_touch { &before } else { &after };
+            assert_eq!(paint(bp, host_read, false, false, vec![late]), late_touch);
+            assert_eq!(bp.drafts.text, original);
+            if late_touch {
+                assert!(!paint(bp, &after, false, false, vec![]));
+            }
+            assert!(!paint(bp, &after, false, true, vec![enter(false, false)]));
+            assert_eq!(bp.page(), Page::Chat(target));
+            assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
+            assert_eq!(bp.osk.caret, original.chars().count());
+
+            for _ in 0..3 {
+                assert!(!paint(bp, &after, false, false, vec![]));
+            }
+            // Opening while native IME owns a Pinyin preedit must leave the
+            // composer undisturbed, not turn an old confirmation into a pick.
+            bp.drafts.system_preedit(true);
+            assert!(!paint(bp, &after, true, false, vec![enter(true, false)]));
+            assert_eq!(bp.drafts.text, original);
+            bp.drafts.system_preedit(false);
+            assert!(!paint(bp, &after, false, false, vec![enter(false, false)]));
+
+            assert!(paint(bp, &after, true, false, vec![]));
+            assert!(paint(bp, &after, false, false, vec![]));
+            assert!(paint(bp, &after, false, false, vec![enter(true, false)]));
+            let expected = format!("{original}{}", after.slots[0]);
+            assert_eq!(bp.drafts.text, expected);
+            assert!(!bp.chat_emoticon_picker);
+            assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
+            assert!(!paint(bp, &after, false, false, vec![enter(true, true)]));
+            assert_eq!(bp.drafts.text, expected);
+            assert!(bp.drafts.take_send(account, target, true, false).is_none());
+        }
+    }
+
     #[test]
     fn composer_buttons_and_eight_slots_fit_at_scale() {
         for span in [100.0, 250.0, 500.0] {
