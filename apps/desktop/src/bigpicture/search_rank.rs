@@ -601,6 +601,14 @@ fn normalize_into(text: &str, out: &mut String) {
 #[inline]
 pub(crate) fn fold_keyboard_char(ch: char) -> char {
     match ch {
+        // Use canonical letter starters before combining marks are composed.
+        // Lowercasing these afterward would miss e.g. Kelvin sign + acute.
+        '\u{2126}' => 'Ω', // Ohm sign
+        '\u{212a}' => 'K', // Kelvin sign
+        '\u{212b}' => 'Å', // Angstrom sign
+        // In caseless search, final and medial sigma share a key. Retain
+        // uppercase Sigma here for the acronym word-boundary splitter.
+        'ς' => 'σ',
         // Common keyboard/IME variants should share exact/prefix tiers.
         '\u{2018}' | '\u{2019}' => '\'',
         '\u{2010}' | '\u{2011}' => '-',
@@ -1677,5 +1685,61 @@ mod canonical_greek_search {
             assert!(KeyboardChars::new(&alias.to_string()).eq([nfc]));
         }
         assert_ne!(cmp_normalized("\u{1fbe}", "ι"), Ordering::Equal); // not tonos/dialytika
+    }
+}
+
+#[cfg(test)]
+mod m43b_unicode_search {
+    use super::*;
+    use crate::bigpicture::screens::library_search::Query;
+
+    #[test]
+    fn m43b_search_canonical_singletons_compose_before_mixed_query_ranking() {
+        // An IME/pasted title can use the canonical letter aliases before a mark.
+        // Full-width ASCII must keep using the same ranking and filtering stream.
+        let cases = [
+            ("星K\u{0301}２", "星Ḱ2", "星K2"),
+            ("星Å\u{0301}２", "星Ǻ2", "星Å2"),
+            ("星Ω\u{0301}２", "星Ώ2", "星Ω2"),
+        ];
+        let mut scratch = SearchScratch::default();
+        for (alias, canonical, without_accent) in cases {
+            for (query, exact) in [(alias, canonical), (canonical, alias)] {
+                let prefix = format!("{exact} Deluxe");
+                let rows = [
+                    (without_accent, vec![], true),
+                    (prefix.as_str(), vec![], true),
+                    (exact, vec![], false),
+                    ("Store fallback", vec![], false),
+                ];
+                assert!(Query::new(query).matches(exact), "{query:?} versus {exact:?}");
+                assert!(!Query::new(query).matches(without_accent));
+                assert_eq!(cmp_normalized(query, exact), Ordering::Equal);
+                assert_eq!(CompiledQuery::new(query).match_candidate(exact, None, &mut scratch),
+                    Some(MatchTier::Exact));
+                assert_eq!(CompiledQuery::new(query).match_candidate(&prefix, None, &mut scratch),
+                    Some(MatchTier::Prefix));
+                assert_eq!(ranked_admitted_indices(query, &rows), [2, 1, 0, 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn m43b_search_casefold_rewrite_keeps_exact_before_prefix_and_evidence_scoped() {
+        const EXACT: &str = "星 Κόσμος 2";
+        const PREFIX: &str = "星 Κο\u{0301}σμος ２ Deluxe";
+        const PLAIN: &str = "星 Κοσμος 2";
+        let rows = [
+            (PLAIN, vec![], true),
+            (PREFIX, vec![], true),
+            (EXACT, vec![], false),
+            ("Provider fallback", vec![], false),
+        ];
+        for query in ["星 ΚΟ\u{0301}ΣΜΟΣ ２", "星 Κόσμοσ 2", "星 Κόσμος 2"] {
+            assert_eq!(ranked_admitted_indices(query, &rows), [2, 1, 0, 3]);
+            assert!(Query::new(query).matches(EXACT));
+            assert!(!Query::new(query).matches(PLAIN));
+        }
+        assert_eq!(ranked_admitted_indices("星 Κοσμος 2", &rows), [0, 1, 2, 3]);
     }
 }
