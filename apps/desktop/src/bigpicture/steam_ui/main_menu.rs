@@ -588,6 +588,9 @@ pub(crate) struct MainMenuSelection {
     retired_pointer_down: bool,
     retired_pointer_frame: Option<u64>,
     stamp: Option<MenuPresentation>,
+    // A footer contact is never a physical button and never enters Focus::begin_frame.
+    pub(crate) native_footer_row: Option<Id>,
+    pub(crate) native_footer_epoch: u64,
     // A logical focus witness is not an activation receipt. It survives an
     // unsettled scroll, but only until the next active draw of this same pane.
     recording_focus: Option<(MenuPresentation, Id)>,
@@ -617,7 +620,16 @@ impl MainMenuSelection {
         self.clear();
     }
 
+    pub(crate) fn native_footer_row_available(&self, id: Id) -> bool {
+        self.stamp.is_some_and(|s| s.in_game_drawer) && !self.previous_registration_only
+            && self.previous.iter().filter(|r| r.id == id).count() == 1
+            // Its generation is not included in MainMenuTarget; keep this footer passive.
+            && self.previous.iter().any(|r| r.id == id && !matches!(r.target, MainMenuTarget::SwitchWindows(_)))
+    }
+
     fn clear_presentation(&mut self) {
+        if self.stamp.is_some() { self.native_footer_epoch = self.native_footer_epoch.wrapping_add(1); }
+        self.native_footer_row = None;
         self.stamp = None;
         self.previous.clear();
         self.previous_registration_only = false;
@@ -673,6 +685,7 @@ impl MainMenuSelection {
                 && (MenuPresentation { frame: now.frame, ..before }) == now
         });
         RowAdmission {
+            native_footer_row: self.native_footer_row.take().filter(|_| consecutive && register && now.in_game_drawer),
             download_phase: None,
             scope: now.scope,
             right_pane: now.right_pane,
@@ -685,6 +698,9 @@ impl MainMenuSelection {
 
     fn publish(&mut self, now: MenuPresentation, settled: bool, registration_only: bool) {
         if settled {
+            if self.previous != self.next || self.previous_registration_only != registration_only
+                || !self.stamp.is_some_and(|s| (MenuPresentation { frame: now.frame, ..s }) == now)
+            { self.native_footer_epoch = self.native_footer_epoch.wrapping_add(1); }
             self.stamp = Some(now);
             self.previous_registration_only = registration_only;
             std::mem::swap(&mut self.previous, &mut self.next);
@@ -696,6 +712,7 @@ impl MainMenuSelection {
 }
 
 struct RowAdmission<'a> {
+    native_footer_row: Option<Id>,
     download_phase: Option<&'static str>,
     scope: MainMenuScope,
     right_pane: bool,
@@ -706,6 +723,14 @@ struct RowAdmission<'a> {
 }
 
 impl RowAdmission<'_> {
+    // Consume once even when the matching row has moved, is no longer focused,
+    // or a fresh physical input owns the frame. Never mint a controller witness.
+    fn take_native_footer_select(&mut self, id: Id, focused: Option<Id>, selectable: bool, neutral: bool) -> bool {
+        if self.native_footer_row != Some(id) { return false; }
+        self.native_footer_row = None;
+        focused == Some(id) && selectable && neutral
+    }
+
     // (normally selectable, passive prior geometry for a new pointer down).
     fn presented(&mut self, row: &MainMenuRow, rect: Rect, fully_visible: bool) -> (bool, bool) {
         if !self.register || !fully_visible {
@@ -822,7 +847,11 @@ fn paint_menu_row(
         );
         // The generic focus still registers invisible rows for D-pad navigation.
         // A rejected press is consumed here; it cannot replay once the row lands.
-        let picked = hit.activated && selectable && (!clicked || pointer_ok) && switch_ready;
+        let footer_picked = admission.as_mut().is_some_and(|lane| lane.take_native_footer_select(
+            row.id, focus.current, selectable && ui.is_enabled() && ui.is_visible(),
+            !hit.activated && !clicked && !down && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()),
+        ));
+        let picked = selectable && switch_ready && (footer_picked || (hit.activated && (!clicked || pointer_ok)));
         // Egui moves focus before the owner/geometry ticket is checked. The
         // same rejection applies to a persistent root row after its drawer
         // context changes, not just to commands in the running pane.
@@ -2984,6 +3013,33 @@ mod tests {
     }
 
     #[test]
+    fn m42b_native_footer_select_requires_same_row_focus_geometry_and_neutral_frame() {
+        let id = Id::new("guide-row");
+        let other = Id::new("other");
+        let rect = Rect::from_min_size(pos2(8.0,16.0), vec2(176.0,44.0));
+        let row = MainMenuRow { id, icon:"", label:String::from("Select"), end_mark:"",
+            active_route:false, danger:false, target:MainMenuTarget::Settings };
+        let previous = [PresentedRow { id, target:row.target, rect }];
+        let mut next = Vec::new();
+        let mut gate = RowAdmission { native_footer_row:Some(id), download_phase:None,
+            scope:MainMenuScope { owner:1, login:2, playing_revision:3, page:4, account:None },
+            right_pane:true, register:true, previous:&previous, previous_registration_only:false, next:&mut next };
+        assert!(!gate.take_native_footer_select(other,Some(other),true,true));
+        let stable = gate.presented(&row,rect,true).0;
+        assert!(gate.take_native_footer_select(id,Some(id),stable,true));
+        assert!(!gate.take_native_footer_select(id,Some(id),stable,true), "one tap cannot replay");
+        let moved = gate.presented(&row,rect.translate(vec2(0.0,1.0)),true).0;
+        let replaced = MainMenuRow { target:MainMenuTarget::Power, ..row };
+        let swapped = gate.presented(&replaced,rect,true).0;
+        for (focus,selectable,neutral) in [(Some(other),true,true),(Some(id),moved,true),
+            (Some(id),swapped,true),(Some(id),true,false)] {
+            gate.native_footer_row=Some(id);
+            assert!(!gate.take_native_footer_select(id,focus,selectable,neutral));
+            assert!(!gate.take_native_footer_select(id,Some(id),true,true), "a rejection consumes the original receipt");
+        }
+    }
+
+    #[test]
     fn w38_menu_rows_publish_only_the_current_static_control() {
         let rows = build_idle_menu_rows(&sample_idle_model(MainMenuRoute::Home));
         let ctx = egui::Context::default();
@@ -3036,7 +3092,7 @@ mod tests {
             let previous = [PresentedRow { id: guides.id, target: guides.target, rect },
                 PresentedRow { id: achievements.id, target: achievements.target, rect }];
             let mut next = Vec::new();
-            let mut gate = RowAdmission { download_phase: None, scope: MainMenuScope { owner: 1, login: 2,
+            let mut gate = RowAdmission { native_footer_row: None, download_phase: None, scope: MainMenuScope { owner: 1, login: 2,
                 playing_revision: 3, page: 4, account: None }, right_pane: true,
                 register: true, previous: &previous, previous_registration_only: false, next: &mut next };
             assert_eq!(gate.presented(&new_g, rect, true), (false, false));

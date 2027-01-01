@@ -1615,6 +1615,123 @@ fn footer_fresh_click(ui:&Ui, response:&egui::Response, scope:&FooterScope, pres
         accepted
     })
 }
+/// Only the private native drawer Context owns this ticket. It is never added to
+/// BigPicture.pointer_hint, bridge input, keyboard input or the launcher's queue.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy)]
+struct NativeGuideTicket { frame: u64, owner: Id, menu: Id, edge: Press }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn native_guide_queue_key() -> Id { Id::unique("w53-native-guide-footer-ticket") }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture) fn retire_native_guide_footer(ctx: &egui::Context) {
+    let id = native_guide_queue_key();
+    ctx.data_mut(|d| d.remove::<NativeGuideTicket>(id));
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn native_footer_owner(bp: &BigPicture, ui: &Ui, host: Option<Id>, p: FooterInputPresentation)
+    -> Option<(Id, Id)> {
+    if !bp.active || bp.surface != super::super::PictureSurface::Drawer || !bp.is_steam_skin()
+        || bp.quick_access.is_some() || bp.chat_input_blocked || bp.recording_drawer_blocked()
+        || bp.launch_modal_owns_input() || bp.game_gear_menu.is_some() || bp.library_filter_drawer.is_some()
+        || bp.chat_emoticon_picker || footer_cover_owns_input(bp, ui.ctx())
+        || !ui.is_visible() || !ui.is_enabled() || !ui.clip_rect().is_positive()
+        || ui.input(|i| !i.raw.focused || i.viewport().focused == Some(false) || i.viewport().minimized == Some(true)
+            || super::super::input::primary_projection(&i.raw.events, i.pointer.primary_down() && !i.pointer.primary_pressed()).retired.is_some())
+        || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard() { return None; }
+    let menu = bp.menu.as_ref()?.native_guide_footer_scope()?;
+    Some((host?.with((menu, p.gesture_key(), i18n::language().code())), menu))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture) fn drain_native_guide_footer(bp: &mut BigPicture, ui: &Ui,
+    host: Option<Id>, p: FooterInputPresentation, now: f64, policy: nav_sound::PlaybackPolicy) -> bool {
+    let owner = native_footer_owner(bp, ui, host, p);
+    let Some(ticket) = take_native_guide_ticket(ui, owner) else { return false };
+    bp.menu.as_mut().is_some_and(|m| m.input_native_guide_footer(ticket.menu, ticket.edge, now, policy))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn take_native_guide_ticket(ui: &Ui, owner: Option<(Id, Id)>) -> Option<NativeGuideTicket> {
+    let key = native_guide_queue_key();
+    let ticket = ui.ctx().data_mut(|d| {
+        let ticket = d.get_temp::<NativeGuideTicket>(key);
+        d.remove::<NativeGuideTicket>(key);
+        ticket
+    })?;
+    (ticket.frame.checked_add(1) == Some(ui.ctx().cumulative_frame_nr())
+        && owner == Some((ticket.owner, ticket.menu))
+        && !ui.input(|i| i.raw.events.iter().any(|e| matches!(e,
+            egui::Event::PointerButton { .. } | egui::Event::Touch { .. } | egui::Event::Key { .. } | egui::Event::MouseWheel { .. }
+            | egui::Event::WindowFocused(false))))).then_some(ticket)
+}
+
+/// Paint against the same bottom edge used by the native menu body; only returned
+/// (actually painted) slots get hit targets. Keyboard F2 remains informational.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture) fn draw_native_guide_footer(bp: &BigPicture, ui: &mut Ui, s: f32,
+    screen: Rect, text_factor: f32, host: Option<Id>, p: FooterInputPresentation,
+    status: Option<&str>) -> f32 {
+    let body = super::main_menu::compute_main_menu_bounds(screen, s, true);
+    let bar = Rect::from_min_max(pos2(screen.left(), body.bottom()), screen.max);
+    if !bar.is_positive() { return 0.0; }
+    let Some(menu) = bp.menu.as_ref() else { return 0.0 };
+    let mut hints = Vec::from(menu.running_game_footer_hints());
+    if menu.gap6_main_root() {
+        hints.push(if p.family == GlyphFamily::Keyboard {
+            (Press::QuickAccess, t!("Quick Access").into())
+        } else { (Press::Guide, t!("Menu").into()) });
+    }
+    let prompts: Vec<_> = hints.iter().enumerate().map(|(hint_index,(edge,label))| FooterPrompt {
+        glyph: p.glyph(*edge), label, align_left: false, flashed: false, hint_index,
+    }).collect();
+    let painter = ui.painter().with_clip_rect(bar.intersect(ui.clip_rect()));
+    let slots = paint_footer_chrome_with_text(&painter, bar, &prompts, p.family, s, true, false,
+        ChromeAppearance::ordinary_launcher_main_menu(), None, text_factor);
+    if let Some(status) = status {
+        let x = bar.left() + 18.0*s;
+        let width = slots.first().map_or(bar.right(), |(_,r)|r.left()) - x - 8.0*s;
+        if width > 0.0 {
+            paint::line(&painter, pos2(x,bar.center().y), Align2::LEFT_CENTER, status,
+                w::font_medium(12.0*s), SpPalette::BLUE_8, width);
+        }
+    }
+    let Some((owner, menu_id)) = native_footer_owner(bp, ui, host, p) else { return bar.height(); };
+    let scope = footer_action_scope(bp, ui.ctx());
+    let min_target = (44.0*s).max(paint::MIN_HIT_TARGET_PX);
+    for (i, &(idx,_)) in slots.iter().enumerate() {
+        let (edge, label) = &hints[idx];
+        if !matches!(edge, Press::A | Press::B | Press::Guide)
+            || *edge == Press::A && (!menu.native_guide_footer_selectable()
+                || menu.focus().reader_visible_focus(ui.ctx()).is_none()) { continue; }
+        let hit = painted_footer_hit(&slots, i, bar, ui.clip_rect(), min_target);
+        if !hit.is_positive() { continue; }
+        let id = Id::unique(("native-guide-footer", owner, idx, label));
+        let resp = ui.interact(hit, id, Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        if footer_fresh_click(ui, &resp, &scope, Some(*edge), hit, p.gesture_key()) {
+            let key = native_guide_queue_key();
+            let ticket = NativeGuideTicket { frame:ui.ctx().cumulative_frame_nr(), owner, menu:menu_id, edge:*edge };
+            ui.ctx().data_mut(|d| if d.get_temp::<NativeGuideTicket>(key).is_none() { d.insert_temp(key,ticket); });
+            ui.ctx().request_repaint();
+        }
+    }
+    bar.height()
+}
+
+fn painted_footer_hit(slots: &[(usize, Rect)], i: usize, bar: Rect, clip: Rect, min_target: f32) -> Rect {
+    let item = slots[i].1;
+    let h = item.height().max(min_target).min(bar.height());
+    let top = (item.center().y - 0.5*h).max(bar.top()).min(bar.bottom()-h);
+    let left = i.checked_sub(1).map_or(bar.left(), |j|(slots[j].1.right()+item.left())*0.5);
+    let right = slots.get(i+1).map_or(bar.right(), |(_,r)|(item.right()+r.left())*0.5);
+    Rect::from_min_max(pos2(item.left(),top),pos2(item.right(),top+h))
+        .intersect(bar).intersect(Rect::from_min_max(pos2(left,bar.top()), pos2(right,bar.bottom())))
+        .intersect(clip)
+}
+
 fn queue_footer_press(bp:&mut BigPicture, ctx:&egui::Context, scope:&FooterScope, press:Press) {
     if bp.pointer_hint.is_some() || !scope.allows(Some(press))
         || footer_action_scope(bp, ctx) != *scope || footer_cover_owns_input(bp, ctx) || ctx.will_discard()
@@ -4776,7 +4893,7 @@ fn draw_footer_items_with_menu_cap(
     if !ui.is_enabled() || footer_cover_owns_input(bp, ui.ctx()) { return; }
     let owner = footer_action_scope(bp, ui.ctx());
     let min_target = (44.0 * footer_s).max(paint::MIN_HIT_TARGET_PX);
-    for (i, &(hint_index, item_rect)) in hit_rects.iter().enumerate() {
+    for (i, &(hint_index, _)) in hit_rects.iter().enumerate() {
         let Some((press, label)) = hints.get(hint_index) else {
             continue;
         };
@@ -4801,22 +4918,7 @@ fn draw_footer_items_with_menu_cap(
         if storage_page && matches!(press, Press::X | Press::Y)
             && !settings_storage_edge_allowed(*press, bp.settings_storage_footer(ui.ctx()))
         { continue; }
-        // The legend ink is deliberately offset below the bar's center. Fit
-        // its target inside the reserved band rather than clipping away part
-        // of the minimum touch height on compact viewports.
-        let height = item_rect.height().max(min_target).min(bar_rect.height());
-        let top = (item_rect.center().y - 0.5 * height)
-            .max(bar_rect.top()).min(bar_rect.bottom() - height);
-        let hit = Rect::from_min_max(pos2(item_rect.left(), top), pos2(item_rect.right(), top + height))
-            .intersect(bar_rect);
-        // The paint slots are ordered left-to-right; expanded touch targets
-        // share the gap but never steal a neighbouring action on narrow bars.
-        let left = i.checked_sub(1).map_or(bar_rect.left(), |j|
-            (hit_rects[j].1.right() + item_rect.left()) * 0.5);
-        let right = hit_rects.get(i + 1).map_or(bar_rect.right(), |(_, next)|
-            (item_rect.right() + next.left()) * 0.5);
-        let hit = hit.intersect(Rect::from_min_max(pos2(left, bar_rect.top()), pos2(right, bar_rect.bottom())))
-            .intersect(ui.clip_rect());
+        let hit = painted_footer_hit(&hit_rects, i, bar_rect, ui.clip_rect(), min_target);
         if !hit.is_positive() { continue; }
         let id = Id::unique(("bp-steam-footer", &owner, hint_index, label));
         let id = if !pad_mode && *press == Press::Guide && bp.is_steam_home_page() {

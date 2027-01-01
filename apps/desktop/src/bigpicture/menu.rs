@@ -1625,6 +1625,10 @@ struct RootReopenBookmark {
 }
 
 pub struct Menu {
+    // Single semantic Select from the native footer; never a pad edge.
+    native_footer_select: Option<Id>,
+    native_footer_visit: u64,
+    native_footer_ready: bool,
     guide_pin_fence: Option<GuidePinFence>,
     stop_pad_presentation: Option<(StopScope, u64)>,
     stop_pad_confirm: Option<(StopScope, u64)>,
@@ -1696,6 +1700,11 @@ pub enum Outcome {
 }
 
 impl Menu {
+    fn new_footer_visit() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn retire_stop_review(&mut self) {
         if let Some(ticket) = self.stop_review.take().and_then(|review| review.route.force_ticket()) {
             self.force_cancel_pending = Some(ticket);
@@ -1711,6 +1720,9 @@ impl Menu {
         focus.current = Some(View::Main.default_item());
         Self {
             view: View::Main,
+            native_footer_select: None,
+            native_footer_visit: Self::new_footer_visit(),
+            native_footer_ready: false,
             guide_pin_fence: None,
             stop_review: None,
             stop_parent_scope: None,
@@ -1915,6 +1927,9 @@ impl Menu {
     }
 
     fn set_view(&mut self, view: View) {
+        self.native_footer_visit = Self::new_footer_visit();
+        self.native_footer_ready = false;
+        self.native_footer_select = None;
         self.root_reopen=None;
         // Retain only the exact two edges, including the quarantined return.
         if self.power_return_scroll.as_ref().is_some_and(|b| {
@@ -2364,6 +2379,7 @@ impl Menu {
     }
 
     pub(super) fn cancel_native_pad(&mut self) {
+        self.native_footer_select = None;
         self.stop_pad_confirm = None;
         self.stop_pad_presentation = None;
         // Invalidation while held requires neutrality before a new down;
@@ -2757,6 +2773,56 @@ impl Menu {
         (dir, press)
     }
 
+    // A footer is a pointer source, not a synthetic pad release or keyboard key.
+    // Scope also fences held contacts across a same-route reopen or replaced focus.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn native_guide_footer_scope(&self) -> Option<Id> {
+        if !self.native_footer_ready || self.parent_retired || self.closing.is_some() || self.guide_pin_fence.is_some() || self.cancelled
+            || self.running_back_wait_for_draw || self.wait_pointer_up { return None; }
+        Some(Id::new((self.native_footer_visit, self.opened.to_bits(), std::mem::discriminant(&self.view),
+            self.focus.current, self.scroll.pos.to_bits(), self.scroll.target.to_bits(), self.main_menu_selection.native_footer_epoch)))
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn native_guide_footer_selectable(&self) -> bool {
+        self.ordinary_launcher_chrome() && !self.native_pad_blocks_press()
+            && self.native_guide_footer_scope().is_some()
+            && self.focus.current.is_some_and(|id| self.main_menu_selection.native_footer_row_available(id))
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn input_native_guide_footer(&mut self, scope: Id, edge: Press, now: f64,
+        policy: super::nav_sound::PlaybackPolicy) -> bool {
+        if self.native_guide_footer_scope() != Some(scope) { return false; }
+        match edge {
+            Press::A if self.native_guide_footer_selectable() && self.dir.is_none() && !self.press => {
+                // Not a button on the physical device. The actual renderer still owns
+                // current row visibility, settled geometry and final action admission.
+                self.native_footer_select = self.focus.current;
+                true
+            }
+            Press::B | Press::Guide => {
+                self.press = false;
+                self.dir = None;
+                self.pad_target = None;
+                self.key_down = None;
+                self.key_requested = false;
+                self.finish_native_menu_back(now, policy.with_local_enabled(self.nav_sounds));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn finish_native_menu_back(&mut self, now: f64, policy: super::nav_sound::PlaybackPolicy) {
+        let running = self.stop_from_running_menu || matches!(self.view, View::RunningGame(_)
+            | View::RunningShortcut(_) | View::RunningNotes(_) | View::RunningRecording(_));
+        self.cancel_native_pad();
+        super::nav_sound::play_with_policy(super::nav_sound::Cue::Back, policy);
+        if self.leave_to_parent() { self.fence_after_back(running); }
+        else { self.closing = Some(now); }
+    }
+
     pub(super) fn back_label(&self) -> &'static str {
         if self.view == View::Main { t!("Close") } else { t!("Back") }
     }
@@ -2787,6 +2853,8 @@ impl Menu {
         accessibility_high_contrast: bool,
     ) -> Option<steam_ui::main_menu::MainMenuTarget> {
         ui.input(|i| self.keyboard(now, &i.raw.events));
+        let footer_row = self.native_footer_select.take().filter(|&id| is_ingame && active && extent == 1.0
+            && self.focus.current == Some(id) && self.dir.is_none() && !self.press);
         let keyboard_only = std::mem::take(&mut self.press_keyboard_only);
         let (mut dir, mut press) = self.take_navigation(active);
         if press && keyboard_only {
@@ -2820,6 +2888,7 @@ impl Menu {
             }
             dir = None;
         }
+        self.main_menu_selection.native_footer_row = footer_row;
         self.focus.begin_drawer(ui, dir, press, |_| false, true);
         let stick = std::mem::take(&mut self.stick) * 44.0 * s;
         let stick_input = std::mem::take(&mut self.main_menu_stick_input);
@@ -2829,6 +2898,8 @@ impl Menu {
             matches!(self.view, View::RunningGame(_) | View::RunningShortcut(_)),
             model, shortcut, idle_grid, chrome_body, accessibility_high_contrast,
         );
+        // A draw that did not visit RowAdmission must not replay this pointer edge later.
+        self.main_menu_selection.native_footer_row = None;
         if active && outside && self.dismiss_outside(now) {
             ui.ctx().request_repaint();
             return None;
@@ -2935,13 +3006,7 @@ impl Menu {
                     return Outcome::LeaveBigPicture;
                 }
                 Press::B | Press::Guide | Press::Start => {
-                    self.cancel_native_pad();
-                    super::nav_sound::play_with_policy(super::nav_sound::Cue::Back, policy);
-                    if self.leave_to_parent() {
-                        self.fence_after_back(running);
-                    } else {
-                        self.closing = Some(now);
-                    }
+                    self.finish_native_menu_back(now, policy);
                     return Outcome::None;
                 }
                 _ => {}
@@ -4786,6 +4851,9 @@ pub(super) fn show_with_picture_scale(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let active = active && !switched_window && !switch_failed && menu.game_windows.switching.is_none();
 
+    // Native footer authority comes from this actually visible and settled menu paint.
+    menu.native_footer_ready = bp.surface == super::PictureSurface::Drawer && active && !retired && !animating
+        && ui.is_enabled() && ui.is_visible() && ui.clip_rect().is_positive();
     let cue_before = menu.focus.current;
     let cue_direction = menu.dir.is_some();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -11272,6 +11340,120 @@ mod power_tests {
             assert_eq!(frame(&mut menu, &[], vec![button(false)]), None);
             assert_eq!(menu.closing, Some(2.0), "fresh scrim click at scale {scale}");
         }
+    }
+
+    #[test]
+    fn m42b_native_guide_shared_footer_replays_touch_once_for_current_menu_and_mapping() {
+        use super::super::{PictureSurface, nav_sound::PlaybackPolicy, steam_skin_switch::ActiveSkin};
+        use steam_ui::{chrome, glyphs::PromptPresentation, main_menu::{MainMenuScope, MainMenuTarget, running_game_item_id}};
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let scope = MainMenuScope { owner: 7, login: 2, page: 1, playing_revision: 4, account: None };
+        let model = w26_menu_model(Some(42));
+        for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(language, || {
+                for s in [1.0, 1.5] {
+                    let ctx = egui::Context::default();
+                    ctx.enable_accesskit();
+                    ui::install_fonts(&ctx);
+                    let mut textures = FrameTextures::default();
+                    let mut bp = BigPicture::default();
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    bp.active = true;
+                    bp.surface = PictureSurface::Drawer;
+                    bp.menu = Some(Menu::new(0.0));
+                    let host = Id::new("offline-native-guide");
+                    let pad = |family, swap| PromptPresentation::capture(true, true, || (family, swap));
+                    let odin = pad(None, false);
+                    let ps = pad(Some(paint::GlyphFamily::PlayStation), true);
+                    let xbox = pad(Some(paint::GlyphFamily::Xbox), false);
+                    let edge = |p, down| vec![egui::Event::PointerMoved(p), egui::Event::PointerButton {
+                        pos:p, button:egui::PointerButton::Primary, pressed:down, modifiers:egui::Modifiers::NONE,
+                    }];
+                    let mut frame = |bp:&mut BigPicture, events, host:Option<Id>, presentation, name:&str| {
+                        let mut used = false;
+                        let mut picked = None;
+                        let mut false_controller_witness = false;
+                        let mut band = 0.0;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), focused:true,
+                            events, ..Default::default() }, |ui| {
+                            used |= chrome::drain_native_guide_footer(bp,ui,host,presentation,2.0,PlaybackPolicy::SILENT);
+                            let menu = bp.menu.as_mut().unwrap();
+                            let cancelled = menu.take_frame_cancellation();
+                            let (down, released) = ui.input(|i|(i.pointer.primary_down(),i.pointer.primary_released()));
+                            let active = !menu.pointer_quarantined(down,released) && !cancelled && menu.closing.is_none();
+                            menu.native_footer_ready=active;
+                            let target=menu.draw_steam_main(ui,screen,s,1.0,2.0,active,true,&model,None,None,None,scope,false);
+                            if used && target.is_some() { false_controller_witness |= menu.focus.lens_controller_owned(ui.ctx()); }
+                            if target.is_some() { picked=target; }
+                            band = chrome::draw_native_guide_footer(bp,ui,s,screen,s,host,presentation,None);
+                        });
+                        textures.finish(&mut out);
+                        assert!(!false_controller_witness, "touch is not a controller witness");
+                        assert_eq!(screen.bottom()-band,steam_ui::main_menu::compute_main_menu_bounds(screen,s,true).bottom());
+                        assert!(bp.pointer_hint.is_none() && bp.queued.is_empty(), "native touch never becomes ROOT/pad input");
+                        let nodes=&out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+                        let slot=nodes.iter().filter(|(_,n)| n.role()==egui::Role::Button && n.label()==Some(name))
+                            .filter_map(|(_,n)|n.bounds()).find(|r|r.y0 >= f64::from(screen.bottom()-band)-0.01);
+                        (used, picked, slot.map(|r|pos2(((r.x0+r.x1)*0.5) as f32,((r.y0+r.y1)*0.5) as f32)))
+                    };
+                    let select=t!("Select"); let back=t!("Back");
+                    frame(&mut bp,vec![],Some(host),odin,select);
+                    bp.menu.as_mut().unwrap().focus.current=Some(running_game_item_id());
+                    frame(&mut bp,vec![],Some(host),odin,select);
+                    let (_,_,button)=frame(&mut bp,vec![],Some(host),odin,select);
+                    let button=button.expect("rendered Select");
+                    frame(&mut bp,edge(button,true),Some(host),odin,select);
+                    frame(&mut bp,edge(button,false),Some(host),ps,select);
+                    assert!(!frame(&mut bp,vec![],Some(host),ps,select).0, "old Odin down cannot be spent as PS swapped");
+                    let select_at=frame(&mut bp,vec![],Some(host),ps,select).2.unwrap();
+                    frame(&mut bp,edge(select_at,true),Some(host),ps,select);
+                    frame(&mut bp,edge(pos2(1.0,1.0),false),Some(host),ps,select);
+                    assert!(!frame(&mut bp,vec![],Some(host),ps,select).0, "drag outside must cancel");
+                    let select_at=frame(&mut bp,vec![],Some(host),ps,select).2.unwrap();
+                    frame(&mut bp,edge(select_at,true),Some(host),ps,select);
+                    frame(&mut bp,edge(select_at,false),Some(host),ps,select);
+                    let (used,picked,_) = frame(&mut bp,vec![],Some(host),ps,select);
+                    assert!(used);
+                    assert_eq!(picked,Some(MainMenuTarget::OpenRunningGame(42)));
+                    bp.menu.as_mut().unwrap().set_view(View::RunningGame(42));
+                    let (used,picked,button)=frame(&mut bp,vec![],Some(host),xbox,back);
+                    assert!(!used && picked.is_none());
+                    let button=button.expect("rendered Back");
+                    frame(&mut bp,edge(button,true),Some(host),xbox,back);
+                    frame(&mut bp,edge(button,false),Some(host),xbox,back);
+                    assert!(frame(&mut bp,vec![],Some(host),xbox,back).0);
+                    assert_eq!(bp.menu.as_ref().unwrap().view,View::Main);
+                    assert!(!frame(&mut bp,vec![],Some(host),xbox,t!("Close")).0);
+                    assert!(bp.menu.as_ref().unwrap().closing.is_none(), "nested Back must not close root");
+                    let close=frame(&mut bp,vec![],Some(host),xbox,t!("Close")).2.unwrap();
+                    frame(&mut bp,edge(close,true),Some(host),xbox,t!("Close"));
+                    frame(&mut bp,vec![],None,xbox,t!("Close"));
+                    bp.menu=Some(Menu::new(4.0));
+                    let host2=host.with("reopen");
+                    frame(&mut bp,edge(close,false),Some(host2),xbox,t!("Close"));
+                    assert!(!frame(&mut bp,vec![],Some(host2),xbox,t!("Close")).0);
+                    assert!(bp.menu.as_ref().unwrap().closing.is_none());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn m42b_native_guide_footer_refuses_dangerous_select_and_old_menu_owner() {
+        use super::super::nav_sound::PlaybackPolicy;
+        let mut menu = Menu::new(0.0);
+        menu.nav_sounds = false;
+        menu.native_footer_ready=true;
+        let root = menu.native_guide_footer_scope().unwrap();
+        menu.set_view(View::ConfirmStop(42));
+        menu.native_footer_ready=true;
+        menu.focus.current = Some(Id::new("untrusted-confirm"));
+        let review = menu.native_guide_footer_scope().unwrap();
+        assert_ne!(root, review);
+        assert!(!menu.input_native_guide_footer(root, Press::B, 2.0, PlaybackPolicy::SILENT));
+        assert!(!menu.input_native_guide_footer(review, Press::A, 2.0, PlaybackPolicy::SILENT));
+        assert!(menu.native_footer_select.is_none() && !menu.press && !menu.key_requested);
+        assert_eq!(menu.view,View::ConfirmStop(42));
     }
 
     #[test]
