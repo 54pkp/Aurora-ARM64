@@ -1120,6 +1120,17 @@ pub fn speed_limit_kbps() -> u64 {
     active_throttle_policy().effective_limit_kbps()
 }
 
+// An actor settings message owns concurrency, not a new bandwidth policy. Keep
+// the snapshot and its atomic store together relative to publish() and attach().
+fn with_worker_cap(live: &std::sync::RwLock<LiveThrottle>, write: impl FnOnce(u64)) {
+    let policy = live.read().unwrap_or_else(|e| e.into_inner());
+    write(policy.policy.effective_limit_kbps());
+}
+
+pub(crate) fn refresh_worker_cap(progress: &depot::Progress) {
+    with_worker_cap(&ACTIVE_THROTTLE_POLICY, |cap| progress.limit_kbps.store(cap, Ordering::Release));
+}
+
 /// Read the currently configured bandwidth/schedule throttle policy.
 pub fn active_throttle_policy() -> ThrottlePolicy {
     ACTIVE_THROTTLE_POLICY.read().unwrap_or_else(|e| e.into_inner()).policy
@@ -4580,6 +4591,42 @@ mod throttle_tests {
         let all_day = ScheduleWindow::from_hours(3, 3);
         assert!(all_day.contains(LocalClockTime::new(15, 30)));
         assert_eq!(all_day.minutes_until_open(LocalClockTime::new(15, 30)), 0);
+    }
+
+    #[test]
+    fn w53_actor_cap_store_and_later_publish_are_ordered_for_the_same_worker() {
+        use std::sync::{Barrier, RwLock, TryLockError};
+        let policy = |cap| ThrottlePolicy {
+            limit_bandwidth: cap != 0, limit_kib_per_sec: cap, ..Default::default()
+        };
+        for (old, new, paused) in [(0, 512, false), (512, 0, true), (640, 640, false)] {
+            let live = RwLock::new(LiveThrottle::default());
+            let worker = Arc::new(depot::Progress::default());
+            worker.paused.store(paused, Ordering::Release);
+            live.write().unwrap().publish(policy(old));
+            live.write().unwrap().attach(&worker);
+            let gap = Barrier::new(2);
+            let serialized = std::thread::scope(|scope| {
+                let actor = scope.spawn(|| with_worker_cap(&live, |cap| {
+                    gap.wait(); // Actor sampled, but has not yet stored into the worker.
+                    gap.wait();
+                    worker.limit_kbps.store(cap, Ordering::Release);
+                }));
+                gap.wait();
+                let pending = match live.try_write() {
+                    Ok(mut guard) => { guard.publish(policy(new)); false }
+                    Err(TryLockError::WouldBlock) => true,
+                    Err(TryLockError::Poisoned(_)) => unreachable!(),
+                };
+                gap.wait();
+                if pending { live.write().unwrap().publish(policy(new)); }
+                actor.join().unwrap();
+                pending
+            });
+            assert_eq!(worker.limit_kbps.load(Ordering::Acquire), u64::from(new));
+            assert_eq!(worker.paused.load(Ordering::Acquire), paused);
+            assert!(serialized);
+        }
     }
 
     #[test]

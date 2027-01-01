@@ -15636,7 +15636,7 @@ async fn online(
                                 st.limit_kbps = limit_kbps;
                                 st.concurrency = concurrency.clamp(1, 64);
                                 if let Some((_, p)) = &st.active {
-                                    p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+                                    crate::download::refresh_worker_cap(p);
                                 }
                                 Ok(crate::DownloadSettings::Limits { limit_kbps, concurrency: st.concurrency })
                             }
@@ -15655,7 +15655,7 @@ async fn online(
                     // stale UI cap over a newer atomically published settings snapshot.
                     st.concurrency = concurrency.clamp(1, 64);
                     if let Some((_, p)) = &st.active {
-                        p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+                        crate::download::refresh_worker_cap(p);
                     }
                 }
                 Some(Command::WorkshopVote(request)) => {
@@ -18330,7 +18330,7 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if (!self.auto_paused && self.held.manually_paused(id)) || self.held.paused.is_some_and(|(held, _)| held == id) {
             self.throttle.owns_pause = false;
-            p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+            crate::download::refresh_worker_cap(&p);
             let cleared = self.held.worker().filter(|(worker, _)| *worker == id)
                 .is_some_and(|(_, job)| self.held.sync_game_pause(job, false, std::iter::empty()));
             if cleared { self.save_downloads(sink); }
@@ -19109,7 +19109,7 @@ impl Online {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let dest = req.library.join("steamapps").join("common").join(if app.install_dir.is_empty() { &app.name } else { &app.install_dir });
         let progress = std::sync::Arc::new(depot::Progress::default());
-        progress.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+        crate::download::refresh_worker_cap(&progress);
         progress.concurrency.store(self.concurrency, std::sync::atomic::Ordering::Relaxed);
         self.throttle = Default::default();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
