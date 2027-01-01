@@ -257,6 +257,8 @@ fn file_stamp(meta:&fs::Metadata,dev:u64)->Option<FileStamp>{
         ||!(0..1_000_000_000).contains(&meta.mtime_nsec()){return None;}
     stamp(meta)
 }
+// Ranking holds bounded metadata, never an open directory per losing entry.
+struct RankedCandidate { directory:usize,name:OsString,stamp:FileStamp }
 struct Candidate { dir:Arc<GameDir>,name:OsString,stamp:FileStamp }
 impl Candidate{
     fn named_stamp(&self,remote:&Remote,work:&Work<'_>)->io::Result<FileStamp>{
@@ -403,7 +405,7 @@ fn scan(scope:&ShotAuthorization,work:&Work<'_>)->io::Result<Option<Snapshot>>{
         || scope.preference.revision==0||!personal_owner(scope.owner)||scope.apps.len()>MAX_APPS{return Err(invalid());}
     if scope.apps.is_empty(){return Ok(None);}
     let Some(remote)=Remote::open(scope,work)?else{return Ok(None);};
-    let mut candidates:Vec<Candidate>=Vec::new();
+    let mut candidates:Vec<RankedCandidate>=Vec::new();
     let mut examined=0;
     let mut withheld=false;
     let mut directories=Vec::new();
@@ -415,8 +417,8 @@ fn scan(scope:&ShotAuthorization,work:&Work<'_>)->io::Result<Option<Snapshot>>{
         let Some(dir)=GameDir::open(&live,app,work)?else{
             directories.push((app,None));continue;
         };
+        let directory=directories.len();
         directories.push((app,Some((dir.app_stamp,dir.shots_stamp))));
-        let dir=Arc::new(dir);
         for entry in fs::read_dir(fd(&dir.shots))?{
             work.check()?;
             examined+=1;if examined>MAX_ENTRIES{return Err(invalid());}
@@ -425,20 +427,26 @@ fn scan(scope:&ShotAuthorization,work:&Work<'_>)->io::Result<Option<Snapshot>>{
             if !name_ok(&name)||!supported(Path::new(&name)){continue;}
             let meta=fs::symlink_metadata(fd(&dir.shots).join(&name))?;
             let Some(stamp)=file_stamp(&meta,remote.dev)else{withheld=true;continue;};
-            candidates.push(Candidate{dir:dir.clone(),name,stamp});
-            // Strictly bounded top twenty by actual mtime, deterministic tie.
-            candidates.sort_by(|a,b|(b.stamp.3,b.stamp.4).cmp(&(a.stamp.3,a.stamp.4))
-                .then_with(||a.dir.app.cmp(&b.dir.app)).then_with(||a.name.cmp(&b.name)));
-            candidates.truncate(MAX_SHOTS);
+            candidates.push(RankedCandidate{directory,name,stamp});
         }
         dir.current(&remote,work)?;
     }
+    // MAX_ENTRIES already bounds the metadata. Rank first, but apply the
+    // top-twenty cap to verified images, not to names before decode/open.
+    // Corrupt or unreadable names must not displace older verified images.
+    candidates.sort_unstable_by(|a,b|(b.stamp.3,b.stamp.4).cmp(&(a.stamp.3,a.stamp.4))
+        .then_with(||directories[a.directory].0.cmp(&directories[b.directory].0))
+        .then_with(||a.name.cmp(&b.name)));
     let mut images=Vec::new();let mut proofs=Vec::new();let mut total=0usize;
-    for candidate in candidates{
+    for ranked in candidates{
         work.check()?;
-        // Re-open the exact configured owner chain before each actual byte
-        // read, not merely once at the start of a potentially long scan.
+        // Re-open the configured owner chain and the exact observed album
+        // before each read. A replacement is never a skippable bad image.
+        let (app,before)=directories[ranked.directory];
         let live=remote.current(scope,work)?;
+        let dir=GameDir::open(&live,app,work)?.ok_or_else(invalid)?;
+        if Some((dir.app_stamp,dir.shots_stamp))!=before{return Err(invalid());}
+        let candidate=Candidate{dir:Arc::new(dir),name:ranked.name,stamp:ranked.stamp};
         let Some(file)=candidate.open(&live,work)?else{withheld=true;continue;};
         let pixels=match decode_pixels(&file,candidate.stamp,remote.dev,work){
             Ok(image)=>image,
@@ -451,6 +459,7 @@ fn scan(scope:&ShotAuthorization,work:&Work<'_>)->io::Result<Option<Snapshot>>{
         if total>MAX_OUTPUT_PIXELS{return Err(invalid());}
         images.push(SaverShot{id:candidate.id(scope.owner),app:candidate.dir.app,pixels});
         proofs.push(Verified{candidate,file});
+        if images.len()==MAX_SHOTS{break;}
     }
     // The top twenty is a claim about one complete bounded scan. Reject
     // directory swaps/new arrivals anywhere in its permitted app set before
@@ -959,6 +968,32 @@ mod tests{
         huge[29..33].copy_from_slice(&(!crc).to_be_bytes());
         assert!(decode_bytes(&huge,&Work::new(&lease)).is_err());
 
+    }
+
+    #[test]
+    fn m46f_saver_shots_fill_from_verified_older_images_after_bad_head(){
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().canonicalize().unwrap();
+        let lease=fixture_lease();
+        let red=shot(&root,A,42,"older-a.png",[255,0,0]);
+        let green=shot(&root,A,43,"older-b.png",[0,255,0]);
+        let set_mtime=|p:&Path,secs|
+            OpenOptions::new().write(true).open(p).unwrap()
+                .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH+Duration::from_secs(secs))).unwrap();
+        set_mtime(&red,1000);
+        set_mtime(&green,1000);
+        let album=shot_dir(&root,A,43);
+        for i in 0..MAX_SHOTS{
+            let path=album.join(format!("corrupt-{i:02}.png"));
+            fs::write(&path,b"not a PNG").unwrap();
+            set_mtime(&path,1001+i as u64);
+        }
+        let scope=fixture_scope(&root,A,&[42,43]);
+        let snapshot=scan(&scope,&Work::new(&lease)).unwrap().unwrap();
+        assert_eq!(snapshot.images.iter().map(|image|image.app).collect::<Vec<_>>(),[42,43]);
+        assert_eq!(snapshot.images[0].pixels.pixels[0],egui::Color32::RED);
+        assert_eq!(snapshot.images[1].pixels.pixels[0],egui::Color32::GREEN);
+        assert!(snapshot.verify(&scope,&Work::new(&lease)).unwrap().is_some());
     }
 
     #[test]

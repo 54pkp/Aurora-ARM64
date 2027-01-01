@@ -976,4 +976,126 @@ mod tests {
         assert!(after_reconnect.turn.run(ready(())).await.is_some());
     }
 
+    #[tokio::test]
+    async fn w53_native_workshop_browse_return_to_original_retires_old_pages_and_recovers_empty_tail()
+     {
+        use std::future::ready;
+
+        let (out, rx) = output();
+        let login = Arc::new(LoginEvents::new(&out));
+        let reads = BrowseReads::default();
+        let start = |seq, page, sort, term: &str| {
+            let request = NativePageRequest {
+                page,
+                ..ticket(seq)
+            };
+            let native = NativePageRead {
+                request,
+                source: Arc::downgrade(&login),
+                output: login.chat.clone(),
+            };
+            let turn = native
+                .begin_browse(&reads, sort, term, "schinese", 7, &["maps".to_owned()])
+                .expect("a fresh native request must own its turn");
+            (request, turn)
+        };
+        let publish =
+            |(req, read): &(NativePageRequest, BrowseRead),
+             response: Result<CPublishedFileQueryFilesResponse, &str>| {
+                read.turn.finish(|| {
+                    publish_native_page(
+                        req.request_id,
+                        || true,
+                        || {
+                            checked_browse_page(
+                                *req,
+                                &response.map_err(str::to_owned)?,
+                                &read.evidence,
+                            )
+                            .map_err(str::to_owned)
+                        },
+                        &login.chat,
+                    );
+                });
+            };
+        let acknowledge = |req: NativePageRequest, total, expected: Vec<u64>| {
+            let Event::WorkshopResults {
+                request_id,
+                total: actual_total,
+                items,
+            } = rx.try_recv().expect("an admitted page should publish")
+            else {
+                panic!("expected a page result");
+            };
+            assert_eq!(request_id, req.request_id);
+            assert_eq!(actual_total, total);
+            assert_eq!(items.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
+            assert!(
+                rx.try_recv().is_err(),
+                "one terminal event per simulated response"
+            );
+        };
+
+        let original = start(1, 1, 0, "");
+        publish(&original, Ok(browse_reply(1..=30)));
+        acknowledge(original.0, 300, (1..=30).collect());
+        let old_page = start(2, 2, 0, "");
+        let sorted = start(3, 1, 1, "");
+        publish(&sorted, Ok(browse_reply(101..=130)));
+        acknowledge(sorted.0, 300, (101..=130).collect());
+        let searched = start(4, 1, 1, "bridge");
+        publish(&searched, Ok(browse_reply(201..=230)));
+        acknowledge(searched.0, 300, (201..=230).collect());
+        let old_search_tail = start(5, 3, 1, "bridge");
+        let returned = start(6, 1, 0, "");
+
+        assert!(old_page.1.turn.run(ready(())).await.is_none());
+        assert!(old_search_tail.1.turn.run(ready(())).await.is_none());
+        publish(&old_page, Ok(browse_reply(31..=60)));
+        publish(
+            &old_search_tail,
+            Ok(CPublishedFileQueryFilesResponse {
+                total: Some(31),
+                ..Default::default()
+            }),
+        );
+        publish(&old_search_tail, Err("late transport failure"));
+        assert!(
+            rx.try_recv().is_err(),
+            "neither old rows, empty-tail success nor error may publish"
+        );
+        let same_request = NativePageRead {
+            request: returned.0,
+            source: Arc::downgrade(&login),
+            output: login.chat.clone(),
+        };
+        assert!(
+            same_request
+                .begin_browse(&reads, 0, "", "schinese", 7, &["maps".into()])
+                .is_none()
+        );
+
+        publish(&returned, Ok(browse_reply(1..=30)));
+        acknowledge(returned.0, 300, (1..=30).collect());
+        let replay = start(7, 2, 0, "");
+        publish(&replay, Ok(browse_reply((1..=30).rev())));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::WorkshopQueryFailed { request_id, error }
+                if request_id == replay.0.request_id && error == NATIVE_PAGE_UNVERIFIED
+        ));
+
+        let tail = start(8, 3, 0, "");
+        let empty = CPublishedFileQueryFilesResponse {
+            total: Some(31),
+            ..Default::default()
+        };
+        publish(&tail, Ok(empty));
+        acknowledge(tail.0, 31, vec![]);
+        let surviving = start(9, 2, 0, "");
+        let mut short = browse_reply([31]);
+        short.total = Some(31);
+        publish(&surviving, Ok(short));
+        acknowledge(surviving.0, 31, vec![31]);
+    }
 }

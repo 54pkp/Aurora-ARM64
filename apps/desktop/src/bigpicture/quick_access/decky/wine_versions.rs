@@ -1061,7 +1061,102 @@ mod tests {
         }
         let shown = wine_version_snapshot(app).unwrap();
         assert_m42n_relabel_and_shortcut_refresh(shown.clone(), app);
+        assert_m46f_same_label_carrier_loss_retires_cancelled_refresh(shown.clone(), app);
         assert_m43r_readback_focus_uses_unchanged_carrier_not_old_list_or_pin(shown, app);
+    }
+
+    // The installed carrier can disappear or be replaced by a build of the
+    // same public name/version without a preferences event. A completed scan
+    // with no eligible ARM64 payload must not leave a valid row or Saved notice,
+    // and a later explicitly cancelled refresh cannot restore them.
+    fn assert_m46f_same_label_carrier_loss_retires_cancelled_refresh(
+        mut eligible: WineVersionSnapshot,
+        app: u32,
+    ) {
+        let host = "fixture-same-public-name";
+        let version = "11.0";
+        let preferences = 7;
+        let now = Instant::now();
+        eligible.host = Some(host.into());
+        eligible.available = vec![version.into()];
+        eligible.current = Some(version.into());
+        let mut wrong_arch_or_removed = eligible.clone();
+        // The backend returns no available version for an unverified payload.
+        // Neither the public host name nor the stored version changes.
+        wrong_arch_or_removed.available.clear();
+
+        let mut picker = Picker {
+            open: true,
+            custom_wrapper: Some(false),
+            ..Default::default()
+        };
+        picker.publish_read(eligible.clone(), now, preferences);
+        picker.write_notice = Some(WriteNotice::Saved);
+        let old_row = picker.row_id("wine-version-select").with((app, Some(host), version));
+        let displayed = picker.snapshot.as_ref().unwrap();
+        let verified = verified_selection(
+            displayed.current.as_deref(), displayed.host.as_deref(),
+            &displayed.available, picker.custom_wrapper,
+        );
+        assert_eq!(format_version_status(verified, displayed.current.as_deref()), version);
+
+        let probe_at = now + RECHECK_AFTER;
+        let (old_tx, old_rx) = mpsc::channel();
+        picker.pending = Some(PendingRead {
+            rx: old_rx, started: probe_at, preferences, recheck: true,
+        });
+        old_tx.send(Ok(ReadReceipt {
+            snapshot: wrong_arch_or_removed.clone(), checked_at: probe_at,
+        })).unwrap();
+        assert_eq!(picker.poll_read(probe_at, preferences), None);
+        assert!(picker.snapshot.is_none(), "the old architecture/installation witness survived");
+        assert_ne!(picker.row_id("wine-version-select").with((app, Some(host), version)), old_row);
+        assert_eq!(picker.write_notice, None, "old Saved text must be retired");
+        assert_eq!(picker.take_read_focus(app), Some(picker.row_id("wine-version-refresh")));
+        assert_eq!(
+            format_version_status(None, picker.unverified_saved.as_deref()),
+            format!("{} ({version})", t!("Unavailable")),
+        );
+
+        let (late_tx, late_rx) = mpsc::channel();
+        let started = probe_at + Duration::from_millis(1);
+        picker.refresh_with(Some(ReadFocus::Refresh),
+            || PendingRead::foreground(late_rx, started, preferences));
+        assert!(picker.snapshot.is_none());
+        assert_eq!(picker.poll_read(started, preferences), Some(READ_TIMEOUT));
+        assert!(picker.take_read_focus(app).is_none());
+        assert_eq!(picker.input(Press::B, None), Some(true));
+        assert!(late_tx.send(Ok(ReadReceipt {
+            snapshot: eligible.clone(), checked_at: started,
+        })).is_err(), "a cancelled read must not publish in a new view");
+        assert_eq!(picker.input(Press::A, Some(old_row)), Some(true));
+        assert!(!picker.open && picker.snapshot.is_none());
+        assert!(picker.write_notice.is_none());
+
+        // A new explicit refresh may show the saved value as unavailable
+        // and allow only clearing it; same-named foreign builds prove nothing.
+        let (new_tx, new_rx) = mpsc::channel();
+        picker.open = true;
+        picker.custom_wrapper = Some(false);
+        picker.refresh_with(Some(ReadFocus::Refresh),
+            || PendingRead::foreground(new_rx, started, preferences));
+        new_tx.send(Ok(ReadReceipt {
+            snapshot: wrong_arch_or_removed, checked_at: started,
+        })).unwrap();
+        assert_eq!(picker.poll_read(started, preferences), None);
+        let displayed = picker.snapshot.as_ref().unwrap();
+        let host = displayed.host.as_deref();
+        let current = displayed.current.as_deref();
+        assert!(!verified_arm64_carrier(host, &displayed.available));
+        assert!(!allowed(host, &displayed.available, None, Some(version), picker.custom_wrapper));
+        assert!(allowed(host, &displayed.available, current, None, picker.custom_wrapper));
+        assert_eq!(
+            format_version_status(
+                verified_selection(current, host, &displayed.available, picker.custom_wrapper), current
+            ),
+            format!("{} ({version})", t!("Unavailable")),
+        );
+        assert!(picker.write_notice.is_none());
     }
 
     fn assert_m43r_readback_focus_uses_unchanged_carrier_not_old_list_or_pin(

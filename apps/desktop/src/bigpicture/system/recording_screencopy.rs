@@ -3810,6 +3810,57 @@ mod tests{
     }
 
     #[test]
+    fn w53_m46f_odd_stride_with_exact_bytes_retires_layout_until_new_admission() -> Result<()> {
+        // A near-boundary non-pixel-aligned stride has a whole descriptor's
+        // worth of bytes. Buffer length alone must not legitimize it.
+        let origin = 9_000_000_000;
+        let tight = Spec { format: XR24, width: 3, height: 2, stride: 12 };
+        let padded = Spec { stride: 16, ..tight };
+        for stride in [11, 13, 15] {
+            let odd = Spec { stride, ..tight };
+            let raw = vec![0xee; stride as usize * odd.height as usize];
+            assert!(odd.payload(&raw).is_err());
+            let mut order = FrameOrder::default();
+            let mut scratch = FrameScratch::default();
+            let size = order.admitted_size(None, tight, (7, 1, 1, origin))?;
+            scratch.read_current(size, 0, origin, || Ok(()), |dst| {
+                dst.fill(1); Ok(())
+            }).unwrap();
+            let size = order.admitted_size(Some(tight), padded, (7, 2, 2, origin + 20_000_000))?;
+            scratch.read_current(size, origin, origin + 20_000_000, || Ok(()), |dst| {
+                dst.fill(0xee);
+                dst[..12].fill(2);
+                dst[16..28].fill(3);
+                Ok(())
+            }).unwrap();
+            assert_eq!(padded.payload(scratch.pixels())?.flatten().copied().collect::<Vec<_>>(),
+                [vec![2; 12], vec![3; 12]].concat());
+            let layout = order.admitted_size(Some(tight), odd, (7, 3, 3, origin + 40_000_000));
+            // This is the record loop's real malformed-layout retirement.
+            if layout.is_err() { scratch.retire(); }
+            assert!(layout.is_err());
+            assert!(scratch.pixels().is_empty());
+            assert_eq!(scratch.0.capacity(), 0);
+            assert!(order.admitted_size(Some(tight), padded, (7, 4, 4, origin + 60_000_000)).is_err());
+
+            // A separate admission can record rotated geometry; even if its
+            // clock is newly initialized, retired scratch must not reappear.
+            let portrait = Spec { width: 2, height: 3, stride: 8, ..tight };
+            let mut replacement = FrameOrder::default();
+            let size = replacement.admitted_size(None, portrait, (8, 1, 1, origin))?;
+            scratch.read_current(size, 0, origin, || Ok(()), |dst| {
+                assert!(dst.iter().all(|&b| b == 0));
+                dst.fill(4);
+                Ok(())
+            }).unwrap();
+            assert_eq!(portrait.payload(scratch.pixels())?.flatten().copied().collect::<Vec<_>>(), vec![4; 24]);
+            assert!(replacement.admitted_size(Some(portrait), portrait, (8, 2, 2, origin - 1)).is_err());
+            assert!(replacement.admitted_size(Some(portrait), portrait, (8, 3, 3, origin + 20_000_000)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ui_w12_recording_rejects_foreign_epoch_replay_and_out_of_order_timestamp(){
         let mut order=FrameOrder::default();
         assert!(!order.accept(0,1,1,1));

@@ -643,6 +643,10 @@ impl Queue {
                         (Some(failure.message.clone()), PausedFailureCause::Storage)
                     } else if failure.is_resumable_hold() {
                         (Some(failure.message.clone()), PausedFailureCause::Transfer)
+                    } else if failure.kind == super::failure::FailureKind::Integrity {
+                        // The newer, typed verification failure is not a disk
+                        // error. Keep the manual hold and require normal review.
+                        (Some(failure.message.clone()), PausedFailureCause::Unknown)
                     } else if let Some(err) = previous {
                         (Some(err.to_string()), PausedFailureCause::Storage)
                     } else {
@@ -3070,6 +3074,43 @@ mod tests {
         assert!(!saved.rows[0].is_storage_paused_failure());
     }
 
+
+    #[test]
+    fn m46f_paused_integrity_replaces_old_storage_copy_without_granting_retry() {
+        let game = app("public", 13);
+        for recovered_before_terminal in [false, true] {
+            let mut q = live();
+            let mut req = request("public");
+            assert!(q.dispatch(&mut req, &game));
+            let key = q.worker().unwrap();
+            q.manual_control(key.0, true);
+            q.paused = Some((key.0, StorageError::Full));
+            q.disconnected(true);
+            if recovered_before_terminal { q.recovered(); }
+            let failure = super::super::Failure::from(depot::Error::Format("fixture digest mismatch".into()));
+            q.complete(key.0, Some(&req), Err(&failure));
+            if !recovered_before_terminal { q.recovered(); }
+
+            let items = VecDeque::new();
+            let mut restored = restart(&q, &items);
+            for held in [&q, &restored] {
+                assert_eq!(held.rows.len(), 1);
+                let row = &held.rows[0];
+                assert_eq!(row.request.app_id, key.0);
+                assert_eq!(frozen(&row.request), frozen(&req));
+                assert_eq!(row.request.target.as_ref().unwrap().location(),
+                    req.target.as_ref().unwrap().location());
+                assert!(row.reason.is_paused_failure());
+                assert_eq!(row.reason.paused_failure_detail(), Some("Download data could not be verified."));
+                assert!(!row.is_storage_paused_failure());
+                assert!(row.reconnect_ticket().is_none());
+                assert!(!held.has_reconnect_wake());
+            }
+            let mut pending = VecDeque::new();
+            restored.restore(&mut pending, |_| true);
+            assert!(pending.is_empty(), "A manual pause cannot resume on reconnect or restart");
+        }
+    }
 
     #[test]
     fn m43j_exact_storage_hold_survives_late_network_terminal_and_same_app_successor() {

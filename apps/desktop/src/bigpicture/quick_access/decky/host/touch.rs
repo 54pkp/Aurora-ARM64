@@ -1365,4 +1365,59 @@ mod tests {
         assert_eq!(accepted.tap, Some(true));
     }
 
+
+
+    #[test]
+    fn m46f_drawer_scroll_and_same_pass_focus_change_retire_old_stroke() {
+        let rect = Rect::from_min_size(pos2(20., 30.), vec2(400., 320.));
+        let old = Surface { rect, clip: rect, cover: None, size: [400, 320], scale: 1. };
+        // The drawer keeps the texture's logical bounds while painting a
+        // new native overlay outside the original stroke's endpoints.
+        let shifted = Surface {
+            cover: Some(Rect::from_min_size(rect.min, vec2(30., 70.))),
+            ..old
+        };
+        let p = pos2(100., 140.);
+        let q = pos2(100., 169.);
+        let drawer = pos2(8., 120.);
+        for focus_returns in [false, true] {
+            let mut ui = TestUi::default();
+            let mut contact = None;
+            let mut wheel = None;
+            let mut frame = |time, surface, events| {
+                m44i_wheel_frame(&mut ui, &mut contact, &mut wheel, time, rect, Some(surface), events)
+            };
+            assert_eq!(frame(1., old, projected_touch_start(8, 11, p)).events,
+                [("down", [80, 110])]);
+            let moved = frame(1.016, old, vec![
+                touch(8, 11, TouchPhase::Move, q), Event::PointerMoved(q)
+            ]);
+            assert_eq!(moved.events, [("move", [80, 139])]);
+
+            let mut events = if focus_returns {
+                // Application focus is back at the end of this same pass;
+                // that is not permission to finish an older stroke.
+                vec![Event::WindowFocused(false), Event::WindowFocused(true)]
+            } else {
+                vec![Event::PointerMoved(drawer), wheel_event(36.)]
+            };
+            events.extend(projected_touch_end(8, 11, q, drawer));
+            let current = if focus_returns { old } else { shifted };
+            let retired = frame(1.032, current, events);
+            assert_eq!(retired.events, [("cancel", [80, 139])]);
+            assert_eq!(retired.tap, Some(false));
+            assert!(retired.wheel.is_none());
+
+            let stale = frame(1.048, current, projected_touch_end(8, 11, q, q));
+            assert!(stale.events.is_empty());
+            assert_ne!(stale.tap, Some(true));
+            assert!(stale.wheel.is_none());
+
+            let mut fresh = projected_touch_start(8, 12, p);
+            fresh.extend(projected_touch_end(8, 12, p, p));
+            let tap = frame(1.064, current, fresh);
+            assert_eq!(tap.events, [("down", [80, 110]), ("up", [80, 110])]);
+            assert_eq!(tap.tap, Some(true));
+        }
+    }
 }

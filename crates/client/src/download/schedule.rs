@@ -1054,4 +1054,133 @@ mod tests {
         assert!(!spend(opening, east));
         assert_eq!(writes.get(), 1);
     }
+
+    #[test]
+    fn m46f_edit_at_old_opening_replans_only_live_offers_after_clock_steps() {
+        const H: i64 = 3600;
+        let scope = sample_scope();
+        let release = release(77);
+        let utc = |_| Some(0);
+        let old = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(22, 6)),
+            ..Default::default()
+        };
+        let edited = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(23, 22)),
+            ..old
+        };
+        let mut book = AutomaticUpdateBook::default();
+        let mut make_candidate = |app| {
+            let offer = book.publish(scope.owner, scope.login_epoch, app, Some(release.clone())).unwrap();
+            let mut request = native_request();
+            request.app_id = app;
+            DeferredAutomatic::new(scope, offer, request, release.clone())
+        };
+        let mut live = make_candidate(42);
+        let mut cancelled = make_candidate(43);
+        let booked = |book: &AutomaticUpdateBook, app, at, rule| {
+            book.booked(scope.owner, scope.login_epoch, app, Path::new("fixture-library"),
+                &release, rule, at, utc).map(|b| b.opening.unix)
+        };
+        let old_open = 22 * H;
+        for row in [&mut live, &mut cancelled] {
+            assert!(row.arm((&old, 8), old_open - 1, utc));
+            assert_eq!(booked(&book, row.request.app_id, old_open - 1, (&old, 8)), Some(old_open));
+            assert!(allows(&old, || clock(22, 0)));
+            // The edit makes that exact instant the new closing edge.
+            assert!(!allows(&edited, || clock(22, 0)));
+            assert_eq!(booked(&book, row.request.app_id, old_open - 1, (&edited, 9)), None);
+            assert!(row.arm((&edited, 9), old_open, utc));
+            assert_eq!(booked(&book, row.request.app_id, old_open, (&edited, 9)), Some(23 * H));
+        }
+
+        book.revoke(43);
+        assert_eq!(booked(&book, 43, old_open, (&edited, 9)), None);
+        // Skip past the whole overnight window to the next exact close.
+        let next_close = 46 * H;
+        assert!(live.arm((&edited, 9), next_close, utc));
+        assert_eq!(booked(&book, 42, next_close, (&edited, 9)), Some(47 * H));
+        assert!(!cancelled.arm((&edited, 9), next_close, utc));
+        assert!(cancelled.deadline().is_none());
+
+        // Back across midnight: retire the future observation and rebook the
+        // same live capability, not the revoked sibling or a replacement.
+        let rewind = 23 * H - 1;
+        assert_eq!(booked(&book, 42, rewind, (&edited, 9)), None);
+        assert!(live.arm((&edited, 9), rewind, utc));
+        assert_eq!(booked(&book, 42, rewind, (&edited, 9)), Some(23 * H));
+        let mut writes = vec![];
+        let mut poll = |row: &mut DeferredAutomatic, now| {
+            if row.arm((&edited, 9), now, utc) { return false; }
+            let minute = now.rem_euclid(24 * H) / 60;
+            let app = row.request.app_id;
+            row.intent.admit(scope, app, Some(&row.release), || {
+                admit(&edited, || clock((minute / 60) as u8, (minute % 60) as u8),
+                    || writes.push(app)).is_some()
+            })
+        };
+        assert!(!poll(&mut live, rewind));
+        assert!(poll(&mut live, 23 * H)); // inclusive start
+        assert!(!poll(&mut cancelled, 23 * H));
+        assert!(!poll(&mut live, 24 * H)); // repeated wake, still in window
+        assert!(!poll(&mut cancelled, 24 * H));
+        assert_eq!(writes, vec![42]);
+    }
+
+    #[test]
+    fn m46f_held_window_edit_and_wait_cancel_cannot_restore_stale_tickets() {
+        use crate::{HeldReconnectOutcome as Outcome, Link, ReconnectSweep};
+        const H: i64 = 3600;
+        const CLOSE: i64 = 30 * H;
+        const OPEN: i64 = 46 * H;
+        let policy = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(22, 6)),
+            ..Default::default()
+        };
+        let (owner, login, generation, visit) = (12, 4, 9, 2);
+        let mut sweep = ReconnectSweep::default();
+        sweep.link(owner, Link::Online, None, None, []);
+        sweep.link(owner, Link::Reconnecting { attempt: 1, retry_in: 2 }, None, None, []);
+        sweep.link(owner, Link::Online, None, Some(generation), [41, 42, 43]);
+        sweep.logged_in(owner, Some(generation));
+        // The caller supplies current held-ticket eligibility; 43 has no
+        // reconnect authority (e.g. a manually paused transfer).
+        let cancelled = Cell::new(false);
+        let valid = |key| key == 41 || (key == 42 && !cancelled.get());
+        let utc = |_| Some(0);
+        let phase = |at| move |w: HeldReopening| w.phase(&policy, 8, at, utc);
+        for key in [41, 42] {
+            let issue = sweep.issue(owner, login, visit, valid, phase(CLOSE)).unwrap();
+            assert_eq!(issue.ticket, key);
+            let refusal = reconnect_admission_at(&policy, 8, issue.reopening, Some(CLOSE), utc,
+                || panic!("exact close cannot write")).unwrap_err();
+            assert!(matches!(refusal, Outcome::WindowNotCommitted(_)));
+            sweep.receive(issue, refusal);
+        }
+
+        assert!(sweep.issue(owner, login, visit, valid, phase(OPEN - 1)).is_none());
+        cancelled.set(true);
+        assert!(sweep.issue(owner, login, visit, valid, phase(OPEN - 1)).is_none());
+        cancelled.set(false); // an identical-looking later row is not the cancelled issue
+        let retry = sweep.issue(owner, login, visit, valid, phase(OPEN)).unwrap();
+        assert_eq!(retry.ticket, 41);
+
+        // Now edit exactly at 22:00. It is also the new inclusive start,
+        // but this issued held capability belongs to the earlier revision.
+        let changed = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(22, 7)),
+            ..policy
+        };
+        assert!(allows(&changed, || clock(22, 0)));
+        assert!(matches!(reconnect_admission_at(&changed, 9, retry.reopening, Some(OPEN), utc,
+            || panic!("obsolete revision cannot write")), Err(Outcome::Settled)));
+        // Editing back to the very same endpoints cannot restore the revision either.
+        assert!(matches!(reconnect_admission_at(&policy, 10, retry.reopening, Some(OPEN), utc,
+            || panic!("recreated endpoints cannot renew the old revision")), Err(Outcome::Settled)));
+        sweep.receive(retry, Outcome::Settled);
+        // Clock rewind and a later policy edit back to the same endpoints
+        // must not resurrect either original issue.
+        assert!(sweep.issue(owner, login, visit, valid, phase(OPEN - 1)).is_none());
+        assert!(sweep.issue(owner, login, visit, valid, |w| w.phase(&policy, 10, OPEN, utc)).is_none());
+    }
 }

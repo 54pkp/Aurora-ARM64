@@ -3563,6 +3563,61 @@ mod tests {
     }
 
     #[test]
+    fn m46f_retired_game_preedit_and_held_enter_do_not_follow_replacement_or_return() {
+        use OskInputLanguage::EnUsQwerty;
+        use egui::{Event, ImeEvent, Key};
+
+        let mut frames = W53GameFrames::new(1.0, EnUsQwerty);
+        let mut old = w53_native_fixture("old draft");
+        frames.press(&mut old, vec![], vec![]);
+        frames.press(&mut old, vec![], vec![
+            Event::Ime(ImeEvent::Preedit { text: "old preedit".into(), active_range_chars: None }),
+            w47_enter(true),
+        ]);
+        assert!(old.physical.composing(), "old editor must have received preedit");
+        assert!(!old.closed && old.take_submission().is_none());
+        old.note_native_focus_lost();
+        assert!(old.change(Status::Lost));
+        assert!(old.draft.is_empty() && old.take_submission().is_none());
+        assert!(!old.change(Status::Active));
+
+        let repeat = || Event::Key {
+            key: Key::Enter, physical_key: None, pressed: true, repeat: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut replacement = w53_native_fixture("");
+        frames.press(&mut replacement, vec![], vec![]);
+        // This terminal event arrives after the replacement has already painted.
+        // Neither the IME echo nor the held Enter tail may become its draft.
+        frames.press(&mut replacement, vec![], vec![
+            Event::Ime(ImeEvent::Commit("old preedit".into())),
+            Event::Text("old preedit".into()), repeat(), w47_enter(false),
+        ]);
+        assert!(replacement.draft.is_empty() && !replacement.closed);
+        assert!(replacement.take_submission().is_none());
+        frames.press(&mut replacement, vec![], vec![Event::Text("new target".into())]);
+        frames.press(&mut replacement, vec![Press::Rt], vec![]);
+        let new = replacement.take_submission().expect("fresh replacement submit");
+        assert_eq!(new.wayland_commit.as_deref(), Some("new target"));
+        assert!(new.virtual_keyboard_commit.is_none() && new.steamworks_reply.is_none());
+        assert!(replacement.take_submission().is_none());
+
+        let mut returned = w53_native_fixture("");
+        returned.note_native_focus_lost();
+        frames.press(&mut returned, vec![Press::Rt, Press::B], vec![
+            Event::Text("retired refocus batch".into()), repeat(), w47_enter(false),
+        ]);
+        assert!(returned.draft.is_empty() && !returned.closed);
+        assert!(returned.take_submission().is_none());
+        frames.press(&mut returned, vec![], vec![Event::Text("original returned".into())]);
+        frames.press(&mut returned, vec![Press::Rt], vec![]);
+        let back = returned.take_submission().expect("fresh return submit");
+        assert_eq!(back.wayland_commit.as_deref(), Some("original returned"));
+        assert!(back.virtual_keyboard_commit.is_none() && back.steamworks_reply.is_none());
+        assert!(returned.take_submission().is_none() && old.take_submission().is_none());
+    }
+
+    #[test]
     fn m43a_game_field_reentry_fences_old_close_and_ime_for_first_editable_frame() {
         use OskInputLanguage::EnUsQwerty;
         use egui::{Event, ImeEvent};

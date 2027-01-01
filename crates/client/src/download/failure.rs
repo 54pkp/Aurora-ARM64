@@ -27,7 +27,9 @@ pub(crate) enum FailureKind {
     InterruptedTransfer,
     /// User-initiated cancellation.
     Cancelled,
-    /// Other non-storage failure (manifest format, decryption, account exclusion, etc.).
+    /// Invalid depot data; never grants automatic reconnect or a storage action.
+    Integrity,
+    /// Other non-storage failure (account exclusion, untyped worker errors, etc.).
     Other,
 }
 
@@ -354,6 +356,14 @@ fn http_download_failure_kind(
 impl From<depot::Error> for Failure {
     fn from(error: depot::Error) -> Self {
         let class = error.classify();
+        if class == depot::ErrorClass::Integrity {
+            return Self {
+                message: "Download data could not be verified.".to_owned(),
+                kind: FailureKind::Integrity,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                storage: None,
+            };
+        }
         if class == depot::ErrorClass::ProxyAuthRequired {
             return Self {
                 message: PROXY_AUTH_NOTICE.to_owned(),
@@ -774,7 +784,10 @@ mod classification_tests {
         assert!(!cancelled.preserves_verified_files());
 
         let format = Failure::from(depot::Error::Format("corrupt".into()));
-        assert_eq!(format.kind, FailureKind::Other);
+        assert_eq!(format.kind, FailureKind::Integrity);
+        assert_eq!(format.message, "Download data could not be verified.");
+        assert!(!format.is_resumable_hold());
+        assert!(!format.is_transient_network());
         assert!(!format.is_storage());
         assert!(format.preserves_verified_files());
 
