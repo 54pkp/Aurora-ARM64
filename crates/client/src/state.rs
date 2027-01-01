@@ -219,6 +219,7 @@ pub struct StoreOsCatalogWitness {
     turn: u64,
     initial: bool,
     rows: Option<std::sync::Arc<StoreOsCatalogRows>>,
+    preview_withdrawn: Option<std::sync::Arc<HashSet<AppId>>>,
 }
 
 impl std::fmt::Debug for StoreOsCatalogWitness {
@@ -226,7 +227,8 @@ impl std::fmt::Debug for StoreOsCatalogWitness {
         f.debug_struct("StoreOsCatalogWitness")
             .field("epoch", &self.epoch).field("generation", &self.generation)
             .field("turn", &self.turn).field("initial", &self.initial)
-            .field("valid", &self.rows.is_some()).finish()
+            .field("valid", &self.rows.is_some())
+            .field("preview_withdrawn_count", &self.preview_withdrawn.as_ref().map_or(0, |ids| ids.len())).finish()
     }
 }
 
@@ -247,11 +249,14 @@ impl StoreOsCatalogWitness {
     pub fn from_rows(owner: SteamId, epoch: u64, generation: u64, turn: u64,
         initial: bool, apps: &[OwnedApp]) -> Self {
         Self { owner, epoch, generation, turn, initial,
-            rows: store_os_catalog_rows(apps).map(std::sync::Arc::new) }
+            rows: store_os_catalog_rows(apps).map(std::sync::Arc::new), preview_withdrawn: None }
     }
 
-    pub(crate) fn withdrawn(owner: SteamId, epoch: u64, generation: u64, turn: u64) -> Self {
-        Self { owner, epoch, generation, turn, initial: false, rows: None }
+    pub(crate) fn withdrawn(
+        owner: SteamId, epoch: u64, generation: u64, turn: u64, ids: HashSet<AppId>,
+    ) -> Self {
+        Self { owner, epoch, generation, turn, initial: false, rows: None,
+            preview_withdrawn: Some(std::sync::Arc::new(ids)) }
     }
 
     fn same_scope(&self, other: &Self) -> bool {
@@ -506,8 +511,8 @@ pub struct State {
     direct_history_rows: crate::read_cache::ReadCache<SteamId,DirectServerRows,128>,
     /// Unread message counts by friend.
     pub unread: HashMap<SteamId, usize>,
-    /// When each friend last sent a typing notice (unix seconds).
-    pub typing: HashMap<SteamId, u64>,
+    /// Local monotonic receipt time, never server time or wall clock.
+    pub typing: HashMap<SteamId, std::time::Instant>,
     /// Joined Steam group chats keyed by `chat_group_id`.
     pub chat_groups: BTreeMap<GroupChatId, ChatGroup>,
     /// Raw authoritative room inventory, distinct from merged display metadata.
@@ -2488,6 +2493,11 @@ impl State {
                     });
                 }
                 if self.friends!=next {
+                    for (&id, &relationship) in &self.friends {
+                        if relationship == Relationship::Friend && next.get(&id) != Some(&Relationship::Friend) {
+                            if let Some(p) = self.personas.get_mut(&id) { p.rich_status = None; }
+                        }
+                    }
                     // Even an unobserved new friend changes known zero to unknown.
                     self.bump_library_friend_presence();
                     // A feed fetched under the old friend relationship may
@@ -2553,7 +2563,7 @@ impl State {
                 }
             }
             Event::Typing { from } => {
-                self.typing.insert(*from, now());
+                self.typing.insert(*from, std::time::Instant::now());
             }
             Event::DirectHistoryStarted(read) => {
                 if self.may_show_direct_history(read.owner,read.epoch,read.friend) {
@@ -2869,9 +2879,11 @@ impl State {
             Event::FriendMessagesAcked { friend, .. } => {
                 self.unread.remove(friend);
             }
-            Event::FriendRichPresence { steam_id, app_id, rich_status } => {
-                if let Some(p) = self.personas.get_mut(steam_id)
-                    && p.game_app_id == Some(*app_id)
+            Event::FriendRichPresence { owner, epoch, steam_id, app_id, rich_status } => {
+                if self.online() && self.phase == Phase::LoggedIn && self.account != "demo"
+                    && *owner != 0 && *owner == self.steam_id && *epoch != 0 && *epoch == self.launch_epoch
+                    && let Some(p) = self.personas.get_mut(steam_id)
+                    && visible_rich_presence_app(p) == Some(*app_id)
                 {
                     p.rich_status = Some(rich_status.clone());
                 }
@@ -4098,6 +4110,24 @@ impl State {
         self.bump_store_os_catalog_revision();
     }
 
+    fn apply_catalog_preview_withdrawal(&mut self, ids: &HashSet<AppId>) {
+        let removed = remove_withdrawn_catalog_preview(&mut self.apps, ids);
+        // Invalidate the actual Library cache as well as an existing scoped
+        // rating projection. A duplicate cannot advance the preview again.
+        if self.store_os_catalog_projected
+            || self.store_os_catalog_witness.as_ref().is_some_and(|w| w.rows.is_some())
+        {
+            self.reject_store_os_catalog_turn();
+        } else if removed {
+            self.bump_store_os_catalog_revision();
+        }
+        if removed && self.properties_quota.as_ref()
+            .is_some_and(|obs| !self.properties_quota_allowed(obs.ticket.app))
+        {
+            self.retire_properties_quota();
+        }
+    }
+
     fn apply_store_os_catalog_witness(&mut self, event: &Event) {
         match event {
             Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
@@ -4131,6 +4161,12 @@ impl State {
                 }
             }
             Event::StoreOsCatalogWitness(incoming) if self.store_os_catalog_scope_current(incoming) => {
+                if let Some(ids) = incoming.preview_withdrawn.as_deref() {
+                    if !self.store_os_coverage.is_some_and(|p| p.status == crate::StoreOsCoverage::Complete) {
+                        self.apply_catalog_preview_withdrawal(ids);
+                    }
+                    return;
+                }
                 if let Some(old) = self.store_os_catalog_witness.as_ref() {
                     if !old.same_scope(incoming) || old.rows.is_none() { return; }
                     if incoming.initial {
@@ -4851,12 +4887,105 @@ impl State {
 
     /// True if the friend sent a typing notice in the last 8 seconds.
     pub fn is_typing(&self, id: SteamId) -> bool {
-        self.typing.get(&id).is_some_and(|t| now().saturating_sub(*t) < 8)
+        self.is_typing_at(id, std::time::Instant::now())
+    }
+
+    fn is_typing_at(&self, id: SteamId, at: std::time::Instant) -> bool {
+        self.typing.get(&id).and_then(|t| at.checked_duration_since(*t))
+            .is_some_and(|age| age < std::time::Duration::from_secs(8))
     }
 
     pub fn app_name(&self, id: AppId) -> Option<&str> {
         self.apps.as_ref().and_then(|a| a.get(&id)).map(|a| a.name.as_str()).or_else(|| self.app_names.get(&id).map(|s| s.as_str()))
     }
+}
+
+
+#[cfg(test)]
+mod m46v_session_causal_regression {
+    use super::*;
+
+    fn live() -> State {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 8 });
+        state.apply(&Event::Link(crate::Link::Online));
+        state
+    }
+
+    #[test]
+    fn withdrawal_is_not_an_empty_catalogue_or_a_foreign_turn() {
+        let mut state = live();
+        let withdrawal = |owner, epoch, generation, turn, id| Event::StoreOsCatalogWitness(
+            StoreOsCatalogWitness::withdrawn(owner, epoch, generation, turn, HashSet::from([id]))
+        );
+        state.apply(&Event::CurrentCatalogLicense(crate::CurrentCatalogLicense {
+            owner: 7, epoch: 8, turn: 10, apps: None,
+        }));
+        state.apply(&Event::StoreOsCoverage(crate::StoreOsCoveragePublication {
+            owner: 7, epoch: 8, generation: 0, turn: 10,
+            status: crate::StoreOsCoverage::Loading, resume: None,
+        }));
+        state.apply(&withdrawal(7, 8, 0, 10, 42));
+        assert!(state.apps.is_none(), "a loss-only receipt must not initialize a library");
+        state.apply(&Event::Apps([42, 43].into_iter().map(|app_id| OwnedApp {
+            app_id, ..Default::default()
+        }).collect()));
+        for event in [withdrawal(6, 8, 0, 10, 42), withdrawal(7, 7, 0, 10, 42),
+            withdrawal(7, 8, 1, 10, 42), withdrawal(7, 8, 0, 9, 42)]
+        {
+            state.apply(&event);
+            assert_eq!(state.apps.as_ref().unwrap().len(), 2);
+        }
+        let rev = state.store_os_display_catalog_revision();
+        state.apply(&withdrawal(7, 8, 0, 10, 42));
+        assert_eq!(state.apps.as_ref().unwrap().keys().copied().collect::<Vec<_>>(), [43]);
+        assert_ne!(state.store_os_display_catalog_revision(), rev);
+        state.apply(&withdrawal(7, 8, 0, 10, 43));
+        assert!(state.apps.as_ref().unwrap().is_empty());
+        assert!(!state.store_os_display_catalog_current());
+        assert_eq!(state.store_os_coverage(), crate::StoreOsCoverage::Loading);
+        state.apply(&Event::Apps(vec![])); // separate completed authority receipt
+        state.apply(&Event::StoreOsCatalogWitness(
+            StoreOsCatalogWitness::from_rows(7, 8, 0, 10, true, &[])));
+        state.apply(&Event::StoreOsCoverage(crate::StoreOsCoveragePublication {
+            owner: 7, epoch: 8, generation: 0, turn: 10,
+            status: crate::StoreOsCoverage::Complete, resume: None,
+        }));
+        assert!(state.store_os_display_catalog_current());
+    }
+
+    #[test]
+    fn exact_typing_lease_expires_and_a_new_notice_rearms() {
+        use std::time::Duration;
+        let mut state = live();
+        state.apply(&Event::Typing { from: 9 });
+        let notice = state.typing[&9];
+        assert!(!state.is_typing_at(10, notice));
+        assert!(state.is_typing_at(9, notice + Duration::from_millis(7999)));
+        assert!(!state.is_typing_at(9, notice + Duration::from_secs(8)));
+        assert!(!state.is_typing_at(9, notice + Duration::from_secs(9)));
+        state.apply(&Event::Typing { from: 9 });
+        assert!(state.is_typing_at(9, state.typing[&9]));
+        state.apply(&Event::Link(crate::Link::Offline));
+        assert!(!state.is_typing_at(9, notice));
+    }
+}
+
+/// Negative evidence only: None stays None and removing the last preview
+/// row supplies no completion/empty-catalogue receipt.
+fn remove_withdrawn_catalog_preview(
+    apps: &mut Option<BTreeMap<AppId, OwnedApp>>, ids: &HashSet<AppId>,
+) -> bool {
+    let Some(apps) = apps.as_mut() else { return false; };
+    let before = apps.len();
+    for id in ids { apps.remove(id); }
+    apps.len() != before
+}
+
+pub(crate) fn visible_rich_presence_app(p: &Persona) -> Option<AppId> {
+    if matches!(p.state, PersonaState::Offline | PersonaState::Invisible) { None }
+    else { p.game_app_id.filter(|&id| id != 0) }
 }
 
 /// Invalidate remote presence while keeping names and conversation history.
