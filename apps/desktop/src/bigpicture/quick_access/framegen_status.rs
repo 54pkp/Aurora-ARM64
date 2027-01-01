@@ -1010,6 +1010,8 @@ pub(crate) struct StandaloneHudSampler {
     scope: Option<Launch>,
     output_generation: Option<u64>,
     read: StandaloneRead,
+    #[cfg(any(test, target_os = "linux"))]
+    legacy_launches: layer_sample::LegacyLayerLaunches,
     scope_started: Option<std::time::SystemTime>,
     scope_started_mono: Option<std::time::Instant>,
     // Retained across hide/reopen so a clock step while hidden is observable.
@@ -1098,6 +1100,10 @@ impl StandaloneHudSampler {
     fn select_scope(&mut self, launch: Option<Launch>, output_generation: Option<u64>,
         read: StandaloneRead, wall: std::time::SystemTime, now: std::time::Instant) {
         self.observe_clock(now, wall);
+        #[cfg(any(test, target_os = "linux"))]
+        if let Some(launch) = launch {
+            self.legacy_launches.observe(launch);
+        }
         if (self.scope, self.output_generation, self.read) != (launch, output_generation, read) {
             self.hide();
             if let Some(key) = launch
@@ -1124,6 +1130,10 @@ impl StandaloneHudSampler {
             value.expires(launch, self.output_generation, self.scope_started_mono, now));
         let sample = observed_until.and(self.observed.and_then(|value| value.layer))
             .filter(|(stamp, report)| {
+                #[cfg(any(test, target_os = "linux"))]
+                if report.legacy && !self.legacy_launches.allows(launch) {
+                    return false;
+                }
                 // A launch revision is not an output/visibility revision.
                 // Reject future/stale samples before they can poison the new
                 // rates watermark, and do not renew known old wall stamps.
@@ -1445,6 +1455,74 @@ mod standalone_tests {
         assert_eq!(read(&mut hud, b, 10, 10, rates_a(Some(100))), blank);
         assert_eq!(read(&mut hud, b, 10, 10, rates_b(Some(7))), native_b(None));
         assert_eq!(read(&mut hud, b, 11, 11, rates_b(Some(8))), native_b(Some(8)));
+    }
+
+    #[test]
+    fn w53_m43c_standalone_relaunch_needs_versioned_layer_receipts() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+
+        let wall = UNIX_EPOCH + Duration::from_secs(100);
+        let mono = Instant::now();
+        let sec = Duration::from_secs;
+        let first = (7, 2);
+        let next = (7, 4);
+        let other = (8, 3);
+        let mut hud = StandaloneHudSampler::default();
+        let select = |hud: &mut StandaloneHudSampler, tick, launch| {
+            hud.select_scope(launch, launch.map(|_| 4), StandaloneRead::ReportOnly,
+                wall + sec(tick), mono + sec(tick));
+        };
+        let read = |hud: &mut StandaloneHudSampler, launch: Launch, start, tick,
+            revision: &str, native: &str, output: &str, count: &str| {
+            let stamp = wall + sec(tick);
+            let at = mono + sec(tick);
+            let raw = format!(r#"{{"app_id":"{}"{revision},"fg_active":true{native}{output}{count}}}"#, launch.0);
+            hud.observed = Some(Observed {
+                launch, output_generation: Some(4), at, direct: None,
+                layer: parse_current_file(raw.as_bytes(), launch, wall + sec(start), stamp, stamp)
+                    .and_then(|r| r.seal_sample(stamp, stamp, at)).map(|r| (stamp, r)),
+            });
+            let (metrics, layer, _) = hud.readout_at(launch, at, stamp);
+            (layer.and_then(|r| r.native_mfps), metrics.output_fps, metrics.generated)
+        };
+        let native = r#","native_fps":59.5"#;
+        let output = r#","output_fps":119"#;
+        let count1 = r#","actual_gen_frames":40"#;
+        let count2 = r#","actual_gen_frames":41"#;
+        let blank = (None, None, None);
+        let measured = |count| (Some(59_500), Some(119.0), count);
+
+        select(&mut hud, 0, Some(first));
+        assert_eq!(read(&mut hud, first, 0, 1, "", native, output, count1), measured(None));
+        assert_eq!(read(&mut hud, first, 0, 2, "", native, output, count2), measured(Some(41)));
+        select(&mut hud, 3, None);
+        assert_eq!(hud.readout_at(first, mono + sec(3), wall + sec(3)).0, StandaloneMetrics::default());
+        select(&mut hud, 4, Some(other));
+        assert_eq!(read(&mut hud, other, 4, 5, "", native, output, count1), measured(None));
+        select(&mut hud, 6, Some(next));
+
+        // Same per-app file and both stamps newer than the HUD scope. The
+        // leaving legacy process can still publish two final receipts.
+        let first_late = read(&mut hud, next, 6, 7, "", native, output, count1);
+        let second_late = read(&mut hud, next, 6, 8, "", native, output, count2);
+        assert_eq!((first_late, second_late), (blank, blank));
+        assert_eq!(read(&mut hud, next, 6, 9, r#","launch_revision":2"#, native, output, count2), blank);
+
+        let current = r#","launch_revision":4"#;
+        let invalid_count = r#","actual_gen_frames":"400""#;
+        let invalid_output = r#","output_fps":-1"#;
+        assert_eq!(read(&mut hud, next, 6, 10, current, native, invalid_output, invalid_count),
+            (Some(59_500), None, None));
+        assert_eq!(read(&mut hud, next, 6, 11, current, "", "", count1), blank);
+        // A genuinely present counter may prove advancement independently
+        // of absent FPS, but its value is never substituted for a rate.
+        assert_eq!(read(&mut hud, next, 6, 12, current, "", "", count2), (None, None, Some(41)));
+        select(&mut hud, 13, None);
+        select(&mut hud, 14, Some(next));
+        assert_eq!(read(&mut hud, next, 14, 15, "", native, output, count2), blank);
+        assert_eq!(read(&mut hud, next, 14, 16, current, native, output, count1), measured(None));
+        assert_eq!(read(&mut hud, next, 14, 17, current, native, output, count2), measured(Some(41)));
+        assert_eq!(hud.readout_at(next, mono + sec(23), wall + sec(23)).0, StandaloneMetrics::default());
     }
 
     #[test]

@@ -1,5 +1,27 @@
 //! Shared measured-rate conversion and trusted status-file I/O for the HUD and Decky host.
 
+/// The standalone HUD may use an old producer during an AppID's first
+/// observed launch. After a same-app handoff, mtime cannot identify which
+/// process wrote that shared slot, even if the writes are fresh and advancing.
+/// Keep that boundary across hide, output changes, and intervening titles.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+pub(super) struct LegacyLayerLaunches(std::collections::BTreeMap<u32, Option<u64>>);
+
+#[cfg(any(test, target_os = "linux"))]
+impl LegacyLayerLaunches {
+    pub(super) fn observe(&mut self, (app, revision): (u32, u64)) {
+        let first = self.0.entry(app).or_insert(Some(revision));
+        if *first != Some(revision) {
+            *first = None;
+        }
+    }
+
+    pub(super) fn allows(&self, (app, revision): (u32, u64)) -> bool {
+        self.0.get(&app).copied().flatten() == Some(revision)
+    }
+}
+
 /// Shared conversion for independently measured real/output rates. Never
 /// interpret a configuration multiple, target refresh, or counter as FPS.
 #[cfg(any(test, target_os = "linux"))]
