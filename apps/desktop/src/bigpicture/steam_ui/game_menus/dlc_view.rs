@@ -539,7 +539,8 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
         restore_focus(bp,&ctx,target);
         blocked = true;
     }
-    let identity=Id::new((scope,&v.query,v.sort,indices.as_ref(),loaded,s.to_bits(),ctx.pixels_per_point().to_bits()));
+    let identity=Id::new((scope,&v.query,v.sort,indices.as_ref(),v.cache.presented_rows(),
+        loaded,s.to_bits(),ctx.pixels_per_point().to_bits()));
     Projection{indices,status,blocked,identity}
 }
 
@@ -993,6 +994,112 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[test]
+    fn w53_m43f_dlc_same_rank_replacement_retires_touch_at_150_percent() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 840.0));
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.sync_skin_with_ctx(&ctx);
+        let app = 42;
+        let child = 101;
+        bp.open(Page::GameManage(app), 0.0);
+        bp.manage.property_tab = GamePropertiesTab::Dlc;
+        let row_id = dlc_payload_row_id(app, child);
+        let field = field_id(binding(&bp, Some(7), 1).unwrap());
+        bp.focus.current = Some(row_id);
+        let lang = i18n::Lang::SimplifiedChinese;
+        let scale = 1.5;
+        let mut rows = [
+            (child, "\u{6269}\u{5c55}\u{4e00}".repeat(24)),
+            (102, "\u{6269}\u{5c55}\u{4e8c}".repeat(24)),
+        ];
+        let step = |bp: &mut BigPicture, rows: &[(AppId, String)],
+                    events: Vec<egui::Event>, textures: &mut crate::test_textures::FrameTextures| {
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                focused: true, events, ..Default::default() };
+            let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            viewport.focused = Some(true);
+            viewport.native_pixels_per_point = Some(scale);
+            let mut result = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                bp.focus.begin(ui, None, false);
+                let clip = screen.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+                let mut y = 72.0;
+                let clear = controls_measured(ui.painter(), 24.0, y, 910.0, lang, scale).clear;
+                let projected = draw_inner(bp, ui, 1, &ui::Theme::default(), now, lang, app,
+                    Some(7), true, rows, &[], false, true, true, false,
+                    clip, 24.0, &mut y, 910.0, scale);
+                let mut rect = None;
+                let mut toggled = false;
+                if let Some((_, title)) = projected.indices.iter().filter_map(|&i| rows.get(i))
+                    .find(|row| row.0 == child)
+                {
+                    let layout = dlc_fitting_row_layout(ui.painter(), 910.0, 66.0, title,
+                        None, true, scale, clip.height());
+                    let row = Rect::from_min_size(pos2(24.0, y), vec2(910.0, layout.height));
+                    rect = Some(row);
+                    let scope = (!projected.blocked).then_some(projected.identity.with(row_id));
+                    toggled = guarded_complete_property_row(ui, &mut bp.focus, row_id, row, clip,
+                        scope, |ui, focus| paint_dlc_toggle_row(ui, focus, row_id, row, clip,
+                            title, None, &layout, Some(false), true, true, scale));
+                }
+                let preferred = bp.preferred.unwrap_or(field);
+                bp.focus.end(&[preferred], preferred);
+                result = Some((projected.identity, rect, clear, toggled));
+            });
+            textures.finish(&mut out);
+            result.unwrap()
+        };
+        let touch = |pos, down| vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::Touch { device_id: egui::TouchDeviceId(7), id: egui::TouchId(8),
+                phase: if down { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                pos, force: None },
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: down,
+                modifiers: egui::Modifiers::NONE },
+        ];
+        step(&mut bp, &rows, vec![], &mut textures);
+        set_committed_name_order_for_fixture(&ctx, "\u{6269}\u{5c55}", Sort::NameAsc);
+        step(&mut bp, &rows, vec![], &mut textures);
+        let (original, rect, _, _) = step(&mut bp, &rows, vec![], &mut textures);
+        let rect = rect.unwrap();
+        assert!(complete_row_clip(rect, screen));
+        let pos = rect.center();
+        assert!(!step(&mut bp, &rows, touch(pos, true), &mut textures).3);
+
+        // The retained first row, geometry and numeric indices do not move.
+        // A matching peer replacement still retires the old release.
+        rows[1].0 = 103;
+        let (changed, same_rect, _, toggled) = step(&mut bp, &rows, touch(pos, false), &mut textures);
+        assert_eq!(same_rect, Some(rect));
+        assert_ne!(changed, original);
+        assert!(!toggled);
+        step(&mut bp, &rows, vec![], &mut textures);
+        step(&mut bp, &rows, touch(pos, true), &mut textures);
+        assert!(step(&mut bp, &rows, touch(pos, false), &mut textures).3);
+
+        bp.focus.current = Some(row_id);
+        step(&mut bp, &rows, vec![], &mut textures);
+        rows[0].1 = "\u{65b0}\u{6807}\u{9898}".repeat(24);
+        rows[1].1 = "\u{65b0}\u{6807}\u{9898}\u{4e8c}".repeat(24);
+        let (_, hidden, clear, toggled) = step(&mut bp, &rows, vec![], &mut textures);
+        assert!(hidden.is_none() && !toggled);
+        assert_eq!(bp.focus.current, Some(field));
+        step(&mut bp, &rows, vec![], &mut textures);
+        step(&mut bp, &rows, touch(clear.center(), true), &mut textures);
+        let (_, restored, _, toggled) = step(&mut bp, &rows, touch(clear.center(), false), &mut textures);
+        assert!(restored.is_some() && !toggled);
+        assert_eq!(bp.focus.current, Some(row_id));
+    }
+
 
     #[test]
     fn w53_dlc_sort_cycles_without_a_child_or_during_download_lock() {
