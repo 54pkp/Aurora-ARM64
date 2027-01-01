@@ -322,12 +322,13 @@ impl CaptureControl {
         self.cut(applies, false);
     }
 
-    fn retire(&self, applies: impl FnOnce(VoiceCallScope) -> bool) {
-        self.cut(applies, true);
+    // A terminal cut claims the registered call once, including while Leave is queued.
+    fn retire(&self, applies: impl FnOnce(VoiceCallScope) -> bool) -> bool {
+        self.cut(applies, true)
     }
 
-    fn cut(&self, applies: impl FnOnce(VoiceCallScope) -> bool, terminal: bool) {
-        let slot = self.current.lock().unwrap();
+    fn cut(&self, applies: impl FnOnce(VoiceCallScope) -> bool, terminal: bool) -> bool {
+        let mut slot = self.current.lock().unwrap();
         if let Some((scope, engine)) = slot.as_ref()
             && applies(*scope)
         {
@@ -335,7 +336,12 @@ impl CaptureControl {
             if let Some(engine) = engine.upgrade() {
                 if terminal { engine.retire_call(); } else { stop_capture(&engine); }
             }
+            // A terminal cut also withdraws the call used to pin room moves.
+            // A plain mute leaves that registration available.
+            if terminal { *slot = None; }
+            return true;
         }
+        false
     }
 
     fn ticket(&self) -> u64 {
@@ -4106,8 +4112,12 @@ impl Runner {
         // Keep the original admission through the transition, never remint
         // it from a rebuilt same-ID room. The lock order is roster -> capture.
         groups.with_voice_lease(key.group, key.room, lease, || {
-            if !self.is_current(machine, call.session) || !self.visits.take_move() { return; }
-            self.capture.retire(|live| live == call);
+            if !self.is_current(machine, call.session) || !self.visits.move_allowed { return; }
+            // Ingress may already have retired this engine for Leave while the
+            // older ShouldRejoin sat in the mailbox. Claim the still-registered
+            // call under the same capture lock as Leave before creating a successor.
+            if !self.capture.retire(|live| live == call) { return; }
+            self.visits.take_move();
             let actions = machine.handle_session(call.session, Input::Notice(Notice::Rejoin { group, room }));
             if let Some(next) = machine.call_scope().filter(|next| *next != call) {
                 self.room_wire.move_to(call, next);
@@ -5575,11 +5585,62 @@ mod tests {
     }
 
     #[test]
+    fn m47f_queued_room_move_cannot_overtake_an_ingress_leave() {
+        let session = VoiceSessionScope { account: 1,
+            epoch: NEXT_SESSION_EPOCH.fetch_add(1, Ordering::AcqRel) + 1 };
+        for leave in [true, false] {
+            let (mut runner, _, _) = offline_friend_runner(session.epoch);
+            let (mut machine, call) = w52_synthetic_voice_room(session);
+            w52_room_permission(&mut runner);
+            runner.visits.begin(&mut RoomMoveHistory::default(), session.account, 3, 4);
+            assert!(runner.room_wire.begin(call));
+            assert_eq!(runner.room_wire.joined(call, joined_room()), Some(None));
+            // The real ingress pins ShouldRejoin to this registered call before
+            // our click arrives. The empty weak endpoint never opens audio.
+            *runner.capture.current.lock().unwrap() = Some((call, Weak::new()));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let actor = Voice { tx, ingress: Mutex::new(Ingress { session: Some(session), groups: None }),
+                epoch: runner.epoch.clone(), capture: runner.capture.clone() };
+            let (delivery, receipt) = LeaveDelivery::new(call);
+            if leave {
+                assert!(machine.grant_microphone(call).contains(&Action::Transmit(true)));
+                actor.op_scoped_with_leave(call, VoiceOp::Leave, Some(delivery));
+            } else {
+                drop(delivery);
+                actor.op_scoped(call, VoiceOp::SetMuted(true));
+            }
+            assert_eq!(runner.capture.ticket(), 1, "the ingress cut is already in effect");
+            // Consume the already-pinned move before the *queued* click, just
+            // as the FIFO actor can. A mute is not a leave and permits the move.
+            let moved = runner.prepare_room_rejoin(&mut machine, call, 3, 4);
+            if leave {
+                assert!(moved.is_none(), "a retired room must not create a replacement call");
+                assert_eq!(machine.call_scope(), Some(call));
+                let Msg::CallOp(origin, VoiceOp::Leave, _, Some(request)) = rx.try_recv().unwrap()
+                    else { panic!("missing original leave"); };
+                assert_eq!(origin, call);
+                request.process(&mut machine, |m| { m.handle_session(session, Input::Op(VoiceOp::Leave)); });
+                assert_eq!(receipt.status_for(call), Some(LeaveStatus::ProcessedLocally));
+                assert!(machine.call_scope().is_none() && !machine.microphone_authorized());
+                assert!(machine.handle_call(call, Input::Engine(voice::EngineEvent::MediaBack)).is_empty());
+                assert!(machine.grant_microphone(call).is_empty());
+            } else {
+                let next = machine.call_scope().unwrap();
+                assert!(moved.unwrap().contains(&Action::Connect));
+                assert_ne!(next, call);
+                assert_eq!(next.target, call.target);
+                assert!(machine.muted() && !machine.microphone_authorized());
+            }
+        }
+    }
+
+    #[test]
     fn w52_party_rejoin_current_room_can_move_during_media_loss() {
         let session = VoiceSessionScope { account: 1, epoch: 2 };
         let (mut runner, mut rx, seen) = offline_friend_runner(session.epoch);
         let (mut machine, old) = w52_synthetic_voice_room(session);
         w52_room_permission(&mut runner);
+        *runner.capture.current.lock().unwrap() = Some((old, Weak::new()));
         runner.visits.begin(&mut RoomMoveHistory::default(), session.account, 3, 4);
         assert!(runner.room_wire.begin(old));
         assert_eq!(runner.room_wire.joined(old, joined_room()), Some(None));

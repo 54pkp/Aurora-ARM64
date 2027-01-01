@@ -447,14 +447,16 @@ fn append<F: Fn() -> bool>(r: &mut Reader<'_, F>, src: Block, cluster: u64, info
         .iter_mut()
         .find(|t| u64::from(t.track.id) == id)
         .ok_or(BAD)?;
-    let pts = us(
-        i128::from(cluster) + i128::from(i16::from_be_bytes([head[0], head[1]])),
-        info.scale_ns,
-    )?;
+    let tick = i128::from(cluster) + i128::from(i16::from_be_bytes([head[0], head[1]]));
+    let pts = us(tick, info.scale_ns)?;
     let duration = src
         .duration
         .map(|d| {
-            let raw = us(i128::from(d), info.scale_ns)?;
+            // Quantize both endpoints on the same clock. Flooring the
+            // length alone can leave a false one-microsecond hole before
+            // a successor whose source timestamp is exactly this endpoint.
+            let end = us(tick + i128::from(d), info.scale_ns)?;
+            let raw = end.checked_sub(pts).ok_or(BAD)?;
             u32::try_from(raw).ok().filter(|n| *n > 0).ok_or(BAD)
         })
         .transpose()?
@@ -1191,6 +1193,113 @@ mod tests {
             Ok(self.pos)
         }
     }
+
+    fn m47p_short_fractional_clip(duration: u64, audio_tracks: u8) -> Vec<u8> {
+        let header = el(
+            EBML,
+            &[u(0x42f7, 1), el(0x4282, b"matroska"), u(0x4285, 2)].concat(),
+        );
+        let info = el(INFO, &u(0x2ad7b1, 1_000_025));
+        let mut ts = el(
+            0xae,
+            &[
+                u(0xd7, 1),
+                u(0x73c5, 1),
+                u(0x83, 1),
+                el(0x86, b"V_MPEG4/ISO/AVC"),
+                el(0x63a2, &avcc()),
+                el(0xe0, &[u(0xb0, 16), u(0xba, 16)].concat()),
+            ]
+            .concat(),
+        );
+        let mut cluster = u(0xe7, 0);
+        let picture = |delta, length, luma| {
+            el(
+                0xa0,
+                &[
+                    el(0xa1, &payload(1, delta, 0, &gray(luma))),
+                    u(0x9b, length),
+                ]
+                .concat(),
+            )
+        };
+        cluster.extend(picture(0, 20, 126));
+        for id in 2..2 + audio_tracks {
+            ts.extend(el(
+                0xae,
+                &[
+                    u(0xd7, u64::from(id)),
+                    u(0x73c5, u64::from(id)),
+                    u(0x83, 2),
+                    el(0x86, b"A_AAC"),
+                    el(0x63a2, &[0x11, 0x90]),
+                    el(
+                        0xe1,
+                        &[el(0xb5, &48000.0f64.to_be_bytes()), u(0x9f, 2)].concat(),
+                    ),
+                ]
+                .concat(),
+            ));
+            cluster.extend(el(0xa3, &payload(id, 0, 0x80, &silent_aac())));
+        }
+        cluster.extend(picture(20, duration, 80));
+        cluster.extend(picture(40, 20, 160));
+        [
+            header,
+            el(SEGMENT, &[info, el(TRACKS, &ts), el(CLUSTER, &cluster)].concat()),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn m47p_fractional_block_end_keeps_contiguous_source_selection() {
+        for audio_tracks in [0, 1] {
+            let clip = m47p_short_fractional_clip(20, audio_tracks);
+            let (descriptor, _) =
+                descriptor_index(&mut std::io::Cursor::new(&clip), clip.len(), || true).unwrap();
+            for movie in [parse(&clip, || true).unwrap(), descriptor] {
+                let video = movie.video().unwrap();
+                let (spans, tail) =
+                    crate::local_playback::presentation_timeline(video, || true).unwrap();
+                assert_eq!(movie.audio().is_some(), audio_tracks == 1);
+                let selected = super::super::SelectionBounds {
+                    start_us: 21_000,
+                    end_us: 40_001,
+                };
+                let window = selection_window(movie, selected, clip.len(), || true)
+                    .unwrap_or_else(|error| panic!("{error}; spans={spans:?}"));
+                assert_eq!(spans, [(0, 20_000), (20_000, 40_001), (40_001, 60_001)]);
+                assert_eq!(tail.unwrap().bound_target(1.0), 0.06);
+                let retained = &window.movie.video().unwrap().samples;
+                assert_eq!(retained.len(), 1);
+                assert_eq!((retained[0].dts, retained[0].duration), (20_000, 20_001));
+            }
+        }
+    }
+
+    #[test]
+    fn m47p_fractional_clock_does_not_hide_real_gap_or_select_extra_audio() {
+        let clip = m47p_short_fractional_clip(19, 1);
+        let (descriptor, _) =
+            descriptor_index(&mut std::io::Cursor::new(&clip), clip.len(), || true).unwrap();
+        for movie in [parse(&clip, || true).unwrap(), descriptor] {
+            let spans =
+                crate::local_playback::presentation_spans(movie.video().unwrap(), || true).unwrap();
+            assert_eq!(spans[1], (20_000, 39_000));
+            let crossing = super::super::SelectionBounds {
+                start_us: 38_000,
+                end_us: 40_001,
+            };
+            assert!(selection_window(movie, crossing, clip.len(), || true).is_err());
+        }
+        let multi = m47p_short_fractional_clip(20, 2);
+        assert_eq!(parse(&multi, || true).err(), Some(CODEC));
+        assert_eq!(
+            descriptor_index(&mut std::io::Cursor::new(&multi), multi.len(), || true).err(),
+            Some(CODEC)
+        );
+    }
+
     fn selection(start_ms: u64, end_ms: u64) -> super::super::SelectionBounds {
         super::super::SelectionBounds { start_us: (start_ms * 1_000) as i64, end_us: (end_ms * 1_000) as i64 }
     }

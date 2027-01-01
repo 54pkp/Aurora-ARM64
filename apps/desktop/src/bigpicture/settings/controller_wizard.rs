@@ -684,4 +684,72 @@ mod tests {
         cap.publish_scoped(Some(gyro_report(22, 2, t4)), true, [0.01, 0.0, -0.01], t4);
         assert_eq!(cap.take(t4), Some([0.01, 0.0, -0.01]));
     }
+
+    #[test]
+    fn m48b_wizard_cancel_reenter_pins_the_new_device_to_the_new_visit() {
+        use std::time::{Duration, Instant};
+
+        let view = egui::ViewportId::ROOT;
+        let left = Panel::WIZARD;
+        let right = left.next().unwrap();
+        let gyro = right.next().unwrap();
+        let haptics = gyro.next().unwrap();
+        assert_eq!(
+            [left, right, gyro, haptics],
+            [LeftStick, RightStick, Gyro, Haptics].map(Panel::Calibration),
+        );
+        let old_gyro = WizardVisit::capture(Some(gyro), 10, 0, view).unwrap();
+        assert!(old_gyro.admits(TestOrigin::WizardGyro, Some(old_gyro)));
+        let back = gyro.previous();
+        assert_eq!(back, Some(right));
+        let back_visit = WizardVisit::capture(back, 11, 0, view).unwrap();
+        assert!(back_visit.admits(TestOrigin::WizardObserve, Some(back_visit)));
+        assert!(TestOrigin::WizardObserve.read_only());
+        assert!(!back_visit.admits(TestOrigin::WizardGyro, Some(back_visit)));
+        assert!(!old_gyro.admits(TestOrigin::WizardGyro, Some(back_visit)));
+
+        let anchor = Instant::now();
+        let at = |ms| anchor + Duration::from_millis(ms);
+        let a_rate = [0.01, -0.02, 0.03];
+        let b_rate = [-0.04, 0.05, 0.06];
+        let mut capture = MotionCapture::default();
+        assert!(capture.start(Some(gyro_report(21, 1, at(0))), at(0)));
+        capture.publish_scoped(Some(gyro_report(21, 2, at(4))), true, a_rate, at(4));
+        // Leave an admitted A report pending at the time of Back; cancellation
+        // must discard it even though its transport stamp remains fresh.
+        assert_eq!(capture.clone().take(at(4)), Some(a_rate));
+        capture.stop();
+        assert_eq!(capture.take(at(4)), None);
+        capture.publish_scoped(Some(gyro_report(21, 3, at(8))), true, a_rate, at(8));
+        assert_eq!(capture.take(at(8)), None);
+        assert_eq!(capture.failure_at(at(8)), None);
+
+        // The same row is visible at the same step again, but a delayed
+        // touch release from the cancelled visit cannot authorize it.
+        let new_gyro = WizardVisit::capture(right.next(), 12, 0, view).unwrap();
+        assert!(!old_gyro.admits(TestOrigin::WizardGyro, Some(new_gyro)));
+        assert!(new_gyro.admits(TestOrigin::WizardGyro, Some(new_gyro)));
+
+        // Simulate reconnect on the same transport with a different device
+        // generation. B cannot complete an armed attempt for A,
+        // even when its timestamp is newer than the outstanding A ticket.
+        assert!(capture.start(Some(gyro_report(21, 4, at(12))), at(12)));
+        capture.publish_scoped(Some(gyro_report(21, 5, at(16))), true, a_rate, at(16));
+        let b_baseline = gyro_report(22, 6, at(20));
+        capture.publish_scoped(Some(b_baseline), true, b_rate, at(20));
+        assert_eq!(capture.failure_at(at(20)), Some(MotionFailure::Lost));
+        assert_eq!(capture.take(at(20)), None);
+        let b_selected = gyro_report(22, 7, at(24));
+        capture.publish_scoped(Some(b_selected), true, b_rate, at(24));
+        assert!(!capture.started());
+        assert_eq!(capture.take(at(24)), None);
+
+        // Only the newly made explicit selection and Start can accept B.
+        assert!(capture.start(Some(b_selected), at(24)));
+        capture.publish_scoped(Some(b_selected), true, b_rate, at(24));
+        assert_eq!(capture.take(at(24)), None);
+        capture.publish_scoped(Some(gyro_report(22, 8, at(28))), true, b_rate, at(28));
+        assert_eq!(capture.take(at(28)), Some(b_rate));
+        assert_eq!(capture.take(at(28)), None);
+    }
 }

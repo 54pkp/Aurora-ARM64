@@ -286,17 +286,27 @@ fn capture_key_batch(ctx: &egui::Context) -> CaptureKeys {
 }
 
 // Multiple physical presses have no unique candidate, even if one is a
-// repeat that the lower reducer normally ignores. Keep no raw key history.
-fn ambiguous_capture_keys(events: &[egui::Event]) -> bool {
-    let mut fresh = false;
+// repeat that the lower reducer normally ignores. A different base key
+// still down from an earlier frame also competes before it starts to repeat.
+// A later release of a different key cannot prove it was up at the press.
+// Read only this pass's native input; do not retain a raw key history.
+fn ambiguous_capture_keys(input: &egui::InputState) -> bool {
+    let mut fresh = None;
     let mut count = 0;
-    for event in events {
-        if let egui::Event::Key { pressed: true, repeat, .. } = event {
-            fresh |= !repeat;
-            count += 1;
+    let mut later_other_release = false;
+    for event in &input.events {
+        if let egui::Event::Key { key, pressed, repeat, .. } = event {
+            if *pressed {
+                if !repeat { fresh = Some(*key); }
+                count += 1;
+            } else if fresh.is_some_and(|active| active != *key) {
+                later_other_release = true;
+            }
         }
     }
-    fresh && count > 1
+    fresh.is_some_and(|key| {
+        count > 1 || later_other_release || input.keys_down.iter().any(|held| *held != key)
+    })
 }
 
 fn capture_modified(events: &[egui::Event], held: egui::Modifiers) -> bool {
@@ -430,7 +440,7 @@ fn capture_edge(ctx: &egui::Context, draft: &mut Draft) -> (CaptureKeys, DraftEd
     let waiting_snapshot = waiting.then(|| draft.clone());
     let ambiguous = !waiting && ctx.current_pass_index() == 0
         && !ctx.will_discard() && ctx.cumulative_frame_nr() > draft.frame
-        && ctx.input(|i| ambiguous_capture_keys(&i.events));
+        && ctx.input(ambiguous_capture_keys);
     let before = ambiguous.then(|| draft.value.clone());
     let edge = menu_chords::take_draft_edge(ctx, draft);
     if let Some(previous) = waiting_snapshot {
@@ -446,8 +456,8 @@ fn capture_edge(ctx: &egui::Context, draft: &mut Draft) -> (CaptureKeys, DraftEd
     if let Some(previous) = before
         && edge != DraftEdge::Cancel
     {
-        // Do not leave the previous candidate silently confirmable. Even a
-        // fresh+repeat batch must not borrow another action or replace it.
+        // Do not leave the previous candidate silently confirmable. Mixed
+        // or overlapping presses cannot borrow another action or replace it.
         draft.update(previous);
         draft.reserved = None;
         draft.conflict = false;
@@ -2257,6 +2267,87 @@ mod tests {
                     assert_eq!(d.initial, initial);
                 });
                 textures.finish(&mut out);
+            }
+        }
+    }
+
+
+    #[test]
+    fn m48b_recording_capture_rejects_fresh_key_over_another_held_key() {
+        use egui::{Context, Event, Key, Modifiers, RawInput};
+        let mods = Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE };
+        let key = |key, physical_key, pressed, modifiers| Event::Key {
+            key, physical_key: Some(physical_key), pressed, repeat: false, modifiers,
+        };
+        for (which, second, expected) in [
+            (Which::Manual, Key::K, Some('k')),
+            (Which::Recent, Key::Enter, None),
+        ] {
+            // 0: R remains down. 1: release R before the second down.
+            // 2: release R after the second down in the same batch.
+            for release_order in 0..3 {
+                let ctx = Context::default();
+                let mut textures = FrameTextures::default();
+                let mut draft = Draft::new(synthetic_draft().scope, which,
+                    menu_chords::MenuChords::default(), 0);
+                let mut run = |events, _modifiers, f: &mut dyn FnMut(&Context)| {
+                    let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                        if ui.ctx().current_pass_index() == 0 { f(ui.ctx()); }
+                    });
+                    textures.finish(&mut out);
+                };
+                run(vec![], Modifiers::NONE, &mut |ctx| draft.frame = ctx.cumulative_frame_nr());
+                run(vec![Event::ModifiersChanged(Modifiers::CTRL), Event::ModifiersChanged(mods),
+                    key(Key::R, Key::R, true, mods)], mods, &mut |ctx| {
+                    assert_eq!(capture_edge(ctx, &mut draft).1, DraftEdge::None);
+                    assert_eq!(draft.value.as_ref().and_then(menu_chords::Chord::recording_symbol), Some('r'));
+                });
+                let second_mods = if second == Key::Enter { Modifiers::NONE } else { mods };
+                run(vec![Event::ModifiersChanged(second_mods)], second_mods, &mut |ctx| {
+                    assert!(ctx.input(|i| i.keys_down.contains(&Key::R)));
+                });
+                let mut events = vec![];
+                if release_order == 1 { events.push(key(Key::R, Key::R, false, second_mods)); }
+                events.push(key(second, second, true, second_mods));
+                if release_order == 2 { events.push(key(Key::R, Key::R, false, second_mods)); }
+                run(events, second_mods, &mut |ctx| {
+                    assert_eq!(ctx.input(|i| i.keys_down.contains(&Key::R)), release_order == 0);
+                    assert!(ctx.input(|i| i.events.iter().any(|event| matches!(event,
+                        Event::Key { key, pressed: true, repeat: false, .. } if *key == second))));
+                    let presented = ConfirmationView::from_draft(&draft);
+                    let (keys, edge, _, _) = capture_edge(ctx, &mut draft);
+                    if release_order == 1 {
+                        assert_eq!(edge, if second == Key::Enter { DraftEdge::Confirm } else { DraftEdge::None });
+                        assert_eq!(draft.value.as_ref().and_then(menu_chords::Chord::recording_symbol),
+                            expected.or(Some('r')));
+                    } else {
+                        assert_eq!((keys, edge), (CaptureKeys::Competing, DraftEdge::None));
+                        assert_eq!(draft.value.as_ref().and_then(menu_chords::Chord::recording_symbol), Some('r'));
+                        assert!(draft.invalid && draft.replacement().is_none());
+                        assert!(presented.confirmed(&draft, true, false, true).is_none());
+                    }
+                });
+                // Escape owns Cancel even while another key is held. Its
+                // own trailing release in a fresh visit is not an input.
+                run(vec![key(Key::Escape, Key::Escape, true, Modifiers::NONE)],
+                    Modifiers::NONE, &mut |ctx| {
+                        assert_eq!(capture_edge(ctx, &mut draft).1, DraftEdge::Cancel);
+                        menu_chords::store_draft(ctx, Some(draft.clone()));
+                        menu_chords::store_draft(ctx, None);
+                    });
+                run(vec![key(Key::Escape, Key::Escape, false, Modifiers::NONE),
+                    key(second, second, false, Modifiers::NONE),
+                    key(Key::R, Key::R, false, Modifiers::NONE)], Modifiers::NONE, &mut |ctx| {
+                    draft = Draft::new(draft.scope, which, draft.initial.clone(), ctx.cumulative_frame_nr() - 1);
+                    assert_eq!(capture_edge(ctx, &mut draft).1, DraftEdge::None);
+                    assert!(draft.value.is_none());
+                });
+                run(vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::ModifiersChanged(mods),
+                    key(Key::K, Key::K, true, mods)], mods, &mut |ctx| {
+                    capture_edge(ctx, &mut draft);
+                    assert_eq!(draft.replacement().unwrap().get(which)
+                        .and_then(menu_chords::Chord::recording_symbol), Some('k'));
+                });
             }
         }
     }

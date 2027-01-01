@@ -997,6 +997,78 @@ mod tests {
     }
 
     #[test]
+    fn m47r_native_guide_long_link_wrap_and_missing_image_keep_body() {
+        let linked = format!(
+            "https://example.invalid/{}",
+            "a123456789".repeat(14)
+        );
+        let body = format!("简体中文の案内 Résumé {linked} Следующий раздел");
+        let image = Block::Image("https://example.invalid/missing.png".to_owned());
+        let lead = Block::Para(vec![Span { text: "GuideLead".into(), style: Style::default() }]);
+        let trailing = Block::Para(vec![Span {
+            text: body.clone(),
+            style: Style { link: Some(0), ..Default::default() },
+        }]);
+        for (width, scale) in [(170.0, 1.0), (245.0, 1.42), (320.0, 1.5)] {
+            // No image loader is installed: the actual guide painter runs its
+            // missing-image branch without a transport or a live account.
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let theme = Theme::default();
+            let paint = |with_image: bool| {
+                let mut blocks = vec![lead.clone()];
+                if with_image {
+                    blocks.push(image.clone());
+                }
+                blocks.push(trailing.clone());
+                let doc = Doc { blocks, links: vec![linked.clone()] };
+                let mut pane = egui::Rect::NOTHING;
+                let mut spacing = f32::NAN;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO, vec2(900.0, 850.0),
+                    )),
+                    ..Default::default()
+                }, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_width(width);
+                                spacing = ui.spacing().item_spacing.y;
+                                pane = egui::Rect::from_min_size(ui.min_rect().min, vec2(width, 700.0));
+                                ui.set_clip_rect(ui.clip_rect().intersect(pane));
+                                show_native_guide(ui, &theme, &doc, 14.5 * scale);
+                            },
+                        );
+                    });
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                let mut hits = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if text.galley.text() == body => Some((s.clip_rect, text)),
+                    _ => None,
+                });
+                let (clip, text) = hits.next().expect("body below missing image was not painted");
+                assert!(hits.next().is_none());
+                assert!(!text.galley.elided);
+                assert!(text.galley.rows.len() > 1, "long link must wrap");
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                assert!(clip.expand(1.0).contains_rect(rect), "{clip:?} vs {rect:?}");
+                assert!(pane.expand(1.0).contains_rect(rect), "{pane:?} vs {rect:?}");
+                (rect, spacing)
+            };
+            let (without, spacing) = paint(false);
+            let (missing, missing_spacing) = paint(true); assert_eq!(spacing, missing_spacing);
+            assert_eq!(missing.size(), without.size(), "missing image changed text reflow");
+            let gap = missing.top() - without.top();
+            let expected = width * 9.0 / 16.0 + spacing
+                + 14.5 * scale * 0.55;
+            assert!((gap - expected).abs() <= 1.0,
+                "missing image should reserve one slot: width={width}, scale={scale}, gap={gap}, want={expected}");
+        }
+    }
+
+
+    #[test]
     fn w52_native_guide_inline_image_containment_keeps_the_next_section_stable() {
         for (width, scale) in [(210.0, 1.0), (410.0, 1.42), (300.0, 1.50)] {
             let slot = egui::Rect::from_min_size(egui::pos2(12.0, 160.0), guide_image_slot(width / scale));

@@ -665,3 +665,98 @@ fn w53_points_contained_animation_reentry_uses_current_decoded_frames(){
             "retiring the view releases the generation's actual uploads");
     }
 }
+
+#[test]
+fn w53_points_detail_reentry_does_not_reuse_old_art_or_confirmation() {
+    use egui::load::{LoadError, SizedTexture, TextureLoader, TexturePoll};
+    use egui::{Color32, ColorImage, Pos2, Shape, TextureOptions};
+    use std::sync::{Arc, Mutex};
+    const A: &str = "bytes://points-reentry-a.png";
+    const B: &str = "bytes://points-reentry-b.png";
+    struct Art {
+        calls: Mutex<Vec<String>>,
+        a: SizedTexture,
+    }
+    impl TextureLoader for Art {
+        fn id(&self) -> &str { "points-detail-reentry-art" }
+        fn load(
+            &self, _: &egui::Context, uri: &str, _: TextureOptions, _: egui::load::SizeHint,
+        ) -> egui::load::TextureLoadResult {
+            match uri {
+                A | B => self.calls.lock().unwrap().push(uri.to_owned()),
+                _ => return Err(LoadError::NotSupported),
+            }
+            match uri {
+                A => Ok(TexturePoll::Ready { texture: self.a }),
+                B => Err(LoadError::Loading("synthetic unavailable artwork".into())),
+                _ => unreachable!(),
+            }
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+    fn contains_art(s: &Shape, art: egui::TextureId) -> bool {
+        match s {
+            Shape::Rect(rect) => rect.brush.as_ref().is_some_and(|brush| brush.fill_texture_id == art),
+            Shape::Vec(parts) => parts.iter().any(|part| contains_art(part, art)),
+            _ => false,
+        }
+    }
+    let gui = egui::Context::default();
+    ui::install_fonts(&gui);
+    let image = gui.load_texture("synthetic A", ColorImage::filled([16, 8], Color32::RED), TextureOptions::NEAREST);
+    let art = Arc::new(Art { calls: Default::default(), a: SizedTexture::from_handle(&image) });
+    gui.add_texture_loader(art.clone());
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let theme = Theme::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 700.0));
+    let a = RewardItem { defid: 41, app_id: 440, class: class::BACKGROUND,
+        name: "Synthetic A".into(), image: A.into(), ..Default::default() };
+    let b = RewardItem { defid: 42, name: "Synthetic B".into(), image: B.into(), ..a.clone() };
+    let mut paint = |preview: &mut Preview, back, confirm, horizontal, neutral| {
+        let mut choice = Choice::Stay;
+        art.calls.lock().unwrap().clear();
+        let mut output = gui.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                choice = show(ui, &theme, preview, back, confirm, horizontal, true,
+                    neutral, PointRewardReadback::Unknown, None);
+            },
+        );
+        let painted_a = textures.with_frame(&mut output, |frame, output| {
+            let painted = output.shapes.iter().any(|s| contains_art(&s.shape, image.id()));
+            if painted {
+                assert_eq!(frame.image(image.id()).unwrap().pixels[0], Color32::RED);
+            }
+            painted
+        });
+        let requested = art.calls.lock().unwrap().clone();
+        (choice, painted_a, requested)
+    };
+    let mut first = Preview::new(&a, 7).unwrap();
+    // Focus the external link in A before leaving. This makes the mixed
+    // return/confirm event exercise the dangerous branch, not default Back.
+    assert!(matches!(paint(&mut first, false, false, None, true), (Choice::Stay, true, _)));
+    assert!(matches!(paint(&mut first, false, false, Some(1), false).0, Choice::Stay));
+    assert!(first.external_focused);
+    assert!(matches!(paint(&mut first, false, true, None, false).0, Choice::OpenShop(_)));
+    let (choice, painted_a, requested) = paint(&mut first, true, true, None, false);
+    assert!(matches!(choice, Choice::Back));
+    assert!(!painted_a && requested.is_empty(), "Back must retire paint before taking action");
+
+    assert!(!first.current(7, &[&b]));
+    let mut missing = Preview::new(&b, 7).unwrap();
+    let (choice, painted_a, requested) = paint(&mut missing, false, true, None, false);
+    assert!(matches!(choice, Choice::Stay), "a fresh detail cannot inherit an armed confirmation");
+    assert!(!painted_a && !requested.is_empty() && requested.iter().all(|uri| uri == B));
+    assert!(!missing.external_focused);
+    assert!(matches!(paint(&mut missing, false, false, None, true).0, Choice::Stay));
+    assert!(matches!(paint(&mut missing, true, true, None, false), (Choice::Back, false, _)));
+
+    let mut reopened = Preview::new(&a, 7).unwrap();
+    let (choice, painted_a, requested) = paint(&mut reopened, false, true, None, false);
+    assert!(matches!(choice, Choice::Stay));
+    assert!(painted_a && !requested.is_empty() && requested.iter().all(|uri| uri == A));
+    assert!(!reopened.external_focused);
+}

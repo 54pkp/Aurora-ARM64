@@ -3243,6 +3243,110 @@ mod tests {
     }
 
     #[test]
+    fn w53_m47f_color_preset_roundtrips_keep_confirmed_rails_and_hdr_preview_separate() {
+        use color_pass::ColorPreset;
+        let mut committed = color_pass::DisplayColorSettings::default();
+        edit(&mut committed, Intent::Pick(Control::Vibrance, 19));
+        edit(&mut committed, Intent::Pick(Control::Temperature, 3));
+        let custom = committed;
+        assert_eq!((custom.preset, custom.vibrancy, custom.temperature_k),
+            (ColorPreset::Custom, 1.45, 4500));
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut paint_values = |shot: Presentation, values: color_pass::DisplayColorSettings| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(shot.geometry.area),
+                ..Default::default()
+            }, |ui| {
+                for control in [Control::Vibrance, Control::Temperature] {
+                    paint_rail(ui.painter(), control, shot.targets[control.index()],
+                        shot.geometry.unit, Some(values), true);
+                }
+            });
+            textures.with_frame(&mut out, |_, output| {
+                let centers = output.shapes.iter().filter_map(|entry| match &entry.shape {
+                    egui::Shape::Circle(dot) if dot.fill == Color32::WHITE => Some(dot.center),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert_eq!(centers.len(), 2);
+                [centers[0], centers[1]]
+            })
+        };
+
+        let visit = Visit { owner: Default::default(), launch: 2, connection: None,
+            epochs: (3, 4), page: 5, page_since: 6, viewport: egui::ViewportId::ROOT };
+        let mut hdr = HdrDraft::initial(visit, 9).next(HdrAction::Toggle).unwrap();
+        let bands = |draft: HdrDraft| {
+            let model = hdr_math::Tuning::from_steps(draft.steps).unwrap();
+            let Row::StorageBar { segments, .. } = hdr_bar("Adjusted mapping", "", model)
+                else { unreachable!() };
+            segments
+        };
+        let standard_bands = bands(hdr);
+        let mut expected_soft = None;
+        let mut w = sample_witness();
+        w.prefs.settings = committed;
+        let shown = shot(1, w);
+        let original_rails = paint_values(shown, committed);
+
+        for cycle in 0..4 {
+            // Roundtrip through both built-ins without discarding global Custom.
+            for (preset, vibrancy) in [(ColorPreset::Srgb, 0.85), (ColorPreset::Boosted, 1.15)] {
+                let i = ColorPreset::ALL.iter().position(|&p| p == preset).unwrap();
+                edit(&mut committed, Intent::Pick(Control::Preset, i));
+                let values = committed.for_controls();
+                assert_eq!((values.preset, values.vibrancy, values.temperature_k),
+                    (preset, vibrancy, 6500));
+            }
+            edit(&mut committed, Intent::Pick(Control::Preset, 3));
+            assert_eq!(committed, custom);
+            assert_eq!(paint_values(shown, committed), original_rails);
+
+            // A live temperature preview may move the real painter's thumb,
+            // but closing the visit must neither save the drag nor undo Custom.
+            let mut gate = InputGate::default();
+            assert!(!gate.begin(shown, idle()));
+            gate.finish(shown);
+            let press = PointerInput { down: true, pressed: true, released: false,
+                position: Some(shown.targets[Control::Temperature.index()].right_center()) };
+            let pressed = shot(2, w);
+            let ready = gate.begin(pressed, press);
+            assert!(ready);
+            assert!(gate.pointer(pressed, ready, press, Some(Control::Temperature)).is_none());
+            let preview = preview_settings(committed, gate.preview(pressed, press));
+            assert_eq!((preview.vibrancy, preview.temperature_k), (1.45, 9300));
+            let preview_rails = paint_values(shown, preview);
+            assert_eq!(preview_rails[0], original_rails[0]);
+            assert_ne!(preview_rails[1], original_rails[1]);
+            edit(&mut committed, Intent::Back);
+            let mut reopened = InputGate::default();
+            let release = PointerInput { down: false, pressed: false, released: true, ..press };
+            let ready = reopened.begin(shot(3, w), release);
+            assert!(reopened.pointer(shot(3, w), ready, release, None).is_none());
+            assert_eq!(paint_values(shown, committed), original_rails);
+
+            hdr = hdr.next(HdrAction::Preset(1)).unwrap();
+            assert_eq!(hdr.steps, HDR_SOFT, "a preset replaces the entire calibration vector");
+            let soft = bands(hdr);
+            assert_ne!(soft, standard_bands);
+            assert_eq!(expected_soft.get_or_insert_with(|| soft.clone()), &soft);
+            hdr = hdr.next(HdrAction::Parameter(2, 0)).unwrap();
+            assert_ne!(bands(hdr), soft);
+            if cycle % 2 == 0 {
+                hdr = hdr.next(HdrAction::Reset).unwrap();
+            } else {
+                hdr = hdr.next(HdrAction::Toggle).unwrap().next(HdrAction::Toggle).unwrap();
+            }
+            assert_eq!(bands(hdr), standard_bands);
+            assert_eq!(committed, custom, "HDR preview and reset must not touch SDR");
+        }
+        edit(&mut committed, Intent::Reset);
+        assert_eq!(committed, color_pass::DisplayColorSettings::default());
+        assert_ne!(paint_values(shown, committed), original_rails);
+    }
+
+    #[test]
     fn w52_color_editor_long_captions_pair_or_stack_without_inverted_tracks() {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();

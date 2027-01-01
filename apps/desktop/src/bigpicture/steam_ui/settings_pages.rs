@@ -5465,6 +5465,15 @@ mod row_renderer {
         }
     }
 
+    fn radio_failure_text(
+        painter: &egui::Painter, label: &str, font: egui::FontId, ink: Color32, room: f32,
+    ) -> std::sync::Arc<egui::Galley> {
+        let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, ink, room.max(1.0));
+        job.wrap.break_anywhere = true;
+        job.wrap.max_rows = usize::MAX;
+        hard_row_text_layout(painter, job, room)
+    }
+
     // Isolate Bluetooth text geometry from the common row renderer. The
     // action/status and measured battery cannot be swallowed by a long
     // device name; the same semantic button still owns every action.
@@ -9119,6 +9128,30 @@ mod row_renderer {
                         y = r.bottom() + row_gap;
                     }
                     Row::Info { label, value } => {
+                        if steam_skin && system::radio_failure_owner(&value).is_some_and(|owner| {
+                            (section == BLUETOOTH && owner.starts_with("bt-dev-"))
+                                || (steam_launcher && section == INTERNET && owner.starts_with("net-wifi-ap-"))
+                        }) {
+                            // Navigable for pad/screen reader and measured independently;
+                            // the reason has no Act or dispatch path of its own.
+                            let pad = steam_skin_settings::settings_field_inset(width, row_scale).min(width * 0.10);
+                            let room = (width - 2.0 * pad).max(1.0);
+                            let ink = steam_skin_settings::COLOR_SETTING_LABEL;
+                            let galley = radio_failure_text(&q, &label, field_note_font.clone(), ink, room);
+                            let h = field_height(galley.size().y, 0.0, false);
+                            let r = column.next(&mut y, h, row_gap);
+                            let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row,
+                                &mut reveal, &value, r, &label);
+                            if let Some(response) = &hit.response {
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label,
+                                    child.is_enabled(), &label));
+                            }
+                            let room = Rect::from_min_size(pos2(shown.left() + pad, shown.top()), vec2(room, shown.height()));
+                            let ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { ink };
+                            let origin = hard_row_text_origin(&galley, room, false);
+                            q.with_clip_rect(room.intersect(row_clip)).galley_with_override_text_color(origin, galley, ink);
+                            continue;
+                        }
                         if steam_skin && steam_launcher && section == APPEARANCE && index == 0
                             && super::startup_movie_cards::intro_heading(&label)
                         {

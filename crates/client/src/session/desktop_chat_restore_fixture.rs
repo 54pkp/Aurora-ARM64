@@ -299,4 +299,88 @@ mod tests {
             [vec![20, 30], vec![10, 20, 30], vec![10, 20, 30]]
         );
     }
+
+    #[test]
+    fn w53_dm_restore_reconnect_replayed_history_does_not_duplicate_or_unread() {
+        let mut state = State::default();
+        let publish = |state: &mut State, epoch| {
+            login(&mut |_, event| state.apply(&event), epoch)
+        };
+        let incoming = match history(&[30]) {
+            Event::History { mut messages, .. } => Event::Message(messages.remove(0)),
+            _ => unreachable!(),
+        };
+        let page = history(&[20, 30]);
+        let assert_rows = |state: &State| {
+            let rows = state.chats.get(&PEER).unwrap();
+            assert_eq!(rows.iter().map(|m| m.time).collect::<Vec<_>>(), [20, 30]);
+            assert!(rows.iter().all(|m| m.friend == PEER && m.from == PEER));
+        };
+
+        publish(&mut state, 7);
+        state.apply(&incoming);
+        assert_eq!(state.unread.get(&PEER), Some(&1));
+        state.apply(&page);
+        assert_rows(&state);
+        state.apply(&Event::Link(Link::Offline));
+        assert!(state.chats.get(&PEER).is_none());
+        assert!(state.unread.get(&PEER).is_none());
+
+        publish(&mut state, 8);
+        assert_eq!(state.launch_epoch, 8);
+        state.apply(&page);
+        state.apply(&page); // same restored page delivered twice
+        state.apply(&incoming); // overlap with the restored page
+        assert_rows(&state);
+        assert!(state.unread.get(&PEER).is_none());
+        let Event::History { mut messages, .. } = history(&[30]) else { unreachable!() };
+        let mut distinct = messages.remove(0);
+        distinct.text = "different message in the same second".into();
+        state.apply(&Event::Message(distinct));
+        assert_eq!(state.chats.get(&PEER).unwrap().len(), 3);
+        assert_eq!(state.unread.get(&PEER), Some(&1));
+    }
+
+    #[test]
+    fn w53_dm_restore_same_peer_cannot_reuse_previous_account_rows_or_roster() {
+        let other = OWNER + 1;
+        let mut state = State::default();
+        let mut book = FriendRequestBook::default();
+        let mut friends = HashMap::new();
+        let mut old = None;
+        login(&mut |_, event| state.apply(&event), 7);
+        roster(
+            &mut |_, event| {
+                state.apply(&event);
+                if matches!(&event, Event::FriendRequestRoster(_)) { old = Some(event); }
+            },
+            &mut book, &mut friends, 7, packet(true, true), "raw", "typed",
+        );
+        assert!(state.friend_request_roster_ready());
+        state.apply(&history(&[10, 20]));
+        assert_eq!(state.chats.get(&PEER).unwrap().len(), 2);
+
+        // A switch need not go through LoggedOut; both accounts know PEER.
+        state.apply(&Event::LoggedIn { steam_id: other, account: "other-synthetic".into() });
+        state.apply(&Event::LaunchEpoch { owner: other, epoch: 8 });
+        assert_eq!(state.steam_id, other);
+        assert!(state.chats.get(&PEER).is_none());
+        assert!(!state.friends.contains_key(&PEER));
+        let list = packet(true, true);
+        let (touched, valid) = super::super::apply_friend_list_rows(&list, &mut friends, |_| {});
+        assert!(valid);
+        state.apply(&Event::Friends(friends.iter().map(|(&id, &relation)| (id, relation)).collect()));
+        assert_eq!(state.friends.get(&PEER), Some(&Relationship::Friend));
+        state.apply(&old.unwrap()); // same peer and relation are not an identity witness
+        assert!(!state.friend_request_roster_ready());
+        assert!(state.chats.get(&PEER).is_none());
+        let current = book.observe(
+            FriendRequestScope::live(other, 8, 0, true), true, &touched, &friends, Instant::now(),
+        ).unwrap();
+        state.apply(&Event::FriendRequestRoster(current));
+        assert!(state.friend_request_roster_ready());
+        state.apply(&history(&[40]));
+        let current_rows = state.chats.get(&PEER).unwrap();
+        assert_eq!(current_rows.iter().map(|m| m.time).collect::<Vec<_>>(), [40]);
+    }
 }

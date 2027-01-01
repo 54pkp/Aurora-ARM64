@@ -89,4 +89,78 @@ mod tests {
         assert_eq!(top_shade(100.0, 400.0, 200.0, 1.0), Some(30.0));
         assert_eq!(top_shade(100.0, 210.0, 200.0, 1.0), Some(10.0));
     }
+
+    #[test]
+    fn m48a_gap7_library_cta_reveals_and_needs_a_fresh_edge_after_section_switch() {
+        use super::super::dropdowns::{W21BodyActivation as Act, W21BodyInput};
+        use crate::bigpicture::focus::Hit;
+        use egui::{Event, Id, Modifiers, PointerButton, RawInput, Rect, Sense, pos2, vec2};
+
+        // The native Library settings action branch paints its measured CTA
+        // inside a logical row. Compact viewports can fit the control but not
+        // the whole row. Replaying through the real body gate matters here:
+        // a geometry-only assertion would not exercise current-frame input.
+        for (width, height, unit) in [(420.0, 64.0, 0.5), (758.0, 96.0, 0.75)] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 80.0, 240.0));
+            let row = Rect::from_min_size(pos2(20.0, 60.0), vec2(width, height));
+            let (pad, cw, ch) = action(width, height, unit);
+            let cta = Rect::from_center_size(
+                pos2(row.right() - pad - cw / 2.0, row.center().y),
+                vec2(cw, ch),
+            );
+            assert!(row.contains_rect(cta) && cta.is_positive());
+            let live = Rect::from_min_max(
+                pos2(row.left(), cta.top() - 2.0),
+                pos2(row.right(), cta.bottom() + 2.0),
+            );
+            let clipped = live.translate(vec2(0.0, ch / 2.0));
+            assert!(live.height() < row.height() && live.contains_rect(cta));
+            assert!(clipped.intersects(cta) && !clipped.contains_rect(cta));
+            let id = Id::unique(("bp-set-row", super::super::LIBRARY, "library-activate"));
+            let other = Id::unique(("bp-set-row", super::super::DISPLAY, "disp-color-settings"));
+            let press = |pressed| Event::PointerButton {
+                pos: cta.center(),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let mut time = 1.0;
+            let mut frame = |owner, active, clip, confirm, events| {
+                time += 1.0 / 60.0;
+                let mut observed = None;
+                let mut out = ctx.run_ui(RawInput {
+                    screen_rect: Some(screen), focused: true, time: Some(time), events,
+                    ..Default::default()
+                }, |ui| {
+                    let response = ui.interact(row, owner, Sense::click());
+                    let hit = Hit { focused: true, activated: confirm, glow: 1.0,
+                        response: Some(response) };
+                    let input = W21BodyInput { native: true, active, scrolling: false, direction: None,
+                        clip, reveal: std::cell::Cell::new(None) };
+                    let action = input.activate(ui, owner, &hit, row, Some(cta));
+                    observed = Some((action, input.reveal.get()));
+                });
+                textures.finish(&mut out);
+                observed.expect("settings row observed")
+            };
+            assert_eq!(frame(id, true, clipped, true, vec![]), (Act::None, Some((id, cta))));
+            assert_eq!(frame(id, false, live, true, vec![]), (Act::None, None),
+                "the mixed section's same-frame confirmation cannot commit");
+            assert_eq!(frame(id, true, live, true, vec![]), (Act::Confirm, None),
+                "a fresh edge can reach the bottom CTA after reveal and re-entry");
+
+            let move_in = Event::PointerMoved(cta.center());
+            assert_eq!(frame(id, true, live, false, vec![move_in.clone()]), (Act::None, None));
+            assert_eq!(frame(id, true, live, false, vec![press(true)]), (Act::None, None));
+            assert_eq!(frame(other, false, live, false, vec![]), (Act::None, None));
+            assert_eq!(frame(id, true, live, false, vec![press(false)]), (Act::None, None),
+                "a release from the prior section visit cannot submit");
+            assert_eq!(frame(id, true, live, false, vec![move_in]), (Act::None, None));
+            assert_eq!(frame(id, true, live, false, vec![press(true)]), (Act::None, None));
+            assert_eq!(frame(id, true, live, false, vec![press(false)]), (Act::Pointer, None),
+                "a current press and release still activate the visible CTA");
+        }
+    }
 }

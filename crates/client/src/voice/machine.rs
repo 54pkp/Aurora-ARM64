@@ -130,6 +130,10 @@ struct Active {
     joined: bool,
     awaiting: Option<Awaiting>,
     early_responses: BTreeMap<u64, bool>,
+    // Never evict a known accept to remember a different chat's refusal.
+    // If even the bounded refusal spill fills, an untracked ID is ambiguous.
+    extra_refusals: BTreeSet<u64>,
+    untracked_refusal: bool,
     remote_version: Option<u64>,
     people: BTreeMap<SteamId, Participant>,
     // An account-level membership/status notice has no per-member sequence.
@@ -146,6 +150,7 @@ struct Active {
 
 // Same effective receive order and cap as voice::engine::ReceivePolicy::replace.
 const RECEIVE_MEMBER_LIMIT: usize = 64;
+const EARLY_RESPONSE_LIMIT: usize = 8;
 
 impl Active {
     fn allows_member(&self, me: SteamId, who: SteamId) -> bool {
@@ -637,6 +642,8 @@ impl Machine {
             joined: false,
             awaiting: Some(Awaiting::Offer),
             early_responses: BTreeMap::new(),
+            extra_refusals: BTreeSet::new(),
+            untracked_refusal: false,
             remote_version: None,
             people: BTreeMap::new(),
             departed: BTreeSet::new(),
@@ -877,9 +884,15 @@ impl Machine {
             }
             Reply::Requested(Ok(voice_chat)) => {
                 a.voice_chat = Some(voice_chat);
-                let accepted = a.early_responses.remove(&voice_chat);
+                let accepted = if a.extra_refusals.contains(&voice_chat) { Some(false) }
+                    else { a.early_responses.get(&voice_chat).copied() };
+                let ambiguous = accepted.is_none() && a.untracked_refusal;
                 a.early_responses.clear();
-                if let (CallTarget::Friend(from), Some(accepted)) = (a.target, accepted) {
+                a.extra_refusals.clear();
+                a.untracked_refusal = false;
+                if ambiguous {
+                    self.fail("Could not verify the voice call response; please call again".into(), out);
+                } else if let (CallTarget::Friend(from), Some(accepted)) = (a.target, accepted) {
                     self.notice(Notice::CallResponse { voice_chat, from, accepted }, out);
                 }
             }
@@ -1033,8 +1046,14 @@ impl Machine {
                             // replies for it must fail closed; a late/replayed
                             // accept cannot revive an observed refusal.
                             *previous &= accepted;
-                        } else if a.early_responses.len() < 8 {
+                        } else if a.early_responses.len() < EARLY_RESPONSE_LIMIT {
                             a.early_responses.insert(voice_chat, accepted);
+                        } else if !accepted && !a.extra_refusals.contains(&voice_chat) {
+                            if a.extra_refusals.len() < EARLY_RESPONSE_LIMIT {
+                                a.extra_refusals.insert(voice_chat);
+                            } else {
+                                a.untracked_refusal = true;
+                            }
                         }
                     }
                     return;
@@ -2704,6 +2723,128 @@ mod tests {
             Action::Ring(false),
         ]);
         assert_eq!(phase(&m), Some(CallPhase::Connecting));
+    }
+
+    #[test]
+    fn w53_ptt_switch_refusal_and_rejoin_cannot_reuse_a_held_talk_grant() {
+        let mut m = scoped_machine();
+        m.settings.push_to_talk = true;
+        m.settings.push_to_talk_key = "V".into();
+        in_room(&mut m);
+        let first = m.call_scope().unwrap();
+        let sample = |generation| EngineEvent::TalkingScoped {
+            generation, active: vec![], roster: vec![], me: true,
+        };
+        let held = TalkingGeneration { key_epoch: 3, ..TEST_TALK_GENERATION };
+        m.settings.readback.capture = Some((first, 8));
+        assert!(m.grant_microphone(first).contains(&Action::Transmit(true)));
+        assert!(m.apply_current_talking(first, sample(held), held) && marked(&m, ME_ID));
+
+        // Leave an intermediate room during its Join; neither it nor the old
+        // held talk can enable the outgoing call that replaces it.
+        let switch = op(&mut m, VoiceOp::JoinRoom { group: 10, room: 21 });
+        assert_eq!(&switch[..2], [Action::Transmit(false), Action::StopEngine]);
+        let entering = m.call_scope().unwrap();
+        assert_eq!(link_up(&mut m), [Action::JoinRoom { group: 10, room: 21 }]);
+        let switch = op(&mut m, VoiceOp::CallFriend(FRIEND));
+        assert_eq!(&switch[..2], [Action::Transmit(false), Action::StopEngine]);
+        let refused = m.call_scope().unwrap();
+        assert!(m.handle_call(entering, Input::Reply(Reply::Joined(Ok(77)))).is_empty());
+        assert!(m.grant_microphone(first).is_empty());
+        assert!(!m.apply_current_talking(first, sample(held), held));
+        assert!(m.muted() && !m.microphone_authorized());
+        assert!(link_up(&mut m).contains(&Action::RequestCall(FRIEND)));
+
+        // A refusal for the eventual assigned ID arrives before its RPC
+        // receipt, after eight other IDs have already filled the bounded map.
+        for chat in 60..68 {
+            notice(&mut m, Notice::CallResponse { voice_chat: chat, from: FRIEND, accepted: true });
+        }
+        for accepted in [false, false, true] {
+            notice(&mut m, Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted });
+        }
+        let rejected = reply(&mut m, Reply::Requested(Ok(55)));
+        let replay = notice(&mut m, Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: true });
+        assert!(!replay.iter().any(|a| matches!(a, Action::Report { .. })),
+            "post-assignment accept revived the refused chat: {replay:?}");
+        assert_eq!(rejected, [
+            Action::Transmit(false), Action::StopEngine, Action::EndCall(refused),
+            Action::Ended(CallEnd::Declined), Action::Ring(false),
+        ], "the assigned, explicitly refused call must stop before any replayed accept can report it");
+        assert!(m.call_scope().is_none());
+        assert!(m.grant_microphone(refused).is_empty());
+        assert!(m.handle_call(refused, Input::Reply(Reply::Reported(Ok(())))).is_empty());
+
+        // The same peer can still be contacted afresh, but it is listen-only
+        // until a current explicit grant. A late held sample is not consent.
+        assert_eq!(op(&mut m, VoiceOp::CallFriend(FRIEND)), [Action::Connect]);
+        let fresh = m.call_scope().unwrap();
+        assert_eq!(fresh.target, refused.target);
+        assert_ne!(fresh.generation, refused.generation);
+        assert!(link_up(&mut m).contains(&Action::RequestCall(FRIEND)));
+        reply(&mut m, Reply::Requested(Ok(56)));
+        assert!(notice(&mut m, Notice::CallResponse { voice_chat: 56, from: FRIEND, accepted: true })
+            .contains(&Action::Report { voice_chat: 56, session: SESSION }));
+        assert!(reply(&mut m, Reply::Reported(Ok(()))).contains(&Action::Transmit(false)));
+        assert!(m.muted() && !m.microphone_authorized());
+        let new_edge = TalkingGeneration { capture_generation: 9, key_epoch: 7, ..held };
+        assert!(!m.apply_current_talking(fresh, sample(held), new_edge));
+        assert!(m.apply_current_talking(fresh, sample(new_edge), new_edge) && !marked(&m, ME_ID));
+        m.settings.readback.capture = Some((fresh, 9));
+        assert!(m.grant_microphone(fresh).contains(&Action::Transmit(true)));
+        assert!(m.apply_current_talking(fresh, sample(new_edge), new_edge) && marked(&m, ME_ID));
+        assert!(m.handle_call(fresh, Input::Engine(EngineEvent::MediaLost)).contains(&Action::Transmit(false)));
+        assert!(!m.microphone_authorized() && !marked(&m, ME_ID));
+        assert!(!m.handle_call(fresh, Input::Engine(EngineEvent::MediaBack)).contains(&Action::Transmit(true)));
+        // The engine's current sample is no longer the pre-loss held edge.
+        // Even an explicit regrant cannot make an old positive or release fresh.
+        let after_loss = TalkingGeneration { capture_generation: 10, key_epoch: 11, ..new_edge };
+        assert!(!m.apply_current_talking(fresh, sample(new_edge), after_loss));
+        assert!(m.apply_current_talking(fresh, sample(after_loss), after_loss) && !marked(&m, ME_ID));
+        m.settings.readback.capture = Some((fresh, 10));
+        assert!(m.grant_microphone(fresh).contains(&Action::Transmit(true)));
+        assert!(!m.apply_current_talking(fresh, sample(new_edge), after_loss));
+        assert!(m.apply_current_talking(fresh, sample(after_loss), after_loss) && marked(&m, ME_ID));
+        assert!(op(&mut m, VoiceOp::SetMuted(true)).contains(&Action::Transmit(false)));
+        assert!(m.apply_current_talking(fresh, sample(after_loss), after_loss) && !marked(&m, ME_ID));
+        assert!(m.muted() && !m.microphone_authorized());
+    }
+
+    #[test]
+    fn w53_ptt_early_response_overflow_preserves_known_ids_and_rejects_ambiguity() {
+        // Nonmatching negatives may not override a retained exact accept;
+        // an unassigned positive alone does not create a refusal fence.
+        for (negatives, assigned, expect_report, expect_failure) in [
+            (vec![90, 91], 60, true, false),
+            (vec![90], 56, false, false),
+            (vec![], 56, false, false),
+            (vec![90, 91], 56, false, false),
+            ((90..99).collect(), 60, true, false),
+            ((90..99).collect(), 56, false, true),
+        ] {
+            let mut m = scoped_machine();
+            op(&mut m, VoiceOp::CallFriend(FRIEND));
+            let call = m.call_scope().unwrap();
+            link_up(&mut m);
+            for chat in 60..68 {
+                notice(&mut m, Notice::CallResponse { voice_chat: chat, from: FRIEND, accepted: true });
+            }
+            for chat in negatives {
+                notice(&mut m, Notice::CallResponse { voice_chat: chat, from: FRIEND, accepted: false });
+            }
+            notice(&mut m, Notice::CallResponse { voice_chat: 99, from: FRIEND, accepted: true });
+            let actions = reply(&mut m, Reply::Requested(Ok(assigned)));
+            assert_eq!(actions.contains(&Action::Report { voice_chat: assigned, session: SESSION }), expect_report);
+            assert_eq!(actions.iter().any(|a| matches!(a, Action::Ended(CallEnd::Failed(_)))), expect_failure);
+            assert!(m.muted() && !m.microphone_authorized());
+            if expect_failure {
+                assert_eq!(&actions[..2], [Action::Transmit(false), Action::StopEngine]);
+                assert!(m.call_scope().is_none() && m.grant_microphone(call).is_empty());
+            } else if !expect_report {
+                assert!(notice(&mut m, Notice::CallResponse { voice_chat: assigned, from: FRIEND, accepted: true })
+                    .contains(&Action::Report { voice_chat: assigned, session: SESSION }));
+            }
+        }
     }
 
     #[test]

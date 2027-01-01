@@ -28,12 +28,68 @@ pub enum ChatTarget {
     Group(GroupChatId),
 }
 
+/// Local, explicit notification edit; readback is never itself a write intent.
+#[derive(Clone, Debug)]
+pub struct GroupMuteDraft {
+    observed: bool,
+    checked: bool,
+    intent: Option<bool>,
+    needs_review: bool,
+}
+
+impl GroupMuteDraft {
+    fn new(live: bool) -> Self {
+        Self { observed: live, checked: live, intent: None, needs_review: false }
+    }
+
+    /// A changed readback retires the old intent, even if it reached the desired
+    /// value. A later inverse readback must not revive that old edit.
+    fn observe(&mut self, live: bool, eligible: bool) -> bool {
+        let changed = self.observed != live;
+        if changed || !eligible {
+            if self.intent.take().is_some() {
+                self.needs_review = true;
+            }
+            self.observed = live;
+            self.checked = live;
+        }
+        changed
+    }
+
+    fn edit(&mut self, checked: bool) {
+        if !self.needs_review {
+            self.checked = checked;
+            self.intent = (checked != self.observed).then_some(checked);
+        }
+    }
+
+    fn review(&mut self) {
+        // Only dismiss the notice; the user must make a fresh checkbox edit.
+        self.needs_review = false;
+    }
+
+    fn take_command(&mut self, group_id: GroupChatId, live: bool, eligible: bool) -> Result<Option<Command>, ()> {
+        self.observe(live, eligible);
+        if !eligible || self.needs_review {
+            return Err(());
+        }
+        Ok(self.intent.take().filter(|wanted| *wanted != live).map(|unread_muted|
+            Command::SetGroupNotificationPrefs {
+                group_id,
+                unread_muted,
+                // This dialog changes only unread mute; do not send a second
+                // preference derived from a cached desktop-level readback.
+                desktop_level: None,
+            }))
+    }
+}
+
 #[derive(Clone)]
 pub enum GroupModal {
     CreateGroup { name: String, filter: String, selected: HashSet<SteamId> },
     JoinByLink { input: String },
     InviteFriends { group_id: GroupChatId, chat_id: Option<ChatRoomId>, filter: String },
-    GroupSettings { group_id: GroupChatId, name: String, tagline: String, unread_muted: bool, links_requested: bool, bans_requested: bool },
+    GroupSettings { group_id: GroupChatId, name: String, tagline: String, mute: GroupMuteDraft, links_requested: bool, bans_requested: bool },
     CreateChannel { group_id: GroupChatId, name: String, allow_voice: bool },
     RenameChannel { group_id: GroupChatId, chat_id: ChatRoomId, name: String },
     ConfirmLeave { group_id: GroupChatId, name: String },
@@ -487,7 +543,7 @@ impl GroupUiState {
             group_id: g.id,
             name: g.name.clone(),
             tagline: g.tagline.clone(),
-            unread_muted: g.unread_muted,
+            mute: GroupMuteDraft::new(g.unread_muted),
             links_requested: false,
             bans_requested: false,
         });
@@ -2146,7 +2202,7 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                     close = true;
                 }
             }
-            GroupModal::GroupSettings { group_id, name, tagline, unread_muted, links_requested, bans_requested } => {
+            GroupModal::GroupSettings { group_id, name, tagline, mute, links_requested, bans_requested } => {
                 let Some(g) = state.chat_groups.get(group_id).cloned() else {
                     close = true;
                     return;
@@ -2174,10 +2230,28 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                     ui.add(egui::TextEdit::singleline(tagline).desired_width(f32::INFINITY)).with_edit_menu();
                     ui.add_space(6.0);
                 }
-                w::check(ui, t, unread_muted, t!("Mute unread notifications"));
+                let eligible = online && !interrupted;
+                let changed = mute.observe(g.unread_muted, eligible);
+                let needs_review = mute.needs_review;
+                // A readback change gets a passive frame: a click on the old
+                // displayed checkbox must not act on a newly changed value.
+                let can_edit = eligible && !changed && !needs_review;
+                let mut checked = mute.checked;
+                if ui.add_enabled_ui(can_edit, |ui| w::check(ui, t, &mut checked, t!("Mute unread notifications"))).inner.changed() && can_edit {
+                    mute.edit(checked);
+                }
+                if needs_review {
+                    ui.label(w::text(t!("Could not verify the notification settings. Review the current values."), 12.0, t.text_dim));
+                    if ui.add_enabled_ui(eligible && !changed, |ui| w::button(ui, t, None, t!("Review changes"), w::Kind::Secondary, w::Size::Sm)).inner.clicked() && eligible && !changed {
+                        mute.review();
+                    }
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled_ui(online, |ui| w::button(ui, t, None, t!("Save"), w::Kind::Primary, w::Size::Sm)).inner.clicked() {
+                    // Review cannot also submit on the same frame.
+                    let save_ready = eligible && !needs_review;
+                    if ui.add_enabled_ui(save_ready, |ui| w::button(ui, t, None, t!("Save"), w::Kind::Primary, w::Size::Sm)).inner.clicked() && save_ready {
+                        let Ok(mute_command) = mute.take_command(*group_id, g.unread_muted, eligible) else { return; };
                         let trimmed = name.trim();
                         if !trimmed.is_empty() && trimmed != g.name {
                             if !g.is_saved() {
@@ -2189,12 +2263,8 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                         if perms.can_change_tagline_avatar_name && tagline.trim() != g.tagline {
                             client.send(Command::SetChatGroupTagline { group_id: *group_id, tagline: tagline.trim().to_string() });
                         }
-                        if *unread_muted != g.unread_muted {
-                            client.send(Command::SetGroupNotificationPrefs {
-                                group_id: *group_id,
-                                unread_muted: *unread_muted,
-                                desktop_level: Some(g.desktop_notification_level),
-                            });
+                        if let Some(command) = mute_command {
+                            client.send(command);
                         }
                         close = true;
                     }
@@ -2401,6 +2471,111 @@ mod tests {
 
     impl Sender for BanRecorder {
         fn send(&self, cmd: Command) { self.0.borrow_mut().push(cmd); }
+    }
+
+    fn record_group_mute(draft: &mut GroupMuteDraft, live: bool, eligible: bool, recorder: &BanRecorder) -> bool {
+        let Ok(command) = draft.take_command(42, live, eligible) else { return false; };
+        if let Some(command) = command { recorder.send(command); }
+        true
+    }
+
+    #[test]
+    fn m47f_group_settings_untouched_readback_mute_is_not_overwritten() {
+        let mut draft = GroupMuteDraft::new(false);
+        let recorder = BanRecorder::default();
+        assert!(draft.observe(true, true));
+        assert!(draft.checked);
+        assert!(record_group_mute(&mut draft, true, true, &recorder));
+        assert!(recorder.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn m47f_group_settings_untouched_readback_unmute_is_not_overwritten() {
+        let mut draft = GroupMuteDraft::new(true);
+        let recorder = BanRecorder::default();
+        assert!(draft.observe(false, true));
+        assert!(!draft.checked);
+        assert!(record_group_mute(&mut draft, false, true, &recorder));
+        assert!(recorder.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn m47f_only_explicit_stable_mute_intent_dispatches_once() {
+        for initial in [false, true] {
+            let mut draft = GroupMuteDraft::new(initial);
+            let recorder = BanRecorder::default();
+            assert!(!draft.observe(initial, true));
+            draft.edit(!initial);
+            assert!(record_group_mute(&mut draft, initial, true, &recorder));
+            assert!(record_group_mute(&mut draft, initial, true, &recorder));
+            assert!(matches!(recorder.0.borrow().as_slice(),
+                [Command::SetGroupNotificationPrefs { group_id: 42, unread_muted, desktop_level: None }]
+                if *unread_muted == !initial));
+        }
+    }
+
+    #[test]
+    fn m47f_toggle_back_to_observed_cancels_intent() {
+        for initial in [false, true] {
+            let mut draft = GroupMuteDraft::new(initial);
+            let recorder = BanRecorder::default();
+            draft.edit(!initial);
+            draft.edit(initial);
+            assert!(record_group_mute(&mut draft, initial, true, &recorder));
+            assert!(recorder.0.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn m47f_changed_readback_retires_intent_and_requires_review_both_directions() {
+        for initial in [false, true] {
+            let mut draft = GroupMuteDraft::new(initial);
+            let recorder = BanRecorder::default();
+            draft.edit(!initial);
+            assert!(draft.observe(!initial, true));
+            assert!(draft.needs_review);
+            assert!(!record_group_mute(&mut draft, !initial, true, &recorder));
+            assert!(draft.observe(initial, true));
+            assert_eq!(draft.checked, initial);
+            assert!(!record_group_mute(&mut draft, initial, true, &recorder));
+            draft.review();
+            assert!(record_group_mute(&mut draft, initial, true, &recorder));
+            assert!(recorder.0.borrow().is_empty());
+            draft.edit(!initial);
+            assert!(record_group_mute(&mut draft, initial, true, &recorder));
+            assert!(matches!(recorder.0.borrow().as_slice(),
+                [Command::SetGroupNotificationPrefs { group_id: 42, unread_muted, desktop_level: None }]
+                if *unread_muted == !initial));
+        }
+    }
+
+    #[test]
+    fn m47f_save_boundary_rechecks_latest_even_without_prior_observation() {
+        for initial in [false, true] {
+            let mut draft = GroupMuteDraft::new(initial);
+            let recorder = BanRecorder::default();
+            draft.edit(!initial);
+            assert!(!record_group_mute(&mut draft, !initial, true, &recorder));
+            assert!(draft.needs_review);
+            assert!(recorder.0.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn m47f_offline_or_interruption_retires_edit_until_fresh_review() {
+        let mut draft = GroupMuteDraft::new(false);
+        let recorder = BanRecorder::default();
+        draft.edit(true);
+        assert!(!record_group_mute(&mut draft, false, false, &recorder));
+        assert!(draft.needs_review);
+        assert!(!record_group_mute(&mut draft, false, true, &recorder));
+        draft.review();
+        assert!(record_group_mute(&mut draft, false, true, &recorder));
+        assert!(recorder.0.borrow().is_empty());
+        draft.edit(true);
+        assert!(record_group_mute(&mut draft, false, true, &recorder));
+        assert!(matches!(recorder.0.borrow().as_slice(),
+            [Command::SetGroupNotificationPrefs { group_id: 42, unread_muted: true, desktop_level: None }]));
     }
 
     #[test]

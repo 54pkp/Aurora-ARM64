@@ -1404,4 +1404,101 @@ mod tests {
             assert_eq!(lib.game_manage_snapshot(42).branch, "public");
         }
     }
+
+    // Private manifest files and a memory-only command receiver: exercise the
+    // Library edge used by Betas without starting a downloader or mounting a
+    // volume. Linux/ARM64 adds the real mounted-volume admission below this edge.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn w53_m47r_beta_apply_rechecks_same_name_release_and_exact_installed_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut g = game(42);
+        g.library = tmp.path().join("synthetic-library");
+        g.install_dir = g.library.join("steamapps/common/Game");
+        std::fs::create_dir_all(&g.install_dir).unwrap();
+        let manifest = g.library.join("steamapps/appmanifest_42.acf");
+        let first = r#""AppState" { "appid" "42" "installdir" "Game" "StateFlags" "4"
+            "buildid" "100" "UserConfig" { "language" "english" }
+            "MountedConfig" { "language" "english" }
+            "InstalledDepots" { "11" { "manifest" "31" } } }"#;
+        std::fs::write(&manifest, first).unwrap();
+
+        let mut local = local::LocalState::default();
+        local.steam_root = g.library.clone();
+        local.libraries = vec![g.library.clone()];
+        local.games.push(g.clone());
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.launch_epoch = 5;
+        state.link = client::Link::Online;
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "synthetic".into();
+        state.apps = Some(std::collections::BTreeMap::from([(42, model::OwnedApp {
+            app_id: 42,
+            branches: vec![
+                model::Branch { name: "public".into(), build_id: 100, updated: 10, ..Default::default() },
+                model::Branch { name: "beta".into(), build_id: 101, updated: 20, ..Default::default() },
+            ],
+            depots: vec![model::DepotInfo { id: 11,
+                manifests: vec![("public".into(), 31, 100), ("beta".into(), 32, 120)],
+                ..Default::default() }],
+            ..Default::default()
+        })]));
+        let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(sender);
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut lib = super::super::Library::default();
+        lib.account = Some(7);
+        lib.set_branch_store_dir(tmp.path().to_path_buf());
+        {
+            let ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(lib.select_public_beta(&ctx, 7, 5, 42, "", "beta", 101, 20));
+        }
+        assert_eq!(lib.game_manage_snapshot(42).branch, "beta");
+        assert!(commands.try_recv().is_err(), "choice must not dispatch a download");
+
+        // Same UI labels and depot GID do not make either a superseded build
+        // or its prior byte evidence current.
+        let app = state.apps.as_mut().unwrap().get_mut(&42).unwrap();
+        app.branches[1].build_id = 102;
+        app.branches[1].updated = 21;
+        app.depots[0].manifests[1].2 = 121;
+        let installed = (100, "public".to_owned());
+        let mut submit = |lib: &mut super::super::Library, state: &client::State,
+                          local: &local::LocalState, observed: &(u64, String),
+                          build: u64, updated: u64, bytes: u64| {
+            let mut ctx = extensions::Ctx::new(state, local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.submit_public_beta_switch(&mut ctx, 7, 5, &g, observed,
+                "beta", build, updated, &[(11, 32, bytes)], None)
+        };
+        assert!(!submit(&mut lib, &state, &local, &installed, 101, 20, 121), "reviewed build was replaced");
+        assert!(!submit(&mut lib, &state, &local, &installed, 102, 21, 120), "reviewed byte evidence changed");
+        assert!(!submit(&mut lib, &state, &local, &(99, "public".into()), 102, 21, 121), "installed build receipt is stale");
+
+        let mut other = g.clone();
+        other.install_dir = g.library.join("steamapps/common/Replacement");
+        local.games.push(other);
+        assert!(!submit(&mut lib, &state, &local, &installed, 102, 21, 121), "ambiguous copy cannot be selected");
+        local.games.pop();
+        local.incomplete_scans.push(g.library.clone());
+        assert!(!submit(&mut lib, &state, &local, &installed, 102, 21, 121), "incomplete inventory is not current");
+        local.incomplete_scans.clear();
+        assert!(commands.try_recv().is_err(), "all rejected attempts issue zero commands");
+        assert_eq!(lib.game_manage_snapshot(42).branch, "beta");
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), first);
+
+        assert!(submit(&mut lib, &state, &local, &installed, 102, 21, 121), "fresh exact review may retry");
+        let request = match commands.try_recv().unwrap() {
+            client::Command::Install(request) => request,
+            _ => panic!("not an install request"),
+        };
+        assert_eq!(request.app_id, 42);
+        assert_eq!(request.library, g.library);
+        assert_eq!(request.branch, "beta");
+        assert_eq!(request.language, "english");
+        assert!(commands.try_recv().is_err(), "one fresh action issues one request");
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), first);
+    }
 }

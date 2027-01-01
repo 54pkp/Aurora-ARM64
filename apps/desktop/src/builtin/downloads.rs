@@ -1350,6 +1350,113 @@ fn cancelled_observation_replay() -> (client::State,CapsuleEvidence,NativeQueueF
 }
 
 #[cfg(test)]
+#[test]
+fn w53_m47r_native_queue_pause_continue_cancel_keeps_only_current_worker_amounts() {
+    use client::download::{TransferActivity as Activity, TransferAmount, TransferPause};
+    use client::Event;
+    use model::{DownloadPhase as Phase, DownloadStatus};
+
+    let scope = (7, 3);
+    let a = CapsuleWorker { owner: 7, app: 91, job: 5 };
+    let b = CapsuleWorker { owner: 7, app: 92, job: 6 };
+    let c = CapsuleWorker { owner: 7, app: 93, job: 7 };
+    let mut state = client::State::default();
+    state.apply(&Event::LoggedIn { steam_id: scope.0, account: "synthetic-queue-controls".into() });
+    state.apply(&Event::LaunchEpoch { owner: scope.0, epoch: scope.1 });
+    state.apply(&Event::Link(client::Link::Online));
+    assert_eq!(native_queue_scope(&state), Some(scope));
+    let mut evidence = CapsuleEvidence::default();
+    evidence.set_scope(scope);
+    evidence.queue_scope = Some(scope);
+    let t0 = std::time::Instant::now();
+    let receipt = |e: &mut CapsuleEvidence, state: &mut client::State, w, event: Event, tick| {
+        state.apply(&event);
+        e.observe_transfer_event(&event, state, scope, Some(w), None,
+            t0 + std::time::Duration::from_secs(tick));
+    };
+    let sample = |w: CapsuleWorker, wire, disk, paused| Event::Download(DownloadStatus {
+        app_id: w.app, phase: Phase::Downloading, paused,
+        downloaded: wire, download_total: 256, disk_done: disk, disk_total: 100,
+        speed: 32, disk_speed: 10, ..Default::default()
+    });
+    let frame = |e: &CapsuleEvidence, state: &client::State, w, pause| {
+        e.queue_frame(state, scope, w, pause, true).unwrap()
+    };
+    let assert_amounts = |job: NativeTransfer, w: CapsuleWorker, wire, disk| {
+        assert_eq!((job.owner, job.login_epoch, job.app, job.job), (scope.0, scope.1, w.app, w.job));
+        assert_eq!(job.metrics.network, TransferAmount { done: wire, total: Some(256) });
+        assert_eq!(job.metrics.disk, TransferAmount { done: disk, total: Some(100) });
+    };
+
+    // An admitted earlier completion stays a separate receipt. No real
+    // client or file operation is needed to publish these scoped events.
+    evidence.announce(Some(c));
+    receipt(&mut evidence, &mut state, c, sample(c, 128, 50, false), 0);
+    receipt(&mut evidence, &mut state, c,
+        Event::DownloadFinished { app_id: c.app, result: Ok("synthetic-success".into()) }, 1);
+    assert!(evidence.retained_result(scope, &state, None, c.app)
+        .is_some_and(|r| r.outcome == NativeTransferOutcome::Completed));
+
+    state.apply(&Event::DownloadQueue(vec![b.app]));
+    evidence.announce(Some(a));
+    receipt(&mut evidence, &mut state, a, sample(a, 64, 20, false), 2);
+    let running = frame(&evidence, &state, Some(a), None);
+    assert_eq!(running.upcoming, vec![b.app]);
+    let running = running.current.unwrap();
+    assert_amounts(running, a, 64, 20);
+    assert_eq!((running.pausable, running.resumable, running.cancellable), (true, false, true));
+
+    // Repeated projections of the same frame do not mutate the queue or
+    // optimistically transition the button until a pause is observed.
+    for _ in 0..3 {
+        let next = frame(&evidence, &state, Some(a), None);
+        assert_eq!(next.upcoming, vec![b.app]);
+        assert!(next.current.unwrap().pausable);
+    }
+    receipt(&mut evidence, &mut state, a, sample(a, 64, 20, true), 3);
+    let paused = frame(&evidence, &state, Some(a), None);
+    assert_eq!(paused.upcoming, vec![b.app]);
+    let paused = paused.current.unwrap();
+    assert_amounts(paused, a, 64, 20);
+    assert_eq!(paused.metrics.phase, Activity::Paused(TransferPause::Unspecified));
+    assert_eq!((paused.pausable, paused.resumable, paused.cancellable), (false, true, true));
+    assert_eq!((paused.metrics.network_bps, paused.metrics.disk_bps, paused.metrics.eta_seconds),
+        (0, 0, None));
+
+    receipt(&mut evidence, &mut state, a, sample(a, 96, 32, false), 4);
+    let resumed = frame(&evidence, &state, Some(a), None);
+    assert_eq!(resumed.upcoming, vec![b.app]);
+    let resumed = resumed.current.unwrap();
+    assert_amounts(resumed, a, 96, 32);
+    assert_eq!((resumed.metrics.phase, resumed.pausable, resumed.resumable, resumed.cancellable),
+        (Activity::Downloading, true, false, true));
+
+    receipt(&mut evidence, &mut state, a,
+        Event::DownloadFinished { app_id: a.app, result: Err(client::DownloadFinishError::Cancelled) }, 5);
+    let cancelled = frame(&evidence, &state, Some(a), None);
+    assert!(cancelled.current.is_none());
+    assert_eq!(cancelled.upcoming, vec![b.app]);
+    assert!(!state.downloads.contains_key(&a.app));
+    let history = evidence.cancelled_history(scope, &state, Some(a));
+    assert_eq!(history.len(), 1);
+    assert_eq!((history[0].receipt.app, history[0].receipt.job), (a.app, a.job));
+    assert_eq!(history[0].network, Some(NativeCancelledAmount { done: 96, total: Some(256) }));
+    assert_eq!(history[0].disk, Some(NativeCancelledAmount { done: 32, total: Some(100) }));
+
+    // Model the authoritative history-row deletion after the clear action.
+    // The UI's next focus is owned by the Steam page, not this projection.
+    state.downloads.remove(&c.app);
+    state.apply(&Event::DownloadQueue(vec![]));
+    evidence.announce(Some(b));
+    receipt(&mut evidence, &mut state, b, sample(b, 5, 2, false), 6);
+    let successor = frame(&evidence, &state, Some(b), None);
+    assert!(successor.upcoming.is_empty());
+    assert_amounts(successor.current.unwrap(), b, 5, 2);
+    assert!(evidence.retained_result(scope, &state, Some(b), c.app).is_none());
+    assert_eq!(evidence.cancelled_history(scope, &state, Some(b)), history);
+}
+
+#[cfg(test)]
 pub(crate) fn cancelled_observation_readout_fixture()->(client::State,NativeQueueFrame,Vec<NativeCancelledObservation>) {
     let (state,e,frame,_)=cancelled_observation_replay();
     let worker=frame.worker.map(|(app,job)|CapsuleWorker {owner:state.steam_id,app,job});

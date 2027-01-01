@@ -1094,3 +1094,96 @@ fn discovery_locale_switch_invalidates_projection_and_preserves_reprojected_card
         assert!(store.bp_discovery_advancing());
     });
 }
+
+#[test]
+fn native_discovery_previous_discards_ready_step_without_losing_card_focus() {
+    fn with_ctx<R>(
+        state: &client::State,
+        tx: &tokio::sync::mpsc::UnboundedSender<client::Command>,
+        run: impl FnOnce(&mut Ctx<'_>) -> R,
+    ) -> R {
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let client = client::Client::from_sender(tx.clone());
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        run(&mut Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions))
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut store = Store::new(rt.handle().clone(), egui::Context::default());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&client::Event::Link(client::Link::Online));
+    state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
+    state.country = "us".into();
+    state.connection_attempt = Some(1);
+    assert!(store.bp_discovery_enter_visit(80));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+    let request = match rx.try_recv().unwrap() {
+        client::Command::LoadDiscoveryQueueScoped {
+            country, rebuild: false, owner: 7, launch_epoch: 11, request,
+        } if country == "us" => request,
+        _ => panic!("expected the current queue read"),
+    };
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(
+        ctx, 7, 11, &request, &Ok(vec![0, 91, 91, 92, 0, 92]),
+    )));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![91, 92])));
+
+    let mut take_step = |id| match rx.try_recv().unwrap() {
+        client::Command::SkipDiscoveryQueueItem { app_id, owner: 7, request } if app_id == id => {
+            request.upgrade().expect("in-flight step")
+        }
+        _ => panic!("expected exact card's skip command"),
+    };
+    let first = store.bp_discovery_card(0).unwrap();
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, first)), None);
+    let first_request = take_step(91);
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_skip(ctx, &first_request, true)));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, first)), Some(1));
+    assert!(store.bp_discovery_enter_visit(81));
+
+    let second = store.bp_discovery_card(1).unwrap();
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, second)), None);
+    let failed = take_step(92);
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_skip(ctx, &failed, false)));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, second)), None);
+    assert_eq!(store.bp_discovery_card(1), Some(second));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, second)), None);
+    let abandoned = take_step(92);
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_skip(ctx, &abandoned, true)));
+    assert!(store.bp_discovery_advancing());
+
+    // Native Previous is handled before polling: cancel the staged result and
+    // use the earlier card's stable focus key, not the abandoned action lease.
+    store.bp_discovery_cancel();
+    assert!(!store.bp_discovery_advancing());
+    assert!(store.bp_discovery_enter_visit(82));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![91, 92])));
+    let previous = store.bp_discovery_card(0).unwrap();
+    assert_ne!(previous, first);
+    assert_eq!(previous.focus_id("bp-dq-next"), first.focus_id("bp-dq-next"));
+    assert!(!store.bp_discovery_advancing());
+    assert!(!with_ctx(&state, &tx, |ctx| store.finish_skip(ctx, &abandoned, true)));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, previous)), None);
+
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, previous)), None);
+    let previous_request = take_step(91);
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_skip(ctx, &previous_request, true)));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, previous)), Some(1));
+    assert!(store.bp_discovery_enter_visit(83));
+    let last = store.bp_discovery_card(1).unwrap();
+    assert_ne!(last, second);
+    assert_eq!(last.focus_id("bp-dq-next"), second.focus_id("bp-dq-next"));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, last)), None);
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, last)), None);
+    let last_request = take_step(92);
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_skip(ctx, &last_request, true)));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, last)), Some(2));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, last)), None);
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, last)), None);
+    assert!(store.bp_discovery_card(2).is_none());
+    assert!(rx.try_recv().is_err());
+}

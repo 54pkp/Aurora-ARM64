@@ -1229,7 +1229,13 @@ pub(crate) struct ShortcutCoverSnapshot {
     pub uri: Option<String>,
     pub failure: Option<u64>,
 }
+// One bounded set per exact row/source. At most one selected path and
+// eight grid candidates are sampled; only validated bytes rejected by the
+// decoder enter the cache. Never cache an open, permission, or missing-file failure.
+type ShortcutDecodeMiss = (&'static str, [u8; 32]);
+
 struct ShortcutEntry {
+    decode_misses: Vec<ShortcutDecodeMiss>,
     failure: Option<u64>,
     source: ShortcutCoverSource,
     id: u64,
@@ -1250,10 +1256,18 @@ struct ShortcutRead {
 
 #[cfg(test)]
 fn read_shortcut_image(source: &ShortcutCoverSource, owner: u64) -> Option<ShortcutImage> {
-    sample_shortcut_image(source, owner).0
+    sample_shortcut_image(source, owner, &[]).0
 }
 
-fn sample_shortcut_image(source: &ShortcutCoverSource, owner: u64) -> (Option<ShortcutImage>, bool) {
+
+#[cfg(test)]
+thread_local! {
+    static SHORTCUT_DECODE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn sample_shortcut_image(source: &ShortcutCoverSource, owner: u64, previous: &[ShortcutDecodeMiss])
+    -> (Option<ShortcutImage>, bool, Vec<ShortcutDecodeMiss>)
+{
     use sha2::{Digest as _, Sha256};
     let owned_dir = source.store.as_ref().map(|root| root.join(local::shortcuts::plugin_shortcut_owner_tag(owner)));
     let grid = source.grid.as_ref().filter(|(root, app)| root.is_absolute() && *app != 0 && owner as u32 != 0)
@@ -1261,6 +1275,7 @@ fn sample_shortcut_image(source: &ShortcutCoverSource, owner: u64) -> (Option<Sh
     let grid_names = |app| ["p", ""].into_iter().flat_map(move |suffix|
         ["png", "jpg", "jpeg", "webp"].into_iter().map(move |ext| format!("{app}{suffix}.{ext}")));
     let mut attempted_choice = false;
+    let mut misses = Vec::new();
     let mut read = |path: &Path, by_grid: bool| -> Option<ShortcutImage> {
         let raw = path.to_str()?;
         if raw.len() > 4096 || raw.chars().any(char::is_control) || !path.is_absolute()
@@ -1280,12 +1295,27 @@ fn sample_shortcut_image(source: &ShortcutCoverSource, owner: u64) -> (Option<Sh
         let ext = approved_ext(&path.extension()?.to_str()?.to_ascii_lowercase())?;
         attempted_choice |= !by_grid && source.user_selected;
         let bytes = read_verified_art_source(path, SHORTCUT_BYTES)?;
+        let digest = (private || !previous.is_empty()).then(|| <[u8; 32]>::from(Sha256::digest(&bytes)));
         if private {
-            let digest = Sha256::digest(&bytes);
-            let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+            let name: String = digest.as_ref()?[..16].iter().map(|b| format!("{b:02x}")).collect();
             if path.file_stem()?.to_str()? != name { return None; }
         }
-        let (w,h) = decode_validated_dimensions(&bytes, expected_format(ext)?)?;
+        // Reopen and verify the current file before using a negative cache hit.
+        // Metadata alone cannot tell a bad image from a same-size repair.
+        if let Some(digest) = digest
+            && previous.contains(&(ext, digest))
+        {
+            misses.push((ext, digest));
+            return None;
+        }
+        #[cfg(test)]
+        SHORTCUT_DECODE_CALLS.set(SHORTCUT_DECODE_CALLS.get() + 1);
+        let decoded = decode_validated_dimensions(&bytes, expected_format(ext)?);
+        let Some((w, h)) = decoded else {
+            let digest = digest.unwrap_or_else(|| Sha256::digest(&bytes).into());
+            misses.push((ext, digest));
+            return None;
+        };
         Some(ShortcutImage { body: Bytes::from(bytes), size: egui::vec2(w as f32, h as f32), ext, readers: Default::default() })
     };
     let image = source.selected.as_deref().and_then(|path| read(path, false)).or_else(|| {
@@ -1294,7 +1324,7 @@ fn sample_shortcut_image(source: &ShortcutCoverSource, owner: u64) -> (Option<Sh
         grid_names(*app).find_map(|leaf| read(&dir.join(leaf), true))
     });
     let failed = attempted_choice && image.is_none();
-    (image, failed)
+    (image, failed, misses)
 }
 
 impl ShortcutRead {
@@ -1302,8 +1332,12 @@ impl ShortcutRead {
         let Some(book) = self.book.upgrade() else { return };
         let current = |b: &ShortcutBook| b.session == Some(self.session)
             && b.slots.get(&self.row).is_some_and(|s| s.id == self.id && s.working);
-        if !book.lock().is_ok_and(|b| current(&b)) { return; }
-        let (image, failed) = sample_shortcut_image(&self.source, self.session.0);
+        let previous = {
+            let Ok(b) = book.lock() else { return };
+            if !current(&b) { return; }
+            b.slots[&self.row].decode_misses.clone()
+        };
+        let (image, failed, misses) = sample_shortcut_image(&self.source, self.session.0, &previous);
         {
             let Ok(mut b) = book.lock() else { return };
             if !current(&b) { return; }
@@ -1311,6 +1345,7 @@ impl ShortcutRead {
             let same = slots[&self.row].ready.as_ref().zip(image.as_ref()).is_some_and(|(old,new)|
                 old.image.ext == new.ext && old.image.body[..] == new.body[..]);
             let slot = slots.get_mut(&self.row).expect("matched current request");
+            slot.decode_misses = misses;
             slot.failure = failed.then(ticket);
             slot.working = false;
             slot.checked = true;
@@ -1376,7 +1411,7 @@ impl ShortcutCovers {
                     .min_by_key(|(_,s)| s.touched).map(|(k,_)| *k)?;
                 b.slots.remove(&victim);
             }
-            b.slots.insert(row, ShortcutEntry { source, id: ticket(), failure: None, working: false, checked: false,
+            b.slots.insert(row, ShortcutEntry { source, id: ticket(), failure: None, working: false, checked: false, decode_misses: Vec::new(),
                 touched: now, recheck: now, ready: None });
         }
         let slot = b.slots.get_mut(&row)?;
@@ -1645,7 +1680,7 @@ mod tests {
         let arm = |source: &ShortcutCoverSource| {
             let id = ticket();
             book.0.lock().unwrap().slots.insert(row, ShortcutEntry { source: source.clone(), id,
-                failure: None, working: true, checked: false, touched: Instant::now(), recheck: Instant::now(), ready: None });
+                failure: None, working: true, checked: false, decode_misses: Vec::new(), touched: Instant::now(), recheck: Instant::now(), ready: None });
             ShortcutRead { book: Arc::downgrade(&book.0), session, row, id, source: source.clone(), wake: None }
         };
 
@@ -1684,7 +1719,155 @@ mod tests {
         source.user_selected = true;
         assert!(book.lookup(owner, row, source.clone(), None).is_none(), "explicit clear");
         source.selected = Some(tmp.path().join("custom-covers").join("different-owner").join("missing.png"));
-        assert!(!sample_shortcut_image(&source, owner).1, "do not expose failures for foreign or unadmitted paths");
+        assert!(!sample_shortcut_image(&source, owner, &[]).1, "do not expose failures for foreign or unadmitted paths");
+    }
+
+
+    #[test]
+    fn m47f_shortcut_bad_bytes_are_cached_without_crossing_row_or_masking_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = model::account_to_steam_id(7433);
+        let session = (owner, 3);
+        let book = ShortcutCovers::default();
+        book.bind(Some(session));
+        let [a, b] = [egui::Id::new(("Same title", 1)), egui::Id::new(("Same title", 2))];
+        let make = |entity: &str, selected: PathBuf| ShortcutCoverSource {
+            entity: entity.into(), revision: 1, selected: Some(selected), user_selected: true,
+            store: None, grid: None, grid_fallback: false,
+        };
+        let path = temp.path().join("first.png");
+        let second = temp.path().join("second.png");
+        let source = make("synthetic-key-one", path.clone());
+        let other = make("synthetic-key-two", second.clone());
+        let arm = |row, source: &ShortcutCoverSource| {
+            let mut guard = book.0.lock().unwrap();
+            let slot = guard.slots.entry(row).or_insert_with(|| {
+                let now = Instant::now();
+                ShortcutEntry { failure: None, source: source.clone(), id: ticket(), working: false,
+                    checked: false, touched: now, recheck: now, ready: None, decode_misses: Vec::new() }
+            });
+            assert!(slot.source == *source);
+            slot.working = true;
+            ShortcutRead { book: Arc::downgrade(&book.0), session, row,
+                id: slot.id, source: source.clone(), wake: None }
+        };
+        let snapshot = |row, source: &ShortcutCoverSource| book.lookup(owner, row, source.clone(), None).unwrap();
+        let good = png();
+        let mut corrupt = good.clone();
+        let idat = corrupt.windows(4).position(|w| w == b"IDAT").unwrap();
+        corrupt[idat + 4..idat + 7].fill(0);
+        assert!(complete_image_envelope(&corrupt, image::ImageFormat::Png));
+        assert!(image::load_from_memory_with_format(&corrupt, image::ImageFormat::Png).is_err());
+        let variant = |red| {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([red, 0, 0, 255])))
+                .write_to(&mut buf, image::ImageFormat::Png).unwrap();
+            buf.into_inner()
+        };
+        let other_bytes = variant(77);
+        std::fs::write(&second, &other_bytes).unwrap();
+        SHORTCUT_DECODE_CALLS.set(0);
+        arm(a, &source).run(); // missing
+        assert!(snapshot(a, &source).failure.is_some());
+        assert_eq!(SHORTCUT_DECODE_CALLS.get(), 0);
+
+        std::fs::write(&path, &corrupt).unwrap();
+        arm(a, &source).run();
+        let failed = snapshot(a, &source);
+        assert!(failed.uri.is_none() && failed.failure.is_some());
+        assert_eq!(SHORTCUT_DECODE_CALLS.get(), 1);
+        arm(a, &source).run();
+        let repeat = snapshot(a, &source);
+        assert!(repeat.uri.is_none() && repeat.failure.is_some());
+        assert_ne!(failed.failure, repeat.failure, "the current read still has its own receipt");
+        assert_eq!(SHORTCUT_DECODE_CALLS.get(), 1, "unchanged corrupt data must not be decoded again");
+
+        // A second same-title row receives only its own bytes; the first row
+        // still must not borrow that capability when its own file is broken.
+        arm(b, &other).run();
+        let b_uri = snapshot(b, &other).uri.unwrap();
+        assert_eq!(&shortcut_registered(&b_uri).unwrap().body[..], other_bytes.as_slice());
+        assert!(snapshot(a, &source).uri.is_none());
+
+        // A repair with identical size cannot remain a sticky failure.
+        assert_eq!(good.len(), corrupt.len());
+        std::fs::write(&path, &good).unwrap();
+        arm(a, &source).run();
+        let repaired = snapshot(a, &source);
+        assert!(repaired.failure.is_none());
+        let a_uri = repaired.uri.unwrap();
+        assert_ne!(a_uri, b_uri);
+        assert_eq!(&shortcut_registered(&a_uri).unwrap().body[..], good.as_slice());
+        assert_eq!(SHORTCUT_DECODE_CALLS.get(), 3);
+
+        // A later failed read retires only this row's prior immutable URI.
+        std::fs::write(&path, corrupt).unwrap();
+        arm(a, &source).run();
+        assert!(snapshot(a, &source).failure.is_some());
+        assert!(shortcut_registered(&a_uri).is_none());
+        assert_eq!(&shortcut_registered(&b_uri).unwrap().body[..], other_bytes.as_slice());
+    }
+
+    #[test]
+    fn m47f_shortcut_cached_codec_failure_preserves_portrait_then_landscape_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let owner = model::account_to_steam_id(7434);
+        let store = root.join("custom-covers");
+        let owned = store.join(local::shortcuts::plugin_shortcut_owner_tag(owner));
+        let grid = root.join("userdata").join((owner as u32).to_string()).join("config").join("grid");
+        std::fs::create_dir_all(&owned).unwrap();
+        std::fs::create_dir_all(&grid).unwrap();
+        let encoded_size = |width| {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(width, 2).write_to(&mut buf, image::ImageFormat::Png).unwrap();
+            buf.into_inner()
+        };
+        let mut corrupt = encoded_size(3);
+        let idat = corrupt.windows(4).position(|w| w == b"IDAT").unwrap();
+        corrupt[idat + 4..idat + 7].fill(0);
+        assert!(complete_image_envelope(&corrupt, image::ImageFormat::Png));
+        assert!(image::load_from_memory_with_format(&corrupt, image::ImageFormat::Png).is_err());
+        use sha2::{Digest as _, Sha256};
+        let hex: String = Sha256::digest(&corrupt)[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let selected = owned.join(format!("{hex}.png"));
+        let portrait = grid.join("71p.png");
+        std::fs::write(&selected, corrupt).unwrap();
+        std::fs::write(&portrait, encoded_size(4)).unwrap();
+        std::fs::write(grid.join("71.png"), encoded_size(5)).unwrap();
+        std::fs::write(grid.join("72p.png"), encoded_size(6)).unwrap();
+        let mut source = ShortcutCoverSource { entity: "synthetic-app-71".into(), revision: 1,
+            selected: Some(selected), user_selected: false, store: Some(store),
+            grid: Some((root.to_owned(), 71)), grid_fallback: true };
+        let book = ShortcutCovers::default();
+        let row = egui::Id::new("published-app-71");
+        let session = (owner, 3);
+        book.bind(Some(session));
+        let run = |source: &ShortcutCoverSource| {
+            let mut guard = book.0.lock().unwrap();
+            let slot = guard.slots.entry(row).or_insert_with(|| {
+                let now = Instant::now();
+                ShortcutEntry { failure: None, source: source.clone(), id: ticket(), working: false,
+                    checked: false, touched: now, recheck: now, ready: None, decode_misses: Vec::new() }
+            });
+            slot.working = true;
+            let id = slot.id;
+            drop(guard);
+            ShortcutRead { book: Arc::downgrade(&book.0), session, row, id, source: source.clone(), wake: None }.run();
+            let value = book.lookup(owner, row, source.clone(), None).unwrap();
+            assert!(value.failure.is_none(), "publisher and grid do not report a saved-choice failure");
+            shortcut_registered(&value.uri.unwrap()).unwrap().size
+        };
+        SHORTCUT_DECODE_CALLS.set(0);
+        assert_eq!(run(&source), egui::vec2(4.0, 2.0));
+        assert_eq!(SHORTCUT_DECODE_CALLS.get(), 2);
+        assert_eq!(run(&source), egui::vec2(4.0, 2.0));
+        assert_eq!(SHORTCUT_DECODE_CALLS.get(), 3, "only the valid portrait decodes on recheck");
+        std::fs::remove_file(portrait).unwrap();
+        assert_eq!(run(&source), egui::vec2(5.0, 2.0));
+        assert_eq!(SHORTCUT_DECODE_CALLS.get(), 4);
+        source.grid_fallback = false;
+        assert!(read_shortcut_image(&source, owner).is_none(), "explicit override must not reach the grid");
     }
 
     #[test]
@@ -1698,7 +1881,7 @@ mod tests {
             user_selected: false, store: None, grid: None, grid_fallback: false };
         book.bind(Some(old));
         let id = ticket();
-        let make_slot = |id| ShortcutEntry { source: source.clone(), id, failure: None, working: true, checked: false,
+        let make_slot = |id| ShortcutEntry { source: source.clone(), id, failure: None, working: true, checked: false, decode_misses: Vec::new(),
             touched: Instant::now(), recheck: Instant::now(), ready: None };
         book.0.lock().unwrap().slots.insert(row, make_slot(id));
         let stale = ShortcutRead { book: Arc::downgrade(&book.0), session: old, row, id, source: source.clone(), wake: None };

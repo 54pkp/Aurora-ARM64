@@ -1230,6 +1230,114 @@ pub(super) mod inventory {
         }
 
         #[test]
+        fn w53_add_controller_wrapped_cta_rejects_same_frame_boundary_detour() {
+            use crate::bigpicture::settings::dropdowns::{W21BodyActivation, W21BodyInput};
+            use egui::{Event, FontId, Modifiers, PointerButton, RawInput};
+
+            let id = controller_calibration_row_id(ADD);
+            for scale in [1.0_f32, 1.5, 1.42 * 1.5] {
+                let ctx = egui::Context::default();
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+                let mut bp = root();
+                bp.focus.current = Some(id);
+                let probe = Rect::from_min_size(
+                    pos2(300.0, 120.0),
+                    vec2(364.0 * scale, settings_action_card_height(0.0, scale)),
+                );
+                let provisional = gap18_add_inventory_field(probe, scale, None, 0.0).unwrap();
+                let mut row = probe;
+                let mut field = provisional;
+                let mut out = ctx.run_ui(
+                    RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        let title = layout_wrapped(
+                            ui.painter(),
+                            "Ajouter une nouvelle manette sans fil a la liste des manettes disponibles",
+                            FontId::proportional(19.0 * scale),
+                            Color32::WHITE,
+                            provisional.title.width(),
+                            4,
+                        );
+                        let caption = layout_wrapped(
+                            ui.painter(),
+                            "Ajouter une manette",
+                            FontId::proportional(16.0 * scale),
+                            Color32::WHITE,
+                            provisional.button.width() - 16.0 * scale,
+                            2,
+                        );
+                        assert!(title.rows.len() >= 2);
+                        assert_eq!(caption.rows.len(), 2);
+                        let required = caption.size().y + 6.0 * scale;
+                        let min_title = title.size().y.max(
+                            if required > provisional.button.height() { required } else { 0.0 },
+                        );
+                        let height = settings_action_card_height(min_title, scale);
+                        row = Rect::from_min_size(probe.min, vec2(probe.width(), height));
+                        field = gap18_add_inventory_field(row, scale, None, required).unwrap();
+                        assert!(field.button.height() >= caption.size().y);
+                        assert!(field.title.height() >= title.size().y);
+                        assert_eq!(field.button.x_range(), provisional.button.x_range());
+                    },
+                );
+                crate::test_textures::finish_frame(&ctx, &mut out);
+
+                let mut frame = |events, confirm| {
+                    let mut activation = W21BodyActivation::None;
+                    let mut out = ctx.run_ui(
+                        RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() },
+                        |ui| {
+                            bp.focus.begin(ui, None, confirm);
+                            let body = W21BodyInput {
+                                native: true, active: true, scrolling: false, direction: None,
+                                clip: screen, reveal: std::cell::Cell::new(None),
+                            };
+                            let hit = body.focus_item(&mut bp.focus, ui, id, row, screen);
+                            activation = gap18_add_inventory_activation(
+                                &body, ui, id, &hit, row, Some(field.button),
+                            );
+                            bp.focus.end(&[], id);
+                        },
+                    );
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    activation
+                };
+                let on = pos2(field.button.left() + 0.75, field.button.center().y);
+                let off = on - vec2(1.5, 0.0);
+                assert!(field.button.contains(on) && !field.button.contains(off));
+                let button = |pos, pressed| Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                };
+                assert_eq!(frame(vec![], false), W21BodyActivation::None);
+                assert_eq!(
+                    frame(vec![Event::PointerMoved(on), button(on, true)], false),
+                    W21BodyActivation::None,
+                );
+                assert_eq!(
+                    frame(
+                        vec![Event::PointerMoved(off), Event::PointerMoved(on), button(on, false)],
+                        false,
+                    ),
+                    W21BodyActivation::None,
+                    "drag escaped the painted CTA at scale {scale}",
+                );
+                assert_eq!(frame(vec![], false), W21BodyActivation::None);
+                assert_eq!(
+                    frame(
+                        vec![Event::PointerMoved(off), Event::PointerMoved(on), button(on, true)],
+                        false,
+                    ),
+                    W21BodyActivation::None,
+                );
+                assert_eq!(
+                    frame(vec![button(on, false), Event::PointerGone], false),
+                    W21BodyActivation::Pointer,
+                );
+                assert_eq!(frame(vec![], true), W21BodyActivation::Confirm);
+            }
+        }
+
+        #[test]
         fn w52_add_controller_native_body_accepts_a_or_fresh_touch_at_each_scale() {
             use crate::bigpicture::settings::dropdowns::{W21BodyActivation, W21BodyInput};
             let id = controller_calibration_row_id(ADD);
@@ -1460,13 +1568,36 @@ pub(super) fn gap18_add_inventory_activation(
     }
     let target = button.filter(|rect| rect.is_positive() && row.contains_rect(*rect))
         .unwrap_or(Rect::NOTHING);
-    let pointer = ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down()
-        || i.pointer.primary_released());
-    if pointer || !target.is_positive() {
+    let pointer = ui.input(|i| {
+        let active = i.pointer.primary_pressed() || i.pointer.primary_down()
+            || i.pointer.primary_released();
+        active.then(|| {
+            // The native lease checks the final position of the frame. A
+            // short outing and return in one batch can still be an egui
+            // click; check the actual ordered path while this contact is held.
+            let mut held = i.raw.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. }
+                    => Some(!pressed),
+                _ => None,
+            }).unwrap_or_else(|| i.pointer.primary_down());
+            i.raw.events.iter().all(|event| match event {
+                egui::Event::PointerMoved(pos) if held => target.contains(*pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                    held = *pressed;
+                    target.contains(*pos)
+                }
+                egui::Event::PointerGone if held => false,
+                _ => true,
+            })
+        })
+    });
+    if let Some(inside) = pointer {
         // W21 normally prioritizes the entire row over the optional control
-        // whenever the row fits. Submit the CTA as the pointer target itself,
-        // including when no target was painted (retire the contact).
-        body.activate(ui, id, hit, target, None)
+        // whenever the row fits. Supply the painted CTA as the pointer target;
+        // an invalid path submits no target so the old contact is retired.
+        body.activate(ui, id, hit, if inside { target } else { Rect::NOTHING }, None)
+    } else if !target.is_positive() {
+        body.activate(ui, id, hit, Rect::NOTHING, None)
     } else {
         body.activate(ui, id, hit, row, Some(target))
     }

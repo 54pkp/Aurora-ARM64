@@ -55,6 +55,17 @@ impl Suggest {
         !q.is_empty() && self.slot.is_none() && now - self.since >= PAUSE
     }
 
+    // A commit is a query edge even though this frame cannot activate
+    // suggestions. Otherwise A -> B -> A across consecutive IME frames
+    // could keep the original A result alive. Do not issue a fetch here.
+    fn record_ime_commit(&mut self, events: &[egui::Event], query: &str, now: f64, online: bool) {
+        if self.preedit.is_none() && events.iter().any(|event|
+            matches!(event, egui::Event::Ime(egui::ImeEvent::Commit(_))))
+        {
+            self.prepare(query.trim(), now, online);
+        }
+    }
+
     fn rows_changed(&mut self, ids: impl Iterator<Item = u32> + Clone) -> bool {
         if self.shown.iter().copied().eq(ids.clone()) {
             return false;
@@ -240,6 +251,7 @@ impl Store {
             if !r.has_focus() {
                 self.suggest.close(&mut self.bar_query);
             } else if self.suggest.preedit.is_none() {
+                ui.input(|i| self.suggest.record_ime_commit(&i.events, &self.bar_query, now, online));
                 ui.ctx().request_repaint();
             }
             return;
@@ -776,6 +788,50 @@ mod input_tests {
         let mut text = String::from("\u{84dd}fen");
         s.close(&mut text);
         assert_eq!(text, "\u{84dd}");
+    }
+
+    #[test]
+    fn w53_consecutive_ime_commits_retire_old_same_text_suggestion_slot() {
+        use std::sync::{Arc, Mutex};
+
+        let mut s = Suggest::default();
+        let a = "蓝海";
+        let b = "远山";
+        let pre = |text: &str| egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: text.into(), active_range_chars: None,
+        });
+        let commit = |text: &str| egui::Event::Ime(egui::ImeEvent::Commit(text.into()));
+        assert!(!s.prepare(a, 0.0, true));
+        let old = Arc::new(Mutex::new(Load::Loading));
+        s.slot = Some(old.clone());
+        s.shown.push(17);
+        s.sel = Some(0);
+        s.pressed = Some(0);
+
+        let ime = [pre("shan")];
+        assert!(s.ime(&ime, a));
+        s.record_ime_commit(&ime, "shan", 0.41, true);
+        assert_eq!(s.typed, a);
+        assert!(s.slot.as_ref().is_some_and(|slot| Arc::ptr_eq(slot, &old)));
+        assert!(s.sel.is_none() && s.pressed.is_none());
+
+        let ime = [commit(b)];
+        assert!(s.ime(&ime, "shan"));
+        s.record_ime_commit(&ime, b, 0.42, true);
+        assert_eq!(s.typed, b);
+        assert!(s.slot.is_none() && s.shown.is_empty());
+
+        let ime = [pre("hai")];
+        assert!(s.ime(&ime, b));
+        s.record_ime_commit(&ime, "hai", 0.43, true);
+        let ime = [commit(a)];
+        assert!(s.ime(&ime, "hai"));
+        s.record_ime_commit(&ime, a, 0.44, true);
+        *old.lock().unwrap() = Load::Ready(PopupSearchPage { items: vec![], empty: PopupWindow::ExactZero });
+        assert_eq!(s.typed, a);
+        assert!(s.slot.is_none());
+        assert!(!s.prepare(a, 0.73, true));
+        assert!(s.prepare(a, 0.75, true));
     }
 
     #[test]

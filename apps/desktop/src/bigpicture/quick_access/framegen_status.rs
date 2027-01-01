@@ -2362,6 +2362,65 @@ mod m45x_vrr_osd_tests {
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
     #[test]
+    fn m47f_late_other_game_packet_and_expired_stamp_never_become_live_fg() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+        let wall = UNIX_EPOCH + Duration::from_secs(1000);
+        let mono = Instant::now();
+        let ms = Duration::from_millis(1);
+        let a = (42, 6);
+        let b = (43, 6); // Do not rely on differing launch revisions.
+        let sample = |owner: Launch, tick: u32, rate: f64, count: u64| {
+            let stamp = wall + tick * ms;
+            let raw = format!(r#"{{"app_id":"{}","launch_revision":{},"fg_active":true,"multiplier":2,"native_fps":40.0,"output_fps":{rate},"actual_gen_frames":{count}}}"#,
+                owner.0, owner.1);
+            let decoded = parse_current_file(raw.as_bytes(), owner, wall, stamp, stamp).unwrap();
+            (stamp, decoded.seal_sample(stamp, stamp, mono + tick * ms).unwrap())
+        };
+        let mut hud = StandaloneHudSampler::default();
+        hud.select_scope(Some(a), Some(7), StandaloneRead::ReportOnly, wall, mono);
+        hud.select_scope(Some(b), Some(7), StandaloneRead::ReportOnly, wall, mono);
+        let mut life = ReportLifetime::default();
+        let mut counter = QamCounterWindow::default();
+        let mut project = |packet: (std::time::SystemTime, LayerReport), tick, wall_tick| {
+            let now = mono + tick * ms;
+            let wall_now = wall + wall_tick * ms;
+            // Even when the outer observation belongs to B, the decoded payload
+            // must carry B's exact producer ownership and a live monotonic seal.
+            let mut snap = FrameGenSnapshot { launch: Some(b), report: Some(packet), ..Default::default() };
+            let qam = life.read_qam(snap.take_qam_readout_at(b, wall, wall_now, now), b, now, wall_now);
+            let advancing = counter.observe(qam.map(|(stamp, r, _)| (stamp, r)));
+            let qam = qam.map(|(_, mut r, _)| {
+                if !advancing && r.generated_count != Some(0) { r.generated_count = None; }
+                r
+            });
+            hud.observed = Some(Observed {
+                launch: b, output_generation: Some(7), at: now, layer: Some(packet), direct: None,
+            });
+            let (metrics, standalone, _) = hud.readout_at(b, now, wall_now);
+            let rows = |r: Option<LayerReport>| r.map(|r| (r.native_mfps, r.output_mfps, r.generated_count));
+            (rows(qam), rows(standalone), metrics.output_fps)
+        };
+
+        let first = sample(b, 1, 69.0, 10);
+        let baseline = Some((Some(40_000), Some(69_000), None));
+        assert_eq!(project(first, 1, 1), (baseline, baseline, Some(69.0)));
+        let late = sample(a, 2, 80.0, 990);
+        assert_eq!(project(late, 2, 2), (None, None, None), "old game cannot publish 2x");
+        let next = sample(b, 2, 69.0, 11);
+        assert_eq!(project(next, 2, 2), (baseline, baseline, Some(69.0)),
+            "unrelated packet cannot poison the current game's same timestamp or seed an increment");
+        let advancing = sample(b, 3, 70.0, 12);
+        let live = Some((Some(40_000), Some(70_000), Some(12)));
+        assert_eq!(project(advancing, 3, 3), (live, live, Some(70.0)),
+            "fresh current packets keep the measured non-2x rate and a genuine increment");
+        assert_eq!(project(advancing, 5004, 3), (None, None, None),
+            "wall clock still says fresh; after the monotonic deadline both projections must clear");
+        let resealed = (advancing.0, advancing.1.seal_sample(advancing.0, wall + 3 * ms, mono + 5004 * ms).unwrap());
+        assert_eq!(project(resealed, 5004, 3), (None, None, None),
+            "a reread of the same producer timestamp must not reanimate expired rates");
+    }
+
+    #[test]
     fn m45x_qam_and_standalone_rates_stay_independent_through_reconnect_pause_and_scope_loss() {
         let wall = UNIX_EPOCH + Duration::from_secs(600);
         let mono = Instant::now();

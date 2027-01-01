@@ -1140,6 +1140,51 @@ pub fn show(ui: &mut Ui, t: &Theme, src: &str, mode: Mode, size: f32, color: Col
     show_pieces(ui, t, &pieces, size, color)
 }
 
+fn show_link_label(ui: &mut Ui, job: LayoutJob, url: &str, color: Color32) -> (egui::Response, bool) {
+    // Native Label still owns layout, selection, accessibility and painting.
+    // Only inspect what this label added to its current paint layer.
+    let layer = ui.layer_id();
+    let start = ui.ctx().graphics(|layers| layers.get(layer).map_or(0, |list| list.next_idx().0));
+    let response = ui.add(egui::Label::new(job).sense(Sense::click()));
+    let pointer_click = response.clicked_by(egui::PointerButton::Primary);
+    let release = pointer_click.then(|| response.interact_pointer_pos()).flatten();
+    let hover = response.hover_pos();
+    // Egui can deliver a click from its last-pass hit map when the link
+    // wraps differently in this pass. Its current clip and the actual
+    // row bounds (not the union of all rows) decide whether to accept it.
+    let (in_row, hovered_row) = if release.is_some() || hover.is_some() {
+        ui.ctx().graphics(|layers| {
+            let Some(list) = layers.get(layer) else { return (false, None) };
+            let mut in_row = false;
+            let mut hovered_row = None;
+            for shape in list.all_entries().skip(start) {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    for row in &text.galley.rows {
+                        let rect = row.rect_without_leading_space().translate(text.pos.to_vec2()).intersect(shape.clip_rect);
+                        if rect.is_positive() {
+                            in_row |= release.is_some_and(|p| rect.contains(p));
+                            if hover.is_some_and(|p| rect.contains(p)) {
+                                hovered_row = Some(rect);
+                            }
+                        }
+                    }
+                }
+            }
+            (in_row, hovered_row)
+        })
+    } else {
+        (false, None)
+    };
+    let clicked = response.enabled() && response.clicked() && (!pointer_click || in_row);
+    let response = if let Some(row) = hovered_row {
+        ui.painter().line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, color));
+        response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url)
+    } else {
+        response
+    };
+    (response, clicked)
+}
+
 /// Lay out already-parsed pieces (see [`parse`]).
 pub fn show_pieces(ui: &mut Ui, t: &Theme, pieces: &[Piece], size: f32, color: Color32) -> Option<String> {
     let mut clicked = None;
@@ -1192,23 +1237,23 @@ pub fn show_pieces(ui: &mut Ui, t: &Theme, pieces: &[Piece], size: f32, color: C
                     }
                     let mut job = LayoutJob::default();
                     job.append(s, 0.0, f);
-                    let sense = if st.link.is_some() || st.spoiler { Sense::click() } else { Sense::hover() };
-                    let resp = ui.add(egui::Label::new(job).sense(sense));
+                    let (resp, activated) = if let Some(url) = &st.link {
+                        show_link_label(ui, job, url, fg)
+                    } else {
+                        let sense = if st.spoiler { Sense::click() } else { Sense::hover() };
+                        let resp = ui.add(egui::Label::new(job).sense(sense));
+                        let activated = resp.clicked();
+                        (resp, activated)
+                    };
                     if st.spoiler {
-                        if resp.clicked() {
+                        if activated {
                             toggled = !toggled;
                             ui.ctx().data_mut(|d| d.insert_temp(toggled_id, toggled));
                         }
                         ui.ctx().data_mut(|d| d.insert_temp(id, resp.hovered()));
                     }
-                    if let Some(url) = &st.link {
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url);
-                        if resp.hovered() {
-                            ui.painter().line_segment([resp.rect.left_bottom(), resp.rect.right_bottom()], Stroke::new(1.0, fg));
-                        }
-                        if resp.clicked() {
-                            clicked = Some(url.clone());
-                        }
+                    if activated && let Some(url) = &st.link {
+                        clicked = Some(url.clone());
                     }
                     row_empty = false;
                 }
@@ -1722,6 +1767,106 @@ mod tests {
                 !parsed.iter().any(|p| matches!(p, Piece::Text(s, _) if s.starts_with("[Image:"))),
                 "must not create [Image: ...] chip for {bad_img}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod w53_rich_link_tests {
+    use super::*;
+    use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2};
+
+    #[test]
+    fn wrapped_link_release_uses_current_painted_row() {
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = Context::default();
+            crate::theme::install_fonts(&ctx);
+            let url = format!("https://example.invalid/{}b", "W".repeat(36));
+            let cluster = "👩🏽‍💻";
+            let body = format!("前缀\n中文\n{url}\n末行{cluster}");
+            assert_eq!(
+                parse_received_text(&body).iter().filter(
+                    |piece| matches!(piece, Piece::Emoji(_, fallback, _) if fallback == cluster),
+                ).count(),
+                1,
+            );
+            let area = Rect::from_min_size(pos2(28.0, 30.0), vec2(120.0, 1800.0) * scale);
+            let mut clock = 0.0;
+            let mut frame = |width: f32, disabled: bool, events: Vec<Event>| {
+                clock += 0.03;
+                let mut clicked = None;
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 2900.0))),
+                        events, time: Some(clock), ..Default::default()
+                    },
+                    |ui| {
+                        let rect = Rect::from_min_size(area.min, vec2(width * scale, area.height()));
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        child.set_clip_rect(area);
+                        if disabled { child.disable(); }
+                        clicked = show(&mut child, &Theme::default(), &body, Mode::Chat, 24.0 * scale, Color32::WHITE);
+                    },
+                );
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                let mut rows = Vec::new();
+                let mut prefix = None;
+                let mut tail = None;
+                let mut emoji = None;
+                for shape in out.shapes {
+                    if let egui::Shape::Text(text) = shape.shape {
+                        let row = |index: usize| text.galley.rows[index].rect_without_leading_space().translate(text.pos.to_vec2());
+                        let actual = text.galley.text();
+                        if actual == url {
+                            rows.extend((0..text.galley.rows.len()).map(row));
+                        } else if actual == "前缀" {
+                            prefix = Some(row(0));
+                        } else if actual == "末行" {
+                            tail = Some(row(0));
+                        } else if actual == cluster {
+                            emoji = Some(row(0));
+                        }
+                    }
+                }
+                assert!(rows.len() > 2);
+                assert!(prefix.unwrap().bottom() <= rows[0].top());
+                assert!(tail.unwrap().top() >= rows.last().unwrap().bottom());
+                assert!(emoji.unwrap().top() >= rows.last().unwrap().bottom());
+                (clicked, rows)
+            };
+            let (_, narrow) = frame(55.0, false, vec![]);
+            let (_, wide) = frame(120.0, false, vec![]);
+            let pos = pos2((wide[0].right() + narrow[0].right()) * 0.5, wide[0].center().y);
+            assert!(wide[0].contains(pos) && narrow.iter().all(|r| !r.contains(pos)), "scale={scale}");
+            let button = |pos, pressed| Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            frame(120.0, false, vec![Event::PointerMoved(pos)]);
+            frame(120.0, false, vec![button(pos, true)]);
+            let (released, _) = frame(55.0, false, vec![button(pos, false)]);
+            assert_eq!(released, None, "scale={scale}: old row release must not follow the link");
+
+            let pos = narrow[0].center();
+            frame(55.0, false, vec![Event::PointerMoved(pos), button(pos, true)]);
+            let (released, _) = frame(55.0, false, vec![button(pos, false)]);
+            assert_eq!(released.as_deref(), Some(url.as_str()), "scale={scale}: fresh click");
+            frame(55.0, false, vec![Event::Key {
+                key: Key::Tab, physical_key: Some(Key::Tab), pressed: true,
+                repeat: false, modifiers: Modifiers::NONE,
+            }]);
+            assert!(ctx.memory(|mem| mem.focused()).is_some(), "scale={scale}: link retains focus");
+            let (key, _) = frame(55.0, false, vec![Event::Key {
+                key: Key::Enter, physical_key: Some(Key::Enter), pressed: true,
+                repeat: false, modifiers: Modifiers::NONE,
+            }]);
+            assert_eq!(key.as_deref(), Some(url.as_str()), "scale={scale}: focused Enter");
+
+            frame(55.0, true, vec![]);
+            frame(55.0, true, vec![Event::PointerMoved(pos), button(pos, true)]);
+            let (released, _) = frame(55.0, true, vec![button(pos, false)]);
+            assert_eq!(released, None, "scale={scale}: disabled host must not follow the link");
         }
     }
 }

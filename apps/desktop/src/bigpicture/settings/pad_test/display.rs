@@ -302,25 +302,41 @@ impl Canvas<'_> {
         let key = id.with(("pad-test-touch", ui.ctx().viewport_id()));
         let frame = ui.ctx().cumulative_frame_nr();
         let primary = egui::PointerButton::Primary;
-        let (pressed, released, down, origin, pos, scrolled) = ui.input(|i| (
-            i.pointer.button_pressed(primary),
-            i.pointer.button_released(primary),
-            i.pointer.primary_down(),
-            i.pointer.press_origin(),
-            i.pointer.interact_pos(),
-            i.raw.events.iter().any(
-                |event| matches!(event, egui::Event::MouseWheel { delta, .. } if *delta != Vec2::ZERO),
-            ),
-        ));
+        let previous = ui.ctx().data(|data| data.get_temp::<TouchWitness>(key)).unwrap_or_default();
+        let (pressed, released, down, origin, pos, scrolled, escaped) = ui.input(|i| {
+            // A short excursion may still be classified as a click by egui.
+            // Scan the ordered events only while the primary contact is down:
+            // ordinary hover and PointerGone after a touch-up are not cancellation.
+            let mut holding = previous.down;
+            let mut escaped = false;
+            let mut scrolled = false;
+            for event in &i.raw.events {
+                match event {
+                    egui::Event::PointerButton { pos, button, pressed, .. } if *button == primary => {
+                        if holding || *pressed {
+                            escaped |= !rect.contains(*pos);
+                        }
+                        holding = *pressed;
+                    }
+                    egui::Event::PointerMoved(pos) if holding => escaped |= !rect.contains(*pos),
+                    egui::Event::PointerGone if holding => escaped = true,
+                    egui::Event::MouseWheel { delta, .. } => scrolled |= *delta != Vec2::ZERO,
+                    _ => {}
+                }
+            }
+            (i.pointer.button_pressed(primary), i.pointer.button_released(primary),
+                i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.interact_pos(),
+                scrolled, escaped)
+        });
         let shown = enabled.then_some((self.touch_scope, rect));
         let pointer_clicked = hit.clicked_by(primary);
         let down_on_target = hit.is_pointer_button_down_on();
         let pointer_ok = ui.ctx().data_mut(|data| {
-            let before = data.get_temp::<TouchWitness>(key).unwrap_or_default();
+            let before = previous;
             let stable = shown.is_some() && shown == before.shown
                 && frame <= before.frame.saturating_add(1);
             let same_down = before.armed == Some(scope);
-            let armed = stable && !scrolled && if pressed {
+            let armed = stable && !scrolled && !escaped && if pressed {
                 down && !released && down_on_target
                     && origin.is_some_and(|p| rect.contains(p))
             } else {
@@ -328,7 +344,7 @@ impl Canvas<'_> {
             };
             // egui can batch a clean tap into one input frame. An older held contact
             // never borrows that later press to validate its own release.
-            let click = pointer_clicked && stable && !scrolled && released && before.consumed != Some(frame)
+            let click = pointer_clicked && stable && !scrolled && !escaped && released && before.consumed != Some(frame)
                 && (same_down || (pressed && !before.down && !down))
                 && pos.is_some_and(|p| rect.contains(p));
             let consumed = if click { Some(frame) } else { before.consumed };
@@ -1314,6 +1330,123 @@ mod tests {
         assert!(leaving.down && leaving.shown.is_none() && leaving.armed.is_none());
         let (_,exit_release)=frame("leaving old release",retry,true,event(false),false,zero);
         assert!(!exit_release.down && exit_release.armed.is_none());
+    }
+
+
+    #[test]
+    fn m47f_calibration_contact_that_leaves_target_cannot_activate_on_return() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640., 360.));
+        let pad = Device { id: "m47f-bound".into(), name: "Synthetic controller".into(),
+            backend: "SDL3", vendor: 1, product: 2, has_gyro: true };
+        let view = View { bound: Some(std::sync::Arc::new(pad.clone())),
+            live: Some(LiveInput { has_motion: true, ..Default::default() }),
+            ..Default::default() };
+        let controls = TestControls {
+            gyro: Some(GyroCalUi { state: CalibrationState::Idle, progress: 0.0,
+                bias: GyroBias::default(), can_calibrate: true, failure: None }),
+            gyro_recovery_at: None, can_probe: false, probe_count: 0, probe_interval_ms: None,
+            receipt: super::super::ProbeReceipt::NoEndpoint,
+        };
+        for scale in [1.0, 1.5] {
+            let ctx = test_context();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = FrameTextures::default();
+            let mut time = 0.0;
+            let mut frame = |events| {
+                let mut actions = (false, false, false);
+                let mut out = ctx.run_ui(RawInput { focused: true, screen_rect: Some(screen),
+                    time: Some(time), events, ..Default::default() }, |ui| {
+                    ui.set_clip_rect(screen);
+                    actions = draw_with_gyro(ui, &Theme::default(), scale, &pad, &view,
+                        PadCalibration::default(), false, false, Some(controls));
+                });
+                textures.finish(&mut out);
+                time += 0.05;
+                let widget = crate::test_textures::last_pass_widget(
+                    &ctx, Id::unique("calibrate-gyro-drift")).expect("real calibration target");
+                assert!(widget.visible && widget.sense.senses_click()
+                    && screen.contains_rect(widget.rect));
+                (actions, widget.rect)
+            };
+            let none = (false, false, false);
+            let (_, rect) = frame(vec![]);
+            let inside = egui::pos2(rect.center().x, rect.top() + 1.0);
+            let outside = egui::pos2(inside.x, rect.top() - 1.0);
+            let button = |pressed| egui::Event::PointerButton { pos: inside,
+                button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            let press = || vec![egui::Event::PointerMoved(inside), button(true)];
+            // The native seat projects touch-up as Primary release, then PointerGone.
+            let release = || vec![egui::Event::PointerMoved(inside), button(false),
+                egui::Event::PointerGone];
+            assert_eq!(frame(press()).0, none);
+            assert_eq!(frame(vec![egui::Event::PointerMoved(outside)]).0, none);
+            assert_eq!(frame(release()).0, none, "drag-out across completed frames");
+            assert_eq!(frame(press()).0, none);
+            assert_eq!(frame(vec![egui::Event::PointerMoved(outside),
+                egui::Event::PointerMoved(inside), button(false), egui::Event::PointerGone]).0, none,
+                "drag-out coalesced with the release");
+            assert_eq!(frame(press()).0, none);
+            assert_eq!(frame(release()).0, (false, true, false), "fresh in-bounds tap");
+            assert_eq!(frame(vec![]).0, none);
+            assert_eq!(frame(vec![egui::Event::PointerMoved(outside),
+                egui::Event::PointerMoved(inside), button(true), button(false),
+                egui::Event::PointerGone]).0, (false, true, false),
+                "outside hover before a batched tap and Gone after up are harmless");
+        }
+    }
+
+
+    #[test]
+    fn m47f_small_calibration_frame_paints_progress_and_disconnect_cancel_notice() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640., 360.));
+        let pad = Device { id: "m47f-progress".into(), name: "Synthetic controller".into(),
+            backend: "SDL3", vendor: 1, product: 2, has_gyro: true };
+        let view = View { host: Some(super::super::TestOrigin::WizardGyro),
+            bound: Some(std::sync::Arc::new(pad.clone())),
+            live: Some(LiveInput { has_motion: true, ..Default::default() }),
+            ..Default::default() };
+        let lost = View { disconnected: true, bound: None, live: None,
+            gyro_sampling_disconnected: true, ..view.clone() };
+        let controls = TestControls {
+            gyro: Some(GyroCalUi { state: CalibrationState::Sampling {
+                collected: 30, target: 120, rejected_spikes: 0 }, progress: 0.25,
+                bias: GyroBias::default(), can_calibrate: true, failure: None }),
+            gyro_recovery_at: None, can_probe: false, probe_count: 0, probe_interval_ms: None,
+            receipt: super::super::ProbeReceipt::NoEndpoint,
+        };
+        let expected_sampling = gyro_status_notice(controls.gyro.unwrap()).unwrap();
+        for (scale, dpi) in [(1., 1.), (1.5, 1.5)] {
+            let ctx = test_context();
+            ctx.set_pixels_per_point(dpi);
+            let theme = Theme::default();
+            let mut textures = FrameTextures::default();
+            for (view, expected, fraction) in [(&view, expected_sampling.as_str(), 0.25),
+                (&lost, gyro_cancelled_label(), 0.0)] {
+                let mut bar = Rect::NOTHING;
+                let mut actions = (false, false, false);
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        ui.set_clip_rect(screen);
+                        let (_, at, s) = visual_canvas(ui.max_rect(), ui.clip_rect()).unwrap();
+                        bar = Rect::from_center_size(at + vec2(640., 590.) * s, vec2(360., 14.) * s);
+                        actions = draw_with_gyro(ui, &theme, scale, &pad, view,
+                            PadCalibration::default(), false, false, Some(controls));
+                    });
+                textures.finish(&mut out);
+                assert_eq!(actions, (false, false, false));
+                let notice = out.shapes.iter().find(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == expected)
+                }).expect("calibration status was actually painted");
+                assert!(notice.clip_rect.contains_rect(notice.shape.visual_bounding_rect()));
+                let fill = Rect::from_min_size(bar.min, vec2(bar.width() * 0.25, bar.height()));
+                assert_eq!(out.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == fill && rect.fill == theme.accent)
+                }), fraction > 0.);
+                let back = crate::test_textures::last_pass_widget(&ctx, Id::unique("close-controller-test"))
+                    .expect("back available during calibration and disconnect");
+                assert!(back.visible && back.sense.senses_click() && screen.contains_rect(back.rect));
+            }
+        }
     }
 
     #[test]

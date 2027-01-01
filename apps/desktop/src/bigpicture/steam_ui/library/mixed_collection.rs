@@ -99,6 +99,18 @@ fn retained_mixed_neighbor<T: Copy + Eq>(previous: &[T], index: usize, wanted: T
     None
 }
 
+// Retire a removed painted member before any card can see its old contact.
+// A release is not a new selection: even on a busy pointer frame, use the
+// previous typed order (or the same collection's Back), never generic geometry.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn mixed_removed_focus(
+    interactive: bool, current_registered: bool, old: Option<Id>, current: Option<Id>,
+    back: Id, recover: impl FnOnce(Id) -> Option<Id>,
+) -> Option<Id> {
+    let id = old.filter(|&id| interactive && !current_registered && current == Some(id))?;
+    Some(recover(id).unwrap_or(back))
+}
+
 // Preserve a previously visible tile's relative vertical position on a
 // verified same-collection return, refill or reorder. Clamp the old offset
 // to the new viewport; the page scroller still owns the content-end clamp.
@@ -264,7 +276,7 @@ fn paint_mixed_member_decorations(
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod native {
-    use super::{Candidate, MenuCard, MenuPaint, MenuTarget, Packed, Plan, Rank, Source, MixedScrollStep, menu_touch_edges, mixed_bookmark_scroll, mixed_scroll_restore_step, paint_mixed_member_decorations};
+    use super::{mixed_removed_focus, Candidate, MenuCard, MenuPaint, MenuTarget, Packed, Plan, Rank, Source, MixedScrollStep, menu_touch_edges, mixed_bookmark_scroll, mixed_scroll_restore_step, paint_mixed_member_decorations};
     use super::super::*;
     use std::collections::HashMap;
     use client::collections::local::Member;
@@ -535,16 +547,18 @@ mod native {
             bp.focus.by_pointer=false;bp.focus.moved=false;
         }
         let mut focused=bp.focus.current.and_then(|id|plan.index(id).map(|i|(id,i)));
-        let pointer_gesture=ui.input(|i|i.pointer.any_down()||i.pointer.any_pressed()||i.pointer.any_released());
-        let removed_id=old.as_ref().and_then(|old|old.focused).map(|(id,_)|id)
-            .filter(|id|bp.focus.current==Some(*id));
-        let old_removed=interactive&&focused.is_none()&&removed_id.is_some();
-        if old_removed && (!pointer_gesture||returning||restored) {
-            bp.focus.take_press();bp.focus.suppress_drawer_pointer();
-            bp.focus.current=Some(removed_id.and_then(recover_member)
-                .unwrap_or_else(||collection_back_id(collection,Some(scope))));
-            bp.focus.by_pointer=false;bp.focus.moved=false;
-            focused=bp.focus.current.and_then(|id|plan.index(id).map(|i|(id,i)));
+        let removed_target = mixed_removed_focus(
+            interactive, focused.is_some(), old.as_ref().and_then(|old| old.focused).map(|(id, _)| id),
+            bp.focus.current, collection_back_id(collection, Some(scope)), recover_member,
+        );
+        let old_removed = removed_target.is_some();
+        if let Some(target) = removed_target {
+            bp.focus.take_press();
+            bp.focus.suppress_drawer_pointer();
+            bp.focus.current = Some(target);
+            bp.focus.by_pointer = false;
+            bp.focus.moved = false;
+            focused = plan.index(target).map(|i| (target, i));
         }
         let paging=interactive&&input.lt!=input.rt&&!restored&&!returning&&empty_return.is_none()&&!old_removed;
         let jump=if paging {
@@ -826,6 +840,54 @@ pub(super) use native::{draw, painted_options_card};
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn m47f_removed_mixed_selection_recovers_typed_neighbor_on_late_release() {
+        use client::collections::member_identity::{Member, ShortcutSource};
+        let card = |key: Member, source, rank| Candidate {
+            focus: Id::unique(("m47f-mixed", &key)), key, source, return_route: None,
+            sort_name: "Same title".into(), rank: Rank::SteamOrder(rank),
+        };
+        let shortcut = |n: u8| Member::Shortcut {
+            owner: 7, app_id: 42, source: ShortcutSource::UserImport,
+            entity: n.to_string().repeat(64),
+        };
+        let steam = card(Member::Steam(42), Source::Steam(0), 0);
+        let removed = card(shortcut(1_u8), Source::Shortcut(0), 1);
+        let survivor = card(shortcut(2_u8), Source::Shortcut(1), 2);
+        let inserted = card(shortcut(3_u8), Source::Shortcut(2), 1);
+        let before = Plan::build(vec![steam.clone(), removed.clone(), survivor.clone()]);
+        assert_eq!(before.rows.len(), 3, "same label and AppId are distinct typed members");
+        let after = Plan::build(vec![steam.clone(), inserted.clone(), survivor.clone()]);
+        let back = Id::unique("m47f-real-collection-back");
+        let recover = |id| after.retained_focus(&before.order, before.index(id)?, id);
+        // A known selection disappeared while its release can still be in
+        // input. The old ordinal is now an unrelated card with the same name.
+        assert_eq!(after.rows[1].focus, inserted.focus);
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(450.0, 320.0));
+        let mut recovered = None;
+        for pressed in [true, false] {
+            let events = vec![egui::Event::PointerButton {
+                pos: egui::pos2(20.0, 200.0), button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
+                ..Default::default() }, |ui| {
+                if !pressed && ui.input(|input| input.pointer.any_released()) {
+                    recovered = mixed_removed_focus(true, false,
+                        Some(removed.focus), Some(removed.focus), back, recover);
+                }
+            });
+            textures.finish(&mut output);
+        }
+        assert_eq!(recovered, Some(survivor.focus));
+        assert_eq!(mixed_removed_focus(true, false, Some(removed.focus), Some(steam.focus), back, recover), None);
+        assert_eq!(mixed_removed_focus(false, false, Some(removed.focus), Some(removed.focus), back, recover), None);
+        assert_eq!(mixed_removed_focus(true, true, Some(removed.focus), Some(removed.focus), back, recover), None);
+        assert_eq!(mixed_removed_focus(true, false, Some(removed.focus), Some(removed.focus), back, |_| None), Some(back));
+    }
+
     fn row(source:Source,id:u32,title:&str,rank:Rank)->Candidate<(u8,u32)>{
         let key=(u8::from(matches!(source,Source::Shortcut(_))),id);
         Candidate{key,source,focus:Id::unique(key),return_route:None,sort_name:title.into(),rank}

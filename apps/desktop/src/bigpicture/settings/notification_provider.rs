@@ -361,13 +361,33 @@ fn current_snapshot(snapshot: &Snapshot, lease: Lease) -> bool {
     snapshot.is_current(lease.scope.owner, lease.scope.epoch)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeliveryEdit {
+    kind: i32,
+    channel: Delivery,
+    enabled: bool,
+}
+
+impl DeliveryEdit {
+    fn applies_to(self, mask: u32) -> bool {
+        self.channel.enabled(mask) != self.enabled && !self.channel.linked_feed(mask)
+    }
+
+    fn pending_value(self, kind: i32, channel: Delivery) -> Option<bool> {
+        (self.kind == kind && self.channel == channel).then_some(self.enabled)
+    }
+}
+
 struct Pending {
     result: oneshot::Receiver<NotificationPreferenceResult>,
     before: Snapshot,
+    edit: DeliveryEdit,
 }
 
 enum ViewNotice {
+    #[cfg(test)]
     Feedback(&'static str),
+    WriteFailed(&'static str, DeliveryEdit),
     Verified(Snapshot),
 }
 
@@ -395,7 +415,9 @@ fn confirms_visible_delivery(
 impl ViewNotice {
     fn text(&self, state: &PrefState, lease: Lease) -> Option<&'static str> {
         match self {
+            #[cfg(test)]
             Self::Feedback(text) => Some(*text),
+            Self::WriteFailed(text, _) => Some(*text),
             Self::Verified(receipt) => confirms_visible_delivery(receipt, state, lease)
                 .then(|| t!("Account notification preference saved and verified.")),
         }
@@ -470,6 +492,33 @@ impl View {
             .then_some(now)
     }
 
+    fn retryable_write(&self, snapshot: &Snapshot, lease: Lease) -> Option<(DeliveryEdit, u32)> {
+        let Some(ViewNotice::WriteFailed(_, edit)) = self.notice.as_ref() else { return None; };
+        let edit = *edit;
+        if self.pending.is_some() || !current_snapshot(snapshot, lease) { return None; }
+        let (_, mask) = supported(snapshot.preferences(), role_for(lease.scope.family))
+            .find(|(category, _)| category.kind == edit.kind)?;
+        edit.applies_to(mask).then_some((edit, mask))
+    }
+
+    fn begin_write(
+        &mut self, snapshot: Snapshot, edit: DeliveryEdit,
+        send: impl FnOnce(&Snapshot, DeliveryEdit) -> Option<oneshot::Receiver<NotificationPreferenceResult>>,
+    ) -> Option<&'static str> {
+        self.notice = None;
+        match send(&snapshot, edit) {
+            Some(result) => {
+                self.pending = Some(Pending { result, before: snapshot, edit });
+                None
+            }
+            None => {
+                let message = t!("The notification preference changed or is no longer available. Try again.");
+                self.notice = Some(ViewNotice::WriteFailed(message, edit));
+                Some(message)
+            }
+        }
+    }
+
     fn record_receipt(&mut self) -> bool {
         let Some(pending) = self.pending.as_mut() else { return false; };
         let outcome = match pending.result.try_recv() {
@@ -477,19 +526,20 @@ impl View {
             Err(oneshot::error::TryRecvError::Empty) => return false,
             Err(oneshot::error::TryRecvError::Closed) => Err(PrefError::WriteUnconfirmed),
         };
+        let edit = pending.edit;
         self.pending = None;
         let notice = match outcome {
             // The actor did verify this write. If newer watch data has
             // superseded it, neither announce success nor invent a failure.
             Ok(snapshot) => ViewNotice::Verified(snapshot),
             Err(PrefError::WriteUnconfirmed | PrefError::ReadUnavailable) => {
-                ViewNotice::Feedback(t!("Steam has not confirmed this notification change."))
+                ViewNotice::WriteFailed(t!("Steam has not confirmed this notification change."), edit)
             }
             Err(PrefError::ReadbackMismatch) => {
-                ViewNotice::Feedback(t!("Steam returned a different notification preference."))
+                ViewNotice::WriteFailed(t!("Steam returned a different notification preference."), edit)
             }
             Err(PrefError::StaleSnapshot | PrefError::Busy | PrefError::NotCurrent) => {
-                ViewNotice::Feedback(t!("The notification preference changed or is no longer available. Try again."))
+                ViewNotice::WriteFailed(t!("The notification preference changed or is no longer available. Try again."), edit)
             }
         };
         self.notice = Some(notice);
@@ -574,6 +624,41 @@ fn retry_row(lease: Lease, mount: Arc<()>) -> Row {
     }))
 }
 
+fn delivery_write(
+    view: &mut View, snapshot: Snapshot, edit: DeliveryEdit, f: &mut Frame,
+) {
+    if let Some(message) = view.begin_write(snapshot, edit, |snapshot, edit|
+        f.app.client.try_set_notification_preference(
+            snapshot, edit.kind, edit.channel as u32, edit.enabled,
+        ))
+    {
+        f.actions.push(Action::Toast(message.into()));
+    }
+}
+
+fn retry_write_row(
+    lease: Lease, mount: Arc<()>, painted: Snapshot, edit: DeliveryEdit, mask: u32,
+) -> Row {
+    let Some(category) = CATEGORIES.iter().find(|category| category.kind == edit.kind) else {
+        return info(t!("Account notification preferences"), "");
+    };
+    let label = format!("{}: {} · {}", t!("Try again"), (category.label)(), channel_name(edit.channel));
+    action_row("notif-account-write-retry", icons::BELL, &label, act(move |bp, f, ctx| {
+        if !activation_is_current(lease, bp, f, ctx) { return; }
+        let Some(handle) = current_handle(ctx) else { return; };
+        let Ok(mut guard) = handle.lock() else { return; };
+        let Some(view) = guard.as_mut() else { return; };
+        let Some(snapshot) = view.snapshot_for_activation(lease, &mount, &painted, edit.kind, mask)
+        else { return; };
+        // Require the same failed target and fresh readback. An unconfirmed
+        // write may already have worked; do not retry or reverse it blindly.
+        if view.retryable_write(&snapshot, lease) != Some((edit, mask)) { return; }
+        delivery_write(view, snapshot, edit, f);
+        drop(guard);
+        ctx.request_repaint();
+    }))
+}
+
 fn mask_row(
     rows: &mut Vec<Row>,
     lease: Lease,
@@ -581,8 +666,13 @@ fn mask_row(
     channel: Delivery,
     mask: u32,
     snapshot: Option<(&Snapshot, &Arc<()>)>,
+    pending_edit: Option<DeliveryEdit>,
 ) {
-    let on = channel.enabled(mask);
+    let confirmed = channel.enabled(mask);
+    // A disabled pending face represents the explicit intent, never a SET
+    // receipt or a replacement watch snapshot. Other bits stay observed.
+    let on = pending_edit.and_then(|edit| edit.pending_value(category.kind, channel))
+        .unwrap_or(confirmed);
     let linked = channel.linked_feed(mask);
     let note = match (snapshot.is_some(), linked) {
         (false, _) => t!("Waiting for Steam to confirm this change."),
@@ -602,15 +692,8 @@ fn mask_row(
             let Some(view) = guard.as_mut() else { return; };
             let Some(snapshot) = view.snapshot_for_activation(lease, &mount, &painted, category.kind, mask)
             else { return; };
-            view.notice = None;
-            match f.app.client.try_set_notification_preference(&snapshot, category.kind, channel as u32, !on) {
-                Some(result) => view.pending = Some(Pending { result, before: snapshot }),
-                None => {
-                    let message = t!("The notification preference changed or is no longer available. Try again.");
-                    view.notice = Some(ViewNotice::Feedback(message));
-                    f.actions.push(Action::Toast(message.into()));
-                }
-            }
+            let edit = DeliveryEdit { kind: category.kind, channel, enabled: !confirmed };
+            delivery_write(view, snapshot, edit, f);
             drop(guard);
             ctx.request_repaint();
         }),
@@ -663,11 +746,18 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
     let (current, snapshot) = match (&state, pending) {
         (PrefState::Ready(snap), None) if current_snapshot(snap, lease) => {
             rows.push(info(title, notice.unwrap_or("")));
+            if let Some((edit, mask)) = view.retryable_write(snap, lease) {
+                rows.push(retry_write_row(lease, view.mount.clone(), snap.clone(), edit, mask));
+            }
             (snap.preferences(), Some(snap))
         }
         (_, Some(pending)) => {
             rows.push(info(title, t!("Waiting for Steam to confirm this change.")));
-            (pending.before.preferences(), None)
+            let current = match &state {
+                PrefState::Ready(snap) if current_snapshot(snap, lease) => snap,
+                _ => &pending.before,
+            };
+            (current.preferences(), None)
         }
         (PrefState::Unavailable(_), None) => {
             rows.push(info(title, notice.unwrap_or(t!("Could not read account notification preferences from Steam."))));
@@ -677,7 +767,7 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
             return;
         }
         (_, None) => {
-            rows.push(info(title, t!("Loading account notification preferences from Steam.")));
+            rows.push(info(title, notice.unwrap_or(t!("Loading account notification preferences from Steam."))));
             drop(guard);
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
@@ -690,7 +780,9 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
             group = Some(category.group);
         }
         for channel in CHANNELS {
-            mask_row(rows, lease, category, channel, mask, snapshot.map(|snap| (snap, &view.mount)));
+            mask_row(rows, lease, category, channel, mask,
+                snapshot.map(|snap| (snap, &view.mount)),
+                pending.map(|pending| pending.edit));
         }
     }
     if group.is_none() {
@@ -704,6 +796,20 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+
+    #[test]
+    fn m48b_delivery_pending_is_one_face_not_a_full_mask_write() {
+        let edit = DeliveryEdit { kind: 6, channel: Delivery::Mobile, enabled: true };
+        assert!(edit.applies_to(0x8000_0008));
+        assert!(!edit.applies_to(0x8000_000a), "already effective is not a retry");
+        assert_eq!(edit.pending_value(6, Delivery::Mobile), Some(true));
+        assert_eq!(edit.pending_value(6, Delivery::Feed), None);
+        assert_eq!(edit.pending_value(6, Delivery::Popup), None);
+        assert_eq!(edit.pending_value(5, Delivery::Mobile), None);
+        let linked_feed = DeliveryEdit { kind: 6, channel: Delivery::Feed, enabled: false };
+        assert!(!linked_feed.applies_to(0x8000_0009));
+        assert!(linked_feed.applies_to(0x8000_0001));
+    }
 
     #[test]
     fn w52_m25n_delivery_confirmation_requires_matching_current_readback() {

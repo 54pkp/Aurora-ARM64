@@ -256,21 +256,25 @@ struct Recheck {
 impl Recheck {
     fn start(publication: Arc<Publication>, cancelled: Arc<AtomicBool>, lease: video::LocalPlayback,
         deadline: Instant, ctx: &egui::Context) -> Option<Self> {
-        Self::spawn(deadline, ctx, move || {
+        Self::spawn(deadline, ctx, Arc::clone(&cancelled), move || {
             // A blocked publication read still owns this native channel. Its
             // last reference retires naturally even if nobody visits Media again.
             let _lease = lease;
             publication.verify(deadline, &cancelled)
         })
     }
-    fn spawn(deadline: Instant, ctx: &egui::Context,
+    fn spawn(deadline: Instant, ctx: &egui::Context, cancelled: Arc<AtomicBool>,
         verify: impl FnOnce() -> Option<Version> + Send + 'static) -> Option<Self> {
         let permit = RecheckPermit::acquire()?;
         let ctx = ctx.clone();
         let job = std::thread::Builder::new().name("local-media-recheck".into()).spawn(move || {
             let _permit = permit;
             let verified = verify();
-            ctx.request_repaint();
+            // Closing already requests the return frame. A retired publication
+            // scan cannot schedule another player refresh, whatever it returned.
+            if !cancelled.load(Ordering::Acquire) {
+                ctx.request_repaint();
+            }
             verified
         }).ok()?;
         Some(Self { deadline, job })
@@ -4833,13 +4837,19 @@ use crate::test_textures::FrameTextures;
         use std::sync::mpsc::sync_channel;
         let ctx = egui::Context::default();
         let mut textures = FrameTextures::default();
+        let repaint_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_repaints = Arc::clone(&repaint_count);
+        ctx.set_request_repaint_callback(move |_| {
+            observed_repaints.fetch_add(1, Ordering::Relaxed);
+        });
         let rect = Rect::from_min_size(pos2(12.,20.),vec2(128.,44.));
         let area = Rect::from_min_size(pos2(0.,0.),vec2(480.,270.));
         for (trim,scale) in [(false,1.),(true,1.5)] {
             let (entered, started) = sync_channel(1);
             let (unblock, go) = sync_channel(1);
             let deadline=Instant::now()+Duration::from_secs(5);
-            let job=Recheck::spawn(deadline,&ctx,move || {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let job=Recheck::spawn(deadline,&ctx,Arc::clone(&cancelled),move || {
                 entered.send(()).unwrap(); go.recv_timeout(Duration::from_secs(5)).unwrap();
                 (!trim).then_some(Version(1,0,0,0,0)) // stale success and stale error
             }).unwrap();
@@ -4857,6 +4867,7 @@ use crate::test_textures::FrameTextures;
                 let mut out=ctx.run_ui(input,|ui| {
                     let b=ui.input(|i|i.key_pressed(egui::Key::Escape));
                     if !returned && player_back_action(&mut pointer,ui,rect,area,scale,99,trim,true,b,None) {
+                        cancelled.store(true, Ordering::Release);
                         q.retire(RetiredWorkers {recheck:owned.take(),watcher:None});
                         returned=true;
                     }
@@ -4867,10 +4878,29 @@ use crate::test_textures::FrameTextures;
                 });
                 textures.finish(&mut out);
             }
-            assert!(returned && owned.is_none());
+            assert!(returned && owned.is_none() && cancelled.load(Ordering::Acquire));
+            // Drain the normal Back/return paint before letting the old
+            // worker finish, so it cannot hide behind an already due frame.
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(area), ..Default::default()
+                }, |_| {});
+                textures.finish(&mut out);
+            }
+            repaint_count.store(0, Ordering::Relaxed);
             unblock.send(()).unwrap();
             while q.busy(RetiredWorkers::finished) && Instant::now()<deadline { std::thread::yield_now(); }
             assert_eq!(admit_visit(&q),Ok(()));
+            assert_eq!(repaint_count.load(Ordering::Relaxed), 0,
+                "a closed player's late proof completion must not request another frame");
+
+            // A new visit can still receive both completed proof and a wake.
+            let next_version = trim.then_some(Version(2, 0, 0, 0, 0));
+            let next = Recheck::spawn(deadline, &ctx, Arc::new(AtomicBool::new(false)),
+                move || next_version).unwrap();
+            assert_eq!(next.job.join().unwrap(), next_version);
+            assert_eq!(repaint_count.load(Ordering::Relaxed), 1,
+                "a live successor must still repaint on a completed check");
         }
     }
 
@@ -4900,7 +4930,7 @@ use crate::test_textures::FrameTextures;
             let (late,observed)=sync_channel(1);
             let deadline=Instant::now()+Duration::from_secs(5);
             let publication=fixture.publication;
-            let job=Recheck::spawn(deadline,&ctx,move || {
+            let job=Recheck::spawn(deadline,&ctx,Arc::clone(&cancelled),move || {
                 let result=publication.verify_with(deadline,&cancel,|| {
                     let candidate=recording::owned_recording_asset(&publication.root,publication.asset.scope.account,
                         &publication.asset.path);

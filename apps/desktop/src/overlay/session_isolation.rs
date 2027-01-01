@@ -412,6 +412,91 @@ mod tests {
         }
     }
 
+    #[test]
+    fn m47f_switch_revokes_old_panel_and_renderer_edges_but_allows_a_fresh_game() {
+        use super::super::{active_overlay_renderer, renderer_close_returns_focus};
+        let mut panels = PanelScope::new();
+        assert!(panels.begin_game(7));
+        let old_epoch = panels.session_id();
+        panels.show_panel(Win::Screenshots);
+        assert!(panels.toggle_active_pin(true));
+        assert_eq!(panels.step_active_opacity(-OPACITY_STEP), 0.75);
+        assert!(!panels.begin_game(7));
+        assert_eq!(panels.session_id(), old_epoch);
+        assert!(panels.is_panel_visible(true, false, false, Win::Screenshots));
+
+        // The lifecycle may deliver the actor and overlay sides of the switch
+        // in either order. No renderer is current while those sides disagree.
+        for (overlay, actor) in [(Some(7), Some(8)), (Some(8), Some(7)), (None, Some(7))] {
+            let unsettled = active_overlay_renderer(overlay, actor);
+            assert_eq!(unsettled, None);
+            assert_eq!(
+                evaluate_renderer_toggle(unsettled, 7, true, true),
+                ToggleDecision::Ignore(UnsupportedPath::MismatchedSession),
+            );
+            assert!(!renderer_close_returns_focus(true, unsettled, 7));
+        }
+
+        assert!(panels.begin_game(8));
+        assert_ne!(panels.session_id(), old_epoch);
+        assert_eq!(panels.active_panel(), Win::Overview);
+        assert!(!panels.get(Win::Screenshots).open);
+        assert_eq!(panels.get(Win::Screenshots).opacity, DEFAULT_OPACITY);
+        assert!(!panels.any_pinned(true, false));
+        let current = active_overlay_renderer(Some(8), Some(8));
+        assert_eq!(
+            evaluate_manual_toggle(false, current, true, Some((7, true))),
+            ToggleDecision::Ignore(UnsupportedPath::MismatchedSession),
+        );
+        assert!(!renderer_close_returns_focus(true, current, 7));
+        assert_eq!(evaluate_renderer_toggle(current, 8, true, true), ToggleDecision::Allow);
+        assert!(renderer_close_returns_focus(true, current, 8));
+        assert_eq!(
+            evaluate_renderer_toggle(current, 8, false, true),
+            ToggleDecision::Ignore(UnsupportedPath::DisabledForGame),
+        );
+    }
+
+    #[test]
+    fn m47f_screenshot_binding_cannot_be_restamped_for_a_same_app_relaunch() {
+        use super::super::screenshot_receipts::{CaptureKey, RendererCaptureOwner};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let later = now + Duration::from_millis(1);
+        // No real account, renderer process, capture or input is created.
+        let owner = RendererCaptureOwner { steam_id: 76561197960265739, launch_epoch: 1, login_generation: 1 };
+        let account = model::account_id(owner.steam_id);
+        let old_ctx = egui::Context::default();
+        let new_ctx = egui::Context::default();
+        let original = CaptureKey::for_admitted_renderer(7, account, Some((7, now)), true, true).unwrap();
+        assert_eq!(original.bind_renderer(&old_ctx, owner), Some(original));
+        assert_eq!(CaptureKey::bound_renderer(&old_ctx, owner), Some(original));
+        assert!(original.is_current(account, Some((7, now))));
+        assert!(CaptureKey::for_admitted_renderer(7, account, Some((7, now)), true, false).is_none());
+        assert!(CaptureKey::for_admitted_renderer(7, account, Some((7, now)), false, true).is_none());
+
+        for (game, launch, next_owner) in [
+            (8, later, owner),
+            (7, later, owner),
+            (7, later, RendererCaptureOwner { launch_epoch: 2, ..owner }),
+            (7, later, RendererCaptureOwner { login_generation: 2, ..owner }),
+        ] {
+            let current = Some((game, launch));
+            let new_key = CaptureKey::for_admitted_renderer(game, account, current, true, true).unwrap();
+            assert!(!original.is_current(account, current));
+            assert_eq!(new_key.bind_renderer(&old_ctx, next_owner), None);
+            if next_owner != owner {
+                assert_eq!(CaptureKey::bound_renderer(&old_ctx, next_owner), None);
+            }
+        }
+        let replacement = CaptureKey::for_admitted_renderer(7, account, Some((7, later)), true, true).unwrap();
+        assert_eq!(CaptureKey::bound_renderer(&new_ctx, owner), None);
+        assert_eq!(replacement.bind_renderer(&new_ctx, owner), Some(replacement));
+        assert!(replacement.is_current(account, Some((7, later))));
+        assert!(!replacement.is_current(account + 1, Some((7, later))));
+        assert!(!replacement.is_current(account, None));
+    }
+
     // The normal receipt boundary requires a completed nonempty file. Keep
     // the synthetic image alive in a private temp directory for each test.
     fn saved_shot_fixture() -> (tempfile::TempDir, std::path::PathBuf) {

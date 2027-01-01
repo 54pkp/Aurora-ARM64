@@ -240,29 +240,39 @@ extern "C" fn add_vr(_t: This, _kind: i32, file: *const c_char, _vr_file: *const
     finish(&scope, add_file(&scope, &f, None))
 }
 
-// overlay::screenshot_key makes the renderer decision and then calls
-// requested_by_key on the same thread. Carry that *one key press's* route
-// across those calls: a concurrent HookScreenshots toggle applies to the
-// next press, never to the second half of this one.
+// Carry one key press's route and requesting session across the two
+// calls made by overlay::screenshot_key on the same thread. A hook toggle
+// applies to the next press; a replacement session owns neither half.
+enum KeyRoute {
+    Renderer,
+    Game(Option<SaveScope>),
+}
+
 thread_local! {
-    static KEY_ROUTE: Cell<Option<bool>> = const { Cell::new(None) };
+    static KEY_ROUTE: Cell<Option<KeyRoute>> = const { Cell::new(None) };
 }
 
 pub fn game_takes_them() -> bool {
     let hooked = HOOKED.load(Ordering::Acquire);
-    KEY_ROUTE.set(Some(hooked));
+    let route = if hooked { KeyRoute::Game(save_scope()) } else { KeyRoute::Renderer };
+    KEY_ROUTE.set(Some(route));
     hooked
 }
 
-fn consume_key_route(slot: &Cell<Option<bool>>, current: impl FnOnce() -> bool) -> bool {
-    slot.take().unwrap_or_else(current)
+fn consume_key_route<T>(slot: &Cell<Option<T>>, missing: impl FnOnce() -> T) -> T {
+    slot.take().unwrap_or_else(missing)
 }
 
-/// The screenshot key was pressed: a game that hooked screenshots gets
-/// `ScreenshotRequested`, otherwise the overlay copies the next frame.
+fn post_key_request(scope: &SaveScope, g: &mut crate::state::Global) {
+    if scope.matches(g) {
+        g.post(REQUESTED, vec![0]);
+    }
+}
+
+/// Only the matching second half of the admitted key press may notify a game.
 pub fn requested_by_key() {
-    if KEY_ROUTE.with(|route| consume_key_route(route, || HOOKED.load(Ordering::Acquire))) {
-        lock().post(REQUESTED, vec![0]);
+    if let KeyRoute::Game(Some(scope)) = KEY_ROUTE.with(|route| consume_key_route(route, || KeyRoute::Renderer)) {
+        post_key_request(&scope, &mut lock());
     }
 }
 
@@ -438,6 +448,29 @@ mod tests {
         slot.set(Some(true));
         assert!(consume_key_route(&slot, || false));
         assert!(slot.get().is_none());
+    }
+
+    #[test]
+    fn w53_m47r_hooked_key_cannot_adopt_replacement_session_or_replay() {
+        let root = if cfg!(windows) { Path::new("D:/fixture") } else { Path::new("/fixture") };
+        let mut g = crate::state::Global::default();
+        g.session = Some(crate::protocol::Session { app_id: 42, steam_id: 76561197960265729,
+            steam_root: root.to_string_lossy().into_owned(), ..Default::default() });
+        g.stats.session_epoch = 7;
+        let stale = SaveScope::from_global(&g).unwrap();
+        g.stats.session_epoch = 8;
+        post_key_request(&stale, &mut g);
+        assert!(g.queue.is_empty());
+
+        let fresh = SaveScope::from_global(&g).unwrap();
+        let route = Cell::new(Some(KeyRoute::Game(Some(fresh))));
+        for _ in 0..2 {
+            if let KeyRoute::Game(Some(scope)) = consume_key_route(&route, || KeyRoute::Renderer) {
+                post_key_request(&scope, &mut g);
+            }
+        }
+        assert_eq!(g.queue.pop_front(), Some((REQUESTED, vec![0])));
+        assert!(g.queue.is_empty());
     }
 
     #[test]

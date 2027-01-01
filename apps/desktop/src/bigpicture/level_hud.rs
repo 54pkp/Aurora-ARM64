@@ -1,5 +1,8 @@
 //! Passive feedback for hardware level keys and confirmed external changes.
-use super::{steam_skin::SpPalette, steam_skin_overlay::steam_popup_curve, system::SystemStatus};
+use super::{
+    steam_skin::SpPalette, steam_skin_overlay::steam_popup_curve,
+    steam_ui::qam::panel_paint::{QamRowIcon, paint_row_icon}, system::SystemStatus,
+};
 use egui::{Align2, Context, FontId, Id, Order, Rect, pos2, vec2};
 use i18n::t;
 use std::cell::Cell;
@@ -108,12 +111,20 @@ impl Kind {
 #[derive(Clone, Copy)]
 struct Entry {
     kind: Kind, start: f64, last: f64, last_mono: Instant,
+    // Keep the entry's lifetime origin separate from a resumed fade-in.
+    fade_in_start: f64,
     // Start time and hidden fraction of the current inbound volume transition.
     pop_in: (f64, f32),
 }
 
 impl Entry {
     fn slides(self, steam: bool) -> bool { steam && matches!(self.kind, Kind::Volume { .. }) }
+
+    fn fade_alpha(self, now: f64) -> f64 {
+        ((now - self.fade_in_start) / FADE_IN)
+            .min((self.last + LIFETIME - now) / FADE_OUT)
+            .clamp(0.0, 1.0)
+    }
 
     fn volume_hidden(self, now: f64) -> f32 {
         let exit = self.last + LIFETIME - VOLUME_SLIDE;
@@ -249,10 +260,10 @@ fn level_safe_screen(ctx: &Context, steam: bool) -> Rect {
 }
 
 // Value clipping at the right edge can turn 100% into a false 00% on a
-// narrow toast-adjacent card. Keep the measured numeric value intact; fit
-// the value independently and elide the label/reason only if necessary.
+// narrow toast-adjacent card. Fit a known value or mute readout independently
+// of the optional heading; only an unavailable reason may be elided.
 fn paint_level_text(p: &egui::Painter, area: Rect, cy: f32, label: &str, value: &str,
-    font: FontId, color: egui::Color32, numeric: bool)
+    font: FontId, color: egui::Color32, keep_value: bool)
 {
     if !area.is_positive() || !area.is_finite() || !font.size.is_finite() || font.size <= 0.0 { return; }
     let gap = 5.0;
@@ -268,8 +279,8 @@ fn paint_level_text(p: &egui::Painter, area: Rect, cy: f32, label: &str, value: 
     let preferred = area.width() * 0.56;
     let mut budget = preferred;
     let mut value_galley = p.layout_no_wrap(value.to_owned(), font.clone(), color);
-    if numeric {
-        let fit_numeric = |width: f32| {
+    if keep_value {
+        let fit_value = |width: f32| {
             let min_size = 7.0_f32.min(font.size);
             let step = (1.0 / p.pixels_per_point().max(1.0)).max(0.25);
             let mut size = font.size;
@@ -288,13 +299,13 @@ fn paint_level_text(p: &egui::Painter, area: Rect, cy: f32, label: &str, value: 
                 size = (size * ratio).min(size - step).max(min_size);
             }
         };
-        if let Some(galley) = fit_numeric(preferred) {
+        if let Some(galley) = fit_value(preferred) {
             value_galley = galley;
         } else {
             // On exceptionally narrow cards the truthful value takes
             // precedence over the optional descriptive label.
             budget = area.width();
-            let Some(galley) = fit_numeric(budget) else { return; };
+            let Some(galley) = fit_value(budget) else { return; };
             value_galley = galley;
         }
     } else if ink_bounds(&value_galley).width() > budget {
@@ -444,12 +455,20 @@ impl LevelHud {
         let previous = self.entry.filter(|e| self.alive(now)
             && now >= e.last && std::mem::discriminant(&e.kind) == std::mem::discriminant(&kind));
         let start = previous.map_or(now, |e| e.start);
+        let fade_in_start = previous.map_or(now, |e| {
+            if now > e.last + LIFETIME - FADE_OUT {
+                // Resume the original fade-in slope at the opacity already painted.
+                now - e.fade_alpha(now) * FADE_IN
+            } else {
+                e.fade_in_start
+            }
+        });
         let pop_in = previous.map_or((now, 1.0), |e| {
             if e.slides(true) && now > e.last + LIFETIME - VOLUME_SLIDE {
                 (now, e.volume_hidden(now)) // Reverse an in-flight exit from its painted position.
             } else { e.pop_in } // Repeated volume keys refresh the value, not the entrance.
         });
-        self.entry = Some(Entry { kind, start, last: now, last_mono: at, pop_in });
+        self.entry = Some(Entry { kind, start, last: now, last_mono: at, fade_in_start, pop_in });
     }
 
     /// The first sample only establishes a baseline; backend write projections are not readback.
@@ -563,9 +582,7 @@ impl LevelHud {
     fn alpha(&self, now: f64, reduced: bool, qam: bool) -> Option<f32> {
         if qam || !self.alive(now) { return None; }
         let e = self.entry?;
-        Some(if reduced { 1.0 } else {
-            ((now - e.start) / FADE_IN).min((e.last + LIFETIME - now) / FADE_OUT).clamp(0.0, 1.0) as f32
-        })
+        Some(if reduced { 1.0 } else { e.fade_alpha(now) as f32 })
     }
 
     /// Passive projection in the exact coordinate system used for painting.
@@ -624,8 +641,23 @@ impl LevelHud {
         let extra = size.y - 44.0;
         let text_rect = Rect::from_min_max(r.min + vec2(16.0, 0.0),
             pos2(r.right() - 16.0, r.top() + 26.0 + extra));
-        paint_level_text(&p, text_rect, r.top() + 14.0 + extra * 0.5,
-            label, &value, font, fg, percent.is_some() && value.ends_with('%'));
+        let cy = r.top() + 14.0 + extra * 0.5;
+        let icon_side = (12.0 * text_factor).min(text_rect.width() * 0.32);
+        let icon_rect = Rect::from_center_size(
+            pos2(text_rect.left() + icon_side * 0.5, cy),
+            vec2(icon_side, icon_side),
+        );
+        let icon = match (e.kind, percent) {
+            (Kind::Brightness { .. }, _) => QamRowIcon::BrightnessSun,
+            (Kind::Volume { .. }, None) => QamRowIcon::VolumeUnavailable,
+            (Kind::Volume { muted: true, .. }, Some(_)) => QamRowIcon::VolumeMuted,
+            (Kind::Volume { .. }, Some(0)) => QamRowIcon::VolumeZero,
+            (Kind::Volume { .. }, Some(_)) => QamRowIcon::VolumeSpeaker,
+        };
+        paint_row_icon(&p.with_clip_rect(icon_rect), icon_rect.center(),
+            icon_side, icon, fg, bg.gamma_multiply(alpha));
+        let value_area = Rect::from_min_max(pos2(icon_rect.right() + 4.0, text_rect.top()), text_rect.max);
+        paint_level_text(&p, value_area, cy, label, &value, font, fg, percent.is_some());
         let bar = Rect::from_min_max(r.min + vec2(16.0, 29.0 + extra),
             pos2(r.right() - 16.0, r.top() + 33.0 + extra));
         p.rect_filled(bar, 2, rail.gamma_multiply(alpha));
@@ -642,7 +674,7 @@ impl LevelHud {
         let end = e.last + LIFETIME;
         let (entered, leaving) = if e.slides(steam) {
             (e.pop_in.0 + VOLUME_SLIDE, end - VOLUME_SLIDE)
-        } else { (e.start + FADE_IN, end - FADE_OUT) };
+        } else { (e.fade_in_start + FADE_IN, end - FADE_OUT) };
         // Only changing ink uses the native presentation budget. A card
         // at rest has exactly one wake at its exit boundary, and reduced
         // motion sleeps until expiry. This is not a measured frame rate.
@@ -1381,6 +1413,179 @@ mod tests {
                 assert!(screen.contains_rect(slot));
                 assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                     if t.galley.text() == value.as_str() && slot.expand(0.5).contains_rect(t.visual_bounding_rect()))));
+            }
+        }
+    }
+
+    #[test]
+    fn m47p_fading_hud_reverses_from_painted_opacity_without_restarting_on_repeat() {
+        let brightness = |p| Kind::Brightness { percent: Some(p), available: true };
+        for (steam, kind) in [
+            (true, brightness as fn(u8) -> Kind),
+            (false, brightness as fn(u8) -> Kind),
+            (false, volume as fn(u8) -> Kind),
+        ] {
+            let ctx = Context::default();
+            let theme = ui::Theme::default();
+            let bg = if steam { SpPalette::GREYNEUTRAL_2 } else { theme.raised };
+            let screen = Rect::from_min_size(pos2(13.0, 17.0), vec2(480.0, 320.0));
+            let mut hud = LevelHud::default();
+            let mut timer = LayerHudTimer::default();
+            let paint = |h: &LevelHud, time, reduced| {
+                let mut slot = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    publish_native_passive_text_factor(ui.ctx(), 1.5);
+                    h.paint_frame(ui.ctx(), &theme, time, reduced, false, steam);
+                    slot = crate::shell::level_hud_exclusion(ui.ctx());
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                let colors: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if Some(rect.rect) == slot && rect.rect == shape.clip_rect =>
+                        Some(rect.fill),
+                    _ => None,
+                }).collect();
+                assert_eq!(colors.len(), usize::from(slot.is_some()));
+                colors.first().copied()
+            };
+
+            hud.show(kind(95), 0.0);
+            hud.show(kind(100), 0.06);
+            hud.show(kind(100), 0.08); // another capped press does not restart entrance
+            assert_eq!(hud.entry.unwrap().start, 0.0);
+            assert_eq!(paint(&hud, 0.1, false), Some(bg.gamma_multiply(2.0 / 3.0)));
+            let reverse = 0.08 + LIFETIME - FADE_OUT * 0.5;
+            let fading = paint(&hud, reverse, false);
+            assert_eq!(fading, Some(bg.gamma_multiply(0.5)));
+            assert_ne!(fading, Some(bg));
+
+            hud.show(kind(95), reverse);
+            assert_eq!(paint(&hud, reverse, false), fading,
+                "reversal must keep this frame's opacity (steam={steam}, {:?})", kind(95));
+            assert_eq!(paint(&hud, reverse, true), Some(bg), "reduced motion stays immediate");
+            assert_eq!(timer.poll(&hud, reverse, true, false, steam),
+                (true, Some(super::super::frame_pacer::NATIVE_120HZ_INTERVAL)));
+            hud.show(kind(90), reverse + 0.03);
+            assert_eq!(paint(&hud, reverse + 0.03, false), Some(bg.gamma_multiply(0.7)));
+            assert_eq!(paint(&hud, reverse + 0.09, false), Some(bg));
+            assert!(timer.poll(&hud, reverse + 0.09, true, false, steam).0);
+            assert!(!timer.poll(&hud, reverse + 0.10, true, false, steam).0,
+                "the resumed animation must sleep while resident");
+            let end = reverse + 0.03 + LIFETIME;
+            assert!(paint(&hud, end - 0.01, false).is_some());
+            assert!(paint(&hud, end, false).is_none());
+            assert_eq!(timer.poll(&hud, end, true, false, steam), (true, None));
+            assert_eq!(timer.poll(&hud, end + 0.01, true, false, steam), (false, None));
+        }
+    }
+
+    #[test]
+    fn m47p_scaled_paint_preserves_complete_clamped_mute_and_unmuted_readouts() {
+        let theme = ui::Theme::default();
+        let mute = Kind::Volume { percent: Some(100), muted: true, available: true };
+        let bright = |p| Kind::Brightness { percent: Some(p), available: true };
+        let label_font = t!("Volume");
+        assert_ne!(t!("Muted"), "0%");
+        for factor in [1.0_f32, 1.42, 1.5] {
+            for dpr in [1.0_f32, 1.5] {
+                let ctx = Context::default();
+                let screen = Rect::from_min_size(pos2(13.25, 23.75), vec2(210.0, 370.0));
+                let stable_input_owner = Id::unique(("level-hud-input-owner", factor.to_bits()));
+                let mut hud = LevelHud::default();
+                let states = [
+                    (0.0, volume(95), "95%", Some(95)),
+                    (0.05, volume(100), "100%", Some(100)),
+                    (0.10, volume(100), "100%", Some(100)),
+                    (0.15, mute, t!("Muted"), Some(0)),
+                    (0.20, volume(100), "100%", Some(100)),
+                    (0.25, volume(95), "95%", Some(95)),
+                    (0.30, volume(0), "0%", Some(0)),
+                    (0.35, bright(100), "100%", Some(100)),
+                    (0.40, bright(95), "95%", Some(95)),
+                ];
+                for (now, kind, expected, pct) in states {
+                    let status = SystemStatus {
+                        volume_percent: Some(100), brightness_percent: Some(100),
+                        can_set_volume: true, can_set_brightness: true, ..Default::default()
+                    };
+                    hud.show_for(&status, kind, now);
+                    assert_eq!(kind.display().2, pct);
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point
+                        = Some(dpr);
+                    let mut slot = None;
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        publish_native_passive_text_factor(ui.ctx(), factor);
+                        ui.ctx().memory_mut(|memory| memory.request_focus(stable_input_owner));
+                        hud.paint_frame(ui.ctx(), &theme, now, true, false, true);
+                        slot = crate::shell::level_hud_exclusion(ui.ctx());
+                        assert_eq!(ui.ctx().memory(|memory| memory.focused()), Some(stable_input_owner));
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    let slot = slot.unwrap();
+                    let mut readouts = 0;
+                    let mut ink = Vec::new();
+                    let mut rail = None;
+                    let mut fill = None;
+                    let mut icon_slot = None;
+                    let mut icon_lines = 0;
+                    for shape in &out.shapes {
+                        // The HUD icon has its own clip, not just a nominal
+                        // position next to ink that was laid out underneath it.
+                        let clip = shape.clip_rect;
+                        if clip.is_positive() && clip.width() < 20.0 && slot.contains_rect(clip) {
+                            assert_eq!(*icon_slot.get_or_insert(clip), clip);
+                            assert!(clip.expand(0.5).contains_rect(shape.shape.visual_bounding_rect()));
+                            if matches!(&shape.shape, egui::Shape::LineSegment { .. }) {
+                                icon_lines += 1;
+                            }
+                        }
+                        match &shape.shape {
+                            egui::Shape::Text(text) if shape.clip_rect.intersect(slot).is_positive() => {
+                                let bounds = text.visual_bounding_rect();
+                                assert!(text.galley.num_vertices > 0);
+                                assert!(slot.expand(0.5).contains_rect(bounds));
+                                assert!(shape.clip_rect.expand(0.5).contains_rect(bounds));
+                                assert!(!ink.iter().any(|r: &Rect| r.intersect(bounds).is_positive()));
+                                ink.push(bounds);
+                                if text.galley.text() == expected {
+                                    readouts += 1;
+                                    assert!(!text.galley.elided);
+                                } else {
+                                    let label = if matches!(kind, Kind::Volume { .. }) {
+                                        label_font
+                                    } else { t!("Brightness") };
+                                    assert!(label.starts_with(text.galley.text().trim_end_matches('…')));
+                                }
+                            }
+                            egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6 =>
+                                rail = Some(r.rect),
+                            egui::Shape::Rect(r) if r.fill == SpPalette::BLUE_8 =>
+                                fill = Some(r.rect),
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(readouts, 1, "one complete truthful readout at {factor}/{dpr}: {kind:?}");
+                    let rail = rail.unwrap();
+                    let icon_slot = icon_slot.expect("the appropriate HUD glyph must actually be painted");
+                    assert!(ink.iter().all(|r| !r.intersect(icon_slot).is_positive()));
+                    assert!(!icon_slot.intersect(rail).is_positive());
+                    let expected_lines = match kind {
+                        Kind::Volume { muted: true, .. } => 2, // muted X
+                        Kind::Brightness { .. } => 8, // sun rays
+                        Kind::Volume { .. } => 0, // speaker waves are paths, not a muted X
+                    };
+                    assert_eq!(icon_lines, expected_lines);
+                    assert!(!ink.iter().any(|r| r.intersect(rail).is_positive()));
+                    if let Some(pct) = pct.filter(|&p| p > 0) {
+                        let fill = fill.unwrap();
+                        assert_eq!(fill.min, rail.min);
+                        assert!((fill.width() - rail.width() * f32::from(pct) / 100.0).abs() < 0.001);
+                    } else {
+                        assert!(fill.is_none(), "muted at stored 100% cannot paint a full rail");
+                    }
+                }
             }
         }
     }

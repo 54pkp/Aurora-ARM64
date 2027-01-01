@@ -422,6 +422,37 @@ fn same_picker_projection(old: &Inventory, new: &Inventory) -> bool {
             .eq(new.plugins.iter().map(picker_projection_key))
 }
 
+fn picker_inventory_empty(inventory: &Inventory) -> bool {
+    !inventory.unavailable && !inventory.truncated && inventory.unreadable == 0
+        && inventory.hidden_count == 0 && inventory.plugins.is_empty()
+}
+
+// A saved Management/Store opener is not proof its control is still present.
+// Reconcile only on Back, against the same snapshot/skin as the picker paint.
+fn picker_shell_return_target(id: Id, installed: &Inventory, steam: bool, can_manage: bool) -> Id {
+    let refresh = qa_id("decky-refresh");
+    if id == refresh || !can_manage {
+        return refresh;
+    }
+    let empty = picker_inventory_empty(installed);
+    let empty_store = qa_id("decky-empty-store");
+    let empty_manage = qa_id("decky-empty-manage");
+    if id == empty_store && empty {
+        return id;
+    }
+    if id == empty_manage && empty && steam {
+        return id;
+    }
+    if id == qa_id("decky-store") || id == empty_store {
+        return if steam { qa_id("decky-store") } else if empty { empty_store } else { refresh };
+    }
+    let manage = qa_id("decky-manage");
+    if steam && let Some(footer) = picker_footer_target(id, installed) {
+        return footer;
+    }
+    manage
+}
+
 fn picker_footer_target(id: Id, inventory: &Inventory) -> Option<Id> {
     let present = if id == qa_id("decky-disabled-footer") {
         inventory.plugins.iter().any(|p| p.status == Status::Disabled)
@@ -1560,6 +1591,14 @@ impl Panel {
             && !isolated_probe();
         let condition = self.loader_condition();
         let not_installed = matches!(condition, Some(loader::standard::LoaderCondition::NotInstalled));
+        if returning && let Some(current) = rows.focus.current {
+            let landing = picker_shell_return_target(
+                current, installed, steam_picker, can_manage && context_ready && !not_installed,
+            );
+            if landing != current {
+                rows.focus.redirect_direction(landing);
+            }
+        }
         let status_notice = self.picker_status_notice(installed);
         match render_picker_body(not_installed,
             rows,
@@ -2554,8 +2593,7 @@ fn render_picker_body(
     let runtime_ok = runtime_ok && !not_installed;
     let can_manage = can_manage && runtime_ok && context_ready && !fixture;
     let offer_reconnect = offer_reconnect && !not_installed;
-    let complete_empty = !installed.unavailable && !installed.truncated
-        && installed.unreadable == 0 && installed.hidden_count == 0 && installed.plugins.is_empty();
+    let complete_empty = picker_inventory_empty(installed);
     let empty_actions = can_manage && complete_empty && !fixture;
     let projection_notice = (!runtime_ok && !not_installed).then(|| {
         if !installed.plugins.is_empty() || installed.hidden_count != 0 {

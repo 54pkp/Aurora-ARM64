@@ -1043,6 +1043,136 @@ mod tests {
     }
 
     #[test]
+    fn m47r_read_only_retry_returns_to_its_own_page_anchor_after_failed_refresh() {
+        use client::{Command, Link, State, state::Phase as Login};
+        use std::sync::Arc;
+
+        let mut state = State::default();
+        state.phase = Login::LoggedIn;
+        state.link = Link::Online;
+        state.steam_id = 1;
+        state.account = "fixture-a".into();
+        state.launch_epoch = 2;
+        let dir = Path::new("/synthetic/nonexistent/no-local-scan");
+        let now = Instant::now();
+        let mut b = Browser::default();
+        b.bind_current(&state, 10, dir, 1, true);
+        let Command::BrowsePropertiesFiles(original) = b.browse(now).unwrap() else { unreachable!() };
+        let report = sample();
+        let rows: Vec<_> = (0..480).map(|i| model::CloudFile {
+            raw: format!("fixture//campaign/{i}/save.dat"),
+            name: format!("fixture/campaign/{i}/save.dat"),
+            size: 7 + i,
+            time: 17 + i,
+            size_reported: true,
+        }).collect();
+        b.receive_test_remote(&state, &original, &rows, now);
+        assert!(!b.remote_rows().unwrap().1, "a new visit starts collapsed");
+        b.toggle_remote();
+        assert!(b.remote_rows().unwrap().1);
+        b.remember_remote_row(&rows[353]);
+
+        let refresh = now + Duration::from_secs(1);
+        let Command::BrowsePropertiesFiles(failed) = b.browse(refresh).unwrap() else { unreachable!() };
+        assert!(b.remote_rows().is_none() && b.take_remote_scroll().is_none());
+        assert!(b.remote_wait(refresh).is_some());
+        b.remote_receipt(&state, &failed, &None, refresh);
+        assert!(b.remote_failed() && b.remote_wait(refresh).is_none());
+        assert!(b.remote_rows().is_none(), "a list failure is not an empty successful list");
+        let Command::BrowsePropertiesFiles(retry) = b.browse(refresh).unwrap() else { unreachable!() };
+        assert_ne!(failed.number(), retry.number());
+        b.receive_test_remote(&state, &failed, &rows, refresh);
+        assert!(b.remote_rows().is_none() && b.remote_wait(refresh).is_some());
+        let mut current = rows.clone();
+        current[353].time += 81;
+        current[353].size += 1;
+        current.rotate_left(235);
+        // An unrelated raw key may have the same display name. Only the real
+        // anchor gets moved back to this visit's viewport, including new metadata.
+        current[0].name = current[118].name.clone();
+        b.remote_receipt(&state, &retry, &Some(Arc::new(current.clone())), refresh);
+        let (number, expanded, accepted) = b.remote_rows().unwrap();
+        assert_eq!(number, retry.number());
+        assert!(expanded && !b.remote_failed() && b.remote_wait(refresh).is_none());
+        let index = b.take_remote_scroll().expect("the exact raw anchor survived the retry");
+        assert_eq!(index, 118);
+        assert_eq!(accepted[index].raw, rows[353].raw);
+        assert_eq!(accepted[index].time, rows[353].time + 81);
+        assert!(b.take_remote_scroll().is_none());
+        assert!(b.remote_readback().is_none() && b.selection.is_none() && !b.submitted);
+        assert!(b.list_identity().is_none() && !b.management_current(&state, refresh));
+        assert!(b.confirm(&report, 1).is_none(), "the returned remote row is not write authority");
+
+        // A superseded failure must not replace the displayed result.
+        b.remote_receipt(&state, &failed, &None, refresh);
+        assert_eq!(b.remote_rows().unwrap().0, retry.number());
+        let Command::BrowsePropertiesFiles(empty) = b.browse(refresh).unwrap() else { unreachable!() };
+        b.receive_test_remote(&state, &empty, &[], refresh);
+        assert!(b.remote_rows().unwrap().2.is_empty() && !b.remote_failed());
+        assert!(b.remote_wait(refresh).is_none() && b.take_remote_scroll().is_none());
+    }
+
+    #[test]
+    fn m47r_read_only_retry_retires_rows_anchor_and_loading_on_account_or_back() {
+        use client::{Command, Link, State, state::Phase as Login};
+
+        // Exercise an owner change with unchanged epoch, same-account login
+        // replacement, actual blur, and a frame gap after leaving Properties.
+        for (owner, epoch, break_frame, focused) in [
+            (2, 2, 2, true), (1, 3, 2, true), (1, 2, 2, false), (1, 2, 9, true),
+        ] {
+            let mut state = State::default();
+            state.phase = Login::LoggedIn;
+            state.link = Link::Online;
+            state.steam_id = 1;
+            state.account = "fixture-a".into();
+            state.launch_epoch = 2;
+            let dir = Path::new("/synthetic/nonexistent/same-app-same-dir");
+            let now = Instant::now();
+            let mut b = Browser::default();
+            b.bind_current(&state, 10, dir, 1, true);
+            let Command::BrowsePropertiesFiles(first) = b.browse(now).unwrap() else { unreachable!() };
+            let report = sample();
+            b.receive_test_remote(&state, &first, &report.files, now);
+            b.toggle_remote();
+            b.remember_remote_row(&report.files[1]);
+            let Command::BrowsePropertiesFiles(failed) = b.browse(now).unwrap() else { unreachable!() };
+            b.remote_receipt(&state, &failed, &None, now);
+            let Command::BrowsePropertiesFiles(old_retry) = b.browse(now).unwrap() else { unreachable!() };
+            assert!(b.remote_wait(now).is_some());
+
+            state.steam_id = owner;
+            state.launch_epoch = epoch;
+            state.account = if owner == 1 { "fixture-a" } else { "fixture-b" }.into();
+            b.bind_current(&state, 10, dir, break_frame, focused);
+            assert!(b.remote_rows().is_none() && b.remote_wait(now).is_none(),
+                "new account/visit must retire the old in-flight retry");
+            assert!(!b.remote_failed() && b.take_remote_scroll().is_none());
+            if !focused {
+                assert!(b.browse(now).is_none(), "a blurred window cannot browse");
+            }
+
+            b.bind_current(&state, 10, dir, break_frame + 1, true);
+            b.receive_test_remote(&state, &old_retry, &report.files, now);
+            assert!(b.remote_rows().is_none());
+            let Command::BrowsePropertiesFiles(current) = b.browse(now).unwrap() else { unreachable!() };
+            b.remote_receipt(&state, &old_retry, &None, now);
+            assert!(!b.remote_failed() && b.remote_wait(now).is_some());
+            // Can have the same path under the new visit without inheriting
+            // old viewport/expanded state or the previous comparison intent.
+            let fresh = vec![report.files[1].clone()];
+            b.receive_test_remote(&state, &current, &fresh, now);
+            let (number, expanded, rows) = b.remote_rows().unwrap();
+            assert_eq!(number, current.number());
+            assert!(!expanded && rows.len() == 1 && rows[0].raw == fresh[0].raw);
+            assert!(b.take_remote_scroll().is_none() && b.remote_readback().is_none());
+            assert!(b.selection.is_none() && !b.submitted && b.list_identity().is_none());
+            assert!(b.confirm(&report, break_frame + 1).is_none());
+        }
+    }
+
+
+    #[test]
     fn w48_browser_current_visit_requires_new_applied_turn_and_same_account() {
         use client::{Event,Link,State,state::Phase};
         let mut state=State::default();

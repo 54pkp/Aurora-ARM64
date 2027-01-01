@@ -444,8 +444,10 @@ impl ProfileReadback {
                 return None;
             }
         }
-        let projection = self.observe(game, state)?;
+        // This readback is newer, even if it cannot confirm the active game.
+        // Do not let an older override resurrect after an inconclusive sample.
         self.last_sample = Some((*when, state.clone()));
+        let projection = self.observe(game, state)?;
         if projection.0 == ProfileSource::Override {
             self.last_override_write = Some(*when);
         } else if game.is_none() {
@@ -7274,4 +7276,97 @@ mod w22_profile_projection {
         let external = super::frame_limit_caption(FpsLimit::Fps60, Some(Src::ExternalRequest), Phase::Unavailable);
         assert!(external.contains(i18n::t!("Managed by another renderer or launch option")));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m47f_thermal_readback_rejects_missing_future_and_expired_gpu_sample() {
+    let now = Instant::now();
+    let step = Duration::from_millis(1);
+    let hot = ThermalTelemetry { cpu_tenths_c: Some(837), gpu_tenths_c: Some(768) };
+    let mut panel = Panel::default();
+    for stamp in [None, Some(now + step), Some(now.checked_sub(STATUS_MAX_AGE).unwrap())] {
+        panel.snapshot = Some(TelemetrySnapshot {
+            thermals: hot, thermal_observed_at: stamp, ..Default::default()
+        });
+        let observed = panel.thermal_readback_at(now);
+        assert!(observed.is_none(), "bad source clock must not publish CPU/GPU values: {stamp:?}");
+        assert_eq!(
+            format_thermals_summary(&observed.map(|(values, _)| values).unwrap_or_default()),
+            t!("Unavailable")
+        );
+    }
+    let gpu = ThermalTelemetry { cpu_tenths_c: None, gpu_tenths_c: Some(514) };
+    panel.snapshot = Some(TelemetrySnapshot {
+        thermals: gpu, thermal_observed_at: Some(now), ..Default::default()
+    });
+    let (observed, remaining) = panel.thermal_readback_at(now + STATUS_MAX_AGE - step).unwrap();
+    assert_eq!((observed, remaining), (gpu, step));
+    assert_eq!(format_thermals_summary(&observed), format!("CPU — · GPU {}", format_temp_tenths(514)));
+    assert!(panel.thermal_readback_at(now + STATUS_MAX_AGE).is_none());
+    panel.snapshot = Some(TelemetrySnapshot {
+        thermal_observed_at: Some(now), ..Default::default()
+    });
+    assert!(panel.thermal_readback_at(now).is_none(), "a successful poll with no sensors is not a sample");
+}
+
+#[cfg(test)]
+#[test]
+fn m47f_frame_limit_caption_distinguishes_launch_requests_from_valid_runtime_receipts() {
+    use client::perf_profile::{FpsLimit as F, LaunchFrameLimitSource as S, NativePerfPhase as P};
+
+    let no_process = Some(S::NoKnownProcessRequest);
+    let applied = P::Applied { sequence: 81 };
+    let unavailable = format!("{} · {}", t!("FPS limit"), t!("Readback unavailable"));
+    for (selection, source, phase) in [
+        (F::Fps40, None, applied),
+        (F::Fps40, no_process, P::Applied { sequence: 0 }),
+        (F::Off, no_process, applied),
+        (F::Fps40, no_process, P::Restored),
+        (F::Fps40, no_process, P::Partial { sequence: 81 }),
+        (F::Fps40, no_process, P::Unavailable),
+        (F::Fps40, Some(S::AuroraStaticRequest { fps: 0 }), applied),
+    ] {
+        assert_eq!(frame_limit_caption(selection, source, phase), unavailable, "{selection:?}, {source:?}, {phase:?}");
+    }
+    assert_eq!(frame_limit_caption(F::Fps40, no_process, applied),
+        format!("{} · {}", t!("FPS limit"), t!("Applied to this game")));
+    assert_eq!(frame_limit_caption(F::Off, no_process, P::Restored),
+        format!("{} · {}", t!("FPS limit"), t!("In-game frame pacing released")));
+    assert_eq!(frame_limit_caption(F::Fps40, Some(S::ExternalRequest), applied),
+        format!("{} · {}", t!("FPS limit"), t!("Managed by another renderer or launch option")));
+    let launch = Some(S::AuroraStaticRequest { fps: 60 });
+    let launch_label = t!("Frame limit requested at launch: {fps} FPS", fps = 60);
+    assert_eq!(frame_limit_caption(F::Fps60, launch, P::Unavailable), launch_label);
+    assert_eq!(frame_limit_caption(F::Fps40, launch, applied),
+        format!("{launch_label} · {}", t!("Restart the game to change the launch frame limit")));
+}
+
+#[cfg(test)]
+#[test]
+fn m47f_applied_profile_does_not_revive_older_receipt_after_newer_wrong_game_sample() {
+    use std::time::SystemTime;
+    use client::armada_session::parse_perf_state_str;
+
+    let tick = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+    let sample = |stamp, app: u32, tier: &str| {
+        let raw = format!(r#"{{"active":true,"override":{{"appid":{app},"pid":101,"active":true,"powerProfile":"{tier}"}},"global":{{"powerProfile":"Balanced"}}}}"#);
+        (tick(stamp), parse_perf_state_str(&raw).unwrap())
+    };
+    let now = Instant::now();
+    let mut history = ProfileReadback::default();
+    let game = Some(7);
+    let start = tick(3);
+    let a = sample(4, 7, "Performance");
+    assert_eq!(history.accept(game, Some(&a), start, now, tick(4)),
+        Some((ProfileSource::Override, ReadbackTier::Performance)));
+    let other = sample(6, 8, "Balanced");
+    assert_eq!(history.accept(game, Some(&other), start, now, tick(6)), None);
+    for old in [a, sample(5, 7, "Eco"), sample(6, 7, "Eco")] {
+        assert_eq!(history.accept(game, Some(&old), start, now, tick(6)), None,
+            "an older or same-stamped replacement is not current after a newer inconclusive readback");
+    }
+    let fresh = sample(7, 7, "Eco");
+    assert_eq!(history.accept(game, Some(&fresh), start, now, tick(7)),
+        Some((ProfileSource::Override, ReadbackTier::Eco)));
 }

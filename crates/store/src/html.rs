@@ -101,19 +101,47 @@ pub fn text(s: &str) -> String {
             rest = after_lt;
             continue;
         }
+        let name = after_lt[..end].split(|c: char| c.is_ascii_whitespace() || c == '/').next();
+        if name.is_some_and(|name| name.eq_ignore_ascii_case("br")) {
+            out.push(' ');
+        }
         rest = &after_lt[end + 1..];
     }
     out.push_str(rest);
-    decode(&out)
+    decode(&out, true)
         .chars()
-        .filter(|c| !matches!(c, '\u{200B}'..='\u{200F}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}') && !c.is_control() || *c == ' ' || *c == '\n')
+        .filter(|c| {
+            matches!(c, '\t' | '\n' | '\r')
+                || (!c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}'))
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn decode(s: &str) -> std::borrow::Cow<'_, str> {
+// Accept only complete references for valid scalars; preserve unknown or
+// malformed references as written. Do not interpret a decoded entity twice.
+fn numeric_text_reference(after: &str) -> Option<(char, &str)> {
+    let raw = after.strip_prefix("&#")?;
+    let (digits, radix) = match raw.strip_prefix(['x', 'X']) {
+        Some(hex) => (hex, 16),
+        None => (raw, 10),
+    };
+    let len = digits
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || (radix == 16 && b.is_ascii_hexdigit()))
+        .count();
+    let rest = digits[len..].strip_prefix(';')?;
+    let decoded = char::from_u32(u32::from_str_radix(&digits[..len], radix).ok()?)?;
+    if decoded.is_control() && !matches!(decoded, '\t' | '\n' | '\r') {
+        return None;
+    }
+    Some((decoded, rest))
+}
+
+// Numeric references are for flattened prose only, not for rewriting URLs.
+fn decode(s: &str, numeric_text: bool) -> std::borrow::Cow<'_, str> {
     if !s.contains('&') {
         return std::borrow::Cow::Borrowed(s);
     }
@@ -152,6 +180,9 @@ fn decode(s: &str) -> std::borrow::Cow<'_, str> {
         } else if let Some(r) = after.strip_prefix("&amp;") {
             out.push('&');
             Some(r)
+        } else if numeric_text && let Some((decoded, rest)) = numeric_text_reference(after) {
+            out.push(decoded);
+            Some(rest)
         } else {
             None
         };
@@ -230,7 +261,7 @@ pub fn parse(html: &str) -> Vec<Block> {
         if buf.is_empty() {
             return;
         }
-        let decoded = decode(buf);
+        let decoded = decode(buf, false);
         if decoded.trim().is_empty() && runs.is_empty() {
             drop(decoded);
             buf.clear();
@@ -265,7 +296,7 @@ pub fn parse(html: &str) -> Vec<Block> {
     }
 
     fn push_heading(blocks: &mut Vec<Block>, buf: &mut String) {
-        let text = decode(buf).split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = decode(buf, false).split_whitespace().collect::<Vec<_>>().join(" ");
         buf.clear();
         if !text.is_empty() {
             blocks.push(Block::Heading(text));
@@ -317,7 +348,7 @@ pub fn parse(html: &str) -> Vec<Block> {
                 "img" => {
                     push_text(&mut runs, &mut buf, bold > 0);
                     flush(&mut blocks, &mut runs, in_li);
-                    if let Some(src) = attr(tag, "src").and_then(|s| valid_http_url(&decode(&s))) {
+                    if let Some(src) = attr(tag, "src").and_then(|s| valid_http_url(&decode(&s, false))) {
                         blocks.push(Block::Image(src));
                     }
                 }
@@ -340,6 +371,57 @@ pub fn parse(html: &str) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn news_reader_keeps_chinese_text_breaks_and_only_explicit_link_targets() {
+        use crate::events::parse_bbcode;
+
+        let target = "https://example.invalid/\u{8def}\u{5f84}?lang=zh&view=full#body";
+        let blocks = parse_bbcode(&format!(
+            "[p]&#26356;&#x65B0; &amp; \u{516c}\u{544a}<BR />\u{7eed}\u{884c}\r\n\u{7ed3}\u{5c3e}\
+             [url='{target}'][b]&#x94FE;&#25509;[/b][/url][/p]\
+             [p]\u{6b21}\u{6bb5}[url]https://example.invalid/plain[/url]\u{6b63}\u{6587}[/p]"
+        ));
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Linked {
+                    kind: ArticleTextKind::Paragraph,
+                    runs: vec![
+                        ArticleRun {
+                            text: "\u{66f4}\u{65b0} & \u{516c}\u{544a} \u{7eed}\u{884c} \u{7ed3}\u{5c3e}".into(),
+                            bold: false,
+                            link: None,
+                        },
+                        ArticleRun {
+                            text: "\u{94fe}\u{63a5}".into(),
+                            bold: true,
+                            link: ArticleLink::from_explicit(target),
+                        },
+                    ],
+                },
+                Block::Paragraph(vec![(
+                    "\u{6b21}\u{6bb5}https://example.invalid/plain\u{6b63}\u{6587}".into(),
+                    false,
+                )]),
+            ]
+        );
+        let Block::Linked { runs, .. } = &blocks[0] else { unreachable!() };
+        assert_eq!(runs[1].link.as_ref().unwrap().as_str(), target);
+    }
+
+    #[test]
+    fn text_breaks_and_numeric_entities_are_literal_once_only() {
+        assert_eq!(
+            text("a<br>b<br class='fixture'>c\rd\te&#xA;f&#13;g&#9;h\u{2028}i\u{2029}j"),
+            "a b c d e f g h i j"
+        );
+        assert_eq!(text("a<abbr>b</abbr>c<broken>d"), "abcd");
+        assert_eq!(
+            text("&amp;#x4E2D; &#xD800; &#1114112; &#x; &#-2; &#x4e2d &#0; &bogus;"),
+            "&#x4E2D; &#xD800; &#1114112; &#x; &#-2; &#x4e2d &#0; &bogus;"
+        );
+    }
 
     #[test]
     fn w41_article_link_target_never_repairs_or_infers_unsafe_address() {

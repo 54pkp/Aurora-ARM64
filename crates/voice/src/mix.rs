@@ -242,25 +242,45 @@ impl Speaker {
     // Retire PCM and predictor immediately. Rebuild only on a real pull,
     // never repeatedly during an ingress burst with stalled output.
     fn skip_backlog(&mut self, stale: Option<u64>) {
-        // Keep a contiguous newest suffix by sequence, not insertion order.
-        // Aim for four ordinary ticks, but preserve the two-packet prebuffer
-        // for variable lengths (at most 2 * 120 ms). Never retain an expired
-        // prefix just to satisfy that minimum.
+        // Prefer the newest contiguous segment by sequence, not arrival
+        // order. Keep the existing fallback if just one packet lies on the
+        // new side of the first gap; Opus duration is only a hint. Never retain
+        // an expired prefix just to satisfy that minimum.
         let mut keep = 0;
         let mut samples = 0;
+        let mut newer = None;
+        let mut contiguous = true;
+        let mut skipped_through = None;
         for (&seq, p) in self.queue.iter().rev().take(KEEP_AFTER_SKIP) {
-            if stale.is_some_and(|last| seq <= last)
-                || (keep >= PREBUFFER && samples + p.playout_samples > KEEP_AFTER_SKIP * FRAME)
-            {
+            if stale.is_some_and(|last| seq <= last) {
+                break;
+            }
+            if contiguous && newer.is_some_and(|n| seq.checked_add(1) != Some(n)) {
+                if keep >= PREBUFFER {
+                    // Do not make the first pull play an older segment plus
+                    // PLC across this intentionally skipped gap; late packets
+                    // in the gap cannot reopen the retired prefix either.
+                    skipped_through = newer.and_then(|n: u64| n.checked_sub(1));
+                    break;
+                }
+                contiguous = false;
+            }
+            // Aim for four ordinary ticks, but keep a playable prebuffer
+            // for variable lengths (at most 2 * 120 ms).
+            if keep >= PREBUFFER && samples + p.playout_samples > KEEP_AFTER_SKIP * FRAME {
                 break;
             }
             samples += p.playout_samples;
             keep += 1;
+            newer = Some(seq);
         }
         while self.queue.len() > keep {
             if let Some((seq, _)) = self.queue.pop_first() {
                 self.retire_sequence(seq);
             }
+        }
+        if let Some(last) = skipped_through {
+            self.retire_sequence(last);
         }
         self.next = None;
         self.last_audible_mix = None;
@@ -2138,6 +2158,95 @@ mod tests {
                 assert!(room.speakers[&7].queue.is_empty());
                 assert!(room.speakers[&7].decoded.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn w53_catchup_starts_at_playable_newest_segment_after_gap() {
+        let p = packets(MAX_QUEUE + 6);
+        let at = Instant::now();
+        let mut room = Mixer::new(1.0);
+        let mut peer = Mixer::new(1.0);
+        let mut fresh = Mixer::new(1.0);
+        // The mixer receives extended RTP sequences. Cross the wire wrap
+        // inside the discarded prefix, then catch up across a normal gap.
+        let first = u64::from(u16::MAX) - 11;
+        let restart = first + 15;
+        for mix in [&mut room, &mut fresh] {
+            mix.set_gain(7, 0.5);
+        }
+        for mix in [&mut room, &mut peer] {
+            mix.set_gain(8, 0.5);
+            for seq in 0..4 {
+                mix.push_or_discard(8, seq, &p[seq as usize], Some(at));
+            }
+        }
+        for offset in (0..=12).chain([17, 15, 16]) {
+            room.push_or_discard(7, first + offset, &p[offset as usize], Some(at));
+        }
+        assert_eq!(
+            room.speakers[&7].queue.keys().copied().collect::<Vec<_>>(),
+            [restart, restart + 1, restart + 2],
+            "catch-up must not decode the stranded prefix before the ready suffix"
+        );
+        assert_eq!(room.speakers[&7].played_through, Some(restart - 1));
+        room.push_or_discard(7, restart - 1, &p[14], Some(at)); // late skipped gap
+        room.push_or_discard(7, first + 12, &p[12], Some(at)); // old buffered prefix
+        assert_eq!(room.speakers[&7].queue.len(), 3);
+        for offset in 15..=17 {
+            fresh.push_or_discard(7, first + offset, &p[offset as usize], Some(at));
+        }
+        let mut out = [0.0; FRAME];
+        let mut a = [0.0; FRAME];
+        let mut b = [0.0; FRAME];
+        for i in 0..3 {
+            let now = at + Duration::from_millis(20 * i);
+            room.pull_at(&mut out, now);
+            fresh.pull_at(&mut a, now);
+            peer.pull_at(&mut b, now);
+            assert!(rms(&a) > 0.0 && rms(&b) > 0.0);
+            assert_eq!(room.speakers[&7].played_through, Some(restart + i));
+            assert_eq!(room.speakers[&8].played_through, peer.speakers[&8].played_through);
+            for ((&sample, a), b) in out.iter().zip(a).zip(b) {
+                let sum = a + b;
+                assert!(sum.is_finite() && sum.abs() <= 0.8, "unclipped fixture");
+                assert!((sample - sum).abs() < 1e-7, "playout differs at tick {i}");
+            }
+        }
+
+        // Normal jitter (no catch-up) still permits a missing arrival,
+        // and uses ordinary FEC/PLC for a confirmed gap before later audio.
+        let mut ordinary = Mixer::new(1.0);
+        for offset in [12, 15, 16, 17] {
+            ordinary.push_or_discard(7, first + offset, &p[offset as usize], Some(at));
+        }
+        ordinary.pull_at(&mut out, at);
+        assert_eq!(ordinary.speakers[&7].played_through, Some(first + 12));
+        ordinary.pull_at(&mut out, at + Duration::from_millis(20));
+        assert_eq!(ordinary.speakers[&7].played_through, Some(first + 13));
+        assert_eq!(ordinary.speakers[&7].concealed, 1);
+    }
+
+    #[test]
+    fn w53_catchup_keeps_fallback_when_newest_segment_has_only_one_packet() {
+        let at = Instant::now();
+        let p = packets(1);
+        let [long] = fixture_opus_sequence([2 * FRAME]);
+        // Keep the ordinary fallback even with a duration hint from a
+        // 40ms packet: a hint alone does not prove decodable PCM.
+        for (payload, first_retained) in [(&p[0], 12), (&long, 13)] {
+            let mut m = Mixer::new(1.0);
+            for seq in 0..15 {
+                m.push_or_discard(7, seq, &p[0], Some(at));
+            }
+            m.push_or_discard(7, 17, payload, Some(at));
+            let keys: Vec<_> = m.speakers[&7].queue.keys().copied().collect();
+            let mut out = [0.0; FRAME];
+            m.pull_at(&mut out, at);
+            let expected: Vec<_> = (first_retained..=14).chain([17]).collect();
+            assert_eq!(keys, expected);
+            assert_eq!(m.speakers[&7].played_through, Some(first_retained));
+            assert!(rms(&out) > 0.0);
         }
     }
 }

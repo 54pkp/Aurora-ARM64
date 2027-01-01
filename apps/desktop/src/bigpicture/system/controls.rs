@@ -9841,6 +9841,68 @@ mod w28_qam_master_output_tests {
     }
 
     #[test]
+    fn m48a_qam_volume_reopen_rejects_old_write_then_admits_fresh_step_and_undo() {
+        let mut s = state();
+        s.audio_prefs_override = Some(AudioUiPrefs::default());
+        let out = output(1);
+        let request = |s: &mut State, before, desired| {
+            s.admit_qam_output(s.qam_route_generation, &out, &out, Some((before, false)),
+                Request::Levels { target: out.target.clone(), volume: Some(desired), mute: false },
+                Instant::now())
+        };
+
+        let first = request(&mut s, 25, 35).unwrap();
+        let first_job = s.next_fast();
+        assert_eq!(request(&mut s, 25, 45), Err(QamOutputOutcome::Pending),
+            "repeat must not queue a second write before the first readback");
+        let mut fake = Fake { reads: [snapshot(1, 25, false), snapshot(1, 35, false)].into(),
+            accept: true, ..Default::default() };
+        let delayed = super::execute(&mut fake, &first_job, || true);
+        assert_eq!(fake.volumes, vec![(out.target.clone(), 35)]);
+        assert!(!delayed.audio_error);
+
+        s.replace_qam_audio_invocation(None);
+        s.replace_qam_audio_invocation(Some(owner()));
+        let Some(Request::QamOutput { ticket, .. }) = first_job.audio.as_ref() else {
+            panic!("scoped volume write expected");
+        };
+        assert!(!ticket.live(Instant::now()), "closing retires the shared old worker lease");
+        assert_eq!(s.cached().controls.qam_output_outcome(&first), None);
+        assert_eq!(request(&mut s, 25, 45), Err(QamOutputOutcome::Pending));
+        s.complete_fast(delayed);
+        assert_eq!(s.cached().controls.qam_output_levels(), Some((25, false)),
+            "an old successful write receipt must not populate the reopened page");
+        assert_eq!(s.cached().controls.qam_output_outcome(&first), None);
+        assert!(s.queued.read_audio && s.queued.audio.is_none(),
+            "recover by observation, not replay");
+
+        let (read, audio_gen, light_gen) = s.next_slow();
+        assert!(read.read_audio && read.audio.is_none());
+        s.complete_slow(Report { audio: Some(snapshot(1, 35, false)),
+            audio_route_sampled_at: Some(Instant::now()), ..Report::default() },
+            audio_gen, light_gen);
+        assert_eq!(s.cached().controls.qam_output_levels(), Some((35, false)),
+            "the new observation may legitimately reveal the physical write");
+        assert_eq!(request(&mut s, 25, 45), Err(QamOutputOutcome::Stale),
+            "pre-close readback cannot authorize a second write");
+        for (before, desired) in [(35, 45), (45, 35)] {
+            let key = request(&mut s, before, desired).unwrap();
+            assert_ne!(key.invocation, first.invocation);
+            let job = s.next_fast();
+            let mut fake = Fake { reads: [snapshot(1, before, false),
+                snapshot(1, u16::from(desired), false)].into(),
+                accept: true, ..Default::default() };
+            let report = super::execute(&mut fake, &job, || true);
+            assert_eq!(fake.volumes, vec![(out.target.clone(), desired)]);
+            s.complete_fast(report);
+            let displayed = s.cached().controls;
+            assert_eq!(displayed.qam_output_outcome(&key), Some(QamOutputOutcome::Confirmed));
+            assert_eq!(displayed.qam_output_outcome(&first), None);
+            assert_eq!(displayed.qam_output_levels(), Some((u16::from(desired), false)));
+        }
+    }
+
+    #[test]
     fn w28_qam_output_volume_before_mute_race_writes_nothing_and_reports_observed() {
         let mut s = state();
         let out = output(1);

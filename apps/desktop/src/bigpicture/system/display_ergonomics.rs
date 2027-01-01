@@ -3042,6 +3042,83 @@ mod w11_view_scale_tests {
     use super::*;
 
     #[test]
+    fn m47r_view_text_scale_restore_after_same_size_output_replug() {
+        use super::super::super::{picture_scale, resolve_root_scale_ppi};
+        use super::super::{
+            CurrentOutputDensityReadback as Density, OutputDensityUnavailableReason as Reason,
+            OutputRotation, VerifiedOutputDensity, VerifiedOutputIdentity,
+        };
+
+        let synthetic = tempfile::tempdir().unwrap();
+        let path = synthetic.path().join("accessibility.json");
+        let seed = AccessibilityConfig::from_json(
+            r#"{"ui_text_scale_pct":125,"future_display_ui":{"value":7}}"#,
+        ).unwrap();
+        let manual = ViewScalePreference::Manual(1.37);
+        write_accessibility_confirmed(&path, &seed, false).unwrap();
+        let before = commit_view_scale_at(&path, 1.0, ViewScalePreference::Manual(1.0),
+                                          manual, false).unwrap();
+
+        // Both controls start from the same confirmed page. V is independent of T,
+        // but a stale T action cannot use geometry calculated from the old V.
+        let mut adjusted_text = before.clone();
+        adjusted_text.set_ui_text_scale_pct(142);
+        let adjusted = commit_accessibility_appearance_at(&path, &before, &adjusted_text, false).unwrap();
+        let auto = manual.request_auto(true).unwrap();
+        let entered = commit_view_scale_at(&path, 1.0, manual, auto, false).unwrap();
+        assert_eq!(entered.ui_text_scale_pct, adjusted.ui_text_scale_pct);
+        let stored = std::fs::read(&path).unwrap();
+        let mut stale_text = adjusted.clone();
+        stale_text.set_ui_text_scale_pct(147);
+        assert_eq!(commit_accessibility_appearance_at(&path, &adjusted, &stale_text, false)
+            .unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(std::fs::read(&path).unwrap(), stored);
+        let mut live_text = entered.clone();
+        live_text.set_ui_text_scale_pct(150);
+        let live = commit_accessibility_appearance_at(&path, &entered, &live_text, false).unwrap();
+
+        let output = |generation, connector: &str, node, mode_px, rotation| VerifiedOutputIdentity {
+            generation, connector: connector.into(), output_node: Some(node), mode_px, rotation,
+        };
+        let internal = output(11, "DSI-1", 3, (1080, 1920), OutputRotation::Rotate90);
+        let external = output(12, "HDMI-A-1", 5, (1920, 1080), OutputRotation::Normal);
+        let returned = output(13, "DSI-1", 3, (1080, 1920), OutputRotation::Rotate90);
+        let density = |output, ppi| Density::Verified(VerifiedOutputDensity { output, ppi });
+        let int_ppi = density(internal.clone(), 367.0);
+        let ext_ppi = density(external.clone(), 81.0);
+        let returned_ppi = density(returned.clone(), 367.0);
+        let absent = Density::Unavailable(Reason::Pending);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920., 1080.));
+        let calc = |cfg, evidence: &Density, current: &VerifiedOutputIdentity| {
+            let v = view_scale_preference(cfg, 1.0).unwrap();
+            let ppi = resolve_root_scale_ppi(Some(v), Some(367.0), evidence, Some(current),
+                                             screen, 1.0, 1.0);
+            (ppi, picture_scale(screen, 1.0, 1.0, ppi, v.effective_multiplier(), true))
+        };
+        for (evidence, current, ppi, factor) in [
+            (&int_ppi, &internal, Some(367.), 1.38),
+            (&int_ppi, &external, None, 1.0),
+            (&ext_ppi, &external, Some(81.), 1.0),
+            (&absent, &returned, None, 1.0),
+            (&int_ppi, &returned, None, 1.0),
+            (&returned_ppi, &returned, Some(367.), 1.38),
+        ] {
+            let (resolved, effective) = calc(&live, evidence, current);
+            assert_eq!(resolved, ppi);
+            assert!((effective - factor).abs() < 1e-5);
+            assert_eq!(live.ui_text_scale_factor(), 1.5);
+        }
+        assert_eq!(read_accessibility_preferences_at(&path, false, false).unwrap(), live);
+        let restored = commit_view_scale_at(&path, 1.0, auto, auto.request_auto(false).unwrap(), false).unwrap();
+        assert_eq!(restored.ui_view_scale, Some(manual));
+        assert_eq!(restored.ui_view_scale.unwrap().effective_multiplier().to_bits(), 1.37f32.to_bits());
+        assert_eq!(restored.ui_text_scale_pct, 150);
+        let persisted: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted["future_display_ui"]["value"], 7);
+    }
+
+
+    #[test]
     fn w14_scale_cas_rechecks_file_before_any_write_and_preserves_legacy_text() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("accessibility.json");

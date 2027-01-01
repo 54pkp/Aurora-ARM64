@@ -295,6 +295,19 @@ fn action_columns(row: Rect, scale: f32, has_icon: bool, label_width: f32, value
     let val_w = value_need.min(usable - label_need.min(min_label));
     let col = |a, b| Rect::from_min_max(pos2(a, row.top()), pos2(b, row.bottom()));
     let glyph = col(left, left + icon_w);
+    // On a compact row the icon only needs the caption's line. Let a
+    // badge that fits the full inner width borrow that gutter below it,
+    // without shrinking either line or changing the caller's hit target.
+    if has_icon && label_need > 0.0 && label_need <= room
+        && value_need > room && value_need <= width && row.height() >= 38.0 * scale
+    {
+        let mid = row.center().y;
+        return [
+            Rect::from_min_max(glyph.min, pos2(glyph.right(), mid)),
+            Rect::from_min_max(pos2(glyph.right(), row.top()), pos2(right, mid)),
+            Rect::from_min_max(pos2(left, mid), pos2(right, row.bottom())),
+        ];
+    }
     // If a short caption and its full badge each fit, but not side by side,
     // use the two lines of the same hit target instead of shrinking the text.
     if label_need <= min_label && value_need > val_w && value_need <= room
@@ -635,5 +648,97 @@ mod tests {
                 assert!(!rects_strictly_overlap(pair[0].rect, pair[1].rect));
             }
         }
+    }
+
+    #[test]
+    fn m47u_action_paint_contains_localized_text_and_the_current_focus_edge() {
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let icon = ui::icons::MONITOR;
+        let label = "Fréquence de rafraîchissement de l’écran";
+        let value = "Mode de rafraîchissement automatique";
+        for (scale, dpr) in [(1.0, 1.0), (1.0, 1.42), (1.5, 1.0), (1.5, 1.42)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 720.0));
+            for width in [248.0, 510.0] {
+                // Relayout and focus loss/return all use the same live font cache.
+                for (focused, cover) in [(true, false), (false, true), (true, false)] {
+                    let row = Rect::from_min_size(pos2(490.0, 160.0), vec2(width, 48.0 * scale));
+                    let visible = if cover { row.shrink2(vec2(19.0 * scale, 2.0 * scale)) } else { row };
+                    let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    input.viewports.get_mut(&input.viewport_id).unwrap().native_pixels_per_point = Some(dpr);
+                    let mut output = ctx.run_ui(input, |ui| {
+                        paint_qam_action_row(&ui.painter().with_clip_rect(visible), row,
+                            icon, label, value, focused, false, scale, &palette);
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut output);
+                    let mut text = Vec::new();
+                    let mut capsule = 0;
+                    for clipped in &output.shapes {
+                        match &clipped.shape {
+                            egui::Shape::Text(t) if [icon, label, value].contains(&t.galley.text()) => {
+                                let ink = t.visual_bounding_rect().intersect(clipped.clip_rect);
+                                assert!(ink.is_positive() && visible.contains_rect(ink));
+                                assert!(visible.contains_rect(clipped.clip_rect), "ancestor clip lost");
+                                text.push((t.galley.text(), ink, t.galley.elided, t.fallback_color));
+                            }
+                            egui::Shape::Rect(r) if r.rect == row && r.fill == SpPalette::GREYNEUTRAL_8 => {
+                                assert_eq!(r.stroke_kind, egui::StrokeKind::Inside);
+                                assert_eq!(r.stroke, Stroke::new((2.0_f32 * scale).max(1.5), SpPalette::FOCUS_BG));
+                                assert_eq!(r.corner_radius, paint::radius(row.height() * 0.5));
+                                assert_eq!(clipped.clip_rect, visible);
+                                capsule += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(capsule, usize::from(focused), "obsolete focus outline");
+                    assert_eq!(text.len(), 3, "{width} / {scale} / {dpr}");
+                    for pair in text.windows(2) {
+                        assert!(!rects_strictly_overlap(pair[0].1, pair[1].1), "text lanes overlap");
+                    }
+                    let caption = text.iter().find(|t| t.0 == label).unwrap();
+                    let badge = text.iter().find(|t| t.0 == value).unwrap();
+                    if width < 300.0 {
+                        assert!(caption.2 && badge.2, "unfittable strings must be bounded");
+                    }
+                    assert_eq!(badge.3, if focused { palette.text_primary } else { palette.text_secondary });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m47u_refresh_paints_the_whole_version_without_shrinking_the_focus_card() {
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let icon = ui::icons::REFRESH;
+        let label = "Refresh";
+        let value = "Decky Loader 3.2.0";
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(820.0, 550.0));
+        let mut stacked = 0;
+        for (width, scale) in [(248.0, 1.5), (300.0, 1.5), (510.0, 1.0)] {
+            let row = Rect::from_min_size(pos2(280.0, 50.0), vec2(width, 48.0 * scale));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_qam_action_row(&ui.painter().with_clip_rect(row), row, icon, label, value, true, false, scale, &palette);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            let text = |key| output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(t) if t.galley.text() == key => Some((t, clipped.clip_rect)),
+                _ => None,
+            }).unwrap();
+            let (caption, cr) = text(label);
+            let (badge, br) = text(value);
+            assert!(!caption.galley.elided && !badge.galley.elided, "fitting full caption/version was elided");
+            assert!(cr.contains_rect(caption.visual_bounding_rect()));
+            assert!(br.contains_rect(badge.visual_bounding_rect()));
+            assert!(!rects_strictly_overlap(cr, br));
+            if cr.bottom() <= br.top() { stacked += 1; }
+            assert!(output.shapes.iter().any(|p| matches!(&p.shape, egui::Shape::Rect(r)
+                if r.rect == row && r.stroke.color == SpPalette::FOCUS_BG
+                   && r.stroke_kind == egui::StrokeKind::Inside)));
+        }
+        assert!(stacked > 0, "compact fixture must exercise the real two-line planner");
     }
 }

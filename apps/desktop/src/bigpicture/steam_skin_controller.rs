@@ -1932,4 +1932,62 @@ mod tests {
             assert!(r.height() >= RAIL_ROW_MIN_HEIGHT);
         }
     }
+
+    #[test]
+    fn m48a_controller_focus_projection_does_not_linger_on_a_prior_control() {
+        use ControllerHeaderAction::{BrowseTemplates, EditLayout};
+        use ControllerBindingSection::{Buttons, Dpad};
+        let spec = ControllerLayoutSummarySpec {
+            game_title: "Synthetic title".into(),
+            active_template_name: "Synthetic template".into(),
+            target_device_label: "Synthetic controller".into(),
+            steam_input_enabled: true,
+            gyro_supported: true,
+            action_set_names: vec!["Default".into()],
+            active_action_set: 0,
+            binding_rows: Vec::new(),
+        };
+        crate::builtin::with_language(Lang::French, || {
+            for (scale, dpr) in [(1.0, 1.0), (1.42, 1.42), (1.5, 1.42)] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1152.0, 832.0));
+                let viewport = Rect::from_min_size(pos2(21.0, 34.0), vec2(1000.0, 480.0 * scale));
+                let layout = compute_controller_layout(viewport, scale);
+                let rail = compute_section_rail_rects(layout.section_rail, Buttons, None, scale);
+                let dpad = rail.iter().find(|(s, _)| *s == Dpad).unwrap().1;
+                let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(viewport.right() - 24.0, screen.bottom()));
+                // Only the caller owns the transitions. These are real paints of
+                // the focus arguments emitted by that caller, not fabricated input.
+                for (header, section, expected) in [
+                    (Some(BrowseTemplates), None, Some(layout.header_browse_button)),
+                    (None, None, None),
+                    (Some(BrowseTemplates), None, Some(layout.header_browse_button)),
+                    (None, Some(Dpad), Some(dpad)),
+                    (Some(EditLayout), None, Some(layout.header_edit_button)),
+                ] {
+                    let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    input.viewports.get_mut(&input.viewport_id).unwrap().native_pixels_per_point = Some(dpr);
+                    let mut frame = ctx.run_ui(input, |ui| {
+                        let painter = ui.painter().with_clip_rect(clip);
+                        paint_controller_header(&painter, &layout, &spec, header, Lang::French, scale);
+                        paint_controller_section_rail(&painter, layout.section_rail, Buttons, section, Lang::French, scale);
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut frame);
+                    let mut focus = Vec::new();
+                    for clipped in &frame.shapes {
+                        if let egui::Shape::Rect(rect) = &clipped.shape
+                            && rect.fill == SP_FOCUS_FILL
+                        {
+                            assert!(clip.contains_rect(clipped.clip_rect), "parent clip was lost");
+                            assert!(clipped.clip_rect.intersect(rect.rect).is_positive());
+                            focus.push(rect.rect);
+                        }
+                    }
+                    assert_eq!(focus, expected.into_iter().collect::<Vec<_>>(),
+                        "painted focus differs from the current registered header or rail face");
+                }
+            }
+        });
+    }
 }

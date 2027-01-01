@@ -2459,6 +2459,7 @@ pub fn game_tile(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, title: &
         p.circle_filled(c, 7.0, Color32::from_black_alpha(160));
         p.circle_filled(c, 4.0, t.play);
     }
+    focus_ring(ui, t, &resp, rect);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -2715,6 +2716,7 @@ pub fn image_chip(ui: &mut Ui, t: &Theme, image: Option<&str>, label: &str, sele
     }
     let color = if selected { if t.widget_style == WidgetStyle::Adwaita { t.text } else { t.accent_text() } } else { mix(t.text_dim, t.text, hover) };
     ui.painter().galley(egui::pos2(rect.left() + lead, rect.center().y - galley.size().y / 2.0), galley, color);
+    focus_ring(ui, t, &resp, rect);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -3394,5 +3396,131 @@ pub fn skip_offscreen_row(ui: &mut Ui, height: f32) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod m48a_image_theme_tests {
+    use super::*;
+
+    fn raw(dpr: f32, events: Vec<egui::Event>) -> egui::RawInput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(650.0, 540.0))),
+            events,
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+        input
+    }
+
+    fn pointer(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn enter() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn check_focus(tile: bool) {
+        for dpr in [1.42, 1.0] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            let theme = Theme::adwaita(true);
+            theme.apply(&ctx);
+            ctx.set_zoom_factor(1.25);
+            let mut id = None;
+            let mut target = Rect::NOTHING;
+            for (index, events) in [vec![], vec![], vec![enter()]].into_iter().enumerate() {
+                let mut output = ctx.run_ui(raw(dpr, events), |ui| {
+                    let text = "A long installed collection title — director's edition";
+                    let resp = if tile {
+                        game_tile(ui, &theme, "", "", text, false, vec2(170.0, 230.0))
+                    } else {
+                        image_chip(ui, &theme, Some(""), text, false)
+                    };
+                    if index == 0 {
+                        id = Some(resp.id);
+                        resp.request_focus();
+                    } else {
+                        assert_eq!(Some(resp.id), id);
+                        assert!(resp.has_focus());
+                        assert!((ui.ctx().pixels_per_point() - dpr * 1.25).abs() < 0.01);
+                        assert!(ui.clip_rect().contains_rect(resp.interact_rect));
+                        assert_eq!(resp.rect, resp.interact_rect);
+                        assert_eq!(resp.clicked(), index == 2);
+                    }
+                    target = resp.rect;
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+                if index > 0 {
+                    assert!(output.shapes.iter().any(|shape| matches!(
+                        &shape.shape, egui::Shape::Rect(r) if r.rect == target.expand(2.0)
+                            && r.stroke == Stroke::new(2.0, theme.accent)
+                            && r.stroke_kind == StrokeKind::Outside
+                    )), "no focus stroke for tile={tile} at DPR {dpr}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adwaita_image_chip_shows_focused_target_after_scaling() {
+        check_focus(false);
+    }
+
+    #[test]
+    fn adwaita_game_tile_shows_focused_target_after_scaling() {
+        check_focus(true);
+    }
+
+    #[test]
+    fn scaled_long_toggle_hit_matches_fill_and_disabled_icon_never_clicks() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let theme = Theme::adwaita(true);
+        theme.apply(&ctx);
+        ctx.set_zoom_factor(1.25);
+        let mut is_on = false;
+        let mut toggle = Rect::NOTHING;
+        let mut disabled = Rect::NOTHING;
+        for frame in 0..=7 {
+            let events = match frame {
+                2 | 3 => pointer(pos2(toggle.right() + 12.0, toggle.center().y), frame == 2),
+                4 | 5 => pointer(pos2(toggle.right() - 2.0, toggle.center().y), frame == 4),
+                6 | 7 => pointer(disabled.center(), frame == 6),
+                _ => vec![],
+            };
+            let mut output = ctx.run_ui(raw(1.42, events), |ui| {
+                let response = toggle_chip(ui, &theme, "Include all localized community item categories", &mut is_on);
+                toggle = response.rect;
+                assert_eq!(response.rect, response.interact_rect);
+                assert_eq!(response.changed(), frame == 5, "toggle frame {frame}");
+                let off = ui.add_enabled_ui(false, |ui| {
+                    icon_button_sized(ui, &theme, crate::icons::CHECK, "Unavailable", false, 0, 38.0)
+                }).inner;
+                disabled = off.rect;
+                assert!(!off.enabled() && !off.clicked());
+                assert_eq!(disabled, off.interact_rect);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Rect(r) if r.rect == toggle && r.fill != Color32::TRANSPARENT
+            )));
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == crate::icons::CHECK
+                    && disabled.contains_rect(text.galley.rect.translate(text.pos.to_vec2()))
+            )), "disabled icon glyph must stay in its interaction allocation");
+            assert_eq!(is_on, frame >= 5);
+        }
     }
 }

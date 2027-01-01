@@ -1312,4 +1312,114 @@ mod tests {
         assert_eq!(period(next.target_fps), Some(Duration::from_nanos(8_333_334)));
         assert_eq!(deadline(Some(clock.mono + Duration::from_secs(1)), clock.mono, period(60).unwrap()), None);
     }
+
+    #[test]
+    fn m47p_live_wait_receipts_follow_only_the_current_virtual_cadence() {
+        use FramePacingAdmission::*;
+        let start = ClockSample::now();
+        let controller = Controller {
+            state: Mutex::new(native_state(start.mono)),
+            changed: Condvar::new(),
+        };
+        let forward = |prepare: ClockSample, driver: ClockSample, due, measured| {
+            let reads = std::cell::Cell::new(0);
+            let wait = controller.wait(CHAIN, || CONNECTION, || true, || {
+                let n = reads.get();
+                reads.set(n + 1);
+                match n {
+                    0 | 1 => prepare,
+                    2 | 3 => driver,
+                    // Bound a broken deadline without any real clock dependency.
+                    _ => driver.advanced(ACTIVE_WINDOW, ACTIVE_WINDOW),
+                }
+            });
+            assert_eq!(wait.map(|w| w.deadline), Some(due));
+            assert_eq!(wait.map(|w| w.waited), Some(measured));
+            assert_eq!(reads.get(), if due.is_some() { 4 } else { 1 });
+            let mut state = controller.lock();
+            let (wait, retired) = state.associate_wait(CHAIN, wait);
+            assert!(wait.is_some() && !retired);
+            let epoch = state.clock_epoch;
+            let end = driver.mono + Duration::from_nanos(1);
+            state.finish(PresentCall { source: CHAIN, connection: CONNECTION,
+                clock_epoch: epoch, wait, before: driver.mono }, end, VK_SUCCESS, None);
+            assert_eq!(state.lease.as_ref().unwrap().last_call, Some(driver.mono));
+        };
+        let mono_wall = |ns| start.advanced(Duration::from_nanos(ns), Duration::from_nanos(ns));
+        let one_ns = Duration::from_nanos(1);
+
+        // Exercise exact cumulative fractional boundaries with an actual
+        // measured wait, not an injected Waited or a preloaded lease anchor.
+        let mut last = start;
+        for (i, rate) in (24..=120).enumerate() {
+            let cap = FramePacingPermit {
+                output_generation: 12 + i as u64,
+                ..ticket(i as u64 + 1, rate)
+            };
+            let seq_start = i as u64 * 200_000_000 + 2;
+            let anchor = mono_wall(seq_start);
+            assert_eq!(controller.lock().install(cap, anchor.mono), Armed);
+            assert!(controller.lock().evidence.is_empty());
+            forward(anchor, anchor, None, Duration::ZERO);
+            assert!(controller.lock().evidence.is_empty());
+            let mut prev_ns = 0;
+            for tick in 1..=4u64 {
+                let offset = (tick * 1_000_000_000).div_ceil(u64::from(rate));
+                let due = mono_wall(seq_start + offset);
+                forward(mono_wall(seq_start + offset - 1), due, Some(due.mono), one_ns);
+                let mut state = controller.lock();
+                let evidence = state.evidence.pop_front().expect("measured current cadence");
+                assert_eq!(evidence.permit, cap);
+                assert_eq!(evidence.interval_ns, offset - prev_ns);
+                assert_eq!((evidence.waited_ns, evidence.call_duration_ns), (1, 1));
+                assert!(state.evidence.is_empty());
+                prev_ns = offset;
+            }
+            // Driver was late by several complete slots. The next call anchors
+            // again at the actual arrival; no previous slot may be caught up.
+            if rate == 120 {
+                let late = mono_wall(seq_start + prev_ns + 45_000_000);
+                forward(late, late, None, Duration::ZERO);
+                assert!(controller.lock().evidence.is_empty());
+                let actual_due = seq_start + prev_ns + 45_000_000 + 8_333_334;
+                last = mono_wall(actual_due);
+                forward(mono_wall(actual_due - 1), last, Some(last.mono), one_ns);
+                assert_eq!(controller.lock().evidence[0].interval_ns, 8_333_334);
+            }
+        }
+
+        // Off revokes exactly the current output; an old positive receipt
+        // must never survive or become a cap anchor after resumption.
+        let current = controller.lock().lease.as_ref().unwrap().permit;
+        let off = FramePacingPermit { request_id: current.request_id + 1,
+            target_fps: 0, ..current };
+        let off_at = last.advanced(one_ns, one_ns);
+        assert_eq!(controller.lock().install(off, off_at.mono), Armed);
+        assert!(controller.wait(CHAIN, || CONNECTION, || true, || off_at).is_none());
+        assert!(controller.lock().evidence.is_empty());
+
+        // Resume with a wall jump while monotonic time advanced by 1 ns.
+        // Neither replay nor a brand-new permit is allowed to use an old
+        // accepted source; a genuinely new unpaced present warms it again.
+        let wake = off_at.advanced(one_ns, Duration::from_secs(9));
+        assert!(controller.wait(CHAIN, || CONNECTION, || true, || wake).is_none());
+        let restart = FramePacingPermit { request_id: off.request_id + 1,
+            output_generation: off.output_generation + 1, target_fps: 24, ..off };
+        let mut state = controller.lock();
+        assert_eq!(state.install(current, wake.mono), StaleOrUnknownChain);
+        assert_eq!(state.install(restart, wake.mono), StaleOrUnknownChain);
+        let clock_epoch = state.clock_epoch;
+        state.finish(PresentCall { source: CHAIN, connection: CONNECTION, clock_epoch,
+            wait: None, before: wake.mono }, wake.mono, VK_SUCCESS, None);
+        assert_eq!(state.install(restart, wake.mono), Armed);
+        drop(state);
+        forward(wake, wake, None, Duration::ZERO);
+        assert!(controller.lock().evidence.is_empty());
+        let resumed_due = wake.advanced(Duration::from_nanos(41_666_667),
+            Duration::from_nanos(41_666_667));
+        let just_before = wake.advanced(Duration::from_nanos(41_666_666),
+            Duration::from_nanos(41_666_666));
+        forward(just_before, resumed_due, Some(resumed_due.mono), one_ns);
+        assert_eq!(controller.lock().evidence[0].permit, restart);
+    }
 }

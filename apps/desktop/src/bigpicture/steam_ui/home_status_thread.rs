@@ -816,3 +816,182 @@ pub(in crate::bigpicture::steam_ui) fn replay_bounded_comment_stream(
         assert_eq!(hidden.height,0.0);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn w53_m47f_home_long_thread_retains_reading_focus_across_receipt_and_reopen() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    ui::install_fonts(&ctx);
+    let mut bp = BigPicture::default();
+    let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(352.0, 326.0));
+    let scale = 1.5;
+    let width = view.width() - 32.0;
+    let first_visit = Id::unique(("home-status-thread-test", 1));
+    let next_visit = Id::unique(("home-status-thread-test", 2));
+    let row = |id: u64, text: String| FriendThreadComment {
+        id,
+        author: 1,
+        timestamp: id as _,
+        text,
+    };
+    let head = row(
+        81,
+        "Current reading comment with enough words to wrap. ".repeat(11),
+    );
+    let older = row(82, "An older comment arrived asynchronously.".into());
+    let first_id = first_visit.with((81_u64, 0));
+    let next_id = next_visit.with((81_u64, 0));
+    let mut frame = |scope: Id,
+                     revision,
+                     rows: &[FriendThreadComment],
+                     start: Option<Id>,
+                     long_parent: bool,
+                     open: bool| {
+        let heading = scope.with("heading");
+        if let Some(id) = start {
+            bp.focus.current = Some(id);
+        }
+        let mut result = (None, None, None, false, false, false, false);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.by_pointer = false;
+                bp.focus.begin(ui, None, false);
+                reader_stop(
+                    &mut bp,
+                    ui,
+                    heading,
+                    Rect::from_min_size(pos2(16.0, 0.0), vec2(width, 30.0)),
+                );
+                let mut visible = None;
+                let mut moved_past_single_line = false;
+                let mut fresh_tail_present = false;
+                if open {
+                    // The parent post is a wrapping prefix above the production
+                    // rows; scroll far enough that its final lines remain shown.
+                    let body = if long_parent {
+                        "A long Home activity body with mixed width words. ".repeat(12)
+                    } else {
+                        "A short parent post.".into()
+                    };
+                    let prefix = paint::wrapped(
+                        ui.painter(),
+                        pos2(16.0, 36.0),
+                        &body,
+                        w::font(22.0 * scale),
+                        Color32::WHITE,
+                        width,
+                        usize::MAX,
+                    );
+                    let shift = (prefix.bottom() - 80.0).max(0.0);
+                    let _ = draw_comment_rows(
+                        &mut bp,
+                        ui,
+                        16.0,
+                        prefix.bottom() + 12.0,
+                        width,
+                        scale,
+                        view,
+                        scope,
+                        revision,
+                        false,
+                        true,
+                        rows,
+                        &mut |_, _, _, _, _, _, _, _| false,
+                        Some(&mut |bp, _, geometry| {
+                            visible = geometry.visible_reading_stop(81, -shift, bp.focus.current);
+                            if let Some(g) = geometry.rows() {
+                                for (id, rect) in g {
+                                    moved_past_single_line |= id == 81 && rect.height() > 70.0;
+                                    fresh_tail_present |= id == 82;
+                                }
+                            }
+                            -shift
+                        }),
+                    );
+                }
+                bp.focus.end(&[heading], heading);
+                result = (
+                    bp.focus.current,
+                    bp.focus.focused().map(|(r, _)| r),
+                    visible,
+                    bp.focus.exists(first_id),
+                    bp.focus.exists(next_id),
+                    moved_past_single_line,
+                    fresh_tail_present,
+                );
+            },
+        );
+        textures.finish(&mut output);
+        result
+    };
+    let empty = frame(first_visit, 1, &[], None, false, true);
+    assert_eq!(empty.0, Some(first_visit.with("heading")));
+    assert!(empty.2.is_none() && !empty.3);
+
+    let opened = frame(
+        first_visit,
+        2,
+        std::slice::from_ref(&head),
+        Some(first_id),
+        false,
+        true,
+    );
+    assert_eq!((opened.0, opened.2), (Some(first_id), Some(first_id)));
+    let before = frame(
+        first_visit,
+        2,
+        std::slice::from_ref(&head),
+        None,
+        true,
+        true,
+    );
+    assert_eq!((before.0, before.2), (Some(first_id), Some(first_id)));
+    assert!(before.1.unwrap().intersect(view).is_positive() && before.5 && !before.6);
+
+    let receipt = [head, older];
+    assert_eq!(
+        history_receipt_focus(
+            first_visit,
+            Stage::LoadingOlder,
+            1,
+            Stage::Ready,
+            &receipt,
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        history_receipt_focus(
+            first_visit,
+            Stage::LoadingOlder,
+            1,
+            Stage::Ready,
+            &receipt,
+            true
+        ),
+        Some(first_visit.with((82_u64, 0)))
+    );
+    let after = frame(first_visit, 3, &receipt, None, true, true);
+    assert_eq!((after.0, after.1, after.2), (before.0, before.1, before.2));
+    assert!(
+        after.6,
+        "new receipt rebuilt the geometry without replacing the focused comment"
+    );
+
+    let closed = frame(first_visit, 3, &[], None, false, false);
+    assert!(!closed.3 && closed.2.is_none());
+    assert_ne!(closed.0, Some(first_id));
+    let reopened = frame(next_visit, 3, &receipt, Some(next_id), true, true);
+    assert_eq!((reopened.0, reopened.2), (Some(next_id), Some(next_id)));
+    assert!(!reopened.3 && reopened.4 && reopened.5);
+    let closed_again = frame(next_visit, 3, &[], None, false, false);
+    assert_eq!(closed_again.0, Some(next_visit.with("heading")));
+    assert!(!closed_again.3 && !closed_again.4 && closed_again.2.is_none());
+}

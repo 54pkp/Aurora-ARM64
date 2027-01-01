@@ -2703,6 +2703,17 @@ fn failure_keys(ctx: &egui::Context, owned: bool, steam: bool, pad: (i8, bool, i
     })
 }
 
+fn legacy_failure_key_action(
+    failure: &mut FailureFocus, frame: u64, retryable: bool, legacy_secondary: Option<FailureAction>,
+    keys: FailureKeys, pad_accept: bool, cloud_arm: bool,
+) -> Option<FailureAction> {
+    // Retry is a fresh confirmation of the already selected action, not
+    // a navigation edge or the repeat of a key held over the failure.
+    failure.step_secondary(frame, retryable, legacy_secondary, keys.direction, keys.accept, keys.back)
+            .filter(|a| *a != FailureAction::Retry || (keys.direction == 0 && (keys.fresh || pad_accept)))
+            .filter(|a| *a != FailureAction::PlayAfterCloudFailure || (cloud_arm && keys.direction == 0 && (keys.fresh || pad_accept)))
+}
+
 fn merge_failure_actions(first:Option<FailureAction>,second:Option<FailureAction>)->Option<FailureAction>{
     if first==Some(FailureAction::Close) || second==Some(FailureAction::Close) {
         Some(FailureAction::Close)
@@ -3680,9 +3691,9 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         let previous = failure.selected;
         let legacy_secondary = if cloud_offer.is_some() { Some(FailureAction::PlayAfterCloudFailure) }
             else { verifyable.then_some(FailureAction::Verify) };
-        let action = failure.step_secondary(frame, retryable, legacy_secondary, keys.direction, keys.accept, keys.back)
-            .filter(|a| *a != FailureAction::Retry || !offline_recovery || keys.fresh || pad.1)
-            .filter(|a| *a != FailureAction::PlayAfterCloudFailure || (cloud_arm && keys.direction == 0 && (keys.fresh || pad.1)));
+        let action = legacy_failure_key_action(
+            &mut failure, frame, retryable, legacy_secondary, keys, pad.1, cloud_arm,
+        );
         let selected = failure.selected;
         if selected != previous { nav_sound::play_with_policy(Cue::FocusMove, policy); }
         let modal = w::modal(ctx, modal_id).show(ctx, |ui| {
@@ -8022,6 +8033,52 @@ mod tests {
         assert!(texts.iter().any(|s| s == t!("Close")));
         assert!(texts.iter().any(|s| s == t!("Cancel")));
         assert!(texts.iter().any(|s| s == t!("Preparing to launch…")));
+    }
+
+    fn m47f_legacy_failure_frame(
+        ctx: &egui::Context, focus: &mut FailureFocus, events: Vec<egui::Event>,
+        pad: (i8, bool, i8), back: bool,
+    ) -> Option<FailureAction> {
+        let mut action = None;
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            let keys = failure_keys(ctx, true, false, pad, back);
+            action = legacy_failure_key_action(focus, ctx.cumulative_frame_nr(), true, None, keys, pad.1, false);
+        });
+        crate::test_textures::finish_frame(ctx, &mut output);
+        action
+    }
+
+    fn m47f_launch_failure_key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    #[test]
+    fn m47f_legacy_failure_navigation_and_ok_do_not_start_in_same_frame() {
+        use FailureAction::{Close, Retry};
+        let ctx = egui::Context::default();
+        let mut focus = FailureFocus::default();
+        let mut apply = |keys, pad, back| m47f_legacy_failure_frame(&ctx, &mut focus, keys, pad, back);
+        assert_eq!(apply(vec![], (0, false, 0), false), None);
+        assert_eq!(apply(vec![], (-1, true, 0), false), None,
+            "the Close confirmation must not launch when direction selects Retry in the same batch");
+        assert_eq!(apply(vec![], (0, true, 0), false), Some(Retry), "fresh A on Retry is still accepted");
+        assert_eq!(apply(vec![], (0, true, 0), true), Some(Close), "B wins over A on Retry");
+    }
+
+    #[test]
+    fn m47f_legacy_failure_held_ok_needs_a_new_press_to_retry() {
+        use egui::Key::{ArrowLeft, Enter};
+        use FailureAction::Retry;
+        let ctx = egui::Context::default();
+        let mut focus = FailureFocus::default();
+        let key = m47f_launch_failure_key;
+        let mut apply = |events| m47f_legacy_failure_frame(&ctx, &mut focus, events, (0, false, 0), false);
+        assert_eq!(apply(vec![key(Enter, true)]), None, "opening frame consumes affirmative input");
+        assert_eq!(apply(vec![key(ArrowLeft, true)]), None, "navigation selects Retry");
+        assert_eq!(apply(vec![key(Enter, true)]), None, "a repeated Enter from the opener cannot launch");
+        assert_eq!(apply(vec![key(Enter, false)]), None, "release is not Retry");
+        assert_eq!(apply(vec![key(Enter, true)]), Some(Retry), "a fresh Enter on Retry still works");
     }
 
     #[test]

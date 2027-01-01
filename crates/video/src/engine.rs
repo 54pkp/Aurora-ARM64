@@ -191,9 +191,19 @@ fn emit(sh: &Shared, epoch: u64, target: f64, t: &Track, pic: mf::Picture, px: &
 
 fn audio_off(sh: &Shared, why: &str) {
     tracing::info!("video: no audio ({why})");
-    sh.lock().audio = Audio::Off;
+    let mut st = sh.lock();
+    st.audio = Audio::Off;
+    st.running = false;
+    drop(st);
     sh.notify();
     sh.repaint();
+}
+
+// Sample intent again after potentially blocking codec/device calls; an old
+// epoch, or a Player that was dropped while a call was in flight, owns no PCM.
+fn audio_intent(sh: &Shared, epoch: u64) -> Option<bool> {
+    let st = sh.lock();
+    (st.epoch == epoch && !sh.stopped()).then_some(!st.paused && !st.auto_paused)
 }
 
 pub fn audio_thread(sh: Arc<Shared>) {
@@ -222,11 +232,20 @@ pub fn audio_thread(sh: Arc<Shared>) {
     let ch_in = aac.channels.max(1) as usize;
     let ch = ch_in.min(2);
     let rate = aac.rate.max(1);
+    if sh.stopped() {
+        return;
+    }
     let mut out = match wasapi::Output::new(rate, ch as u16) {
         Ok(o) => o,
         Err(e) => return audio_off(&sh, &format!("audio device: {e}")),
     };
-    sh.lock().audio = Audio::On;
+    {
+        let mut st = sh.lock();
+        if sh.stopped() {
+            return;
+        }
+        st.audio = Audio::On;
+    }
     sh.notify();
 
     let fr = rate as f64;
@@ -249,18 +268,34 @@ pub fn audio_thread(sh: Arc<Shared>) {
 
     while !sh.stopped() {
         let now = Instant::now();
-        let (g, t, want, vol, video_ready) = {
+        let (g, t, vol, video_ready) = {
             let mut st = sh.lock();
             if !st.paused && !st.auto_paused && now.duration_since(st.last_poll) > UNSEEN {
                 st.auto_paused = true;
             }
             let vol = if st.muted { 0.0 } else { st.volume * st.volume };
-            (st.epoch, st.target, !st.paused && !st.auto_paused, vol, st.has_frame || st.video_eos)
+            (st.epoch, st.target, vol, st.has_frame || st.video_eos)
         };
         if g != epoch {
             epoch = g;
             target = t;
-            let _ = out.reset();
+            #[cfg(windows)]
+            let reset = out.reset();
+            #[cfg(not(windows))]
+            let reset = out.reset_checked();
+            if let Err(e) = reset {
+                // A failed flush is not proof the queue is empty. Never
+                // write/start the successor epoch on this output.
+                drop(out);
+                if sh.stopped() {
+                    return;
+                }
+                out = match wasapi::Output::new(rate, ch as u16) {
+                    Ok(o) => o,
+                    Err(_) => return audio_off(&sh, &format!("audio reset: {e}")),
+                };
+                vol_set = -1.0;
+            }
             running = false;
             aac.flush();
             pcm.clear();
@@ -270,6 +305,9 @@ pub fn audio_thread(sh: Arc<Shared>) {
             seg_data = None;
             seg_samples.clear();
             seg_pos = 0;
+        }
+        if audio_intent(&sh, epoch).is_none() {
+            continue;
         }
         if vol != vol_set && out.set_volume(vol).is_ok() {
             vol_set = vol;
@@ -333,9 +371,21 @@ pub fn audio_thread(sh: Arc<Shared>) {
             }
         }
 
-        // Feed the device.
+        // Feed the device. Do not hold the UI state lock across native I/O.
         let result = (|| -> AudioResult<()> {
+            let Some(want) = audio_intent(&sh, epoch) else { return Ok(()) };
+            if running && !want {
+                out.stop()?;
+                running = false;
+            }
             let free = out.free()? as usize;
+            let Some(want) = audio_intent(&sh, epoch) else { return Ok(()) };
+            if running && !want {
+                out.stop()?;
+                running = false;
+                // Query capacity again on the next pass, after stopping.
+                return Ok(());
+            }
             let n = free.min(pcm.len() / ch);
             if n > 0 {
                 if first.is_none() {
@@ -343,19 +393,30 @@ pub fn audio_thread(sh: Arc<Shared>) {
                 }
                 scratch.clear();
                 scratch.extend(pcm.drain(..n * ch));
+                let Some(want) = audio_intent(&sh, epoch) else { return Ok(()) };
+                if running && !want {
+                    out.stop()?;
+                    running = false;
+                    if audio_intent(&sh, epoch).is_none() {
+                        return Ok(());
+                    }
+                }
                 out.write(&scratch)?;
                 pcm_pts += n as f64 / fr;
             }
             let queued = out.queued()? as usize;
+            let Some(want) = audio_intent(&sh, epoch) else { return Ok(()) };
             let ready = eos || pcm.len() / ch + queued >= rate as usize / 4;
             if want && !running && ready && video_ready {
                 out.start()?;
                 running = true;
-            } else if running && !want {
-                out.stop()?;
-                running = false;
             } else if running && pcm.is_empty() && !eos && queued < rate as usize / 50 {
                 // Out of data: hold the clock until more arrives.
+                out.stop()?;
+                running = false;
+            }
+            let Some(want) = audio_intent(&sh, epoch) else { return Ok(()) };
+            if running && !want {
                 out.stop()?;
                 running = false;
             }
@@ -364,7 +425,7 @@ pub fn audio_thread(sh: Arc<Shared>) {
                 None => None,
             };
             let mut st = sh.lock();
-            if st.epoch == epoch {
+            if st.epoch == epoch && !sh.stopped() && !(running && (st.paused || st.auto_paused)) {
                 if let Some(p) = played {
                     st.clock = p;
                 }
@@ -374,31 +435,36 @@ pub fn audio_thread(sh: Arc<Shared>) {
             }
             Ok(())
         })();
+        // Calls already in flight cannot be canceled here. If one returned
+        // after seek/close, retire/reset on the next pass without waiting.
+        let Some(want) = audio_intent(&sh, epoch) else { continue };
         if let Err(e) = result {
             // Usually the device went away (unplugged, default changed): reopen.
             tracing::info!("video: audio device: {e}");
             running = false;
             first = None;
+            drop(out);
             match wasapi::Output::new(rate, ch as u16) {
                 Ok(o) => {
                     out = o;
                     vol_set = -1.0;
                 }
-                Err(_) => {
-                    let mut st = sh.lock();
-                    st.running = false;
-                    drop(st);
-                    return audio_off(&sh, "device lost");
-                }
+                Err(_) => return audio_off(&sh, "device lost"),
             }
             continue;
         }
         if running {
-            out.wait(20);
+            if want {
+                out.wait(20);
+            }
         } else {
-            // Paused: wake rarely (any state change notifies anyway).
+            // Hold the lock through the wait transition so an already
+            // committed seek/close cannot be lost before this wait.
             let st = sh.lock();
-            drop(sh.wait(st, if want { 20 } else { 100 }));
+            if st.epoch == epoch && !sh.stopped() {
+                let want = !st.paused && !st.auto_paused;
+                drop(sh.wait(st, if want { 20 } else { 100 }));
+            }
         }
     }
 }
