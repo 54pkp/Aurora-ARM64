@@ -249,6 +249,77 @@ mod proof {
         }
 
         #[test]
+        fn w53_native_os_cache_drops_stale_long_version_on_bus_loss_and_reboot() {
+            let long_version = format!("42.2-{}", "x".repeat(59));
+            let (identity, mut current) = fixture();
+            for cache in current.caches.iter_mut().flatten() {
+                cache.version = long_version.clone();
+            }
+            assert_eq!(
+                run(&mut current, &identity),
+                Some(NativeCachedHint { version: long_version.clone() }),
+            );
+
+            // A prior read must not survive a failed current owner recheck.
+            let (_, mut offline) = fixture();
+            for cache in offline.caches.iter_mut().flatten() {
+                cache.version = long_version.clone();
+            }
+            offline.owners[1] = None;
+            assert_eq!(run(&mut offline, &identity), None);
+            assert_eq!(offline.trace.last(), Some(&"owner"));
+
+            // A bus restart can recycle the same unique name and object path.
+            let (_, mut replaced_bus) = fixture();
+            replaced_bus.owners[1].as_mut().unwrap().bus_id = "2".repeat(32);
+            assert_eq!(run(&mut replaced_bus, &identity), None);
+            assert_eq!(replaced_bus.trace.last(), Some(&"owner"));
+
+            let rebooted = BootIdentity::new(
+                "99999999-2222-3333-4444-555555555555",
+                &identity.osname,
+                &"b".repeat(64),
+            ).unwrap();
+            let booted_fixture = || {
+                let (_, mut bus) = fixture();
+                for deployment in bus.deployments.iter_mut().flatten() {
+                    deployment.checksum = rebooted.checksum.clone();
+                    deployment.version = long_version.clone();
+                }
+                bus
+            };
+
+            // After booting the previously cached version, a cache from the
+            // prior deployment is neither a new version nor a current hint.
+            let mut stale = booted_fixture();
+            for cache in stale.caches.iter_mut().flatten() {
+                cache.version = long_version.clone();
+            }
+            assert_eq!(run(&mut stale, &rebooted), None);
+            assert_eq!(stale.trace, ["owner", "Booted", "BootedDeployment", "CachedUpdate"]);
+
+            let next_version = format!("42.3-{}", "y".repeat(59));
+            // Isolate the old base as the only bad field, even when the
+            // stale cache advertises a different, plausible next version.
+            let mut old_base = booted_fixture();
+            for cache in old_base.caches.iter_mut().flatten() {
+                cache.checksum = "c".repeat(64);
+                cache.version = next_version.clone();
+            }
+            assert_eq!(run(&mut old_base, &rebooted), None);
+            let mut refreshed = booted_fixture();
+            for cache in refreshed.caches.iter_mut().flatten() {
+                cache.update_sha256 = rebooted.checksum.clone();
+                cache.checksum = "c".repeat(64);
+                cache.version = next_version.clone();
+            }
+            assert_eq!(
+                run(&mut refreshed, &rebooted),
+                Some(NativeCachedHint { version: next_version }),
+            );
+        }
+
+        #[test]
         fn w52_native_os_previous_cache_never_confuses_base_commit_version_or_origin() {
             for case in 0..13 {
                 let (identity, mut bus) = fixture();
