@@ -497,7 +497,9 @@ mod native {
                 } else {
                     ui.data_mut(|d|d.remove::<FocusOrder>(order_key));
                 }
-                observe_empty_grid(bp,ui,model,Some(scope),observation_key,old);
+                // The collection owns its registered Back (or Clear), not an
+                // unresolved ordinary-grid install projection on the tab rail.
+                observe_empty_grid(bp,ui,model,Some(scope),observation_key,old,false);
             }
             let mut activation=LibraryCardActivation::begin(bp,ui,input,model,"typed-empty",false);
             let result=draw_empty_state(bp,ui,left,top,width,body,model,s,&mut activation);
@@ -735,7 +737,7 @@ mod native {
                 // cannot inherit that generic reveal from the old animation.
                 revealing:recovering.filter(|id|!relative_restore&&Some(*id)==focus),
                 manual_owner:manual_owner.filter(|id|Some(*id)==focus),
-                opened_detail:action.is_some(),empty:false,
+                opened_detail:action.is_some(),empty:false,parked_tab:None,
                 });
             });
         }
@@ -840,6 +842,99 @@ pub(super) use native::{draw, painted_options_card};
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m50f_mixed_empty_collection_never_inherits_rail_park() {
+        use super::super::{BigPicture, CollectionKey, LibraryGridFocusObservation,
+            LibraryGridFocusScope, LibraryTab, Theme, collection_back_id, draw_inner};
+        use super::super::tests::{base_draw_input, sample_model};
+        use client::collections::local::Member;
+        use egui::{Pos2, Rect, vec2};
+
+        let group = CollectionKey::LocalGroup { owner: 7, id: 42 };
+        let mut full = sample_model(LibraryTab::Collections);
+        full.drilled_collection = Some((group.clone(), "synthetic".into()));
+        full.shortcuts.clear();
+        full.games.truncate(1);
+        let member = Member::Steam(full.games[0].app_id);
+        let card = Id::unique(("m50f-mixed", &member, &group));
+        full.typed_members.insert(card, member.clone());
+        full.typed_members.set_plan(vec![Candidate {
+            key: member, source: Source::Steam(0), focus: card,
+            return_route: None, sort_name: "synthetic".into(), rank: Rank::Title,
+        }]);
+        let mut empty = full.clone();
+        empty.games.clear();
+        empty.typed_members = Default::default();
+        let mut state = client::state::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 4 });
+        let scope = LibraryGridFocusScope { parent: full.filter_scope.unwrap(), login: 4 };
+        let back = collection_back_id(&group, Some(scope));
+        let tab = LibraryTab::Collections.id();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let theme = Theme::default();
+        for case in ["same-back", "tab-owner", "other-group", "other-tab"] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(card);
+            let key = Id::unique(("bp-steam-library-repacked-focus", bp.in_game()));
+            let frame = |bp: &mut BigPicture, model, press| {
+                let mut observed = (None, None);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(view), focused: true, ..Default::default()
+                }, |ui| {
+                    let mut page = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                    page.set_clip_rect(view);
+                    bp.preferred = None;
+                    bp.focus.begin(&page, None, press);
+                    let mut input = base_draw_input(view, &theme);
+                    input.family_state = Some(&state);
+                    let (_, action) = draw_inner(bp, &mut page, input, model);
+                    observed = (action, bp.focus.current);
+                    let first: Vec<_> = bp.preferred.into_iter().collect();
+                    bp.focus.end(&first, tab);
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                observed
+            };
+
+            assert_eq!(frame(&mut bp, &full, false), (None, Some(card)), "{case}");
+            let populated = ctx.data(|d| d.get_temp::<LibraryGridFocusObservation>(key)).unwrap();
+            assert!(!populated.empty && populated.parked_tab.is_none(), "{case}");
+            assert_eq!(frame(&mut bp, &empty, false), (None, Some(back)), "{case}");
+            let retained = ctx.data(|d| d.get_temp::<LibraryGridFocusObservation>(key)).unwrap();
+            assert!(retained.empty && retained.parked_tab.is_none(), "{case}: Back is not a rail lease");
+            assert_eq!(retained.after_empty(Some(back), false), Some(card));
+            assert_eq!(retained.after_empty(Some(tab), false), None);
+
+            if case != "same-back" {
+                bp.focus.current = Some(tab);
+                bp.focus.by_pointer = false;
+                let mut away = empty.clone();
+                if case == "other-group" {
+                    away.drilled_collection = Some((CollectionKey::LocalGroup { owner: 7, id: 43 }, "synthetic".into()));
+                } else if case == "other-tab" {
+                    away.drilled_collection = None;
+                    away.active_tab = LibraryTab::AllGames;
+                    away.filter_scope.as_mut().unwrap().visit += 1;
+                    bp.focus.current = Some(away.active_tab.id());
+                }
+                assert_eq!(frame(&mut bp, &away, false).0, None, "{case}");
+                if case != "tab-owner" {
+                    assert!(ctx.data(|d| d.get_temp::<LibraryGridFocusObservation>(key)).is_none(), "{case}: retired projection");
+                    bp.focus.current = Some(tab);
+                }
+            } else {
+                assert_eq!(frame(&mut bp, &empty, false), (None, Some(back)));
+            }
+            let (action, focus) = frame(&mut bp, &full, false);
+            assert_eq!(action, None, "{case}: refill cannot open a member");
+            assert_eq!(focus == Some(card), case == "same-back", "{case}");
+        }
+    }
+
     #[test]
     fn m47f_removed_mixed_selection_recovers_typed_neighbor_on_late_release() {
         use client::collections::member_identity::{Member, ShortcutSource};

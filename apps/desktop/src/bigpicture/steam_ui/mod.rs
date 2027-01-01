@@ -699,3 +699,202 @@ mod w08_voice_route_tests {
         assert!(voice_header_link(&s).is_none());
     }
 }
+
+
+// These tests require the live application host. Shared painter tests keep the
+// standalone crate independent via a separate test-only font hook and actual
+// headless painter/interaction assertions.
+#[cfg(test)]
+pub(crate) fn install_controller_test_fonts(ctx: &egui::Context) {
+    ui::install_fonts(ctx);
+}
+
+#[cfg(test)]
+mod m50f_controller_host_tests {
+    use crate::test_textures::FrameTextures;
+    use egui::{Rect, pos2, vec2};
+
+    #[test]
+    fn w53_overview_localized_rear_grid_owns_binding_and_gear_after_bank_change() {
+        use super::controller::{
+            ActionSetPill, ControllerInputPreference, ControllerOverviewAction as Action,
+            ControllerOverviewModel, ControllerQuickSummary, RearBindingOrigin,
+            draw_controller_overview_mode, overview_action_set_id, overview_paddle_id,
+        };
+        use crate::bigpicture::focus::Focus;
+        use crate::test_textures::last_pass_widget;
+        use egui::Id;
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 1280.0));
+        let bank_ids = [Id::new("synthetic-safe-bank-a"), Id::new("synthetic-safe-bank-b")];
+        let rear_proof = Id::new("synthetic-rear-layout-witness");
+        let short = ["上一页", "下一页", "主菜单", "取消"];
+        let long = [
+            "长按左背键切换至下一组操作并保留当前游戏的显示设置",
+            "长按右背键显示上一页操作说明并保持布局预览开启",
+            "长按左下背键显示控制器快捷指令及完整按键名称",
+            "长按右下背键返回上一组并恢复原来的操作提示",
+        ];
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = FrameTextures::default();
+        let mut focus = Focus::default();
+        let mut rear_rows = Vec::new();
+
+        for (active, select, labels) in [(0, 1, short), (1, 0, long), (0, 1, short)] {
+            let model = ControllerOverviewModel {
+                app_id: 42, game_title: "Synthetic layout",
+                steam_input_preference: ControllerInputPreference::Enabled,
+                virtual_target_label: None, virtual_face_label: None,
+                virtual_target_hint: None, device_preset_label: None, observed: None,
+                layout_name: "Fixture", can_edit: true, can_view: true,
+                can_open_input: false, can_open_calibration: false, rumble_enabled: false,
+                quick: Some(ControllerQuickSummary {
+                    extended_buttons_enabled: true, rear_origin: RearBindingOrigin::EndpointProven,
+                    rear_scope_proof: Some(rear_proof), rear_input_missing: false,
+                    rear_bindings: labels.map(str::to_owned),
+                    r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
+                    gyro_mode: "Off".into(), gyro_note: None, gyro_proof: None,
+                    odin_test: None, odin_overview: None, saved_layout: None, axes: None,
+                    action_sets: ["默认", "长按时使用另外一套快捷指令和显示提示"]
+                        .into_iter().zip(bank_ids)
+                        .map(|(label, proof)| ActionSetPill { proof: Some(proof), label: label.into() })
+                        .collect(),
+                    active_action_set: Some(active),
+                }),
+            };
+            let mut actual_intent = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                focus.current = Some(overview_action_set_id(model.app_id, Some(bank_ids[select])));
+                focus.begin(ui, None, true);
+                let (_, intent, _) = draw_controller_overview_mode(ui, &mut focus, screen, 0.0, 1.5, &model, None);
+                actual_intent = intent;
+            });
+            textures.finish(&mut output);
+            assert_eq!(actual_intent, Some(Action::SelectActionSet(Some(bank_ids[select]))));
+            let targets: Vec<_> = (0..4).flat_map(|slot| [false, true].map(|gear| {
+                let id = overview_paddle_id(model.app_id, slot, gear);
+                let widget = last_pass_widget(&ctx, id).expect("real binding and gear response");
+                assert!(screen.contains_rect(widget.rect));
+                assert!(widget.interact_rect.width() >= 43.99 && widget.interact_rect.height() >= 43.99);
+                widget.rect
+            })).collect();
+            for (i, rect) in targets.iter().enumerate() {
+                assert!(targets[i + 1..].iter().all(|other| !rect.intersects(*other)));
+            }
+            assert_eq!(targets[0].top(), targets[2].top());
+            assert_eq!(targets[4].top(), targets[6].top());
+            assert!(targets[0].bottom() < targets[4].top());
+            for (slot, label) in labels.into_iter().enumerate() {
+                let binding = targets[2 * slot];
+                let gear = targets[2 * slot + 1];
+                assert!(binding.right() < gear.left());
+                let count_text = output.shapes.iter().filter(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(t) if t.galley.text() == label && !t.galley.elided
+                        && binding.expand(0.05).contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
+                        && shape.clip_rect.expand(0.05).contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
+                )).count();
+                assert_eq!(count_text, 1, "unclipped binding text for slot {slot}");
+                assert_eq!(output.shapes.iter().filter(|shape| matches!(&shape.shape,
+                    egui::Shape::Mesh(m) if m.vertices.len() == 64 && m.indices.len() == 192
+                        && m.vertices.iter().all(|v| gear.contains(v.pos)))).count(), 1);
+            }
+            rear_rows.push(targets);
+        }
+        assert!(rear_rows[1][0].height() > rear_rows[0][0].height());
+        assert_eq!(rear_rows[0], rear_rows[2]);
+    }
+
+}
+
+
+#[cfg(test)]
+mod m50f_osk_host_tests {
+    use crate::bigpicture::osk::{OskState, delete_after_caret, delete_before_caret};
+
+    #[test]
+    fn m48s_scrolled_han_reading_mark_native_deletion_is_atomic_next_to_emoji() {
+        let prefix = "Long search draft, ".repeat(12);
+        let start = prefix.chars().count();
+        let end = start + 2;
+        let suffix = "\u{1f469}\u{200d}\u{1f4bb}\u{6587}Z";
+        for mark in ['\u{16ff0}', '\u{16ff1}'] {
+            let query = format!("{prefix}\u{5c71}{mark}{suffix}");
+            for backwards in [true, false] {
+                let mut editor = OskState::default();
+                let mut edited = query.clone();
+                editor.caret = if backwards { end } else { start };
+                assert!(if backwards {
+                    delete_before_caret(&mut editor, &mut edited, false)
+                } else {
+                    delete_after_caret(&mut editor, &mut edited)
+                });
+                assert_eq!(edited, format!("{prefix}{suffix}"));
+                assert_eq!(editor.caret, start);
+            }
+        }
+    }
+}
+
+// This fixture exercises the native presentation resolver and actual input
+// observation, which the standalone render-only crate deliberately lacks.
+#[cfg(test)]
+mod m50l_live_hint_host_tests {
+    use crate::bigpicture::input::{ButtonHintMode, Device, Press};
+    use crate::bigpicture::paint::GlyphFamily;
+    use super::glyphs::{
+        GlyphStyle, HintInputContext, PromptPresentation, effective_steam_pad_mode_for_input,
+        measure_prompt_item, paint_prompt_item,
+    };
+    use egui::{Rect, Shape, pos2};
+
+    #[test]
+    fn live_family_switch_repaints_the_same_back_prompt_without_stale_keycap() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let keyboard = HintInputContext::observe(&[egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            modifiers: egui::Modifiers::NONE,
+            pressed: true,
+            repeat: false,
+        }], |k| k == egui::Key::Escape).expect("physical Back key");
+        let mouse = HintInputContext::observe(&[egui::Event::PointerButton {
+            pos: pos2(10.0, 10.0),
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+            pressed: true,
+        }], |_| false).expect("real pointer down presentation");
+        assert_eq!(mouse, HintInputContext::Mouse);
+        let label = "Zurück";
+        for (pads, device, last, live, expected_family, expected_ink) in [
+            (1, Device::Pad, HintInputContext::Pad, Some(GlyphFamily::Xbox), GlyphFamily::Xbox, "B"),
+            (1, Device::Keyboard, keyboard, Some(GlyphFamily::Xbox), GlyphFamily::Keyboard, "Esc"),
+            (1, Device::Keyboard, mouse, Some(GlyphFamily::Xbox), GlyphFamily::Keyboard, "Esc"),
+            (0, Device::Keyboard, HintInputContext::Neutral, None, GlyphFamily::Keyboard, "Esc"),
+            (1, Device::Pad, HintInputContext::Pad, Some(GlyphFamily::Nintendo), GlyphFamily::Nintendo, "A"),
+        ] {
+            let mode = effective_steam_pad_mode_for_input(ButtonHintMode::Auto, false, pads, device, false, last);
+            let presentation = PromptPresentation::capture(mode, true, || (live, false));
+            assert_eq!(presentation.family, expected_family);
+            let mut occupied = Rect::NOTHING;
+            let mut width = 0.0;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let p = ui.painter();
+                let glyph = presentation.glyph(Press::B);
+                width = measure_prompt_item(p, glyph, label, presentation.family, 1.5);
+                occupied = paint_prompt_item(p, pos2(20.0, 50.0), glyph, label, presentation.family, GlyphStyle::FooterLight, 1.5);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert!((width - occupied.width()).abs() < 0.01);
+            let ink: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Text(t) if occupied.contains_rect(t.visual_bounding_rect()) =>
+                    Some(t.galley.job.text.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(ink, [expected_ink, "ZURÜCK"], "repainted Back only");
+        }
+    }
+}

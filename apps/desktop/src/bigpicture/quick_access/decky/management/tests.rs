@@ -33,21 +33,21 @@ fn w52_store_plugin_257_is_searchable_and_only_a_real_bounded_window_is_shown() 
         let first = StoreWindow::project(&entries, &all, false, &[], 0);
         assert_eq!(first.matched, count);
         assert_eq!(first.rows.len(), count.min(cap));
-        assert!(first.rows.iter().all(|row| row.unique));
+        assert!(first.rows.iter().all(|row| row.unique && row.unique_name));
         assert_eq!(first.pages(), count.div_ceil(cap).max(1));
         let last = StoreWindow::project(&entries, &all, false, &[], usize::MAX);
         assert_eq!(last.page, first.pages()-1);
         assert!(last.rows.len() <= cap);
         if count > cap {
             let selected = &entries[cap];
-            assert_eq!(last.rows, [StoreWindowRow { index: cap, unique: true }]);
+            assert_eq!(last.rows, [StoreWindowRow { index: cap, unique: true, unique_name: true }]);
             assert!(first.rows.iter().all(|row| StoreIdentity::row_id(&entries[row.index]) != StoreIdentity::row_id(selected)));
             let mut store = StoreBrowser { entries: Some(entries.clone()), window_page: 1, ..Default::default() };
             let filtered = controls::PluginSearch::fixture("tail needle").filter();
             let projected = store.window_for(&filtered, false, &[]).unwrap();
             assert_eq!(projected.page, 0);
             assert_eq!(projected.matched, 1);
-            assert_eq!(projected.rows, [StoreWindowRow { index: cap, unique: true }]);
+            assert_eq!(projected.rows, [StoreWindowRow { index: cap, unique: true, unique_name: true }]);
             assert_eq!(StoreIdentity::row_id(&entries[projected.rows[0].index]), StoreIdentity::row_id(selected));
             assert_eq!(store.window_for(&filtered, false, &[]), Some(projected.clone())); // actual cached paint
             let absent = controls::PluginSearch::fixture("no such synthetic plugin").filter();
@@ -75,11 +75,15 @@ fn w52_store_tail_duplicate_identity_and_name_cannot_authorize_first_page_action
     let all = controls::PluginSearch::fixture("").filter();
     let first = StoreWindow::project(&entries, &all, false, &[], 0);
     let last = StoreWindow::project(&entries, &all, false, &[], 1);
-    assert!(!first.rows[0].unique && !last.rows[0].unique);
+    assert_eq!(first.rows[0], StoreWindowRow { index: 0, unique: false, unique_name: false });
+    assert_eq!(last.rows, [StoreWindowRow { index: cap, unique: false, unique_name: false }]);
     let filtered = controls::PluginSearch::fixture("synthetic twin").filter();
     let both = StoreWindow::project(&entries, &filtered, false, &[], 0);
     assert_eq!(both.matched, 2);
-    assert!(both.rows.iter().all(|r| !r.unique));
+    assert_eq!(both.rows, [
+        StoreWindowRow { index: 0, unique: false, unique_name: false },
+        StoreWindowRow { index: cap, unique: false, unique_name: false },
+    ]);
     let mut store = StoreBrowser { entries: Some(entries.clone()), last_row: Some(StoreIdentity::from_entry(&exact)),
         ..Default::default() };
     assert_eq!(store.focus_after_fetch(&[]), store_refresh_id());
@@ -90,7 +94,8 @@ fn w52_store_tail_duplicate_identity_and_name_cannot_authorize_first_page_action
     entries[cap] = w47_store_entry("Synthetic Twin", "3.0", "two.zip");
     let first = StoreWindow::project(&entries, &all, false, &[], 0);
     let last = StoreWindow::project(&entries, &all, false, &[], 1);
-    assert!(first.rows[0].unique && last.rows[0].unique);
+    assert_eq!(first.rows[0], StoreWindowRow { index: 0, unique: true, unique_name: false });
+    assert_eq!(last.rows, [StoreWindowRow { index: cap, unique: true, unique_name: false }]);
     assert_ne!(StoreIdentity::row_id(&entries[0]), StoreIdentity::row_id(&entries[cap]));
     let installed = [("Synthetic Twin".to_owned(), "1.0".to_owned())];
     assert_eq!(store_update_candidates(&installed, &entries[..cap]).len(), 1);
@@ -102,7 +107,7 @@ fn w52_store_tail_duplicate_identity_and_name_cannot_authorize_first_page_action
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].available, entries[cap]);
     let selected = StoreWindow::project(&entries, &all, true, &updates, 0);
-    assert_eq!(selected.rows, [StoreWindowRow { index: cap, unique: true }]);
+    assert_eq!(selected.rows, [StoreWindowRow { index: cap, unique: true, unique_name: true }]);
 }
 
 #[test]
