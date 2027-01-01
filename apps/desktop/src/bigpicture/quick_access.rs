@@ -13209,6 +13209,81 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
     }))
 }
 
+// Verify a raw, global primary Up against the rail that actually owns the point.
+// A subsequent hover in the same input batch is not part of the gesture.
+fn qam_rail_up(ui: &Ui, grab: Rect, at: egui::Pos2) -> Option<egui::Pos2> {
+    (grab.contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id())).then_some(at)
+}
+
+// Native touch includes projected pointer edges. Remember the physical finger,
+// not its projected primary button: a second/missing End must not finish it.
+fn qam_notch_contact(ui: &Ui, item: Id, active: bool, grab: Rect) -> (bool, Option<egui::Pos2>) {
+    use egui::{Event, PointerButton, TouchPhase};
+    let key = item.with(("qam-notch-finger", ui.ctx().viewport_id()));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (press, up, down, finger, start, end, bad, any_touches) = ui.input(|i| {
+        let (mut press, mut up, mut finger, mut start, mut end) = (None, None, None, None, None);
+        let mut bad = i.multi_touch().is_some();
+        for event in &i.raw.events {
+            match *event {
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
+                    if pressed { bad |= press.replace(pos).is_some() || up.is_some(); }
+                    else { bad |= up.replace(pos).is_some(); }
+                }
+                Event::Touch { device_id, id, phase, pos, .. } => {
+                    let token = (device_id, id);
+                    bad |= finger.replace(token).is_some_and(|old| old != token)
+                        || end.is_some() || !grab.contains(pos);
+                    match phase {
+                        TouchPhase::Start => bad |= start.replace(pos).is_some(),
+                        TouchPhase::End => end = Some(pos),
+                        TouchPhase::Cancel => bad = true,
+                        TouchPhase::Move => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        (press, up, i.pointer.primary_down(), finger, start, end, bad, i.any_touches())
+    });
+    type Hold = (u64, egui::TouchDeviceId, egui::TouchId);
+    let press_ok = press.is_none_or(|p| grab.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()));
+    let valid = ui.ctx().data_mut(|d| {
+        let prior = d.get_temp::<Hold>(key).filter(|(f, _, _)| *f == frame || f.checked_add(1) == Some(frame));
+        d.remove::<Hold>(key);
+        if !active || !press_ok || bad { return false; }
+        let prior = prior.map(|(_, dev, id)| (dev, id));
+        if prior.is_none() && finger.is_none() { return !any_touches; } // ordinary mouse, no held fingers
+        let held = if start.is_some() && prior.is_none() { finger } else { prior };
+        if held.is_none() || finger.is_some_and(|f| Some(f) != held)
+            || start != press || end != up || (start.is_some() && prior.is_some()) || (up.is_some() && any_touches)
+        { return false; }
+        if down && up.is_none() && let Some((dev, id)) = held { d.insert_temp(key, (frame, dev, id)); }
+        true
+    });
+    (valid, up)
+}
+
+// Runs after proof/geometry admission for mode, filter or the authorized GPU.
+// This computes an edit candidate only; it cannot change a preference or device.
+#[allow(clippy::too_many_arguments)]
+fn qam_notch_pointer_target(
+    ui: &Ui, owner: Id, item: Id, grab: Rect, clip: Rect, bar: Rect, active: bool,
+    count: usize, over: bool, down: bool, pointer_up: bool,
+) -> Option<usize> {
+    let layer = ui.layer_id();
+    let to_global = ui.ctx().layer_transform_to_global(layer).unwrap_or_default();
+    let (single, raw_up) = qam_notch_contact(ui, item, active, to_global * grab);
+    let up = raw_up.and_then(|at| qam_rail_up(ui, to_global * grab, at));
+    let (released, _) = primitives::visible_selection_pointer(
+        ui, owner.with(layer), to_global * grab, to_global * clip, single,
+        pointer_up && up.is_some(), over && down,
+    );
+    if !released { return None; }
+    let fraction = (((to_global.inverse() * up?).x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+    Some((fraction * (count - 1) as f32).round() as usize)
+}
+
 fn qam_fps_pad_scope(frame: &QamPerfEditFrame, paint: QamPerfFpsPaint, viewport: egui::ViewportId) -> Id {
     let rect = |r: Rect| [r.left().to_bits(), r.top().to_bits(), r.right().to_bits(), r.bottom().to_bits()];
     frame.owner.with(("physical-fps", viewport, frame.profile, paint.item))
@@ -13319,7 +13394,7 @@ fn qam_perf_fps_edit<T>(
     let layer = rows.ui.layer_id();
     let to_global = ctx.layer_transform_to_global(layer).unwrap_or_default();
     let grab_global = to_global * grab;
-    let release = raw_release.filter(|&at| grab_global.contains(at) && ctx.layer_id_at(at) == Some(layer));
+    let release = raw_release.and_then(|at| qam_rail_up(rows.ui, grab_global, at));
     let (released, _) = primitives::visible_selection_pointer(
         rows.ui, paint.item.with("paired-fps-rail"), grab_global, to_global * paint.visible, stable && touch,
         pointer_up && release.is_some(), over_rail && pointer_down,
@@ -14304,10 +14379,7 @@ fn qam_scoped_notch_rail(
     let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(visible);
     let grab = bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(clip);
     let discard = ctx.will_discard();
-    let (down, release) = rows.ui.input(|i| (
-        i.pointer.primary_down(),
-        i.pointer.primary_released().then(|| i.pointer.interact_pos()).flatten(),
-    ));
+    let (down, pointer_up) = rows.ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
     let over = grab.is_positive() && rows.ui.rect_contains_pointer(grab);
     // GPU and FPS share the existing single physical directional inbox; only
     // the visible focused rail can own its scope. Keep the other notch tracks
@@ -14389,7 +14461,7 @@ fn qam_scoped_notch_rail(
             frame.gpu_keys_owned = eligible && focus_matches && horizontal_held
                 && (owns_keys || (fresh_key && stable && delta != 0 && step_allowed));
             let ready_pad = frame.input.track_pad && eligible && focus_matches
-                && !frame.input.pad_boundary && !frame.input.a && !down && release.is_none();
+                && !frame.input.pad_boundary && !frame.input.a && !down && !pointer_up;
             frame.gpu_pad_scope = ready_pad.then(|| previous.and_then(|before| before.gpu_pad_scope)
                 .unwrap_or_else(|| frame.owner.with(("physical-gpu", viewport, frame.profile, item, frame.number))));
             let previous_pad = previous.filter(|before| before.gpu_pad_scope == frame.gpu_pad_scope);
@@ -14416,16 +14488,23 @@ fn qam_scoped_notch_rail(
         qam_fps_pad_accept(input::take_qam_fps_pad(ctx, owner, before, dir), held));
     let delta = if physical.is_some() && pad_hold.is_none() { 0 } else { delta };
     if eligible && ((!stable && (focused || over)) || register_pad) { ctx.request_repaint(); }
-    let (released, _) = primitives::visible_selection_pointer(
-        rows.ui, owner, grab, clip, stable && touch,
-        over && release.is_some(), over && down,
-    );
-    let next = if released {
-        let fraction = ((release?.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
-        let point = (fraction * (count - 1) as f32).round() as usize;
+    // Output-color receipts have their own explicit capture retirement contract.
+    // Leave that action path intact; only the profile/GPU notches share FPS Up.
+    let point = if color_revision.is_some() {
+        let release = rows.ui.input(|i| pointer_up.then(|| i.pointer.interact_pos()).flatten());
+        let (accepted, _) = primitives::visible_selection_pointer(rows.ui, owner, grab, clip, stable && touch,
+            over && release.is_some(), over && down);
+        release.filter(|_| accepted).map(|p| {
+            (((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0) * (count - 1) as f32).round() as usize
+        })
+    } else {
+        qam_notch_pointer_target(rows.ui, owner, item, grab, clip, bar, stable && touch,
+            count, over, down, pointer_up)
+    };
+    let next = if let Some(point) = point {
         if let Some(allowed) = profile_allowed { qam_profile_notch_target(count, selected, allowed, Some(point), 0)? }
         else { point }
-    } else if stable && !down && release.is_none() && delta != 0 {
+    } else if stable && !down && !pointer_up && delta != 0 {
         if let Some(allowed) = profile_allowed { qam_profile_notch_target(count, selected, allowed, None, delta)? }
         else if delta > 1 { (selected + 1) % count }
         else { (selected as i32 + delta.signum()).clamp(0, count as i32 - 1) as usize }
@@ -14439,13 +14518,101 @@ fn qam_scoped_notch_rail(
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         if gate.used_frame == Some(number) { return None; }
         gate.used_frame = Some(number);
-        if gpu && !released && let Some(frame) = &mut gate.current {
+        if gpu && point.is_none() && let Some(frame) = &mut gate.current {
             if let Some(hold) = pad_hold { frame.gpu_pad_hold = Some(hold); }
             frame.gpu_expected_proof = frame.gpu_proof.as_ref()
                 .and_then(|proof| proof.after_rail_target(next));
         }
         Some(next)
     })
+}
+
+#[test]
+fn m44t_nonfps_notches_use_real_release() {
+    use egui::{Event, Modifiers, PointerButton, RawInput, TouchDeviceId, TouchId, TouchPhase};
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 280.0));
+    let bar = Rect::from_min_max(pos2(50.0, 95.0), pos2(350.0, 105.0));
+    let offset = vec2(32.0, 16.0);
+    let start = bar.left_center() + offset;
+    let end = bar.right_center() + offset;
+    let other = bar.center() + offset;
+    let away = end + vec2(0.0, 52.0);
+    let edge = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let touch = |id, phase, pos| Event::Touch { device_id: TouchDeviceId(7), id: TouchId(id), phase, pos, force: None };
+    let press = || vec![Event::PointerMoved(start), edge(start, true)];
+    let up = |at, after| vec![edge(at, false), Event::PointerMoved(after)];
+    // Mode/filter exercise the live admission path. For GPU, exercise the very
+    // same post-admission entry without fabricating a device capability; the
+    // generation/target proof itself is tested in perf_profile's GPU regressions.
+    for (key, count) in [("perf-profile-scaling-mode", 5), ("perf-profile-scaling", 3), ("perf-gpu-mhz", 4)] {
+        let ctx = egui::Context::default();
+        let item = qa_id(key);
+        let theme = Theme::daylight();
+        let frame = |events: Vec<Event>, live: bool, clip: Rect, shift, covered: bool| {
+            let mut result = None;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                ctx.set_transform_layer(ui.layer_id(), egui::emath::TSTransform::from_translation(shift));
+                if covered {
+                    egui::Area::new(Id::unique("notch-occluder")).order(egui::Order::Foreground)
+                        .fixed_pos(end - vec2(10.0, 10.0)).movable(false).show(&ctx, |ui| {
+                            ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::click());
+                        });
+                }
+                if key == "perf-gpu-mhz" {
+                    let grab = bar.expand2(vec2(12.0, 15.0)).intersect(clip);
+                    let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+                    result = qam_notch_pointer_target(ui, item, item, grab, clip, bar, live, count,
+                        ui.rect_contains_pointer(grab), down, released);
+                } else {
+                    begin_qam_perf_edits(&ctx, Id::unique("notch-visit"), screen,
+                        QamPerfEditInput { eligible: live, touch: true, ..Default::default() });
+                    qam_perf_edit_profile(&ctx, client::perf_profile::ProfileScope::Global, false, false);
+                    let mut focus = Focus::default();
+                    let rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip,
+                        span: Rangef::new(40.0, 390.0), y: 55.0, s: 1.0, active: live,
+                        place: Place::Page, open_style: true };
+                    result = qam_scoped_notch_rail(&rows, Step { item: None, delta: 0 }, item, clip, bar,
+                        false, None, Some((1u8 << count) - 1), count, 0);
+                    let _ = end_qam_perf_edits(&ctx);
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            result
+        };
+        let draw = |events| frame(events, true, screen, offset, false);
+        assert_eq!(draw(vec![]), None);
+        for (at, after, want) in [(end, away, Some(count - 1)), (away, end, None), (end, other, Some(count - 1))] {
+            assert_eq!(draw(press()), None);
+            assert_eq!(draw(up(at, after)), want, "{key}: release, not later hover");
+            assert_eq!(draw(up(end, other)), None, "{key}: duplicate Up");
+        }
+        assert_eq!(draw(press()), None);
+        assert_eq!(frame(up(end, other), false, screen, offset, false), None, "{key}: disabled at Up");
+        draw(vec![]);
+        assert_eq!(draw(press()), None);
+        assert_eq!(frame(up(end, other), true, screen, offset + vec2(4.0, 0.0), false), None,
+            "{key}: capture cannot follow a changed transform");
+        draw(vec![]);
+        assert_eq!(draw(press()), None);
+        let clipped = Rect::from_min_max(screen.min, pos2(bar.right() - 1.0, screen.bottom()));
+        assert_eq!(frame(up(end, other), true, clipped, offset, false), None, "{key}: clipped target");
+        frame(vec![], true, screen, offset, true);
+        frame(vec![], true, screen, offset, true);
+        assert_eq!(frame(press(), true, screen, offset, true), None);
+        assert_eq!(frame(up(end, other), true, screen, offset, true), None, "{key}: Up under another layer");
+        assert_eq!(frame(vec![edge(end, true), edge(other, false)], true, screen, offset, true), None,
+            "{key}: a covered Down cannot lend authority to a visible same-packet Up");
+        draw(vec![]);
+        draw(vec![]);
+        let native = || vec![Event::PointerMoved(start), edge(start, true), touch(1, TouchPhase::Start, start)];
+        assert_eq!(draw(native()), None);
+        assert_eq!(draw(vec![edge(end, false), touch(2, TouchPhase::End, end), Event::PointerMoved(other)]), None,
+            "{key}: a second finger cannot spend the first press");
+        assert_eq!(draw(vec![touch(1, TouchPhase::End, end), Event::PointerGone]), None, "{key}: no late replay");
+        assert_eq!(draw(native()), None);
+        assert_eq!(draw(vec![edge(end, false), touch(1, TouchPhase::End, end), Event::PointerGone]), Some(count - 1),
+            "{key}: a fresh single native contact remains usable");
+    }
 }
 
 #[test]
