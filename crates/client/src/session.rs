@@ -7831,6 +7831,7 @@ struct Inbox {
     last: Option<crate::notification_receipt::NotificationFetch>,
     last_request: u64,
     reads: Vec<(crate::NotificationReadRequest, u64)>,
+    confirmed_reads: crate::notification_receipt::ConfirmedNotificationReads,
 }
 
 impl Inbox {
@@ -7888,13 +7889,23 @@ impl Inbox {
         self.not_before = None;
         self.scheduled = None;
         if let Some(fetch) = result.as_ref() {
+            // Keep the reply untouched for terminal proof below. Only the
+            // published snapshot and its admission cohort use the merge.
+            let mut published = fetch.clone();
+            let pending_ids = self.reads.iter()
+                .filter(|(request, after)| refresh >= *after && request.identifies(owner, epoch))
+                .flat_map(|(request, _)| request.ids.iter().copied());
+            self.confirmed_reads.merge((owner, epoch), &mut published, pending_ids);
+
             let ticket = std::sync::Arc::new(());
+            let data = published.data.clone();
+            let cohort = published.frozen_ids();
             self.ticket = Some(ticket.clone());
-            self.last = Some(fetch.clone());
+            self.last = Some(published);
             self.published = Some((owner, epoch, refresh));
             sink(Event::NotificationSnapshot { owner, login_epoch: epoch, refresh,
-                ticket: std::sync::Arc::downgrade(&ticket), data: fetch.data.clone() });
-            if let Some(ids) = fetch.frozen_ids() {
+                ticket: std::sync::Arc::downgrade(&ticket), data });
+            if let Some(ids) = cohort {
                 sink(Event::NotificationReadCohort { owner, login_epoch: epoch, refresh,
                     ticket: std::sync::Arc::downgrade(&ticket), ids });
             }
@@ -8015,6 +8026,77 @@ fn frozen_notification_mark_all_never_reads_later_ids_and_ignores_superseded_fet
     assert_eq!(state.notification_read_status(None), R::Unread);
     let Some(Command::MarkNotificationsRead { ids, read, .. }) = state.notification_read(None) else { panic!() };
     assert!(read.frozen_all && ids == vec![43]);
+}
+
+#[test]
+fn notification_read_partial_batch_does_not_resurrect_on_repeated_pages() {
+    use crate::{NotificationReadStatus as R, notification_receipt::NotificationFetch};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink: Sink = std::sync::Arc::new(move |event| tx.send(event).unwrap());
+    let mut state = crate::State::default();
+    let mut inbox = Inbox::default();
+    let snapshot = |unread, rows: &[(u64,bool)]| NotificationFetch {
+        declared_unread: Some(unread),
+        data: model::Notifications { unread, items: rows.iter().map(|&(id,read)|
+            model::Notification { id, read, ..Default::default() }).collect(), ..Default::default() },
+    };
+    state.apply(&Event::Link(Link::Online));
+    state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 12 });
+    let first = inbox.begin(7,12).unwrap();
+    inbox.finish((7,12,first), Some(snapshot(2,&[(41,false),(42,false)])),7,12,&sink);
+    for event in rx.try_iter() { state.apply(&event); }
+    let Some(Command::MarkNotificationsRead { ticket, ids, read }) = state.notification_read(None) else { panic!() };
+    assert!(inbox.can_read(&ticket,&ids,&read,7,12));
+    state.note_notification_queued(read.clone());
+    let after = inbox.begin(7,12).unwrap();
+    inbox.reads.push((read.clone(),after));
+    let newer = inbox.begin(7,12).unwrap();
+    // Fully successful but superseded completion cannot create a witness.
+    inbox.finish((7,12,after), Some(snapshot(0,&[(41,true),(42,true)])),7,12,&sink);
+    assert!(rx.try_recv().is_err());
+    inbox.finish((7,12,newer), Some(snapshot(2,&[(41,true),(42,false),(43,false)])),7,12,&sink);
+    let mut partial = None;
+    for event in rx.try_iter() {
+        if let Event::NotificationReadReceipt { request, confirmed } = &event {
+            assert_eq!(request, &read);
+            partial = Some(*confirmed);
+        }
+        state.apply(&event);
+    }
+    assert_eq!(partial, Some(false));
+    assert_eq!(state.notification_read_status(Some(41)), R::Read);
+    assert_eq!(state.notification_read_status(Some(42)), R::Failed);
+    assert_eq!(state.notification_read_status(Some(43)), R::Unread);
+
+    let repeated = inbox.begin(7,12).unwrap();
+    inbox.finish((7,12,repeated), Some(snapshot(4,&[(41,false),(42,false),(43,false),(44,false)])),7,12,&sink);
+    for event in rx.try_iter() { state.apply(&event); }
+    assert_eq!(state.notifications.as_ref().unwrap().unread, 3);
+    assert_eq!(state.notification_read_status(Some(41)), R::Read);
+    assert_eq!(state.notification_read_status(Some(42)), R::Failed);
+    assert_eq!(state.notification_read_status(Some(44)), R::Unread);
+    assert!(state.notification_read(Some(41)).is_none());
+    let Some(Command::MarkNotificationsRead { ticket, ids, read: latest }) = state.notification_read(None) else { panic!() };
+    assert_eq!(ids, [42,43,44]);
+    assert!(inbox.can_read(&ticket,&ids,&latest,7,12));
+
+    let ambiguous = inbox.begin(7,12).unwrap();
+    inbox.finish((7,12,ambiguous), Some(snapshot(3,&[(41,false),(41,false),(42,false),(44,false)])),7,12,&sink);
+    for event in rx.try_iter() { state.apply(&event); }
+    assert!(state.notifications.as_ref().unwrap().items.iter().any(|i| i.id == 41 && i.read));
+    assert!(state.notification_read(None).is_none());
+    assert_eq!(state.notification_read_status(Some(44)), R::Unread);
+
+    state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 13 });
+    let mut inbox = Inbox::default();
+    let rejoined = inbox.begin(7,13).unwrap();
+    inbox.finish((7,13,rejoined), Some(snapshot(1,&[(41,false)])),7,13,&sink);
+    for event in rx.try_iter() { state.apply(&event); }
+    state.apply(&Event::NotificationReadReceipt { request: read, confirmed: true });
+    assert_eq!(state.notification_read_status(Some(41)), R::Unread);
+    assert_eq!(state.notifications.as_ref().unwrap().unread, 1);
 }
 
 #[test]
