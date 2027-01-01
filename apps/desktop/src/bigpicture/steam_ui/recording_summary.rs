@@ -4,6 +4,7 @@ use egui::{Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2}
 use std::sync::Arc;
 use i18n::t;
 use crate::bigpicture::system::recording::{self,RecordingMode,RecordingState,RecordingUsage};
+use crate::app::client_lifecycle::{RecentRecordingState, RecordingSaveFailure};
 use crate::bigpicture::RecordingControlSnapshot;
 use super::{RecordingSettingsAuthority,RecordingSettingsButton};
 
@@ -13,9 +14,11 @@ pub(super) fn session_status(readback: Option<recording::RecordingCapabilityRead
     fallback: Option<&RecordingState>) -> String {
     use crate::bigpicture::settings::recording_property_input::recording_live_label;
     use recording::RecordingReadbackPhase as Phase;
-    // An exact pending writeback wins over a capture phase on the same source.
-    // Neither a pending writeback nor an unknown worker is a published clip.
-    if matches!(fallback, Some(RecordingState::Saving)) {
+    // Settings samples the coarse control before taking the scoped capability
+    // readback. An exact pending writeback reports Stopping there; Starting or
+    // Rebuilding means the newer observation has moved on to capture recovery.
+    let pending_writeback = readback.is_none_or(|read| matches!(read.phase, Phase::Stopping));
+    if pending_writeback && matches!(fallback, Some(RecordingState::Saving)) {
         return t!("Saving").into();
     }
     recording_live_label(readback).unwrap_or_else(|| {
@@ -28,6 +31,68 @@ pub(super) fn session_status(readback: Option<recording::RecordingCapabilityRead
             _ => t!("Unknown"),
         }
     }).into()
+}
+
+pub(super) struct SessionSummary {
+    pub status: String,
+    pub save_result: Option<String>,
+}
+
+pub(super) fn project_session_summary(
+    control: &RecordingControlSnapshot,
+    source: Option<recording::RecordingCapabilityReadback>,
+    reentry: Option<(RecentRecordingState, &str)>,
+    off_status: impl FnOnce() -> String,
+) -> SessionSummary {
+    use crate::bigpicture::settings::recording_property_input::recording_save_status;
+    use recording::RecordingReadbackPhase as Phase;
+    use RecentRecordingState as Recent;
+
+    let primary = |status| SessionSummary { status, save_result: None };
+    let phase = source.map(|read| read.phase);
+    // A launch can keep its original scope when capture is reauthorized or
+    // rebuilt. A surviving Settings-only receipt belongs to the save worker,
+    // not to this newly starting capture.
+    if control.awaiting_return {
+        return primary(t!("Return to the game to start recording").into());
+    }
+    if control.reviewing {
+        return primary(t!("Record only this game, without audio").into());
+    }
+    if matches!(phase, Some(Phase::Starting | Phase::RebuildingGameAudio)) {
+        return primary(session_status(source, control.state.as_ref()));
+    }
+
+    let recent = control.recent.or(reentry.map(|(state, _)| state));
+    let save_label = |state| match state {
+        Recent::Saved { duration_ms: 0 } => RecordingSaveFailure::PublicationUnconfirmed.message().into(),
+        _ => reentry.filter(|(receipt, _)| *receipt == state)
+            .map_or_else(|| recording_save_status(state, None), |(_, label)| label.to_owned()),
+    };
+    let current_capture = matches!(phase, Some(Phase::Healthy { .. } | Phase::Stopping | Phase::Failed { .. }))
+        || (source.is_none() && matches!(control.state.as_ref(),
+            Some(RecordingState::Recording { .. } | RecordingState::Saving)));
+    if recent == Some(Recent::Saving) && (!current_capture || control.recent == recent
+        || matches!(phase, Some(Phase::Stopping))) {
+        return primary(save_label(Recent::Saving));
+    }
+
+    if current_capture {
+        let status = session_status(source, control.state.as_ref());
+        // Only the current visible lifecycle receipt may accompany an ongoing
+        // session. Preserve a fresh terminal outcome as its own passive row;
+        // a reentry-only terminal must not resurface after the session is live.
+        let save_result = control.recent.map(save_label).filter(|label| label != &status);
+        return SessionSummary { status, save_result };
+    }
+    if let Some(recent) = recent {
+        return primary(save_label(recent));
+    }
+    if control.mode == RecordingMode::Off {
+        primary(off_status())
+    } else {
+        primary(session_status(source, control.state.as_ref()))
+    }
 }
 
 pub(super) fn no_session(control:&RecordingControlSnapshot,authority:&RecordingSettingsAuthority,
@@ -316,6 +381,93 @@ mod tests {
     }
 
     #[test]
+    fn w53_recording_summary_recovery_supersedes_an_older_saving_snapshot() {
+        use recording::{RecordingCapabilityReadback as Readback, RecordingReadbackPhase as Phase};
+        let saving = RecordingState::Saving;
+        let observe = |phase| {
+            session_status(Some(Readback { phase, sealed_replay_ms: Some(0) }), Some(&saving))
+        };
+        assert_eq!(observe(Phase::Stopping), t!("Saving"));
+        assert_eq!(observe(Phase::Starting), t!("Waiting for the approved game stream"));
+        assert_eq!(observe(Phase::RebuildingGameAudio),
+            t!("Rebuilding game audio. Saving needs a new complete 30-second window."));
+        let recording = RecordingState::Recording { app_id: Some(2), started_unix_secs: 11 };
+        assert_eq!(session_status(Some(Readback {
+            phase: Phase::Healthy { started_unix_secs: 11 },
+            sealed_replay_ms: Some(0),
+        }), Some(&recording)), t!("Recording"));
+    }
+
+    #[test]
+    fn w53_recording_session_summary_uses_exact_new_terminal_without_reviving_the_old_one() {
+        use crate::app::client_lifecycle::{RecordingUiLifecycle, identity};
+        use crate::bigpicture::settings::recording_property_input::recording_save_status;
+        use recording::{RecordingCapabilityReadback as Readback, RecordingReadbackPhase as Phase};
+
+        let scope = recording::RecordingScope { account: 7, app_id: 42, session: 9, output: "fixture".into() };
+        let launch = identity(&scope);
+        let now = std::time::Instant::now();
+        let mut lifecycle = RecordingUiLifecycle::default();
+        lifecycle.bind_session(Some(7), 3, Some(launch));
+        lifecycle.observe(&scope);
+        lifecycle.record_recent_admission(scope.clone(), 8, false);
+        let readback = |phase| Some(Readback { phase, sealed_replay_ms: Some(0) });
+        let stopped = Phase::Idle;
+        let healthy = Phase::Healthy { started_unix_secs: 10 };
+        let project = |lifecycle: &RecordingUiLifecycle, phase| {
+            let mut current = idle_control();
+            current.mode = RecordingMode::Background;
+            current.recent = lifecycle.recent_state_at(Some(launch), now);
+            let reentry = lifecycle.settings_save_reentry(launch, 3, now)
+                .map(|(_, _, state)| (state, recording_save_status(state, None)));
+            project_session_summary(&current, readback(phase),
+                reentry.as_ref().map(|(state, label)| (*state, label.as_str())),
+                || t!("Off").into())
+        };
+        assert_eq!(project(&lifecycle, Phase::Stopping).status, t!("Saving recording clip…"));
+        assert!(lifecycle.record_recent_terminal(&scope, 8, Ok(12_000), now));
+        let stopped_status = project(&lifecycle, stopped);
+        let old_result = recording_save_status(RecentRecordingState::Saved { duration_ms: 12_000 }, None);
+        assert_eq!(stopped_status.status, old_result);
+        assert!(stopped_status.save_result.is_none());
+
+        lifecycle.revoke();
+        lifecycle.observe(&scope);
+        assert_eq!(lifecycle.settings_save_reentry(launch, 3, now).map(|(_, job, _)| job), Some(8));
+        for (phase, expected) in [
+            (Phase::Starting, t!("Waiting for the approved game stream")),
+            (Phase::RebuildingGameAudio, t!("Rebuilding game audio. Saving needs a new complete 30-second window.")),
+            (healthy, t!("Recording")),
+        ] {
+            let projected = project(&lifecycle, phase);
+            assert_eq!(projected.status, expected);
+            assert!(projected.save_result.is_none(), "a reentry-only terminal is not new feedback");
+        }
+
+        lifecycle.record_recent_admission(scope.clone(), 9, false);
+        assert!(!lifecycle.record_recent_terminal(&scope, 8, Ok(29_000), now));
+        assert_eq!(project(&lifecycle, Phase::Stopping).status, t!("Saving recording clip…"));
+        assert!(lifecycle.record_recent_terminal(&scope, 9, Ok(21_000), now));
+        let saved = recording_save_status(RecentRecordingState::Saved { duration_ms: 21_000 }, None);
+        let active = project(&lifecycle, healthy);
+        assert_eq!(active.status, t!("Recording"));
+        assert_eq!(active.save_result.as_deref(), Some(saved.as_str()));
+        assert_eq!(project(&lifecycle, stopped).status, saved);
+
+        lifecycle.record_recent_admission(scope.clone(), 10, false);
+        let reason = RecordingSaveFailure::FilesystemQuota;
+        assert!(lifecycle.record_recent_terminal(&scope, 10, Err(reason), now));
+        let failed = project(&lifecycle, healthy);
+        assert_eq!(failed.status, t!("Recording"));
+        assert_eq!(failed.save_result.as_deref(), Some(reason.message()));
+        assert_eq!(project(&lifecycle, stopped).status, reason.message());
+        lifecycle.record_recent_admission(scope.clone(), 11, false);
+        assert!(lifecycle.record_recent_terminal(&scope, 11, Ok(0), now));
+        assert_eq!(project(&lifecycle, stopped).status,
+            RecordingSaveFailure::PublicationUnconfirmed.message());
+    }
+
+    #[test]
     fn w52_property_manage_card_wraps_status_and_preserves_complete_touch_target() {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
@@ -409,6 +561,11 @@ mod tests {
         let loading=Usage::from_snapshot(None);
         let failed=Usage::from_snapshot(Some(Err("Unable to read local recording usage")));
         assert!(loading.detail.is_none()&&failed.detail.is_none());
+        let zero = Usage::from_snapshot(Some(Ok(RecordingUsage {
+            saved_count: 0, saved_bytes: 0, ring_bytes: 0,
+        })));
+        assert_eq!(zero.value, recording::format_size_bytes(0));
+        assert_eq!(zero.detail.as_deref(), Some(format!("{}: 0", t!("Saved recordings")).as_str()));
         assert_ne!(loading.value,recording::format_size_bytes(0));
         assert_ne!(failed.value,recording::format_size_bytes(0));
         let ctx=egui::Context::default();
@@ -430,6 +587,8 @@ mod tests {
             assert!(current(ui.ctx(),7,&key).is_none(),"old receipt not repainted");
             publish(ui.ctx(),7,11,Some(failed.clone()));
             assert_eq!(current(ui.ctx(),7,&key),Some(failed.clone()));
+            publish(ui.ctx(),7,11,Some(zero.clone()));
+            assert_eq!(current(ui.ctx(),7,&key),Some(zero.clone()));
         });
         textures.finish(&mut output);
     }
