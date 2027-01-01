@@ -4244,6 +4244,108 @@ use crate::test_textures::FrameTextures;
     }
 
     #[test]
+    fn m43n_eof_replay_and_rapid_scrubs_commit_only_the_latest_proved_release() {
+        let verified = Version(1, 2, 3, 4, 5);
+        let terminal = FrameProof { ticket: 17, decode_epoch: 10, verified };
+        let replay = FrameProof { decode_epoch: 11, ..terminal };
+        let first_seek = FrameProof { decode_epoch: 12, ..terminal };
+        let next_seek = FrameProof { decode_epoch: 13, ..terminal };
+        let reopened = FrameProof { ticket: 18, ..next_seek };
+        let nominal = 8.0;
+        let axis = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 10.0));
+        let geometry = TimelineGeometry::new(axis, axis, 1.0, 1.0).unwrap();
+        let mut tail = None;
+        let eof = ProvedPlaybackTail::ordinary_timeline(
+            &mut tail, verified, 5.96, nominal, Some(6.0), None,
+        ).unwrap();
+        let after_replay = ProvedPlaybackTail::ordinary_timeline(
+            &mut tail, verified, 0.04, nominal, None, Some(7.25),
+        ).unwrap();
+        let after_first = ProvedPlaybackTail::ordinary_timeline(
+            &mut tail, verified, 3.61, nominal, None, Some(7.25),
+        ).unwrap();
+        assert_eq!((eof.position, eof.duration), (6.0, 6.0));
+        assert_eq!((after_replay.position, after_replay.duration), (0.04, 7.25));
+        let view = |proof, intent, range: RailRange| RailView {
+            proof, geometry, duration_bits: range.duration.to_bits(),
+            seek_window: Some(SeekWindow::new(intent, nominal, Some(range))),
+        };
+        let eof_view = view(terminal, ButtonIntent::transport(false, true), eof);
+        let playing = view(replay, ButtonIntent::transport(false, false), after_replay);
+        let fresh = view(first_seek, ButtonIntent::transport(false, false), after_first);
+        let paused = view(next_seek, ButtonIntent::transport(true, false), after_first);
+        let replacement = RailView { proof: reopened, ..paused };
+        let idle = TimelinePointerSample { live: true, ..Default::default() };
+        let press = |x| TimelinePointerSample {
+            pressed: true, down: true, captured_press: true, drag_x: Some(x), ..idle
+        };
+        let release = |x| TimelinePointerSample { released_x: Some(x), ..idle };
+        let captured = |proof: FrameProof, current: RailView, x: f32, range: RailRange| {
+            let action = PlaybackAction::Seek(range.pointer_target(axis, x).unwrap());
+            let PlaybackAction::Seek(requested) = action else { unreachable!() };
+            action.receipt_current(Some(proof), Some(current.proof),
+                current.seek_window.unwrap(), current.seek_window).then_some(requested)
+        };
+
+        let mut pointer = TimelinePointer::default();
+        let replay_action = PlaybackAction::Button(ButtonIntent::Replay);
+        let eof_window = eof_view.seek_window.unwrap();
+        assert!(replay_action.receipt_current(Some(terminal), Some(terminal), eof_window,
+            Some(eof_window)));
+        assert!(!replay_action.receipt_current(Some(terminal), Some(replay), eof_window,
+            playing.seek_window));
+        pointer.observe(1, Some(eof_view), idle);
+        assert!(pointer.observe(2, Some(eof_view), press(90.0)).started);
+        assert!(pointer.observe(3, None, release(90.0)).committed_x.is_none(),
+            "replay retires the EOF rail during the decode gap");
+        pointer.observe(4, Some(playing), idle);
+        assert!(pointer.observe(5, Some(playing), press(25.0)).started);
+        let first_x = pointer.observe(6, Some(playing), release(50.0)).committed_x.unwrap();
+        let first = captured(replay, playing, first_x, after_replay).unwrap();
+        assert_eq!(first, 3.625);
+        assert!(captured(replay, fresh, first_x, after_replay).is_none(),
+            "same bounds and transport cannot reapply an older epoch's receipt");
+        assert!(!after_replay.seek_request(first, video::Status::Playing).unwrap().pause_before_seek);
+
+        let seek_id = Id::new(("managed-clip", terminal.ticket, 7_usize));
+        let back_id = Id::new(("managed-clip", terminal.ticket, 3_usize));
+        let waiting = [(seek_id, false)];
+        let visible = [(seek_id, true)];
+        let mut focus = RailFocusRecovery::default();
+        assert_eq!(focus.observe(Some(seek_id), back_id, waiting, true, false, false), None);
+        pointer.observe(7, None, idle);
+        assert_eq!(focus.observe(Some(back_id), back_id, visible, false, true, false), None);
+        pointer.observe(8, Some(fresh), idle);
+        assert_eq!(focus.observe(Some(back_id), back_id, visible, false, false, false),
+            Some(seek_id), "restore only focus after the fresh rail and a neutral pointer");
+        assert!(pointer.observe(9, Some(fresh), press(75.0)).started);
+        let last_x = pointer.observe(10, Some(fresh), release(axis.right())).committed_x.unwrap();
+        let last = captured(first_seek, fresh, last_x, after_first).unwrap();
+        let target = after_first.seek_request(last, video::Status::Playing).unwrap();
+        assert_eq!((target.position * 1e6).round() as u64, 7_249_999);
+        assert!(!target.pause_before_seek);
+        assert!(captured(first_seek, paused, last_x, after_first).is_none());
+        assert!(eof.seek_request(first, video::Status::Ended).unwrap().pause_before_seek);
+
+        pointer.observe(11, Some(paused), idle);
+        assert!(pointer.observe(12, Some(paused), press(80.0)).started);
+        assert_eq!(focus.observe(Some(seek_id), back_id, waiting, true, false, false), None);
+        assert_eq!(focus.observe(Some(back_id), back_id, waiting, true, true, true), None);
+        assert_eq!(focus.observe(Some(back_id), back_id, visible, false, false, false), None,
+            "explicit Back abandons this rail's pending restoration");
+        assert_eq!(player_exit(Some(PlaybackAction::Back), Some(PlaybackNotice::DecodeFailed)),
+            Some(PlayerExit::Back));
+        assert!(pointer.observe(13, Some(replacement), release(80.0)).committed_x.is_none(),
+            "Back and reopening the same clip cannot transfer the old release");
+        pointer.observe(14, Some(replacement), idle);
+        assert!(pointer.observe(15, Some(replacement), press(0.0)).started);
+        let restart_x = pointer.observe(16, Some(replacement), release(0.0)).committed_x.unwrap();
+        let restart = captured(reopened, replacement, restart_x, after_first).unwrap();
+        assert_eq!(after_first.seek_request(restart, video::Status::Paused).unwrap(),
+            OrdinarySeek { position: 0.0, pause_before_seek: false });
+    }
+
+    #[test]
     fn m43c_invalid_first_picture_of_a_refreshed_window_does_not_rearm_old_eof() {
         let source = Version(1, 2, 3, 4, 5);
         let changed_source = Version(1, 2, 3, 4, 6);
