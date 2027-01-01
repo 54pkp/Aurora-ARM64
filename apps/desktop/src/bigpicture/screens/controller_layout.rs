@@ -14125,12 +14125,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         _ => false,
                     }
                 });
-                note(ui, f, &mut y, &session.message());
+                if session.sampling() {
+                    note(ui, f, &mut y, &session.message(None));
+                }
             }
             if picker.gyro_calibration.as_ref().is_none_or(|session| !session.sampling()) {
-                if let Some(error) = picker.gyro_calibration_error.as_deref() {
-                    note(ui, f, &mut y, error);
-                }
                 // The chooser's exact endpoint and saved action-set evidence
                 // belong to this visit, not to a later selection or reconnect.
                 // Use the current input frame, not the Settings roster cache,
@@ -14166,6 +14165,30 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     let bias = choice.bias_readback(snapshot);
                     (choice, bias)
                 }).collect();
+                if let Some(session) = picker.gyro_calibration.as_ref() {
+                    // Keep a completed session through a transient display gap.
+                    // Its success caption, like the measured bias row, needs a
+                    // current pose on the exact observed source on this frame.
+                    let fresh = if session.applied() {
+                        live_readback.as_ref().and_then(|(exact, expires)| {
+                            cal_paint::gyro_calibration_readback_for_frame(
+                                Some(*expires), std::time::Instant::now(), || {
+                                    choices.iter().filter(|(choice, _)| choice.unavailable.is_none())
+                                        .find_map(|(choice, _)| {
+                                            choice.bias_readback(exact)?;
+                                            choice.bias_readback(&sampled_snapshot)
+                                        })
+                                },
+                            ).filter(|_| std::time::Instant::now() < *expires)
+                        })
+                    } else {
+                        None
+                    };
+                    note(ui, f, &mut y, &session.message(fresh.as_ref()));
+                }
+                if let Some(error) = picker.gyro_calibration_error.as_deref() {
+                    note(ui, f, &mut y, error);
+                }
                 if choices.is_empty() {
                     note(ui, f, &mut y, t!("No accessible motion controller"));
                 }

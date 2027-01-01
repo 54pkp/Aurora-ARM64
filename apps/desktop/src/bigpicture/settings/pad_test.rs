@@ -3328,14 +3328,16 @@ impl LayoutGyroCalibration {
         }
     }
 
-    pub(in crate::bigpicture) fn message(&self) -> String {
+    pub(in crate::bigpicture) fn message(&self, fresh: Option<&LayoutGyroBiasReadback>) -> String {
         match self.status {
             LayoutGyroState::Sampling => match self.cal.state() {
                 CalibrationState::Sampling { collected, target, .. } =>
                     t!("Keep the controller still · {collected}/{target}", collected = collected, target = target),
                 _ => t!("Waiting for live motion input").into(),
             },
-            LayoutGyroState::Applied => t!("Gyro calibrated and verified for this connection.").into(),
+            LayoutGyroState::Applied => layout_gyro_applied_caption(
+                &self.scope, self.cal.bias(), fresh.map(|readback| (&readback.scope, readback.bias)),
+            ),
             LayoutGyroState::Lost => t!("The selected controller or motion source changed. Select it again.").into(),
             LayoutGyroState::TimedOut => t!("No new stationary motion samples. Retry calibration.").into(),
             LayoutGyroState::Rejected => t!("Gyro calibration could not be verified. Select the controller again.").into(),
@@ -3344,6 +3346,70 @@ impl LayoutGyroCalibration {
 
     pub(in crate::bigpicture) fn sampling(&self) -> bool {
         self.status == LayoutGyroState::Sampling
+    }
+
+    pub(in crate::bigpicture) fn applied(&self) -> bool {
+        self.status == LayoutGyroState::Applied
+    }
+}
+
+/// A displayed success is a current observation, not permission to write.
+/// Missing or late observations do not destroy a valid connection bias.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn layout_gyro_applied_caption<T: Eq>(
+    scope: &T, applied: GyroBias, fresh: Option<(&T, GyroBias)>,
+) -> String {
+    if applied.calibrated && fresh.is_some_and(|(source, observed)| {
+        source == scope && same_gyro_bias(applied, observed)
+    }) {
+        t!("Gyro calibrated and verified for this connection.").into()
+    } else {
+        t!("Gyro calibration is unavailable.").into()
+    }
+}
+
+#[test]
+fn w53_m43q_applied_caption_requires_fresh_readback_from_same_imu_generation() {
+    use crate::bigpicture::steam_ui::controller::controller_calibration_paint::{
+        gyro_calibration_pose_expiry, gyro_calibration_readback_for_frame,
+    };
+
+    let start = Instant::now();
+    let ms = |n| start + Duration::from_millis(n);
+    let bias = GyroBias { offset_deg_s: [0.25, -0.5, 0.125], calibrated: true };
+    let changed = GyroBias { offset_deg_s: [0.25, -0.75, 0.125], ..bias };
+    let applied_scope = ("pad-A", 10_u32);
+    let rebound = ("pad-A", 11_u32);
+    let other = ("pad-B", 10_u32);
+    let cases = [
+        (11, Some(10), Some((&applied_scope, bias)), true, true),
+        (12, None, Some((&applied_scope, bias)), false, false),
+        (13, Some(12), Some((&applied_scope, bias)), false, false),
+        (21, Some(20), Some((&applied_scope, bias)), true, true),
+        (22, Some(21), Some((&rebound, bias)), true, false),
+        (23, Some(22), Some((&other, bias)), true, false),
+        (24, Some(23), Some((&applied_scope, changed)), true, false),
+        (173, Some(23), Some((&applied_scope, bias)), false, false),
+        (175, Some(174), None, true, false),
+        (176, Some(175), Some((&applied_scope, bias)), true, true),
+    ];
+    let mut floor = None;
+    for (at, observed, readback, expected_lookup, verified) in cases {
+        let pose = gyro_calibration_pose_expiry(
+            &mut floor, observed.map(|stamp| (ms(stamp), ms(stamp + 150))), ms(at),
+        );
+        let mut lookup = false;
+        let fresh = gyro_calibration_readback_for_frame(pose, ms(at), || {
+            lookup = true;
+            readback
+        });
+        assert_eq!(lookup, expected_lookup, "lookup at {at} ms");
+        assert_eq!(
+            layout_gyro_applied_caption(&applied_scope, bias, fresh),
+            if verified { t!("Gyro calibrated and verified for this connection.") }
+            else { t!("Gyro calibration is unavailable.") },
+            "caption at {at} ms",
+        );
     }
 }
 
