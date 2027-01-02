@@ -1370,7 +1370,13 @@ fn append_online_movie_rows(
     ));
 
     let default_title = loc("#Settings_Customization_StartupVideo_Default", "Startup");
-    if online || !catalog.rows.is_empty() {
+    // Default clears only the current owner's explicit local preference;
+    // it never admits a missing clip, starts playback or borrows another
+    // account's choice. Keep this recovery action even when the owner's
+    // offline catalog is empty or unconfirmed.
+    let can_clear_saved = scope.owner != 0 && observed.owner == scope.owner
+        && (observed.id != 0 || observed.shuffle || observed.resume);
+    if online || !catalog.rows.is_empty() || can_clear_saved {
         out.push(row_button(
             fixed_movie_control_key(scope, "default"),
             icons::PLAY,
@@ -1379,8 +1385,8 @@ fn append_online_movie_rows(
             change_act_for(scope, stamp, observed, online, Change::Choose(None)),
         ));
     } else {
-        // No new selection actions when the offline catalog has no entries;
-        // the saved switches above can still explicitly be turned off.
+        // No new owned-resource selection or foreign-owner preference reset
+        // while the offline catalog has no entries.
         out.push(info(default_title, t!("Default")));
     }
     if mode == LaunchMode::Fallback || retry_wait.is_some() {
@@ -1878,6 +1884,87 @@ mod tests {
                 if key.contains("-cache-") || key.ends_with("-retry"))));
         }
         owned_cache::clear_card_readouts();
+    }
+
+
+    #[test]
+    fn m52t_current_owner_can_deliberately_clear_unavailable_saved_startup_choice_offline() {
+        let scope=Scope {owner:11,epoch:2,visit:5,since:0};
+        let available=synthetic_catalog();
+        let restored=Selection{owner:11,id:9,shuffle:false,resume:true};
+        for catalog in [&Catalog::default(),&Catalog::from_inventory(Some(&[]))] {
+            for (saved,can_clear) in [
+                (restored,true),
+                (Selection{shuffle:true,..restored},true),
+                (Selection{id:0,shuffle:true,..restored},true),
+                (Selection{id:0,resume:true,..restored},true),
+                (Selection{owner:11,..Default::default()},false),
+                (Selection{owner:99,..restored},false),
+                (Selection::default(),false),
+            ] {
+                let mut rows=Vec::new();
+                append_online_movie_rows(&mut rows,"Fixture startup movie".into(),
+                    scope,catalog,catalog.stamp(),LoadGate::default(),saved,0.0,None,false,false,&HashMap::new());
+                let default_key=fixed_movie_control_key(scope,"default");
+                let resets=rows.iter().filter(|r| matches!(r,Row::Button{key,..} if *key==default_key)).count();
+                assert_eq!(resets,usize::from(can_clear),"offline empty, saved {saved:?}");
+                assert!(!rows.iter().any(|r|matches!(r,Row::Button{key,..}
+                    if key.contains("-select-")||key.contains("-preview-")||key.contains("-cache-")||key.ends_with("-retry"))));
+                if can_clear{
+                    // The only admitted button is this owner's explicit
+                    // local Default preference, never a media selection.
+                    let cleared=saved.next(scope.owner,catalog,&Change::Choose(None)).unwrap();
+                    assert_eq!(cleared,Selection{owner:11,..Default::default()});
+                    assert_eq!(cleared.launch_mode(cleared.effective(11,&available),true),LaunchMode::Default);
+                    assert!(!cleared.resume&&!cleared.shuffle);
+                    assert!(saved.next(scope.owner,catalog,&Change::Choose(available.identity(9).cloned())).is_none());
+                    // Read/preview/cancel and recovery themselves are not writes.
+                    assert_eq!(saved.effective(11,&available).id,saved.id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m52t_long_catalog_preview_keys_and_explicit_shuffle_fixed_recovery_do_not_mutate_intent() {
+        let scope=Scope {owner:11,epoch:2,visit:5,since:0};
+        let mut catalog=Catalog{available:true,generation:7,rows:Vec::new()};
+        for id in 1..=96u64 {
+            catalog.rows.push(OwnedRow{id,name:format!("Synthetic resource {id}"),thumbnail:None,
+                playable:Some(MovieIdentity{id,app:2,url:format!("https://fixture.invalid/{id}.mp4")})});
+        }
+        let original=Selection{owner:11,id:40,shuffle:false,resume:true};
+        let saved=original.next(11,&catalog,&Change::Shuffle(true)).unwrap();
+        let preview=catalog.identity(80).unwrap().clone();
+        let opener=catalog.rows[79].key(scope,"preview");
+        let kept=catalog.rows[69].key(scope,"select");
+        assert!(preview_admitted(saved,saved,&catalog,&preview));
+        assert_eq!(saved,Selection{shuffle:true,..original});
+        // A long list refresh moves the same opener's ordinal and changes
+        // unrelated metadata. The logical return key stays exact.
+        let mut refreshed=catalog.clone();
+        refreshed.generation=8;
+        refreshed.rows.remove(0);
+        refreshed.rows[78].name="Renamed synthetic item".into();
+        assert_eq!(refreshed.rows[78].key(scope,"preview"),opener);
+        assert_eq!(refreshed.rows[68].key(scope,"select"),kept);
+        assert!(preview_admitted(saved,saved,&refreshed,&preview));
+        let fixed=saved.next(11,&refreshed,&Change::Choose(Some(preview.clone()))).unwrap();
+        assert_eq!(fixed,Selection{owner:11,id:80,shuffle:false,resume:true});
+        assert!(!preview_admitted(saved,fixed,&refreshed,&preview));
+        // Replacing the source after return must not make the old preview
+        // ticket usable. A vanished selected resource retains the original
+        // saved choice until the user explicitly chooses another or Default.
+        refreshed.rows[78].playable.as_mut().unwrap().url="https://fixture.invalid/replaced.mp4".into();
+        assert_ne!(refreshed.rows[78].key(scope,"preview"),opener);
+        assert!(!preview_admitted(fixed,fixed,&refreshed,&preview));
+        assert!(fixed.next(11,&refreshed,&Change::Choose(Some(preview))).is_none());
+        refreshed.rows[78].playable=None;
+        assert_eq!(fixed.launch_mode(fixed.effective(11,&refreshed),true),LaunchMode::Fallback);
+        assert_eq!(fixed,Selection{owner:11,id:80,shuffle:false,resume:true});
+        assert_eq!(fixed.effective(11,&catalog),fixed);
+        let cleared=fixed.next(11,&Catalog::default(),&Change::Choose(None)).unwrap();
+        assert_eq!(cleared.launch_mode(cleared.effective(11,&catalog),true),LaunchMode::Default);
     }
 
     #[test]

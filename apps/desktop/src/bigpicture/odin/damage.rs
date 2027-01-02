@@ -12,7 +12,7 @@ const MAX_COMPARABLE_TEXTURE_FREES: usize = 16;
 // Match the native egui_glow scissor conversion: round in physical pixels,
 // then clamp to the *same configured framebuffer* as the renderer. A clip
 // going fully out of any edge can no longer keep an idle layer committing.
-// Never infer visibility from vertex alpha, UVs or callbacks. Unbounded
+// Never infer visibility from alpha alone, UVs or callbacks. Unbounded
 // clips must have the same saturating edge conversion as the painter: an
 // infinite edge on one axis does not make the other axis visible. Only NaN
 // remains unprovable using the existing exact-comparison fallback.
@@ -50,8 +50,31 @@ fn viewport_empty_mesh_scissor(item: &ClippedPrimitive, ppp: f32, bounds: [i32; 
 fn viewport_nonpainting_mesh(item: &ClippedPrimitive, ppp: f32, bounds: [i32; 2]) -> bool {
     viewport_empty_mesh_scissor(item, ppp, bounds)
         || matches!(&item.primitive, Primitive::Mesh(mesh)
-            if mesh.indices.is_empty() && matches!(mesh.texture_id, egui::TextureId::Managed(_))
+            if matches!(mesh.texture_id, egui::TextureId::Managed(_))
+                && (mesh.indices.is_empty() || exact_zero_quad(mesh, ppp))
                 && viewport_raster_clip(item, ppp, bounds).is_some())
+}
+
+// The native layer constructs egui_glow with dithering=false. Its regular
+// premultiplied mesh fragment multiplies the vertex RGBA by the normalized
+// managed texture; even its LCD dual-source color and blend coverage are
+// exactly zero when every vertex is [0,0,0,0]. Alpha-zero *additive* colors
+// are not zero. A near-zero QAM gamma fade can round an outgoing textured
+// quad to exact transparent before removing the shape. Retain this narrow
+// proof only for small, ordinary, finite in-range UV indexed quads; no scan
+// of arbitrary geometry, no external textures or shader/callback inference.
+fn exact_zero_quad(mesh: &egui::epaint::Mesh, ppp: f32) -> bool {
+    // Preserve the standard atlas/color-mesh final-clear contract. Only
+    // an independently uploaded managed image is this fade witness.
+    matches!(mesh.texture_id, egui::TextureId::Managed(id) if id != 0)
+        && mesh.vertices.len() == 4 && mesh.indices.len() == 6
+        && (0.125..=16.0).contains(&ppp)
+        && mesh.vertices.iter().all(|v| {
+            v.color == egui::Color32::TRANSPARENT
+                && v.pos.x.abs() <= 1_048_576.0 && v.pos.y.abs() <= 1_048_576.0
+                && (0.0..=1.0).contains(&v.uv.x) && (0.0..=1.0).contains(&v.uv.y)
+        })
+        && mesh.indices.iter().all(|&i| i < 4)
 }
 
 #[cfg(test)]
@@ -1779,6 +1802,147 @@ mod tests {
                     (false, Duration::MAX), "unchanged idle must not request another callback");
             }
         }
+    }
+
+    #[test]
+    fn m52t_real_texture_update_clip_dpr_and_transparent_exit_only_submit_actual_changes() {
+        let ctx=egui::Context::default();
+        let mut renderer=crate::test_textures::FrameTextures::default();
+        let mut damage=Damage::default();
+        let size=[96,64];
+        let mut texture=ctx.load_texture("synthetic-anim-pixel",
+            egui::ColorImage::filled([2,2],Color32::RED),egui::TextureOptions::NEAREST);
+        let id=texture.id();
+        let mut tick=0u32;
+        let mut render=|damage:&mut Damage,renderer:&mut crate::test_textures::FrameTextures,
+            ppp:f32,edge_px:f32,overlay:Option<Color32>,idle:bool,expected_pixel:Option<Color32>| {
+            tick+=1;
+            let screen=Rect::from_min_max(Pos2::ZERO,Pos2::new(96./ppp,64./ppp));
+            let clip=Rect::from_min_max(Pos2::new((96.-edge_px)/ppp,16./ppp),screen.max);
+            let image=Rect::from_min_max(Pos2::new(80./ppp,16./ppp),Pos2::new(98./ppp,64./ppp));
+            let mut raw=egui::RawInput{screen_rect:Some(screen),time:Some(f64::from(tick)/120.),
+                predicted_dt:1./120.,..Default::default()};
+            raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point=Some(ppp);
+            let mut out=ctx.run_ui(raw,|ui|{
+                ui.painter().with_clip_rect(screen).rect_filled(
+                    Rect::from_min_size(Pos2::ZERO,egui::vec2(18./ppp,9./ppp)),0.,Color32::WHITE);
+                if let Some(color)=overlay{
+                    // Real epaint textured outgoing mesh, which a near-zero
+                    // QAM gamma-multiplied fade can quantize to all zero.
+                    let mut mesh=Mesh::with_texture(id);
+                    mesh.add_rect_with_uv(image,Rect::from_min_max(Pos2::ZERO,Pos2::new(1.,1.)),color);
+                    ui.painter().with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+                }
+            });
+            let scene=ctx.tessellate(std::mem::take(&mut out.shapes),out.pixels_per_point);
+            let (submitted,set_count,free_count)=renderer.with_frame(&mut out,|resident,out|{
+                assert_eq!(out.pixels_per_point,ppp);
+                let actual=scene.iter().find(|p|matches!(&p.primitive,Primitive::Mesh(mesh) if mesh.texture_id==id));
+                if let Some(color)=overlay {
+                    let actual=actual.expect("actual painter and tessellator retained the textured quad");
+                    let Primitive::Mesh(mesh)=&actual.primitive else{unreachable!()};
+                    assert_eq!(mesh.indices.len(),6);
+                    assert_eq!(mesh.vertices.len(),4);
+                    assert!(mesh.vertices.iter().all(|v|v.color==color));
+                    assert_eq!(viewport_raster_clip(actual,ppp,[96,64]),
+                        Some([(96.-edge_px).round().clamp(0.,96.) as i32,16,96,64]));
+                }else{assert!(actual.is_none());}
+                if let Some(pixel)=expected_pixel{
+                    assert_eq!(resident.image(id).unwrap().pixels.as_slice(),&[pixel;4]);
+                }
+                let set_count=out.textures_delta.set.iter().filter(|(key,_)|**key==id).count();
+                let free_count=out.textures_delta.free.iter().filter(|key|**key==id).count();
+                let prepared=damage.prepare_sized(scene,ppp,size,&out.textures_delta,Some("guide"),idle);
+                if let Some(scene)=prepared.as_ref() {
+                    assert_eq!(scene.iter().any(|p|matches!(&p.primitive,Primitive::Mesh(mesh) if mesh.texture_id==id)),
+                        overlay.is_some(),"the original full scene still reaches the painter");
+                }
+                (prepared.is_some(),set_count,free_count)
+            });
+            (submitted,set_count,free_count)
+        };
+        // Real image upload and steady idle, then a same-ID same-size actual
+        // image change with an otherwise byte-identical mesh.
+        assert_eq!(render(&mut damage,&mut renderer,1.5,8.,Some(Color32::WHITE),true,Some(Color32::RED)),(true,1,0));
+        for _ in 0..3{render(&mut damage,&mut renderer,1.5,8.,Some(Color32::WHITE),true,Some(Color32::RED));}
+        assert_eq!(render(&mut damage,&mut renderer,1.5,8.,Some(Color32::WHITE),true,Some(Color32::RED)),(false,0,0));
+        texture.set(egui::ColorImage::filled([2,2],Color32::BLUE),egui::TextureOptions::NEAREST);
+        assert_eq!(texture.id(),id);
+        assert_eq!(render(&mut damage,&mut renderer,1.5,8.,Some(Color32::WHITE),true,Some(Color32::BLUE)),(true,1,0));
+        assert_eq!(render(&mut damage,&mut renderer,1.5,8.,Some(Color32::WHITE),true,Some(Color32::BLUE)),(false,0,0));
+        // First and last raster column change at the actual rounded edge.
+        assert!(render(&mut damage,&mut renderer,1.5,0.51,Some(Color32::WHITE),true,Some(Color32::BLUE)).0);
+        assert!(render(&mut damage,&mut renderer,1.5,0.49,Some(Color32::WHITE),true,Some(Color32::BLUE)).0);
+        assert!(!render(&mut damage,&mut renderer,1.5,0.40,Some(Color32::WHITE),true,Some(Color32::BLUE)).0);
+        assert!(render(&mut damage,&mut renderer,1.5,8.,Some(Color32::WHITE.gamma_multiply(0.2)),false,Some(Color32::BLUE)).0);
+        let transparent=Color32::WHITE.gamma_multiply(0.00001);
+        assert_eq!(transparent,Color32::TRANSPARENT);
+        // Last colored pixel is erased by exactly one original scene submission.
+        assert!(render(&mut damage,&mut renderer,1.5,8.,Some(transparent),true,Some(Color32::BLUE)).0);
+        let before=(damage.committed_frames,damage.suppressed_frames);
+        let began=std::time::Instant::now();
+        for n in 0..120 {
+            // Distinct physical clips but no possible fragment contribution.
+            // Do not interpret this logical 120Hz sequence as device FPS.
+            assert!(!render(&mut damage,&mut renderer,1.5,4.+(n%9) as f32,Some(transparent),true,Some(Color32::BLUE)).0);
+        }
+        let elapsed=began.elapsed();
+        assert_eq!((damage.committed_frames,damage.suppressed_frames),(before.0,before.1+120));
+        eprintln!("120 synthetic idle CPU context/tessellation/texture/damage ticks: {elapsed:?}; zero additional submissions");
+        assert!(render(&mut damage,&mut renderer,1.25,8.,Some(transparent),true,Some(Color32::BLUE)).0,
+            "DPR is not an idle duplicate");
+        assert!(!render(&mut damage,&mut renderer,1.25,7.,Some(transparent),true,Some(Color32::BLUE)).0);
+        assert!(render(&mut damage,&mut renderer,1.25,7.,Some(transparent),false,Some(Color32::BLUE)).0,
+            "active frames still submit");
+        // Additive tint has alpha zero but nonzero RGB: must never be treated
+        // as fully transparent. Real mesh with no texture change still draws.
+        let additive=Color32::from_rgba_premultiplied(32,0,0,0);
+        assert_ne!(additive,Color32::TRANSPARENT);
+        assert!(render(&mut damage,&mut renderer,1.25,7.,Some(additive),true,Some(Color32::BLUE)).0);
+        assert!(render(&mut damage,&mut renderer,1.25,6.,Some(additive),true,Some(Color32::BLUE)).0);
+        assert!(render(&mut damage,&mut renderer,1.25,6.,Some(transparent),true,Some(Color32::BLUE)).0);
+        drop(texture);
+        assert_eq!(render(&mut damage,&mut renderer,1.25,4.,None,true,Some(Color32::BLUE)),(true,0,1));
+        assert!(renderer.image(id).is_none());
+        assert_eq!(render(&mut damage,&mut renderer,1.25,4.,None,true,None),(false,0,0));
+    }
+    #[test]
+    fn m52t_zero_quad_proof_rejects_additive_bad_uv_external_and_non_quad_candidates(){
+        let clean=TexturesDelta::default();
+        let ppp=1.5;
+        let base=square();
+        let mut zero=Mesh::with_texture(TextureId::Managed(7));
+        let rect=Rect::from_min_max(Pos2::new(1.,1.),Pos2::new(9.,9.));
+        zero.add_rect_with_uv(rect,Rect::from_min_max(Pos2::ZERO,Pos2::new(1.,1.)),Color32::TRANSPARENT);
+        for fault in ["additive","partially-alpha","external","nonfinite-position","nonfinite-uv","out-of-range-uv","bad-index","wrong-size"]{
+            let mut mesh=zero.clone();
+            match fault{
+                "additive"=>mesh.vertices[0].color=Color32::from_rgba_premultiplied(10,0,0,0),
+                "partially-alpha"=>mesh.vertices[1].color=Color32::from_rgba_premultiplied(0,0,0,1),
+                "external"=>mesh.texture_id=TextureId::User(7),
+                "nonfinite-position"=>mesh.vertices[0].pos.x=f32::NAN,
+                "nonfinite-uv"=>mesh.vertices[0].uv.y=f32::INFINITY,
+                "out-of-range-uv"=>mesh.vertices[1].uv.x=1.1,
+                "bad-index"=>mesh.indices[2]=4,
+                "wrong-size"=>mesh.vertices.push(mesh.vertices[0]),
+                _=>unreachable!(),
+            }
+            let mut damage=Damage::default();
+            assert!(damage.prepare(base.clone(),ppp,&clean,None,true).is_some());
+            let mut altered=base.clone();
+            altered.push(ClippedPrimitive{clip_rect:rect,primitive:Primitive::Mesh(mesh)});
+            assert!(damage.prepare(altered,ppp,&clean,None,true).is_some(),
+                "{fault}: no invisible-equivalence proof");
+        }
+        let mut damage=Damage::default();
+        assert!(damage.prepare(base.clone(),ppp,&clean,None,true).is_some());
+        let mut callback=base.clone();
+        callback.push(ClippedPrimitive{clip_rect:rect,primitive:Primitive::Callback(egui::PaintCallback{
+            rect,callback:Arc::new(()),
+        })});
+        assert!(damage.prepare(callback.clone(),ppp,&clean,None,true).is_some());
+        assert!(damage.prepare(callback,ppp,&clean,None,true).is_some());
+        assert!(damage.last.is_none());
     }
 
     #[test]

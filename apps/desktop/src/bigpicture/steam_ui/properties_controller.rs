@@ -557,8 +557,195 @@
         p.layout_job(job)
     }
 
+
+    struct StatusLayout {
+        text: [Arc<egui::Galley>; 2],
+        at: [Pos2; 2],
+        mark: Pos2,
+        radius: f32,
+        height: f32,
+    }
+
+    fn family_status_galley(p: &egui::Painter, label: &str, scale: f32, width: f32) -> Arc<egui::Galley> {
+        let mut job = egui::text::LayoutJob::simple(label.to_owned(), w::font(14.0 * scale),
+            SpPalette::GREYNEUTRAL_12, width.max(1.0));
+        job.wrap.break_anywhere = true;
+        p.layout_job(job)
+    }
+
+    // A single wide glyph can exceed wrap.max_width, even with break_anywhere.
+    // Use measured ink, not a character count, to retire the two-column layout
+    // only when the family could paint into its policy lane (or vice versa).
+    fn layout_status_row(p: &egui::Painter, label: &str, state: &str, reason: Option<&str>,
+        width: f32, scale: f32) -> StatusLayout {
+        let (pad, policy, columns) = status_columns(width, scale);
+        let radius = (3.5 * scale).min(pad * 0.21);
+        let mark_x = pad * 0.45;
+        let mark_right = mark_x + radius + (radius * 0.32).max(0.7) * 0.5;
+        let text = [family_status_galley(p, label, scale, columns[0]),
+            status_galley(p, state, reason, scale, columns[1])];
+        let height = (30.0 * scale).max(text.iter().map(|g| g.size().y).fold(0.0_f32, f32::max) + 6.0 * scale);
+        let at = [pos2(pad, (height - text[0].size().y) * 0.5),
+            pos2(policy, (height - text[1].size().y) * 0.5)];
+        if pad + text[0].mesh_bounds.left() >= mark_right
+            && pad + text[0].mesh_bounds.right() <= policy
+            && policy + text[1].mesh_bounds.right() <= width
+            && text[1].mesh_bounds.left() >= 0.0
+        {
+            return StatusLayout { text, at, mark: pos2(mark_x, height * 0.5), radius, height };
+        }
+        let text_width = (width - 2.0 * pad).max(1.0);
+        let text = [family_status_galley(p, label, scale, text_width),
+            status_galley(p, state, reason, scale, text_width)];
+        let family_y = 3.0 * scale;
+        let policy_y = family_y + text[0].size().y + 3.0 * scale;
+        let height = (30.0 * scale).max(policy_y + text[1].size().y + 3.0 * scale);
+        let mark = pos2(mark_x, family_y + text[0].size().y * 0.5);
+        StatusLayout { text, at: [pos2(pad, family_y), pos2(pad, policy_y)], mark, radius, height }
+    }
+
+    struct StatusLegendEntry {
+        state: PropertyConnectionIndicator,
+        text: Arc<egui::Galley>,
+        at: Pos2,
+        mark: Pos2,
+        radius: f32,
+    }
+
+    fn layout_status_legend(p: &egui::Painter, labels: [(PropertyConnectionIndicator, String); 3],
+        width: f32, scale: f32) -> (Vec<StatusLegendEntry>, f32) {
+        let make_text = |label: &str, budget: f32| {
+            let mut job = egui::text::LayoutJob::simple(label.to_owned(), w::font(12.0 * scale),
+                SpPalette::GREYNEUTRAL_12, budget.max(1.0));
+            job.wrap.break_anywhere = true;
+            p.layout_job(job)
+        };
+        let lane = width / 3.0;
+        let pad = (18.0 * scale).min(lane * 0.20);
+        let radius = (3.5 * scale).min(lane * 0.08);
+        let mark_x = pad * 0.42;
+        let mark_right = mark_x + radius + (radius * 0.32).max(0.7) * 0.5;
+        let texts: Vec<_> = labels.iter().map(|(_, label)| make_text(label, lane - pad - 4.0 * scale)).collect();
+        if texts.iter().all(|g| pad + g.mesh_bounds.left() >= mark_right
+            && pad + g.mesh_bounds.right() <= lane)
+        {
+            let h = texts.iter().map(|g| g.size().y).fold(0.0_f32, f32::max) + 4.0 * scale;
+            let rows = labels.into_iter().zip(texts).enumerate().map(|(i, ((state, _), text))| {
+                let x = i as f32 * lane;
+                StatusLegendEntry { state, at: pos2(x + pad, (h - text.size().y) * 0.5),
+                    mark: pos2(x + mark_x, h * 0.5), text, radius }
+            }).collect();
+            return (rows, h);
+        }
+        // The three labels are passive, so stacking does not create a new
+        // focus/activation target. Give each its own full-width line budget.
+        let pad = (18.0 * scale).min(width * 0.20);
+        let radius = (3.5 * scale).min(width * 0.08);
+        let mut top = 0.0;
+        let entries = labels.into_iter().map(|(state, label)| {
+            let text = make_text(&label, width - pad - 4.0 * scale);
+            let height = text.size().y + 4.0 * scale;
+            let entry = StatusLegendEntry { state, at: pos2(pad, top + 2.0 * scale),
+                mark: pos2(pad * 0.42, top + height * 0.5), text, radius };
+            top += height;
+            entry
+        }).collect();
+        (entries, top)
+    }
+
+
+    #[cfg(test)]
+    fn check_status_layout_cases(p: &egui::Painter) {
+        // Combined geometry regression: long, unbroken family names and actual
+        // localized status text, two-column and stacked layouts, full ink and
+        // indicator exclusion. Raw metrics can fit while glyph mesh overflows.
+        for scale in [1.0_f32, 1.5] {
+            for width in [36.0_f32, 48.0, 60.0, 72.0, 210.0, 420.0, 960.0] {
+                for (family, state, reason) in [
+                    ("ÜberlangerControllerFamilienname", "Nicht verifiziert", "Globale Einstellungen des Controllers"),
+                    ("超长控制器类别名称重复文字控制器", "未验证", "全局配置状态信息尚未验证"),
+                    ("Steam Controller", "Enabled", "Global settings"),
+                ] {
+                    let row = layout_status_row(p, family, state, Some(reason), width, scale);
+                    let ink = row.text.each_ref().map(|g| g.mesh_bounds);
+                    let [a, b] = std::array::from_fn(|i| ink[i].translate(row.at[i].to_vec2()));
+                    let stroke = (row.radius * 0.32).max(0.7) * 0.5;
+                    let mark_right = row.mark.x + row.radius + stroke;
+                    let panel = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, row.height));
+                    assert!(a.left() >= mark_right && b.left() >= mark_right, "{scale} {width}: mark overlap");
+                    assert!(panel.contains_rect(a) && panel.contains_rect(b), "{scale} {width}: clipped ink {a:?} {b:?}");
+                    assert!(a.right() <= b.left() || a.bottom() <= b.top(), "{scale} {width}: overlapping ink {a:?} {b:?}");
+                    assert!(!row.text[0].elided && !row.text[1].elided);
+                    if width >= 210.0 {
+                        let (pad, policy, _) = status_columns(width, scale);
+                        assert_eq!((row.at[0].x, row.at[1].x), (pad, policy));
+                    }
+                }
+                for text in [["Verbunden", "Verbindung getrennt", "Nicht verifiziert"], ["已连接", "已断开连接", "未验证"]] {
+                    let labels = [PropertyConnectionIndicator::Connected(1), PropertyConnectionIndicator::Disconnected,
+                        PropertyConnectionIndicator::Unknown];
+                    let (entries, height) = layout_status_legend(p,
+                        std::array::from_fn(|i| (labels[i], text[i].to_owned())), width.min(420.0 * scale), scale);
+                    let panel = Rect::from_min_size(pos2(0.0, 0.0), vec2(width.min(420.0 * scale), height));
+                    let ink: Vec<_> = entries.iter().map(|g| g.text.mesh_bounds.translate(g.at.to_vec2())).collect();
+                    assert_eq!(entries.len(), 3);
+                    for (i, entry) in entries.iter().enumerate() {
+                        let stroke = (entry.radius * 0.32).max(0.7) * 0.5;
+                        assert!(ink[i].left() >= entry.mark.x + entry.radius + stroke && panel.contains_rect(ink[i]));
+                        assert!(!entry.text.elided && entry.state == labels[i]);
+                        for other in ink.iter().skip(i + 1) {
+                            assert!(ink[i].right() <= other.left() || ink[i].bottom() <= other.top());
+                        }
+                    }
+                    if width >= 210.0 {
+                        assert!(entries.iter().all(|g| g.mark.y == height * 0.5));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn check_status_reconnect_gesture() {
+        // Same row, different live witness; a held press cannot be transferred
+        // across a missing scan or the first repaint of a replacement.
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(210.0, 80.0));
+        let clipped = Rect::from_min_size(pos2(0.0, 10.0), vec2(210.0, 100.0));
+        assert!(controller_selector_needs_reveal(rect, clipped));
+        let mut gate = CompleteRowInput::default();
+        let old = Id::unique(("status-fixture", 1u64));
+        let new = Id::unique(("status-fixture", 2u64));
+        let scope = |observation| settled_controller_scope(observation);
+        assert!(!gate.observe(scope(Some((old, true))), 1, false, false, false, false));
+        assert!(gate.observe(scope(Some((old, true))), 2, true, true, false, false));
+        assert!(gate.pointer_press);
+        assert!(!gate.observe(scope(Some((old, false))), 3, true, false, false, false));
+        assert!(!gate.pointer_press);
+        assert!(connection_readout(None).0);
+        assert!(!connection_readout(Some([Some(0); PROPERTY_INPUT_STATUS_LEN])).0);
+        assert!(!gate.observe(scope(Some((new, true))), 4, true, false, false, false));
+        assert!(!gate.observe(Some(new), 5, false, false, true, false));
+        assert!(!gate.observe(Some(new), 5, false, false, false, false));
+        assert!(!gate.pointer_press);
+        assert!(gate.observe(Some(new), 6, false, false, false, false));
+        assert!(gate.observe(Some(new), 7, true, true, false, false));
+        assert!(gate.observe(Some(new), 8, false, false, true, false));
+        assert!(gate.pointer_press);
+        gate.consume(8);
+        assert!(!gate.observe(Some(new), 8, false, false, true, false));
+    }
+
     #[cfg(test)]
     {
+        // These multi-scale, multi-language witnesses are independent of
+        // active page state. Run once per synthetic Context; keep all original
+        // per-paint assertions below unchanged.
+        let proof_key = Id::unique("m52v-pad-readout-layout-witness");
+        if !ui.ctx().data(|d| d.get_temp::<bool>(proof_key).unwrap_or(false)) {
+            check_status_layout_cases(ui.painter());
+            check_status_reconnect_gesture();
+            ui.ctx().data_mut(|d| d.insert_temp(proof_key, true));
+        }
         // Executed by the real controller Properties paint fixture. Missing,
         // expired or entirely unverified producer states never fabricate a
         // disconnection; only a known-empty complete sample produces zeros.
@@ -618,11 +805,6 @@
     }
     y = heading.bottom();
     let rows = property_controller_status_rows();
-    let (pad, policy_offset, columns) = status_columns(matrix_w, s);
-    let family_x = left + indent + pad;
-    let mark_x = left + indent + pad * 0.45;
-    let mark_radius = (3.5 * s).min(pad * 0.21);
-    let policy_x = left + indent + policy_offset;
     // Family + actual policy reason only. Connection is an independent mark
     // and an accessible passive description, not a competing text column.
     let measured: Vec<_> = rows.into_iter().zip(connection_rows)
@@ -641,26 +823,22 @@
                 }
                 SteamController => (t!("Steam Controller"), (t!("Not verified"), None)),
             };
-            let p = ui.painter();
-            let mut family_job = egui::text::LayoutJob::simple(label.to_owned(), w::font(14.0 * s),
-                SpPalette::GREYNEUTRAL_12, columns[0]);
-            family_job.wrap.break_anywhere = true;
-            let galleys = [p.layout_job(family_job), status_galley(p, state, reason, s, columns[1])];
-            let height = galleys.iter().map(|g| g.size().y).fold(0.0_f32, f32::max);
+            let layout = layout_status_row(ui.painter(), label, state, reason, matrix_w, s);
             let explanation = format!("{label}: {} · {}{}", connection.label(), state,
                 reason.map_or(String::new(), |reason| format!(" · {reason}")));
-            (galleys, (30.0 * s).max(height + 6.0 * s), connection, explanation)
+            (layout, connection, explanation)
         }).collect();
-    let panel_h = measured.iter().map(|(_, h, _, _)| *h).sum::<f32>() + 5.0 * s;
+    let panel_h = measured.iter().map(|(layout, _, _)| layout.height).sum::<f32>() + 5.0 * s;
     let panel = Rect::from_min_size(pos2(left + indent, y), vec2(matrix_w, panel_h));
     let panel_clip = clip.intersect(panel);
     if panel_clip.is_positive() {
         let painter = ui.painter().with_clip_rect(panel_clip);
         painter.rect_filled(panel, primitives::corner_radius(2.0 * s), Color32::from_rgb(32, 35, 39));
         let mut row_top = panel.top() + 2.0 * s;
-        for (index, (galleys, height, connection, explanation)) in measured.into_iter().enumerate() {
-            let cy = row_top + height * 0.5;
-            paint_connection_mark(&painter, pos2(mark_x, cy), mark_radius, connection);
+        for (index, (layout, connection, explanation)) in measured.into_iter().enumerate() {
+            let height = layout.height;
+            let origin = pos2(panel.left(), row_top).to_vec2();
+            paint_connection_mark(&painter, layout.mark + origin, layout.radius, connection);
             let row = Rect::from_min_size(pos2(panel.left(), row_top), vec2(matrix_w, height));
             let exposed = row.intersect(panel_clip).intersect(ui.clip_rect());
             if exposed.is_positive() && ui.is_visible() && ui.is_enabled() {
@@ -668,8 +846,8 @@
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, explanation.as_str()));
                 let _ = response.on_hover_text(explanation.as_str());
             }
-            for (g, x) in galleys.into_iter().zip([family_x, policy_x]) {
-                painter.galley(pos2(x, cy - g.size().y * 0.5), g, SpPalette::FIELD_LABEL);
+            for (g, at) in layout.text.into_iter().zip(layout.at) {
+                painter.galley(at + origin, g, SpPalette::FIELD_LABEL);
             }
             row_top += height;
         }
@@ -678,27 +856,18 @@
     // independent glyph+label in a third of this width; no focusable control.
     let legend_top = panel.bottom() + 3.0 * s;
     let legend_total = (420.0 * s).min(matrix_w);
-    let legend_width = legend_total / 3.0;
-    let legend_mark = (3.5 * s).min(legend_width * 0.08);
-    let legend_pad = (18.0 * s).min(legend_width * 0.20);
-    let legend: Vec<_> = [PropertyConnectionIndicator::Connected(1),
-        PropertyConnectionIndicator::Disconnected, PropertyConnectionIndicator::Unknown]
-        .into_iter().map(|state| {
-            let mut job = egui::text::LayoutJob::simple(state.label(), w::font(12.0 * s),
-                SpPalette::GREYNEUTRAL_12, (legend_width - legend_pad - 4.0 * s).max(1.0));
-            job.wrap.break_anywhere = true;
-            (state, ui.painter().layout_job(job))
-        }).collect();
-    let legend_h = legend.iter().map(|(_, g)| g.size().y).fold(0.0_f32, f32::max) + 4.0 * s;
+    let states = [PropertyConnectionIndicator::Connected(1),
+        PropertyConnectionIndicator::Disconnected, PropertyConnectionIndicator::Unknown];
+    let (legend, legend_h) = layout_status_legend(ui.painter(),
+        states.map(|state| (state, state.label())), legend_total, s);
     let legend_rect = Rect::from_min_size(pos2(panel.left(), legend_top), vec2(legend_total, legend_h));
     let legend_clip = legend_rect.intersect(clip).intersect(ui.clip_rect());
     if legend_clip.is_positive() {
         let painter = ui.painter().with_clip_rect(legend_clip);
-        for (i, (state, label)) in legend.into_iter().enumerate() {
-            let x = legend_rect.left() + i as f32 * legend_width;
-            let cy = legend_rect.center().y;
-            paint_connection_mark(&painter, pos2(x + legend_pad * 0.42, cy), legend_mark, state);
-            painter.galley(pos2(x + legend_pad, cy - label.size().y * 0.5), label, SpPalette::GREYNEUTRAL_12);
+        let origin = legend_rect.min.to_vec2();
+        for entry in legend {
+            paint_connection_mark(&painter, entry.mark + origin, entry.radius, entry.state);
+            painter.galley(entry.at + origin, entry.text, SpPalette::GREYNEUTRAL_12);
         }
     }
     y = legend_rect.bottom() + if odin_body { card_gap } else { 6.0 * s };

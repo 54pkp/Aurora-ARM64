@@ -208,10 +208,39 @@ impl MotionPreference {
     }
 }
 
+/// Home's visit owns the cache interest, but only its current paint demand
+/// owns completion wakes. Demotion does not forget shared decoded pixels.
+#[derive(Clone, Default)]
+struct StockPaintVisit {
+    visit: crate::sized_images::HomeStockVisit,
+    demand: Option<(AppId, String)>,
+}
+
+impl StockPaintVisit {
+    fn retire(&mut self) {
+        if self.demand.take().is_some() {
+            self.visit.retire();
+            self.visit = Default::default();
+        }
+    }
+
+    fn matches(&self, app: AppId, uri: &str) -> bool {
+        self.demand.as_ref().is_some_and(|(owner, key)| *owner == app && key == uri)
+    }
+
+    fn poll<T>(&mut self, ctx: &Context, app: AppId, uri: &str, f: impl FnOnce() -> T) -> T {
+        if !self.matches(app, uri) {
+            self.retire();
+            self.demand = Some((app, uri.to_owned()));
+        }
+        self.visit.poll(ctx, uri, f)
+    }
+}
+
 #[derive(Clone, Default)]
 struct Scene {
     scope: Option<Id>,
-    stock_visit: crate::sized_images::HomeStockVisit,
+    stock_visit: StockPaintVisit,
     seen: Option<(egui::ViewportId, u64)>,
     selection: Option<(AppId, usize)>,
     // The last sampled motion time is held while focus is outside the carousel.
@@ -665,6 +694,9 @@ impl Scene {
 
     fn retire_held_upgrade(&mut self, ctx: &Context) -> Option<HeldUpgrade> {
         let old = self.held_upgrade.take()?;
+        if self.stock_visit.matches(old.app, &old.uri) {
+            self.stock_visit.retire();
+        }
         if !self.keeps_uri(&old.uri) && !super::home_backdrop_retains(ctx, &old.uri) {
             ctx.forget_image(&old.uri);
         }
@@ -685,6 +717,7 @@ impl Scene {
             // Viewport shrank back to the resident bucket, or selected custom
             // art now owns this layer. Never poll a retired higher-bucket URI.
             self.clear_held_upgrade(ctx);
+            self.stock_visit.retire();
             return;
         };
         let matches_demand = |u: &HeldUpgrade| u.scope == scope && u.app == app && u.demand == demand;
@@ -702,7 +735,7 @@ impl Scene {
             });
         }
         let request = self.held_upgrade.as_ref().expect("one current demand").clone();
-        let polled = self.stock_visit.poll(ctx, &request.uri, ||
+        let polled = self.stock_visit.poll(ctx, app, &request.uri, ||
             ctx.try_load_texture(&request.uri, egui::TextureOptions::LINEAR, Default::default()));
         if self.held_upgrade.as_ref() != Some(&request) {
             return;
@@ -844,12 +877,13 @@ fn poll(
     paint: custom::Paint,
     keep: [Option<AppId>; 2],
     resident: Option<&Art>,
-    stock_visit: &crate::sized_images::HomeStockVisit,
+    mut stock_visit: Option<&mut StockPaintVisit>,
 ) -> (Option<Art>, Option<String>, bool, Option<Duration>) {
     let registered = gap15::registered_hero_url(art, app);
     if registered.is_none() {
         match custom::frame(ui.ctx(), art, app, paint, keep) {
         Ok(Some(custom::Frame { uri, handle, next_frame })) => {
+            if let Some(visit) = stock_visit.as_deref_mut() { visit.retire(); }
             let tex = SizedTexture::from_handle(&handle);
             return (
                 Some(Art {
@@ -863,7 +897,10 @@ fn poll(
                 next_frame,
             );
         }
-        Err(()) => return (None, None, true, None),
+        Err(()) => {
+            if let Some(visit) = stock_visit.as_deref_mut() { visit.retire(); }
+            return (None, None, true, None);
+        }
         Ok(None) => {}
         }
     }
@@ -891,7 +928,8 @@ fn poll(
     // A resident is admitted only for this exact AppID, after the per-pass
     // lease check. It is never used for a different app or changed source.
     let resident = resident.filter(|a| a.app == app && a._owner.is_none());
-    let (texture, uri, pending) = poll_urls_with_resident(ui, rect, &urls, resident, Some(stock_visit));
+    let (texture, uri, pending) =
+        poll_urls_with_resident(ui, rect, &urls, resident, stock_visit.map(|visit| (visit, app)));
     let ready = texture.zip(uri.as_ref()).map(|(texture, uri)| Art {
         app,
         uri: uri.clone(),
@@ -917,9 +955,10 @@ fn poll_urls_with_resident(
     rect: Rect,
     urls: &[String],
     resident: Option<&Art>,
-    visit: Option<&crate::sized_images::HomeStockVisit>,
+    mut visit: Option<(&mut StockPaintVisit, AppId)>,
 ) -> (Option<SizedTexture>, Option<String>, bool) {
     if !primitives::rect_is_finite(rect.intersect(ui.clip_rect())) {
+        if let Some((visit, _)) = &mut visit { visit.retire(); }
         return (None, None, false);
     }
     let density = ui.ctx().pixels_per_point();
@@ -932,6 +971,7 @@ fn poll_urls_with_resident(
             // Never replace a verified larger bucket with a smaller one.
             // A growth on either axis must keep the other resident dimension.
             let Some(uri) = held_resize_uri(&art.uri, rect.size(), density) else {
+                if let Some((visit, _)) = &mut visit { visit.retire(); }
                 return (Some(art.texture), Some(art.uri.clone()), false);
             };
             uri
@@ -939,7 +979,11 @@ fn poll_urls_with_resident(
             home_hero_uri(url, rect.size(), density)
         };
         let load = || ui.ctx().try_load_texture(&uri, egui::TextureOptions::LINEAR, Default::default());
-        let polled = if let Some(visit) = visit { visit.poll(ui.ctx(), &uri, load) } else { load() };
+        let polled = if let Some((visit, app)) = &mut visit {
+            visit.poll(ui.ctx(), *app, &uri, load)
+        } else {
+            load()
+        };
         match polled {
             Ok(TexturePoll::Ready { texture })
                 if usable_hero_texture(texture) =>
@@ -957,6 +1001,7 @@ fn poll_urls_with_resident(
             _ => {}
         }
     }
+    if let Some((visit, _)) = visit { visit.retire(); }
     // An empty candidate list represents gap15's local probe pending.
     (None, None, urls.is_empty())
 }
@@ -1098,7 +1143,13 @@ pub(super) fn paint(
         && scene.active.as_ref().is_some_and(|art| art.app == app || scene.inactive.is_some());
     scene.reanchor_neutral_resume_gap(raw_now, hold, same_visible_composition);
     let now = scene.clock_scoped(now, hold || !animate, boundary);
-    if !visible || !foreground || boundary_blocked {
+    // Old selected stock may finish as warm data, but not as the visible
+    // request from an abandoned card or a covered Home. The poll below
+    // separately fences changes of source or physical bucket on the same app.
+    if !owns_surface || scene.stock_visit.demand.as_ref().is_some_and(|(owner, _)| *owner != app) {
+        scene.stock_visit.retire();
+    }
+    if !owns_surface {
         // Revoke the old completion witness before any hold/lease processing.
         custom::set_wake_allowed(ctx, false);
     }
@@ -1201,6 +1252,7 @@ pub(super) fn paint(
         scene.active.as_ref().map(|a| a.uri.clone())
     } else if deferred {
         custom::retire_repaint(ctx);
+        scene.stock_visit.retire();
         scene.clear_held_upgrade(ctx);
         // The selected app may be the outgoing one. A normal custom
         // poll writes into its retained frame's shared handle; postpone
@@ -1210,7 +1262,7 @@ pub(super) fn paint(
         {
             let _ = poll(
                 ui, rect, sources, app, custom::Paint::Preload { animate: true },
-                scene.custom_keep(), None, &scene.stock_visit,
+                scene.custom_keep(), None, None,
             );
         }
         scene.active.as_ref().map(|a| a.uri.clone())
@@ -1223,6 +1275,7 @@ pub(super) fn paint(
         if selected_resident {
             scene.refresh_held_resolution(ctx, rect.size(), raw_now);
         } else {
+            scene.stock_visit.retire();
             scene.clear_held_upgrade(ctx);
         }
         scene.active.as_ref().map(|a| a.uri.clone())
@@ -1243,7 +1296,7 @@ pub(super) fn paint(
             scene.custom_paint(app, now, moving),
             scene.custom_keep(),
             resident,
-            &scene.stock_visit,
+            Some(&mut scene.stock_visit),
         );
         // The poll can publish a replacement or confirmed miss. Do not keep
         // an outgoing/return ticket to that now-retired version.
@@ -1365,7 +1418,7 @@ pub(super) fn paint(
         if scene.warm_due(id, rect.size(), ctx.pixels_per_point(), false, now) {
             scene.preloaded = poll(
                 ui, rect, sources, id, custom::Paint::Preload { animate: false },
-                scene.custom_keep(), None, &scene.stock_visit,
+                scene.custom_keep(), None, None,
             ).1;
         }
     } else {
@@ -4623,10 +4676,10 @@ mod tests {
             assert_eq!(old_scene.selection, Some((card_retired[i].app_id, 1)));
             if cold {
                 assert_eq!(cache.test_waiter_count(url), 2);
-                assert!(cache.test_home_waiter(url, &ctx, root, &old_scene.stock_visit));
+                assert!(cache.test_home_waiter(url, &ctx, root, &old_scene.stock_visit.visit));
             } else {
                 assert_eq!(sized.test_pending_waiters(uri), Some(2));
-                assert!(sized.test_home_waiter(uri, &ctx, root, &old_scene.stock_visit));
+                assert!(sized.test_home_waiter(uri, &ctx, root, &old_scene.stock_visit.visit));
             }
 
             let mut gone = ctx.run_ui(make_raw(root, t + 0.03), |ui| {
@@ -4646,11 +4699,11 @@ mod tests {
             if cold {
                 assert!(cache.test_is_pending(url));
                 assert_eq!(cache.test_admitted_in_flight(), 1);
-                assert!(!cache.test_home_waiter(url, &ctx, root, &old_scene.stock_visit));
+                assert!(!cache.test_home_waiter(url, &ctx, root, &old_scene.stock_visit.visit));
                 w53_drive_cache(&rt, &cache, url);
             } else {
                 assert_eq!(sized.test_queued_jobs(), 1);
-                assert!(!sized.test_home_waiter(uri, &ctx, root, &old_scene.stock_visit));
+                assert!(!sized.test_home_waiter(uri, &ctx, root, &old_scene.stock_visit.visit));
                 assert!(sized.test_run_next_job(&mut queue));
             }
             let completed = take_wakes();
@@ -4688,8 +4741,8 @@ mod tests {
                         t + 0.05 + 0.001 * f64::from(delivery), true, visit + 1);
                     let fresh = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
                     assert_ne!(fresh.scope, old_scene.scope);
-                    assert!(!fresh.stock_visit.same(&old_scene.stock_visit));
-                    assert!(sized.test_home_waiter(uri, &ctx, root, &fresh.stock_visit));
+                    assert!(!fresh.stock_visit.visit.same(&old_scene.stock_visit.visit));
+                    assert!(sized.test_home_waiter(uri, &ctx, root, &fresh.stock_visit.visit));
                     assert_eq!(sized.test_pending_waiters(uri), Some(2));
                     assert_eq!(sized.test_queued_jobs(), 1);
                     assert!(!sized.test_is_ready(uri));
@@ -4702,7 +4755,7 @@ mod tests {
                     let (target, delay, (owner, source_view, pass, texture)) = first;
                     assert_eq!((*target, *source_view), (root, root));
                     assert_eq!(Some((root, *pass)), fresh.seen);
-                    assert!(owner.same(&fresh.stock_visit) && texture == uri);
+                    assert!(owner.same(&fresh.stock_visit.visit) && texture == uri);
                     assert_eq!(*delay, attached.delay, "unrelated/child positive cannot satisfy the deadline");
                     break;
                 }
@@ -4990,4 +5043,314 @@ mod tests {
             }
         }
     }
+
+    struct M52vFrame {
+        drawn: Vec<(egui::TextureId, [usize; 2], Color32, Vec<egui::epaint::Vertex>)>,
+        uploaded: Vec<String>,
+        delay: Duration,
+    }
+
+    struct M52vHero {
+        ctx: Context,
+        textures: crate::test_textures::FrameTextures,
+        _tmp: tempfile::TempDir,
+        cache: std::sync::Arc<crate::image_cache::ImageCache>,
+        rt: tokio::runtime::Runtime,
+        sized: std::sync::Arc<crate::sized_images::SizedLoader>,
+        jobs: crate::sized_images::SizedTestQueue,
+        wakes: std::sync::Arc<std::sync::Mutex<Vec<(egui::ViewportId, Duration)>>>,
+        backdrop: Option<String>,
+        rect: Rect,
+    }
+
+    impl M52vHero {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let cache = crate::image_cache::ImageCache::test_offline(tmp.path().to_owned(), rt.handle().clone());
+            let (sized, jobs) = crate::sized_images::SizedLoader::test_suspended();
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.reduce_texture_memory = true);
+            ctx.add_bytes_loader(cache.clone());
+            ctx.add_image_loader(sized.clone());
+            crate::image_cache::install_bounded_texture_loader(&ctx);
+            let wakes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            ctx.set_request_repaint_callback({
+                let wakes = wakes.clone();
+                move |r| wakes.lock().unwrap().push((r.viewport_id, r.delay))
+            });
+            Self {
+                ctx, textures: Default::default(), _tmp: tmp, cache, rt, sized, jobs, wakes,
+                backdrop: None, rect: Rect::from_min_size(egui::Pos2::ZERO, vec2(128.0, 64.0)),
+            }
+        }
+
+        fn raw(&self, time: f64, zoom: f32) -> egui::RawInput {
+            // Exercise UI zoom, not only a synthetic native viewport scale.
+            self.ctx.set_zoom_factor(zoom);
+            let mut input = egui::RawInput {
+                time: Some(time), screen_rect: Some(self.rect), focused: true, ..Default::default()
+            };
+            let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            viewport.native_pixels_per_point = Some(1.0);
+            viewport.focused = Some(true);
+            input
+        }
+
+        fn seed(&mut self, at: f64, app: AppId, rgb: [u8; 3]) -> String {
+            let mut url = None;
+            let mut out = self.ctx.run_ui(self.raw(at, 1.0), |ui| {
+                let (urls, pending) = gap15::hero_lookup(ui, None, app, None);
+                assert!(!pending && urls.len() == 1, "use the default stock Hero source");
+                let default = urls[0].clone();
+                self.cache.test_seed_disk(&default, &w53_solid_png(512, 256, rgb));
+                assert!(ui.ctx().try_load_bytes(&default).is_ok());
+                url = Some(default);
+            });
+            self.textures.finish(&mut out);
+            let url = url.unwrap();
+            w53_drive_cache(&self.rt, &self.cache, &url);
+            assert!(self.cache.test_is_ready(&url));
+            url
+        }
+
+        fn preload_resident(&mut self, uri: &str, at: f64, density: f32) {
+            let mut out = self.ctx.run_ui(self.raw(at, density), |ui| {
+                assert!(matches!(ui.ctx().try_load_texture(uri, egui::TextureOptions::LINEAR, Default::default()),
+                                 Ok(TexturePoll::Pending { .. })));
+            });
+            self.textures.finish(&mut out);
+            self.complete();
+            let mut out = self.ctx.run_ui(self.raw(at + 0.001, density), |ui| {
+                assert!(matches!(ui.ctx().try_load_texture(uri, egui::TextureOptions::LINEAR, Default::default()),
+                                 Ok(TexturePoll::Ready { .. })));
+            });
+            self.textures.finish(&mut out);
+        }
+
+        fn complete(&mut self) -> Vec<(egui::ViewportId, Duration)> {
+            self.wakes.lock().unwrap().clear();
+            assert!(self.sized.test_run_next_job(&mut self.jobs), "one real queued rescale");
+            std::mem::take(&mut *self.wakes.lock().unwrap())
+        }
+
+        fn draw(&mut self, at: f64, density: f32, cards: &[HomeCarouselCard], focus: usize, visible: bool, foreground: bool) -> M52vFrame {
+            let mut meshes = Vec::new();
+            let mut out = self.ctx.run_ui(self.raw(at, density), |ui| {
+                ui.set_clip_rect(self.rect);
+                let mut shapes = Vec::new();
+                let next = paint(ui, self.rect, cards, Some(focus), None, at, density, visible, foreground, true, 1, &mut shapes);
+                super::super::sync_home_backdrop(ui.ctx(), &mut self.backdrop, next);
+                meshes.clear();
+                for shape in shapes {
+                    let egui::Shape::Mesh(mesh) = &shape else { panic!("expected Hero mesh") };
+                    meshes.push((mesh.texture_id, mesh.vertices.clone()));
+                    ui.painter().add(shape);
+                }
+            });
+            let mut drawn = Vec::new();
+            let mut uploaded = Vec::new();
+            self.textures.with_frame(&mut out, |frame, output| {
+                let manager = self.ctx.tex_manager();
+                let manager = manager.read();
+                for id in output.textures_delta.set.keys() {
+                    if let Some(meta) = manager.meta(*id) {
+                        uploaded.push(meta.name.clone());
+                    }
+                }
+                assert_eq!(output.pixels_per_point, density);
+                let draw = self.ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                for (id, vertices) in &meshes {
+                    assert!(draw.iter().any(|p| matches!(&p.primitive,
+                        egui::epaint::Primitive::Mesh(m) if m.texture_id == *id && !m.indices.is_empty())));
+                    let img = frame.image(*id).expect("Hero must have a resident real upload");
+                    let [w, h] = img.size;
+                    assert_eq!(frame.options(*id), Some(egui::TextureOptions::LINEAR));
+                    drawn.push((*id, img.size, img.pixels[(h / 2) * w + w / 2], vertices.clone()));
+                }
+            });
+            M52vFrame { drawn, uploaded, delay: out.viewport_output[&egui::ViewportId::ROOT].repaint_delay }
+        }
+
+        fn uri(&self, source: &str, density: f32) -> String {
+            home_hero_uri(source, self.rect.size(), density)
+        }
+    }
+
+    #[test]
+    fn m52v_stock_old_density_completion_cannot_wake_or_upload_on_current_card() {
+        let mut h = M52vHero::new();
+        let cards = [w53_card(55260, "A"), w53_card(55261, "B")];
+        let a_rgb = [35, 208, 231];
+        let b_rgb = [235, 107, 44];
+        h.seed(0.01, cards[0].app_id, a_rgb);
+        let b = h.seed(0.02, cards[1].app_id, b_rgb);
+        let low = h.uri(&b, 1.0);
+        let high = h.uri(&b, 1.5);
+        assert_eq!(parse_sized(&low), Some((b.as_str(), false, 128, 64)));
+        assert_eq!(parse_sized(&high), Some((b.as_str(), false, 192, 96)));
+
+        assert!(h.draw(1.0, 1.0, &cards[..1], 0, true, true).drawn.is_empty());
+        h.complete();
+        let a = h.draw(1.01, 1.0, &cards[..1], 0, true, true);
+        assert_eq!(a.drawn.len(), 1);
+        let aid = a.drawn[0].0;
+        assert!(w53_pixel_matches(a.drawn[0].2, a_rgb));
+
+        let low_pending = h.draw(1.04, 1.0, &cards, 1, true, true);
+        assert_eq!(h.sized.test_queued_jobs(), 1);
+        assert_eq!(low_pending.drawn[0].0, aid);
+        let high_pending = h.draw(1.05, 1.5, &cards, 1, true, true);
+        assert_eq!(h.sized.test_queued_jobs(), 2);
+        assert_eq!(high_pending.drawn, low_pending.drawn);
+        assert!(!high_pending.uploaded.contains(&low) && !high_pending.uploaded.contains(&high));
+
+        // The zoom setter itself earns an immediate tick; deliver that tick
+        // before releasing the worker, so egui coalescing cannot hide a stale zero.
+        let zoom_tick = h.draw(1.055, 1.5, &cards, 1, true, true);
+        assert_eq!(zoom_tick.drawn, high_pending.drawn);
+        assert!(!zoom_tick.uploaded.contains(&low) && !zoom_tick.uploaded.contains(&high));
+        let obsolete_wake = h.complete();
+        assert!(h.sized.test_is_ready(&low) && !h.sized.test_is_ready(&high));
+        let behind = h.draw(1.06, 1.5, &cards, 1, true, true);
+        assert_eq!(behind.drawn, high_pending.drawn);
+        assert!(!behind.uploaded.contains(&low) && !behind.uploaded.contains(&high));
+
+        let current_wake = h.complete();
+        assert!(h.sized.test_is_ready(&high));
+        let first = h.draw(1.07, 1.5, &cards, 1, true, true);
+        assert_eq!(first.drawn, behind.drawn);
+        assert_eq!(first.uploaded.iter().filter(|u| *u == &high).count(), 1);
+        assert!(!first.uploaded.contains(&low));
+        let blend = h.draw(1.19, 1.5, &cards, 1, true, true);
+        assert_eq!(blend.drawn.len(), 2);
+        assert_eq!(blend.drawn[0].0, aid);
+        let (bid, size, rgb, _) = &blend.drawn[1];
+        assert_ne!(aid, *bid);
+        assert_eq!(*size, [192, 96]);
+        assert!(w53_pixel_matches(*rgb, b_rgb));
+        assert!(blend.delay <= SWITCH_FRAME);
+        let settled = h.draw(1.40, 1.5, &cards, 1, true, true);
+        let stepping = h.draw(1.51, 1.5, &cards, 1, true, true);
+        assert_eq!(settled.drawn.len(), 1);
+        assert_eq!(stepping.drawn.len(), 1);
+        assert_eq!((settled.drawn[0].0, stepping.drawn[0].0), (*bid, *bid));
+        assert_ne!(settled.drawn[0].3, stepping.drawn[0].3, "foreground pan must advance on the current texture");
+        assert_eq!(stepping.delay, PAN_FRAME);
+        assert!(stepping.uploaded.is_empty());
+        assert!(obsolete_wake.is_empty(), "superseded DPR completion must not spend this Home wake: {obsolete_wake:?}");
+        assert_eq!(current_wake, [(egui::ViewportId::ROOT, Duration::ZERO)]);
+    }
+
+    #[test]
+    fn m52v_stock_demoted_selection_preloads_without_upload_and_can_readopt_completion() {
+        for readopt in [false, true] {
+            let mut h = M52vHero::new();
+            let cards = [w53_card(55264, "A"), w53_card(55265, "C"), w53_card(55266, "B")];
+            let a_rgb = [35, 208, 231];
+            let c_rgb = [215, 45, 183];
+            let b_rgb = [235, 107, 44];
+            h.seed(0.01, cards[0].app_id, a_rgb);
+            let c = h.seed(0.02, cards[1].app_id, c_rgb);
+            let b = h.seed(0.03, cards[2].app_id, b_rgb);
+            let b_uri = h.uri(&b, 1.0);
+            let c_uri = h.uri(&c, 1.0);
+            h.preload_resident(&c_uri, 0.04, 1.0);
+            h.draw(1.0, 1.0, &cards[..1], 0, true, true);
+            h.complete();
+            let a = h.draw(1.01, 1.0, &cards[..1], 0, true, true);
+            assert_eq!(a.drawn.len(), 1);
+            let aid = a.drawn[0].0;
+            let pending = h.draw(1.04, 1.0, &cards, 2, true, true);
+            assert_eq!(pending.drawn[0].0, aid);
+            assert_eq!(h.sized.test_queued_jobs(), 1);
+            let reversal = h.draw(1.05, 1.0, &cards, 0, true, true);
+            assert_eq!(reversal.drawn, pending.drawn);
+            let c_entry = h.draw(1.06, 1.0, &cards, 1, true, true);
+            assert_eq!(c_entry.drawn[0].0, aid);
+            let blend = h.draw(1.19, 1.0, &cards, 1, true, true);
+            assert_eq!(blend.drawn.len(), 2);
+            assert!(w53_pixel_matches(blend.drawn[1].2, c_rgb));
+            let cid = blend.drawn[1].0;
+            let scene = h.ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+            assert_eq!(scene.preloaded.as_deref(), Some(b_uri.as_str()), "late B now really is warm-only");
+            assert!(!blend.uploaded.contains(&b_uri));
+            assert_eq!(h.sized.test_queued_jobs(), 1, "warm probe shares B job, not a duplicate");
+            let settled = h.draw(1.40, 1.0, &cards, 1, true, true);
+            assert_eq!(settled.drawn.len(), 1);
+            assert_eq!(settled.drawn[0].0, cid);
+            if readopt {
+                let resume = h.draw(1.41, 1.0, &cards, 2, true, true);
+                assert_eq!(resume.drawn[0].0, cid);
+                assert_eq!(h.sized.test_queued_jobs(), 1, "visible return adopts the unfinished B job");
+            }
+            let wakes = h.complete();
+            let before = h.draw(1.43, 1.0, &cards, if readopt { 2 } else { 1 }, true, true);
+            assert_eq!(before.drawn.len(), 1);
+            assert_eq!(before.drawn[0].0, cid);
+            assert_eq!(before.uploaded.iter().filter(|u| *u == &b_uri).count(), usize::from(readopt));
+            if !readopt {
+                let entry = h.draw(1.44, 1.0, &cards, 2, true, true);
+                assert_eq!(entry.drawn[0].0, cid);
+                assert_eq!(entry.uploaded.iter().filter(|u| *u == &b_uri).count(), 1);
+            }
+            let finish = h.draw(1.79, 1.0, &cards, 2, true, true);
+            assert_eq!(finish.drawn.len(), 1);
+            assert_ne!(finish.drawn[0].0, cid);
+            assert_eq!(finish.drawn[0].1, [128, 64]);
+            assert!(w53_pixel_matches(finish.drawn[0].2, b_rgb));
+            assert_eq!(finish.delay, PAN_FRAME);
+            if readopt {
+                assert_eq!(wakes, [(egui::ViewportId::ROOT, Duration::ZERO)]);
+            } else {
+                assert!(wakes.is_empty(), "warm-only late prior selection must not wake: {wakes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn m52v_stock_background_drops_old_completion_and_resumes_the_same_visit() {
+        let mut stale_wakes = Vec::new();
+        for (visible, foreground) in [(false, true), (true, false)] {
+            let mut h = M52vHero::new();
+            let cards = [w53_card(55268, "A"), w53_card(55269, "B")];
+            h.seed(0.01, cards[0].app_id, [35, 208, 231]);
+            let b = h.seed(0.02, cards[1].app_id, [235, 107, 44]);
+            let uri = h.uri(&b, 1.0);
+            h.draw(1.0, 1.0, &cards[..1], 0, true, true);
+            h.complete();
+            let a = h.draw(1.01, 1.0, &cards[..1], 0, true, true);
+            let aid = a.drawn[0].0;
+            h.draw(2.0, 1.0, &cards, 1, true, true);
+            for at in [2.01, 2.02, 2.03] {
+                let back = h.draw(at, 1.0, &cards, 1, visible, foreground);
+                assert!(!back.uploaded.contains(&uri));
+                assert_eq!(back.drawn.len(), usize::from(visible));
+                if visible {
+                    assert_eq!(back.drawn[0].0, aid);
+                }
+            }
+            let wakes = h.complete();
+            for at in [2.04, 2.05, 2.06] {
+                let back = h.draw(at, 1.0, &cards, 1, visible, foreground);
+                assert!(!back.uploaded.contains(&uri));
+                assert_eq!(back.drawn.len(), usize::from(visible));
+                if at == 2.06 {
+                    assert_eq!(back.delay, Duration::MAX, "no recurring background repaint");
+                }
+            }
+            let resume = h.draw(20.0, 1.0, &cards, 1, true, true);
+            assert_eq!(resume.drawn.len(), 1);
+            assert_eq!(resume.drawn[0].0, aid, "return must not jump over first transition frame");
+            assert_eq!(resume.uploaded.iter().filter(|u| *u == &uri).count(), 1);
+            let moving = h.draw(20.35, 1.0, &cards, 1, true, true);
+            assert_eq!(moving.drawn.len(), 1);
+            assert_ne!(moving.drawn[0].0, aid);
+            assert!(w53_pixel_matches(moving.drawn[0].2, [235, 107, 44]));
+            assert_eq!(moving.delay, PAN_FRAME);
+            stale_wakes.extend(wakes.into_iter().map(|wake| (visible, foreground, wake)));
+        }
+        assert!(stale_wakes.is_empty(), "hidden/covered former demand must not wake: {stale_wakes:?}");
+    }
+
 }

@@ -57,37 +57,89 @@ pub(super) fn face_neutral(states: impl IntoIterator<Item=(u16,u16)>) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum InputPass { Live, Repeated, Unfocused }
 
-pub(super) fn raw_input_live(ui:&egui::Ui)->bool {
-    ui.input(|i|i.raw.focused && i.viewport().focused!=Some(false) && i.viewport().minimized!=Some(true)
-        && !i.raw.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false))))
+// egui-winit emits Touch(Cancel) immediately followed by PointerGone for
+// the projected touch, without a PointerButton release. PointerGone alone
+// also comes from a real mouse leaving the viewport, and is not cancellation.
+fn projected_touch_cancel(events: &[egui::Event]) -> Option<usize> {
+    events.windows(2).rposition(|pair| matches!(pair,
+        [egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }, egui::Event::PointerGone]))
 }
+
+fn accepts_raw_input(input: &egui::InputState, projected_cancel: bool) -> bool {
+    !projected_cancel && input.raw.focused && input.viewport().focused != Some(false)
+        && input.viewport().minimized != Some(true)
+        && !input.raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))
+}
+
+pub(super) fn raw_input_live(ui: &egui::Ui) -> bool {
+    ui.input(|i| accepts_raw_input(i, projected_touch_cancel(&i.raw.events).is_some()))
+}
+
 
 // Compare the exact opaque source and endpoint, never a display caption or row index.
 pub(super) fn exact_return_scope<S:PartialEq,E:PartialEq>(expected:(&S,&E), current:(Option<&S>,Option<&E>))->bool {
     current.0==Some(expected.0) && current.1==Some(expected.1)
 }
 
-pub(super) fn raw_neutral(ui:&egui::Ui,pad_neutral:bool)->(bool,InputPass) {
-    ui.input(|i|{
-        let keys=[egui::Key::Enter,egui::Key::Space,egui::Key::Escape];
-        let repeating=i.raw.events.iter().any(|e|matches!(e,egui::Event::Key{key,pressed:true,repeat:true,..}if keys.contains(key)));
-        let live=i.raw.focused && i.viewport().focused!=Some(false) && i.viewport().minimized!=Some(true)
-            && !i.raw.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false)));
-        let touch=i.raw.events.iter().any(|e|matches!(e,egui::Event::Touch{phase:egui::TouchPhase::Start|egui::TouchPhase::Move,..}));
-        let pressed_event=i.raw.events.iter().any(|e|match e {
-            egui::Event::PointerButton{pressed:true,..}=>true,
-            egui::Event::Key{key,pressed:true,..}=>keys.contains(key),
-            _=>false,
+pub(super) fn raw_neutral(ui: &egui::Ui, pad_neutral: bool) -> (bool, InputPass) {
+    use egui::{Event, PointerButton};
+    let (neutral_except_pointer, pass, press, projected_press, primary_event, other_down) = ui.input(|i| {
+        let keys = [egui::Key::Enter, egui::Key::Space, egui::Key::Escape];
+        let events = &i.raw.events;
+        let cancelled = projected_touch_cancel(events);
+        let live = accepts_raw_input(i, cancelled.is_some());
+        let repeating = events.iter().any(|e| matches!(e,
+            Event::Key { key, pressed: true, repeat: true, .. } if keys.contains(key)));
+        let touch = events.iter().any(|e| matches!(e,
+            Event::Touch { phase: egui::TouchPhase::Start | egui::TouchPhase::Move, .. }));
+        let pressed_event = events.iter().any(|e| match e {
+            Event::PointerButton { pressed: true, .. } => true,
+            Event::Key { key, pressed: true, .. } => keys.contains(key),
+            _ => false,
         });
+        let primary = events.iter().rposition(|e|
+            matches!(e, Event::PointerButton { button: PointerButton::Primary, .. }));
+        let projected_press = primary
+            .and_then(|idx| idx.checked_sub(2).map(|start| &events[start..=idx]))
+            .is_some_and(|group| matches!(group, [
+                Event::Touch { phase: egui::TouchPhase::Start, pos: touch, .. },
+                Event::PointerMoved(moved),
+                Event::PointerButton { button: PointerButton::Primary, pressed: true, pos: down, .. },
+            ] if touch == moved && moved == down));
+        let press = i.pointer.primary_down().then(|| {
+            Some((i.pointer.press_start_time()?.to_bits(), i.pointer.press_origin()?))
+        });
+        let other_down = [PointerButton::Secondary, PointerButton::Middle,
+            PointerButton::Extra1, PointerButton::Extra2].into_iter().any(|b| i.pointer.button_down(b));
         let pass = if !live { InputPass::Unfocused } else if repeating {
             InputPass::Repeated
         } else { InputPass::Live };
         // A non-primary touch need not project a pointer button. An owner
         // change must not turn its quiet-but-held frame into neutral input.
-        (live && pad_neutral && !i.pointer.any_down() && !i.any_touches()
-            && !touch && !pressed_event && keys.iter().all(|&k|!i.key_down(k)),pass)
-    })
+        (live && pad_neutral && !i.any_touches() && !touch && !pressed_event
+            && keys.iter().all(|&k| !i.key_down(k)), pass, press, projected_press, primary.is_some(), other_down)
+    });
+    // Remember only the proven touch projection, even if the active action set
+    // is retired before it can paint the cancellation frame. A still-active
+    // touch blocks neutrality above. Once all touches are gone, ignore only
+    // an unchanged projection for which egui still reports Down; a new primary
+    // press at the same position remains real. Do not synthesize a release.
+    type Press = (u64, egui::Pos2);
+    let id = egui::Id::new(("native-command-touch-press", ui.ctx().viewport_id()));
+    let ignore_primary = ui.ctx().data_mut(|data| match (press.flatten(), primary_event) {
+        (Some(current), _) if projected_press => {
+            data.insert_temp(id, current);
+            true
+        }
+        (Some(current), false) if data.get_temp::<Press>(id) == Some(current) => true,
+        _ => {
+            data.remove::<Press>(id);
+            false
+        }
+    });
+    (neutral_except_pointer && !other_down && (press.is_none() || ignore_primary), pass)
 }
+
 
 fn activator_choice(a:NativeActivator)->NativeActivator {
     match a {
@@ -702,6 +754,206 @@ pub(super) fn paint_status_banner(ui: &egui::Ui, banner: &BannerLayout, color: e
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Feed the exact egui-winit Touch/Pointer events, then invoke the same
+    // command gate and typed Back transition as the owned dropdown.
+    struct CancelFrames {
+        ctx: egui::Context,
+        time: f64,
+        back_down: bool,
+    }
+
+    impl CancelFrames {
+        fn new() -> Self {
+            Self { ctx: egui::Context::default(), time: 1.0, back_down: false }
+        }
+
+        fn frame(
+            &mut self, draft: &mut Draft, focused: bool, face: (u16, u16),
+            events: Vec<egui::Event>,
+        ) -> (bool, bool, bool) {
+            self.time += 0.05;
+            let back_down = (face.0 | face.1) & 0x2000 != 0;
+            let was_back_down = std::mem::replace(&mut self.back_down, back_down);
+            let back_edge = back_down && !was_back_down;
+            let mut result = (false, false, false);
+            let mut out = self.ctx.run_ui(egui::RawInput {
+                time: Some(self.time), focused, events, ..Default::default()
+            }, |ui| {
+                let actual = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+                let (neutral, pass) = raw_neutral(ui, face_neutral([face]));
+                let live = raw_input_live(ui);
+                if actual && !live { draft.retire_input(); }
+                let allow = draft.allow_pass(actual, neutral, pass) && live;
+                let went_back = allow && back_edge && draft.back();
+                let primary_down = ui.input(|i| i.pointer.primary_down());
+                result = (allow, went_back, primary_down);
+            });
+            crate::test_textures::finish_frame(&self.ctx, &mut out);
+            result
+        }
+    }
+
+    fn cancel_touch(phase: egui::TouchPhase) -> egui::Event {
+        egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(5),
+            phase, pos: egui::pos2(110.0, 90.0), force: None,
+        }
+    }
+
+    fn cancel_pointer(pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: egui::pos2(110.0, 90.0), button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn repeat_draft(target: NativeTarget, period_ms: u16) -> (Draft, NativeCommandProgram) {
+        let program = NativeCommandProgram { commands: vec![NativeCommand {
+            id: 17, target, activator: NativeActivator::HoldRepeat { period_ms },
+            subcommands: vec![],
+        }] };
+        let mut draft = Draft::new(None, Some(&program)).unwrap();
+        assert_eq!(draft.choose(Row::Main(17)), Decision::Continue);
+        assert_eq!(draft.choose(Row::EditTiming(17)), Decision::Continue);
+        (draft, program)
+    }
+
+    #[test]
+    fn m52v_cancelled_touch_then_fresh_back_preserves_repeat_and_discard() {
+        use egui::{Event, TouchPhase};
+        const UP: (u16, u16) = (0, 0);
+        const B: (u16, u16) = (0x2000, 0);
+
+        let mut frames = CancelFrames::new();
+        let (mut draft, original) = repeat_draft(NativeTarget::X, 100);
+        assert!(!frames.frame(&mut draft, true, UP, vec![]).0);
+        assert!(frames.frame(&mut draft, true, UP, vec![]).0);
+        assert_eq!(draft.choose(Row::ChooseTiming(300)), Decision::Continue);
+        assert_eq!(draft.page, Page::Main(17));
+        assert!(draft.changed());
+        assert!(!frames.frame(&mut draft, true, UP, vec![]).0);
+        assert!(frames.frame(&mut draft, true, UP, vec![
+            cancel_touch(TouchPhase::Start), Event::PointerMoved(egui::pos2(110.0, 90.0)),
+            cancel_pointer(true),
+        ]).2);
+        let revision = draft.revision();
+        assert!(!frames.frame(&mut draft, false, UP, vec![Event::WindowFocused(false)]).0);
+        assert!(draft.revision() > revision);
+        let cancelled = frames.frame(&mut draft, false, B, vec![
+            cancel_touch(TouchPhase::Cancel), Event::PointerGone,
+        ]);
+        assert_eq!(cancelled, (false, false, true), "egui retains the abandoned primary bit");
+        assert_eq!(frames.frame(&mut draft, true, B, vec![Event::WindowFocused(true)]),
+            (false, false, true), "held B is not a fresh edge");
+        assert_eq!(frames.frame(&mut draft, true, UP, vec![]), (false, false, true));
+        assert_eq!(frames.frame(&mut draft, true, B, vec![]), (true, true, true),
+            "the first new B after a real neutral pad frame must not wait for impossible touch Up");
+        assert_eq!(draft.page, Page::List);
+        assert!(!frames.frame(&mut draft, true, B, vec![]).1, "held B cannot enter Discard");
+        assert!(!frames.frame(&mut draft, true, UP, vec![]).0);
+        assert!(frames.frame(&mut draft, true, B, vec![]).1);
+        assert_eq!(draft.page, Page::Discard);
+        assert_eq!(draft.options().1[draft.options().2].0, Row::Back);
+        assert_eq!(draft.choose(Row::Back), Decision::Continue);
+        assert_eq!(draft.page, Page::List);
+        assert_eq!(draft.command(17).unwrap().activator, NativeActivator::HoldRepeat { period_ms: 300 });
+        assert_eq!(original.commands[0].activator, NativeActivator::HoldRepeat { period_ms: 100 });
+    }
+
+    #[test]
+    fn m52v_pointer_gone_without_projected_touch_cancel_keeps_mouse_held() {
+        use egui::{Event, TouchPhase};
+        const UP: (u16, u16) = (0, 0);
+        const B: (u16, u16) = (0, 0x2000);
+
+        let (mut draft, _) = repeat_draft(NativeTarget::X, 100);
+        let mut frames = CancelFrames::new();
+        frames.frame(&mut draft, true, UP, vec![]);
+        frames.frame(&mut draft, true, UP, vec![cancel_pointer(true)]);
+        frames.frame(&mut draft, false, UP, vec![Event::WindowFocused(false), Event::PointerGone]);
+        frames.frame(&mut draft, true, UP, vec![Event::WindowFocused(true)]);
+        frames.frame(&mut draft, true, UP, vec![cancel_touch(TouchPhase::Start)]);
+        // An unprojected contact may be cancelled in the same input packet
+        // as an independent mouse CursorLeft. Only an observed projected Down
+        // can make the mouse primary eligible to be treated as abandoned.
+        assert!(!frames.frame(&mut draft, true, UP, vec![
+            cancel_touch(TouchPhase::Cancel), Event::PointerGone,
+        ]).0);
+        assert_eq!(frames.frame(&mut draft, true, B, vec![]), (false, false, true),
+            "leaving a viewport or cancelling an unprojected contact cannot clear real mouse Down");
+        assert_eq!(draft.page, Page::Timing(17));
+        assert!(!frames.frame(&mut draft, true, UP, vec![cancel_pointer(false)]).0);
+        assert!(frames.frame(&mut draft, true, B, vec![]).1);
+        assert_eq!(draft.page, Page::Main(17));
+    }
+
+    #[test]
+    fn m52v_replacement_set_still_drains_held_pad_and_new_pointer() {
+        use egui::{Event, TouchPhase};
+        const UP: (u16, u16) = (0, 0);
+        const B: (u16, u16) = (0, 0x2000);
+
+        let (mut old, _) = repeat_draft(NativeTarget::X, 100);
+        let (mut replacement, _) = repeat_draft(NativeTarget::Y, 150);
+        let mut frames = CancelFrames::new();
+        frames.frame(&mut old, true, UP, vec![]);
+        frames.frame(&mut old, true, UP, vec![
+            cancel_touch(TouchPhase::Start), Event::PointerMoved(egui::pos2(110.0, 90.0)),
+            cancel_pointer(true),
+        ]);
+        let rev = old.revision();
+        assert_eq!(frames.frame(&mut old, true, UP, vec![
+            cancel_touch(TouchPhase::Cancel), Event::PointerGone,
+        ]), (false, false, true));
+        assert!(old.revision() > rev, "focused cancellation retires the old painted owner");
+        assert!(!frames.frame(&mut replacement, true, B, vec![]).1);
+        assert!(!frames.frame(&mut replacement, true, B, vec![]).1);
+        assert!(!frames.frame(&mut replacement, true, UP, vec![cancel_pointer(true)]).0);
+        assert_eq!(frames.frame(&mut replacement, true, B, vec![]), (false, false, true),
+            "real primary Down at the identical point does not inherit cancelled touch identity");
+        assert!(!frames.frame(&mut replacement, true, UP, vec![cancel_pointer(false)]).0);
+        assert!(frames.frame(&mut replacement, true, B, vec![]).1);
+        assert_eq!(replacement.page, Page::Main(17));
+        assert_eq!(replacement.command(17).unwrap().target, NativeTarget::Y);
+        assert_eq!(replacement.command(17).unwrap().activator, NativeActivator::HoldRepeat { period_ms: 150 });
+        assert_eq!(old.page, Page::Timing(17));
+        assert_eq!(old.command(17).unwrap().target, NativeTarget::X);
+        assert!(!old.changed() && !replacement.changed());
+    }
+
+    #[test]
+    fn m52v_cancel_coalesced_with_set_retirement_never_needs_a_synthetic_up() {
+        use egui::{Event, TouchPhase};
+        const UP: (u16, u16) = (0, 0);
+        const B: (u16, u16) = (0x2000, 0);
+
+        let (mut old, _) = repeat_draft(NativeTarget::X, 100);
+        let (mut replacement, _) = repeat_draft(NativeTarget::Y, 150);
+        let mut frames = CancelFrames::new();
+        frames.frame(&mut old, true, UP, vec![]);
+        assert!(frames.frame(&mut old, true, UP, vec![
+            cancel_touch(TouchPhase::Start), Event::PointerMoved(egui::pos2(110.0, 90.0)),
+            cancel_pointer(true),
+        ]).2);
+
+        // When exact set proof expires first, the host drops the old draft
+        // without invoking its command input gate on that cancellation frame.
+        frames.time += 0.05;
+        let mut cancelled = frames.ctx.run_ui(egui::RawInput {
+            time: Some(frames.time),
+            events: vec![cancel_touch(TouchPhase::Cancel), Event::PointerGone],
+            ..Default::default()
+        }, |_| {});
+        crate::test_textures::finish_frame(&frames.ctx, &mut cancelled);
+        assert_eq!(frames.frame(&mut replacement, true, UP, vec![]), (false, false, true));
+        assert_eq!(frames.frame(&mut replacement, true, B, vec![]), (true, true, true),
+            "replacement scope needs its own neutral frame but not an impossible old Up");
+        assert_eq!(replacement.page, Page::Main(17));
+        assert_eq!(replacement.command(17).unwrap().target, NativeTarget::Y);
+        assert_eq!(old.page, Page::Timing(17));
+        assert!(!old.changed() && !replacement.changed());
+    }
+
     #[test]
     fn m26h_set_preview_types_known_key_mouse_and_wheel_without_executing_opaque_commands() {
         let raw = r#""controller_mappings" {

@@ -715,6 +715,121 @@ mod classification_tests {
     }
 
 
+    /// Two indistinguishable diagnostics must diverge only when their source
+    /// really contains capacity evidence. Exercise both direct and depot
+    /// adapters before the exact worker receipt can turn the result into Cancel.
+    #[test]
+    fn m52v_equal_display_nested_capacity_and_transfer_keep_recovery_authority_disjoint() {
+        use crate::DownloadFinishError::{Cancelled, Failed};
+        use io::ErrorKind::{BrokenPipe, ConnectionReset, Interrupted, NetworkDown, QuotaExceeded, StorageFull};
+
+        #[derive(Debug)]
+        struct SameDisplay(io::Error);
+        impl std::fmt::Display for SameDisplay {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(CAPACITY_FAILURE_NOTICE)
+            }
+        }
+        impl Error for SameDisplay {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let convert = |error, through_depot| {
+            if through_depot {
+                Failure::from(depot::Error::Io(error))
+            } else {
+                Failure::from(error)
+            }
+        };
+        let make = |outer, middle, root| {
+            io::Error::new(outer, SameDisplay(io::Error::new(middle, SameDisplay(root))))
+        };
+        // Same text at every visible wrapper: only typed capacity can retain
+        // the actionable capacity cause. A real inner EINTR in the negative
+        // control keeps the paused/review notice instead of a reconnect ticket.
+        for outer in [NetworkDown, ConnectionReset, BrokenPipe] {
+            for middle in [ConnectionReset, Interrupted] {
+                for capacity_kind in [QuotaExceeded, StorageFull] {
+                    for through_depot in [false, true] {
+                        for accepted_cancel in [false, true] {
+                            let full = make(outer, middle, io::Error::new(capacity_kind, CAPACITY_FAILURE_NOTICE));
+                            let text = make(outer, middle, io::Error::other(CAPACITY_FAILURE_NOTICE));
+                            assert_eq!(full.to_string(), text.to_string());
+                            if through_depot {
+                                assert_eq!(
+                                    depot::Error::Io(make(outer, middle, io::Error::new(capacity_kind, CAPACITY_FAILURE_NOTICE))).to_string(),
+                                    depot::Error::Io(make(outer, middle, io::Error::other(CAPACITY_FAILURE_NOTICE))).to_string()
+                                );
+                            }
+                            let f = convert(full, through_depot);
+                            assert_eq!(f.kind, FailureKind::Storage);
+                            assert!(f.is_storage() && f.preserves_verified_files());
+                            assert!(!f.is_resumable_hold() && !f.is_transient_network());
+                            assert_eq!(f.message, CAPACITY_FAILURE_NOTICE);
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            assert_eq!(f.storage, Some(StorageError::Full));
+                            assert_eq!(Failure::finish_worker::<()>(Err(f), accepted_cancel),
+                                Err(if accepted_cancel { Cancelled } else { Failed(CAPACITY_FAILURE_NOTICE.into()) }));
+
+                            let n = convert(text, through_depot);
+                            let (expected, notice) = if middle == Interrupted {
+                                (FailureKind::InterruptedTransfer, super::super::PAUSED_FAILURE_NOTICE)
+                            } else {
+                                (FailureKind::Network, "Download failed due to a network or server error.")
+                            };
+                            assert_eq!(n.kind, expected);
+                            assert!(!n.is_storage() && n.preserves_verified_files() && n.is_resumable_hold());
+                            assert_eq!(n.is_transient_network(), expected == FailureKind::Network);
+                            assert_eq!(n.message, notice);
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            assert_eq!(n.storage, None);
+                            assert_eq!(Failure::finish_worker::<()>(Err(n), accepted_cancel),
+                                Err(if accepted_cancel { Cancelled } else { Failed(notice.into()) }));
+                        }
+                    }
+                }
+            }
+        }
+        let text_only = Failure::from(CAPACITY_FAILURE_NOTICE);
+        assert_eq!(text_only.kind, FailureKind::Other);
+        assert!(text_only.preserves_verified_files());
+        assert!(!text_only.is_storage() && !text_only.is_resumable_hold() && !text_only.is_transient_network());
+        assert_eq!(Failure::finish_worker::<()>(Err(text_only), false), Err(Failed(CAPACITY_FAILURE_NOTICE.into())));
+        assert_eq!(Failure::finish_worker(Ok(42), true), Ok(42));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m52v_exact_odin_capacity_detail_survives_wrapped_link_loss_but_same_text_is_not_capacity() {
+        use crate::DownloadFinishError::{Cancelled, Failed};
+        let need = StorageError::Insufficient { required: 1_048_576, available: 524_288 };
+        let detail = need.to_string();
+        for accepted_cancel in [false, true] {
+            let full = io::Error::new(io::ErrorKind::NetworkDown,
+                WrappedIo(io::Error::new(io::ErrorKind::BrokenPipe, WrappedIo(io::Error::other(need)))));
+            let text = io::Error::new(io::ErrorKind::NetworkDown,
+                WrappedIo(io::Error::new(io::ErrorKind::BrokenPipe, WrappedIo(io::Error::other(detail.clone())))));
+            assert_eq!(full.to_string(), text.to_string());
+            let f = Failure::from(depot::Error::Io(full));
+            assert_eq!(f.storage, Some(need));
+            assert_eq!(f.kind, FailureKind::Storage);
+            assert!(f.preserves_verified_files() && !f.is_transient_network() && !f.is_resumable_hold());
+            assert_eq!(f.message, detail);
+            assert_eq!(Failure::finish_worker::<()>(Err(f), accepted_cancel),
+                Err(if accepted_cancel { Cancelled } else { Failed(detail.clone()) }));
+            let n = Failure::from(depot::Error::Io(text));
+            let network_notice = "Download failed due to a network or server error.";
+            assert_eq!(n.storage, None);
+            assert_eq!(n.kind, FailureKind::Network);
+            assert!(n.is_transient_network() && n.is_resumable_hold() && n.preserves_verified_files());
+            assert_eq!(n.message, network_notice);
+            assert_eq!(Failure::finish_worker::<()>(Err(n), accepted_cancel),
+                Err(if accepted_cancel { Cancelled } else { Failed(network_notice.into()) }));
+        }
+    }
+
     #[test]
     fn m43j_typed_link_down_and_capacity_are_not_generic_hard_failures() {
         use io::ErrorKind::{NetworkDown, QuotaExceeded, StorageFull};

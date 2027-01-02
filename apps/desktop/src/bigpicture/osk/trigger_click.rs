@@ -441,3 +441,122 @@ mod m48k_transition_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn m52t_crossed_triggers_candidate_emoji_map_never_borrow_old_side() {
+    use super::{EmojiItem, RenderedCap, find_key_at, visible_trackpad_pos};
+    use egui::{Rect, pos2, vec2};
+    let neutral=client::TouchpadFinger::default();
+    let left=client::TouchpadFinger{down:true,click:false,x:0.2,y:0.5};
+    let right=client::TouchpadFinger{x:0.8,..left};
+    let malformed=client::TouchpadFinger{x:f32::NAN,..left};
+    let lt_overlap=client::TouchpadFinger{x:0.5/0.55,..left};
+    let rt_overlap=client::TouchpadFinger{x:(0.5-0.45)/0.55,..right};
+    let candidate=Id::unique(("bp-osk-pinyin",0usize));
+    let emoji_tab=Id::unique("bp-osk-emoji-tab");
+    let backspace=Id::unique("fixture-after-layer-backspace");
+    let emoji=EmojiItem("\u{1f642}","Synthetic face");
+    let emoji_id=emoji.id();
+    for s in [1.0,1.42,1.5] {
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let mut tx=crate::test_textures::FrameTextures::default();
+        let grid=Rect::from_min_size(pos2(20.,20.),vec2(600.*s,200.*s));
+        let key=|id,op,center|RenderedCap{id,op,rect:Rect::from_center_size(center,vec2(50.*s,50.*s)),
+            secondary_op:None,secondary_label:None,extended_base:None};
+        let pos_l=visible_trackpad_pos(grid,grid,0,left,1.).unwrap();
+        let pos_r=visible_trackpad_pos(grid,grid,1,right,1.).unwrap();
+        let candidate_map=[
+            key(candidate,KeyOp::Candidate(0),pos_l),
+            key(emoji_tab,KeyOp::ToggleEmoji,pos_r),
+        ];
+        let emoji_map=[
+            key(backspace,KeyOp::Action(OverlayAction::Backspace),pos_l),
+            key(emoji_id,KeyOp::EmojiItem(emoji),pos_r),
+        ];
+        let overlap_map=[key(emoji_id,KeyOp::EmojiItem(emoji),grid.center())];
+        let mut gate=TriggerClick::default();
+        // Same current cap projection as the host: a valid admitted edge
+        // maps only the current frame's visible cap, then unique_targets.
+        let mut draw=|gate:&mut TriggerClick, pads, edges, caps:&[RenderedCap]|{
+            let mut actions=Vec::new();
+            let mut output=ctx.run_ui(egui::RawInput{
+                screen_rect:Some(grid.expand(20.)),focused:true,..Default::default()
+            },|ui|{
+                let stamp=(ui.ctx().viewport_id(),ui.ctx().cumulative_frame_nr());
+                let (defer,consume)=gate.plan(stamp,ui.ctx().current_pass_index()==0,edges,pads);
+                let targets=[0,1].map(|idx| {
+                    if !defer[idx] {return None;}
+                    let pt=visible_trackpad_pos(grid,grid,idx,pads[idx],1.)?;
+                    find_key_at(caps,pt,true).map(|cap|(cap.id,cap.op))
+                });
+                actions.extend(unique_targets(targets).into_iter().flatten());
+                let repeat=gate.plan(stamp,false,edges,pads);
+                assert_eq!(repeat,([false;2],edges),"egui replay cannot dispatch an old edge");
+                // Every edge in these claimed/cancelled scenarios must be
+                // consumed, not promoted into bare LT Shift / RT Submit.
+                assert_eq!(consume,edges);
+            });
+            tx.finish(&mut output);
+            actions
+        };
+        // Invalid left contact and fresh independent right trigger choose
+        // the actual Emoji switch cap exactly once, never a CJK candidate.
+        gate.observe([malformed,right],true);
+        let selected=draw(&mut gate,[malformed,right],[true;2],&candidate_map);
+        assert_eq!(selected.len(),1);
+        assert_eq!(selected[0].0,emoji_tab);
+        assert!(matches!(selected[0].1,KeyOp::ToggleEmoji));
+        // The real layout/IME boundary calls retire; neither held contact
+        // can migrate to now-live emoji/backspace keys.
+        gate.retire([malformed,right]);
+        gate.observe([left,right],true);
+        assert!(draw(&mut gate,[left,right],[true;2],&emoji_map).is_empty());
+        // Left lifts and returns before this paint, right never lifted.
+        gate.observe([neutral,right],true);
+        gate.observe([left,right],true);
+        assert!(draw(&mut gate,[left,right],[true;2],&emoji_map).is_empty());
+        let fresh=draw(&mut gate,[left,right],[true,false],&emoji_map);
+        assert_eq!(fresh.len(),1);
+        assert_eq!(fresh[0].0,backspace);
+        assert!(matches!(fresh[0].1,KeyOp::Action(OverlayAction::Backspace)));
+        // Right neutral drains its old RT without dropping left's new click.
+        gate.observe([left,neutral],true);
+        let fresh=draw(&mut gate,[left,neutral],[true;2],&emoji_map);
+        assert_eq!(fresh.len(),1);
+        assert_eq!(fresh[0].0,backspace);
+        // New right contact now chooses emoji while left's lift is consumed.
+        gate.observe([neutral,right],true);
+        let fresh=draw(&mut gate,[neutral,right],[true;2],&emoji_map);
+        assert_eq!(fresh.len(),1);
+        assert!(matches!(fresh[0].1,KeyOp::EmojiItem(item) if item==emoji));
+        // Both live contacts on the center overlap must select one emoji
+        // once per frame; another independent rising edge remains usable.
+        gate.observe([lt_overlap,rt_overlap],true);
+        for _ in 0..2 {
+            let fresh=draw(&mut gate,[lt_overlap,rt_overlap],[true;2],&overlap_map);
+            assert_eq!(fresh.len(),1);
+            assert!(matches!(fresh[0].1,KeyOp::EmojiItem(item) if item==emoji));
+        }
+        // Mirror the other direction through a CJK candidate selection.
+        // The host retires its presentation on commit; the opposite held
+        // invalid trigger cannot turn into a Backspace or Emoji selection.
+        gate.observe([neutral;2],true);
+        assert!(draw(&mut gate,[neutral;2],[false;2],&candidate_map).is_empty());
+        gate.observe([left,malformed],true);
+        let selected=draw(&mut gate,[left,malformed],[true;2],&candidate_map);
+        assert_eq!(selected.len(),1);
+        assert_eq!(selected[0].0,candidate);
+        assert!(matches!(selected[0].1,KeyOp::Candidate(0)));
+        gate.retire([left,malformed]);
+        gate.observe([left,right],true);
+        assert!(draw(&mut gate,[left,right],[true;2],&emoji_map).is_empty());
+        gate.observe([left,neutral],true);
+        gate.observe([left,right],true);
+        assert!(draw(&mut gate,[left,right],[true;2],&emoji_map).is_empty());
+        let fresh=draw(&mut gate,[left,right],[false,true],&emoji_map);
+        assert_eq!(fresh.len(),1);
+        assert!(matches!(fresh[0].1,KeyOp::EmojiItem(item) if item==emoji));
+    }
+}

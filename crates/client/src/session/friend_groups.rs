@@ -283,4 +283,125 @@ mod tests {
         s.apply(&Event::LoggedIn{steam_id:id(9),account:"other fixture".into()});
         assert!(s.friend_groups_snapshot().is_none());
     }
+
+    #[test]
+    fn m52v_initial_full_receipt_cannot_overwrite_later_group_deltas_or_fresh_projection() {
+        use crate::friend_groups::ReadState;
+        for groups_first in [true, false] {
+            let scope = scope(81, 4);
+            let mut book = Book::default();
+            let mut read = ReadState::default();
+            let relations = HashMap::from([(id(2), Relationship::Friend), (id(3), Relationship::Friend)]);
+            let deliver_read = |read: &mut ReadState, receipt: &FriendGroupsReceipt| {
+                read.receive(receipt, scope.owner, scope.login, true, &relations);
+            };
+            deliver_read(&mut read, &book.bind(Some(scope)).unwrap());
+            let initial = wire(&[(1, "Twin"), (2, "Twin")],
+                &[(1, id(2)), (1, id(3)), (2, id(3))], false, false);
+            let (unknown, old_full) = if groups_first {
+                (book.receive(Some(scope), &packet(scope, initial)).unwrap(),
+                 book.observe_roster(Some(scope), true, true, &HashSet::new(), &relations).unwrap())
+            } else {
+                (book.observe_roster(Some(scope), true, true, &HashSet::new(), &relations).unwrap(),
+                 book.receive(Some(scope), &packet(scope, initial)).unwrap())
+            };
+            deliver_read(&mut read, &unknown);
+            assert!(read.current(scope.owner, scope.login, true).is_none());
+            deliver_read(&mut read, &old_full);
+            let snap = read.current(scope.owner, scope.login, true).unwrap();
+            assert_eq!(snap.groups().len(), 2);
+            assert_eq!(snap.groups()[0].members(), &[id(2), id(3)]);
+            assert_eq!(snap.groups()[1].members(), &[id(3)]);
+
+            // The packet body has no revision and delta semantics cannot be
+            // invented. All three invalidate proof rather than projecting a
+            // possibly wrong name, group membership or "known empty" list.
+            let added = book.receive(Some(scope), &packet(scope,
+                wire(&[(3, "New")], &[(3, id(2))], true, false))).unwrap();
+            let deleted = book.receive(Some(scope), &packet(scope,
+                wire(&[(1, "Twin")], &[(1, id(2))], true, true))).unwrap();
+            let renamed = book.receive(Some(scope), &packet(scope,
+                wire(&[(2, "Renamed")], &[], true, false))).unwrap();
+            deliver_read(&mut read, &renamed);
+            assert!(read.current(scope.owner, scope.login, true).is_none());
+            for stale in [&old_full, &unknown, &added, &deleted] {
+                deliver_read(&mut read, stale);
+                assert!(read.current(scope.owner, scope.login, true).is_none());
+            }
+
+            // Only an actual valid complete observation establishes the new
+            // known projection, including one explicit empty group.
+            let fresh = book.receive(Some(scope), &packet(scope,
+                wire(&[(2, "Renamed"), (3, "New"), (4, "Empty")],
+                    &[(2, id(3)), (3, id(2))], false, false))).unwrap();
+            deliver_read(&mut read, &fresh);
+            let snap = read.current(scope.owner, scope.login, true).unwrap();
+            let revision = snap.revision_key();
+            assert_eq!(snap.groups().iter().map(|g| (g.id(), g.name(), g.members()))
+                .collect::<Vec<_>>(),
+                vec![(2, "Renamed", &[id(3)][..]), (3, "New", &[id(2)][..]), (4, "Empty", &[][..])]);
+            assert_eq!(snap.classified_members(), &[id(2), id(3)]);
+            for stale in [&old_full, &deleted, &renamed, &unknown] {
+                deliver_read(&mut read, stale);
+                assert_eq!(read.current(scope.owner, scope.login, true).unwrap().revision_key(), revision);
+            }
+            assert_eq!(relations.len(), 2); // no category operation edits the friend relation roster
+        }
+    }
+
+    #[test]
+    fn m52v_zero_groups_is_not_unknown_and_retired_receipts_cannot_repopulate() {
+        use crate::friend_groups::ReadState;
+        let first = scope(91, 6);
+        let next = scope(92, 7);
+        let mut book = Book::default();
+        let mut read = ReadState::default();
+        let friends = HashMap::from([(id(2), Relationship::Friend)]);
+        let deliver = |read: &mut ReadState, scope: Scope, receipt: &FriendGroupsReceipt| {
+            read.receive(receipt, scope.owner, scope.login, true, &friends);
+        };
+        let bind = book.bind(Some(first)).unwrap();
+        deliver(&mut read, first, &bind);
+        deliver(&mut read, first, &book.observe_roster(Some(first), true, true, &HashSet::new(), &friends).unwrap());
+        let old = book.receive(Some(first), &packet(first,
+            wire(&[(1, "Twin")], &[(1, id(2))], false, false))).unwrap();
+        deliver(&mut read, first, &old);
+        assert_eq!(read.current(first.owner, first.login, true).unwrap().classified_members(), &[id(2)]);
+        let empty = book.receive(Some(first), &packet(first, wire(&[], &[], false, false))).unwrap();
+        deliver(&mut read, first, &empty);
+        let key = read.current(first.owner, first.login, true).unwrap().revision_key();
+        assert!(read.current(first.owner, first.login, true).unwrap().groups().is_empty());
+        deliver(&mut read, first, &old);
+        assert_eq!(read.current(first.owner, first.login, true).unwrap().revision_key(), key);
+        let unverified = book.receive(Some(first), &packet(first,
+            wire(&[(1, "Twin")], &[], true, true))).unwrap();
+        deliver(&mut read, first, &unverified);
+        assert!(read.current(first.owner, first.login, true).is_none());
+        deliver(&mut read, first, &empty);
+        assert!(read.current(first.owner, first.login, true).is_none());
+
+        book.retire();
+        read.retire();
+        assert!(book.receive(Some(first), &packet(first,
+            wire(&[(1, "Twin")], &[(1, id(2))], false, false))).is_none());
+        read.receive(&old, first.owner, first.login, false, &friends);
+        assert!(read.current(first.owner, first.login, false).is_none());
+        for stale in [&bind, &old, &empty, &unverified] {
+            deliver(&mut read, first, stale);
+            assert!(read.current(first.owner, first.login, true).is_none());
+        }
+        deliver(&mut read, next, &book.bind(Some(next)).unwrap());
+        deliver(&mut read, next, &book.observe_roster(Some(next), true, true, &HashSet::new(), &friends).unwrap());
+        let now = book.receive(Some(next), &packet(next, wire(&[(2, "Renamed")], &[], false, false))).unwrap();
+        deliver(&mut read, next, &now);
+        let snap = read.current(next.owner, next.login, true).unwrap();
+        let key = snap.revision_key();
+        assert_eq!(snap.groups().len(), 1);
+        assert_eq!(snap.groups()[0].name(), "Renamed");
+        assert!(snap.groups()[0].members().is_empty());
+        for stale in [&bind, &old, &empty, &unverified] {
+            deliver(&mut read, next, stale);
+            assert_eq!(read.current(next.owner, next.login, true).unwrap().revision_key(), key);
+        }
+    }
 }

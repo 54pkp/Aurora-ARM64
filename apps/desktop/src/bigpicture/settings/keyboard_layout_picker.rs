@@ -162,8 +162,11 @@ impl LayoutValues {
         self.next = next;
         true
     }
-    fn opening_item(&self) -> Option<Item> {
-        self.before.current_layout
+    fn opening_item(&self, effective: Option<OskInputLanguage>) -> Option<Item> {
+        // The native Settings Current Layout can be a real ordinary
+        // observation or locale fallback even when no explicit value has
+        // been saved. This witness changes focus alone, not preferences.
+        self.before.current_layout.or(effective)
             .filter(|lang| self.before.enabled_languages.contains(lang))
             .map(Item::Check)
     }
@@ -247,6 +250,7 @@ pub(super) struct LayoutDraft {
     values: LayoutValues,
     save_notice: Option<SaveNotice>,
     opened: u64,
+    opening_effective: Option<OskInputLanguage>,
     painted: Option<u64>,
     back: Option<u64>,
     focus: Focus,
@@ -264,7 +268,7 @@ pub(super) struct LayoutDraft {
 
 impl LayoutDraft {
     fn new(scope: Scope, before: OskPreferences, opened: u64) -> Self {
-        Self { scope, values: LayoutValues::new(before), save_notice: None, opened, painted: None, back: None,
+        Self { scope, values: LayoutValues::new(before), save_notice: None, opened, opening_effective: None, painted: None, back: None,
             focus: Focus::default(), geometry: SettingsPickerGeometry::default(), offset: 0.0,
             root_scroll:(0.0,0.0), last_items:Vec::new(), drag: None,
             presentation:None, snapshot_frame:None, presentation_contact:false,
@@ -350,6 +354,9 @@ pub(in crate::bigpicture::settings) fn open(bp: &mut BigPicture, f: &mut Frame, 
     let scroll=bp.scroller("rows");
     let mut draft=LayoutDraft::new(scope,before.clone(),frame);
     draft.root_scroll=(scroll.pos,scroll.target);
+    let language=i18n::language();
+    let recent=bp.osk.recent_settings_layout(before,language);
+    draft.opening_effective=before.settings_current_layout(language,recent);
     let listed = &mut bp.settings.listed_dropdown;
     listed.context = Some(ctx.clone());
     listed.keyboard_layout = Some(draft);
@@ -537,7 +544,7 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     draft.focus.begin_drawer(ui,input.dir.filter(|_|allowed&&!contact&&!scrolling&&wheel.abs()<=0.01),
         allowed&&!contact&&input.confirm&&!input.raw_move&&!scrolling&&wheel.abs()<=0.01, |_|false,false);
     if draft.focus.current.is_none() || !items.iter().any(|item|Some(item.id(root))==draft.focus.current) {
-        let opening_item = if first_presentation { draft.values.opening_item() } else { None };
+        let opening_item = if first_presentation { draft.values.opening_item(draft.opening_effective) } else { None };
         draft.focus.current = opening_item.or_else(|| items.first().copied()).map(|item| item.id(root));
     }
     if !allowed || scrolling || input.raw_move || wheel.abs()>0.01 {
@@ -684,6 +691,16 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
         let current=published_prefs(bp,ctx);
         if ctx.current_pass_index() == 0 && !ctx.will_discard() {
             draft.refresh_snapshot(frame,current);
+            if draft.presentation.is_none() && current.is_some() {
+                // A publication can arrive between Open and first paint.
+                // Recompute from that coherent snapshot, never from the
+                // draft's unsaved checkbox or order changes. After paint,
+                // controller/pointer focus belongs to the user.
+                let language=i18n::language();
+                let actual=&draft.values.before;
+                let recent=bp.osk.recent_settings_layout(actual,language);
+                draft.opening_effective=actual.settings_current_layout(language,recent);
+            }
             if notifications::keyboard_review_frame(ctx) == Some(frame) {
                 draft.retire_input(frame);
             }
@@ -727,6 +744,242 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
 mod tests {
     use crate::test_textures::FrameTextures;
     use super::*;
+
+    #[test]
+    fn m52t_legacy_english_current_is_opening_focus_without_saving_a_selection() {
+        use OskInputLanguage::*;
+        use i18n::Lang::{English,SimplifiedChinese};
+        let mut actual=OskPreferences { enabled_languages:vec![EnUsQwerty,EnUsDvorak,EnUsColemak],
+            current_layout:None,..Default::default() };
+        let before=actual.clone();
+        let mut values=LayoutValues::new(actual.clone());
+        let root=egui::Id::unique("m52t-layout-draft");
+        let initial=|values:&LayoutValues,lang,recent|values.opening_item(
+            values.before.settings_current_layout(lang,recent))
+            .or_else(||values.items().first().copied()).unwrap().id(root);
+        assert_eq!(initial(&values,English,None),Item::Check(EnUsQwerty).id(root));
+        assert_eq!(initial(&values,English,Some(EnUsColemak)),Item::Check(EnUsColemak).id(root));
+        assert_ne!(Item::Check(EnUsDvorak).id(root),Item::Check(EnUsColemak).id(root));
+        assert_ne!(EnUsDvorak.bcp47(),EnUsColemak.bcp47());
+
+        // Add Pinyin and undo before "Done": no explicit active layout, no
+        // changed persisted/preview snapshot and no later reopen pollution.
+        assert!(values.choose(Item::Check(ZhCnPinyin)));
+        assert!(values.next.enabled_languages.contains(&ZhCnPinyin));
+        assert_eq!(actual,before);
+        assert_eq!(actual.selected_layout_for_field(true),None);
+        assert!(values.choose(Item::Check(ZhCnPinyin)));
+        assert_eq!(values.next,before);
+        assert!(!values.commit(&mut actual,|_,_|panic!("exact undo must not write")).unwrap());
+        let reopened=LayoutValues::new(actual.clone());
+        assert_eq!(initial(&reopened,English,None),Item::Check(EnUsQwerty).id(root));
+
+        // An actual selected alternative is different from UI language and
+        // any stale ordinary/preview observation. The committed codec and
+        // selected-layout-for-field (used by private preview) agree.
+        assert!(actual.select_layout(EnUsColemak));
+        let selected=OskPreferences::try_from_json(&actual.to_json().unwrap()).unwrap();
+        let reopened=LayoutValues::new(selected.clone());
+        assert_eq!(initial(&reopened,English,Some(EnUsDvorak)),Item::Check(EnUsColemak).id(root));
+        assert_eq!(selected.selected_layout_for_field(true),Some(EnUsColemak));
+        assert_eq!(selected.current_layout,Some(EnUsColemak));
+
+        // A recent item not in the publication cannot acquire the opening.
+        let changed=OskPreferences {enabled_languages:vec![ZhCnPinyin,EnUsQwerty],
+            current_layout:None,..Default::default()};
+        let mut values=LayoutValues::new(selected);
+        assert!(values.refresh(&changed));
+        assert_eq!(initial(&values,English,Some(EnUsColemak)),Item::Check(EnUsQwerty).id(root));
+        assert_eq!(initial(&values,SimplifiedChinese,None),Item::Check(ZhCnPinyin).id(root));
+        assert_eq!(values.next,changed);
+    }
+
+    #[test]
+    fn m52t_localized_layout_labels_never_own_picker_identity() {
+        let root=egui::Id::unique("m52t-localized-layouts");
+        for locale in [i18n::Lang::English,i18n::Lang::SimplifiedChinese,i18n::Lang::French,
+            i18n::Lang::Spanish,i18n::Lang::Russian] {
+            let rows=OskInputLanguage::ALL.map(|layout|(layout,layout.display_name(locale)));
+            let mut equal_labels=0;
+            for (i,(layout,name)) in rows.iter().enumerate() {
+                assert!(!name.is_empty());
+                for (other,other_name) in &rows[i+1..] {
+                    if name==other_name {equal_labels+=1;}
+                    assert_ne!(layout.bcp47(),other.bcp47());
+                    assert_ne!(Item::Check(*layout).id(root),Item::Check(*other).id(root));
+                    assert_ne!(Item::Earlier(*layout).id(root),Item::Earlier(*other).id(root));
+                }
+                assert_ne!(Item::Check(*layout).id(root),Item::Earlier(*layout).id(root));
+            }
+            eprintln!("locale={locale:?}, repeated actual display-name pairs={equal_labels}");
+        }
+    }
+
+    #[test]
+    fn m52t_native_picker_first_effective_focus_reveal_then_undo_keeps_current() {
+        use OskInputLanguage::*;
+        crate::builtin::with_language(i18n::Lang::English,|| {
+            let ctx=egui::Context::default();
+            ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut textures=FrameTextures::default();
+            let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.,360.));
+            let mut bp=BigPicture::default();
+            bp.open_settings_at(KEYBOARD,0.);
+            let scope=Scope{visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),owner:42,epoch:1};
+            let before=OskPreferences{enabled_languages:vec![EnUsQwerty,EnUsColemak,EnUsDvorak],
+                current_layout:None,..Default::default()};
+            let mut actual=before.clone();
+            let mut draft=LayoutDraft::new(scope,before.clone(),ctx.cumulative_frame_nr());
+            draft.opening_effective=before.settings_current_layout(i18n::Lang::English,Some(EnUsColemak));
+            let root=opener().with(("keyboard-checklist",draft.opened));
+            let mut time=0.;
+            let mut paint=|draft:&mut LayoutDraft,presses:&[(Press,bool)],events:Vec<egui::Event>|{
+                time+=1./120.;
+                let mut back=false;
+                let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),time:Some(time),
+                    events,..Default::default()},|ui|{
+                    let input=capture(draft,&ctx,presses);
+                    back=draw_draft(draft,ui,screen,1.5,&input);
+                });
+                textures.finish(&mut out);back
+            };
+            // Focus the genuinely effective Colemak row, even out of the
+            // initial catalogue viewport; the opening A is never replayed.
+            assert!(!paint(&mut draft,&[(Press::A,false)],vec![]));
+            assert_eq!(draft.focus.current,Some(Item::Check(EnUsColemak).id(root)));
+            assert!(draft.offset>0.);
+            assert_eq!(draft.values.next,before);
+            assert!(!paint(&mut draft,&[],vec![]));
+            let row=draft.visible_rows.iter().find(|(item,_)|*item==Item::Check(EnUsColemak)).unwrap().1;
+            let edge=|pos,pressed|vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+                pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
+            // Finger starts on the alternative, moves more than a page,
+            // then releases at the old point after the viewport changed.
+            assert!(!paint(&mut draft,&[],edge(row.center(),true)));
+            assert!(!paint(&mut draft,&[],edge(row.center()+vec2(0.,180.),false)));
+            assert_eq!(draft.values.next,before);
+            // Navigate back across the checklist on fresh controller
+            // edges, then add and undo Pinyin through the real painted row.
+            let zh=Item::Check(ZhCnPinyin).id(root);
+            assert!(!paint(&mut draft,&[],vec![]));
+            for _ in 0..OskInputLanguage::ALL.len()+before.enabled_languages.len() {
+                if draft.focus.current==Some(zh){break;}
+                assert!(!paint(&mut draft,&[(Press::Move(Dir::Up),false)],vec![]));
+                assert!(!paint(&mut draft,&[],vec![]));
+            }
+            assert_eq!(draft.focus.current,Some(zh));
+            assert!(!paint(&mut draft,&[(Press::A,false)],vec![]));
+            assert!(draft.values.next.enabled_languages.contains(&ZhCnPinyin));
+            assert!(!paint(&mut draft,&[],vec![]));
+            assert!(!paint(&mut draft,&[],vec![]));
+            assert!(!paint(&mut draft,&[(Press::A,false)],vec![]));
+            assert_eq!(draft.values.next,before);
+            assert!(!paint(&mut draft,&[],vec![]));
+            assert!(!paint(&mut draft,&[],vec![]));
+            assert!(paint(&mut draft,&[(Press::B,false)],vec![]));
+            assert_eq!(draft.finish_back(ctx.cumulative_frame_nr(),&mut actual,|_,_|panic!("no save")),
+                SaveDisposition::Close);
+            assert_eq!(actual,before);
+            let mut reopened=LayoutDraft::new(scope,actual.clone(),ctx.cumulative_frame_nr());
+            reopened.opening_effective=actual.settings_current_layout(i18n::Lang::English,Some(EnUsDvorak));
+            assert!(!paint(&mut reopened,&[],vec![]));
+            assert_eq!(reopened.focus.current,Some(Item::Check(EnUsDvorak)
+                .id(opener().with(("keyboard-checklist",reopened.opened)))));
+            assert_eq!(reopened.values.next,actual);
+        });
+    }
+
+    #[test]
+    fn m52w_layout_parent_reflow_retires_drag_and_reopen_honors_explicit_current() {
+        use OskInputLanguage::*;
+        use crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale;
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut textures = FrameTextures::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 360.));
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(KEYBOARD, 0.);
+            let scope = Scope{visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),owner:42,epoch:1};
+            let before = OskPreferences { enabled_languages: vec![EnUsQwerty, EnUsDvorak, EnUsColemak],
+                current_layout: None, ..Default::default() };
+            let mut actual = before.clone();
+            let mut draft = LayoutDraft::new(scope, before.clone(), ctx.cumulative_frame_nr());
+            draft.opening_effective = before.settings_current_layout(i18n::Lang::English, Some(EnUsColemak));
+            let root = opener().with(("keyboard-checklist", draft.opened));
+            let mut time = 0.;
+            let mut paint = |draft: &mut LayoutDraft, scale: f32, text_pct: u8,
+                presses: &[(Press, bool)], events: Vec<egui::Event>| {
+                time += 1./120.;
+                let mut raw = egui::RawInput { focused:true, screen_rect:Some(screen), time:Some(time),
+                    events, ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                publish_native_text_scale(&ctx, text_pct);
+                let mut close = false;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let input = capture(draft, &ctx, presses);
+                    close = draw_draft(draft, ui, screen, scale, &input);
+                });
+                textures.finish(&mut out);
+                close
+            };
+            let point = |draft: &LayoutDraft, item| draft.visible_rows.iter()
+                .find(|(row, rect)| *row == item && screen.contains_rect(*rect))
+                .expect("actual complete visible row").1.center();
+            let edge = |pos, pressed| vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {pos, button:egui::PointerButton::Primary, pressed,
+                    modifiers:egui::Modifiers::NONE}];
+            assert!(!paint(&mut draft,1.42,100,&[(Press::A,false)],vec![]));
+            assert_eq!(draft.focus.current,Some(Item::Check(EnUsColemak).id(root)));
+            assert!(draft.offset > 0.);
+            assert_eq!(draft.values.next,before);
+            assert!(!paint(&mut draft,1.42,100,&[],vec![]));
+            let old = point(&draft,Item::Check(EnUsColemak));
+            let offset = draft.offset;
+            // A real multi-frame touch drag crosses several rows, not a same-frame tap.
+            assert!(!paint(&mut draft,1.42,100,&[],edge(old,true)));
+            assert!(!paint(&mut draft,1.42,100,&[],vec![egui::Event::PointerMoved(old+vec2(0.,120.))]));
+            assert!(draft.offset<offset);
+            assert_eq!(draft.values.next,before);
+            // Changed DPR and text scale while held invalidate the old physical release and B.
+            assert!(!paint(&mut draft,1.5,150,&[(Press::B,false)],edge(old+vec2(0.,120.),false)));
+            assert_eq!(draft.values.next,before);
+            assert!(!paint(&mut draft,1.5,150,&[],vec![]));
+            assert!(draft.visible_rows.iter().any(|(row,rect)| Some(row.id(root))==draft.focus.current
+                && screen.contains_rect(*rect)));
+            assert!(paint(&mut draft,1.5,150,&[(Press::B,false)],vec![]));
+            assert_eq!(draft.finish_back(ctx.cumulative_frame_nr(),&mut actual,|_,_|panic!("unchanged draft cannot save")),
+                SaveDisposition::Close);
+            assert_eq!(actual,before);
+            // Without a recent witness the legacy English default is QWERTY,
+            // not the first catalog item (disabled Pinyin).
+            let mut defaulted = LayoutDraft::new(scope, actual.clone(), ctx.cumulative_frame_nr());
+            defaulted.opening_effective = actual.settings_current_layout(i18n::Lang::English, None);
+            let default_root = opener().with(("keyboard-checklist",defaulted.opened));
+            assert!(!paint(&mut defaulted,1.5,150,&[(Press::A,false)],vec![]));
+            assert_eq!(defaulted.focus.current,Some(Item::Check(EnUsQwerty).id(default_root)));
+            point(&defaulted,Item::Check(EnUsQwerty));
+            assert_eq!(defaulted.values.next,before);
+            assert!(!paint(&mut defaulted,1.5,150,&[],vec![]));
+            assert!(paint(&mut defaulted,1.5,150,&[(Press::B,false)],vec![]));
+            assert_eq!(defaulted.finish_back(ctx.cumulative_frame_nr(),&mut actual,|_,_|panic!("default focus cannot save")),
+                SaveDisposition::Close);
+            assert_eq!(actual,before);
+            // Now an explicit selected layout outvotes a stale recent alternative.
+            assert!(actual.select_layout(EnUsDvorak));
+            let explicit = actual.clone();
+            let mut reopened = LayoutDraft::new(scope, actual.clone(), ctx.cumulative_frame_nr());
+            reopened.opening_effective = actual.settings_current_layout(i18n::Lang::English, Some(EnUsColemak));
+            let root = opener().with(("keyboard-checklist",reopened.opened));
+            assert!(!paint(&mut reopened,1.5,150,&[(Press::A,false)],vec![]));
+            assert_eq!(reopened.focus.current,Some(Item::Check(EnUsDvorak).id(root)));
+            point(&reopened,Item::Check(EnUsDvorak));
+            assert_eq!(reopened.values.next,explicit);
+            assert_eq!(reopened.values.next.current_layout,Some(EnUsDvorak));
+        });
+    }
 
     #[test]
     fn m43a_current_keyboard_layout_reopens_on_its_real_bottom_row_without_replaying_input() {

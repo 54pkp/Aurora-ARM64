@@ -291,12 +291,33 @@ mod delivery {
         verify_with(grant, || grant.current(grant.epoch), verify_owner, clock)
     }
 
+    // This path is only for a packet that the live manual read gate
+    // already removed from the private receiver. Stop can win before the
+    // post-read proof, but it cannot grant a fresh read or relax that proof.
+    pub(super) fn verify_buffered(
+        grant: &Admission,
+        verify_owner: impl FnOnce() -> io::Result<()>,
+        clock: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<u64> {
+        verify_with(grant, || grant.current(grant.epoch) || grant.stop_tail_current(),
+            verify_owner, clock)
+    }
+
     fn verify_with(
         grant:&Admission, current:impl Fn()->bool,
         verify_owner:impl FnOnce()->io::Result<()>, clock:impl FnOnce()->io::Result<u64>,
     )->io::Result<u64>{
+        let current_error = || {
+            if grant.monitor_tail_current() {
+                // Only a proven explicit live fence may short-circuit the
+                // caller without purging that original receiver's tail.
+                grant.manual_pcm.as_ref().unwrap().closed_read_error()
+            } else {
+                grant.error()
+            }
+        };
         if !current() || grant.source_fence.observed_reason().is_some() {
-            return Err(grant.error());
+            return Err(current_error());
         }
         verify_owner()?;
         let Some((generation,_))=grant.source_fence.active_stamp()? else {
@@ -319,7 +340,7 @@ mod delivery {
         // Invalidation may race a read or the clock. Do not let that
         // packet out even if the preceding process/graph check succeeded.
         if !current() || grant.route_evidence.is_retired() {
-            return Err(grant.error());
+            return Err(current_error());
         }
         // A detected break can latch Lost before the monitor finishes
         // retiring published evidence; Lost(None) is just as terminal.
@@ -1758,6 +1779,10 @@ impl GameAudio {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
         if let Err(error) = linux::delivery_time(&self.grant) {
+            // Stop may have won inside the live proof, not only before it.
+            // Never tear down an otherwise-valid explicitly fenced tail.
+            if error.get_ref().is_some_and(|cause| cause.is::<ManualLiveReadFenced>())
+                && self.grant.monitor_tail_current() { return false; }
             // A pause only suspends PCM admission; it is not a new game
             // authorization. The same owner/wake proof must still be live.
             if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)
@@ -2894,6 +2919,14 @@ mod linux {
         delivery::verify(grant, || verify_receiver_owner(grant), || current_mono_ns(grant))
     }
 
+    fn buffered_delivery_time(grant: &Admission) -> io::Result<u64> {
+        delivery::verify_buffered(
+            grant,
+            || verify_receiver_owner_if(grant, || grant.current(grant.epoch) || grant.stop_tail_current()),
+            || current_mono_ns(grant),
+        )
+    }
+
     pub(super) struct Backend {
         clock: SampleClock,
         clock_generation:u64,
@@ -3060,7 +3093,7 @@ mod linux {
                 })?;
                 match step {
                     PcmRead::Packet(mut pcm) => {
-                        let now=delivery::validate_pcm(&mut pcm,||delivery_time(grant))?;
+                        let now=delivery::validate_pcm(&mut pcm,||buffered_delivery_time(grant))?;
                         return grant.source_fence.observe_generation(Some(generation),||{
                             self.clock.finish_live_read(grant.epoch, generation, now, rejoin, &mut pcm)
                         }).inspect_err(|_|pcm.fill(0)).map(Some);
@@ -5854,4 +5887,156 @@ mod tests {
         assert!(!old.0.current(2));
         assert!(open(&old_scope, 3, &next).is_err());
     }
+    // Independent synthetic lifecycle replay; actual recording_audio source
+    // and the exact parent packet-epoch predicate are used, no PipeWire.
+    fn m52n_pulse(sink:u32)->crate::bigpicture::system::audio_mixer::AppAudioStream {
+        use crate::bigpicture::system::audio_mixer::{AppAudioStream,PulseStreamReceipt};
+        AppAudioStream {
+            app_identity:Default::default(), stream_id:"91".into(),
+            app_name:"fixture-game".into(),binary_name:"fixture".into(),
+            app_id:Some(7),secure_pid:Some(42),pulse_receipt:Some(PulseStreamReceipt{
+                sink,serial:110,game:Some(7),process_pid:None,secure_pid:Some(42),
+                observed_gain:true,observed_mute:Some(false),track_owner:None,
+            }),volume_pct:100,muted:false,
+        }
+    }
+    fn m52n_buffer(grant:&Admission, gate:Option<&ManualPcmFence>, _layout:InputLayout,
+        clock:&mut SampleClock, chunks:&mut PcmChunks, raw:&[u8], when:u64)->io::Result<PcmRead>{
+        let mut read=||delivery::read_if_admitted(grant,||clock.observe_read(grant.epoch,when,
+            ||chunks.read_from(&mut raw.as_ref())));
+        match gate {Some(gate)=>gate.read_live(read),None=>read()}
+    }
+    #[test]
+    fn m52n_replay_to_manual_default_change_keeps_only_current_pinned_track(){
+        for layout in [InputLayout::Mono,InputLayout::Stereo] {
+            let marker=1_000_000_000u64;
+            let replay=RecordingAudioReceipt::confirm(&Scope(1,7,8,"game-output"),
+                2,owner(),true,Arc::new(||true)).unwrap();
+            let rg=&replay.0;
+            let hint=observe_pulse_route(rg,&[m52n_pulse(99)],None,false).unwrap();
+            evidence::publish(rg,evidence::sample_route(||Ok(marker),||Ok(()),||Ok(())).unwrap(),||Ok(marker)).unwrap();
+            let mut rc=SampleClock::after_drain(2,marker).unwrap();
+            let mut rbuf=PcmChunks::for_layout(layout);
+            let old_bytes=vec![0x47;layout.frame_bytes()*240];
+            assert!(matches!(m52n_buffer(rg,None,layout,&mut rc,&mut rbuf,&old_bytes,marker+5_000_000).unwrap(),PcmRead::Partial));
+            let late=delivery::finish_stop_tail(rg,0,&mut rc,||Ok(()),||Ok(marker+6_000_000),
+                |admit|if admit{Ok(rbuf.take_stop_tail())}else{rbuf.clear();Ok(None)}).unwrap().unwrap();
+            assert_eq!(late.pcm,vec![0x47;FRAME_BYTES*240]);
+            replay.revoke();
+            let gate=Arc::new(ManualPcmFence::default());
+            let manual=RecordingAudioReceipt::confirm_with_manual_fence(&Scope(1,7,8,"game-output"),
+                3,owner(),true,Arc::new(||true),Some(gate.clone())).unwrap();
+            let mg=&manual.0;
+            // A global default change which leaves the actual pinned game track
+            // on the same sink must not be confused with a source replacement.
+            assert_eq!(observe_pulse_route(mg,&[m52n_pulse(99)],Some(hint),true).unwrap(),hint);
+            assert_ne!(late.epoch,3); // Parent packet identity is exercised in its own fixture.
+            assert!(!rg.current(2) && mg.current(3));
+            let start=marker+20_000_000;
+            evidence::publish(mg,evidence::sample_route(||Ok(start),||Ok(()),||Ok(())).unwrap(),||Ok(start)).unwrap();
+            let mut mc=SampleClock::after_drain(3,start).unwrap();
+            let mut mbuf=PcmChunks::for_layout(layout);
+            let new_bytes=vec![0x29;layout.frame_bytes()*330+1];
+            assert!(matches!(m52n_buffer(mg,Some(&gate),layout,&mut mc,&mut mbuf,&new_bytes,start+7_000_000).unwrap(),PcmRead::Partial));
+            let now=Instant::now(); assert!(gate.begin_tail(now,now+std::time::Duration::from_secs(2)));
+            // Late old-route answer pins loss only to the replay receipt.
+            assert!(observe_pulse_route(rg,&[m52n_pulse(100)],Some(hint),true).is_err());
+            assert!(rg.source_fence.lost()); assert!(!mg.source_fence.lost());
+            assert!(gate.read_live::<()>(||panic!("manual stop may not read after fence")).is_err());
+            let tail=delivery::finish_stop_tail(mg,0,&mut mc,||Ok(()),||Ok(start+8_000_000),
+                |admit|if admit{Ok(mbuf.take_stop_tail())}else{mbuf.clear();Ok(None)}).unwrap().unwrap();
+            assert_eq!(tail.epoch,3); assert_eq!(tail.pts_ns,start);
+            assert_eq!(tail.pcm,vec![0x29;FRAME_BYTES*330]);
+            assert_eq!(tail.epoch,3);
+            let mut written=Vec::new();
+            mg.source_fence.submit_generation(tail.source_generation,true,||gate.write_tail(||{
+                written.extend_from_slice(&tail.pcm); Ok(())
+            })).unwrap();
+            assert_eq!(written,tail.pcm);
+            // If the physical game route really migrates, the same tail may
+            // not be submitted even if already timestamped; no late new write.
+            assert!(observe_pulse_route(mg,&[m52n_pulse(100)],Some(hint),true).is_err());
+            assert!(mg.source_fence.submit_generation(tail.source_generation,true,||gate.write_tail(||{
+                panic!("a changed pinned route may not write");
+                #[allow(unreachable_code)] Ok(())
+            })).is_err());
+        }
+    }
+    fn m52n_full_prefence_packet(layout:InputLayout){
+        {
+            let start=2_000_000_000;
+            let gate=Arc::new(ManualPcmFence::default());
+            let receipt=RecordingAudioReceipt::confirm_with_manual_fence(
+                &Scope(1,7,8,"game-output"),3,owner(),true,Arc::new(||true),Some(gate.clone())).unwrap();
+            let grant=&receipt.0;
+            let hint=observe_pulse_route(grant,&[m52n_pulse(99)],None,false).unwrap();
+            evidence::publish(grant,evidence::sample_route(||Ok(start),||Ok(()),||Ok(())).unwrap(),||Ok(start)).unwrap();
+            let mut clock=SampleClock::after_drain(3,start).unwrap(); let mut chunks=PcmChunks::for_layout(layout);
+            let raw=vec![0x21;layout.chunk_bytes()];
+            // Backend::next read phase: a complete block has left PcmChunks.
+            let PcmRead::Packet(mut pcm)=m52n_buffer(grant,Some(&gate),layout,&mut clock,&mut chunks,&raw,start+20_000_000).unwrap() else{panic!("full block")};
+            assert_eq!(pcm,vec![0x21;CHUNK_BYTES]); assert!(chunks.0.is_empty());
+            let now=Instant::now(); assert!(gate.begin_tail(now,now+std::time::Duration::from_secs(2)));
+            // Same observed route, only global default may change. No physical
+            // route/source fault, permission revocation or clock rollback.
+            assert!(observe_pulse_route(grant,&[m52n_pulse(99)],Some(hint),true).is_ok());
+            // Exact next() buffered packet verification and clock commit.
+            let now_ns=delivery::validate_pcm(&mut pcm,||delivery::verify_buffered(
+                grant,||Ok(()),||Ok(start+20_000_000))).unwrap();
+            let packet=grant.source_fence.observe_generation(Some(0),||clock.finish_live_read(
+                3,0,now_ns,None,&mut pcm)).unwrap();
+            assert_eq!(packet.pcm,vec![0x21;CHUNK_BYTES]);
+            assert_eq!((packet.epoch,packet.pts_ns,packet.end_ns()),(3,start,Some(start+20_000_000)));
+            // The held packet is separate from the now-empty receiver tail.
+            assert!(delivery::finish_stop_tail(grant,0,&mut clock,||Ok(()),||Ok(start+21_000_000),
+                |admit|if admit{Ok(chunks.take_stop_tail())}else{chunks.clear();Ok(None)}).unwrap().is_none());
+            let mut written=Vec::new();
+            grant.source_fence.submit_generation(packet.source_generation,true,||gate.write_tail(||{
+                written.extend_from_slice(&packet.pcm);Ok(())
+            })).unwrap();
+            assert_eq!(written,vec![0x21;CHUNK_BYTES]);
+            assert!(gate.read_live::<()>(||panic!("no new read")).is_err());
+            assert!(observe_pulse_route(grant,&[m52n_pulse(100)],Some(hint),true).is_err());
+            assert!(grant.source_fence.submit_generation(packet.source_generation,true,||
+                gate.write_tail::<()>(||panic!("real route change cannot write"))).is_err());
+        }
+    }
+
+    #[test]
+    fn m52n_full_prefence_packet_should_not_be_discarded_mono(){m52n_full_prefence_packet(InputLayout::Mono);}
+    #[test]
+    fn m52n_full_prefence_packet_should_not_be_discarded_stereo(){m52n_full_prefence_packet(InputLayout::Stereo);}
+
+
+    #[test]
+    fn m52n_buffered_delivery_requires_real_current_proof_and_does_not_reopen_live_gate(){
+        for fault in ["route","owner","wake","expired","gate","scope"] {
+            let live=Arc::new(AtomicBool::new(true));let witness=live.clone();
+            let (receipt,gate,mut clock,mut chunks)=buffered_audio_with_scope(
+                Arc::new(move||witness.load(Ordering::Acquire)));
+            let g=&receipt.0;
+            // Complete existing 24-frame prefix while still live.
+            let raw=vec![0x54;(960-24)*FRAME_BYTES];
+            let PcmRead::Packet(mut pcm)=m52n_buffer(g,Some(&gate),InputLayout::Stereo,&mut clock,
+                &mut chunks,&raw,M30Q_ORIGIN+20_000_000).unwrap() else {panic!("full packet")};
+            let now=Instant::now();assert!(gate.begin_tail(now,now+std::time::Duration::from_secs(2)));
+            // Live recheck identifies the explicit fence, without purging.
+            let e=delivery::verify(g,||panic!("no live owner check"),||panic!("no live clock")).unwrap_err();
+            assert!(e.get_ref().is_some_and(|c|c.is::<ManualLiveReadFenced>()));
+            assert!(g.monitor_tail_current());
+            match fault {
+                "route"=>g.source_fence.retire_observed_source_loss("changed output"),
+                "gate"=>gate.retire(),
+                "scope"=>live.store(false,Ordering::Release),
+                _=>{},
+            }
+            let result=delivery::validate_pcm(&mut pcm,||delivery::verify_buffered(g,
+                ||if fault=="owner"{Err(denied("owner lost"))}else{Ok(())},
+                ||match fault{"wake"=>Err(denied("wake changed")),
+                    "expired"=>Ok(M30Q_ORIGIN+650_000_001),_=>Ok(M30Q_ORIGIN+21_000_000)}));
+            assert!(result.is_err(),"{fault}");
+            assert!(pcm.iter().all(|&b|b==0),"{fault} left PCM");
+        }
+    }
+
 }

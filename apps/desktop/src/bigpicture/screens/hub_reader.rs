@@ -418,6 +418,21 @@ fn native_reader_scroll(presses: &[(Press, bool)], scale: f32) -> f32 {
     delta
 }
 
+// A covered, discarded or Back-blocked paint cannot consume the semantic
+// return witness. HubView also consumes the saved scroll only from a live
+// list. Defer a transient missing/empty receipt until the same visible visit.
+fn retire_reader_list_return(live: bool, discard: impl FnOnce() -> bool) -> bool {
+    live && discard()
+}
+
+// The frame which retires a missing anchor may still carry an A addressed to
+// the previous focus. Drain that edge and keep it exclusive over a coincident
+// pointer; only a new confirm on the witnessed list can open another row.
+fn reader_confirm_edge(pressed: bool, focus: Option<Id>, retired: bool) -> (Option<Id>, bool) {
+    let edge = pressed.then_some(focus).flatten();
+    (if retired { None } else { edge }, edge.is_some())
+}
+
 // A deliberate scroll can take over from a return anchor that never came
 // back (for example, a refreshed guide list is now an error page). Keep the
 // anchor until the same body has actually painted and no other input owns it.
@@ -731,7 +746,10 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     let manual_scroll = body_input && uninterrupted
         && (scroll_delta != 0.0 || ctx.input(|i| i.smooth_scroll_delta.y != 0.0
             || (i.pointer.primary_down() && i.pointer.delta() != egui::Vec2::ZERO)));
-    if reader.view.discard_reader_list_return(visit.key(), &f.app.state, manual_scroll) {
+    let return_retired = retire_reader_list_return(live, || {
+        reader.view.discard_reader_list_return(visit.key(), &f.app.state, manual_scroll)
+    });
+    if return_retired {
         reader.requested_focus = None;
     }
     if !body_input {child.disable();}
@@ -739,14 +757,12 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         matches!(e,egui::Event::Key{key:egui::Key::Enter|egui::Key::Escape,pressed:true,repeat:false,modifiers,..} if modifiers.is_none())));
     // Focus::item also handles pointers. Snapshot the single A edge before a
     // pointer on another tile can change the focused ID during layout.
-    let mut confirm = if body_input && !bp.focus.moved && bp.focus.take_press() {
-        bp.focus.current
-    } else {
-        None
-    };
-    // One hardware confirmation owns this batch. A coincident pointer on
-    // a different row cannot enqueue an early retry before that A resolves.
-    let controller_confirm_pending = confirm.is_some();
+    let pressed = body_input && !bp.focus.moved && bp.focus.take_press();
+    // One hardware confirmation owns this batch, including an A drained
+    // with the now-invalid return witness. A coincident pointer cannot
+    // enqueue a second choice before that A resolves.
+    let (mut confirm, controller_confirm_pending) =
+        reader_confirm_edge(pressed, bp.focus.current, return_retired);
     let desired = reader.requested_focus;
     let return_pending = reader.view.reader_list_return_waiting(visit.key(), &f.app.state);
     let mut recovered = false;
@@ -1061,6 +1077,38 @@ mod tests {
         let mut other_login = ReaderRowsPaint::new(scope.with("different"), 9);
         let (stable, _) = other_login.record(Some(&painted), row, rect, new_press, true, false);
         assert!(!reader_pointer_replaces_anchor(Some(missing), row, rect, stable, new_press));
+    }
+
+    #[test]
+    fn m52v_reader_covered_empty_does_not_retire_return_or_replay_a_on_visible_removal() {
+        let anchor = Id::new("synthetic-guide-1001-creator-73");
+        let replacement = Id::new("synthetic-guide-1002-creator-88");
+        let mut requested = Some(anchor);
+        let mut checked = 0;
+        // While covered, no empty receipt is allowed to spend the return
+        // token. A later visible exact reappearance still owns its offset.
+        for live in [false, false, true] {
+            let retired = retire_reader_list_return(live, || {
+                checked += 1;
+                !live // hidden empty; fresh visible list still contains the anchor
+            });
+            if retired { requested = None; }
+            assert!(!retired);
+            assert_eq!(requested, Some(anchor));
+        }
+        assert_eq!(checked, 1);
+
+        // A visible definitive absence retires only on its own pass.
+        let retired = retire_reader_list_return(true, || true);
+        if retired { requested = None; }
+        assert_eq!(requested, None);
+        // Automatic fallback focus must not turn old A into another article.
+        let (confirm, pointer_owned_by_a) = reader_confirm_edge(true, Some(replacement), retired);
+        assert_eq!(confirm, None);
+        assert!(pointer_owned_by_a);
+        assert_eq!(reader_confirm_edge(false, Some(replacement), false), (None,false));
+        assert_eq!(reader_confirm_edge(true, Some(replacement), false), (Some(replacement),true));
+        assert_eq!(reader_confirm_edge(true, None, false), (None,false));
     }
 
     #[test]
