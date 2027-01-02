@@ -53,6 +53,32 @@ struct Touch { rect: Rect, frame: u64 }
 #[derive(Clone, Copy)]
 enum PreviewEdge { Direction(Dir), Confirm }
 
+// egui's aggregate pointer position discards intermediate positions and
+// native cancellation. Witness the whole projected contact on this cap or
+// Back rect, not just its endpoints. A move out and back in one raw batch
+// is still a drag; the shared projection rejects cancelled/ambiguous batches.
+fn preview_contact_inside(events: &[egui::Event], rect: Rect, held_before: bool) -> bool {
+    use egui::{Event, PointerButton, TouchPhase};
+    if crate::bigpicture::input::primary_projection(events, held_before).retired.is_some() {
+        return false;
+    }
+    let mut held = held_before;
+    for event in events {
+        match *event {
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
+                if (held || pressed) && !rect.contains(pos) { return false; }
+                held = pressed;
+            }
+            Event::PointerMoved(pos) if held && !rect.contains(pos) => return false,
+            Event::Touch { pos, phase: TouchPhase::Start | TouchPhase::Move | TouchPhase::End, .. }
+                if !rect.contains(pos) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+
 #[derive(Default)]
 struct PreviewKeys {
     keyboard: Option<osk::ThemePreviewState>,
@@ -118,12 +144,16 @@ impl PreviewKeys {
     ) -> Option<osk::ThemePreviewHit> {
         let (pos, pressed, down, released) = ctx.input(|i| (i.pointer.interact_pos(),
             i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released()));
-        let at_pointer = (exact && !back)
+        let held_before = self.held.is_some();
+        let valid_batch = ctx.input(|i| crate::bigpicture::input::primary_projection(
+            &i.raw.events, held_before).retired.is_none());
+        let at_pointer = (exact && !back && valid_batch)
             .then(|| pos.and_then(|pos| painted.hits.iter().find(|h| h.rect.contains(pos)).copied()))
-            .flatten();
+            .flatten()
+            .filter(|hit| ctx.input(|i| preview_contact_inside(&i.raw.events, hit.rect, held_before)));
         let chosen = self.actual_touch(frame, at_pointer, pressed, down, released);
         let edge = self.edge.take().filter(|(seen, _)|
-            *seen == frame && exact && !contact && !back && self.held.is_none());
+            *seen == frame && exact && valid_batch && !contact && !back && self.held.is_none());
         match (chosen, edge.map(|(_, edge)| edge)) {
             (Some(hit), _) => Some(hit),
             (None, Some(PreviewEdge::Confirm)) =>
@@ -500,7 +530,8 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     let (pos,pressed,down,released)=ui.input(|i|(i.pointer.interact_pos(),i.pointer.primary_pressed(),
         i.pointer.primary_down(),i.pointer.primary_released()));
     let hit = close.is_positive() && p.clip_rect().contains_rect(close);
-    let close_now = visit.touch_close(frame,close,pos,pressed,down,released,stable && hit);
+    let back_path = ctx.input(|i| preview_contact_inside(&i.raw.events, close, visit.touch.is_some()));
+    let close_now = visit.touch_close(frame,close,pos,pressed,down,released,stable && hit && back_path);
     if close_now { finish(bp,&ctx,visit,true); return; }
     if let Some(painted) = painted {
         if ui.is_visible() && !ctx.will_discard() && ctx.current_pass_index() == 0 {
@@ -2069,6 +2100,97 @@ mod tests {
             textures.finish(&mut out);
         }
     }
+
+    #[test]
+    fn m51d_preview_rejects_out_and_back_raw_drag_and_cancel_before_new_contact() {
+        use OskInputLanguage::{EnUsQwerty, FrFrAzerty};
+        use egui::{Event, PointerButton, Modifiers, TouchPhase};
+        for (scale, dpr, scale_pct) in [(0.75, 1.0, 75), (1.0, 1.42, 100), (1.5, 1.42, 125)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let prefs = OskPreferences {
+                current_layout: Some(EnUsQwerty),
+                enabled_languages: vec![EnUsQwerty, FrFrAzerty],
+                scale_pct,
+                ..Default::default()
+            };
+            let screen = Rect::from_min_size(pos2(0.,0.),vec2(1100.,740.));
+            let board = screen.shrink2(vec2(30.,100.));
+            let theme = ui::Theme::default();
+            let mut keyboard = osk::ThemePreviewState::new(&prefs);
+            let mut keys = PreviewKeys::default();
+            let mut prior = None;
+            let cap = Id::unique(("bp-osk-k", 2usize, 1usize));
+            let mut frame = |events: Vec<Event>| {
+                let mut chosen = None;
+                let mut hit = None;
+                let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let painted = keyboard.paint(ui, &theme, board, scale).unwrap();
+                    hit = painted.hits.iter().find(|h| h.id==cap).copied();
+                    let now=ctx.cumulative_frame_nr();
+                    let exact=prior.as_ref().is_some_and(|old| PreviewKeys::same_surface(old,&painted));
+                    if !exact { keys.held=None; }
+                    chosen=keys.choose_painted_key(&ctx,&painted,now,exact,picker_pointer_active(ui),false);
+                    if let Some(h)=chosen { assert!(!keyboard.activate(h)); }
+                    prior=Some(painted);
+                });
+                crate::test_textures::finish_frame(&ctx,&mut out);
+                (hit.unwrap(),chosen)
+            };
+            let (hit,_)=frame(vec![]);
+            let from=hit.rect.center();
+            let outside=hit.rect.right_center()+vec2(5.,0.);
+            let button=|pressed|Event::PointerButton{pos:from,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+            let touch=|pos,phase|Event::Touch{device_id:egui::TouchDeviceId(1),id:egui::TouchId(1),pos,phase,force:None};
+
+            assert!(frame(vec![Event::PointerMoved(from),button(true),touch(from,TouchPhase::Start)]).1.is_none());
+            // Both endpoints are the same real cap, but the raw release batch
+            // left its rectangle. It must not send an input to the preview.
+            assert!(frame(vec![Event::PointerMoved(outside),touch(outside,TouchPhase::Move),
+                Event::PointerMoved(from),button(false),touch(from,TouchPhase::End)]).1.is_none());
+            frame(vec![]);
+            assert!(frame(vec![Event::PointerMoved(from),button(true),touch(from,TouchPhase::Start)]).1.is_none());
+            assert!(frame(vec![button(false),touch(from,TouchPhase::Cancel)]).1.is_none());
+            frame(vec![]);
+            // A new independent contact on today's cap is still admitted.
+            assert!(frame(vec![Event::PointerMoved(from),button(true),touch(from,TouchPhase::Start)]).1.is_none());
+            assert_eq!(frame(vec![button(false),touch(from,TouchPhase::End)]).1,Some(hit));
+        }
+    }
+
+    #[test]
+    fn m51d_preview_back_drag_does_not_close_or_steal_root_anchor() {
+        use egui::{Event, TouchPhase};
+        private_preview_fixture(|| {
+            for text_pct in [75, 100, 150] {
+                PreviewHarness::with_open(i18n::Lang::French, OskInputLanguage::FrFrAzerty, 1.0, |h| {
+                    h.bp.settings.accessibility_cfg.ui_text_scale_pct = text_pct;
+                    let before = h.bp.settings.osk_prefs.clone();
+                    h.frame(vec![], None, None);
+                    let back = h.frame(vec![], None, None).notices[1].expect("actual Back row");
+                    let p = back.center();
+                    let out = back.right_center() + vec2(7.,0.);
+                    h.frame(PreviewHarness::touch(p,true),None,None);
+                    let mut release = vec![
+                        Event::PointerMoved(out),
+                        Event::Touch { device_id:egui::TouchDeviceId(1), id:egui::TouchId(1),
+                            phase:TouchPhase::Move, pos:out, force:None },
+                    ];
+                    release.extend(PreviewHarness::touch(p,false));
+                    h.frame(release,None,None);
+                    assert!(h.bp.settings.keyboard_preview.is_open(), "drag must not dismiss");
+                    h.frame(vec![],None,None);
+                    h.frame(vec![],Some(Press::B),None);
+                    assert!(!h.bp.settings.keyboard_preview.is_open());
+                    assert_eq!(h.bp.settings.last_focus,Some(osk_position_dropdown::theme_preview_focus_id()));
+                    assert_eq!(h.bp.settings.osk_prefs,before);
+                });
+            }
+        });
+    }
+
 
     #[test]
     fn w52_preview_stale_language_and_composition_retire_same_position_targets() {

@@ -19,6 +19,12 @@ enum Sample {
     Observed(Option<OutputOrigin>, DuplexReadback),
 }
 
+enum Acceptance {
+    Unchanged,
+    Observed(VoiceDuplexReadback),
+    Expired(tokio::time::Instant),
+}
+
 #[derive(Default)]
 pub(super) struct Tracker {
     origin: Option<Origin>,
@@ -191,31 +197,42 @@ impl Runner {
         // engine sample; a delayed acceptance may not renew old evidence.
         let sampled_at = std::time::Instant::now();
         let sampled_wall = std::time::SystemTime::now();
-        let sample = self.with_duplex_engine(machine, call, &proof, |engine| {
-            self.duplex.sample(now, force, &proof, || output_origin(engine),
-                || engine.duplex_readback(&proof))
+        // The engine and PTT key can retire a proof between sampling and
+        // acceptance, even before their actor event arrives. Close the
+        // observation (including the cached fast path) under that exact
+        // permit. The callback only changes a private in-memory projection.
+        let mut tracker = std::mem::take(&mut self.duplex);
+        let acceptance = self.with_duplex_engine(machine, call, &proof, |engine| {
+            let sample = tracker.sample(now, force, &proof, || output_origin(engine),
+                || engine.duplex_readback(&proof))?;
+            engine.with_current_input_capture(&proof, || match sample {
+                Sample::Unchanged => Acceptance::Unchanged,
+                Sample::Observed(output, read) => {
+                    let accepted = tokio::time::Instant::now();
+                    match tracker.observe_readback(call, Origin { input: proof.clone(), output }, read,
+                        accepted, sampled_at, sampled_wall, std::time::Instant::now(), std::time::SystemTime::now())
+                    {
+                        Some(observed) => Acceptance::Observed(observed),
+                        None => Acceptance::Expired(accepted),
+                    }
+                }
+            })
         }).flatten();
-        let (output, read) = match sample {
-            Some(Sample::Unchanged) => return false,
-            Some(Sample::Observed(output, read)) => (output, read),
-            None => {
+        self.duplex = tracker;
+        let observed = match acceptance {
+            Some(Acceptance::Unchanged) => return false,
+            Some(Acceptance::Observed(observed)) => observed,
+            invalid => {
                 let changed = self.retire_duplex(machine);
-                // A surviving exact capture may still have a temporary output
-                // transition. Retry only the in-memory observation, not an edit.
-                self.duplex.due = Some(now + POLL);
+                // Preserve the existing bounded in-memory retry, not an edit.
+                let retry_from = match invalid {
+                    Some(Acceptance::Expired(accepted)) => accepted,
+                    _ => now,
+                };
+                self.duplex.due = Some(retry_from + POLL);
                 return changed;
             }
         };
-        let accepted_at = std::time::Instant::now();
-        let accepted_wall = std::time::SystemTime::now();
-        let accepted = tokio::time::Instant::now();
-        let Some(observed) = self.duplex.observe_readback(call, Origin { input: proof, output }, read,
-            accepted, sampled_at, sampled_wall, accepted_at, accepted_wall)
-            else {
-                let changed = self.retire_duplex(machine);
-                self.duplex.due = Some(accepted + POLL);
-                return changed;
-            };
         let scope = observed.scope;
         let rb = &mut machine.settings.readback;
         let changed = rb.duplex != Some(observed) || rb.duplex_stream != scope.stream;

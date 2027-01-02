@@ -536,6 +536,38 @@ impl GameBackspaceDomain {
     }
 }
 
+
+// The editor, not the shared painted cap, owns a native primary release.
+// The shared pointer guard may clear after a neutral paint, but a late UP
+// after focus loss or a replacement still needs this editor's own DOWN.
+#[derive(Default)]
+struct GameReleaseOwner {
+    frame: Option<(egui::ViewportId, u64)>,
+    held: bool,
+    rejected: bool,
+}
+impl GameReleaseOwner {
+    fn retire(&mut self) {
+        self.held = false;
+    }
+
+    fn reject_orphan(&mut self, ctx: &egui::Context) -> bool {
+        let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+        if self.frame == Some(stamp) {
+            return self.rejected;
+        }
+        let held = self.held && self.frame.is_some_and(|(view, frame)|
+            view == stamp.0 && frame.checked_add(1) == Some(stamp.1));
+        let projection = ctx.input(|i|
+            super::super::input::primary_projection(&i.raw.events, held));
+        self.rejected = projection.up_edge && !held
+            && (!projection.down_edge || projection.retired.is_some());
+        self.held = !self.rejected && projection.retired.is_none() && projection.held_after;
+        self.frame = Some(stamp);
+        self.rejected
+    }
+}
+
 pub(super) struct Editor {
     osk: OskState,
     floating_dock: Option<(egui::ViewportId, bool)>,
@@ -550,6 +582,7 @@ pub(super) struct Editor {
     prefs_cache: OskPrefsCache,
     physical: DraftTextInput,
     physical_backspace: Option<GameBackspaceDomain>,
+    game_release_owner: GameReleaseOwner,
     // egui may replay the same RawInput across layout passes.
     retired_game_frame: Option<u64>,
     // A game viewport can lose keyboard focus without a destination change.
@@ -601,6 +634,7 @@ impl Editor {
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
             physical_backspace: None,
+            game_release_owner: GameReleaseOwner::default(),
             retired_game_frame: None,
             game_blurred: false,
             game_refocus_frame: None,
@@ -668,6 +702,7 @@ impl Editor {
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
             physical_backspace: None,
+            game_release_owner: GameReleaseOwner::default(),
             retired_game_frame: None,
             game_blurred: false,
             game_refocus_frame: None,
@@ -816,6 +851,7 @@ impl Editor {
     // retire all physical/pointer state immediately, not when it is consumed.
     fn release_input(&mut self) {
         self.physical_backspace=None;
+        self.game_release_owner.retire();
         self.draft_touch = None;
         self.draft_touch_frame = None;
         self.draft_surface = None;
@@ -864,6 +900,7 @@ impl Editor {
     }
 
     fn discard_draft(&mut self) {
+        self.game_release_owner.retire();
         self.floating_dock = None;
         self.physical_backspace=None;
         self.draft_touch = None;
@@ -1352,7 +1389,13 @@ impl Editor {
         }
         let field_reentry = game_layer && self.can_edit()
             && std::mem::take(&mut self.game_field_reentry_pending);
-        if refocus || field_reentry {
+        // A delayed UP can outlast both the first refocus and any number
+        // of neutral paints. It cannot lend a queued A/RT/B or IME batch
+        // to a game editor that never accepted that contact's DOWN.
+        let orphan_release = game_layer && !refocus && !field_reentry
+            && self.retired_game_frame != Some(frame)
+            && self.game_release_owner.reject_orphan(ui.ctx());
+        if refocus || field_reentry || orphan_release {
             // This frame (including subsequent layout passes) belongs to
             // neither the old focus nor a fresh edit after the transition.
             self.retire_game_frame(ui.ctx());
@@ -3603,6 +3646,80 @@ mod tests {
                 assert_eq!(editor.take_submission().and_then(|s| s.wayland_commit).as_deref(), Some("seed"));
                 assert!(editor.take_submission().is_none());
             }
+        }
+    }
+
+
+    #[test]
+    fn m51d_game_release_owner_survives_neutral_after_retirement_without_blocking_fresh_taps() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let mut owner = GameReleaseOwner::default();
+        let at = pos2(30.0, 40.0);
+        let edge = |pressed| Event::PointerButton {
+            pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut frame = |owner: &mut GameReleaseOwner, events, expected| {
+            let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                assert_eq!(owner.reject_orphan(ui.ctx()), expected);
+                assert_eq!(owner.reject_orphan(ui.ctx()), expected, "same-frame replay");
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        };
+        frame(&mut owner, vec![edge(true)], false);
+        owner.retire();
+        frame(&mut owner, vec![], false);
+        frame(&mut owner, vec![], false);
+        frame(&mut owner, vec![edge(false)], true);
+        frame(&mut owner, vec![edge(true)], false);
+        frame(&mut owner, vec![edge(false)], false);
+        frame(&mut owner, vec![edge(true), edge(false)], false);
+        frame(&mut owner, vec![], false);
+        // A new Editor has no predecessor's Down, even with same geometry.
+        let mut replacement = GameReleaseOwner::default();
+        frame(&mut replacement, vec![], false);
+        frame(&mut replacement, vec![edge(false)], true);
+        frame(&mut replacement, vec![], false);
+        frame(&mut replacement, vec![edge(true), edge(false)], false);
+    }
+
+    #[test]
+    fn m51d_late_game_up_after_neutral_cannot_submit_old_or_current_draft() {
+        use egui::{Event, ImeEvent};
+        use OskInputLanguage::EnUsQwerty;
+        for replaced in [false, true] {
+            let mut frames = W53GameFrames::new(1.0, EnUsQwerty);
+            let mut editor = w53_native_fixture("retained");
+            frames.press(&mut editor, vec![], vec![]);
+            frames.press(&mut editor, vec![], vec![]);
+            let cancel = frames.ctx.read_response(Id::unique(("bp-osk-k", 4usize, 6usize)))
+                .expect("visible Cancel cap").rect.center();
+            frames.press(&mut editor, vec![], g11_touch(cancel, true));
+            frames.press(&mut editor, vec![], vec![Event::Ime(ImeEvent::Preedit {
+                text: "preedit".repeat(32), active_range_chars: None,
+            })]);
+            editor.note_native_focus_lost();
+            if replaced {
+                assert!(editor.change(Status::Lost));
+                assert!(editor.take_submission().is_none());
+                editor = w53_native_fixture("replacement");
+            }
+            let expected = if replaced { "replacement" } else { "retained" };
+            // The host's neutral/refocus frames can precede the actual old Up.
+            frames.press(&mut editor, vec![], vec![]);
+            frames.press(&mut editor, vec![], vec![]);
+            frames.press(&mut editor, vec![], vec![Event::Ime(ImeEvent::Commit("preedit".repeat(32))),
+                Event::Text("preedit".repeat(32))]);
+            frames.press(&mut editor, vec![], vec![]);
+            frames.press(&mut editor, vec![Press::Rt], g11_touch(cancel, false));
+            assert!(!editor.closed && editor.take_submission().is_none());
+            assert_eq!(editor.draft, expected);
+            frames.press(&mut editor, vec![], vec![Event::Text("\u{754c}\u{1f469}\u{200d}\u{1f4bb}".into())]);
+            let expected = format!("{expected}\u{754c}\u{1f469}\u{200d}\u{1f4bb}");
+            assert_eq!(editor.draft, expected);
+            frames.press(&mut editor, vec![Press::Rt], vec![]);
+            assert_eq!(editor.take_submission().unwrap().wayland_commit.as_deref(), Some(expected.as_str()));
+            assert!(editor.take_submission().is_none());
         }
     }
 

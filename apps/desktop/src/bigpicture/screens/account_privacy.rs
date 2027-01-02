@@ -345,6 +345,17 @@ impl Panel {
         true
     }
 
+    /// Publish the same proof as the actionable summary before painting.
+    /// The observation changes even when its privacy booleans happen to match.
+    fn present_readback(&mut self, read: PrivateAppReadback) {
+        if !self.presentation.as_ref().is_some_and(|old| old.same_observation(&read)) {
+            self.presentation = Some(read);
+            self.observation = self.observation.wrapping_add(1);
+            self.dlc_expanded = false;
+            self.bump();
+        }
+    }
+
     /// Only a real actor result with a fresh current selection is positive.
     /// A queued send or old boolean is never rendered as the applied value.
     pub(in crate::bigpicture) fn status(&mut self, state: &State) -> Status {
@@ -370,12 +381,17 @@ impl Panel {
             }
             // The oneshot alone cannot authorize a value. Wait for the same
             // watch to publish its current owner/epoch/selection witness.
+            let mut published = None;
             let observed = match self.watch.as_ref().map(PrivateAppWatch::state) {
                 Some(PrivateAppViewState::Ready(read)) => match readback_status(&read, scope, state) {
-                    Some(summary) => match pending.dlc {
-                        Some(id) if read.is_private(id) == Some(pending.desired) => summary,
-                        Some(_) => Status::Mismatch,
-                        None => change_status(pending.desired, summary),
+                    Some(summary) => {
+                        let result = match pending.dlc {
+                            Some(id) if read.is_private(id) == Some(pending.desired) => summary,
+                            Some(_) => Status::Mismatch,
+                            None => change_status(pending.desired, summary),
+                        };
+                        if matches!(result, Status::Ready { .. }) { published = Some(read); }
+                        result
                     },
                     None => Status::Unconfirmed,
                 },
@@ -388,6 +404,7 @@ impl Panel {
                 Status::Applying => {}
                 Status::Ready { .. } => {
                     self.pending = None;
+                    if let Some(read) = published { self.present_readback(read); }
                     self.bump();
                 }
                 reason => self.fail(reason),
@@ -428,12 +445,7 @@ impl Panel {
                         self.fail(Status::Expired);
                         return Status::Expired;
                     }
-                    if !self.presentation.as_ref().is_some_and(|old| old.same_observation(&read)) {
-                        self.presentation = Some(read);
-                        self.observation = self.observation.wrapping_add(1);
-                        self.dlc_expanded = false;
-                        self.bump();
-                    }
+                    self.present_readback(read);
                     status
                 } else {
                     self.fail(Status::Expired);
@@ -459,7 +471,7 @@ impl Panel {
 
     pub(in crate::bigpicture) fn begin_review(&mut self, scope: Scope, state: &State,
         frame: u64, opener: Id, desired: bool) -> bool {
-        if self.reviewing() || self.pending.is_some() { return false; }
+        if self.reviewing() || self.pending.is_some() || self.frame != Some(frame) { return false; }
         #[cfg(test)]
         if let Some((saved_scope, saved_status)) = self.synthetic_status {
             if self.scope != Some(scope) || saved_scope != scope || !scope.current(state)
@@ -476,6 +488,12 @@ impl Panel {
             return true;
         }
         let Some(readback) = self.readback(scope, state) else { return false };
+        // Like an individual DLC row, the primary and alignment controls
+        // belong to the exact Get observation painted for this gesture.
+        // A newer watch value cannot reinterpret a previously shown offer.
+        if !self.presentation.as_ref().is_some_and(|p| p.same_observation(&readback)) {
+            return false;
+        }
         let Some(status) = readback_status(&readback, scope, state) else { return false };
         let Some(mode) = review_mode_for_status(status, desired) else { return false };
         self.bump();
@@ -1108,6 +1126,54 @@ mod tests {
                 assert!(!panel.reviewing());
             }
         }
+    }
+
+    #[test]
+    fn m51d_timeout_reopen_cannot_adopt_an_old_visibility_control() {
+        use client::{Event, Link};
+        use client::profile_edit::private_apps::{PrivateAppChangeError as C, PrivateAppError as R};
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Apps(vec![model::OwnedApp {
+            app_id: 42, kind: "game".into(), ..Default::default()
+        }]));
+        let old = scope(7, 9, 42, 1);
+        let live = scope(7, 9, 42, 2);
+        publish_license(&mut state, old, &[42]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        let opener = Id::unique("m51d-privacy-fixture");
+        let ready = Status::Ready { private: true, dlc: 1, mixed: true };
+        let mut panel = Panel::default();
+        panel.enter(Some(old), 10);
+        panel.inject_test_status(old, ready);
+        panel.inject_test_pending_error(false, PrivateAppActorError::Change(
+            C::ReadbackUnconfirmed(R::Timeout),
+        ));
+        assert_eq!(panel.status(&state), Status::Unconfirmed);
+        assert!(!panel.begin_review(old, &state, 10, opener, false));
+
+        panel.enter(Some(live), 11);
+        assert_eq!(panel.status(&state), Status::Unread);
+        panel.inject_test_status(live, ready);
+        // A fresh observation in the new visit does not renew an old painted
+        // control, even if the app and requested visibility are identical.
+        assert!(!panel.begin_review(live, &state, 10, opener, true));
+        assert!(!panel.reviewing());
+        assert!(panel.begin_review(live, &state, 11, opener, true));
+        assert_eq!(panel.review_details().map(|r| r.3), Some(ReviewMode::AlignDlcToGame));
+        assert_eq!(panel.cancel_review(), Some(opener));
+        assert!(panel.begin_review(live, &state, 11, opener, false));
+        assert_eq!(panel.review_details().map(|r| r.3), Some(ReviewMode::Invert));
+        let rev = panel.revision();
+        state.apply(&Event::Link(Link::Offline));
+        panel.enter(None, 12);
+        assert_eq!(panel.status(&state), Status::Unavailable);
+        assert!(!panel.confirm(Some(live), &state, &client, 12, rev));
+        assert!(panel.take_test_confirm_writes().is_empty());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

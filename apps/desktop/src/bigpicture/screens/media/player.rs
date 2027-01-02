@@ -1749,6 +1749,12 @@ fn visible_rail_geometry(ui: &Ui, rail: Rect, axis: Rect, clip: Rect, scale: f32
     TimelineGeometry::new(rail, axis, ui.ctx().pixels_per_point(), scale)
 }
 
+fn player_fresh_controller(ui: &Ui, root_fresh: bool) -> bool {
+    root_fresh && !ui.input(|i| i.events.iter().any(|event| matches!(event,
+        egui::Event::Key { key: egui::Key::Enter | egui::Key::Space,
+            pressed: true, repeat: true, .. })))
+}
+
 fn edit_rail(
     draft: &mut Option<RailDraft>,
     pointer: &mut TimelinePointer<RailView>,
@@ -1762,6 +1768,7 @@ fn edit_rail(
     proof: Option<FrameProof>,
     timeline: Option<RailRange>,
     seek_window: Option<SeekWindow>,
+    fresh_controller: bool,
 ) -> (bool, bool, Option<f64>) {
     let current = proof.zip(timeline).and_then(|(proof, timeline)| {
         let geometry = visible_rail_geometry(ui, rail, axis, clip, scale)?;
@@ -1807,7 +1814,8 @@ fn edit_rail(
         if focus.current != Some(id) {
             *draft = None;
         }
-        if continuous && !pressed && !down && !released && focus.controller_press_on(id) && !focus.moved {
+        if !fresh_controller && focus.controller_press_on(id) { focus.take_press(); }
+        if continuous && fresh_controller && !pressed && !down && !released && focus.controller_press_on(id) && !focus.moved {
             focus.take_press();
             if let Some(draft) = draft.take() {
                 target = Some(draft.target);
@@ -2370,6 +2378,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             t!("Loading…"), w::font(20.0 * scale), f.t.text_dim, stage.width());
     }
 
+    let fresh_controller = player_fresh_controller(ui, bp.recording_fresh_a);
     if s.selection.is_some() {
         let range = s.selection.as_ref().expect("selection header").key.range;
         let paint_header = |s: &Session| {
@@ -2440,7 +2449,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         }
         let (seek_focus, seek_pointer, seek) = edit_rail(
             &mut s.seek_draft, &mut s.seek_pointer, &mut bp.focus, ui, seek_id,
-            rail, axis, clip, scale, proof, timeline, Some(window),
+            rail, axis, clip, scale, proof, timeline, Some(window), fresh_controller,
         );
         let readback = timeline.map_or_else(|| "–:– / –:–".into(), |timeline|
             selection_time_label(timeline, s.seek_draft, |text| rail_label_fits(&painter, rail, scale, text)));
@@ -2464,14 +2473,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                 let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
                 let observed = visible_selection_pointer(ui, id, rect, clip, view.is_some(), clicked, down);
                 let pointer_action = s.button_gestures[i].observe(frame_nr, view, sample, observed, focus_before, bp.focus.current);
-                let atomic_confirm = continuous && eligible && focused_press && hit.activated && !pointer_busy
+                let atomic_confirm = continuous && eligible && fresh_controller && focused_press && hit.activated && !pointer_busy
                     && !hit.response.as_ref().is_some_and(|r| r.clicked());
                 if chosen.is_none() && (pointer_action == Some(intent) || atomic_confirm) {
                     chosen = Some(PlaybackAction::Button(intent));
                 }
             } else {
                 let eligible = active && !bp.focus.moved && pointer_context_live;
-                let controller = focused_press && hit.activated && !pointer_busy
+                let controller = fresh_controller && focused_press && hit.activated && !pointer_busy
                     && !hit.response.as_ref().is_some_and(|r| r.clicked());
                 if player_back_action(&mut s.back_pointer,ui,rect,clip,scale,s.lease.ticket(),
                     true,eligible,controller,hit.response.as_ref()) { chosen = Some(PlaybackAction::Back); }
@@ -2634,10 +2643,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         restore_focus(&mut bp.focus, target);
     }
     let (seek_focus, seek_pointer, seek) = edit_rail(
-        &mut s.seek_draft, &mut s.seek_pointer, &mut bp.focus, ui, seek_id, seek_rail, axis(seek_rail), clip, scale, proof, timeline, Some(window),
+        &mut s.seek_draft, &mut s.seek_pointer, &mut bp.focus, ui, seek_id, seek_rail, axis(seek_rail), clip, scale, proof, timeline, Some(window), fresh_controller,
     );
     let (volume_focus, volume_pointer, changed_volume) = edit_rail(
-        &mut s.volume_draft, &mut s.volume_pointer, &mut bp.focus, ui, volume_id, volume_rail, axis(volume_rail), clip, scale, proof, volume, None,
+        &mut s.volume_draft, &mut s.volume_pointer, &mut bp.focus, ui, volume_id, volume_rail, axis(volume_rail), clip, scale, proof, volume, None, fresh_controller,
     );
     if volume_pointer { s.seek_draft = None; }
     // has_audio() also goes false without an output device. Do not claim
@@ -2701,14 +2710,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             let pointer_action = s.button_gestures[i].observe(
                 frame_nr, view, sample, observed, focus_before, bp.focus.current,
             );
-            let atomic_confirm = continuous && eligible && focused_press && hit.activated && !pointer_busy
+            let atomic_confirm = continuous && eligible && fresh_controller && focused_press && hit.activated && !pointer_busy
                 && !hit.response.as_ref().is_some_and(|r| r.clicked());
             if action.is_none() {
                 action = pointer_action.or_else(|| atomic_confirm.then_some(intent)).map(PlaybackAction::Button);
             }
         } else {
             let eligible = active && !bp.focus.moved && pointer_context_live;
-            let controller = focused_press && hit.activated && !pointer_busy
+            let controller = fresh_controller && focused_press && hit.activated && !pointer_busy
                 && !hit.response.as_ref().is_some_and(|r| r.clicked());
             if player_back_action(&mut s.back_pointer,ui,rect,clip,scale,s.lease.ticket(),
                 false,eligible,controller,hit.response.as_ref()) { action=Some(PlaybackAction::Back); }
@@ -3570,7 +3579,7 @@ use crate::test_textures::FrameTextures;
             }, |ui| {
                 focus.begin(ui, None, press);
                 let (_, _, command) = edit_rail(&mut draft, &mut pointer, &mut focus,
-                    ui, id, rail, axis, screen, 1.0, seen, timeline, Some(window));
+                    ui, id, rail, axis, screen, 1.0, seen, timeline, Some(window), press);
                 action = command;
                 focus.end(&[id], id);
             });
@@ -3582,6 +3591,71 @@ use crate::test_textures::FrameTextures;
         assert_eq!(paint(ButtonIntent::Replay, 10.0, true), (None, None), "stale A cannot seek or arm");
         assert_eq!(paint(ButtonIntent::Replay, 10.0, true), (None, Some(10.0)));
         assert_eq!(paint(ButtonIntent::Replay, 10.0, true), (Some(10.0), None), "fresh A can position without replay");
+    }
+
+
+    #[test]
+    fn w53_same_length_a_b_a_retired_repeat_never_arms_or_seeks_new_playback() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 300.0));
+        let rail = Rect::from_min_size(pos2(30.0, 100.0), vec2(260.0, 46.0));
+        let axis = Rect::from_min_max(pos2(40.0, 120.0), pos2(280.0, 132.0));
+        let target = pos2(axis.center().x, rail.center().y);
+        let a=FrameProof{ticket:71,decode_epoch:3,verified:Version(1,2,3,4,5)};
+        // Every opening has a separate native ticket, even identical name,
+        // duration, epoch, and index version. The same A reopening is A2.
+        let b=FrameProof{ticket:72,..a};
+        let a2=FrameProof{ticket:73,..a};
+        let mut focus=crate::bigpicture::focus::Focus::default();
+        let mut pointer=TimelinePointer::default();
+        let mut draft=None;
+        let key_repeat = || egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+            pressed: true, repeat: true, modifiers: Default::default() };
+        let button = |pressed| egui::Event::PointerButton { pos:target, button:egui::PointerButton::Primary,
+            pressed,modifiers:Default::default() };
+        let mut paint=|current:FrameProof, shown:Option<FrameProof>, root_fresh:bool, press:bool, events:Vec<egui::Event>| {
+            let present=shown.filter(|p| p.ticket==current.ticket && p.decode_epoch==current.decode_epoch);
+            let timeline=RailRange::from_readback(2.0,8.0);
+            let window=SeekWindow::new(ButtonIntent::Play,8.0,timeline);
+            let id=Id::new(("managed-clip",current.ticket,7usize));
+            focus.current=Some(id);
+            let mut command=None;
+            let mut out=ctx.run_ui(egui::RawInput {focused:true,screen_rect:Some(screen),events,..Default::default()},|ui| {
+                focus.begin(ui,None,press);
+                let fresh=player_fresh_controller(ui,root_fresh);
+                (_,_,command)=edit_rail(&mut draft,&mut pointer,&mut focus,ui,id,rail,axis,screen,1.0,
+                    present,timeline,Some(window),fresh);
+                focus.end(&[id],id);
+            });
+            textures.finish(&mut out);
+            (command,draft.map(|d|d.view.proof))
+        };
+        assert_eq!(paint(a,Some(a),false,false,vec![]),(None,None));
+        assert_eq!(paint(a,Some(a),true,true,vec![]),(None,Some(a)));
+        assert_eq!(paint(b,Some(a),false,true,vec![key_repeat()]),(None,None));
+        assert_eq!(paint(b,Some(b),false,false,vec![]),(None,None));
+        assert_eq!(paint(b,Some(b),false,true,vec![key_repeat()]),(None,None),"old repeated Enter cannot arm a new clip");
+        assert_eq!(paint(b,Some(b),false,true,vec![key_repeat()]),(None,None));
+        // Closing B wins a simultaneous stale decoder failure; its late
+        // frame and A's previous same-name frame cannot authorize A2.
+        assert_eq!(player_exit(Some(PlaybackAction::Back),Some(PlaybackNotice::DecodeFailed)),Some(PlayerExit::Back));
+        assert_eq!(paint(a2,Some(b),false,true,vec![key_repeat()]),(None,None));
+        assert_eq!(paint(a2,Some(a),false,false,vec![]),(None,None));
+        assert_eq!(paint(a2,Some(a2),false,false,vec![]),(None,None));
+        assert_eq!(paint(a2,Some(a2),false,true,vec![]),(None,None),"synthetic Focus hint cannot arm");
+        assert_eq!(paint(a2,Some(a2),true,true,vec![]),(None,Some(a2)));
+        assert_eq!(paint(a2,Some(a2),false,true,vec![key_repeat()]),(None,Some(a2)),"repeat cannot commit a valid draft");
+        assert_eq!(paint(a2,Some(a2),true,true,vec![]),(Some(2.0),None));
+        // A2 may seek by a deliberate pointer contact independent of raw A.
+        assert_eq!(paint(a2,Some(a2),false,false,vec![egui::Event::PointerMoved(target),button(true)]).1,Some(a2));
+        assert_eq!(paint(a2,Some(a2),false,false,vec![button(false)]).0,Some(4.0));
+        let fresh=synthetic_local_frame(a2.ticket,a2.decode_epoch,8,2.0);
+        let mut retired=ProofRetirement::new(ProofTransport::Paused,2.0,Some(2)).unwrap();
+        retired.seek_issued=true;
+        assert!(!retired.accepts(a2.ticket,&synthetic_local_frame(a.ticket,3,8,2.0)));
+        assert!(!retired.accepts(a2.ticket,&synthetic_local_frame(b.ticket,3,8,2.0)));
+        assert!(retired.accepts(a2.ticket,&fresh));
     }
 
     #[test]
@@ -3605,7 +3679,7 @@ use crate::test_textures::FrameTextures;
             }, |ui| {
                 focus.begin(ui, dir, press);
                 let (_, _, command) = edit_rail(&mut draft, &mut pointer, &mut focus,
-                    ui, id, rail, axis, screen, 1.0, Some(proof), timeline, Some(window));
+                    ui, id, rail, axis, screen, 1.0, Some(proof), timeline, Some(window), press);
                 action = command;
                 focus.end(&[id], id);
             });
@@ -3711,7 +3785,7 @@ use crate::test_textures::FrameTextures;
             }, |ui| {
                 focus.begin(ui, None, false);
                 (_, _, seek) = edit_rail(&mut draft, &mut pointer, &mut focus, ui, id,
-                    rail, axis, screen, 1.0, presentation, Some(timeline), Some(window));
+                    rail, axis, screen, 1.0, presentation, Some(timeline), Some(window), false);
                 draw_seek_rail(ui.painter(), rail, rail, 1.0, "", presentation.map(|_| timeline),
                     draft, false, Color32::WHITE);
                 focus.end(&[id], id);

@@ -44,13 +44,17 @@ struct RowPress {
     rect: Rect,
     clip: Rect,
     frame: u64,
+    pass: u64,
     source: RowContact,
 }
 
 impl RowPress {
-    fn previous_source(self, row: Id, rect: Rect, clip: Rect, frame: u64) -> Option<RowContact> {
+    fn previous_source(
+        self, row: Id, rect: Rect, clip: Rect, frame: u64, pass: u64,
+    ) -> Option<RowContact> {
         (self.row == row && self.rect == rect && self.clip == clip
-            && self.frame.checked_add(1) == Some(frame)).then_some(self.source)
+            && self.frame.checked_add(1) == Some(frame)
+            && self.pass.checked_add(1) == Some(pass)).then_some(self.source)
     }
 }
 
@@ -67,20 +71,26 @@ struct RowPaint {
 #[derive(Clone)]
 struct RowPaintRoster {
     frame: u64,
+    pass: u64,
     previous: Vec<RowPaint>,
     current: Vec<RowPaint>,
 }
 
 impl RowPaintRoster {
-    fn observe(&mut self, frame: u64, paint: RowPaint, active: bool) -> bool {
-        if frame != self.frame {
-            self.previous = if self.frame.checked_add(1) == Some(frame) {
+    fn observe(&mut self, frame: u64, pass: u64, paint: RowPaint, active: bool) -> bool {
+        if frame != self.frame || pass != self.pass {
+            // Later passes replace the entire roster, rather than appending
+            // the moved rows to an earlier pass's hit geometry.
+            self.previous = if self.frame.checked_add(1) == Some(frame)
+                && self.pass.checked_add(1) == Some(pass)
+            {
                 std::mem::take(&mut self.current)
             } else {
                 self.current.clear();
                 Vec::new()
             };
             self.frame = frame;
+            self.pass = pass;
         }
         let stable = active
             && !self.current.iter().any(|old| old.row == paint.row)
@@ -130,10 +140,8 @@ fn row_contact_edges(
 /// The row ID includes the original publication, controller, object and operation.
 pub(super) fn current_row_release(ui: &Ui, row: Id, rect: Rect, clip: Rect, eligible: bool) -> bool {
     let ctx = ui.ctx();
-    // The same input batch on a discarded/replayed layout must not mint a new receipt.
-    if ctx.current_pass_index() != 0 { return false; }
-    let key = Id::unique(("bluetooth-current-row-contact", ctx.viewport_id()));
     let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
     let active = eligible && ui.is_visible() && !ctx.will_discard()
         && ui.input(|i| i.raw.focused && i.viewport().focused != Some(false)
             && i.viewport().minimized != Some(true));
@@ -143,21 +151,27 @@ pub(super) fn current_row_release(ui: &Ui, row: Id, rect: Rect, clip: Rect, elig
     let pixels_per_point = ctx.pixels_per_point();
     let stable = ctx.data_mut(|d| {
         let mut roster = d.get_temp::<RowPaintRoster>(paint_key).unwrap_or_else(|| RowPaintRoster {
-            frame, previous: Vec::new(), current: Vec::new(),
+            frame, pass, previous: Vec::new(), current: Vec::new(),
         });
-        let stable = roster.observe(frame, RowPaint { row, rect, clip, pixels_per_point }, active && clip.contains_rect(rect));
+        let stable = roster.observe(frame, pass, RowPaint { row, rect, clip, pixels_per_point },
+            active && clip.contains_rect(rect));
         d.insert_temp(paint_key, roster);
         stable
     });
+    // Replayed layout may record the final paint but must not consume the
+    // same input again. Pass adjacency also rejects a press if a later
+    // sibling discarded its pass after this row had already consumed input.
+    if ctx.current_pass_index() != 0 { return false; }
+    let key = Id::unique(("bluetooth-current-row-contact", ctx.viewport_id()));
     let old = ctx.data(|d| d.get_temp::<RowPress>(key));
-    let previous = old.and_then(|p| p.previous_source(row, rect, clip, frame));
+    let previous = old.and_then(|p| p.previous_source(row, rect, clip, frame, pass));
     let (held, released) = if stable {
         ui.input(|i| row_contact_edges(&i.raw.events, rect, previous))
     } else {
         (None, false)
     };
     if let Some(source) = held {
-        ctx.data_mut(|d| d.insert_temp(key, RowPress { row, rect, clip, frame, source }));
+        ctx.data_mut(|d| d.insert_temp(key, RowPress { row, rect, clip, frame, pass, source }));
     } else if old.is_some_and(|p| p.row == row) {
         ctx.data_mut(|d| d.remove::<RowPress>(key));
     }
@@ -449,14 +463,15 @@ mod tests {
         let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(140.0, 52.0));
         let clip = rect.expand(10.0);
         let held = RowPress {
-            row: original, rect, clip, frame: 9,
+            row: original, rect, clip, frame: 9, pass: 13,
             source: RowContact::Touch(egui::TouchDeviceId(1), egui::TouchId(7)),
         };
-        assert_eq!(held.previous_source(original, rect, clip, 10), Some(held.source));
-        assert_eq!(held.previous_source(replacement, rect, clip, 10), None);
-        assert_eq!(held.previous_source(original, rect.translate(vec2(0.0, 1.0)), clip, 10), None);
-        assert_eq!(held.previous_source(original, rect, clip.shrink(1.0), 10), None);
-        assert_eq!(held.previous_source(original, rect, clip, 12), None);
+        assert_eq!(held.previous_source(original, rect, clip, 10, 14), Some(held.source));
+        assert_eq!(held.previous_source(replacement, rect, clip, 10, 14), None);
+        assert_eq!(held.previous_source(original, rect.translate(vec2(0.0, 1.0)), clip, 10, 14), None);
+        assert_eq!(held.previous_source(original, rect, clip.shrink(1.0), 10, 14), None);
+        assert_eq!(held.previous_source(original, rect, clip, 12, 16), None);
+        assert_eq!(held.previous_source(original, rect, clip, 10, 15), None);
     }
 
     fn publication(now: Instant) -> (Instant, BluetoothProbeSnapshot) {
@@ -884,18 +899,18 @@ fn w52_m24g_bluetooth_new_or_rescaled_row_requires_prior_whole_paint() {
     let a = RowPaint { row, rect, clip, pixels_per_point: 1.0 };
     let b = RowPaint { row: adjacent, ..a };
     let enlarged = RowPaint { rect: Rect::from_min_size(rect.min, rect.size() * 1.5), ..a };
-    let mut roster = RowPaintRoster { frame: 1, previous: Vec::new(), current: Vec::new() };
-    assert!(!roster.observe(1, a, true));
-    assert!(roster.observe(2, a, true));
-    assert!(!roster.observe(2, b, true)); // same geometry does not own A's receipt
-    assert!(!roster.observe(3, enlarged, true));
-    assert!(roster.observe(4, enlarged, true));
-    assert!(!roster.observe(4, enlarged, true)); // same-pass duplication
-    assert!(!roster.observe(5, enlarged, true)); // ambiguous previous row
-    assert!(!roster.observe(6, enlarged, false)); // clipped/covered/focus lost
-    assert!(!roster.observe(7, enlarged, true));
-    assert!(!roster.observe(9, enlarged, true)); // no adjacent prior frame
-    assert!(roster.observe(10, enlarged, true));
+    let mut roster = RowPaintRoster { frame: 1, pass: 1, previous: Vec::new(), current: Vec::new() };
+    assert!(!roster.observe(1, 1, a, true));
+    assert!(roster.observe(2, 2, a, true));
+    assert!(!roster.observe(2, 2, b, true)); // same geometry does not own A's receipt
+    assert!(!roster.observe(3, 3, enlarged, true));
+    assert!(roster.observe(4, 4, enlarged, true));
+    assert!(!roster.observe(4, 4, enlarged, true)); // same-pass duplication
+    assert!(!roster.observe(5, 5, enlarged, true)); // ambiguous previous row
+    assert!(!roster.observe(6, 6, enlarged, false)); // clipped/covered/focus lost
+    assert!(!roster.observe(7, 7, enlarged, true));
+    assert!(!roster.observe(9, 9, enlarged, true)); // no adjacent prior frame
+    assert!(roster.observe(10, 10, enlarged, true));
 }
 
 #[test]
@@ -1221,4 +1236,184 @@ fn m48v_bluetooth_empty_scan_retires_contact_before_same_ticket_returns() {
         assert!(step(&rows, events(3, true, bottom)).is_empty());
         assert_eq!(step(&rows, events(3, false, bottom)), vec![b]);
     }
+}
+
+#[test]
+fn m51d_bluetooth_discarded_reorder_cannot_arm_old_contact() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    let pane = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440., 300.));
+    let top = Rect::from_min_size(egui::pos2(28., 50.), egui::vec2(270., 52.));
+    let bottom = top.translate(egui::vec2(0., 70.));
+    let a = Id::unique(("same-name scan", 1_u8, "Connect"));
+    let b = Id::unique(("same-name scan", 2_u8, "Pair"));
+    let promoted = Id::unique(("same-name scan", 2_u8, "Disconnect"));
+    let original = [(a, top), (b, bottom)];
+    let scroll = egui::vec2(0., -40.);
+    let reordered = [(promoted, top.translate(scroll)), (a, bottom.translate(scroll))];
+    let overlap = egui::pos2(70., 91.);
+    assert!(original[0].1.contains(overlap) && reordered[1].1.contains(overlap));
+    assert!(!reordered[0].1.contains(overlap));
+
+    for (native, final_rows) in [
+        (false, &reordered[..]), (true, &reordered[..]),
+        (false, &original[..]), (true, &[][..]),
+    ] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opt| opt.max_passes = 2.try_into().unwrap());
+        let pointer = |finger, pressed, pos| {
+            let mut events = vec![Event::PointerMoved(pos)];
+            if native {
+                events.push(Event::Touch {
+                    device_id: TouchDeviceId(1), id: TouchId(finger), pos, force: None,
+                    phase: if pressed { TouchPhase::Start } else { TouchPhase::End },
+                });
+            }
+            events.push(Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            });
+            events
+        };
+        let step = |events, first: &[(Id, Rect)], final_rows: Option<&[(Id, Rect)]>| {
+            let mut receipts = Vec::new();
+            let mut passes = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput { focused: true, screen_rect: Some(pane), events, ..Default::default() },
+                |ui| {
+                    let pass = ui.ctx().current_pass_index();
+                    let rows = if pass == 0 { first } else { final_rows.unwrap() };
+                    passes.push(pass);
+                    for &(id, rect) in rows {
+                        let _hit = ui.interact(rect, id, egui::Sense::click());
+                        if current_row_release(ui, id, rect, pane, true) {
+                            receipts.push(id);
+                        }
+                    }
+                    if pass == 0 && final_rows.is_some() {
+                        // A later sibling changes layout after the device rows ran.
+                        assert!(!ui.ctx().will_discard());
+                        ui.ctx().request_discard("Bluetooth scan reordered while laying out");
+                    }
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert_eq!(passes, if final_rows.is_some() { vec![0, 1] } else { vec![0] });
+            receipts
+        };
+        assert!(step(vec![], &original, None).is_empty());
+        assert!(step(pointer(1, true, overlap), &original, Some(final_rows)).is_empty());
+        // The old geometry can reappear immediately. Its unpresented first
+        // pass must never transfer that edge to A or to the promoted twin.
+        assert!(
+            step(pointer(1, false, overlap), &original, None).is_empty(),
+            "abandoned press at the pre-scroll position was accepted"
+        );
+        assert!(step(vec![], &reordered, None).is_empty());
+        for (finger, (id, rect)) in [(2, reordered[1]), (3, reordered[0])] {
+            assert!(step(pointer(finger, true, rect.center()), &reordered, None).is_empty());
+            assert_eq!(step(pointer(finger, false, rect.center()), &reordered, None), vec![id]);
+        }
+    }
+}
+
+#[test]
+fn m51d_bluetooth_keeps_unmoved_row_through_nonempty_scan_refresh() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    let pane = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440., 300.));
+    let a = Id::unique(("same-name stable", 1_u8, "Connect"));
+    let b = Id::unique(("same-name stable", 2_u8, "Pair"));
+    let promoted = Id::unique(("same-name stable", 2_u8, "Disconnect"));
+    let c = Id::unique(("same-name stable", 3_u8, "Pair"));
+    let anchor = Rect::from_min_size(egui::pos2(28., 35.), egui::vec2(270., 48.));
+    let second = anchor.translate(egui::vec2(0., 62.));
+    let third = second.translate(egui::vec2(0., 62.));
+    let before = [(a, anchor), (b, second), (c, third)];
+    let after = [(a, anchor), (c, second), (promoted, third)];
+    let ctx = egui::Context::default();
+    ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
+    let step = |rows: &[(Id, Rect)], events| {
+        let mut receipts = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput { focused: true, screen_rect: Some(pane), events, ..Default::default() },
+            |ui| {
+                for &(id, rect) in rows {
+                    let _hit = ui.interact(rect, id, egui::Sense::click());
+                    if current_row_release(ui, id, rect, pane, true) {
+                        receipts.push(id);
+                    }
+                }
+            },
+        );
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        receipts
+    };
+    let touch = |finger, phase, pos| vec![
+        Event::Touch {
+            device_id: TouchDeviceId(1), id: TouchId(finger), phase, pos, force: None,
+        },
+        Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed: phase == TouchPhase::Start,
+            modifiers: Modifiers::NONE,
+        },
+    ];
+    assert!(step(&before, vec![]).is_empty());
+    assert!(step(&before, touch(1, TouchPhase::Start, anchor.center())).is_empty());
+    assert_eq!(step(&after, touch(1, TouchPhase::End, anchor.center())), vec![a]);
+    assert!(step(&after, touch(2, TouchPhase::Start, second.center())).is_empty());
+    assert!(step(&before, touch(2, TouchPhase::End, second.center())).is_empty());
+    assert!(step(&before, touch(3, TouchPhase::Start, third.center())).is_empty());
+    assert_eq!(step(&before, touch(3, TouchPhase::End, third.center())), vec![c]);
+}
+
+#[test]
+fn m51d_bluetooth_committed_reordered_paint_owns_next_fast_tap() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    let pane = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 300.));
+    let top = Rect::from_min_size(egui::pos2(24., 44.), egui::vec2(280., 52.));
+    let bottom = top.translate(egui::vec2(0., 68.));
+    let a = Id::unique(("same label, first device", "Connect"));
+    let b = Id::unique(("same label, second device", "Pair"));
+    let connected = Id::unique(("same label, second device", "Disconnect"));
+    let before = [(a, top), (b, bottom)];
+    let after = [(connected, top), (a, bottom)];
+    let ctx = egui::Context::default();
+    ctx.options_mut(|opt| opt.max_passes = 2.try_into().unwrap());
+    let mut twice = ctx.run_ui(
+        egui::RawInput { focused: true, screen_rect: Some(pane), ..Default::default() },
+        |ui| {
+            let pass = ui.ctx().current_pass_index();
+            for (row, rect) in if pass == 0 { before } else { after } {
+                assert!(!current_row_release(ui, row, rect, pane, true));
+            }
+            if pass == 0 {
+                ui.ctx().request_discard("latest Bluetooth scan changes row positions");
+            }
+        },
+    );
+    let completed_passes = twice.platform_output.num_completed_passes;
+    crate::test_textures::finish_frame(&ctx, &mut twice);
+    assert_eq!(completed_passes, 2);
+    let pos = top.center();
+    let mut events = vec![Event::PointerMoved(pos)];
+    for phase in [TouchPhase::Start, TouchPhase::End] {
+        events.push(Event::Touch {
+            device_id: TouchDeviceId(1), id: TouchId(1), phase, pos, force: None,
+        });
+        events.push(Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed: phase == TouchPhase::Start,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    let mut receipts = Vec::new();
+    let mut next = ctx.run_ui(
+        egui::RawInput { focused: true, screen_rect: Some(pane), events, ..Default::default() },
+        |ui| {
+            for (row, rect) in after {
+                if current_row_release(ui, row, rect, pane, true) {
+                    receipts.push(row);
+                }
+            }
+        },
+    );
+    crate::test_textures::finish_frame(&ctx, &mut next);
+    assert_eq!(receipts, vec![connected], "the genuinely shown row can receive a fresh tap");
 }

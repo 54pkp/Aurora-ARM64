@@ -1054,6 +1054,18 @@ fn review_stop_input(
     (clicked || (continuous && controller && !pointer_busy && hit.activated), clicked)
 }
 
+// A terminal result opens the app-specific Manage/Details entry, not a
+// download command. It still requires fresh controller provenance like the
+// other queue actions. Keep the raw controller claim in review_stop_input
+// so a repeated/synthetic hint cannot instead complete a mixed pointer click.
+fn terminal_result_input(
+    ui: &Ui, key: Id, rect: egui::Rect, clip: egui::Rect,
+    moved: bool, controller: bool, fresh: bool, hit: &super::Hit,
+) -> bool {
+    let (activated, clicked) = review_stop_input(ui, key, rect, clip, moved, controller, hit);
+    clicked || (activated && fresh)
+}
+
 fn keep_requested(first: bool, moved: bool, activated: bool, clicked: bool, outside: bool) -> bool {
     // A held over from opening the review must not close it; a real pointer
     // dismissal still has precedence over any simultaneous stop intent.
@@ -2033,6 +2045,7 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, d: &Downlo
         receipt, issue, d);
     let contact=result_contact_key(key,bp.page_focus_epoch);
     let controller = bp.focus.controller_press_on(key);
+    let fresh = fresh_transfer_press(bp, ui);
     let activated = if steam_skin {
         use super::super::steam_skin_views as ssv;
         let row_h = (ssv::DOWNLOADS_ROW_HEIGHT_CSS * vs).max(min_row_height(vs));
@@ -2086,15 +2099,15 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, d: &Downlo
             );
         }
         *y = rect.bottom() + 6.0 * vs;
-        review_stop_input(ui,contact,rect,f.view,
-            bp.focus.moved || f.stick_scroll != 0.0 || !available(bp,ui,f),controller,&hit).0
+        terminal_result_input(ui,contact,rect,f.view,
+            bp.focus.moved || f.stick_scroll != 0.0 || !available(bp,ui,f),controller,fresh,&hit)
     } else {
         let row_h = min_row_height(f.s);
         let rect = egui::Rect::from_min_size(pos2(left, *y), egui::vec2(width, row_h));
         super::super::qa_state::record_focus_label(key, rect, &name);
         let hit = super::compact_row(bp, ui, f, key, rect, icon, &name, label);
-        let activated = review_stop_input(ui,contact,rect,f.view,
-            bp.focus.moved || f.stick_scroll != 0.0 || !available(bp,ui,f),controller,&hit).0;
+        let activated = terminal_result_input(ui,contact,rect,f.view,
+            bp.focus.moved || f.stick_scroll != 0.0 || !available(bp,ui,f),controller,fresh,&hit);
         *y = rect.bottom() + 10.0 * f.s;
         activated
     };
@@ -2436,6 +2449,30 @@ mod tests {
         let active=Re5DownloadActionContact {stamp:changed,frame:9,down:None};
         assert!(!active.continues(&paused,10)); // same job, opposite direction
         assert!(!old.continues(&stamp,7)); // missing paint
+    }
+
+
+    #[test]
+    fn w53_queue_empty_repopulation_never_adopts_old_ordinal_or_action() {
+        use TransferPlace::*;
+        let a = TransferRow { app:17, key:Id::new("a-worker-1"), place:Worker };
+        let b = TransferRow { app:24, key:Id::new("b-worker-2"), place:Worker };
+        let pending = TransferRow { app:17, key:Id::new("a-pending"), place:Pending };
+        let failed = TransferRow { app:17, key:Id::new("a-failed"), place:History };
+        let scope = Id::new("visit");
+        let neutral = Id::new("neutral");
+        let saved = TransferSelection { scope, frame:7, row:a, waiting_since:None,
+            band:None,deferred_reveal:false };
+        assert_eq!(transfer_successor(a, [].into_iter()), None);
+        assert_eq!(transfer_successor(a, [b].into_iter()), None);
+        assert!(!selection_continues(saved,scope,9,Some(b.key),neutral,false));
+        assert!(!transfer_activation(false,true,false,false,true,false));
+        assert!(!transfer_activation(false,false,false,true,true,false));
+        assert_eq!(transfer_successor(a,[b,pending].into_iter()),Some(pending));
+        assert_eq!(transfer_successor(a,[failed,b].into_iter()),Some(failed));
+        assert_eq!(transfer_successor(a,[pending,failed,b].into_iter()),None);
+        assert_eq!(transfer_successor(failed,[b,pending].into_iter()),None);
+        assert!(transfer_activation(true,true,true,false,true,false));
     }
 
     #[test]
@@ -3822,6 +3859,50 @@ mod tests {
         state.download_queue.clear();
         state.downloads.insert(17, DownloadStatus { app_id:17, phase:model::DownloadPhase::Downloading, ..Default::default() });
         assert_eq!(current_terminal_receipt(&state,&d,Some(r)),None);
+    }
+
+
+    #[test]
+    fn w53_terminal_result_rejects_stale_hint_after_empty_and_keeps_fresh_input() {
+        use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Sense, vec2};
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 240.0));
+        let rect = Rect::from_min_size(egui::pos2(32.0, 40.0), vec2(180.0, 48.0));
+        let a = result_contact_key(result_focus_key(7, 4, 17, Outcome::Failed, true), 11);
+        let b = result_contact_key(result_focus_key(7, 4, 24, Outcome::Failed, true), 11);
+        let again = result_contact_key(result_focus_key(7, 4, 24, Outcome::Failed, true), 12);
+        let render = |key: Option<Id>, events: Vec<Event>, controller: bool, fresh: bool| {
+            let mut activated = false;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(view), events, focused: true,
+                ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                if let Some(key) = key {
+                    let response = ui.interact(rect, key, Sense::click());
+                    let hit = super::super::Hit { focused: controller, activated: controller || response.clicked(),
+                        glow: 0.0, response: Some(response) };
+                    activated = terminal_result_input(ui,key,rect,view,false,controller,fresh,&hit);
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            activated
+        };
+        let pointer = |pressed| Event::PointerButton { pos: rect.center(), button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        assert!(!render(Some(a), vec![], false, false));
+        assert!(!render(Some(a), vec![Event::PointerMoved(rect.center()),pointer(true)], false, false));
+        assert!(!render(None, vec![], false, false)); // all results empty
+        assert!(!render(Some(b), vec![pointer(false)], false, false)); // old A up cannot open B
+        assert!(!render(Some(b), vec![], false, false));
+        // Stable B is now the ordinary fallback focus. A synthesized footer
+        // hint / repeated Enter is a Focus press but not a fresh controller edge.
+        assert!(!render(Some(b), vec![], true, false), "stale activation may not open the replacement app");
+        assert!(render(Some(b), vec![], true, true));
+        // After Back a new visit must first register the actual contact.
+        assert!(!render(Some(again), vec![], true, true));
+        assert!(!render(Some(again), vec![], false, false));
+        assert!(!render(Some(again), vec![Event::PointerMoved(rect.center()),pointer(true)], false, false));
+        assert!(render(Some(again), vec![pointer(false)], false, false), "same-row fresh touch/pointer remains valid");
     }
 
     #[test]

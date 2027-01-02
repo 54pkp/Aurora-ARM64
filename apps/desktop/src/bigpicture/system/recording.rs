@@ -2321,7 +2321,17 @@ impl ReplayLedger{
                 .filter(|&&(seen, ms)| press.checked_duration_since(seen).is_some_and(|age| age <= fresh)
                     && ms > 0 && s.accepted_source_ms.contains(&ms))
                 .map(|&(_, ms)| ms).ok_or("Replay has no live frame timeline yet")?
-        } else { s.latest_ms };
+        } else if s.source_pts.is_some() {
+            // The direct save action obtains its cutoff before taking the
+            // ledger lock. A newer compositor frame may win that lock first;
+            // neither its arrival nor a matching future segment close grants
+            // that pre-existing request a later endpoint.
+            let fresh = Duration::from_millis(MAX_CAPTURE_GAP_MS);
+            s.source_arrivals.iter().rev().find(|&&(seen, _)| seen <= now)
+                .filter(|&&(seen, ms)| now.checked_duration_since(seen).is_some_and(|age| age <= fresh)
+                    && ms > 0 && s.accepted_source_ms.contains(&ms))
+                .map(|&(_, ms)| ms).ok_or("Replay has no live frame timeline yet")?
+        } else { s.latest_ms }; // Legacy wall-clock synthetic fixtures only.
         let requested = u64::from(seconds.min(DEFAULT_CLIP_DURATION_SECS)) * 1000;
         let wanted = end.saturating_sub(requested);
         // An admitted press keeps its exact cutoff (possibly still awaiting
@@ -9516,8 +9526,13 @@ const REPLAY_TERMINAL_ROUNDING_US: u64 = 2_002;
 fn replay_receipt_duration_valid(begin: u64, end: u64, measured_ms: u64) -> bool {
     let Some(requested) = end.checked_sub(begin) else { return false; };
     let max = u64::from(DEFAULT_CLIP_DURATION_SECS)*1000;
+    let rounding_ms = REPLAY_TERMINAL_ROUNDING_US / 1000;
+    // A valid cut may begin at the first actual captured picture, up to
+    // the existing source-gap allowance after its requested start. Anything
+    // shorter cannot be the frozen interval, even with a positive duration.
     requested > 0 && requested <= max && measured_ms > 0
-        && measured_ms <= requested.saturating_add(REPLAY_TERMINAL_ROUNDING_US/1000).min(max)
+        && measured_ms.saturating_add(MAX_CAPTURE_GAP_MS + rounding_ms) >= requested
+        && measured_ms <= requested.saturating_add(rounding_ms).min(max)
 }
 
 #[cfg(any(target_os="linux",test))]
@@ -14958,6 +14973,128 @@ mod ui_w10_rolling_replay_tests{
         assert!(other.note_source_frame(now+Duration::from_millis(500),9_500_000_000).is_err());
         assert!(!other.healthy()); // pause/wake is not replay stitching
     }
+
+    #[test]
+    fn m51h_direct_save_cut_is_the_last_arrival_at_request_not_a_later_rollover() {
+        let at=Instant::now();
+        let source=ledger(Path::new("synthetic-m51h-no-media"));
+        source_range(&source,at,0,320);
+        {
+            let mut state=source.state.lock().unwrap();
+            for seq in 0..16 {
+                state.closed.push_back(memory_segment(seq,seq*2000,(seq+1)*2000,at));
+            }
+            state.next_seq=16;
+            state.last_end=Some(32000);
+        }
+        // The request obtained its Instant before the ledger lock; the
+        // compositor and segment close can win the lock before the reader.
+        let requested_at=at+Duration::from_millis(31950);
+        let read=source.admit_at(30,requested_at).unwrap();
+        assert_eq!((read.begin,read.end),(1900,31900));
+        assert_eq!(read.coverage.as_ref().unwrap().pts_ms.last(),Some(&31800));
+        assert!(read.coverage.as_ref().unwrap().pts_ms.iter().copied().eq((1900..31900).step_by(100)));
+        assert_eq!(read.wait_closed().unwrap().last().unwrap().seq,15);
+        // Receipt length cannot drift as newer frames become available.
+        source_range(&source,at,321,322);
+        assert_eq!(read.end-read.begin,30_000);
+        assert_eq!(read.ticket.as_ref().unwrap().end,31900);
+        let next=source.admit_at(30,at+Duration::from_millis(32200)).unwrap();
+        assert_eq!((next.begin,next.end),(2200,32200));
+    }
+
+    #[test]
+    fn m51h_cold_request_cannot_borrow_frames_from_after_its_edge() {
+        let at=Instant::now();
+        let source=ledger(Path::new("synthetic-m51h-cold"));
+        source_range(&source,at,0,12);
+        assert!(source.admit_at(30,at).is_err(),"before a positive cutoff, no video is available");
+        assert!(source.admit_at(30,at+Duration::from_millis(50)).is_err(),"post-edge samples cannot prove a cold request");
+        let request=source.admit_at(30,at+Duration::from_millis(450)).unwrap();
+        assert_eq!((request.begin,request.end),(0,400));
+        assert_eq!(&*request.coverage.as_ref().unwrap().pts_ms,&[0,100,200,300]);
+        source.stop_source();
+        assert!(source.admit_at(30,at+Duration::from_millis(1200)).is_err());
+        assert_eq!(request.wait_closed().unwrap_err(),"Capture ended before requested replay interval sealed");
+        // A different game's ring may reopen immediately with identical PTS
+        // and sequence numbers. It cannot finish or extend this read.
+        let successor=ledger(Path::new("synthetic-m51h-next"));
+        source_range(&successor,at+Duration::from_secs(3),0,10);
+        let next=successor.admit_at(30,at+Duration::from_millis(4000)).unwrap();
+        assert_eq!((next.begin,next.end),(0,1000));
+        assert!(!next.ticket.as_ref().unwrap().source.ptr_eq(&request.ticket.as_ref().unwrap().source));
+        assert_eq!(request.wait_closed().unwrap_err(),"Capture ended before requested replay interval sealed");
+    }
+
+    #[test]
+    fn m51h_source_clock_jump_and_same_frame_stop_remain_fail_closed() {
+        let at=Instant::now();
+        let source=ledger(Path::new("synthetic-m51h-clock"));
+        source_range(&source,at,0,10);
+        let old=source.admit_at(30,at+Duration::from_millis(1000)).unwrap();
+        assert!(source.note_source_frame(at+Duration::from_millis(1100),3_000_000_000).is_err());
+        assert_eq!(old.wait_closed().unwrap_err(),"Replay source PTS discontinuity");
+        assert!(source.admit_at(30,at+Duration::from_millis(1100)).is_err());
+        source.stop_source();
+        assert!(source.admit_at(30,at+Duration::from_millis(1100)).is_err());
+    }
+
+    #[test]
+    fn m51h_terminal_rejects_nonzero_but_truncated_receipt() {
+        for (begin,end,measured,ok) in [
+            (0,30_000,1,false),(0,30_000,29_000,false),
+            (0,30_000,29_847,false),(0,30_000,29_848,true),
+            (0,30_000,29_999,true),(0,30_000,30_001,false),
+            (500,900,200,false),(500,900,250,true),(500,900,399,true),
+        ] {
+            assert_eq!(replay_receipt_duration_valid(begin,end,measured),ok);
+            assert_eq!(replay_metadata_duration_valid(begin,end,measured,measured),ok);
+        }
+    }
+
+    #[test]
+    fn m51h_truncated_managed_completion_cannot_claim_success_or_consume_new_session() {
+        let at=Instant::now();
+        let source=ledger(Path::new("synthetic-old-no-media"));
+        let next=ledger(Path::new("synthetic-new-no-media"));
+        source_range(&source,at,0,20);
+        source_range(&next,at,0,4);
+        let owner=scope(7,91,1,"synthetic-output");
+        let successor=scope(7,91,2,"synthetic-output");
+        let old=source.admit_at(30,at+Duration::from_millis(2000)).unwrap();
+        let short=next.admit_at(30,at+Duration::from_millis(400)).unwrap();
+        let path=PathBuf::from("synthetic-replay.mp4");
+        let mut state=AsyncSaveStatus {in_flight:2,..Default::default()};
+        for (id,owner,read) in [(11,&owner,&old),(12,&successor,&short)] {
+            let permit=PublicationPermit::new().for_managed_save();
+            assert_eq!(permit.publish(||Ok(())),Ok(())); // claim only; no files.
+            state.scoped_pending.insert(id,owner.clone());
+            state.replay_reads.insert(id,read.ticket.as_ref().unwrap().clone());
+            state.save_permits.insert(id,permit);
+        }
+        let shared=Mutex::new(state);
+        let arrive=|id,claim:&RecordingScope,ms| record_scoped_save_receipt(&shared,id,
+            Some(claim.app_id),Some(path.clone()),Some(claim.clone()),Ok(Some(path.clone())),Some(ms),None);
+        arrive(11,&successor,400);
+        assert_eq!(shared.lock().unwrap().in_flight,2);
+        arrive(11,&owner,1);
+        arrive(11,&owner,2000);
+        {
+            let state=shared.lock().unwrap();
+            let failed=&state.completed[&11];
+            assert!(failed.result.is_err() && failed.duration_ms.is_none());
+            assert!(state.last_completed_clip.is_none());
+            assert_eq!(state.scoped_pending.get(&12),Some(&successor));
+            assert_eq!(state.in_flight,1);
+        }
+        arrive(12,&successor,399);
+        let state=shared.lock().unwrap();
+        assert_eq!(state.completed[&12].result,Ok(path));
+        assert_eq!(state.completed[&12].duration_ms,Some(399));
+        assert_eq!(state.pending_delivery.len(),2);
+        assert_eq!(state.in_flight,0);
+    }
+
 
     #[test]
     fn w52_replay_press_cut_uses_real_prepress_pts_despite_800ms_latency() {

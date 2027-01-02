@@ -3017,6 +3017,134 @@ mod tests {
 
 
     #[test]
+    fn m51h_stock_gain_contact_cannot_follow_reflowed_mixer_contact() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        for touch in [false, true] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 700.0));
+            let mixer = Rect::from_min_size(egui::pos2(340.0, 300.0), vec2(200.0, 30.0));
+            let stock = Rect::from_min_size(egui::pos2(340.0, 160.0), vec2(200.0, 30.0));
+            let down = |pos, pressed| Event::PointerButton { pos, pressed,
+                button: PointerButton::Primary, modifiers: Modifiers::NONE };
+            let t = |pos, phase| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(7),
+                phase, pos, force: None };
+            let start = |pos| if touch {
+                vec![t(pos, TouchPhase::Start), Event::PointerMoved(pos), down(pos, true)]
+            } else { vec![Event::PointerMoved(pos), down(pos, true)] };
+            let moved = |pos| if touch {
+                vec![t(pos, TouchPhase::Move), Event::PointerMoved(pos)]
+            } else { vec![Event::PointerMoved(pos)] };
+            let end = |pos| if touch {
+                vec![t(pos, TouchPhase::End), down(pos, false)]
+            } else { vec![down(pos, false)] };
+            let mut now = 0.0;
+            let mut frame = |events: Vec<Event>, prior: Option<QamContact>| {
+                now += 0.03;
+                let mut observed = None;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                    time: Some(now), events, ..Default::default() }, |ui| {
+                    ui.label("Synthetic mixer-to-stock contact boundary");
+                    observed = Some(ui.input(|i| {
+                        let pressed = i.pointer.primary_pressed();
+                        let down = i.pointer.primary_down();
+                        (drag_contact(&i.raw.events, prior, pressed, |pos| stock.contains(pos)),
+                            pressed, down)
+                    }));
+                });
+                textures.finish(&mut output);
+                observed.unwrap()
+            };
+            // The old game captured this contact before its title or track
+            // roster changed. It was not admitted by the stock gain rail.
+            assert_eq!(frame(start(mixer.center()), None), (None, true, true));
+            assert_eq!(frame(moved(stock.center()), None), (None, false, true));
+            assert_eq!(frame(end(stock.center()), None), (None, false, false));
+            assert_eq!(frame(vec![], None), (None, false, false));
+            let expected = if touch { QamContact::Touch(TouchDeviceId(1), TouchId(7)) }
+                else { QamContact::Mouse };
+            assert_eq!(frame(start(stock.center()), None), (Some(expected), true, true));
+            assert_eq!(frame(moved(stock.center() + vec2(25.0, 0.0)), Some(expected)),
+                (Some(expected), false, true));
+        }
+    }
+
+    #[test]
+    fn m51h_stock_renderer_rejects_foreign_mixer_input_across_game_exit() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 700.0));
+        let pane = Rect::from_min_size(egui::pos2(300.0, 0.0), vec2(300.0, 700.0));
+        let mixer_id = Id::unique(("bp-qa", "synthetic-independent-mixer-track"));
+        let volume_id = row_id("volume");
+        let mixer_rect = Rect::from_min_size(egui::pos2(450.0, 330.0), vec2(130.0, 30.0));
+        let stock = egui::pos2(548.0, 170.0); // stock volume rail, as in w06
+        let model = QuickSettingsSectionsModel {
+            brightness_pct: Some(50), can_set_brightness: true,
+            volume_pct: Some(50), volume_muted: false, can_set_volume: true,
+            microphone_pct: Some(50), airplane_mode: Some(false), wifi_enabled: Some(false),
+            bluetooth_enabled: Some(false), night_mode: Some(false), auto_scale_ui: Some(false),
+        };
+        let mut focus = Focus::default();
+        let mut now = 0.0;
+        let mut frame = |show_stock: bool, game: Option<u32>, revision: u64,
+            previous: Option<Id>, delta: i32, fresh: bool, events: Vec<Event>| {
+            now += 0.03;
+            let mut intent = None;
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(now), screen_rect: Some(screen),
+                events, ..Default::default() }, |ui| {
+                if fresh {
+                    crate::bigpicture::quick_access::app_volume_target::stamp_gain_direction(&ctx, delta);
+                }
+                focus.current = Some(if show_stock { volume_id } else { mixer_id });
+                focus.begin(ui, None, false);
+                if show_stock {
+                    let scope = QuickSettingsDragScope {
+                        account: 1, login: 2, launch_epoch: 3, game, launch_revision: revision,
+                        drawer: 6, visit: 1, page_visit: 7, configure: None,
+                        viewport: ctx.viewport_id(), pixels_per_point: ctx.pixels_per_point().to_bits(),
+                        bounds: screen,
+                    };
+                    (_, intent) = draw_scoped_quick_settings_sections(ui, &mut focus, previous,
+                        delta, pane, screen, 20.0, 1.0, true, false, Place::Page, &model,
+                        QuickSettingsAvailability::default(), QuickSettingsDragTargets {
+                            scope: Some(scope), brightness: Some(1), volume: Some(2),
+                            microphone: Some(3), ..Default::default()
+                        });
+                    assert!(focus.exists(volume_id));
+                } else {
+                    // This is deliberately a foreign focus/contact surface,
+                    // not a substitute implementation of the native Mixer.
+                    focus.item(ui, mixer_id, mixer_rect, screen, Place::Page);
+                }
+            });
+            textures.finish(&mut out);
+            intent
+        };
+        let press = |pos, pressed| Event::PointerButton { pos, pressed,
+            button: PointerButton::Primary, modifiers: Modifiers::NONE };
+        assert_eq!(frame(true, Some(42), 5, Some(volume_id), 0, false, vec![]), None);
+        assert_eq!(frame(false, Some(42), 5, Some(mixer_id), 0, false, vec![]), None);
+        let old = mixer_rect.center();
+        assert_eq!(frame(false, Some(42), 5, Some(mixer_id), 0, false,
+            vec![Event::PointerMoved(old), press(old, true)]), None);
+        // Foreground -> background, with the old mixer contact still held
+        // while the stock volume row takes the focus/previous navigation slot.
+        assert_eq!(frame(true, None, 6, Some(mixer_id), 1, false,
+            vec![Event::PointerMoved(stock)]), None);
+        assert_eq!(frame(true, None, 6, Some(mixer_id), 1, false,
+            vec![press(stock, false)]), None);
+        assert_eq!(frame(true, Some(99), 7, Some(mixer_id), 1, false, vec![]), None);
+        assert_eq!(frame(true, Some(99), 7, Some(volume_id), 1, false, vec![]), None,
+            "a held direction cannot turn a foreign return into a system write");
+        assert_eq!(frame(true, Some(99), 7, Some(volume_id), 1, true, vec![]),
+            Some(QuickSettingsSectionIntent::SetVolume(55)));
+        assert_eq!(model.volume_pct, Some(50), "readback is not a proposal");
+    }
+
+
+    #[test]
     fn w43_qam_quick_toggle_press_is_consumed_once_without_creating_a_default() {
         let ctx = egui::Context::default();
         let key = Id::NULL.with("w43-qam-press");

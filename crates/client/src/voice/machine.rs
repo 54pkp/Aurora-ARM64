@@ -3085,4 +3085,83 @@ mod tests {
         assert!(m.handle_call(fresh, failure).is_empty());
         assert!(m.call_scope().is_none() && m.settings.muted_for_me(FRIEND));
     }
+
+    #[test]
+    fn m51h_replacement_report_during_loss_recovers_receive_without_reviving_old_call() {
+        let mut m = scoped_machine();
+        let session = m.session_scope().unwrap();
+        assert_eq!(op(&mut m, VoiceOp::CallFriend(FRIEND)), [Action::Connect]);
+        let retired = m.call_scope().unwrap();
+        assert!(link_up(&mut m).contains(&Action::RequestCall(FRIEND)));
+        reply(&mut m, Reply::Requested(Ok(55)));
+        assert!(notice(&mut m, Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: true })
+            .contains(&Action::Report { voice_chat: 55, session: SESSION }));
+        assert!(m.grant_microphone(retired).is_empty());
+        assert!(m.microphone_authorized());
+        let switched = op(&mut m, VoiceOp::JoinRoom { group: 10, room: 20 });
+        assert_eq!(switched, [
+            Action::Transmit(false), Action::StopEngine, Action::EndCall(retired),
+            Action::Ended(CallEnd::Finished), Action::Connect,
+        ]);
+
+        let next = m.call_scope().unwrap();
+        assert_eq!(next.target, ROOM);
+        assert!(m.muted() && !m.microphone_authorized());
+        assert_eq!(link_up(&mut m), [Action::JoinRoom { group: 10, room: 20 }]);
+        assert_eq!(reply(&mut m, Reply::Joined(Ok(77))), [Action::Report { voice_chat: 77, session: SESSION }]);
+        notice(&mut m, Notice::Remote {
+            kind: "answer".into(), version: 1, streams: vec![(500, 2)],
+        });
+        assert!(m.grant_microphone(next).is_empty());
+        assert!(m.microphone_authorized());
+        assert_eq!(m.handle_call(next, Input::Engine(EngineEvent::MediaLost)), [Action::Transmit(false)]);
+        for stale in [
+            Input::Engine(EngineEvent::Connected), Input::Engine(EngineEvent::MediaBack),
+            Input::Engine(EngineEvent::NoSpeakers("old output".into())),
+            Input::Engine(EngineEvent::Failed("old terminal".into())),
+            Input::Reply(Reply::Reported(Ok(()))),
+        ] {
+            assert!(m.handle_call(retired, stale).is_empty());
+        }
+        assert!(m.handle_session(session, Input::Notice(Notice::Ended { voice_chat: 55 })).is_empty());
+        assert_eq!(m.call_scope(), Some(next));
+        assert_eq!(phase(&m), Some(CallPhase::Connecting));
+        assert!(m.state().call.unwrap().speaker_problem.is_none());
+        assert!(m.receive_members().is_empty());
+        assert!(m.muted() && !m.microphone_authorized());
+        assert!(m.grant_microphone(next).is_empty());
+        assert!(!m.microphone_authorized());
+
+        let report = reply(&mut m, Reply::Reported(Ok(())));
+        assert!(report.contains(&Action::Transmit(false)) && !report.contains(&Action::Transmit(true)));
+        assert_eq!(phase(&m), Some(CallPhase::Reconnecting));
+        assert!(m.receive_members().is_empty());
+        assert!(!m.confirmed_device(next, false));
+        assert_eq!(m.handle_call(next, Input::Engine(EngineEvent::MediaBack)), [
+            Action::RefreshReceive,
+            Action::SendStatus { voice_chat: 77, muted: true, deaf: false, no_mic: true },
+        ]);
+        assert_eq!(phase(&m), Some(CallPhase::InCall));
+        assert_eq!(m.receive_members().iter().map(|m| m.ssrc).collect::<Vec<_>>(), [500]);
+        assert!(m.confirmed_device(next, false));
+        assert!(m.muted() && !m.microphone_authorized());
+
+        let rejoin = m.handle_session(session, Input::Notice(Notice::Rejoin { group: 10, room: 20 }));
+        assert_eq!(rejoin, [Action::Transmit(false), Action::StopEngine, Action::Connect]);
+        let rejoined = m.call_scope().unwrap();
+        assert_eq!(rejoined.target, next.target);
+        assert_ne!(rejoined.generation, next.generation);
+        assert!(m.handle_call(next, Input::Engine(EngineEvent::MediaLost)).is_empty());
+        assert!(m.handle_call(next, Input::Engine(EngineEvent::MediaBack)).is_empty());
+        assert!(m.handle_call(next, Input::Engine(EngineEvent::Failed("old room closed".into()))).is_empty());
+        assert!(m.handle_session(session, Input::Notice(Notice::Ended { voice_chat: 77 })).is_empty());
+        assert!(m.receive_members().is_empty());
+        assert!(m.muted() && !m.microphone_authorized());
+        assert_eq!(link_up(&mut m), [Action::JoinRoom { group: 10, room: 20 }]);
+        assert_eq!(reply(&mut m, Reply::Joined(Ok(78))), [Action::Report { voice_chat: 78, session: SESSION }]);
+        assert_eq!(reply(&mut m, Reply::Reported(Ok(()))), [
+            Action::Transmit(false), Action::SendStatus { voice_chat: 78, muted: true, deaf: false, no_mic: true },
+        ]);
+        assert!(m.grant_microphone(rejoined).contains(&Action::Transmit(true)), "only fresh consent on the new visit can transmit");
+    }
 }
