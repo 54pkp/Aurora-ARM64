@@ -339,4 +339,179 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn m54l_large_single_choice_retires_removed_row_and_reopens_with_fresh_touch() {
+        use crate::bigpicture::{focus::{Dir,Focus},steam_ui::{gap5_picker,primitives::SpDropdownOutcome,settings_paint}};
+        use egui::{Context,Event,Key,Modifiers,PointerButton,RawInput,TouchDeviceId,TouchId,TouchPhase,ViewportId,pos2,vec2};
+        use SpDropdownOutcome::{Open,Cancelled,Selected};
+
+        for (ppp,scale,pct) in [(1.0,1.0,100_u8),(1.42,1.42,150),(2.0,1.5,150)] {
+            let ctx=Context::default();
+            ::ui::install_fonts(&ctx);
+            ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut focus=Focus::default();
+            let screen=Rect::from_min_size(pos2(0.,0.),vec2(460.,300.));
+            let row=Id::unique(("bp-set-row",AUDIO,"audio-output-device"));
+            assert!(applies(AUDIO,row));
+            let old=row.with(("listed-options",AUDIO,1_u64));
+            let fresh=row.with(("listed-options",AUDIO,2_u64));
+            let long="Synthetic extended output device\nMultiline description\nKeep exact source";
+            let initial=["Default","Second","Third","Fourth","Fifth","Sixth","Seventh","Eighth",long,"Cancel"];
+            let replacement=["Default","Replacement endpoint\nFresh source description","Cancel"];
+            let mut time=0.;
+            let mut frame=|focus:&mut Focus,id,rows:&[&str],selected,dir:Option<Dir>,confirm,events:Vec<Event>|{
+                time+=0.1;
+                let mut raw=RawInput{screen_rect:Some(screen),time:Some(time),focused:true,events,..Default::default()};
+                raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point=Some(ppp);
+                let mut outcome=Open;
+                let mut out=ctx.run_ui(raw,|ui|{
+                    settings_paint::publish_native_text_scale(ui.ctx(),pct);
+                    focus.begin_drawer(ui,dir,confirm,|_|false,false);
+                    let unit=css_unit(screen,scale,ui.ctx().pixels_per_point());
+                    outcome=gap5_picker::show_settings_options(ui,focus,screen,id,rows,selected,unit,scale,Some(rows.len()-1));
+                });
+                textures.finish(&mut out);
+                let regions=(0..rows.len()).map(|i|crate::test_textures::last_pass_widget(&ctx,id.with(i))
+                    .map(|w|w.interact_rect).filter(|r|r.is_positive()&&screen.contains_rect(*r))).collect::<Vec<_>>();
+                let labels=out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)=>Some((text.galley.job.text.clone(),text.galley.elided,
+                        text.galley.rows.len(),shape.clip_rect)),
+                    _=>None,
+                }).collect::<Vec<_>>();
+                for r in regions.iter().flatten(){assert!(screen.contains_rect(*r));}
+                (outcome,regions,labels)
+            };
+            let touch=|id,down,pos|vec![
+                Event::PointerMoved(pos),
+                Event::Touch{device_id:TouchDeviceId(1),id:TouchId(id),phase:if down{TouchPhase::Start}else{TouchPhase::End},pos,force:None},
+                Event::PointerButton{pos,button:PointerButton::Primary,pressed:down,modifiers:Modifiers::NONE},
+            ];
+            // Opening A cannot confirm even if the saved option is already visible.
+            assert_eq!(frame(&mut focus,old,&initial,Some(0),None,true,vec![]).0,Open);
+            assert_eq!(focus.current,Some(old.with(0usize)));
+            for i in 1..9 {
+                assert_eq!(frame(&mut focus,old,&initial,Some(0),Some(Dir::Down),false,vec![]).0,Open);
+                assert_eq!(focus.current,Some(old.with(i)));
+            }
+            let settled=frame(&mut focus,old,&initial,Some(0),None,false,vec![]);
+            let target=settled.1[8].expect("long option brought inside actual visible hit lane");
+            let painted=settled.2.iter().find(|(label,_,_,_)|label==long).expect("actual long label visible");
+            assert!(!painted.1 && painted.2>=3);
+            assert!(screen.contains_rect(painted.3));
+            assert!(target.height()>=crate::bigpicture::paint::MIN_HIT_TARGET_PX);
+            // The full-width options have no fake horizontal destinations,
+            // and an A bundled with either direction is not a selection.
+            for dir in [Dir::Left,Dir::Right] {
+                assert_eq!(frame(&mut focus,old,&initial,Some(0),Some(dir),true,vec![]).0,Open);
+                assert_eq!(focus.current,Some(old.with(8usize)));
+            }
+            assert_eq!(frame(&mut focus,old,&initial,Some(0),None,false,touch(1,true,target.center())).0,Open);
+            // List replacement removes the previously highlighted row. Its old
+            // touch-up and same-batch A must not confirm the new saved index.
+            let replaced=frame(&mut focus,old,&replacement,Some(1),None,true,touch(1,false,target.center()));
+            assert_eq!(replaced.0,Open);
+            assert_eq!(focus.current,Some(old.with(1usize)));
+            let new=frame(&mut focus,old,&replacement,Some(1),None,false,vec![]);
+            let hit=new.1[1].expect("replacement visible");
+            assert!(!new.2.iter().any(|(label,_,_,_)| label==long));
+            // Keyboard B is the renderer's Escape; in the real Settings parent,
+            // a controller Press::B is handled by capture before draw.
+            let b=Event::Key{key:Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:Modifiers::NONE};
+            assert_eq!(frame(&mut focus,old,&replacement,Some(1),None,true,vec![b]).0,Cancelled);
+            focus=Focus::default();
+            let opened=frame(&mut focus,fresh,&replacement,Some(1),None,true,vec![]);
+            assert_eq!(opened.0,Open);assert_eq!(focus.current,Some(fresh.with(1usize)));
+            let visible=frame(&mut focus,fresh,&replacement,Some(1),None,false,vec![]).1[1].unwrap();
+            assert_eq!(hit,visible);
+            assert_eq!(frame(&mut focus,fresh,&replacement,Some(1),None,false,touch(2,true,visible.center())).0,Open);
+            assert_eq!(frame(&mut focus,fresh,&replacement,Some(1),None,false,touch(2,false,visible.center())).0,Selected(1));
+        }
+    }
+
+    #[test]
+    fn m54l_sheet_return_uses_live_root_rows_not_deleted_openers() {
+        use super::super::{BigPicture,restore_listed_choice};
+        use crate::bigpicture::focus::Place;
+        use egui::{Context,RawInput,pos2,vec2};
+        for (section,stale_key,stable_key) in [
+            (AUDIO,"audio-input-source","audio-output-device"),
+            (DISPLAY,"disp-max-game-resolution","disp-resolution-survivor"),
+        ] {
+            let ctx=Context::default();let mut textures=crate::test_textures::FrameTextures::default();
+            let mut bp=BigPicture::default();bp.open_settings_at(section,0.);
+            let stale=Id::unique(("bp-set-row",section,stale_key));
+            let live=Id::unique(("bp-set-row",section,stable_key));
+            assert!(applies(section,stale));
+            bp.settings.root_rendered=true;bp.settings.root_row_ids=vec![stale,live];
+            let view=Rect::from_min_size(pos2(0.,0.),vec2(400.,300.));
+            for removed in [false,true,false] {
+                let mut out=ctx.run_ui(RawInput{screen_rect:Some(view),focused:true,..Default::default()},|ui|{
+                    bp.focus.begin(ui,None,false);
+                    if !removed {
+                        bp.focus.item(ui,stale,Rect::from_min_size(pos2(20.,20.),vec2(300.,48.)),view,Place::Page);
+                    }
+                    bp.focus.item(ui,live,Rect::from_min_size(pos2(20.,75.),vec2(300.,48.)),view,Place::Page);
+                    bp.settings.pending_step=Some((stale,1));bp.settings.last_row_index=Some(0);
+                    bp.settings.rows_paused=Some(stale);
+                    restore_listed_choice(&mut bp,section,stale);
+                    let target=if removed{live}else{stale};
+                    assert_eq!(bp.focus.current,Some(target));
+                    assert_eq!(bp.settings.last_focus,Some(target));
+                    assert!(bp.settings.pending_step.is_none());
+                    if removed {assert!(bp.settings.rows_paused.is_none()&&bp.settings.last_row_index.is_none());}
+                    bp.focus.end(&[target],target);
+                });
+                textures.finish(&mut out);
+            }
+        }
+    }
+
+    #[test]
+    fn m54l_parent_pad_horizontal_batch_and_b_close_return_to_surviving_source() {
+        use super::super::{BigPicture,ChoiceOptions,StepAct,capture_settings_dropdown,route_listed_setting_row};
+        use crate::bigpicture::{Press,focus::{Dir,Place}};
+        use egui::{Context,RawInput,pos2,vec2};
+        let ctx=Context::default();
+        ::ui::install_fonts(&ctx);
+        let mut bp=BigPicture::default();bp.open_settings_at(AUDIO,0.);
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        let owner=Id::unique(("bp-set-row",AUDIO,"audio-input-source"));
+        let survivor=Id::unique(("bp-set-row",AUDIO,"audio-output-device"));
+        bp.settings.root_rendered=true;bp.settings.root_row_ids=vec![owner,survivor];
+        let view=Rect::from_min_size(pos2(0.,0.),vec2(460.,300.));
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let mut frame=|bp:&mut BigPicture,keys:&[Press],open:bool,removed:bool|{
+            let mut presses=keys.iter().copied().map(|press|(press,false)).collect::<Vec<_>>();
+            let mut seen=None;
+            let mut out=ctx.run_ui(RawInput{screen_rect:Some(view),focused:true,..Default::default()},|ui|{
+                bp.focus.begin(ui,None,false);
+                if !removed {bp.focus.item(ui,owner,Rect::from_min_size(pos2(10.,20.),vec2(400.,48.)),view,Place::Page);}
+                bp.focus.item(ui,survivor,Rect::from_min_size(pos2(10.,80.),vec2(400.,48.)),view,Place::Page);
+                let input=capture_settings_dropdown(bp,&ctx,&mut presses,true,true);
+                if open {
+                    let step=StepAct{menu:Some(ChoiceOptions{
+                        entries:vec![("old".into(),"Synthetic input".into()),("new".into(),"Alternate input".into())],
+                        denied:Some(vec![None,None]),selected:Some(0),
+                    }),run:Box::new(|_,_,_,_|panic!("no preference write"))};
+                    route_listed_setting_row(bp,&ctx,owner,"Input","Synthetic input",true,true,step);
+                }
+                seen=Some((input.blocks_background,input.confirm,input.dir));
+            });
+            textures.finish(&mut out);
+            if seen.unwrap().0{assert!(presses.is_empty());}
+            seen.unwrap()
+        };
+        assert_eq!(frame(&mut bp,&[],true,false),(false,false,None));
+        assert!(bp.settings.listed_dropdown.is_open());
+        assert_eq!(frame(&mut bp,&[Press::A,Press::Move(Dir::Left)],false,false),(true,false,None));
+        assert_eq!(frame(&mut bp,&[Press::Move(Dir::Right),Press::A],false,false),(true,false,None));
+        // The source row disappears while the picker still owns its input.
+        // B wins over A and a stale activation, returns to the surviving row.
+        assert_eq!(frame(&mut bp,&[Press::B,Press::A],true,true),(true,false,None));
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.settings.last_focus,Some(survivor));
+        assert_eq!(bp.focus.current,Some(survivor));
+    }
 }

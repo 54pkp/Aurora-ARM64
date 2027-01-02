@@ -199,6 +199,117 @@
             (t!("Disabled"), Some(t!("Per-game"))),
         );
     }
+
+    #[cfg(test)]
+    fn m54l_override_cycle_retains_confirmed_policy_across_device_interruption() {
+        use client::ControllerFamily::{Xbox, PlayStation};
+        use property_roster_core::{ControllerWitnessState, Lease, stamp};
+
+        let scope = Id::new(("m54l properties", 42_u32));
+        let start = Instant::now();
+        let mut lease = Lease::default();
+        let endpoint = |id| ("fixture", id, 1, 1, 2, Some(0), 1, false, false);
+        let key = |id| {
+            let (key, proved) = stamp("fixture", true, [endpoint(id)].into_iter());
+            assert!(proved);
+            Some(key)
+        };
+        let mut ms = 0;
+        let mut mode = 0;
+        let mut revision = 10;
+        let mut globals = client::FamilyToggles {
+            xbox: false, playstation: true, switch_pro: false, generic: false,
+        };
+        let mut writes = Vec::new();
+        let confirmed = |mode, globals: &client::FamilyToggles| {
+            let raw = verified_steam_input_mode(mode, mode);
+            let policy = PropertyInputPolicy::from_raw(raw);
+            let label = match steam_input_choice_index(mode).unwrap() {
+                0 => t!("Disable Steam Input"),
+                1 => t!("Use the default settings"),
+                2 => t!("Enable Steam Input"),
+                _ => unreachable!(),
+            };
+            assert_eq!(policy.label(), label);
+            let expected = |enabled| if enabled { t!("Enabled") } else { t!("Disabled") };
+            let reason = if mode == 2 { t!("Per-game") } else { t!("Global settings") };
+            assert_eq!(property_family_state_reason(policy, Xbox, Some(globals)),
+                (expected(mode != 2 && globals.xbox), Some(reason)));
+            assert_eq!(property_family_state_reason(policy, PlayStation, Some(globals)),
+                (expected(mode != 2 && globals.playstation), Some(reason)));
+        };
+
+        for choice in [1, 2, 0] {
+            let at = |ms| start + Duration::from_millis(ms);
+            lease.observe(key("original"), at(ms));
+            let review = SteamInputReview { mode, family_mask: globals.bitmask(), revision };
+            let opening = lease.current(at(ms));
+            confirmed(mode, &globals);
+            let choice = steam_input_choice_value(steam_input_choice_index(choice).unwrap()).unwrap();
+            let mut staged = None;
+            assert!(commit_steam_input_review(Some(review), Some(review), choice, |value| {
+                ControllerWitnessState::at(Some(scope), Some(scope), true, opening,
+                    lease.current(at(ms))).when_current(|| staged = Some(value)).is_some()
+            }));
+            assert_eq!(staged, Some(choice));
+            // Stage is not a visible selection or an applied change.
+            confirmed(mode, &globals);
+            assert_eq!(PropertyInputPolicy::from_raw(verified_steam_input_mode(mode, choice)),
+                PropertyInputPolicy::Unknown);
+
+            ms += 10;
+            lease.observe(None, at(ms));
+            let missing = ControllerWitnessState::at(Some(scope), Some(scope), true, opening,
+                lease.current(at(ms)));
+            assert_eq!(missing, ControllerWitnessState::ReadOnly);
+            assert!(missing.when_current(|| writes.push(staged.unwrap())).is_none());
+            confirmed(mode, &globals);
+
+            // Same-slot replacement and return of the old device both retire
+            // the staged ticket, rather than resurrecting its selected choice.
+            ms += 10;
+            lease.observe(key("replacement"), at(ms));
+            assert_eq!(ControllerWitnessState::at(Some(scope), Some(scope), true, opening,
+                lease.current(at(ms))), ControllerWitnessState::Retired);
+            ms += 10;
+            lease.observe(key("original"), at(ms));
+            assert!(ControllerWitnessState::at(Some(scope), Some(scope), true, opening,
+                lease.current(at(ms))).when_current(|| writes.push(staged.unwrap())).is_none());
+            confirmed(mode, &globals);
+
+            // A changed global family after reopening invalidates review even
+            // though the device identity and the per-game mode are unchanged.
+            let fresh = lease.current(at(ms));
+            globals.xbox = !globals.xbox;
+            revision += 1;
+            let current = SteamInputReview { mode, family_mask: globals.bitmask(), revision };
+            assert!(!commit_steam_input_review(Some(review), Some(current), choice,
+                |_| panic!("stale family review staged a write")));
+            confirmed(mode, &globals);
+            assert!(ControllerWitnessState::at(Some(scope), Some(scope.with(43_u32)),
+                true, fresh, fresh).when_current(|| writes.push(choice)).is_none());
+
+            // Only a new visible selection under current evidence may finish.
+            assert!(commit_steam_input_review(Some(current), Some(current), choice, |value| {
+                ControllerWitnessState::at(Some(scope), Some(scope), true, fresh, fresh)
+                    .when_current(|| staged = Some(value)).is_some()
+            }));
+            assert_eq!(staged, Some(choice));
+            assert!(ControllerWitnessState::at(Some(scope), Some(scope), current.current(Some(current)),
+                fresh, lease.current(at(ms))).when_current(|| {
+                    mode = staged.unwrap();
+                    writes.push(mode);
+                }).is_some());
+            revision += 1;
+            confirmed(mode, &globals);
+            ms += 10;
+        }
+        assert_eq!(writes, [1, 2, 0]);
+    }
+
+    #[cfg(test)]
+    m54l_override_cycle_retains_confirmed_policy_across_device_interruption();
+
     let roster_scope = preference_key.filter(|_| policy_access)
         .map(|key| property_roster_scope(ui.ctx(), key, bp.pads));
     let (witness, counts) = if synthetic_device.is_some() {

@@ -1631,6 +1631,78 @@ mod tests {
     }
 
     #[test]
+    fn m54l_same_title_child_is_not_game_help_and_late_failure_keeps_return_anchor() {
+        use client::{Event, Link, LaunchOutcome, LaunchPhase, LaunchScope};
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Link(Link::Offline));
+        let make = |app_id, parent| model::OwnedApp { app_id, parent,
+            name: "Same title".into(), kind: "game".into(), ..Default::default() };
+        // A child/DLC catalogue row can have the same title and a misleading
+        // game kind. It must not gain the independent game-help route.
+        state.apply(&Event::Apps(vec![make(42, None), make(43, None), make(44, Some(42))]));
+        let (cached, rows) = filtered_owned_games(&state, 7, "same title").unwrap();
+        assert_eq!(cached, CatalogProof::Cached);
+        assert_eq!(rows.iter().map(|row| row.0).collect::<Vec<_>>(), [42, 43]);
+        assert_ne!(rows[0].1, rows[1].1);
+        assert_eq!(picker_child_status(&state,7,9,44,false), PickerChildStatus::Retired);
+        let row_a = picker_row_id(7,9,cached,42);
+        let row_b = picker_row_id(7,9,cached,43);
+        assert_ne!(row_a,row_b);
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(picker_child_status(&state,7,9,42,false), PickerChildStatus::AwaitingCatalog);
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
+        let report = |turn, apps: Option<std::collections::BTreeSet<AppId>>| Event::CurrentCatalogLicense(
+            client::CurrentCatalogLicense { owner:7, epoch:10, turn, apps:apps.map(std::sync::Arc::new) });
+        state.apply(&report(1,None));
+        state.apply(&report(1,Some([43,44].into_iter().collect())));
+        let (proof, rows) = filtered_owned_games(&state,7,"same title").unwrap();
+        assert_eq!(proof,CatalogProof::Current(1));
+        assert_eq!(rows.iter().map(|row| row.0).collect::<Vec<_>>(),[43]);
+        assert_eq!(picker_child_status(&state,7,10,42,false), PickerChildStatus::Retired);
+        assert_eq!(picker_child_status(&state,7,10,43,false), PickerChildStatus::Present);
+        assert_eq!(picker_child_status(&state,7,10,44,false), PickerChildStatus::Retired);
+        assert_ne!(picker_row_id(7,10,proof,43),row_b);
+
+        let a = LaunchScope { owner:7, login_epoch:10, app_id:42, turn:11, phase:LaunchPhase::Prepare };
+        let b = LaunchScope { app_id:43, turn:12, ..a };
+        state.apply(&Event::Link(Link::Offline));
+        state.apply(&Event::LaunchScoped { scope:a, outcome:LaunchOutcome::Begun });
+        state.apply(&Event::LaunchScoped { scope:b, outcome:LaunchOutcome::Begun });
+        state.apply(&Event::LaunchScoped { scope:a, outcome:LaunchOutcome::Failed("Offline".into()) });
+        assert!(detail::launch_failure(&state,7,43).is_none());
+        state.apply(&Event::LaunchScoped { scope:b, outcome:LaunchOutcome::Failed("Offline".into()) });
+        assert_eq!(detail::launch_failure(&state,7,43).map(|(s,_)|s),Some(b));
+        assert!(detail::launch_failure(&state,7,42).is_none());
+        let panel = detail::Panel { scope:(7,Some(43)), epoch:10, visit:30,
+            install:None, failure:Some(b) };
+        let aperture = Rect::from_min_size(pos2(0.0,10.0),vec2(250.0,120.0));
+        let opener = Rect::from_min_size(pos2(10.0,44.0),vec2(220.0,40.0));
+        let fraction = support_opener_fraction(opener,aperture).unwrap();
+        let open = detail::OpenPanel::open_nonempty(panel,Some(fraction),100).unwrap();
+
+        // A new launch retires old details, even if late old results arrive
+        // again with identical visible advice. Only Back's anchor survives.
+        let next = LaunchScope { turn:13, ..b };
+        state.apply(&Event::LaunchScoped { scope:next, outcome:LaunchOutcome::Begun });
+        state.apply(&Event::LaunchScoped { scope:b, outcome:LaunchOutcome::Failed("Offline".into()) });
+        assert!(detail::launch_failure(&state,7,43).is_none());
+        let empty = detail::Panel { failure:None,..panel };
+        let (retired,closing) = open.observe(empty,true,101,Some(false)).unwrap();
+        assert!(!closing && !retired.current(panel,true,101));
+        assert!(retired.observe(detail::Panel {scope:(7,Some(42)),..panel},true,102,Some(true)).is_none());
+        let (returned,back) = retired.observe(empty,true,102,Some(true)).unwrap();
+        assert!(back && returned.returned);
+        assert_eq!(returned.opener_fraction,Some(fraction));
+        let shifted = opener.translate(vec2(0.0,-60.0));
+        let scroll = support_return_target(shifted,aperture,100.0,fraction).unwrap();
+        let restored = shifted.translate(vec2(0.0,100.0-scroll));
+        assert_eq!(support_opener_fraction(restored,aperture),Some(fraction));
+        assert!(detail::OpenPanel::open_nonempty(empty,None,103).is_none());
+    }
+
+    #[test]
     fn w53_support_owned_uninstalled_game_picker_keeps_scope_and_back_anchor() {
         let mut state = client::State::default();
         state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".to_owned() });

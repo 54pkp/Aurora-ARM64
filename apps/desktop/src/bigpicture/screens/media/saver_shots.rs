@@ -6,7 +6,7 @@
 use super::{FileStamp, fd, open_dir_no_symlinks, stamp, supported, viewer_dir_stamp};
 use crate::builtin::store::Store;
 use model::AppId;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read};
@@ -306,7 +306,7 @@ impl Candidate{
 // Read only from the already verified held file. Encoded bytes, decoded
 // pixels and final aggregate are independently bounded, and only true JPEG
 // or PNG is accepted. No sidecar or path-based decoding, no file writes.
-fn decode_pixels(file:&File,expected:FileStamp,dev:u64,work:&Work<'_>)->io::Result<egui::ColorImage>{
+fn decode_pixels(file:&File,expected:FileStamp,dev:u64,work:&Work<'_>)->io::Result<Option<egui::ColorImage>>{
     work.check()?;
     if file_stamp(&file.metadata()?,dev)!=Some(expected){return Err(invalid());}
     let mut bytes=Vec::new();
@@ -314,7 +314,16 @@ fn decode_pixels(file:&File,expected:FileStamp,dev:u64,work:&Work<'_>)->io::Resu
     work.check()?;
     if bytes.len() as u64!=expected.2 || bytes.len() as u64>MAX_BYTES
         || file_stamp(&file.metadata()?,dev)!=Some(expected){return Err(invalid());}
-    decode_bytes(&bytes,work)
+    decode_screen_bytes(&bytes,work)
+}
+// Cache only a definitive rejection by the bounded image reader. Read
+// errors, permission failures and expired work are not bad-image proofs.
+fn decode_screen_bytes(bytes:&[u8],work:&Work<'_>)->io::Result<Option<egui::ColorImage>>{
+    match decode_bytes(bytes,work){
+        Ok(image)=>Ok(Some(image)),
+        Err(e) if e.kind()==io::ErrorKind::InvalidData=>{work.check()?;Ok(None)},
+        Err(e)=>Err(e),
+    }
 }
 fn decode_bytes(bytes:&[u8],work:&Work<'_>)->io::Result<egui::ColorImage>{
     work.check()?;
@@ -338,6 +347,38 @@ fn decode_bytes(bytes:&[u8],work:&Work<'_>)->io::Result<egui::ColorImage>{
     if size[0]==0||size[1]==0||size[0]>MAX_W as usize||size[1]>MAX_H as usize{return Err(invalid());}
     work.check()?;
     Ok(egui::ColorImage::from_rgba_unmultiplied(size,rgba.as_raw()))
+}
+// This metadata-only cache lives inside one authorized worker/lease. Full
+// file identity (including ctime), app, name and held mount distinguish
+// replacements and equal names across games. Each generation contains only
+// candidates actually encountered in a bounded scan. No paths or pixels
+// survive revocation, and failed names still undergo held-file verification.
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct RejectedDecode { app:AppId, name:OsString, stamp:FileStamp, mount:u64 }
+#[derive(Default)]
+struct DecodeFailures {
+    previous:HashSet<RejectedDecode>,
+    current:HashSet<RejectedDecode>,
+}
+impl DecodeFailures {
+    fn begin_scan(&mut self){self.previous=std::mem::take(&mut self.current);}
+    fn read_once(
+        &mut self,key:RejectedDecode,
+        decode:impl FnOnce()->io::Result<Option<egui::ColorImage>>,
+        verify:impl FnOnce()->io::Result<()>,
+    )->io::Result<Option<egui::ColorImage>>{
+        let decoded=if self.previous.contains(&key){Ok(None)}else{decode()};
+        // Even a known corrupt image must pass the same live directory,
+        // mount, and file checks. An invalid witness is still fatal.
+        verify()?;
+        match decoded{
+            Ok(None)=>{self.current.insert(key);Ok(None)},
+            Ok(Some(pixels))=>Ok(Some(pixels)),
+            // A transient read failure with a valid witness withholds only
+            // this candidate, but can retry on the next bounded scan.
+            Err(_)=>Ok(None),
+        }
+    }
 }
 struct Verified { candidate:Candidate, file:File }
 type DirectoryWitness = (AppId, Option<(FileStamp,FileStamp)>);
@@ -399,8 +440,13 @@ impl Snapshot {
     }
 }
 
+#[cfg(test)]
 fn scan(scope:&ShotAuthorization,work:&Work<'_>)->io::Result<Option<Snapshot>>{
+    scan_with_failures(scope,work,&mut DecodeFailures::default())
+}
+fn scan_with_failures(scope:&ShotAuthorization,work:&Work<'_>,failures:&mut DecodeFailures)->io::Result<Option<Snapshot>>{
     work.check()?;
+    failures.begin_scan();
     if scope.preference.mode==ShotMode::None||scope.preference.owner!=scope.owner
         || scope.preference.revision==0||!personal_owner(scope.owner)||scope.apps.len()>MAX_APPS{return Err(invalid());}
     if scope.apps.is_empty(){return Ok(None);}
@@ -448,13 +494,11 @@ fn scan(scope:&ShotAuthorization,work:&Work<'_>)->io::Result<Option<Snapshot>>{
         if Some((dir.app_stamp,dir.shots_stamp))!=before{return Err(invalid());}
         let candidate=Candidate{dir:Arc::new(dir),name:ranked.name,stamp:ranked.stamp};
         let Some(file)=candidate.open(&live,work)?else{withheld=true;continue;};
-        let pixels=match decode_pixels(&file,candidate.stamp,remote.dev,work){
-            Ok(image)=>image,
-            Err(_) => {work.check()?;let post=remote.current(scope,work)?;
-                candidate.verify(&post,&file,work)?;withheld=true;continue;}
-        };
-        let post=remote.current(scope,work)?;
-        candidate.verify(&post,&file,work)?;
+        let key=RejectedDecode{app,name:candidate.name.clone(),stamp:candidate.stamp,mount:remote.mount};
+        let Some(pixels)=failures.read_once(key,
+            ||decode_pixels(&file,candidate.stamp,remote.dev,work),
+            ||{work.check()?;let post=remote.current(scope,work)?;candidate.verify(&post,&file,work)}
+        )?else{withheld=true;continue;};
         total=total.checked_add(pixels.pixels.len()).ok_or_else(invalid)?;
         if total>MAX_OUTPUT_PIXELS{return Err(invalid());}
         images.push(SaverShot{id:candidate.id(scope.owner),app:candidate.dir.app,pixels});
@@ -504,6 +548,7 @@ impl Worker {
         let thread=thread::Builder::new().name("saver-owned-shots".into()).spawn(move||{
             let _seat=seat;
             let mut cache:Option<Snapshot>=None;
+            let mut failures=DecodeFailures::default();
             while live.current(){
                 match receive_work.recv_timeout(Duration::from_millis(200)){
                     Ok(())=>{},
@@ -525,7 +570,7 @@ impl Worker {
                         }
                     }
                 }else{
-                    match scan(&request,&work){
+                    match scan_with_failures(&request,&work,&mut failures){
                         Ok(Some(s))=>{let images=s.images.clone();let at=s.checked;cache=Some(s);(ReplyKind::Ready(images),at)},
                         Ok(None) if !request.general_unknown=>(ReplyKind::Empty,Instant::now()),
                         _=>(ReplyKind::Unavailable,Instant::now()),
@@ -994,6 +1039,84 @@ mod tests{
         assert_eq!(snapshot.images[0].pixels.pixels[0],egui::Color32::RED);
         assert_eq!(snapshot.images[1].pixels.pixels[0],egui::Color32::GREEN);
         assert!(snapshot.verify(&scope,&Work::new(&lease)).unwrap().is_some());
+    }
+
+    #[test]
+    fn m54m_saver_repeated_rejected_decode_does_not_displace_same_name_valid_shots(){
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().canonicalize().unwrap();
+        let lease=fixture_lease();
+        let red=shot(&root,A,42,"same.png",[255,0,0]);
+        let green=shot(&root,A,43,"same.png",[0,255,0]);
+        let album=shot_dir(&root,A,43);
+        let thumbnails=album.join("thumbnails");
+        fs::create_dir_all(&thumbnails).unwrap();
+        fs::write(thumbnails.join("same.png"),encoded([0,0,255])).unwrap();
+        let corrupt=album.join("bad.png");
+        fs::write(&corrupt,b"corrupt").unwrap();
+        fs::write(album.join("empty.png"),b"").unwrap();
+        let now=UNIX_EPOCH+Duration::from_secs(1000);
+        for p in [&red,&green,&corrupt, &album.join("empty.png")]{
+            OpenOptions::new().write(true).open(p).unwrap()
+                .set_times(fs::FileTimes::new().set_modified(now)).unwrap();
+        }
+        let scope=fixture_scope(&root,A,&[42,43]);
+        let mut failures=DecodeFailures::default();
+        let first=scan_with_failures(&scope,&Work::new(&lease),&mut failures).unwrap().unwrap();
+        assert_eq!(first.images.iter().map(|s|s.app).collect::<Vec<_>>(),[42,43]);
+        assert_ne!(first.images[0].id.0,first.images[1].id.0);
+        assert_eq!(first.images[0].pixels.pixels[0],egui::Color32::RED);
+        assert_eq!(first.images[1].pixels.pixels[0],egui::Color32::GREEN);
+        assert_eq!(failures.current.len(),1);
+        let rejected=failures.current.iter().next().unwrap().clone();
+        assert_eq!(rejected.name,OsString::from("bad.png"));
+        let refreshed=scan_with_failures(&scope,&Work::new(&lease),&mut failures).unwrap().unwrap();
+        assert_eq!(refreshed.images.len(),2);
+        assert!(failures.current.contains(&rejected));
+        // Rename a newly encoded real image over the bad entry, preserving
+        // its mtime. The full stamp must not treat that replacement as bad.
+        let replacement=album.join(".replacement.png");
+        fs::write(&replacement,encoded([0,0,255])).unwrap();
+        OpenOptions::new().write(true).open(&replacement).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(now)).unwrap();
+        fs::rename(&replacement,&corrupt).unwrap();
+        assert!(refreshed.verify(&scope,&Work::new(&lease)).unwrap().is_none());
+        let recovered=scan_with_failures(&scope,&Work::new(&lease),&mut failures).unwrap().unwrap();
+        assert_eq!(recovered.images.len(),3);
+        assert!(recovered.images.iter().any(|s|s.app==43&&s.pixels.pixels[0]==egui::Color32::BLUE));
+        assert!(failures.current.is_empty());
+    }
+    #[test]
+    fn m54m_decode_cache_is_identity_scoped_and_preserves_verify_and_retry(){
+        use std::cell::Cell;
+        let lease=fixture_lease();let work=Work::new(&lease);
+        let key=RejectedDecode{app:42,name:"same.png".into(),stamp:FileStamp(1,2,7,1000,0,(1000,1)),mount:9};
+        let attempts=Cell::new(0);let verified=Cell::new(0);
+        let bad=||{attempts.set(attempts.get()+1);decode_screen_bytes(b"corrupt",&work)};
+        let verify=||{verified.set(verified.get()+1);Ok(())};
+        let mut cache=DecodeFailures::default();
+        cache.begin_scan();
+        assert!(cache.read_once(key.clone(),bad,verify).unwrap().is_none());
+        cache.begin_scan();
+        assert!(cache.read_once(key.clone(),bad,verify).unwrap().is_none());
+        assert_eq!(attempts.get(),1,"unchanged invalid bytes must not be decoded again");
+        assert_eq!(verified.get(),2,"held identity verification is not cached");
+        assert!(cache.read_once(key.clone(),||panic!("known bad"),||Err(invalid())).is_err());
+        let other=RejectedDecode{app:43,..key.clone()};
+        let png=encoded([0,255,0]);
+        let pixels=cache.read_once(other,||decode_screen_bytes(&png,&work),verify).unwrap().unwrap();
+        assert_eq!(pixels.pixels[0],egui::Color32::GREEN);
+        let replacement=RejectedDecode{stamp:FileStamp(1,2,7,1000,0,(1000,2)),..key.clone()};
+        let pixels=cache.read_once(replacement.clone(),||decode_screen_bytes(&png,&work),verify).unwrap().unwrap();
+        assert_eq!(pixels.pixels[0],egui::Color32::GREEN);
+        // A failed read without a deterministic decoder verdict is retryable.
+        let transient=RejectedDecode{mount:10,..replacement};
+        assert!(cache.read_once(transient.clone(),||Err(io::ErrorKind::PermissionDenied.into()),verify).unwrap().is_none());
+        cache.begin_scan();
+        assert!(cache.read_once(transient,||decode_screen_bytes(&png,&work),verify).unwrap().is_some());
+        assert!(!cache.current.contains(&key));
+        lease.revoke();
+        assert_eq!(decode_screen_bytes(b"corrupt",&work).unwrap_err().kind(),io::ErrorKind::Interrupted);
     }
 
     #[test]

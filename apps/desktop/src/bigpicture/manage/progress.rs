@@ -972,8 +972,11 @@ enum MoveActiveScope {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn move_active_scope(source: bool, mounts: bool) -> MoveActiveScope {
-    match (source, mounts) {
+fn move_active_scope(source_copy: bool, source_mount: bool, destination_mount: bool) -> MoveActiveScope {
+    // A retained inventory row can still identify the original selection even
+    // when its mount proof was withdrawn. This yields pending locations only;
+    // neither the meter nor Stop/Storage admission uses that identity alone.
+    match (source_copy, source_mount && destination_mount) {
         (false, _) => MoveActiveScope::OtherCopy,
         (true, false) => MoveActiveScope::CheckLocations,
         (true, true) => MoveActiveScope::Original,
@@ -1061,7 +1064,7 @@ fn w52_m26s_move_phase_and_paths_require_the_original_copy_and_live_mounts() {
         (Publishing, true, true, MoveActiveScope::Original),
         (Copying, true, true, MoveActiveScope::Original),
     ] {
-        let scope = move_active_scope(source_is_selected, both_mounts);
+        let scope = move_active_scope(source_is_selected, true, both_mounts);
         assert_eq!(scope, expected_scope);
         let mut sample = move_sample(phase, MoveReceiptStage::Active, (3, 8)).unwrap();
         if scope != MoveActiveScope::Original {
@@ -1081,7 +1084,7 @@ fn w52_m26s_move_phase_and_paths_require_the_original_copy_and_live_mounts() {
             assert!(read.bytes.is_none());
         }
     }
-    assert_eq!(move_active_scope(false, false), MoveActiveScope::OtherCopy);
+    assert_eq!(move_active_scope(false, false, false), MoveActiveScope::OtherCopy);
     assert!(!move_active_text(MoveActiveScope::Original, "unproved".into(), None).contains("unproved"));
     // A fresh visit never revives a terminal ticket's byte meter or Stop.
     assert!(move_sample(Completed, MoveReceiptStage::Terminal, (8, 8)).is_none());
@@ -1406,7 +1409,9 @@ pub(super) fn show(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let summary = summary.with_move_storage(move_mounts_verified);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let active_move_scope = move_active_scope(original_move_source, move_mounts_verified);
+    let active_move_scope = move_active_scope(
+        selected_move_source, move_mounts.source, move_mounts.destination,
+    );
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let missing_choice = bp.slot.active(id) && selected_copy.is_none();
@@ -3563,4 +3568,48 @@ fn m52h_failed_transfer_back_returns_to_same_app_then_fresh_move_restarts_meter(
     assert_eq!(water.observe(10,None,restart).bytes,Some((0,64)));
     bp.back(5.0);
     assert_eq!(bp.page(),Page::Game(id));
+}
+
+#[cfg(test)]
+#[test]
+fn m54l_detached_source_keeps_pending_locations_without_reviving_progress() {
+    use local::manage::MovePhase::{Cancelled, Copying};
+    use std::path::Path;
+
+    let src = Path::new("/fixture/detached-source/steamapps/common/SameGame");
+    let dst = Path::new("/fixture/other-volume");
+    let paths = Some((src, dst));
+    let mut receipt = ReceiptWatermark::default();
+    let mut tick = |selected, from, to, bytes| {
+        let scope = move_active_scope(selected, from, to);
+        let mut sample = move_sample(Copying, MoveReceiptStage::Active, bytes).unwrap();
+        if scope != MoveActiveScope::Original {
+            sample.meter = None;
+        }
+        let read = receipt.observe(9, Some(dst), sample);
+        (scope, move_active_text(scope, read.label.to_owned(), paths), read.bytes)
+    };
+
+    assert_eq!(tick(true, true, true, (20, 32)).2, Some((20, 32)));
+    // Same selected installation retained in inventory, but its source proof
+    // vanished before the worker returned. The identity does not admit paths or bytes.
+    let detached = tick(true, false, true, (32, 32));
+    assert_eq!(detached.0, MoveActiveScope::CheckLocations);
+    assert_eq!(detached.1,
+        move_active_text(MoveActiveScope::CheckLocations, "not visible".into(), None));
+    assert!(!detached.1.contains("detached-source") && !detached.1.contains("other-volume"));
+    assert_eq!(detached.2, None);
+    assert_eq!(tick(false, false, true, (32, 32)).0, MoveActiveScope::OtherCopy);
+    assert_eq!(tick(true, true, false, (32, 32)).0, MoveActiveScope::CheckLocations);
+    // Missing and regressing samples cannot imply full or poison the next valid sample.
+    assert_eq!(tick(true, true, true, (0, 0)).2, None);
+    assert_eq!(tick(true, true, true, (19, 32)).2, None);
+    assert_eq!(tick(true, true, true, (22, 32)).2, Some((22, 32)));
+    let scope = terminal_move_scope(Cancelled, false, true, false, false, true);
+    assert_eq!(scope, MoveTerminalScope::Hidden);
+    assert!(!move_stop_phase_current(Cancelled, false, None));
+    let recovered = terminal_move_scope(Cancelled, false, true, false, true, false);
+    assert_eq!(recovered, MoveTerminalScope::CheckOriginal);
+    let label = move_phase_label(Cancelled);
+    assert_eq!(move_terminal_text(recovered, label, label.into(), src, dst).as_deref(), Some(label));
 }

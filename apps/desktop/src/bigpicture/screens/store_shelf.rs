@@ -1489,6 +1489,117 @@ mod tests {
         assert_eq!(home_visible_cards(&featured, &sections, &shown), vec![neighbor]);
     }
 
+#[test]
+    fn m54l_store_refresh_keeps_semantic_duplicates_and_exact_return_or_first_visible() {
+        let item = |app_id| store::Item {
+            app_id, name: String::new(), header: String::new(), large: None,
+            price: store::Price::default(), windows: true,
+        };
+        let section = |id: &str, ids: &[AppId]| store::Section {
+            id: id.into(), title: id.into(), items: ids.iter().copied().map(item).collect(),
+        };
+
+        let featured = [item(42), item(42)];
+        let original = home_section_id("specials", 42);
+        let featured_copy = home_featured_id(42);
+        let top_copy = home_section_id("top_sellers", 42);
+        let successor = home_section_id("new_releases", 43);
+        let mut seen = std::collections::HashMap::from([
+            (42, Some(true)), (43, Some(true)), (44, Some(false)), (45, None),
+        ]);
+        let epoch = 8;
+        let domain = Id::unique("M54L same Store market, owner and content revision");
+        let ticket = HomeReturn {
+            domain, product: 42, opener: original, direct_return_epoch: epoch, waiting: None,
+        };
+
+        let refreshed = [
+            section("top_sellers", &[42, 42]),
+            section("coming_soon", &[]),
+            section("specials", &[42, 44, 45, 42]),
+            section("new_releases", &[43]),
+        ];
+        // Reorder has moved two copies ahead of the exact opener. Duplicates
+        // within each rail are coalesced; distinct semantic rails survive.
+        let cards = home_visible_cards(&featured, &refreshed, &seen);
+        assert_eq!(cards, [featured_copy, top_copy, original, successor]);
+        let (found, done) = home_projection(ticket, &featured, &refreshed, &seen);
+        assert_eq!((found, done), (Some(original), true));
+        assert_eq!(
+            resolve_home(ticket, Some(domain), epoch, Some(original), false, found, done),
+            (None, Some(original)),
+        );
+
+        // A present but unclassified app isn't an available replacement.
+        seen.insert(42, None);
+        let (found, done) = home_projection(ticket, &featured, &refreshed, &seen);
+        assert_eq!((found, done), (None, false));
+        let (wait, focus) = resolve_home(ticket, Some(domain), epoch, Some(original), false, found, done);
+        let wait = wait.expect("pending exact product");
+        assert_eq!(focus, None);
+        assert_eq!(home_visible_cards(&featured, &refreshed, &seen), [successor]);
+
+        // The original rail disappears during the wait. Once same-scope
+        // classification arrives, select the first visible copy of the same
+        // product, not a different card that inherited the old rail ordinal.
+        let without_original = [
+            section("top_sellers", &[42, 42]), section("coming_soon", &[]),
+            section("new_releases", &[43]),
+        ];
+        seen.insert(42, Some(true));
+        let (found, done) = home_projection(wait, &featured, &without_original, &seen);
+        assert_eq!((found, done), (Some(featured_copy), true));
+        assert_eq!(
+            resolve_home(wait, Some(domain), epoch, Some(successor), false, found, done),
+            (None, Some(featured_copy)),
+        );
+        assert_eq!(
+            resolve_home(wait, Some(domain), epoch, Some(successor), true, found, done),
+            (None, None),
+        );
+
+        // Losing every allowed copy must not reveal a hidden one. The normal
+        // painted focus fallback is the only currently visible card.
+        seen.insert(42, Some(false));
+        let admitted = home_visible_cards(&featured, &without_original, &seen);
+        assert_eq!(admitted, [successor]);
+        assert_eq!(home_projection(wait, &featured, &without_original, &seen), (None, true));
+        assert_eq!(
+            super::super::store_filtered_focus(Some(original), &cards, &admitted, Id::unique("M54L search")),
+            Some(successor),
+        );
+    }
+
+    #[test]
+    fn m54l_empty_store_refresh_does_not_invent_a_card_or_confirm_unclassified_content() {
+        use super::super::{StoreEmptyCards, store_empty_cards};
+
+        let native = store::Section {
+            id: "specials".into(), title: "Synthetic specials".into(), items: vec![],
+        };
+        let item = store::Item {
+            app_id: 61, name: String::new(), header: String::new(), large: None,
+            price: store::Price::default(), windows: true,
+        };
+        let seen = |state| std::collections::HashMap::from([(61, state)]);
+        // An empty typed rail may still expose an existing read-only Browse
+        // entry; it is never a card or an empty result for an unclassified app.
+        assert_eq!(home_sections(std::slice::from_ref(&native)).count(), 1);
+        assert!(home_visible_cards(&[], std::slice::from_ref(&native), &seen(None)).is_empty());
+        assert_eq!(store_empty_cards([]), Some(StoreEmptyCards::Empty));
+        for (state, status) in [(None, StoreEmptyCards::Loading), (Some(false), StoreEmptyCards::Filtered)] {
+            let admitted = seen(state);
+            assert!(home_visible_cards(std::slice::from_ref(&item), std::slice::from_ref(&native), &admitted).is_empty());
+            assert_eq!(store_empty_cards([admitted[&item.app_id]]), Some(status));
+        }
+        let admitted = seen(Some(true));
+        assert_eq!(
+            home_visible_cards(std::slice::from_ref(&item), &[native], &admitted),
+            [home_featured_id(61)],
+        );
+        assert_eq!(store_empty_cards([admitted[&item.app_id]]), None);
+    }
+
     #[test]
     fn w52_m25h_wishlist_projection_keeps_same_visit_card_and_retires_foreign_focus() {
         let ctx=egui::Context::default();

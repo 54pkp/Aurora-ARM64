@@ -728,9 +728,7 @@ impl DownloadPlayingPopupReason {
 }
 
 fn save_while_playing_note(category: EventCategory) -> &'static str {
-    if matches!(category, EventCategory::ScreenshotSaved | EventCategory::RecordingSaved
-        | EventCategory::AchievementUnlocked | EventCategory::DownloadComplete)
-    {
+    if Channel::WhilePlaying.supported(category) {
         // The real show_in_game bit applies to both independently selected
         // delivery channels, not only the visual card.
         t!("Allow the selected pop-up and sound during games.")
@@ -873,7 +871,9 @@ fn controller_connection_cell(
     });
     if connected == disconnected {
         return toggle_enabled(key, &format!("{} · {suffix}", controller_connection_title()),
-            disabled.unwrap_or(t!("Steam notifications and Do Not Disturb still apply.")),
+            disabled.unwrap_or_else(|| if channel == Channel::WhilePlaying {
+                save_while_playing_note(EventCategory::ControllerConnected)
+            } else { t!("Steam notifications and Do Not Disturb still apply.") }),
             on, disabled.is_none(), apply);
     }
 
@@ -963,7 +963,8 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
             } else {
                 local_notification_cell(policy, observation, readable, key,
                     &format!("{title} · {suffix}"), category, channel,
-                    t!("Steam notifications and Do Not Disturb still apply."))
+                    if channel == Channel::WhilePlaying { save_while_playing_note(category) }
+                    else { t!("Steam notifications and Do Not Disturb still apply.") })
             });
         }
     }
@@ -1010,8 +1011,8 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
             &format!("{} · {}", t!("Direct chat message sound"),
                 t!("Play a sound for incoming messages without showing their contents."))),
         local_notification_cell(policy, observation, readable, "notif-chat-message-ingame",
-            t!("Chat pop-ups while playing"), EventCategory::ChatMessage, Channel::WhilePlaying,
-            t!("The pop-up and quiet-mode settings still apply.")),
+            &format!("{} · {}", t!("New chat messages"), t!("While playing")), EventCategory::ChatMessage, Channel::WhilePlaying,
+            save_while_playing_note(EventCategory::ChatMessage)),
         local_notification_cell(policy, observation, readable, "notif-friend-online",
             t!("Friend online pop-ups"), EventCategory::FriendOnline, Channel::Popup,
             t!("Steam notifications and Do Not Disturb still apply.")),
@@ -1020,7 +1021,7 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
             t!("Steam notifications and Do Not Disturb still apply.")),
         local_notification_cell(policy, observation, readable, "notif-friend-online-ingame",
             t!("Friend online notifications while playing"), EventCategory::FriendOnline, Channel::WhilePlaying,
-            t!("Steam notifications and Do Not Disturb still apply.")),
+            save_while_playing_note(EventCategory::FriendOnline)),
         local_notification_cell(policy, observation, readable, "notif-friend-ingame",
             t!("Friend game start pop-ups"), EventCategory::FriendInGame, Channel::Popup,
             t!("Steam notifications and Do Not Disturb still apply.")),
@@ -1029,7 +1030,7 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
             t!("Steam notifications and Do Not Disturb still apply.")),
         local_notification_cell(policy, observation, readable, "notif-friend-ingame-while-playing",
             t!("Friend game start notifications while playing"), EventCategory::FriendInGame, Channel::WhilePlaying,
-            t!("Steam notifications and Do Not Disturb still apply.")),
+            save_while_playing_note(EventCategory::FriendInGame)),
         local_notification_cell(policy, observation, readable, NOTIFICATION_PAIR_KEYS[10][0],
             &format!("{} · {}", t!("Chat room messages"), t!("Pop-ups")), EventCategory::ChatRoomMessage, Channel::Popup,
             t!("The pop-up and quiet-mode settings still apply.")),
@@ -5091,6 +5092,54 @@ mod notif_persist_tests {
         textures.with_frame(&mut output, |_, output| {
             assert!(!output.shapes.is_empty());
         });
+    }
+
+
+    #[test]
+    fn m54l_every_local_while_playing_row_describes_both_independent_routes() {
+        use EventCategory::*;
+        let normal = AppFlags { toast_notifications:true,toast_messages:true,..Default::default() };
+        let mut policy=notif_rules::NotificationPolicy::default();
+        for cat in [FriendOnline,FriendInGame,ControllerConnected,ControllerDisconnected,ChatRoomMessage] {
+            assert!(policy.toggle_cell(cat,Channel::Sound));
+        }
+        let categories=[AchievementUnlocked,ControllerConnected,ControllerDisconnected,ControllerLowBattery,
+            DownloadComplete,ScreenshotSaved,RecordingSaved,FriendInGame,FriendOnline,ChatMessage,ChatRoomMessage];
+        let expected=t!("Allow the selected pop-up and sound during games.");
+        for master in [true,false] {
+            policy.play_popup_sounds=master;
+            let before=policy.clone();
+            for combine in [false,true] {
+              for paired in [false,true] {
+                let rows=local_notification_event_rows_observed(&policy,None,true,DownloadPlayingPopupReason::PolicyApplies,combine);
+                let (rows,actual_paired)=notification_matrix_layout(rows,paired);
+                assert_eq!(actual_paired,paired);
+                for (i,cat) in categories.into_iter().enumerate() {
+                    if combine && i==2 { continue; }
+                    let (label,on,enabled,note)=rows.iter().find_map(|row|match row {
+                        NotificationLayoutRow::Ordinary(Row::Toggle{key,label,on,enabled,note,..})
+                            if key==NOTIFICATION_PAIR_KEYS[i][2] => Some((label,*on,*enabled,note)),
+                        _=>None,
+                    }).unwrap();
+                    assert!(on&&enabled,"while-playing edit remains independent of master audio mute");
+                    assert!(note.contains(expected),"{}: {} (master={master}, combined={combine})",label,note);
+                    if cat==ChatMessage {
+                        assert_eq!(label,&format!("{} · {}",t!("New chat messages"),t!("While playing")));
+                    }
+                    // Actual route: two independently stored values, both
+                    // observe the while-playing bit, even with popup Off.
+                    let mut off=policy.clone();
+                    assert!(off.toggle_cell(cat,Channel::WhilePlaying));
+                    assert_eq!(notification_preview_channels(&off,cat,normal,true),(false,false));
+                    assert_eq!(off.rule_for(cat).show_toast,before.rule_for(cat).show_toast);
+                    assert_eq!(off.rule_for(cat).play_sound,before.rule_for(cat).play_sound);
+                    assert!(off.toggle_cell(cat,Channel::WhilePlaying));
+                    assert_eq!(off,before);
+                }
+              }
+            }
+            assert_eq!(policy,before);
+        }
     }
 
     #[test]

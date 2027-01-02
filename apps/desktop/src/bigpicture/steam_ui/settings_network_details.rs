@@ -4600,4 +4600,120 @@ mod tests {
             assert_eq!(fresh_rows[7].value, t!("Unknown"));
         });
     }
+
+    #[test]
+    fn m54l_unicode_distinct_connection_and_locale_error_never_reuse_retired_detail() {
+        use egui::{Pos2, Shape, vec2};
+        // Two visually similar networks are separate broadcast byte identities.
+        // The decomposed name is near the byte limit, not a normalized alias.
+        let a = "Cafe\u{e9}-01234567890123456789012";
+        let b = "Cafee\u{301}-01234567890123456789012";
+        assert_ne!(a, b);
+        assert!(valid_broadcast_ssid(a) && valid_broadcast_ssid(b));
+        let old_dns = vec!["192.0.2.53".to_owned()];
+        let new_dns = vec!["2001:db8:2::53".to_owned(), "fe80::53".to_owned()];
+        let old_v6 = CachedIpv6 { address: Some(("2001:db8:1::7".parse().unwrap(), 64)),
+            gateway: Some("fe80::1".parse().unwrap()), device: Some("wifi-a-fixture") };
+        let new_v6 = CachedIpv6 { address: Some(("2001:db8:2::7".parse().unwrap(), 64)),
+            gateway: Some("fe80::2".parse().unwrap()), device: Some("wifi-b-fixture") };
+        let other_locale_error = crate::builtin::with_language(i18n::Lang::English, ||
+            format!("{} 路 {} 路 {}: {}", t!("Adapter unavailable"), t!("Wi-Fi"),
+                t!("Internet"), t!("Unknown")));
+        for language in [i18n::Lang::French, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(language, || {
+                let old_status = format!("{} 路 {a} (99%) 路 {} 路 {}: {}",
+                    t!("Connected"), t!("Wi-Fi"), t!("Internet"), t!("Connected"));
+                let unknown_status = format!("{} 路 {} 路 {}: {}",
+                    t!("Connected"), t!("Wi-Fi"), t!("Internet"), t!("Unknown"));
+                let pending_status = format!("{} 路 {} 路 {}: {}",
+                    t!("Wi-Fi operation pending"), t!("Wi-Fi"), t!("Internet"), t!("Unknown"));
+                let disconnected_status = format!("{} 路 {} 路 {}: {}",
+                    t!("Disconnected"), t!("Wi-Fi"), t!("Internet"), t!("Unknown"));
+                for (scale, pct) in [(1.0, 100), (1.42, 150), (1.5, 150)] {
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    settings_paint::publish_native_text_scale(&ctx, pct);
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let mut nav = Navigation::default();
+                    assert!(nav.enter(true, Some(6), 43.0, 59.0));
+                    nav.bind_visit((12, 7));
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 2400.0));
+                    let pane = Rect::from_min_size(pos2(20.0, 10.0), vec2(220.0, 2300.0));
+                    for step in 0..6 {
+                        // A current receipt, then selection B while A is still
+                        // cached; new B, busy B, stale-language error, real disconnect.
+                        let fresh = step == 2 || step == 3;
+                        let authorized = step == 0 || step == 2;
+                        let snapshot = CachedNetwork {
+                            link: if step < 4 { Link::Connected } else { Link::Unknown },
+                            status_label: Some(match step {
+                                3 => pending_status.as_str(),
+                                4 => other_locale_error.as_str(),
+                                5 => disconnected_status.as_str(),
+                                _ => old_status.as_str(),
+                            }),
+                            observed_ssid: Some(if step == 0 { a } else { b }),
+                            cache_active_ssid: Some(if fresh { b } else { a }),
+                            cache_unsettled: step == 3,
+                            // Even a true receipt bit cannot repair mismatched bytes.
+                            address_receipt_current: true,
+                            addresses: Some(CachedAddresses {
+                                ipv4: if fresh { "198.51.100.7/24" } else { "192.0.2.7/24" },
+                                gateway: if fresh { "198.51.100.1" } else { "192.0.2.1" },
+                                dns: if fresh { &new_dns } else { &old_dns },
+                            }),
+                            clock_status: None,
+                        };
+                        let mut output = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), ..Default::default()
+                        }, |ui| {
+                            let owner = if fresh { "wifi-b-fixture" } else { "wifi-a-fixture" };
+                            // A reversed family/default handoff does not authorize
+                            // the other route to inherit its gateway or resolver.
+                            let defaults = [(Some(owner), false), (Some(owner), false)];
+                            let layout = prepare_network_details(ui, pane, pane.x_range(), scale,
+                                &snapshot, Some(if fresh { new_v6 } else { old_v6 }), None,
+                                Some(if fresh { 120_500 } else { 866_700 }), None, Some(defaults), false);
+                            let row = |key| layout.rows.iter().find(|(r, _, _)| r.key == key).unwrap();
+                            assert_eq!(row("status").0.value, match step {
+                                0 => old_status.as_str(), 1 | 2 => unknown_status.as_str(),
+                                3 => t!("Wi-Fi operation pending"), 4 => t!("Unknown"),
+                                _ => t!("Disconnected"),
+                            });
+                            assert_eq!(row("ssid").0.value, if step == 0 { a } else if step == 2 { b } else { t!("Unknown") });
+                            assert_eq!(row("ipv4").0.value, if step == 0 { "192.0.2.7/24" } else if step == 2 { "198.51.100.7/24" } else { t!("Unknown") });
+                            for key in ["gw", "ipv6", "gw6", "dns", "wifi-rate"] {
+                                assert_eq!(row(key).0.value != t!("Unknown"), authorized, "step {step}: {key}");
+                            }
+                            let p = ui.painter().with_clip_rect(pane);
+                            for (_, measured, bounds) in &layout.rows {
+                                let bounds = bounds.translate(vec2(0.0, pane.top()));
+                                assert!(measured.value.size().x <= bounds.width() - 2.0 * measured.inset + 0.5);
+                                assert!(measured.value_top + measured.value.size().y <= bounds.height() + 0.5);
+                                measured.paint(&p, bounds);
+                            }
+                            assert!(nav.current_visit((12, 7)));
+                        });
+                        textures.with_frame(&mut output, |_, frame| {
+                            let paints = |value| frame.shapes.iter().any(|s| matches!(&s.shape,
+                                Shape::Text(text) if text.galley.job.text == value && !text.galley.elided));
+                            assert_eq!(paints(a), step == 0);
+                            assert_eq!(paints(b), step == 2);
+                            assert_eq!(paints("192.0.2.7/24"), step == 0);
+                            assert_eq!(paints("192.0.2.53"), step == 0);
+                            assert_eq!(paints("198.51.100.7/24"), step == 2);
+                            assert_eq!(paints("2001:db8:2::53, fe80::53%wifi-b-fixture"), step == 2);
+                        });
+                    }
+                    // Readout reflow never steals the original parent return.
+                    assert_eq!(retired_route_focus(Some(info_id("default-iface6")), true, None, false),
+                        Some(info_id("status")));
+                    assert_eq!(nav.back(), Some(ReturnFocus {
+                        row: entry_id(), row_index: Some(6), scroll: 43.0, scroll_target: 59.0,
+                    }));
+                    assert!(!nav.is_open());
+                }
+            });
+        }
+    }
 }

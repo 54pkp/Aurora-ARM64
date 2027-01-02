@@ -3535,4 +3535,68 @@ mod wave32_notifications {
             assert!(!p.allows_sound(NotificationCategory::LowBattery, true));
         }
     }
+
+    #[test]
+    fn m54l_group_mute_and_schedule_roundtrip_preserve_distinct_app_and_event_children() {
+        use NotificationCategory::*;
+        use PresentationChannel::*;
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("synthetic-notifications.json");
+        let key=AppNotificationKey::new(77,31).unwrap();
+        let other=AppNotificationKey::new(77,32).unwrap();
+        let other_owner=AppNotificationKey::new(78,31).unwrap();
+        let mut raw=serde_json::to_value(NotificationPolicy::default()).unwrap();
+        raw["future"]=serde_json::json!({"keep":17});
+        std::fs::write(&path,serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let mut cache=LivePolicyCache::default();cache.refresh(&path);
+        for edit in [
+            PolicyEdit::Cell(ChatMessage,Popup,false),
+            PolicyEdit::Cell(ChatRoomMessage,Sound,true),
+            PolicyEdit::Cell(FriendInGame,Sound,true),
+            PolicyEdit::Cell(ScreenshotSaved,Sound,false),
+            PolicyEdit::AppCell(key,FriendInGame,Popup,Some(false)),
+            PolicyEdit::AppCell(key,FriendInGame,Sound,Some(true)),
+            PolicyEdit::AppCell(key,RecordingSaved,WhilePlaying,Some(false)),
+            PolicyEdit::AppCell(other,FriendInGame,Sound,Some(false)),
+        ] {
+            let shown=cache.observation().2.unwrap();
+            transact_policy_with_cache(&path,&shown,edit,save_policy_json_durable,Some(&mut cache)).unwrap();
+        }
+        let initial=cache.observation().0;
+        let receipt=cache.observation().2.unwrap();
+        let pairs=|p:&NotificationPolicy, cat, playing, k| (p.allows_category_for(cat,playing,k),p.allows_sound_for(cat,playing,k));
+        assert_eq!(pairs(&initial,FriendInGame,true,Some(key)),(false,true));
+        assert_eq!(pairs(&initial,FriendInGame,true,Some(other)),(true,false));
+        assert_eq!(pairs(&initial,FriendInGame,true,Some(other_owner)),(true,true));
+        assert_eq!(pairs(&initial,ChatMessage,true,None),(false,true));
+        assert_eq!(pairs(&initial,ChatRoomMessage,true,None),(true,true));
+        for edit in [PolicyEdit::MasterSound(false),PolicyEdit::Schedule(PopupSchedule::OutsideGames),
+            PolicyEdit::Schedule(PopupSchedule::Never),PolicyEdit::Schedule(PopupSchedule::Always),PolicyEdit::MasterSound(true)] {
+            let shown=cache.observation().2.unwrap();
+            let p=transact_policy_with_cache(&path,&shown,edit,save_policy_json_durable,Some(&mut cache)).unwrap();
+            assert_eq!(p.rules,initial.rules);assert_eq!(p.app_rules,initial.app_rules);
+            assert_eq!(cache.presentation_policy(),p);
+            assert_eq!(decode_policy_revision(&read_policy_revision(&path).unwrap()).unwrap(),p);
+            if !p.play_popup_sounds {
+                for cat in NotificationCategory::ALL {
+                    for playing in [false,true] {
+                        for k in [None,Some(key),Some(other),Some(other_owner)] { assert!(!p.allows_sound_for(cat,playing,k)); }
+                    }
+                }
+            }
+            if p.effective_dnd(true) {
+                assert_eq!(pairs(&p,FriendInGame,true,Some(other)),(false,false));
+                assert_eq!(pairs(&p,ChatRoomMessage,true,None),(false,false));
+                assert_eq!(pairs(&p,ScreenshotSaved,true,None),(true,false));
+                assert_eq!(pairs(&p,RecordingSaved,true,Some(key)),(false,false));
+                assert_eq!(pairs(&p,RecordingSaved,true,Some(other)),(true,false));
+            }
+        }
+        assert_eq!(cache.observation().0,initial);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&read_policy_revision(&path).unwrap()).unwrap()["future"],serde_json::json!({"keep":17}));
+        assert_eq!(transact_policy_with_cache(&path,&receipt,PolicyEdit::AppCell(key,FriendInGame,Sound,Some(false)),
+            |_,_|panic!("pre-mute reviewed child may not write after group ABA"),Some(&mut cache)),Err(PolicyWriteError::Conflict));
+        assert_eq!(cache.observation().0,initial);
+    }
+
 }

@@ -1560,6 +1560,13 @@ impl BlockButtons {
         (adjacent.filter(|p| !p.scroll_only), fallback)
     }
 
+    // A covered sheet or a clipped Close is paint-only. Do not clear the
+    // foreground owner's press or publish a focus target it cannot use.
+    fn focus_offer(active: bool, prior: Option<Self>, close: Id, fallback: Id) -> (Option<Id>, Option<Id>) {
+        if !active { return (None, None); }
+        (Some(close), prior.is_none().then_some(fallback))
+    }
+
     fn after_paint(
         mut self, active: bool, scrolling: bool, retain_review: bool,
     ) -> Option<Self> {
@@ -1917,12 +1924,15 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         let (prior, fallback) = next.prior_for(
             sheet.last_buttons, active, sheet.last_secondary == active_secondary, id, bp.focus.current,
         );
-        if current && prior.is_none() {
+        let (preferred, reset) = BlockButtons::focus_offer(active, prior, id, fallback);
+        if let Some(preferred) = preferred {
+            bp.preferred = Some(preferred);
+        }
+        if let Some(reset) = reset {
             bp.focus.take_press();
-            bp.focus.current = Some(fallback);
+            bp.focus.current = Some(reset);
             bp.focus.moved = true;
         }
-        bp.preferred = Some(id);
         zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, false);
         let scrolling = super::move_ui::paint_move_review_body(ui, body, id.with("text"),
             rows, text_h, gap, f.stick_scroll, active, false, &mut sheet.offset);
@@ -4590,6 +4600,48 @@ mod tests {
         let up = filter(vec![touch(TouchPhase::End), pointer(false)], true);
         assert_eq!(bound.gesture(&up, BlockAction::Review, false), (true, false));
         assert_eq!(bound.gesture(&up, BlockAction::Close, false), (false, false));
+    }
+
+    #[test]
+    fn m54l_covered_or_unusable_family_sheet_cannot_claim_foreground_focus() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(pos2(8.0, 8.0), vec2(760.0, 540.0));
+        let close_id = Id::unique("m54l-family-close");
+        let review_id = close_id.with("review");
+        let foreground = Id::unique("m54l-foreground-control");
+        let mut cases = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(viewport), ..Default::default()
+        }, |_| {
+            let (_, _, close, review) = block_sheet_layout(viewport, 1.5, 800.0, true);
+            let witness = BlockButtons { frame: 40, scale_bits: 1.5_f32.to_bits(),
+                viewport: ctx.viewport_id(), wake: None, close, review,
+                held: Some(BlockAction::Review), scroll_only: false };
+            let next = BlockButtons { frame: 41, held: None, ..witness };
+            let (prior, fallback) = next.prior_for(Some(witness), false, true, close_id, Some(foreground));
+            cases.push(("covered", prior.is_none(), BlockButtons::focus_offer(false, prior, close_id, fallback),
+                (None, None)));
+            // A body too short for any target must not propose an invisible Close.
+            let short = Rect::from_min_size(viewport.min, vec2(viewport.width(), 36.0));
+            let (_, _, clipped_close, _) = block_sheet_layout(short, 1.5, 800.0, false);
+            let admitted = clipped_close.height() >= paint::MIN_HIT_TARGET_PX;
+            let (prior, fallback) = next.prior_for(None, admitted, false, close_id, Some(foreground));
+            cases.push(("unusable Close", !admitted && prior.is_none(),
+                BlockButtons::focus_offer(admitted, prior, close_id, fallback), (None, None)));
+            // After the cover the old Review press is retired; the visible
+            // sheet may claim Close only on its newly active frame.
+            let (prior, fallback) = next.prior_for(None, true, true, close_id, Some(review_id));
+            cases.push(("reveal", prior.is_none(),
+                BlockButtons::focus_offer(true, prior, close_id, fallback), (Some(close_id), Some(close_id))));
+            let (prior, fallback) = next.prior_for(Some(witness), true, true, close_id, Some(review_id));
+            cases.push(("live review", prior.is_some(),
+                BlockButtons::focus_offer(true, prior, close_id, fallback), (Some(close_id), None)));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        for (phase, witness_ok, offer, expected) in cases {
+            assert!(witness_ok, "{phase}: unexpected input witness");
+            assert_eq!(offer, expected, "{phase}: wrong foreground focus offer");
+        }
     }
 
     #[test]

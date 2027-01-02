@@ -117,4 +117,40 @@ mod tests {
         }
         let last=gate.ticket().unwrap();drop(gate);assert!(!last.load(Ordering::Acquire));
     }
+
+    #[test]
+    fn m54m_ambiguous_idle_graph_retires_ticket_and_recovery_is_new_interval() {
+        let mut guard=IdleInterval::default();
+        let idle=graph([]);
+        assert_eq!(capture_idle(Some(true),Some(&idle)),Some(true));
+        guard.observe(false,false,capture_idle(Some(true),Some(&idle))==Some(true));
+        let old=guard.ticket().unwrap();
+        // A duplicate native node ID with a different classification is a
+        // malformed observation, not permission to reuse a prior idle value.
+        let duplicate=graph([json!({"id":21,"type":"PipeWire:Interface:Node",
+            "info":{"props":{"media.class":"Audio/Sink"}}})]);
+        assert_eq!(capture_idle(Some(true),Some(&duplicate)),None);
+        for _ in 0..3 {
+            guard.observe(false,false,capture_idle(Some(true),Some(&duplicate))==Some(true));
+            assert!(guard.ticket().is_none());
+            assert!(!old.load(Ordering::Acquire));
+        }
+        // A paused duplex/source stream is still a capture source when it
+        // has an outgoing link. Unknown graph or active call vetoes routing.
+        let linked=graph([
+            json!({"id":30,"type":"PipeWire:Interface:Node","info":{"state":"suspended",
+                "props":{"media.class":"Audio/Duplex/Virtual"}}}),
+            json!({"type":"PipeWire:Interface:Link","info":{"output-node-id":30}}),
+        ]);
+        assert_eq!(capture_idle(Some(true),Some(&linked)),Some(false));
+        guard.observe(false,false,capture_idle(Some(true),Some(&linked))==Some(true));
+        assert!(guard.ticket().is_none());
+        guard.observe(false,false,capture_idle(Some(true),Some(&idle))==Some(true));
+        let fresh=guard.ticket().unwrap();
+        assert!(!Arc::ptr_eq(&fresh,&old));
+        assert!(!old.load(Ordering::Acquire)&&fresh.load(Ordering::Acquire));
+        guard.observe(false,true,true);
+        assert!(!fresh.load(Ordering::Acquire)&&guard.ticket().is_none());
+    }
+
 }
