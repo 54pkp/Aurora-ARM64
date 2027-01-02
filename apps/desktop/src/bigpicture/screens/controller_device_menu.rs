@@ -881,3 +881,106 @@ fn m46q_preset_back_rechecks_the_explicit_selection_after_refresh() {
         assert!(bp.settings.controller_device_menu.preset.is_none(), "{label}");
     }
 }
+
+#[cfg(test)]
+#[test]
+fn m52n_modal_cancel_scope_change_drains_old_contact_before_fresh_action() {
+    use egui::{Event, RawInput, TouchPhase, ViewportId};
+    // Synthetic owner / actor incarnation / layout revision / exact endpoint
+    // generation. Each replacement has the same displayed device caption.
+    const APP: AppId = 83;
+    type Scope = (u64, u64, u64, (&'static str, u32, &'static str));
+    let a: Scope = (701, 13, 11, ("usb-a", 7, "producer"));
+    let replacements = [
+        (702, 14, 11, a.3), // different signed-in owner
+        (701, 15, 11, a.3), // same owner, new actor session
+        (701, 13, 11, ("usb-a", 8, "producer")), // replug same model
+        (701, 13, 12, a.3), // replaced layout, unchanged endpoint
+    ];
+    let safe = crate::bigpicture::steam_ui::controller::choose_layout_id(APP);
+    let gear = crate::bigpicture::steam_ui::controller::settings_id(APP);
+    for replacement in replacements {
+        for scale in [1.0, 1.5] {
+            let ctx = Context::default();
+            ui::install_fonts(&ctx);
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut tx = crate::test_textures::FrameTextures::default();
+            let view = Rect::from_min_size(pos2(0.,0.), vec2(800.,480.));
+            let mut bp = BigPicture::default();
+            bp.stack.push(Page::Controller(APP));
+            let mut tracker = Tracker::<Scope>::default();
+            let point = pos2(120.,35.);
+            let ptr = |pressed| Event::PointerButton {
+                pos: point, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let touch = |phase| Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(5), phase,
+                pos: point, force: None,
+            };
+            let mut saved = Scroller::default();
+            saved.pos = 83.; saved.target = 95.;
+            let mut last = None;
+            let mut previous_scope = None;
+            let mut accepted = Vec::new();
+            // End the old contact on the replacement's first eligible frame,
+            // then perform a genuine fresh activation. Repeat through ABA
+            // cancellation/reopening to ensure original IDs are never reused.
+            for (scope, events, confirm, expected) in [
+                (Some(a), vec![], false, false),
+                (Some(a), vec![], false, false),
+                (Some(a), vec![touch(TouchPhase::Start), Event::PointerMoved(point), ptr(true)], false, false),
+                (Some(replacement), vec![], true, false),
+                (Some(replacement), vec![touch(TouchPhase::End), ptr(false)], true, false),
+                (Some(replacement), vec![], false, false),
+                (Some(replacement), vec![], true, true),
+                (Some(replacement), vec![touch(TouchPhase::Start), Event::PointerMoved(point), ptr(true)], false, false),
+                (None, vec![], true, false),
+                (Some(a), vec![], true, false),
+                (Some(a), vec![touch(TouchPhase::End), ptr(false)], true, false),
+                (Some(a), vec![], false, false),
+                (Some(a), vec![], true, true),
+            ] {
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(view), focused: true,
+                    viewport_id: ViewportId::ROOT, events, ..Default::default() }, |ui| {
+                    let frame=ctx.cumulative_frame_nr();
+                    bp.focus.begin(ui,None,confirm);
+                    let changed=previous_scope!=scope;
+                    previous_scope=scope;
+                    let serial=tracker.present(scope.as_ref(),frame);
+                    assert_eq!(serial.is_none(), changed || scope.is_none(), "changed scope must be unarmed for this frame");
+                    // The hidden/replacement frame must not re-arm on a second
+                    // UI pass even if the same identity is re-observed.
+                    assert_eq!(tracker.present(scope.as_ref(),frame), serial);
+                    let got = if let Some(serial)=serial {
+                        let proof=Id::unique(("controller-device-gear",APP,serial));
+                        let id=row_id(proof,Choice::Preferences);
+                        bp.focus.current=Some(id);
+                        let (bottom, activated)=row(&mut bp,ui,scale,Color32::GRAY,proof,
+                            Choice::Preferences,true,24.,12.,320.,view);
+                        assert!(bottom>=12.+48.*scale && view.contains(ctx.read_response(id).unwrap().interact_rect.center()));
+                        bp.focus.end(&[id],id);
+                        last=Some(id);
+                        if activated {accepted.push((scope.unwrap(),id));}
+                        activated
+                    } else {
+                        let same_scope=scope.is_none();
+                        let target=close_focus_target(APP,same_scope,same_scope);
+                        restore_focus(&mut bp,target,saved);
+                        assert_eq!(bp.focus.current,Some(if same_scope {gear}else{safe}));
+                        assert_eq!(bp.preferred,bp.focus.current);
+                        assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),(83.,95.));
+                        assert!(!bp.focus.take_press());
+                        false
+                    };
+                    assert_eq!(got,expected,"scope {scope:?}, row {last:?}");
+                });
+                tx.finish(&mut out);
+            }
+            assert_eq!(accepted.len(),2);
+            assert_eq!(accepted[0].0,replacement);
+            assert_eq!(accepted[1].0,a);
+            assert_ne!(accepted[0].1,accepted[1].1);
+        }
+    }
+}

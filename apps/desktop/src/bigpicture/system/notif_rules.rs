@@ -1035,9 +1035,48 @@ pub(crate) fn decode_policy_revision(bytes: &[u8]) -> io::Result<NotificationPol
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid notification policy"))
 }
 
+// A Value materialization collapses duplicate object keys (last value wins).
+// An ambiguous on-disk revision cannot authorize a privacy or quiet-mode
+// change, even if the conflicting final value would deserialize successfully.
+struct UniquePolicyKeys;
+
+impl<'de> Deserialize<'de> for UniquePolicyKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Check;
+        impl<'de> serde::de::Visitor<'de> for Check {
+            type Value = UniquePolicyKeys;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON with unique object members")
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(UniquePolicyKeys) }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(UniquePolicyKeys) }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(UniquePolicyKeys) }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(UniquePolicyKeys) }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(UniquePolicyKeys) }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(UniquePolicyKeys) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<UniquePolicyKeys>()?.is_some() {}
+                Ok(UniquePolicyKeys)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut seen = BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key) {
+                        return Err(serde::de::Error::custom("duplicate notification policy member"));
+                    }
+                    map.next_value::<UniquePolicyKeys>()?;
+                }
+                Ok(UniquePolicyKeys)
+            }
+        }
+        d.deserialize_any(Check)
+    }
+}
+
 fn canonical_from_revision(revision: Option<&[u8]>) -> Result<(serde_json::Value, NotificationPolicy), PolicyWriteError> {
     match revision {
         Some(bytes) => {
+            serde_json::from_slice::<UniquePolicyKeys>(bytes).map_err(|_| PolicyWriteError::Invalid)?;
             let raw = serde_json::from_slice(bytes).map_err(|_| PolicyWriteError::Invalid)?;
             let policy = project_known_policy(&raw)?;
             Ok((raw, policy))
@@ -1522,6 +1561,95 @@ impl LivePolicyCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_quiet_notice_ambiguous_revision_retires_private_delivery_and_receipt() {
+        use NotificationCategory::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-policy.json");
+        let mut cache = LivePolicyCache::default();
+        let private = NotificationPolicy { do_not_disturb: true, hide_chat_previews: true,
+            auto_dnd_in_game: true, ..NotificationPolicy::default() };
+        let bytes = serde_json::to_vec(&private).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        cache.refresh_at(&path, Instant::now());
+        let retired = cache.observation().2.unwrap();
+        // Raw JSON, not json! or Value: those would erase the ambiguity.
+        let damaged = br#"{"do_not_disturb":true,"hide_chat_previews":true,"auto_dnd_in_game":true,"do_not_disturb":false,"hide_chat_previews":false,"auto_dnd_in_game":false}"#;
+        std::fs::write(&path, damaged).unwrap();
+        assert_eq!(transact_policy_with_cache(&path, &retired, PolicyEdit::Corner(ToastCorner::BottomLeft),
+            |_, _| panic!("ambiguous revision must not persist"), Some(&mut cache)), Err(PolicyWriteError::Invalid));
+        cache.refresh_at(&path, Instant::now());
+        let (fault, read, receipt) = cache.observation();
+        assert!(matches!(read, PolicyReadState::Invalid));
+        assert!(receipt.is_none() && fault.hide_chat_previews && fault.do_not_disturb);
+        assert_eq!(cache.policy, private);
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        for playing in [false, true] {
+            for category in [FriendOnline, FriendInGame, ChatMessage, ChatRoomMessage, GameInvite,
+                AchievementUnlocked, DownloadComplete] {
+                assert!(!fault.allows_category(category, playing));
+                assert!(!fault.allows_sound(category, playing));
+            }
+            assert!(fault.allows_category(LowBattery, playing));
+        }
+        // Cold faults cannot borrow saved or first-use authorization.
+        let mut cold = LivePolicyCache::default();
+        cold.refresh_at(&path, Instant::now());
+        assert!(cold.presentation_policy().hide_chat_previews);
+        assert!(cold.observation().2.is_none());
+
+        // A distinct verified revision permits exactly the new routine events.
+        let good = NotificationPolicy { auto_dnd_in_game: true,
+            ..NotificationPolicy::default() };
+        std::fs::write(&path, serde_json::to_vec(&good).unwrap()).unwrap();
+        cache.refresh_at(&path, Instant::now());
+        let (recovered, read, receipt) = cache.observation();
+        assert!(matches!(read, PolicyReadState::Saved));
+        assert!(receipt.is_some());
+        assert_eq!(recovered, good);
+        for category in [AchievementUnlocked, DownloadComplete, ChatMessage, FriendOnline] {
+            assert!(recovered.allows_category(category, false));
+            assert!(!recovered.allows_category(category, true));
+        }
+        assert!(recovered.allows_category(LowBattery, true));
+        assert_eq!(transact_policy_with_cache(&path, &retired, PolicyEdit::Corner(ToastCorner::BottomLeft),
+            |_, _| panic!("retired receipt must not persist"), Some(&mut cache)), Err(PolicyWriteError::Conflict));
+    }
+
+    #[test]
+    fn w53_quiet_notice_duplicate_scalars_never_become_saved_presentation() {
+        use NotificationCategory::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-policy.json");
+        // The decoded second member must not silently overrule the first.
+        std::fs::write(&path, br#"{"hide_chat_previews":true,"hide_chat_previews":false,"do_not_disturb":true,"do_not_disturb":false}"#).unwrap();
+        let mut cache = LivePolicyCache::default();
+        cache.refresh_at(&path, Instant::now());
+        let (present, read, receipt) = cache.observation();
+        assert!(present.hide_chat_previews && present.effective_dnd(false));
+        assert!(matches!(read, PolicyReadState::Invalid) && receipt.is_none());
+        assert!(!present.allows_category(ChatMessage, false));
+        assert!(!present.allows_category(FriendOnline, false));
+        assert!(present.allows_category(LowBattery, false));
+    }
+
+    #[test]
+    fn w53_quiet_notice_rejects_nested_duplicate_members_and_keeps_unique_future_rules() {
+        for bytes in [
+            br#"{"hide_chat_previews":true,"hide_chat_\u0070reviews":false}"#.as_slice(),
+            br#"{"rules":{"ChatMessage":{"show_toast":false,"show_toast":true,"play_sound":true,"show_in_game":true}}}"#.as_slice(),
+            br#"{"app_rules":{"7:31":{"AchievementUnlocked":{"show_toast":false,"show_toast":true}}}}"#.as_slice(),
+            br#"{"future":[{"source":"private","source":"public"}]}"#.as_slice(),
+        ] {
+            assert!(decode_policy_revision(bytes).is_err(), "ambiguous keys were accepted");
+        }
+        let valid = br#"{"hide_chat_previews":true,"future":[{"source":"new","flags":[true,false,null,1,-2,0.5]}],"rules":{"FutureUnknown":{"show_toast":true}}}"#;
+        let (raw, policy) = canonical_from_revision(Some(valid)).unwrap();
+        assert!(policy.hide_chat_previews);
+        assert_eq!(raw["future"][0]["source"], "new");
+        assert_eq!(raw["rules"]["FutureUnknown"]["show_toast"], true);
+    }
 
     #[test]
     fn w53_friend_notification_channels_recover_after_durable_schedule_and_bad_read() {

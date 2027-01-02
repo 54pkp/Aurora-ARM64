@@ -4871,6 +4871,104 @@ mod wave8_pair_tests {
         assert_eq!(rx_b.try_recv(), Ok(BtPairDecision::Cancel));
     }
 
+    #[tokio::test]
+    async fn m52n_scan_same_path_incarnation_loss_old_error_and_new_connection_are_disjoint() {
+        use BtNativeFailure::{TargetChanged, TimedOut};
+        use std::{cell::Cell, future::ready};
+        let now=Instant::now();
+        let scan=BluetoothScanSession::new_default();
+        let scan_worker=scan.worker();
+        let scan_binding=DiscoveryBinding {generation:scan_worker.generation, adapter:"/org/bluez/hci0".into(), adapter_address:"02:00:00:00:00:01".into(), owner:":1.100".into(), connection:":1.111".into()};
+        assert!(scan_worker.bind(scan_binding.clone()));
+        let at=Instant::now();
+        let deadline=scan_worker.accept_started(&scan_binding,at).unwrap();
+        let old_witness=unpaired_witness(&scan_binding.owner,
+            "02:00:00:00:00:02","/org/bluez/hci0/dev_02_00_00_00_00_02","public");
+        let old=BtPairSession::new(old_witness.mac.clone(),"Twin".into());
+        let bind=PairBinding {owner:old_witness.owner.clone(),device:old_witness.path.clone()};
+        let mut old_reply=bind.request(Some(&bind.owner),&bind.device,&old,BtPairPromptKind::AuthorizeJustWorks).unwrap();
+        let old_prompt=old.visible_prompt().unwrap().id;
+        let mut dispatch=PairDispatch::default();
+        dispatch.begin();
+
+        // Removal and recreate have the same owner, MAC, adapter and path:
+        // the old signal scope, not the snapshot fields, proves retirement.
+        let replacement=old_witness.clone();
+        let mut paired=replacement.clone();
+        paired.paired=true;
+        assert!(old_witness.same_object(&replacement));
+        assert!(!scan_binding.adapter_removed(&old_witness.path,false));
+        let (events,mut incoming)=tokio::sync::mpsc::unbounded_channel();
+        events.send(BtDeviceScopeEvent::Removed {path:&old_witness.path,adapter:false,device:false}).unwrap();
+        events.send(BtDeviceScopeEvent::Removed {path:&old_witness.path,adapter:false,device:true}).unwrap();
+        let reads=Cell::new(0);
+        let retired=while_bt_device_scope(async {
+            while let Some(event)=incoming.recv().await {
+                if ends_bt_device_scope(&old_witness,&scan_binding.adapter,event) {return;}
+            }
+        },confirm_bound_device_state(&old_witness,BtDeviceReadback::Pair,||{
+            reads.set(reads.get()+1);ready(Ok(paired.clone()))
+        })).await;
+        assert_eq!(retired,None,"selected Device1 removal dominates equally ready same-path readback");
+        assert_eq!(reads.get(),0);
+        old.retire_target(); // The production outer device-scope retirement boundary.
+        assert!(old.target_retired()&&!old.active());
+        assert_eq!(old.failure(),Some(TargetChanged));
+        assert_eq!(old_reply.try_recv(),Ok(BtPairDecision::Cancel));
+        let cancellation_reads=Cell::new(0);
+        assert!(!claim_pair_cancel(&mut dispatch,&old_witness,&old,async {
+            cancellation_reads.set(cancellation_reads.get()+1);Ok(replacement.clone())
+        }).await);
+        assert_eq!(cancellation_reads.get(),0,"old cancellation must not target the recreated path");
+        assert_eq!(scan.status_at(now.max(at)),DiscoveryStatus::Started {at,deadline});
+
+        // A genuinely new explicit selection can authorize the same visible
+        // identity, but neither the removed row's prompt nor its late error.
+        let current=BtPairSession::new(replacement.mac.clone(),"Twin".into());
+        let mut current_reply=bind.request(Some(&bind.owner),&bind.device,&current,
+            BtPairPromptKind::AuthorizeJustWorks).unwrap();
+        let current_prompt=current.visible_prompt().unwrap().id;
+        assert_ne!(current_prompt,old_prompt);
+        assert!(!current.answer(old_prompt,BtPairDecision::Confirm));
+        assert!(current.answer(current_prompt,BtPairDecision::Confirm));
+        assert_eq!(current_reply.try_recv(),Ok(BtPairDecision::Confirm));
+        assert!(current.finish_pair());
+        assert_eq!(current.confirm_paired(&replacement,||ready(Ok(paired.clone()))).await,Ok(paired.clone()));
+        let mut connected=paired.clone();connected.connected=true;
+        let neighbor=unpaired_witness(&bind.owner,"02:00:00:00:00:03",
+            "/org/bluez/hci0/dev_02_00_00_00_00_03","public");
+        let mut neighbor_link=neighbor.clone();neighbor_link.paired=true;neighbor_link.connected=true;
+        let verified=while_bt_device_scope(std::future::pending(),while_live_pair(Some(&current),
+            confirm_bound_device_state(&paired,BtDeviceReadback::Connection(true),||{
+                // The old RPC's error arrives during the fresh readback; only
+                // the original session receives it, with its first terminal intact.
+                assert_eq!(old.record_native_error(TimedOut),TargetChanged);
+                ready(paired.select_current(vec![neighbor_link.clone(),connected.clone()],false).ok_or(TargetChanged))
+            }))).await.unwrap();
+        assert_eq!(verified,Ok(connected.clone()));
+        assert_eq!(current.accept_live_sample(Some(true),Instant::now()),Ok(()));
+        assert_eq!(current.failure(),None);
+        assert!(!current.target_retired());
+        assert_eq!(while_live_pair(Some(&old),ready(Ok(connected.clone()))).await,Err(TargetChanged));
+
+        // The actual Settings ranking does not move equal-name paired peers
+        // merely because the recreated selected one became connected or stronger.
+        let row=|w:&BtDeviceWitness,rssi|BluetoothDeviceInfo {mac:w.mac.clone(),name:"Twin".into(),
+            kind:BluetoothDeviceKind::Controller,paired:w.paired,connected:w.connected,rssi,battery_pct:None};
+        let mut rows=vec![row(&neighbor_link,Some(-40)),row(&paired,Some(-90))];
+        rows.sort_by(cmp_devices_for_settings);
+        let before:Vec<_>=rows.iter().map(|r|r.mac.clone()).collect();
+        rows=vec![row(&connected,Some(-35)),row(&neighbor_link,Some(-95))];
+        rows.sort_by(cmp_devices_for_settings);
+        assert_eq!(rows.iter().map(|r|r.mac.clone()).collect::<Vec<_>>(),before);
+        assert_eq!(rows[0].mac,connected.mac);
+        assert_eq!(scan.status_at(Instant::now()),DiscoveryStatus::Started {at,deadline});
+        assert!(scan_worker.claim_stop(&scan_binding));
+        assert!(!scan_worker.claim_stop(&scan_binding));
+        scan_worker.finish(DiscoveryOutcome::Ended);
+        assert_eq!(scan.status_at(Instant::now()),DiscoveryStatus::Terminal(DiscoveryOutcome::Ended));
+    }
+
     #[test]
     fn m27v_native_error_retirement_retry_and_case_path_witness_conflict() {
         use BtNativeFailure::*;

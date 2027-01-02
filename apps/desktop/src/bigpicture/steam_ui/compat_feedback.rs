@@ -188,6 +188,24 @@ fn continuing(previous: Option<&Presented>, frame: u64, rows: &[RowProof]) -> bo
     previous.is_some_and(|p| p.frame.checked_add(1) == Some(frame) && p.rows == rows)
 }
 
+// A second paint of the same egui frame means the first paint was
+// discarded. Never leave its rows or pending input as the witness for the
+// next frame, including a replacement paint that no longer owns this page.
+fn begin_feedback_paint(presented: &mut Option<Presented>, intent: &mut Option<Intent>,
+    first: bool) -> Option<Presented>
+{
+    *intent = None;
+    let previous = presented.take();
+    if first { previous } else { None }
+}
+
+// A replacement pass may omit the feedback body entirely. Its host still
+// reaches finish, where a discarded/covered pass cannot certify old rows.
+fn finish_feedback_paint(presented: &mut Option<Presented>, permitted: bool) -> bool {
+    if !permitted { *presented = None; }
+    permitted
+}
+
 /// One non-cloneable visit, held by the actual BigPicture owner. A retired
 /// visit remains marked until navigation; reconnect or redraw cannot retry it.
 pub(crate) struct DetailVisit {
@@ -558,13 +576,13 @@ impl DetailVisit {
     /// detail scroller rather than a fixed-height modal that can crop actions.
     pub(super) fn paint(&mut self, bp: &mut BigPicture, ui: &Ui, app: AppId, area: Rect, clip: Rect, s: f32, active: bool) -> f32 {
         self.clipped_back_focus = None;
+        let frame = ui.ctx().cumulative_frame_nr();
+        let first = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+        let old = begin_feedback_paint(&mut self.presented, &mut self.intent, first);
         if self.stage == Stage::Hidden || self.scope.app != app || self.scope.visit != bp.page_focus_epoch
             || bp.page() != self.host.page(app) || self.scope.viewport != ui.ctx().viewport_id() {
             self.visible = false; return 0.0;
         }
-        let frame = ui.ctx().cumulative_frame_nr();
-        let first = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
-        let old = if first { self.presented.take() } else { None };
         let clip = clip.intersect(ui.clip_rect());
         let width = area.width();
         if width <= 36.0 * s || !width.is_finite() || !s.is_finite() || s <= 0.0 {
@@ -1167,7 +1185,8 @@ pub(super) fn finish(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, allow: boo
         bp.detail_compat_feedback = Some(visit);
         return;
     }
-    if allow && feedback_ui_clear(ui) {
+    let permitted = allow && feedback_ui_clear(ui);
+    if finish_feedback_paint(&mut visit.presented, permitted) {
         let live = Scope::current(bp, f.app, ui.ctx(), visit.scope.app);
         if let Some(intent) = intent {
             let revision = visit.revision;
@@ -1643,9 +1662,9 @@ pub(super) fn finish_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>)
     let Some(mut visit) = bp.properties_compat_feedback.take() else { return; };
     let intent = visit.flow.intent.take();
     let live = properties_live(bp, f.app, ui.ctx(), visit.flow.scope).then_some(visit.flow.scope);
-    if live.is_some() && visit.selected && !visit.blocked && visit.surface_clear && feedback_ui_clear(ui)
-        && bp.manage.property_tab == GamePropertiesTab::Feedback && let Some(intent) = intent
-    {
+    let permitted = live.is_some() && visit.selected && !visit.blocked && visit.surface_clear && feedback_ui_clear(ui)
+        && bp.manage.property_tab == GamePropertiesTab::Feedback;
+    if finish_feedback_paint(&mut visit.flow.presented, permitted) && let Some(intent) = intent {
         let revision = visit.flow.revision;
         visit.poll(bp, &f.app.state, ui.ctx());
         if visit.flow.revision == revision {
@@ -3128,4 +3147,89 @@ mod tests {
         });
         textures.finish(&mut out);
     }
+    #[test]
+    fn m52t_feedback_discarded_reflow_cannot_seed_next_reason_press() {
+        for host in [Host::Detail, Host::Properties] {
+            let (mut bp, state, mut props) = property_fixture();
+            props.flow.host = host;
+            if host == Host::Detail {
+                bp.stack.pop();
+                bp.stack.push(Page::Game(42));
+                bp.steam_detail_tab = DetailTab::Activity;
+            }
+            props.flow.event = Event::Ready(State {
+                prompt: Some(true), eligible: Some(true), existing: None,
+            });
+            let bits = 0b1_0101;
+            let flow = &mut props.flow;
+            flow.set_stage(Stage::Reasons(bits));
+            let target = flow.action_row_id(1, Intent::Toggle(1));
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let viewport = Rect::from_min_size(pos2(0.,0.), vec2(960.,900.));
+            let area = Rect::from_min_size(pos2(20.,20.), vec2(400.,1.));
+            bp.focus.current = Some(target);
+
+            // Acquire a real neutral, fully measured row set.
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(viewport), ..Default::default()
+                }, |ui| {
+                    bp.recording_fresh_a = false;
+                    bp.focus.begin(ui,None,false);
+                    flow.paint(&mut bp,ui,42,area,viewport,1.25,true);
+                    bp.focus.end(&[target],target);
+                });
+                textures.finish(&mut out);
+            }
+            let mut rows = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(viewport), ..Default::default()
+            }, |ui| {
+                bp.recording_fresh_a = false;
+                bp.focus.begin(ui,None,false);
+                let pass = ui.ctx().current_pass_index();
+                let pos = if pass == 0 { area } else { area.translate(vec2(0.,60.)) };
+                flow.paint(&mut bp,ui,42,pos,viewport,1.25,true);
+                bp.focus.end(&[target],target);
+                rows.push(flow.current_rows.clone());
+                if pass == 0 {
+                    assert!(flow.presented.is_some(), "fixture must acquire a real first-pass witness");
+                    ui.ctx().request_discard("reason description reflow");
+                }
+            });
+            textures.finish(&mut out);
+            assert_eq!(rows.len(),2);
+            assert!(!rows[0].is_empty() && !rows[1].is_empty() && rows[0]!=rows[1]);
+            assert!(flow.presented.is_none() && flow.intent.is_none(),
+                "the discarded first paint must not seed a next-frame action");
+
+            // A later frame returns to the old geometry; the prior
+            // actually displayed geometry was different.
+            bp.focus.current = Some(target);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(viewport), ..Default::default()
+            }, |ui| {
+                bp.recording_fresh_a = true;
+                bp.focus.begin(ui,None,true);
+                flow.paint(&mut bp,ui,42,area,viewport,1.25,true);
+                assert!(flow.intent.is_none());
+                bp.focus.end(&[target],target);
+            });
+            textures.finish(&mut out);
+            assert!(flow.stage == Stage::Reasons(bits));
+            assert!(flow.review.is_none());
+            // Only the local reason draft survives Back from a projected
+            // secondary review; it never supplies a real client proof.
+            flow.set_stage(Stage::Confirm(choice_for_reasons(bits)));
+            flow.intent = Some(Intent::Confirm);
+            assert!(edit_reasons(&mut bp, flow));
+            assert!(flow.stage == Stage::Reasons(bits));
+            assert!(flow.presented.is_none() && flow.intent.is_none());
+            assert!(flow.apply(&state, Intent::Confirm).is_none());
+        }
+    }
+
 }

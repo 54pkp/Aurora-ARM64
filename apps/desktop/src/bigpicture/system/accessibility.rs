@@ -415,26 +415,41 @@ impl AccessibilityConfig {
         }
     }
 
-    /// Only the explicit reader control writes these four fields. Preserve all
-    /// other top-level and same-object unknown fields, and the legacy hints.
+    /// A real reader edit changes only effective fields selected by that
+    /// edit. Missing values keep their read defaults without materializing
+    /// them into the persisted delta. Preserve unrelated raw fields and hints.
     pub(crate) fn set_reader_settings(&mut self, settings: ReaderSettings) {
         let settings = settings.bounded();
+        let before = self.reader_settings();
+        // Preserve the explicit full-snapshot setter's compatibility behavior
+        // when supplied an identical snapshot. Production reader save returns
+        // before calling this setter for a no-op; real edits take the delta path.
+        let full_snapshot = before == settings;
         let entry = self.opaque_fields.0.entry(READER_SETTINGS_KEY.to_owned())
             .or_insert_with(|| serde_json::Value::Object(Default::default()));
         if !entry.is_object() {
             *entry = serde_json::Value::Object(Default::default());
         }
         let map = entry.as_object_mut().expect("reader settings object");
-        map.insert("enabled".into(), serde_json::Value::Bool(settings.enabled));
-        map.insert("volume".into(), settings.volume.into());
-        map.insert("rate".into(), settings.rate.into());
-        map.insert("pitch".into(), settings.pitch.into());
+        if full_snapshot || settings.enabled != before.enabled {
+            map.insert("enabled".into(), serde_json::Value::Bool(settings.enabled));
+        }
+        if full_snapshot || settings.volume != before.volume {
+            map.insert("volume".into(), settings.volume.into());
+        }
+        if full_snapshot || settings.rate != before.rate {
+            map.insert("rate".into(), settings.rate.into());
+        }
+        if full_snapshot || settings.pitch != before.pitch {
+            map.insert("pitch".into(), settings.pitch.into());
+        }
         // An unknown future-language value resolves to Auto in this build,
         // but a sibling volume/rate/pitch edit must not erase it. Explicitly
         // selecting a known manual language does replace an unknown value.
         let unknown_language = map.get("language").is_some_and(|value|
             value.as_str().and_then(ReaderLanguage::from_wire).is_none());
-        if !unknown_language || settings.language != ReaderLanguage::Auto {
+        if (full_snapshot || settings.language != before.language)
+            && (!unknown_language || settings.language != ReaderLanguage::Auto) {
             map.insert("language".into(), settings.language.wire().into());
         }
     }
@@ -759,6 +774,99 @@ mod tests {
         assert!(cfg.screen_reader_hints);
         assert_eq!(AccessibilityConfig::from_json(&encoded).unwrap().reader_settings(),
             ReaderSettings { enabled: false, volume: 100, rate: 33, pitch: 0, language: ReaderLanguage::Auto });
+    }
+
+
+    #[test]
+    fn m52n_reader_sparse_enable_disable_reload_keeps_missing_and_explicit_off_distinct() {
+        use super::super::display_ergonomics::merge_preference_fields;
+        use serde_json::json;
+        let cfg = |value: &serde_json::Value| AccessibilityConfig::from_json(&value.to_string()).unwrap();
+        let mut wire = json!({"screen_reader_hints":true,"ui_text_scale_pct":145,
+            "screen_reader_settings":{"volume":0,"rate":37,"future_reader":{"schema":2}},
+            "unknown_appearance":{"mode":3}});
+        let initial = cfg(&wire);
+        assert!(!initial.reader_settings().enabled);
+        assert!(wire[READER_SETTINGS_KEY].get("enabled").is_none());
+        assert_eq!(initial.reader_settings().volume,0);
+        assert_eq!(initial.reader_settings().pitch,50);
+        // The toggle is the only real edit; absent pitch/language are not
+        // explicit default selections and zero volume stays exactly zero.
+        for enabled in [true,false,true] {
+            let before = cfg(&wire);
+            let mut desired = before.clone();
+            desired.set_reader_settings(ReaderSettings { enabled, ..before.reader_settings() });
+            let mut saved = wire.clone();
+            let returned = merge_preference_fields(&before,&desired,&before,&mut saved).unwrap();
+            wire[READER_SETTINGS_KEY]["enabled"] = json!(enabled);
+            assert_eq!(saved,wire);
+            let reloaded = AccessibilityConfig::from_json(&returned.to_json_pretty().unwrap()).unwrap();
+            assert_eq!(reloaded.reader_settings(),ReaderSettings {
+                enabled,volume:0,rate:37,pitch:50,language:ReaderLanguage::Auto });
+            assert_eq!(reloaded.ui_text_scale_pct,145);
+            assert!(reloaded.screen_reader_hints);
+        }
+
+        // An independent fresh configuration has no reader object. A manual
+        // language choice while disabled must not turn missing permission into
+        // an explicit false nor persist any default audio sliders.
+        let mut second = json!({"ui_text_scale_pct":117,"screen_reader_hints":false});
+        let before = cfg(&second);
+        assert_eq!(before.reader_settings(),ReaderSettings::default());
+        let mut desired = before.clone();
+        desired.set_reader_settings(ReaderSettings { language:ReaderLanguage::French,..before.reader_settings() });
+        let returned = merge_preference_fields(&before,&desired,&before,&mut second).unwrap();
+        assert_eq!(second[READER_SETTINGS_KEY],json!({"language":"fr"}));
+        assert!(!returned.reader_settings().enabled);
+        assert_eq!(returned.reader_settings().language.resolve(i18n::Lang::SimplifiedChinese),i18n::Lang::French);
+        assert_eq!(returned.ui_text_scale_pct,117);
+
+        // A text-only edit has no authority to create or reset reader fields.
+        let before = cfg(&second);
+        let mut desired = before.clone();
+        desired.set_ui_text_scale_pct(123);
+        let merged = merge_preference_fields(&before,&desired,&before,&mut second).unwrap();
+        assert_eq!(second[READER_SETTINGS_KEY],json!({"language":"fr"}));
+        assert_eq!(merged.reader_settings(),before.reader_settings());
+        assert_eq!(merged.ui_text_scale_pct,123);
+    }
+
+    #[test]
+    fn m52n_reader_sparse_delta_preserves_sibling_after_reloaded_readback() {
+        use super::super::display_ergonomics::merge_preference_fields;
+        use serde_json::json;
+        let cfg = |value: &serde_json::Value| AccessibilityConfig::from_json(&value.to_string()).unwrap();
+        let mut wire = json!({"ui_text_scale_pct":130,
+            "screen_reader_settings":{"enabled":true,"rate":31,"language":{"future":7},"extra":null}});
+        let painted = cfg(&wire);
+        let mut desired = painted.clone();
+        desired.set_reader_settings(ReaderSettings { rate:68,..painted.reader_settings() });
+        // The volume was absent at paint. A different editor records a
+        // real value during save. A synthetic default-volume write would
+        // make this unrelated edit conflict or overwrite that selection.
+        wire[READER_SETTINGS_KEY]["volume"] = json!(47);
+        wire["ui_text_scale_pct"] = json!(139);
+        let latest = cfg(&wire);
+        let mut merged_wire = wire.clone();
+        let result = merge_preference_fields(&painted,&desired,&latest,&mut merged_wire).unwrap();
+        wire[READER_SETTINGS_KEY]["rate"] = json!(68);
+        assert_eq!(merged_wire,wire);
+        let reloaded = cfg(&merged_wire);
+        assert_eq!(result,reloaded);
+        assert_eq!(reloaded.reader_settings(),ReaderSettings {
+            enabled:true,volume:47,rate:68,pitch:50,language:ReaderLanguage::Auto });
+        assert_eq!(reloaded.ui_text_scale_pct,139);
+        assert_eq!(merged_wire[READER_SETTINGS_KEY]["language"],json!({"future":7}));
+        assert!(merged_wire[READER_SETTINGS_KEY].get("pitch").is_none());
+
+        // A genuinely stale change to the *same* selected field still fails.
+        let mut changed_same = wire.clone();
+        changed_same[READER_SETTINGS_KEY]["rate"] = json!(92);
+        let now = cfg(&changed_same);
+        let mut scratch = changed_same.clone();
+        assert_eq!(merge_preference_fields(&painted,&desired,&now,&mut scratch).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock);
+        assert_eq!(changed_same[READER_SETTINGS_KEY]["rate"],92);
     }
 
     #[test]

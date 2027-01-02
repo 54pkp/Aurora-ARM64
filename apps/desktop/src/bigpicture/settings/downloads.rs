@@ -7930,14 +7930,10 @@ fn settle_storage_detail_return(
     if !valid {
         return false;
     }
-    let original_id = copy.as_ref().map_or_else(|| selected.row_id(), |c| c.row_id());
     if let Some((matched_id, matched_key)) = find_unique_detail_return_row(rows, &selected, copy.as_ref()) {
-        if matched_id == original_id && bp.focus.current == Some(original_id) {
-            if bp.is_steam_skin() {
-                remember_storage_volume_intent(ctx, scope, &matched_key);
-            }
-            return false;
-        }
+        // A one-shot Back is an input boundary even on a warm receipt:
+        // apply_storage_transition_focus may already have restored the same
+        // row, but the old detail gesture must not reach its newly active root.
         bp.focus.take_press();
         bp.focus.retire_drawer_pointer_for_repaint();
         bp.settings.pending_step = None;
@@ -11142,5 +11138,110 @@ pub(super) fn gap8_download_key(row: &Row) -> &str {
     match row {
         Row::Choice { key, .. } | Row::Button { key, .. } | Row::Toggle { key, .. } => key,
         _ => "",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m52t_storage_warm_and_updated_cancel_are_new_input_boundaries() {
+    use egui::{Event, Modifiers, PointerButton, pos2};
+    let now=Instant::now();
+    let old_a=test_volume_key("/fixture/A/Same",10,now);
+    let old_b=test_volume_key("/fixture/B/Same",20,now);
+    let selected=storage_details::ReadOnlyLibrarySelection::from_volume(&old_b);
+    let screen=Rect::from_min_max(pos2(0.,0.),pos2(800.,600.));
+    let body=Rect::from_min_max(pos2(80.,100.),pos2(710.,550.));
+    let start=pos2(200.,300.);
+    let end=pos2(200.,250.);
+    let edge=|pos,pressed| Event::PointerButton {pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+    let make_entry=|key:&storage_details::VolumeKey| StorageEntry {
+        path:key.root.clone(), free_bytes:Some(1), summary:Default::default(),
+        breakdown:Default::default(), per_game:Default::default(), cached_copies:vec![],
+        orphaned:Default::default(), mount_summary:Default::default(), verified_removable_mount:None,
+    };
+    let usage=|total,free| VolumeStorageUsage {
+        capacity:local::storage_breakdown::VolumeCapacity::measured(total,free), categories:None,
+    };
+    let account=|key:&storage_details::VolumeKey,total,free| AccountedVolume {
+        mount:key.mount.clone(),usage:usage(total,free),app_usage_complete:false,
+        media_owner:None,media_agreement:None,runtimes:Arc::from([]),
+    };
+    for case in 0..4 {
+        let receipt=if case==0 {now} else {now+Duration::from_millis(10)};
+        let a=storage_details::VolumeKey{receipt,..old_a.clone()};
+        let mut b=storage_details::VolumeKey{receipt,..old_b.clone()};
+        if case==2 {b.mount.inode+=1;}
+        let ea=make_entry(&a);
+        let eb=make_entry(&b);
+        // Same caption, reversed inventory order, distinct byte readouts.
+        let entries=if case==3 {vec![ea.clone()]} else {vec![eb.clone(),ea.clone()]};
+        let identities=VolumeIdentities::from([(a.root.clone(),a.mount.clone()),(b.root.clone(),b.mount.clone())]);
+        let readouts:VolumeReadouts=Arc::new(std::collections::BTreeMap::from([
+            (a.root.clone(),account(&a,1000,100)),
+            (b.root.clone(),account(&b,2000,if case==0 {800}else{600})),
+        ]));
+        let keys=paint_volume_keys(receipt,&entries,&identities,Some(&readouts));
+        assert_eq!(keys.len(),if case==3 {1}else{2});
+        assert_eq!(keys[0].1.root,a.root);
+        if case!=3 {assert_eq!(keys[1].1.root,b.root);}
+        for (index,key) in &keys {
+            assert_eq!(key.root,entries[*index].path);
+            assert_eq!(indexed_usage(&keys,&readouts,receipt,*index),Some(
+                if key.root==b.root {usage(2000,if case==0 {800}else{600})}else{usage(1000,100)}));
+        }
+        if case!=0 {assert!(sampled_volume(&readouts,receipt,&old_b).is_none());}
+        if case==2 {let wrong=storage_details::VolumeKey{receipt,..old_b.clone()};
+            assert!(sampled_volume(&readouts,receipt,&wrong).is_none());}
+        let rows=keys.iter().map(|(index,key)|
+            storage_details_entry_row_for(storage_details::ReadOnlyLibrarySelection::from_volume(key),&entries[*index],"Same")
+        ).collect::<Vec<_>>();
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let mut tx=crate::test_textures::FrameTextures::default();
+        let mut bp=BigPicture::default();
+        bp.open_settings_at(STORAGE,1.);
+        bp.settings.last_row_index=Some(1);
+        bp.settings.storage_cache=Some((now,vec![make_entry(&old_a),make_entry(&old_b)],0));
+        bp.scroller("rows").pos=83.;
+        bp.scroller("rows").target=91.;
+        let roots=[old_a.root.clone(),old_b.root.clone()];
+        assert!(enter_storage_details(&mut bp,&roots,now,selected.clone()));
+        apply_storage_transition_focus(&mut bp);
+        let drag_id=selected.row_id().with("m52t storage drag");
+        for (events,dragging) in [
+            (vec![],false),(vec![Event::PointerMoved(start),edge(start,true)],false),
+            (vec![Event::PointerMoved(end)],true),
+        ] {
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,focused:true,..Default::default()},|ui|{
+                bp.focus.begin(ui,None,false);
+                let delta=storage_detail_drag_delta(ui,body,drag_id);
+                assert_eq!(delta<0.,dragging);
+            });
+            tx.finish(&mut out);
+        }
+        // Physical cancel while detail scrolling is active. Original row
+        // may already be focused after apply_transition, even for a warm receipt.
+        assert!(close_storage_details(&mut bp));
+        apply_storage_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current,Some(selected.row_id()));
+        let scope=storage_details::StorageRootFocusScope{visit:bp.page_focus_epoch,opened:bp.page_since.to_bits(),
+            owner:None,login:0,connection:None,viewport:ctx.viewport_id()};
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,
+            events:vec![edge(end,false)],..Default::default()},|ui|{
+            // Long-hold companion A lands during the same returned frame.
+            bp.focus.begin(ui,None,true);
+            assert!(settle_storage_detail_return(&mut bp,&ctx,scope,true,None,&rows),
+                "a one-shot Back must fence input even when the warm row ID is unchanged");
+            assert!(!bp.focus.take_press(),"stale confirmation reached returned root");
+            let expected=if case>=2 {nav_id(STORAGE)}
+                else {storage_details::ReadOnlyLibrarySelection::from_volume(&b).row_id()};
+            assert_eq!(bp.focus.current,Some(expected));
+            assert_eq!((bp.scroller("rows").pos,bp.scroller("rows").target),
+                if case>=2 {(0.,0.)} else {(83.,91.)});
+            assert!(bp.settings.storage_copy_return.is_none());
+            assert!(!storage_details_open(&bp));
+            assert!(!settle_storage_detail_return(&mut bp,&ctx,scope,true,None,&rows),"return is one-shot");
+        });
+        tx.finish(&mut out);
     }
 }

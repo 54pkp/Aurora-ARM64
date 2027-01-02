@@ -71,6 +71,13 @@ impl InputGate {
         let key=Id::unique(("native-friend-category-presented",ui.ctx().viewport_id()));
         let frame=ui.ctx().cumulative_frame_nr();
         let mut previous=ui.data(|d|d.get_temp::<Presented>(key)).unwrap_or_default();
+        // A cancellation/edit can occur in the same raw batch as a contact
+        // or controller activation. It cannot lend that input to this row.
+        let cancelled = ui.input(|i| i.raw.events.iter().any(|event| matches!(event,
+            egui::Event::Key { key:egui::Key::Escape, pressed:true, .. }
+            | egui::Event::WindowFocused(false))));
+        let allow_actions = allow_actions && !cancelled;
+        let presentable = presentable && !ui.ctx().will_discard();
         let active=presentable&&allow_actions&&ui.ctx().current_pass_index()==0
             && !(previous.scope==Some(scope)&&previous.frame==frame);
         if previous.scope!=Some(scope)||(previous.frame.checked_add(1)!=Some(frame)&&previous.frame!=frame)||!presentable{
@@ -100,7 +107,9 @@ impl InputGate {
             if hit.focused {self.current.focused=Some(id);}
         }
         let ready=self.active&&self.previous.actionable&&presented&&self.previous.rows.get(&id)==Some(&rect);
-        let enabled=hit.response.as_ref().is_some_and(|r|r.enabled());
+        // The host can retire this pass after begin(), e.g. when filtering
+        // invalidates the projection. Revalidate at the actual action edge.
+        let enabled=hit.response.as_ref().is_some_and(|r|r.enabled()&&!r.ctx.will_discard());
         if !ready||!enabled||!hit.activated||self.current.consumed.is_some_and(|(frame,_)|frame==self.current.frame){return false;}
         let clicked=hit.response.as_ref().is_some_and(|r|r.clicked());
         let touch=self.released==Some(id)
@@ -111,6 +120,16 @@ impl InputGate {
         }else{false}
     }
     pub(super) fn finish(mut self,ui:&Ui){
+        // No admission witness comes from a known discarded paint. The
+        // retained paint might leave this list entirely, so never carry
+        // its obsolete focused ID or contact into the next frame.
+        if ui.ctx().will_discard() {
+            self.current.actionable=false;
+            self.current.rows.clear();
+            self.current.focused=None;
+            self.current.tap=Default::default();
+            self.current.consumed=None;
+        }
         // A replay has no fresh input, but its rows may be the only geometry
         // actually displayed. Keep the first pass's gesture progress while
         // replacing the admission witness with the retained pass's paint.
@@ -281,6 +300,144 @@ mod tests{
         collapse.observe(Some((7,8,9,12)),&[other.clone()]);assert!(!collapse.ids.contains(&258));
         collapse.toggle(2);collapse.observe(Some((7,8,10,1)),&[other]);assert!(collapse.ids.is_empty());
         collapse.toggle(258);collapse.observe(None,&[]);assert!(collapse.ids.is_empty());
+    }
+
+
+
+    #[test]
+    fn m52n_category_discarded_registration_absent_on_retained_pass_is_not_witness() {
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(600.,420.));
+        let row=Rect::from_min_size(egui::pos2(32.,85.),egui::vec2(300.,52.));
+        let rev=(7,8,9,10);
+        let id=row_id(rev,Partition::Category(258),17);
+        let sibling=row_id(rev,Partition::Category(2),29);
+        let scope=Id::unique(("m52n-category-return",rev));
+        let mut accepted=Vec::new();
+        for (discard,press,expected) in [(false,false,false),(true,false,false),(false,true,false),(false,true,true)] {
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui|{
+                if discard && ui.ctx().current_pass_index()!=0 {
+                    // The retained filtering panel entirely skips category gate.
+                    ui.interact(row,sibling,egui::Sense::click());
+                    return;
+                }
+                let mut gate=InputGate::begin(ui,scope,true,true);
+                let response=ui.interact(row,id,egui::Sense::click());
+                let hit=super::super::Hit{focused:true,activated:press,glow:0.0,response:Some(response)};
+                let admitted=gate.allow(id,row,screen,&hit);
+                assert_eq!(admitted,expected);
+                if admitted{accepted.push(id);}
+                if discard{
+                    // Retirement occurs after registration, not admission.
+                    ui.ctx().request_discard("synthetic late category retirement");
+                    assert!(ui.ctx().will_discard());
+                }
+                gate.finish(ui);
+            });
+            textures.finish(&mut out);
+        }
+        assert_eq!(accepted,[id]);
+    }
+
+    #[test]
+    fn m52n_category_known_discard_and_retained_search_do_not_lend_old_contact() {
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(600.,420.));
+        let row=Rect::from_min_size(egui::pos2(32.,85.),egui::vec2(300.,52.));
+        let rev=(7,8,9,10);
+        let old=row_id(rev,Partition::Category(258),17);
+        let same_name=row_id(rev,Partition::Category(2),29);
+        let moved_rev=(7,8,9,11);
+        let moved=row_id(moved_rev,Partition::Category(2),17);
+        let scope=Id::new(("m52n-category",rev));
+        let new_scope=Id::new(("m52n-category",moved_rev));
+        assert_ne!(old,same_name);
+        assert_ne!(old,moved);
+        // First live frame: exact original row is visible. Second paint
+        // starts while original click is still possible, then an edit/search
+        // invalidates that pass. Retained pass can leave the category path.
+        let mut admissions=Vec::new();
+        for (which_scope,id,press,discard,expected) in [
+            (scope,old,false,false,vec![false]),
+            (scope,old,true,true,vec![false]),
+            // Search's retained pass has no category gate; stale discarded
+            // registration must not lend the previous row on return.
+            (scope,old,true,false,vec![false]),
+            (scope,old,true,false,vec![true]),
+            (new_scope,moved,true,false,vec![false]),
+            (new_scope,moved,true,false,vec![true]),
+        ] {
+            let mut observed=Vec::new();
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui|{
+                if discard && ui.ctx().current_pass_index()!=0 {
+                    // A search/filtered result replaces this list; its
+                    // same-name contact at the old box has another ID.
+                    let _=ui.interact(row,same_name,egui::Sense::click());
+                    return;
+                }
+                let mut gate=InputGate::begin(ui,which_scope,true,true);
+                if discard {
+                    ui.ctx().request_discard("synthetic search invalidates first paint");
+                    assert!(ui.ctx().will_discard());
+                }
+                let response=ui.interact(row,id,egui::Sense::click());
+                let hit=super::super::Hit{focused:true,activated:press,glow:0.0,response:Some(response)};
+                let allowed=gate.allow(id,row,screen,&hit);
+                if allowed{admissions.push(id);}
+                observed.push(allowed);
+                gate.finish(ui);
+            });
+            textures.finish(&mut out);
+            assert_eq!(observed,expected);
+        }
+        assert_eq!(admissions,[old,moved]);
+    }
+
+    #[test]
+    fn m52n_category_cancel_during_filter_retires_a_and_touch_then_fresh_works() {
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(600.,420.));
+        let row=Rect::from_min_size(egui::pos2(32.,85.),egui::vec2(300.,52.));
+        let rev=(7,8,9,10);
+        let id=header_id(rev,258);
+        let other=header_id(rev,2);
+        let scope=Id::new(("m52n-category-cancel",rev));
+        let group=Group{id:258,name:"Same".into(),members:vec![17]};
+        let neighbor=Group{id:2,name:"Same".into(),members:vec![29]};
+        let mut collapse=Collapse::default();
+        collapse.observe(Some(rev),&[group,neighbor]);
+        let pos=row.center();
+        let button=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        let escape=||egui::Event::Key{key:egui::Key::Escape,physical_key:Some(egui::Key::Escape),pressed:true,repeat:false,modifiers:egui::Modifiers::NONE};
+        let step = &mut |a:bool,events:Vec<egui::Event>,expected:bool| {
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,events,..Default::default()},|ui|{
+                let mut gate=InputGate::begin(ui,scope,true,true);
+                let response=ui.interact(row,id,egui::Sense::click());
+                let hit=super::super::Hit{focused:true,activated:a||response.clicked(),glow:0.0,response:Some(response)};
+                let actual=gate.allow(id,row,screen,&hit);
+                assert_eq!(actual,expected);
+                if actual{collapse.toggle(258);}
+                let b=row.translate(egui::vec2(0.,60.));
+                let response=ui.interact(b,other,egui::Sense::click());
+                let hit=super::super::Hit{focused:false,activated:false,glow:0.0,response:Some(response)};
+                assert!(!gate.allow(other,b,screen,&hit));
+                gate.finish(ui);
+            });
+            textures.finish(&mut out);
+        };
+        step(false,vec![],false);
+        step(true,vec![escape()],false); // cancel wins over old A
+        step(true,vec![],false); // no prior actionable presentation
+        step(false,vec![],false);
+        step(false,vec![egui::Event::PointerMoved(pos),button(true)],false);
+        step(false,vec![escape(),button(false)],false); // cancel wins over old physical click
+        step(false,vec![],false);
+        step(false,vec![egui::Event::PointerMoved(pos),button(true)],false);
+        step(false,vec![button(false)],true); // real fresh physical click
+        assert_eq!(collapse.ids,BTreeSet::from([258]));
     }
 
     #[test]

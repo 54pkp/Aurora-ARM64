@@ -88,6 +88,12 @@ struct ConfirmedOutputMode {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct PendingModeSave { ticket: u64, previous: Option<ConfirmedOutputMode>, candidate: ConfirmedOutputMode }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn mode_save_finalized(journal: &PendingModeSave, snap: &ModeSnapshot) -> bool {
+    snap.phase == ModePhase::Confirmed && snap.remaining_ms == 0 && snap.ticket == Some(journal.ticket)
+        && journal.candidate.matches_current(snap) && snap.automatic == journal.candidate.automatic
+}
+
 /// An intention, not an applied preference. Only the private guardian's
 /// finalized scale ticket in the reserved post-apply generation promotes it.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -701,10 +707,6 @@ mod managed_mode_adapter {
         observed_identity: DockOutputIdentity::new(),
     });
 
-    fn finalized(journal: &PendingModeSave, snap: &ModeSnapshot) -> bool {
-        snap.phase == ModePhase::Confirmed && snap.remaining_ms == 0 && snap.ticket == Some(journal.ticket)
-            && journal.candidate.matches_current(snap) && snap.automatic == journal.candidate.automatic
-    }
 
     fn journal_busy(journal: &PendingModeSave, snap: &ModeSnapshot) -> bool {
         snap.generation == journal.candidate.generation && snap.connector == journal.candidate.connector
@@ -749,7 +751,7 @@ mod managed_mode_adapter {
                 state.recovery_ready = false;
                 return Ok(disk);
             }
-            let committed = journal.candidate.owner.as_ref().is_some_and(|owner| backend::profile_owner(snap).as_ref() == Some(owner)) && finalized(&journal, snap);
+            let committed = journal.candidate.owner.as_ref().is_some_and(|owner| backend::profile_owner(snap).as_ref() == Some(owner)) && mode_save_finalized(&journal, snap);
             settle_disk(&path, &journal, committed)?;
             state.settled = committed.then_some((journal.ticket, journal.candidate));
             disk = DockStateMachine::read_confirmable_store(&path).map_err(|e| e.to_string())?;
@@ -914,7 +916,7 @@ mod managed_mode_adapter {
             let Some(txn) = state.active.as_ref().filter(|t| t.ticket == ticket).cloned() else { return; };
             // The guardian is the race arbiter: a real finalized receipt wins
             // over local deadline/cancel observed after it completed.
-            if let Some((path, journal)) = staged.as_ref().filter(|(_, journal)| finalized(journal, &snap)) {
+            if let Some((path, journal)) = staged.as_ref().filter(|(_, journal)| mode_save_finalized(journal, &snap)) {
                 let owned = journal.candidate.owner.as_ref().is_some_and(|owner| backend::profile_owner(&snap).as_ref() == Some(owner));
                 if !owned { failure(&mut state, &txn, "External profile owner changed".into(), staged.as_ref()); return; }
                 let cleanup = settle_disk(path, journal, true);
@@ -1577,7 +1579,25 @@ impl DockOutputIdentity {
         let mut matching = rows.iter().filter(|row| row["name"].as_str() == Some(connector));
         let departed = match matching.next() {
             None => true,
-            Some(row) => matching.next().is_none() && row["active"].as_bool() == Some(false),
+            Some(row) if matching.next().is_none() => {
+                row["active"].as_bool() == Some(false)
+                    // The independent Sway read can prove a physical replacement
+                    // before its different exact mode/roster agrees with the
+                    // guardian. The normal receipt path then cannot call retain
+                    // with the replacement identity. Do not let a later cached
+                    // read of the old head resurrect that generation.
+                    || (generation == self.generation
+                        && self.identity.as_ref().is_some_and(|prior| prior.0 == connector
+                            && exact_sway_mode(&row["current_mode"]).is_some_and(|mode|
+                                row["modes"].as_array().is_some_and(|modes|
+                                    modes.iter().any(|value| exact_sway_mode(value) == Some(mode))))
+                            && outputs.is_some_and(|raw|
+                                super::display_ergonomics::live_output::parse(raw).iter().any(|output|
+                                    output.id.0 == connector && output.power == Some(true)
+                                        && output.id.stable_external()
+                                        && output.id.1[2].trim() != prior.1[2].trim()))))
+            }
+            Some(_) => false,
         };
         if departed {
             // Keep the generation as a tombstone. A late exact same-serial
@@ -2752,6 +2772,122 @@ mod tests {
         let dsi_only = serde_json::json!([{"name":"DSI-1","active":true}]);
         assert_eq!(dock_scope_after_poll(&mut proof, &unavailable, Some(&dsi_only)), None);
         assert_eq!(dock_scope_after_poll(&mut proof, &source, Some(&target)), None);
+    }
+
+
+    #[test]
+    fn m52n_stable_replacement_with_near_refresh_retires_old_generation_before_exact_receipt() {
+        let low = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
+        let high = OutputMode { mhz: 60_000, ..low };
+        let old = ModeSnapshot { remaining_ms: 0, ..mode_fixture(7, None, low, ModePhase::Idle, false) };
+        let new = ModeSnapshot { generation: 8, current: Some(high), ..old.clone() };
+        let a = observed_dock_fixture(&old, "PHYSICAL-A");
+        let b = observed_dock_fixture(&new, "PHYSICAL-B");
+        assert_eq!(observed_legacy_mode(low), observed_legacy_mode(high));
+        assert!(exact_active_sway_output(&b, &old).is_none(),
+            "independent B's live timing cannot establish the old exact guardian scope");
+        let mut fence = DockOutputIdentity::new();
+        assert_eq!(dock_scope_after_poll(&mut fence, &old, Some(&a)), Some(7));
+        let mut unpowered = b.clone();
+        unpowered[0]["power"] = false.into();
+        let mut unknown_serial = b.clone();
+        unknown_serial[0]["serial"] = "unknown".into();
+        let mut malformed = b.clone();
+        malformed[0]["modes"] = serde_json::json!([]);
+        let mut inactive_twin = b[0].clone();
+        inactive_twin["active"] = false.into();
+        let ambiguous = serde_json::json!([b[0], inactive_twin]);
+        for weak in [None, Some(&unpowered), Some(&unknown_serial), Some(&malformed), Some(&ambiguous)] {
+            assert_eq!(dock_scope_after_poll(&mut fence, &old, weak), None);
+            assert_eq!(dock_scope_after_poll(&mut fence, &old, Some(&a)), Some(7),
+                "unknown/power/ambiguous timing is not positive replacement proof");
+        }
+        // The very same physical panel could legitimately change its exact mode.
+        let same_panel = observed_dock_fixture(&new, "PHYSICAL-A");
+        assert_eq!(dock_scope_after_poll(&mut fence, &old, Some(&same_panel)), None);
+        assert_eq!(dock_scope_after_poll(&mut fence, &old, Some(&a)), Some(7));
+        // B is stable, active, powered and its independent own mode is advertised.
+        // A disconnect need not have been sampled: the stable serial establishes it.
+        assert_eq!(dock_scope_after_poll(&mut fence, &old, Some(&b)), None);
+        assert!(fence.retired(old.generation), "replacement evidence must retire old generation even when exact timings differ");
+        assert_eq!(dock_scope_after_poll(&mut fence, &old, Some(&a)), None,
+            "late A receipt must not revive old mode selection or scale control");
+        assert_eq!(dock_scope_after_poll(&mut fence, &new, Some(&b)), Some(8));
+        assert_eq!(dock_scope_after_poll(&mut fence, &old, Some(&a)), None);
+        assert_eq!(dock_scope_after_poll(&mut fence, &new, Some(&b)), Some(8),
+            "late A cannot retire a genuinely new B generation");
+    }
+
+    #[test]
+    fn m52n_pending_old_manual_preference_and_fresh_auto_reselect_are_owner_scoped() {
+        let now = std::time::Instant::now();
+        let low = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
+        let high = OutputMode { mhz: 60_000, ..low };
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let probe = ExternalDisplayProbe {connector_id:"DP-1".into(), connected:true,
+            mode:observed_legacy_mode(low), hdr_active:false};
+        let mut store = DockStateMachine::with_defaults();
+        assert!(store.select_owned_profile(&probe, &a, probe.mode.unwrap()));
+        store.set_active_scaling(ScalingMode::Fit);
+        store.set_preferred_audio_sink("mock-audio-a");
+        let prior = ConfirmedOutputMode { generation: 7, connector: "DP-1".into(),
+            mode: low.into(), automatic:false, owner:Some(a.clone()) };
+        store.record_confirmed_mode(prior.clone());
+        let a_before = store.saved_profiles[&profile_key("DP-1",Some(&a))].clone();
+        let a_idle = ModeSnapshot { remaining_ms:0, ..mode_fixture(7,None,low,ModePhase::Idle,false) };
+        let mut old = ModeTransaction::prepare(&a_idle,7,Some(high),now).unwrap();
+        old.ticket = 31; old.owner = Some(a.clone());
+        let a_preview = mode_fixture(7,Some(31),high,ModePhase::Preview,false);
+        assert!(old.may_confirm(&a_preview,now));
+        old.confirm_requested = true;
+        let a_pending = ModeSnapshot { phase:ModePhase::Confirmed, ..a_preview.clone() };
+        let a_candidate = old.confirmed_record(&a_pending,now).unwrap();
+        store.stage_mode_save(31,a_candidate).unwrap();
+        let old_journal = store.pending_mode_save.clone().unwrap();
+        assert!(!mode_save_finalized(&old_journal,&a_pending));
+        store.select_owned_handheld();
+        let b_idle = ModeSnapshot { remaining_ms:0, ..mode_fixture(8,None,high,ModePhase::Idle,false) };
+        assert!(!same_mode_review(&a_idle,&b_idle));
+        let b_old_ticket = ModeSnapshot { remaining_ms:0, ..mode_fixture(8,Some(31),high,ModePhase::Confirmed,false) };
+        assert!(!mode_save_finalized(&old_journal,&b_old_ticket));
+        assert!(store.select_owned_profile(&probe,&b,observed_legacy_mode(high).unwrap()));
+        assert_eq!(store.active_plan.scaling, ScalingMode::Auto);
+        store.set_preferred_audio_sink("mock-audio-b");
+        let b_before = store.active_plan.clone();
+        let encoded = serde_json::to_string(&store).unwrap();
+        let mut store:DockStateMachine = serde_json::from_str(&encoded).unwrap();
+        assert!(store.settle_mode_save(&old_journal,false));
+        assert_eq!(store.confirmed_modes.get(&profile_key("DP-1",Some(&a))),Some(&prior));
+        assert_eq!(store.saved_profiles[&profile_key("DP-1",Some(&a))],a_before);
+        assert_eq!(store.active_plan,b_before);
+        assert!(store.confirmed_modes.get(&profile_key("DP-1",Some(&b))).is_none());
+
+        let mut fresh = ModeTransaction::prepare(&b_idle,8,None,now).unwrap();
+        fresh.ticket = 32; fresh.owner = Some(b.clone());
+        let b_preview = mode_fixture(8,Some(32),low,ModePhase::Preview,true);
+        assert!(fresh.may_confirm(&b_preview,now));
+        assert!(!fresh.may_confirm(&ModeSnapshot { automatic:false, ..b_preview.clone() },now));
+        fresh.confirm_requested = true;
+        let b_pending = ModeSnapshot { phase:ModePhase::Confirmed, ..b_preview.clone() };
+        let candidate = fresh.confirmed_record(&b_pending,now).unwrap();
+        store.stage_mode_save(32,candidate.clone()).unwrap();
+        let journal = store.pending_mode_save.clone().unwrap();
+        let a_late_final = ModeSnapshot { remaining_ms:0, ..a_pending.clone() };
+        assert!(!mode_save_finalized(&journal,&a_late_final));
+        assert!(!mode_save_finalized(&journal,&b_pending));
+        let exact = ModeSnapshot { remaining_ms:0, ..b_pending.clone() };
+        assert!(!mode_save_finalized(&journal,&ModeSnapshot { automatic:false, ..exact.clone() }));
+        assert!(!mode_save_finalized(&journal,&ModeSnapshot { current:Some(high), ..exact.clone() }));
+        assert!(mode_save_finalized(&journal,&exact));
+        assert!(!store.settle_mode_save(&old_journal,false), "late old settlement cannot consume B's new intention");
+        assert!(store.settle_mode_save(&journal,true));
+        assert_eq!(store.confirmed_modes.get(&profile_key("DP-1",Some(&a))),Some(&prior));
+        assert_eq!(store.confirmed_modes.get(&profile_key("DP-1",Some(&b))),Some(&candidate));
+        assert!(candidate.automatic && candidate.mode.mhz == 59_940);
+        assert_eq!(store.active_profile_owner(),Some(b.as_str()));
+        assert_eq!(store.active_plan.audio_sink,"mock-audio-b");
+        assert_eq!(store.active_plan.scaling,ScalingMode::Auto);
     }
 
     #[test]

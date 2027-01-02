@@ -215,6 +215,122 @@ mod tests {
         Visit { viewport: egui::ViewportId::ROOT, visit: 1, opened: 2, layout: [0; 5] }
     }
 
+
+    // The backend reducer is exercised independently using these exact
+    // snapshots; the row contract also accepts a completely synthetic stream.
+    pub(super) fn m52t_replay_mono_route_submit_results(states: [Observed; 13]) {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use crate::bigpicture::system::audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        let now=std::time::Instant::now();
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let epoch=crate::bigpicture::system::Controls::settings_output_epoch();
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        let epoch=0;
+        let route=|serial,port:&str| PhysicalOutput {
+            target:SettingsAudioTarget{server:SettingsAudioServer{cookie:7,socket_device:9,socket_inode:11},
+                kind:SettingsAudioKind::Output,index:5,serial,name:"same-output".into()},
+            port:Some(port.into()),epoch,lease:Arc::new(AtomicBool::new(true)),sampled_at:now,
+        };
+        let speaker=route(41,"speaker");
+        let bluetooth=route(42,"bluetooth");
+        // Same physical speaker and display name on return, fresh authority.
+        let returned=route(41,"speaker");
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let mut tx=crate::test_textures::FrameTextures::default();
+        let mut gate=EdgeFence::default();
+        let pos=egui::pos2(160.,90.);
+        let pointer=|pressed| Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        let touch=|id,phase| Event::Touch{device_id:egui::TouchDeviceId(1),id:egui::TouchId(id),phase,pos,force:None};
+        let mut draw=|gate:&mut EdgeFence, state:Observed, output:Option<&PhysicalOutput>, events:Vec<Event>| {
+            let known=gate.observe_output(state,output,now);
+            let mut outstate=None;
+            let mut output_frame=ctx.run_ui(egui::RawInput{focused:true,events,..Default::default()},|ui|{
+                let shown=gate.present_frame(known.then(||Visit::for_frame(ui.ctx(),1,2)),state,ui.ctx()).0;
+                outstate=shown;
+            });
+            tx.finish(&mut output_frame);
+            (outstate.unwrap(),description(state,true,known))
+        };
+        let mut request=|gate:&mut EdgeFence, shown:Presented, state:Observed, output:Option<&PhysicalOutput>|{
+            let valid=gate.output_current(state,output,now);
+            gate.accept(shown,state,valid)
+        };
+        // A first explicit request; rendering remains confirmed Off.
+        draw(&mut gate,states[0],Some(&speaker),vec![]);
+        draw(&mut gate,states[0],Some(&speaker),vec![Event::PointerMoved(pos),pointer(true)]);
+        let first=draw(&mut gate,states[0],Some(&speaker),vec![pointer(false)]).0;
+        assert_eq!(request(&mut gate,first,states[0],Some(&speaker)),Some(true));
+        assert_eq!(request(&mut gate,first,states[0],Some(&speaker)),None);
+        speaker.lease.store(false,Ordering::Release);
+        let (pending,copy)=draw(&mut gate,states[1],Some(&bluetooth),
+            vec![touch(2,TouchPhase::Start),Event::PointerMoved(pos),pointer(true)]);
+        assert!(!pending.actual.enabled && pending.actual.pending && copy.contains(t!("Pending")));
+        assert!(!copy.contains(t!("Try again")));
+        assert_eq!(request(&mut gate,first,states[1],Some(&bluetooth)),None);
+        let (late,copy)=draw(&mut gate,states[2],Some(&bluetooth),vec![touch(2,TouchPhase::End),pointer(false)]);
+        assert!(late.blocked && !late.actual.enabled && copy.contains(t!("Try again")));
+        assert_eq!(request(&mut gate,late,states[2],Some(&bluetooth)),None);
+        draw(&mut gate,states[2],Some(&bluetooth),vec![]);
+        draw(&mut gate,states[2],Some(&bluetooth),vec![pointer(true)]);
+        let retry=draw(&mut gate,states[2],Some(&bluetooth),vec![pointer(false)]).0;
+        assert_eq!(request(&mut gate,retry,states[2],Some(&bluetooth)),Some(true));
+        assert_eq!(request(&mut gate,retry,states[2],Some(&bluetooth)),None);
+        assert_eq!(states[3],states[4],"retired A cleanup cannot change B pending");
+        for state in [states[3],states[4]] {
+            let (shown,copy)=draw(&mut gate,state,None,vec![]);
+            assert!(shown.blocked && !shown.actual.enabled && copy.contains(t!("Pending")));
+            assert!(!copy.contains(t!("Try again")));
+            assert_eq!(request(&mut gate,retry,state,None),None);
+        }
+        assert_eq!(states[5],states[6],"late A result cannot change B's new On receipt");
+        draw(&mut gate,states[5],None,vec![]);
+        let (on,copy)=draw(&mut gate,states[6],None,vec![pointer(true)]);
+        assert!(on.actual.enabled && !on.blocked && !copy.contains(t!("Try again")));
+        bluetooth.lease.store(false,Ordering::Release);
+        let (retiring,copy)=draw(&mut gate,states[7],Some(&returned),vec![]);
+        assert!(!retiring.actual.enabled && retiring.blocked && copy.contains(t!("Pending")));
+        let late=draw(&mut gate,states[8],Some(&returned),vec![pointer(false)]).0;
+        assert!(late.blocked && !late.actual.enabled);
+        assert_eq!(request(&mut gate,on,states[8],Some(&returned)),None);
+        assert_eq!(request(&mut gate,late,states[8],Some(&returned)),None);
+        // Two explicit retries on the same returned route fail to change the
+        // visible switch. The input epoch changes even when the caption does not.
+        let mut last=None;
+        for (ready,pending,failed) in [(states[8],states[9],states[10]),(states[10],states[11],states[12])] {
+            draw(&mut gate,ready,Some(&returned),vec![]);
+            draw(&mut gate,ready,Some(&returned),vec![pointer(true)]);
+            let (fresh,copy)=draw(&mut gate,ready,Some(&returned),vec![pointer(false)]);
+            assert!(copy.contains(t!("Try again")) && !fresh.actual.enabled);
+            if let Some(old)=last {assert_eq!(request(&mut gate,old,ready,Some(&returned)),None);}
+            assert_eq!(request(&mut gate,fresh,ready,Some(&returned)),Some(true));
+            assert_eq!(request(&mut gate,fresh,ready,Some(&returned)),None);
+            let busy=draw(&mut gate,pending,None,vec![]).0;
+            assert!(busy.blocked && !busy.actual.enabled);
+            let (failed_show,copy)=draw(&mut gate,failed,Some(&returned),vec![]);
+            assert!(failed_show.blocked && !failed_show.actual.enabled && copy.contains(t!("Try again")));
+            assert_eq!(request(&mut gate,fresh,failed,Some(&returned)),None);
+            last=Some(fresh);
+        }
+        assert_eq!(description(states[10],true,true),description(states[12],true,true));
+        assert_ne!(states[10].input_epoch,states[12].input_epoch);
+    }
+
+    #[test]
+    fn m52t_mono_route_submit_late_receipt_and_equal_failure_retry() {
+        let off=Observed::default();
+        let pending=|input_epoch| Observed{pending:true,input_epoch,..off};
+        let failed=|input_epoch,failure|Observed{input_epoch,failure:Some(failure),..off};
+        let on=Observed{enabled:true,input_epoch:2,..off};
+        m52t_replay_mono_route_submit_results([
+            off,pending(1),failed(1,MonoFailure::Activation),pending(2),pending(2),
+            on,on,pending(3),failed(3,MonoFailure::Readback),pending(4),failed(4,MonoFailure::Activation),
+            pending(5),failed(5,MonoFailure::Activation),
+        ]);
+    }
+
+
     #[test]
     fn w53_m34k_mono_off_held_release_requires_current_physical_output() {
         use std::sync::{Arc, atomic::AtomicBool};

@@ -541,6 +541,73 @@ pub(crate) mod wake_readback {
             assert_eq!(c.request_snapshot(3, now), None);
         }
 
+
+        #[test]
+        fn m52n_forward_debounce_retires_real_steps_not_later_notification() {
+            use super::super::{ClockJumpDetector, ClockJumpEvent};
+            use super::super::super::net_diag::{ClockSyncReport, TimedatectlInfo};
+            let now = Instant::now();
+            let mut cache = Cache::default();
+            let mut detector = ClockJumpDetector::with_debounce(60, 5_000);
+            // Same production detector/cache decisions, with injected service
+            // values and monotonic/wall samples; no system clock or NTP I/O.
+            let mut observe = |wall, ms, wake, cache: &mut Cache| {
+                let (jump, discontinuity) = detector.observe_sample(wall, ms, wake);
+                let at = now + Duration::from_millis(ms);
+                (jump, cache.poll(wake, discontinuity, at), at)
+            };
+            let snapshot = |sync, zone: &str| Some((sync, zone.to_owned()));
+            let local_wall = 1_800_000_000u64;
+            let (event,ticket,t) = observe(local_wall, 0, 8, &mut cache);
+            assert_eq!(event,None);
+            let first = ticket.expect("new wake generation");
+            assert_eq!(cache.finish(first,snapshot(true,"UTC"),t),None);
+            assert!(cache.request_witness(8,t).unwrap().value.0);
+
+            let (event,ticket,t) = observe(local_wall + 101, 1000, 8, &mut cache);
+            assert_eq!(event,Some(ClockJumpEvent{jumped_secs:100}));
+            let first_step=ticket.expect("first actual step retires old readback");
+            assert_eq!(cache.finish(first_step,snapshot(false,"America/St_Johns"),t),None);
+            let readback=cache.request_witness(8,t).unwrap();
+            assert!(ClockSyncReport::evaluate(Some(&TimedatectlInfo{
+                ntp_synchronized:Some(readback.value.0),..Default::default()
+            }),None,Some(local_wall+101)).is_waiting_for_ntp());
+
+            // A second actual step coalesces for CM but cannot preserve the
+            // pre-step unsynced diagnostic on the resumed service.
+            let (event,ticket,t) = observe(local_wall+202, 2000, 8, &mut cache);
+            assert_eq!(event,None);
+            assert_eq!(cache.request_witness(8,t),None,"second real step must retire stale offline diagnostic immediately");
+            let second_step=ticket.expect("second real step needs its own generation");
+            assert_ne!(second_step,first_step);
+            assert_eq!(cache.finish(second_step,snapshot(true,"Asia/Kolkata"),t),None);
+            let valid=cache.request_witness(8,t).unwrap();
+            assert!(ClockSyncReport::evaluate(Some(&TimedatectlInfo{
+                ntp_synchronized:Some(valid.value.0),..Default::default()
+            }),None,Some(local_wall+202)).is_synced());
+
+            let (event,ticket,t) = observe(local_wall+206,6000,8,&mut cache);
+            assert_eq!(event,Some(ClockJumpEvent{jumped_secs:100}),"CM debounce remains unchanged");
+            assert_eq!(ticket,None,"coalesced notification without a new step cannot force another read");
+            assert_eq!(cache.request_witness(8,t),Some(valid),"valid post-step success survives delayed notification");
+
+            let (event,ticket,t) = observe(local_wall+107,7000,8,&mut cache);
+            assert_eq!(event,None);
+            assert_eq!(cache.request_witness(8,t),None,"actual backward step retires old success");
+            assert!(ticket.is_some());
+            let back=ticket.unwrap();
+
+            // A new wake while the backward read is in flight retires that
+            // old result, then the newest read is accepted without a fake jump.
+            let (event,ticket,t) = observe(local_wall+10_107,8000,9,&mut cache);
+            assert_eq!((event,ticket),(None,None));
+            assert_eq!(cache.request_witness(9,t),None);
+            let latest=cache.finish(back,snapshot(false,"UTC"),t).unwrap();
+            assert_ne!(latest,back);
+            assert_eq!(cache.finish(latest,snapshot(true,"Asia/Kolkata"),t),None);
+            assert!(cache.request_witness(9,t).unwrap().value.0);
+        }
+
         #[test]
         fn same_wake_refresh_expires_old_success_and_recovers_half_hour_zone() {
             let boot = Instant::now();
@@ -749,26 +816,35 @@ impl ClockJumpDetector {
     pub(crate) fn observe_in_wake_epoch(
         &mut self, wall_utc: u64, monotonic_ms: u64, wake_epoch: u64,
     ) -> Option<ClockJumpEvent> {
+        let (event, readback_discontinuity) = self.observe_sample(wall_utc, monotonic_ms, wake_epoch);
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        wake_readback::observe(readback_discontinuity);
+        #[cfg(not(all(not(test), target_os = "linux", target_arch = "aarch64")))]
+        let _ = readback_discontinuity;
+        event
+    }
+
+    // Reconnect notification is debounced, but a read-only time witness must
+    // never span an actual step. A later coalesced notification is not a new
+    // step and must not retire an already measured post-step witness either.
+    fn observe_sample(
+        &mut self, wall_utc: u64, monotonic_ms: u64, wake_epoch: u64,
+    ) -> (Option<ClockJumpEvent>, bool) {
         if !self.has_wake_epoch(wake_epoch) {
             self.last_wake_epoch = Some(wake_epoch);
             self.last_wall_utc = Some(wall_utc);
             self.last_monotonic_ms = Some(monotonic_ms);
             self.last_emit_monotonic_ms = None;
             self.pending_coalesced_secs = 0;
-            // Keep the real wake readback path; invalidation is epoch-based,
-            // not a fabricated clock-step notification.
-            #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
-            wake_readback::observe(false);
-            return None;
+            // The caller's cache independently invalidates on the wake
+            // epoch, not a fabricated clock-step notification.
+            return (None, false);
         }
-        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
-        let backward_step = self.last_wall_utc.zip(self.last_monotonic_ms)
+        let readback_discontinuity = self.last_wall_utc.zip(self.last_monotonic_ms)
             .and_then(|(w, m)| monotonic_ms.checked_sub(m).map(|d| w.saturating_add(d / 1000)))
-            .is_some_and(|expected| expected.saturating_sub(wall_utc) > self.threshold_secs);
+            .is_some_and(|expected| expected.abs_diff(wall_utc) > self.threshold_secs);
         let event = self.observe_wall_step(wall_utc, monotonic_ms);
-        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
-        wake_readback::observe(event.is_some() || backward_step);
-        event
+        (event, readback_discontinuity)
     }
 
     fn observe_wall_step(&mut self, wall_utc: u64, monotonic_ms: u64) -> Option<ClockJumpEvent> {

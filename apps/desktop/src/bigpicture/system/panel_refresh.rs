@@ -1937,9 +1937,11 @@ fn restore_refresh(
     apply: &mut impl FnMut(OdinRefreshRate) -> Result<(), &'static str>,
     probe: &mut impl FnMut() -> Option<OdinRefreshRate>,
 ) -> bool {
-    if probe() == Some(previous) { return true; }
+    // A single old reply can be a delayed observation during the prior
+    // switch. Verify an adjacent fresh sample before claiming restoration.
+    if probe() == Some(previous) && probe() == Some(previous) { return true; }
     let _ = apply(previous);
-    probe() == Some(previous)
+    probe() == Some(previous) && probe() == Some(previous)
 }
 
 fn switch_refresh(
@@ -1959,8 +1961,16 @@ fn switch_refresh(
         return Ok(target);
     }
     let result = apply(target);
-    let observed = probe();
-    if result.is_ok() && observed == Some(target) { return Ok(target); }
+    let mut observed = probe();
+    // A positive setter reply is not a stable mode witness: a transient
+    // target report can be followed by the old timing or a retired scope.
+    // Validate exactly one adjacent fresh observation (no sleep, retries,
+    // or timeout extension). The existing bound endpoint/roster fence
+    // remains responsible for exact timing, rotation, and owner identity.
+    if result.is_ok() && observed == Some(target) {
+        observed = probe();
+        if observed == Some(target) { return Ok(target); }
+    }
     if !restore_refresh(previous, apply, probe) {
         return Err(PanelRefreshError::ApplyFailed("refresh change failed; previous mode could not be verified"));
     }
@@ -4445,6 +4455,129 @@ mod w94_p02b05_refresh_tests {
             ),
             Ok(old),
         );
+    }
+
+
+    #[test]
+    fn m52n_rollback_first_old_reply_can_be_stale() {
+        use std::cell::{Cell, RefCell};
+        use OdinRefreshRate::{Hz60, Hz120};
+        // A target never settles; the first rollback probe reports the old
+        // mode, then the target appears. A single old receipt is not proof
+        // the already-admitted setter has been undone.
+        let samples = RefCell::new(std::collections::VecDeque::from([
+            Some(Hz120), Some(Hz60), Some(Hz120), Some(Hz120)
+        ]));
+        let restores = Cell::new(0);
+        assert!(restore_refresh(Hz120,
+            &mut |rate| { assert_eq!(rate,Hz120); restores.set(restores.get()+1); Ok(()) },
+            &mut || samples.borrow_mut().pop_front().flatten()));
+        assert_eq!(restores.get(),1);
+    }
+
+    #[test]
+    fn m52n_managed_refresh_transient_target_is_not_a_persist_receipt() {
+        use serde_json::json;
+        use std::cell::{Cell, RefCell};
+        use OdinRefreshRate::{Hz60, Hz120};
+
+        // One physical roster (not rotated logical geometry), exactly one row
+        // per nominal family. An async read can return target then old.
+        for (slow, fast) in [(59_940,119_880),(60_000,120_000),(59_940,120_000),(60_000,119_880)] {
+            for transform in ["normal","90","270","flipped-90"] {
+                for (previous, target, old_mhz, target_mhz) in [
+                    (Hz60,Hz120,slow,fast),(Hz120,Hz60,fast,slow)
+                ] {
+                    let mode = |mhz| json!({"width":1080,"height":1920,"refresh":mhz});
+                    let rows = |mhz| json!([{"name":"DSI-1","id":17,"active":true,
+                        "power":true,"non_desktop":false,"transform":transform,
+                        "current_mode":mode(mhz),"modes":[mode(slow),mode(fast)]}]);
+                    let reviewed = SettingsPanelTicket::fixture(&rows(old_mhz),7,9).unwrap();
+                    let candidate = PanelRefreshConfig { baseline:previous,..Default::default() };
+                    let fence = SwayRefreshFence { reviewed:Some(reviewed),..Default::default() };
+                    let live = Cell::new(old_mhz);
+                    let pending = RefCell::new(std::collections::VecDeque::<u32>::new());
+                    let writes = RefCell::new(Vec::<String>::new());
+                    let saves = Cell::new(0);
+                    let sample = || fence.accept(SwayPanelReadback::from_outputs(&rows(live.get())));
+                    let result = apply_and_persist_candidate_using(
+                        Path::new("synthetic-never-opened"), &candidate, PanelRefreshScope::Global,
+                        PanelRefreshRequest::Explicit(target), true,
+                        |rate| fence.issue_with(sample().unwrap(),rate,||true,|cmd|{
+                            writes.borrow_mut().push(cmd.to_owned());
+                            if rate == target {
+                                *pending.borrow_mut() = [target_mhz, old_mhz].into();
+                            } else { live.set(old_mhz); }
+                            Ok(())
+                        }),
+                        || {
+                            if let Some(mhz)=pending.borrow_mut().pop_front(){live.set(mhz);}
+                            sample()?.transaction_rate()
+                        },
+                        ||true, |_,_|{ saves.set(saves.get()+1); Ok(()) },
+                    );
+                    assert_eq!(result, Err(PanelRefreshError::ReadbackMismatch{
+                        requested:target, observed:Some(previous)
+                    }), "{slow}/{fast}: {transform}");
+                    assert_eq!(saves.get(),0);
+                    assert_eq!(writes.borrow().len(),1,"old mode steady; no redundant setter");
+                    let target_cmd = SwayPanelTiming::from_json(&mode(target_mhz)).unwrap().command();
+                    assert_eq!(writes.borrow()[0],target_cmd);
+                    assert_eq!(live.get(),old_mhz);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m52n_managed_refresh_repeated_reads_are_exact_or_fail_closed() {
+        use serde_json::json;
+        use std::cell::{Cell, RefCell};
+        use OdinRefreshRate::{Hz60, Hz120};
+        for (stable, invalid_rotation) in [(true,false),(false,false),(false,true)] {
+            let mode = |mhz| json!({"width":1080,"height":1920,"refresh":mhz});
+            let rows = |mhz,transform| json!([{"name":"DSI-1","id":17,"active":true,
+                "power":true,"non_desktop":false,"transform":transform,
+                "current_mode":mode(mhz),"modes":[mode(59_940),mode(119_880)]}]);
+            let old = rows(59_940,"90");
+            let target = rows(119_880,"90");
+            let rotated = rows(119_880,"normal");
+            let ticket = SettingsPanelTicket::fixture(&old,7,9).unwrap();
+            let fence = SwayRefreshFence { reviewed:Some(ticket),..Default::default() };
+            let current = PanelRefreshConfig {baseline:Hz60,..Default::default()};
+            let live = RefCell::new(old.clone());
+            let replies = RefCell::new(std::collections::VecDeque::new());
+            let writes = Cell::new(0);
+            let saves = Cell::new(0);
+            let sample = || fence.accept(SwayPanelReadback::from_outputs(&live.borrow()));
+            let result=apply_and_persist_candidate_using(
+                Path::new("synthetic-never-opened"), &current, PanelRefreshScope::Global,
+                PanelRefreshRequest::Explicit(Hz120),true,
+                |rate| {
+                    let Some(l)=sample() else {return Err("scope retired");};
+                    fence.issue_with(l,rate,||true,|cmd|{
+                        assert_eq!(cmd,"output DSI-1 mode 1080x1920@119.880Hz");
+                        writes.set(writes.get()+1);
+                        *replies.borrow_mut()=if stable { [target.clone(),target.clone()].into() }
+                            else if invalid_rotation { [target.clone(),rotated.clone()].into() }
+                            else { [old.clone(),old.clone()].into() };
+                        Ok(())
+                    })
+                }, || {
+                    if let Some(row)=replies.borrow_mut().pop_front(){*live.borrow_mut()=row;}
+                    sample()?.transaction_rate()
+                }, ||true, |_,cfg|{assert_eq!(cfg.baseline,Hz120); saves.set(saves.get()+1); Ok(()) }
+            );
+            assert_eq!(writes.get(),1);
+            if stable {
+                assert_eq!(result.unwrap().1,PanelRefreshReceipt{target:Hz120, observed_live:Some(Hz120), persisted:true});
+                assert_eq!(saves.get(),1);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(saves.get(),0);
+                assert_eq!(fence.retired.get(),invalid_rotation);
+            }
+        }
     }
 
     #[test]

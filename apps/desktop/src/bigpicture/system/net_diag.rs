@@ -247,7 +247,9 @@ pub(crate) fn parse_chronyc_tracking(output: &str) -> ChronyTrackingInfo {
                     .split_whitespace()
                     .next()
                     .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|v| v.is_finite())
+                    // Preserve a reported nonfinite measurement so the
+                    // synchronization gate rejects it instead of treating
+                    // contradictory evidence as an omitted field.
                     .map(f64::abs);
             }
             "leap status" => {
@@ -2409,6 +2411,24 @@ Leap status     : Normal
         let report = ClockSyncReport::evaluate(None, None, Some(1_577_836_800)); // 2020-01-01
         assert!(report.is_waiting_for_ntp());
         assert!(report.stale_rtc);
+    }
+
+
+    #[test]
+    fn m52n_nonfinite_chrony_offset_does_not_certify_ntp_during_recovery() {
+        // This parser feeds the actual diagnostic report; a nonfinite sample
+        // must remain explicit unusable evidence, not disappear as "missing".
+        let td=parse_timedatectl_show("NTPSynchronized=yes\nTimezone=Asia/Kolkata\n");
+        for bad in ["NaN","inf","-inf"] {
+            let raw=format!("Reference ID : A29FC801 (fixture)\nStratum : 4\nRef time (UTC) : Wed Dec 16 12:24:05 2026\nSystem time : {bad} seconds slow of NTP time\nLeap status : Normal\n");
+            let tracking=parse_chronyc_tracking(&raw);
+            assert!(ClockSyncReport::evaluate(Some(&td),Some(&tracking),Some(MIN_VALID_UNIX_SECS+100_000)).is_waiting_for_ntp(),"nonfinite offset cannot be diagnosed as synced: {bad}");
+            assert!(tracking.system_time_offset_secs.is_some_and(|v| !v.is_finite()));
+            assert_eq!(tracking.is_synchronized(),Some(false));
+        }
+        let recovered=parse_chronyc_tracking("Reference ID : A29FC801 (fixture)\nStratum : 4\nRef time (UTC) : Wed Dec 16 12:24:05 2026\nSystem time : 0.04 seconds fast of NTP time\nLeap status : Normal\n");
+        assert_eq!(recovered.is_synchronized(),Some(true));
+        assert!(ClockSyncReport::evaluate(Some(&td),Some(&recovered),Some(MIN_VALID_UNIX_SECS+100_000)).is_synced());
     }
 
     #[test]
