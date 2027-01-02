@@ -191,6 +191,14 @@ struct SuspendedReply {
     scroll: (Scroller, f32),
 }
 
+// Read-only refresh is not a second publish attempt. Keep its outcome
+// distinct from a failed/changed listing, until another action or retirement
+// of this exact reader. Do not retain review/editor feedback as a receipt.
+fn publish_feedback(feedback: Option<&'static str>) -> Option<&'static str> {
+    feedback.filter(|message| matches!(*message, "Reply posted" | "Rating confirmed"
+        | "Action unconfirmed. Reload before trying again."))
+}
+
 fn may_suspend_draft(actions: &Actions) -> bool {
     !actions.sending && actions.pending.is_none() && actions.offer.is_none()
         && card::valid_reply(&actions.draft)
@@ -517,7 +525,14 @@ impl Reader {
 
     fn fail(&mut self, stage: Stage) {
         self.visit.cancel_actions();
+        let previous_publish = publish_feedback(self.actions.feedback);
         self.actions.cancel();
+        // cancel() reports uncertainty on the first interrupted send. A
+        // second failed read must neither erase that result nor convert a
+        // confirmed post into a failed publish. A retired source cannot
+        // donate any outcome to the next reader.
+        self.actions.feedback = if stage == Stage::Unavailable { None }
+            else { self.actions.feedback.or(previous_publish) };
         #[cfg(test)]
         { self.test_transient = (false, false); self.test_access = None; }
         self.actions.availability=(None,None);
@@ -566,6 +581,7 @@ impl Reader {
                 self.actions.draft.clear();
                 self.actions.cursor = None;
                 self.suspended = None;
+                self.actions.feedback = Some("Reply posted");
             }
             FriendThreadActionEffect::RatingChanged { upvoted, upvotes } => {
                 self.actions.availability.1 = Some(FriendThreadRating { upvoted, upvotes });
@@ -697,7 +713,6 @@ impl Reader {
                         // Park only its inert reading coordinate during that exact
                         // read; a failed/replaced read still clears it in fail().
                         self.reading_reload = self.pending.is_some() && self.reading_anchor.is_some();
-                        self.actions.feedback=Some("Reply posted");
                         bp.focus.current=Some(screen.with("heading"));
                     }
                     FriendThreadActionEffect::RatingChanged{..}=>{
@@ -1299,7 +1314,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
                 reader.begin(f, ctx, true),
             Some(Action::Retry) if stage.retryable() => {
                 let older = stage.retries_older();
-                if !older { reader.actions.feedback = None; }
+                if !older {
+                    reader.actions.feedback = publish_feedback(reader.actions.feedback);
+                }
                 reader.begin(f, ctx, older);
             }
             Some(Action::Link(link)) if action_active && !reader.actions.engaged()
@@ -3067,5 +3084,59 @@ mod tests {
 
             });
         }
+    }
+
+    #[test]
+    fn m52b_confirmed_or_uncertain_publish_feedback_survives_read_failure_only_in_its_reader() {
+        let ctx = Context::default();
+        with_reader_env(&ctx, 42, |app, bp, origin, _| {
+            let draft = "synthetic reply; no actor or network";
+            for scale in [1.0_f32, 1.42, 1.5] {
+                let (stored, _) = install_synthetic_reader(&ctx, app, origin, scale, draft, false, true);
+                let mut reader = stored.lock().unwrap();
+                reader.intent = Some(ActionIntent::Reply);
+                let effect = FriendThreadActionEffect::ReplyPosted { comment_id: 91, total: 2 };
+                assert!(!reader.accept_confirmed_action(false, effect));
+                assert_eq!(reader.actions.draft, draft);
+                assert!(reader.accept_confirmed_action(true, effect));
+                assert!(!reader.accept_confirmed_action(true, effect), "same receipt cannot publish twice");
+                assert_eq!(reader.actions.feedback, Some("Reply posted"));
+                assert!(reader.actions.draft.is_empty() && reader.actions.cursor.is_none());
+                // action_poll next enters the independent read and poll() may
+                // classify Error/Changed; neither verdict reverses the publish.
+                reader.fail(Stage::Error);
+                assert_eq!(reader.actions.feedback, Some("Reply posted"));
+                reader.fail(Stage::Changed);
+                assert_eq!(reader.actions.feedback, Some("Reply posted"));
+                reader.lose_visibility(Stage::Unknown, *bp.scroller("page"));
+                assert_eq!(reader.actions.feedback, Some("Reply posted"));
+                assert!(reader.rows.is_empty() && reader.access.is_none() && reader.pending.is_none());
+                reader.fail(Stage::Unavailable);
+                assert_eq!(reader.actions.feedback, None);
+                drop(reader);
+
+                let (stored, _) = install_synthetic_reader(&ctx, app, origin, scale, draft, false, true);
+                let mut reader = stored.lock().unwrap();
+                reader.intent = Some(ActionIntent::Reply);
+                reader.actions.sending = true;
+                reader.lose_visibility(Stage::Unknown, *bp.scroller("page"));
+                assert_eq!(reader.actions.feedback, Some("Action unconfirmed. Reload before trying again."));
+                assert!(reader.actions.draft.is_empty() && reader.suspended.is_none());
+                reader.lose_visibility(Stage::Unknown, *bp.scroller("page"));
+                reader.fail(Stage::Error);
+                assert_eq!(reader.actions.feedback, Some("Action unconfirmed. Reload before trying again."));
+                assert!(!reader.accept_confirmed_action(true, effect), "retired send cannot donate a receipt");
+                reader.fail(Stage::Unavailable);
+                assert_eq!(reader.actions.feedback, None);
+                drop(reader);
+
+                let (stored, _) = install_synthetic_reader(&ctx, app, origin, scale, draft, false, true);
+                let mut reader = stored.lock().unwrap();
+                assert_eq!(reader.actions.feedback, None);
+                reader.actions.feedback = Some("Review expired. Check the thread again.");
+                reader.fail(Stage::Error);
+                assert_eq!(reader.actions.feedback, None, "review is not a publish receipt");
+            }
+        });
     }
 }

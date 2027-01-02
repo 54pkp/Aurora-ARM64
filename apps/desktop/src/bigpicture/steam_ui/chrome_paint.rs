@@ -1283,11 +1283,14 @@ fn home_top_controls_keep_known_positions_and_reserve_live_status_space() {
 /// Uncovered Controller Overview: the stock title starts 38 CSS px into the
 /// left slot. Yield the inset only when needed for readable title ink in a
 /// compressed bar; the right boundary still belongs to the actual left cell.
-fn controller_title_text_cell(slot: Rect, s: f32) -> Option<Rect> {
+fn controller_title_text_cell(slot: Rect, s: f32, text_unit: f32) -> Option<Rect> {
     if !slot.is_positive() || !primitives::rect_is_finite(slot) { return None; }
     let trailing = (8.0 * s).min(slot.width() * 0.10);
-    // Reserve two ems when possible: a full-width glyph and room for elision.
-    let min_ink_width = (32.0 * s).max(1.0);
+    // Reserve two actual text ems when possible: a full-width glyph and
+    // room for elision. Dense signals compress the status unit while enlarged
+    // text still uses nominal text sizing. Yield this title cell's decorative
+    // leading inset, never its adjacent status/control ownership.
+    let min_ink_width = (32.0 * text_unit.max(s)).max(1.0);
     let leading = (38.0 * s).min((slot.width() - trailing - min_ink_width).max(0.0));
     let cell = Rect::from_min_max(
         pos2(slot.left() + leading, slot.top()),
@@ -1400,7 +1403,7 @@ fn paint_top_bar_with_radio_and_full(
             }
             Re5Left::ControllerTitle => {
                 if let (Some(label), Some(cell)) =
-                    (title, controller_title_text_cell(layout.search_rect, s)
+                    (title, controller_title_text_cell(layout.search_rect, s, text_unit)
                         .and_then(|r| header_clipped_cell(r, p.clip_rect().intersect(layout.bar_rect))))
                 {
                     paint::line(&p.with_clip_rect(cell), cell.left_center(), Align2::LEFT_CENTER,

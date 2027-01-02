@@ -674,9 +674,16 @@ impl LaunchProgress {
             if !state.matches_launch_receipt(scope) || !matches!(p.stage, Stage::Launching) {
                 return None;
             }
-            if self.scoped_popup.is_some_and(|old| old.instance == p.instance
-                && !old.matches(scope.owner, scope.login_epoch, scope.app_id, scope.turn, p.instance)) {
-                return None; // a new launch turn cannot borrow an old popup instance
+            if self.scoped_popup.is_some_and(|old| {
+                let same_turn = old.matches(scope.owner, scope.login_epoch, scope.app_id, scope.turn, old.instance);
+                let same_popup = old.instance == p.instance;
+                same_turn != same_popup
+            }) {
+                // State can still match a duplicate Begun after it ignored
+                // the repeated event. Neither an old turn nor an old popup
+                // can borrow its successor. Exact selected-copy admission
+                // already updates this binding above.
+                return None;
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
@@ -5539,6 +5546,121 @@ mod tests {
         assert!(!popup_allows_retry(popup.as_ref(),43));
         assert!(matches!(&popup.as_ref().unwrap().stage,Stage::Failed {message,preformatted:true}
             if !message.contains("synthetic private detail")));
+    }
+
+
+    fn m52b_old_begun_case(terminal: client::LaunchOutcome) {
+        use client::{Event, LaunchOutcome as O, LaunchPhase, LaunchScope};
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 2;
+        let mut progress = LaunchProgress::default();
+        let mut popup = Some(LaunchPopup::new(42, "Synthetic".into(), 1.0));
+        let first = LaunchScope { owner: 7, login_epoch: 2, app_id: 42, turn: 3, phase: LaunchPhase::Prepare };
+        let step = |progress: &mut LaunchProgress, state: &mut client::State, popup: &mut Option<LaunchPopup>, scope, outcome: O| {
+            state.apply(&Event::LaunchScoped { scope, outcome: outcome.clone() });
+            progress.observe_scoped(popup, state, &scope, &outcome, 2.0)
+        };
+        assert_eq!(step(&mut progress, &mut state, &mut popup, first, O::Begun), None);
+        let original = popup.as_ref().unwrap().instance;
+        assert!(progress.owns_scoped_popup(popup.as_ref()));
+        assert_eq!(progress.cancel_submission.mark(first, true, 1.5), CancelRequest::Sent(1.5));
+        // User closed the old presentation and then retried exactly the
+        // same App. The new actor Begun has not arrived yet.
+        popup = Some(LaunchPopup::new(42, "Synthetic".into(), 2.0));
+        let new_instance = popup.as_ref().unwrap().instance;
+        assert_ne!(original, new_instance);
+        progress.record_progress_modal(popup.as_ref(), true);
+        // State ignores duplicate Begun but its last applied value still
+        // equals that event; do not equate equality with fresh admission.
+        assert_eq!(step(&mut progress, &mut state, &mut popup, first, O::Begun), None);
+        assert!(state.matches_applied_launch_outcome(&first, &O::Begun));
+        assert_eq!(step(&mut progress, &mut state, &mut popup, first, terminal.clone()), None,
+            "a late terminal of the previous worker must not close or rewrite the replacement");
+        let p = popup.as_ref().expect("replacement still owned by user retry");
+        assert_eq!(p.instance, new_instance);
+        assert!(matches!(p.stage, Stage::Launching));
+        assert_eq!(p.cancel_request, CancelRequest::Idle);
+        assert!(p.scoped_failure_message.is_none());
+        assert_eq!(progress.progress_modal_owner, Some(new_instance));
+        assert!(!progress.owns_scoped_popup(popup.as_ref()));
+
+        // Genuine successor receipt binds the new card exactly once.
+        let next = LaunchScope { turn: 4, ..first };
+        assert_eq!(step(&mut progress, &mut state, &mut popup, next, O::Begun), None);
+        assert!(progress.owns_scoped_popup(popup.as_ref()));
+        assert!(progress.cancel_turn_available(&next));
+        assert_eq!(step(&mut progress, &mut state, &mut popup, first, terminal.clone()), None);
+        // Sync or runtime fault stays the exact successor cause; no
+        // automatic restart and no permission inferred from the old turn.
+        let (scope, outcome, expected, retryable) = if terminal == O::Cancelled {
+            (LaunchScope { phase: LaunchPhase::Cloud, ..next },
+                O::CloudFailed("Steam Cloud did not finish. Review the choice before playing.".into()),
+                t!("Steam Cloud did not finish. Check the connection and review both saves again."), false)
+        } else {
+            (LaunchScope { phase: LaunchPhase::Spawn, ..next },
+                O::Failed("The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.".into()),
+                t!("The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools."), true)
+        };
+        assert_eq!(step(&mut progress, &mut state, &mut popup, scope, O::Advanced), None);
+        assert_eq!(step(&mut progress, &mut state, &mut popup, scope, outcome.clone()), Some(false));
+        let card = popup.as_ref().unwrap();
+        assert_eq!(card.instance, new_instance);
+        assert!(matches!(&card.stage, Stage::Failed { message, preformatted: true } if message.contains(expected)));
+        assert_eq!(card.retry_allowed, retryable);
+        assert_eq!(state.launch_scope, Some(scope));
+        assert_eq!(state.launch_outcome, Some(outcome.clone()));
+        assert!(state.launching.is_none() && state.playing.is_none());
+        assert_eq!(step(&mut progress, &mut state, &mut popup, scope, outcome), None);
+        assert_eq!(popup.as_ref().unwrap().instance, new_instance);
+    }
+
+    #[test]
+    fn m52b_duplicate_old_begun_and_cancelled_cannot_close_same_app_replacement() {
+        m52b_old_begun_case(client::LaunchOutcome::Cancelled);
+    }
+
+    #[test]
+    fn m52b_duplicate_old_begun_and_failed_cannot_rewrite_same_app_replacement() {
+        m52b_old_begun_case(client::LaunchOutcome::Failed(
+            "The prefix filesystem is full or its quota is exhausted. Free space on the game library and retry.".into(),
+        ));
+    }
+
+    #[test]
+    fn m52b_current_duplicate_begun_is_idempotent_but_new_turn_needs_its_own_popup() {
+        use client::{Event, LaunchOutcome as O, LaunchPhase, LaunchScope};
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 2;
+        let mut progress = LaunchProgress::default();
+        let mut popup = Some(LaunchPopup::new(42, "Synthetic".into(), 1.0));
+        let first = LaunchScope { owner: 7, login_epoch: 2, app_id: 42, turn: 3, phase: LaunchPhase::Prepare };
+        let step = |progress: &mut LaunchProgress, state: &mut client::State, popup: &mut Option<LaunchPopup>, scope, outcome: O| {
+            state.apply(&Event::LaunchScoped { scope, outcome: outcome.clone() });
+            progress.observe_scoped(popup, state, &scope, &outcome, 2.0)
+        };
+        for _ in 0..2 {
+            assert_eq!(step(&mut progress, &mut state, &mut popup, first, O::Begun), None);
+            assert!(progress.owns_scoped_popup(popup.as_ref()));
+        }
+        progress.record_progress_modal(popup.as_ref(), true);
+        popup.as_mut().unwrap().cancel_request = CancelRequest::Sent(1.5);
+        assert_eq!(step(&mut progress, &mut state, &mut popup, first, O::Cancelled), Some(true));
+        assert!(popup.is_none());
+        assert!(progress.progress_modal_owner.is_none());
+        assert_eq!(step(&mut progress, &mut state, &mut popup, first, O::Cancelled), None);
+        popup = Some(LaunchPopup::new(42, "New".into(), 2.0));
+        let second = LaunchScope { turn: 4, ..first };
+        assert_eq!(step(&mut progress, &mut state, &mut popup, second, O::Begun), None);
+        let previous = progress.scoped_popup.unwrap();
+        let third = LaunchScope { turn: 5, ..first };
+        assert_eq!(step(&mut progress, &mut state, &mut popup, third, O::Begun), None);
+        assert!(progress.scoped_popup.is_some_and(|p| p.matches(previous.owner,previous.epoch,previous.app,previous.turn,previous.instance)));
+        assert_eq!(step(&mut progress, &mut state, &mut popup, third, O::Cancelled), None);
+        assert!(matches!(popup.as_ref().unwrap().stage, Stage::Launching));
     }
 
     #[test]

@@ -571,6 +571,17 @@ fn preview_tail_pad(body_h: f32, s: f32) -> f32 {
     (32.0 * s).min((body_h - 24.0 * s).max(0.0))
 }
 
+fn transition_hit_clip(focus: &mut crate::bigpicture::focus::Focus, clip: Rect, armed: bool) -> Rect {
+    if !armed {
+        // A transition is paint-only, but egui needs these exact widgets in
+        // its previous-pass hit registry for the first independent new down.
+        // Retire the old contact/response instead of erasing the geometry.
+        focus.take_press();
+        focus.retire_drawer_pointer_for_repaint();
+    }
+    clip
+}
+
 fn draw(
     bp: &mut BigPicture, ui: &Ui, origin: Option<&Origin>, view: Rect,
     left: f32, top: f32, width: f32, scale: f32, text_color: egui::Color32,
@@ -602,7 +613,7 @@ fn draw(
     bp.preferred = Some(preferred);
     let armed = !returning && frame > phase_frame && ui.ctx().current_pass_index() == 0
         && !ui.ctx().will_discard();
-    let hit_clip = if armed { clip } else { Rect::NOTHING };
+    let hit_clip = transition_hit_clip(&mut bp.focus, clip, armed);
     let preview = matches!(screen, Screen::Preview(_));
     let footer = preview.then(|| preview_footer(clip.height(), s)).flatten();
     let (back_h, gap) = footer.unwrap_or(((53.0 * s).max(paint::MIN_HIT_TARGET_PX), 6.0 * s));
@@ -1181,6 +1192,82 @@ mod tests {
         });
         assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
     }
+
+    #[test]
+    fn m51u_returned_card_accepts_first_independent_touch_without_neutral_repaint() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        for scale in [1.0f32, 1.25, 1.5] {
+            let ctx=Context::default();
+            let current=origin(54321);
+            let mut bp=virtual_controller(&ctx,current.game);
+            let option=ControllerTemplateId::GamepadWithJoystickTrackpad;
+            frame(&ctx, |ui| assert!(open_from_hit(&mut bp,ui,current.clone(),view(),true)));
+            frame(&ctx, |_| {
+                set_scroll(&mut bp,(0.0,0.0));
+                assert!(update(&mut bp,Intent::Preview(option)));
+            });
+            frame(&ctx, |ui| {
+                bp.focus.begin(ui,None,false);
+                draw(&mut bp,ui,Some(&current),view(),40.,0.,900.,scale,egui::Color32::WHITE).unwrap();
+            });
+            let card=template_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id,option);
+            let mut point=None;
+            frame(&ctx, |ui| {
+                let mut presses=vec![(Press::B,false),(Press::A,false)];
+                assert!(capture(&mut bp,ui.ctx(),&mut presses,true)&&presses.is_empty());
+                bp.focus.begin(ui,None,false);
+                draw(&mut bp,ui,Some(&current),view(),40.,0.,900.,scale,egui::Color32::WHITE).unwrap();
+                assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen,Screen::List);
+                assert_eq!(bp.focus.current,Some(card));
+                let (rect,_)=bp.focus.focused().expect("returned card");
+                assert!(view().intersect(ui.clip_rect()).contains_rect(rect));
+                point=Some(rect.center());
+            });
+            let point=point.unwrap();
+            let edge=|down|vec![Event::PointerMoved(point),Event::Touch {
+                device_id:TouchDeviceId(1),id:TouchId(1),
+                phase:if down{TouchPhase::Start}else{TouchPhase::End},pos:point,force:None},
+                Event::PointerButton{pos:point,button:PointerButton::Primary,pressed:down,modifiers:Modifiers::NONE}];
+            // No artificial empty frame is allowed between the verified return
+            // paint and a fresh physical tap on the exact restored card.
+            for down in [true,false] {
+                frame_input(&ctx,edge(down),|ui| {
+                    bp.focus.begin(ui,None,false);
+                    draw(&mut bp,ui,Some(&current),view(),40.,0.,900.,scale,egui::Color32::WHITE).unwrap();
+                });
+                assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen,
+                    if down {Screen::List}else{Screen::Preview(option)},"scale {scale}");
+            }
+        }
+    }
+
+
+    #[test]
+    fn m51u_old_back_release_cannot_retarget_returned_card() {
+      use crate::bigpicture::focus::{Focus,Place};
+      use egui::{Event,Modifiers,PointerButton,TouchDeviceId,TouchId,TouchPhase};
+      let ctx=Context::default();let mut tex=crate::test_textures::FrameTextures::default();
+      let clip=Rect::from_min_size(pos2(0.,0.),vec2(800.,600.));
+      let row=Rect::from_min_size(pos2(40.,50.),vec2(292.,53.));
+      let p=row.center();let back=Id::unique("old-preview-back");let card=Id::unique("return-card");
+      let mut focus=Focus::default();focus.current=Some(back);
+      let edge=|down,finger|vec![Event::PointerMoved(p),Event::Touch{device_id:TouchDeviceId(1),id:TouchId(finger),phase:if down{TouchPhase::Start}else{TouchPhase::End},pos:p,force:None},Event::PointerButton{pos:p,button:PointerButton::Primary,pressed:down,modifiers:Modifiers::NONE}];
+      let frames=[(back,true,vec![],false),(back,true,edge(true,1),false),
+          (card,false,vec![],false),(card,true,edge(false,1),false),
+          (card,true,edge(true,2),false),(card,true,edge(false,2),true)];
+      for (i,(id,armed,events,expected)) in frames.into_iter().enumerate() {
+        let mut result=None;
+        let mut out=ctx.run_ui(RawInput{screen_rect:Some(clip),time:Some(1.+i as f64*0.2),events,..Default::default()},|ui|{
+          focus.begin(ui,None,false);focus.current=Some(id);
+          let hclip=transition_hit_clip(&mut focus,clip,armed);
+          let hit=focus.item(ui,id,row,hclip,Place::Page);
+          result=Some((hit.activated,hit.response.is_some()));
+        });tex.finish(&mut out);
+        let (activated,response)=result.unwrap();
+        if !armed {assert!(!response&&!activated);}
+        assert_eq!(activated,expected,"held old Back frame {i}");
+      }    }
+
 
     #[test]
     fn w52_unavailable_default_still_has_back_offline_but_no_layout_or_apply() {

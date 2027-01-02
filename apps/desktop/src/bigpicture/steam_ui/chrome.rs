@@ -7527,7 +7527,7 @@ mod tests {
                         bell:true, chat:true, recording:true, party:true, bluetooth:true, battery:true, avatar:true },
                     true, Some(180.0 * scale));
                 let live = layout.live.unwrap();
-                let cell = controller_title_text_cell(layout.search_rect, layout.status_unit).unwrap();
+                let cell = controller_title_text_cell(layout.search_rect, layout.status_unit, header_label_unit(&layout, layout.status_unit)).unwrap();
                 if width >= 1353.5 {
                     assert!((cell.left() - layout.bar_rect.left() - 38.0 * layout.status_unit).abs() < 0.01);
                 }
@@ -7556,14 +7556,14 @@ mod tests {
     fn w48_controller_title_preserves_stock_inset_until_ink_needs_space() {
         let slot = |width| Rect::from_min_size(pos2(11.0, 7.0), vec2(width, 60.0));
         let scale = 1.5;
-        let room = controller_title_text_cell(slot(147.5), scale).unwrap();
+        let room = controller_title_text_cell(slot(147.5), scale, scale).unwrap();
         assert_eq!(room.left(), 68.0); // 11 origin + 38 CSS px at 150%.
         assert_eq!(room.right(), 146.5);
 
-        let crowded = controller_title_text_cell(slot(80.0), scale).unwrap();
+        let crowded = controller_title_text_cell(slot(80.0), scale, scale).unwrap();
         assert_eq!(crowded.left(), 35.0);
         assert_eq!(crowded.width(), 48.0);
-        let very_narrow = controller_title_text_cell(slot(40.0), scale).unwrap();
+        let very_narrow = controller_title_text_cell(slot(40.0), scale, scale).unwrap();
         assert_eq!(very_narrow.left(), 11.0);
         assert!(slot(40.0).contains_rect(very_narrow));
     }
@@ -11603,6 +11603,122 @@ mod tests {
         ));
         assert!(has_wash, "Home footer without news underlay must paint SteamOS translucent wash instead of flat #070A0D");
     }
+
+    #[test]
+    fn m52b_native_controller_title_and_concurrent_warnings_keep_useful_localized_ink() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let page = Page::Controller(4_000_052);
+        let group = SteamHeaderGroup::for_route(&page);
+        let flags = Re5Indicators { controller: true, download: true, settings: true, support: true,
+            bell: true, chat: true, recording: true, party: true, bluetooth: true, battery: true, avatar: true };
+        assert!(launcher_controller_view_title(&page, group, true, true).is_some());
+        for (width, dpr) in [(600.0, 1.42), (720.0, 1.5), (1353.5, 1.0), (1920.0, 1.42)] {
+            for scale in [1.0, 1.5] {
+                for factor in [1.0, 1.5] {
+                    for (title, reason, cloud) in [
+                        ("控制器设置", "连接失败，无法恢复 Steam 在线服务", HeaderCloud::Conflict),
+                        ("控制器布局和输入设置", "连接失败，无法恢复 Steam 在线服务", HeaderCloud::Conflict),
+                        ("Paramètres de configuration avancée de la manette", "Connexion réseau interrompue : réessayer", HeaderCloud::Failed),
+                        ("Настройки раскладки контроллера", "Нет подключения к Steam", HeaderCloud::Syncing),
+                    ] {
+                        let screen = Rect::from_min_size(pos2(9.0, 5.0), vec2(width, 720.0));
+                        let mut raw = egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
+                        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpr);
+                        let mut observed = None;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            let p = ui.painter();
+                            let height = header_height_with_text(screen, scale, factor);
+                            let nominal = re5_header_nominal_unit(scale, height);
+                            let unit = nominal * factor;
+                            let width_of = |label: &str, font: FontId| primitives::chrome_galley_bounds(
+                                &p.layout_no_wrap(label.to_owned(), font, SpPalette::HIGH_EMPHASIS)).width();
+                            let measured = scaled_header_reason_width(ui.ctx(), group, Some(reason), scale, nominal, factor, height);
+                            let layout = re5_header_layout_with_text(screen, scale, Re5Left::ControllerTitle,
+                                flags, true, measured, Re5Activity {
+                                    cloud_sync: cloud.is_visible(), recording_save: true,
+                                    clock_ink_width: Some(width_of("23:59", w::font_medium(16.0 * unit))),
+                                }, Re5TextSizing {
+                                    factor,
+                                    battery_ink_width: header_battery_reserved_ink(ui.ctx(), true, true, factor, unit),
+                                    download_ink_width: (factor > 1.0).then(|| width_of("91%", w::font_bold((SpTypography::BADGE_TINY + 1.5) * unit))),
+                                });
+                            let live = layout.live.unwrap();
+                            let cells = [layout.search_rect, live.reason.unwrap(), live.controller.unwrap(),
+                                layout.download_rect.unwrap(), live.cloud_sync.unwrap(), live.settings.unwrap(),
+                                live.support.unwrap(), layout.bell_rect, live.chat.unwrap(), live.recording_save.unwrap(),
+                                layout.recording_rect.unwrap(), live.party.unwrap(), layout.bt_rect.unwrap(),
+                                layout.wifi_rect, layout.battery_rect.unwrap(), layout.clock_rect, live.avatar_hit.unwrap()];
+                            assert!(cells.iter().all(|rect| rect.is_positive() && layout.bar_rect.contains_rect(*rect)));
+                            assert!(cells.windows(2).all(|pair| pair[0].right() <= pair[1].left()));
+                            assert!(header_search_target(&layout, screen, screen).is_none(),
+                                "the actual ControllerTitle is display-only, not a ghost search target");
+                            let mut state = sample_top_state();
+                            state.page_title = Some(title);
+                            state.clock_text = "23:59";
+                            state.download_summary = Some(HeaderDownload::Task {phase: CapsulePhase::Network,
+                                progress: Some((0.91, "91%")) });
+                            state.download_focused = false;
+                            state.unread_notifications = 4;
+                            state.bell_focused = true;
+                            state.recording = HeaderRecording::Recording;
+                            state.bluetooth = HeaderBluetooth::Connected;
+                            state.battery_percent = Some(8);
+                            state.battery_charging = false;
+                            let _ = paint_top_bar_with_radio_and_full(p, &layout, &state,
+                                appearance_for_header_group(group, &page, false), None, HeaderWifi::Disconnected, false);
+                            paint_header_battery_mark(p, &layout, HeaderBatteryDisplay {
+                                kind: HeaderBatteryKind::Low, percent: Some(8), external: false,
+                                critical: true, charge_limit: None, power_source: Some(false),
+                            });
+                            let ink = paint_header_activity_badges(p, &layout, cloud, true, 0.0, false, false);
+                            let pill = paint_steam_connection_reason(p, &layout, reason).unwrap();
+                            assert!(live.reason.unwrap().contains_rect(pill));
+                            assert_eq!(ink.cloud, live.cloud_sync);
+                            assert_eq!(ink.recording_save, live.recording_save);
+                            for r in [layout.download_rect.unwrap(), layout.bell_rect, layout.wifi_rect,
+                                layout.battery_rect.unwrap(), live.avatar_hit.unwrap()] {
+                                assert_eq!(visible_header_target(r, layout.bar_rect, screen), Some(r));
+                                assert!(visible_header_target(r, layout.bar_rect, screen.with_min_x(r.center().x)).is_none());
+                            }
+                            let labels = expose_header_activity(ui, layout.bar_rect, ink, cloud);
+                            assert!(labels.iter().all(|resp| resp.as_ref().is_some_and(|resp| !resp.sense.senses_click())));
+                            observed = Some(layout);
+                        });
+                        textures.with_frame(&mut out, |_, output| {
+                            let layout = observed.unwrap();
+                            let live = layout.live.unwrap();
+                            let shapes = |cell: Rect| output.shapes.iter().filter(move |s| cell.contains_rect(s.clip_rect));
+                            let text = shapes(layout.search_rect).find_map(|s| match &s.shape {
+                                egui::Shape::Text(t) if t.galley.job.text == title => Some(t),
+                                _ => None,
+                            }).expect("actual native ControllerTitle glyph run");
+                            let rendered: String = text.galley.rows.iter().flat_map(|row|
+                                row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                            assert!(rendered.chars().any(|c| c != '…' && !c.is_whitespace()),
+                                "title only ellipsis at {width}/{scale}/{factor}: {title}");
+                            for r in [layout.download_rect.unwrap(), layout.bell_rect, layout.wifi_rect,
+                                layout.bt_rect.unwrap(), layout.battery_rect.unwrap(),
+                                layout.recording_rect.unwrap(), live.cloud_sync.unwrap(), live.recording_save.unwrap()] {
+                                assert!(shapes(r).any(|s| s.shape.visual_bounding_rect().intersect(s.clip_rect).is_positive()),
+                                    "real status lost ink in {r:?}");
+                            }
+                            assert!(shapes(layout.bell_rect).any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                                if r.rect == layout.bell_rect && r.fill == SpPalette::FOCUS_BG)));
+                            assert!(shapes(layout.bell_rect).any(|s| matches!(&s.shape, egui::Shape::Circle(c)
+                                if c.fill == SpPalette::BLUE_8)));
+                            assert!(shapes(layout.recording_rect.unwrap()).any(|s| matches!(&s.shape, egui::Shape::Circle(c)
+                                if c.fill == SpPalette::DESTRUCTIVE_RED)));
+                            assert!(shapes(layout.wifi_rect).any(|s| matches!(&s.shape, egui::Shape::LineSegment {stroke,..}
+                                if stroke.color == SpPalette::DESTRUCTIVE_RED)));
+                        });
+                    }
+                }
+            }
+        }
+    }
+
 
     #[test]
     fn m28j_simultaneous_status_microbadges_protect_account_and_bell_across_scales() {

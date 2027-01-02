@@ -2296,6 +2296,157 @@ mod tests {
     }
 
     #[test]
+    fn m52b_left_menu_repeated_launch_handoff_retires_footer_and_old_exit_pointer() {
+        use egui::{Event, Modifiers, PointerButton};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 960.0));
+        let idle = sample_idle_model(MainMenuRoute::Library);
+        let game = |app_id: AppId, closing: bool| MainMenuModel {
+            running_game: Some(MainMenuRunningGame {
+                app_id, name: "Identical synthetic long game title ".repeat(8), icon_uri: None,
+                in_game: true, can_resume: !closing, closing, controls_available: true,
+                guides: Ok(None), achievement_notice: None, notes_available: true,
+                recording_available: true, recording: None, can_switch_windows: false,
+            }),
+            ..sample_idle_model(MainMenuRoute::Library)
+        };
+        let a = game(42,false);
+        let closing = game(42,true);
+        let b = game(43,false);
+        let scope = MainMenuScope { owner:1, login:2, playing_revision:3, page:4, account:None };
+        let started = MainMenuScope{playing_revision:4,..scope};
+        let next = MainMenuScope{playing_revision:5,..scope};
+        let gone = MainMenuScope{playing_revision:6,..scope};
+        let root = running_game_item_id();
+        let library = main_menu_item_id("library");
+        let resume = main_menu_item_id("resume-game");
+        let stop = main_menu_item_id("stop");
+        let edge = |pos, pressed| Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        for scale in [1.0_f32,1.25,1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            paint::set_reduced_motion_ctx(&ctx,true);
+            let mut focus=Focus::default();
+            focus.current=Some(library);
+            let mut selection=MainMenuSelection::default();
+            let mut scroll=Scroller::default();
+            let mut time=0.0;
+            let mut frame=|focus:&mut Focus,selection:&mut MainMenuSelection,scroll:&mut Scroller,
+                model:&MainMenuModel, scope, pane, press, events:Vec<Event>| {
+                time+=1.0/30.0;
+                let mut result=(None,false);
+                let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),events,..Default::default()},|ui|{
+                    focus.begin_drawer(ui,None,press, |_| false,true);
+                    result=draw(focus,scroll,selection,scope,ui,screen,scale,1.0,0.0,false,true,true,pane,model,None);
+                });
+                textures.finish(&mut output);
+                result
+            };
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&idle,scope,false,false,vec![]),(None,false));
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&a,started,false,true,vec![]),(None,false));
+            assert_eq!(focus.current,Some(library));
+            let left=selection.previous.iter().find(|r|r.id==library).unwrap().rect.center();
+            focus.current=Some(root);
+            frame(&mut focus,&mut selection,&mut scroll,&a,started,false,false,vec![]);
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&a,started,false,true,vec![]).0,Some(MainMenuTarget::OpenRunningGame(42)));
+            // Same behavior as the owning Menu::set_view: retire presentation,
+            // never transfer its receipt to the right pane.
+            selection.clear(); focus=Focus::default();focus.current=Some(resume);scroll=Scroller::default();
+            frame(&mut focus,&mut selection,&mut scroll,&a,started,true,false,vec![]);
+            frame(&mut focus,&mut selection,&mut scroll,&a,started,true,false,vec![]);
+            let rows=build_running_game_rows(a.running_game.as_ref().unwrap());
+            assert_eq!(rows.iter().map(|r|r.target).collect::<Vec<_>>(),vec![
+                MainMenuTarget::ResumeGame(42),MainMenuTarget::ControllerSettings(42),MainMenuTarget::GameDetails(42),
+                MainMenuTarget::Achievements(42),MainMenuTarget::Guides(42,None),MainMenuTarget::Notes(42),
+                MainMenuTarget::GameRecording(42),MainMenuTarget::ExitGame(42)]);
+            assert!(selection.previous.iter().all(|r|rows.iter().any(|row|row.target==r.target)));
+            // Painted inactive root rows must not be a left-side action or dismiss the right pane.
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&a,started,true,false,vec![Event::PointerMoved(left),edge(left,true)]),(None,false));
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&a,started,true,false,vec![edge(left,false)]),(None,false));
+            assert_eq!(focus.current,Some(resume));
+            focus.current=Some(stop);
+            frame(&mut focus,&mut selection,&mut scroll,&a,started,true,false,vec![]);
+            let exit=selection.previous.iter().find(|r|r.id==stop).unwrap().rect.center();
+            assert!(selection.native_footer_row_available(stop));
+            let before_footer=selection.native_footer_epoch;
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&a,started,true,false,vec![Event::PointerMoved(exit),edge(exit,true)]),(None,false));
+            // Previous footer contact and simultaneous A belong to the old available Exit.
+            selection.native_footer_row=Some(stop);
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&closing,started,true,true,vec![]),(None,false));
+            assert_ne!(selection.native_footer_epoch,before_footer);
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&closing,started,true,false,vec![edge(exit,false)]),(None,false));
+            let live=build_running_game_rows(closing.running_game.as_ref().unwrap());
+            assert!(live.iter().all(|r|!matches!(r.target,MainMenuTarget::ResumeGame(_)|MainMenuTarget::ControllerSettings(_)|MainMenuTarget::GameRecording(_)|MainMenuTarget::Notes(_))));
+            assert_eq!(live.last().unwrap().target,MainMenuTarget::ExitGame(42));
+            assert!(!live.last().unwrap().danger);
+            // Host unwinds A's stale pane into root while B (same display title)
+            // takes over. A's opener cannot become B's opener without a new edge.
+            selection.clear();focus=Focus::default();focus.current=Some(root);scroll=Scroller::default();
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&b,next,false,true,vec![]),(None,false));
+            assert_eq!(focus.current,Some(library));
+            frame(&mut focus,&mut selection,&mut scroll,&b,next,false,false,vec![]);
+            focus.current=Some(root);
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&b,next,false,true,vec![]).0,Some(MainMenuTarget::OpenRunningGame(43)));
+            // Exit to idle while the same root menu remains open.
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&idle,gone,false,true,vec![]),(None,false));
+            assert_eq!(focus.current,Some(library));
+            assert!(!selection.native_footer_row_available(root));
+            assert_eq!(build_idle_menu_rows(&idle).len(),8);
+            frame(&mut focus,&mut selection,&mut scroll,&idle,gone,false,false,vec![]);
+            assert_eq!(frame(&mut focus,&mut selection,&mut scroll,&idle,gone,false,true,vec![]).0,Some(MainMenuTarget::Tab(Tab::Library)));
+        }
+    }
+
+
+    #[test]
+    fn m52b_equal_rect_closing_status_cannot_inherit_available_exit_footer_receipt() {
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,960.0));
+        let open=MainMenuRunningGame {
+            app_id:42,name:"Synthetic".into(),icon_uri:None,in_game:true,can_resume:false,
+            closing:false,controls_available:false,guides:Ok(None),achievement_notice:None,
+            notes_available:false,recording_available:false,recording:None,can_switch_windows:false,
+        };
+        let closed=MainMenuRunningGame { closing:true,..open.clone() };
+        let scope=MainMenuScope {owner:1,login:2,playing_revision:3,page:4,account:None};
+        let stop=main_menu_item_id("stop");
+        for scale in [1.0_f32,1.25,1.5] {
+            let ctx=egui::Context::default();
+            let mut textures=FrameTextures::default();
+            paint::set_reduced_motion_ctx(&ctx,true);
+            let mut selection=MainMenuSelection::default();
+            let mut scroll=Scroller::default();
+            let mut focus=Focus::default();focus.current=Some(stop);
+            let mut frame=|model:&MainMenuRunningGame,selection:&mut MainMenuSelection,press| {
+                let model=MainMenuModel {running_game:Some(model.clone()),..sample_idle_model(MainMenuRoute::Library)};
+                let mut picked=None;
+                let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    focus.begin_drawer(ui,None,press, |_| false,true);
+                    picked=draw(&mut focus,&mut scroll,selection,scope,ui,screen,scale,1.0,0.0,false,true,true,true,&model,None).0;
+                });
+                textures.finish(&mut output);
+                picked
+            };
+            frame(&open,&mut selection,false);
+            assert_eq!(frame(&open,&mut selection,false),None);
+            let old=selection.previous.iter().find(|r|r.id==stop).unwrap().rect;
+            assert!(selection.native_footer_row_available(stop));
+            let epoch=selection.native_footer_epoch;
+            selection.native_footer_row=Some(stop);
+            assert_eq!(frame(&closed,&mut selection,false),None,"old footer gesture must not open Closing status with equal geometry");
+            let new=selection.previous.iter().find(|r|r.id==stop).unwrap().rect;
+            assert_eq!(old,new,"isolate presentation identity, not row movement");
+            assert_ne!(epoch,selection.native_footer_epoch);
+            assert!(selection.native_footer_row.is_none());
+            // The same available action can legitimately be requested on a
+            // separate fresh presentation. The host still reviews it, no stop
+            // command is synthesized or issued by this fixture.
+            assert_eq!(frame(&open,&mut selection,true),None);
+            assert_eq!(frame(&open,&mut selection,false),None);
+            assert_eq!(frame(&open,&mut selection,true),Some(MainMenuTarget::ExitGame(42)));
+        }
+    }
+
+
+    #[test]
     fn w52_game_exit_keeps_the_clipped_aperture_and_requires_new_bottom_input() {
         use egui::{Event, Modifiers, PointerButton};
 

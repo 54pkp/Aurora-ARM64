@@ -3730,6 +3730,214 @@ mod tests {
         assert_eq!(manage.family_copy.confirm(Some(&free), 34, None).unwrap().1.lender, 9);
     }
 
+    #[test]
+    fn m52b_holder_swap_same_action_geometry_retires_press_and_review() {
+        let key = (7, 91);
+        let (mut state, mut group) = w47_copy_fixture(&[8, 9, 10]);
+        for steam_id in [10, 11, 12] {
+            group.members.push(model::FamilyMember {
+                steam_id, role: model::FamilyRole::Adult, ..Default::default()
+            });
+        }
+        w47_copy_catalogue(&mut state, &group);
+        let member = |member, owner| model::FamilyPlayingMember { member, owner };
+        w47_copy_running(&mut state, key.1, vec![member(11, 8), member(12, 10)]);
+        let before = Catalog::read(&state, key).unwrap();
+        let mut panel = Panel {
+            fresh_for: Some(key.0), fresh_family: Some(group.id), catalog: Some(before.clone()),
+            ..Default::default()
+        };
+        assert_eq!(chooser_actions(&before), vec![9]);
+        assert_eq!(OwnerRow::project(&before, 8), OwnerRow::Preferred);
+        assert_eq!(OwnerRow::project(&before, 10), OwnerRow::Unavailable);
+        let rect = Rect::from_min_size(egui::pos2(20.0, 40.0), egui::vec2(220.0, 48.0));
+        let row = OwnerHit { owner: 9, rect };
+        let edge = |pressed| egui::Event::PointerButton {
+            pos: rect.center(), button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE, pressed,
+        };
+        let viewport = egui::ViewportId::ROOT;
+        let mut prior = ChooserPaint {
+            key, frame: 100, wake: None, viewport,
+            actions: chooser_actions(&before), visible: vec![row], held: None,
+        };
+        assert_eq!(OwnerPointer::from_events(&[edge(true)], false).resolve(row, Some(&prior), true), (false, true));
+        prior.frame = 101;
+        prior.held = Some(row);
+        assert_eq!(OwnerPointer::from_events(&[edge(false)], true).resolve(row, Some(&prior), false), (true, false));
+
+        // Same capacity, same row IDs and same rectangles; only real holder
+        // identity changes. The occupancy witness itself must retire the down.
+        w47_copy_running(&mut state, key.1, vec![member(12, 8), member(11, 10)]);
+        let after = Catalog::read(&state, key).unwrap();
+        assert_eq!(chooser_actions(&after), chooser_actions(&before));
+        assert_eq!(before.occupancy.as_ref().unwrap().reported_holder(8), Some(11));
+        assert_eq!(after.occupancy.as_ref().unwrap().reported_holder(8), Some(12));
+        let old_status = copy_use_detail(&state, &before, 8);
+        let new_status = copy_use_detail(&state, &after, 8);
+        assert!(old_status.contains(&identity::label(&state, 11)));
+        assert!(new_status.contains(&identity::label(&state, 12)));
+        assert_ne!(old_status, new_status, "display attribution follows exact holder");
+        assert_eq!(copy_use_detail(&state, &after, 9), t!("Not in use by another family member"));
+        assert_eq!(before.occupancy.as_ref().unwrap().in_use_by_others(), after.occupancy.as_ref().unwrap().in_use_by_others());
+        assert!(prior.follows(key, 102, None, viewport)); // geometry alone is insufficient
+        let retired = panel.replace_occupancy(after.occupancy.as_ref());
+        assert!(retired, "holder-only replacement must retire the held gesture");
+        // Same guard used at the actual show() chooser call site.
+        let stable = Some(&prior).filter(|paint| !retired && paint.follows(key, 102, None, viewport));
+        assert_eq!(OwnerPointer::from_events(&[edge(false)], stable.is_some_and(|p| p.held.is_some()))
+            .resolve(row, stable, false), (false, false));
+        assert!(panel.review.is_none() && panel.pending.is_none());
+        let fresh_paint = ChooserPaint {
+            key, frame: 102, wake: None, viewport, actions: chooser_actions(&after),
+            visible: vec![row], held: None,
+        };
+        assert_eq!(OwnerPointer::from_events(&[edge(true), edge(false)], false).resolve(row, Some(&fresh_paint), false), (true, false));
+        panel.select(9, 103, None);
+        assert!(panel.review.is_some() && panel.pending.is_none());
+
+        // Occupancy moves onto the chosen owner before Confirm. The other
+        // copy is now genuinely free, but the old review does not pick it.
+        w47_copy_running(&mut state, key.1, vec![member(12, 8), member(11, 9)]);
+        let changed = Catalog::read(&state, key).unwrap();
+        assert_eq!(chooser_actions(&changed), vec![10]);
+        assert_eq!(OwnerRow::project(&changed, 9), OwnerRow::Unavailable);
+        assert!(panel.replace_occupancy(changed.occupancy.as_ref()));
+        assert!(panel.review.is_none());
+        assert_eq!(chooser_return(&changed, &chooser_actions(&changed), Some(&fresh_paint),
+            Some(owner_row_id(key, 9)), panel.return_focus.as_ref(), true), Some(owner_row_id(key, 10)));
+        assert!(panel.confirm(Some(&changed), 104, None).is_none() && panel.pending.is_none());
+        panel.select(10, 105, None);
+        let (_, target) = panel.confirm(Some(&changed), 106, None).unwrap();
+        assert_eq!(target, Target { key, family: group.id, lender: 10 });
+        assert_eq!(Catalog::read(&state, key).unwrap().preferred, PreferredCopyState::Owner(8),
+            "local review target is not a borrowed copy or permission change");
+    }
+
+    #[test]
+    fn m52b_same_numeric_grant_rotation_drops_old_action_without_autoselect() {
+        let key = (7, 91);
+        let (mut state, mut group) = w47_copy_fixture(&[8, 9, 10]);
+        group.members.push(model::FamilyMember {
+            steam_id: 10, role: model::FamilyRole::Adult, ..Default::default()
+        });
+        let mut manage = ManageState::default();
+        let old_access = Event::InventoryAccess { owner: key.0, key: std::sync::Arc::new(()) };
+        state.apply(&old_access);
+        manage.family_event(&old_access, key.0);
+        let epoch = Event::LaunchEpoch { owner: key.0, epoch: 91 };
+        state.apply(&epoch);
+        manage.family_event(&epoch, key.0);
+        let access = Event::InventoryAccess { owner: key.0, key: std::sync::Arc::new(()) };
+        state.apply(&access);
+        manage.family_event(&access, key.0);
+        let deliver = |state: &mut State, manage: &mut ManageState, group: &Family| {
+            let ev = Event::Family { steam_id: key.0, result: Ok(model::FamilyStatus {
+                family: Some(group.clone()), role: model::FamilyRole::Adult, ..Default::default()
+            }) };
+            state.apply(&ev);
+            manage.family_event(&ev, key.0);
+        };
+        deliver(&mut state, &mut manage, &group);
+        manage.family_details = Some(key);
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 10, owner: 8 }]);
+        let original = Catalog::read(&state, key).unwrap();
+        manage.family_copy.catalog = Some(original.clone());
+        manage.family_copy.select(9, 300, None);
+        let (old_request, old_target) = manage.family_copy.confirm(Some(&original), 301, None).unwrap();
+
+        // Same numeric identity but a new authenticated connection witness.
+        let replacement = Event::InventoryAccess { owner: key.0, key: std::sync::Arc::new(()) };
+        state.apply(&replacement);
+        manage.family_event(&replacement, key.0);
+        assert!(manage.family_details.is_none() && manage.family_copy.catalog.is_none());
+        assert!(manage.family_copy.review.is_none() && manage.family_copy.pending.is_none());
+        assert_eq!(manage.family_copy.superseded.get(&old_request), Some(&old_target));
+        assert!(original.authority.as_ref().unwrap().get(&state).is_none());
+        assert!(manage.family_copy.confirm(Some(&original), 302, None).is_none());
+
+        // Refresh can only restore a read-only chooser. It cannot pick the
+        // formerly reviewed copy, even if the report has identical rows.
+        deliver(&mut state, &mut manage, &group);
+        manage.family_details = Some(key);
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 10, owner: 8 }]);
+        let fresh = Catalog::read(&state, key).unwrap();
+        assert!(original.scope != fresh.scope);
+        assert_eq!(chooser_actions(&fresh), chooser_actions(&original));
+        manage.family_copy.catalog = Some(fresh.clone());
+        assert!(manage.family_copy.review.is_none() && manage.family_copy.pending.is_none());
+        assert!(manage.family_copy.confirm(Some(&fresh), 303, None).is_none());
+        manage.family_copy.select(10, 304, None);
+        let (new_request, new_target) = manage.family_copy.confirm(Some(&fresh), 305, None).unwrap();
+        assert_ne!(new_request, old_request);
+        assert_eq!(new_target.lender, 10);
+        // Old exact UI receipt must not be mistaken for this independent target.
+        let old_reply = Event::PreferredCopyChanged {
+            request_id: old_request, steam_id: key.0, family_id: old_target.family,
+            app_id: key.1, lender: old_target.lender, result: Ok(())
+        };
+        manage.family_event(&old_reply, key.0);
+        assert_eq!(manage.family_copy.pending, Some((new_request, new_target)));
+        assert!(manage.family_copy.accepted.is_none());
+        assert!(manage.family_copy.notice.is_none());
+    }
+
+    #[test]
+    fn m52b_block_sheet_same_capacity_new_holder_requires_fresh_review_and_authority() {
+        let key = (7, 91);
+        let (mut state, mut group) = w47_copy_fixture(&[8, 9]);
+        for steam_id in [10, 11] {
+            group.members.push(model::FamilyMember {
+                steam_id, role: model::FamilyRole::Adult, ..Default::default()
+            });
+        }
+        w47_copy_catalogue(&mut state, &group);
+        let member = |member, owner| model::FamilyPlayingMember { member, owner };
+        w47_copy_running(&mut state, key.1, vec![member(10, 8), member(11, 9)]);
+        let mut sheet = BlockSheet::open(&state, key, 1, 40).unwrap();
+        assert!(!sheet.presentation(&state).2);
+        w47_copy_running(&mut state, key.1, vec![member(10, 8)]);
+        assert!(sheet.observe(&state).is_some());
+        assert!(sheet.presentation(&state).2);
+        let close = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 48.0));
+        let review = close.translate(egui::vec2(0.0, 50.0));
+        let edge = |pressed| egui::Event::PointerButton {
+            pos: review.center(), button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE, pressed,
+        };
+        let buttons = BlockButtons { frame: 41, scale_bits: 1.42_f32.to_bits(),
+            viewport: egui::ViewportId::ROOT, wake: None, close, review: Some(review),
+            held: None, scroll_only: false };
+        assert_eq!(buttons.gesture(&OwnerPointer::from_events(&[edge(true)], false), BlockAction::Review, true), (false, true));
+        sheet.last_buttons = Some(BlockButtons { held: Some(BlockAction::Review), frame: 42, ..buttons });
+        sheet.last_secondary = Some(BlockAction::Review);
+        sheet.offset = 12.0;
+        w47_copy_running(&mut state, key.1, vec![member(11, 8)]);
+        assert!(sheet.observe(&state).is_some());
+        assert!(sheet.presentation(&state).2);
+        assert_eq!(sheet.witness.as_ref().unwrap().pool.reported_holder(8), Some(11));
+        assert_eq!(sheet.secondary_action(&state, true), Some(BlockAction::Review));
+        assert!(sheet.last_buttons.is_none() && sheet.last_secondary.is_none());
+        assert_eq!(sheet.offset, 0.0);
+        let next = BlockButtons { frame: 43, ..buttons };
+        let close_id = Id::unique("m52b-block-close");
+        let (prior, fallback) = next.prior_for(sheet.last_buttons, true, sheet.last_secondary == Some(BlockAction::Review),
+            close_id, Some(close_id.with("review")));
+        assert!(prior.is_none());
+        assert_eq!(fallback, close_id);
+        assert_eq!(next.gesture(&OwnerPointer::from_events(&[edge(false)], false), BlockAction::Review, false), (false, false));
+        assert_eq!(next.gesture(&OwnerPointer::from_events(&[edge(true), edge(false)], false), BlockAction::Review, false), (true, false));
+        // A new exact review offer is still only an inline chooser route;
+        // revoking the grant before it is opened must never revive the sheet.
+        state.apply(&Event::InventoryAccess { owner: key.0, key: std::sync::Arc::new(()) });
+        assert!(sheet.observe(&state).is_none() && sheet.witness.is_none());
+        assert!(!sheet.presentation(&state).2 && sheet.last_buttons.is_none());
+        w47_copy_catalogue(&mut state, &group);
+        w47_copy_running(&mut state, key.1, vec![member(11, 8)]);
+        assert!(sheet.observe(&state).is_none(), "an old sheet cannot revive on a fresh grant");
+        assert!(!sheet.presentation(&state).2);
+    }
+
     fn chooser_fixture() -> (State, Family) {
         let (mut state, mut family) = w47_copy_fixture(&[8, 9, 10]);
         family.members.push(model::FamilyMember {

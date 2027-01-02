@@ -19698,6 +19698,117 @@ mod tests {
 
 
     #[test]
+    fn m51u_detail_actual_pointer_transitions_and_cloud_repaint_do_not_donate_contact() {
+        use super::super::super::screens::synthetic_detail_operation_scope;
+        let app = 4_000_071;
+        let play = detail_play_id(app);
+        let stop = detail_stop_id(app);
+        let command = t!("View Downloads");
+        for (width, scale) in [(320.0, 1.0), (1280.0, 1.5)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 1080.0));
+            let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(width, 1040.0));
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut bp = Box::new(BigPicture::default());
+            bp.open(Page::Game(app), 1.0);
+            bp.focus.current = Some(play);
+            let mut frame = |generation: u8, cta: PrimaryCtaKind, cloud: &str, syncing: bool,
+                             actionable: bool, events: Vec<egui::Event>| {
+                let mut model = sample_game_model(DetailTab::Activity);
+                model.app_id = app;
+                model.primary_cta = cta;
+                model.cloud_status = cloud.into();
+                model.cloud_syncing = syncing;
+                model.cloud_requires_attention = syncing || !cloud.is_empty();
+                let key = Id::new(("m51u-detail-current-operation", app, generation));
+                let mut result = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, events, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, false);
+                    let style = DetailPaintStyle::for_frame(ui, scale, Some(false));
+                    let prepared = detail_paint_model(ui, &model, view, style, true, bp.focus.current, false, None);
+                    assert!(prepared.facts.iter().any(|fact| fact.cloud && fact.progress.is_none()),
+                        "cloud status is a separate fact, not a transfer gauge");
+                    let (_, actual, auxiliary, _) = draw_inner_observed(&mut bp, ui, DetailDrawInput {
+                        view, top: view.top(), scale, lb: false, rb: false, start: false,
+                        glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                        interface_high_contrast: Some(false), steam_launcher: true,
+                        standard_text_scale: false, steam_art: None, store_shots: Vec::new(),
+                        social: None, share: None, family: None,
+                        primary_scope: Some(synthetic_detail_operation_scope(key, actionable)),
+                        secondary_scope: Some(key),
+                    }, &model, None, None, None, None, DetailNavView::default(), None);
+                    assert!(auxiliary.is_none());
+                    let receipt = take_primary_release(ui);
+                    assert_eq!(receipt, if actual == Some(GameDetailAction::PrimaryCta) { Some(key) } else { None });
+                    assert_eq!(take_primary_release(ui), None);
+                    let registered = |id| ui.ctx().viewport(|v| v.this_pass.widgets.get(id).map(|r| r.interact_rect));
+                    let play_rect = registered(play);
+                    let stop_rect = registered(stop);
+                    assert_eq!(bp.focus.exists(play), actionable);
+                    assert_eq!(stop_rect.is_some(), matches!(model.primary_cta, PrimaryCtaKind::Running { .. }));
+                    for rect in play_rect.into_iter().chain(stop_rect) {
+                        assert!(view.contains_rect(rect) && rect.is_positive());
+                    }
+                    if let (Some(p), Some(s)) = (play_rect, stop_rect) {
+                        assert!(!p.intersect(s).is_positive());
+                    }
+                    result = Some((actual, play_rect, stop_rect));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                result.expect("actual Detail paint")
+            };
+            let edge = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let down = |pos| vec![egui::Event::PointerMoved(pos), edge(pos, true)];
+            let up = |pos| vec![edge(pos, false)];
+            let transfer = |phase: &str, progress| PrimaryCtaKind::Downloading {
+                progress, label: format!("{command} · {phase}"),
+            };
+            let downloading = transfer("Téléchargement des données du jeu 42%", 0.42);
+            let paused = transfer("Обновление игры приостановлено 42%", 0.42);
+            let verifying = transfer("Vérification de l’intégrité des fichiers et du contenu temporaire 27%", 0.27);
+            let failed = "Échec de synchronisation des sauvegardes";
+            for (old_gen, old, new_gen, new) in [
+                (1, downloading, 2, paused.clone()),
+                (2, paused, 3, verifying.clone()),
+                (3, verifying, 4, PrimaryCtaKind::Play),
+            ] {
+                let center = frame(old_gen, old.clone(), failed, false, true, vec![]).1.unwrap().center();
+                assert_eq!(frame(old_gen, old, failed, false, true, down(center)).0, None);
+                assert_eq!(frame(new_gen, new.clone(), "", true, true, up(center)).0, None,
+                    "held pointer must not switch to another current operation");
+                let fresh = frame(new_gen, new.clone(), failed, false, true, vec![]).1.unwrap().center();
+                assert_eq!(frame(new_gen, new.clone(), failed, false, true, down(fresh)).0, None);
+                assert_eq!(frame(new_gen, new, "", true, true, up(fresh)).0, Some(GameDetailAction::PrimaryCta),
+                    "a stable operation survives the independent cloud repaint and activates once");
+            }
+            let resume = PrimaryCtaKind::Running { can_resume: true };
+            let inert = PrimaryCtaKind::Running { can_resume: false };
+            let center = frame(5, resume.clone(), failed, false, true, vec![]).1.unwrap().center();
+            assert_eq!(frame(5, resume.clone(), failed, false, true, down(center)).0, None);
+            assert_eq!(frame(6, inert.clone(), "", true, false, up(center)).0, None);
+            let stop_center = frame(6, inert.clone(), failed, false, false, vec![]).2.unwrap().center();
+            assert_eq!(frame(6, inert, failed, false, false, down(stop_center)).0, None);
+            assert_eq!(frame(7, PrimaryCtaKind::Play, "", true, true, up(stop_center)).0, None,
+                "retired Stop never donates its up to the ready Play face");
+            let stable = frame(8, resume.clone(), failed, false, true, vec![]);
+            let resume_center = stable.1.unwrap().center();
+            assert_eq!(frame(8, resume.clone(), failed, false, true, down(resume_center)).0, None);
+            assert_eq!(frame(8, resume.clone(), "", true, true, up(resume_center)).0, Some(GameDetailAction::PrimaryCta));
+            let stop_center = frame(8, resume.clone(), failed, false, true, vec![]).2.unwrap().center();
+            assert_eq!(frame(8, resume.clone(), failed, false, true, down(stop_center)).0, None);
+            assert_eq!(frame(8, resume, "", true, true, up(stop_center)).0, Some(GameDetailAction::StopRunning));
+        }
+    }
+
+
+    #[test]
     fn w34_detail_game_secondary_controls_reveal_before_dispatch() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));

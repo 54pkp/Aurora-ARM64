@@ -13,7 +13,7 @@ struct Writer {
     started: SystemTime,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Note {
     version: u8,
@@ -377,6 +377,13 @@ mod local {
             // no same-name substitute inherits an old row.
             self.directory_still_here(current)
                 && self.review_notes.iter().flatten().all(|note| {
+                    // Directory identity does not witness in-place journal writes.
+                    // Re-read only the four retained private records before exposing
+                    // them: a torn/replaced journal is no longer the original review.
+                    if read_note(&self.descriptor, &note_file(self.owner, note.job))
+                        .as_ref() != Some(note) {
+                        return false;
+                    }
                     let target = self.root.join(&note.destination);
                     classify(self.stage_evidence(note), object_evidence(&target, note.stamp),
                         IndexEvidence::Missing) == Candidate::Review
@@ -1051,5 +1058,80 @@ mod tests {
         assert_eq!(TrimSourceStamp::read(&stage).unwrap(),stamp);
         assert!(!target.exists());
         assert_eq!(preview(root,1,||true).unwrap().review,1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m52b_retained_review_never_outlives_in_place_journal_change() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = note().scope;
+        let mut paths = Vec::new();
+        // Short manual and full replay are distinct legitimate, verified stage witnesses.
+        for (job, work, stage, name, duration) in [
+            (5, ".capture-Manual", "capture.mkv", "aurora_clip_17_10_5.mkv", 1),
+            (6, ".replay-Replay", "tail.mp4", "aurora_replay_17_10_6.mp4", 30_000),
+        ] {
+            let work = root.join(work);
+            fs::create_dir(&work).unwrap();
+            fs::set_permissions(&work, fs::Permissions::from_mode(0o700)).unwrap();
+            let stage = work.join(stage);
+            fs::write(&stage, b"synthetic stage metadata witness").unwrap();
+            fs::set_permissions(&stage, fs::Permissions::from_mode(0o600)).unwrap();
+            let stamp = TrimSourceStamp::read(&stage).unwrap();
+            let target = root.join(name);
+            persist_note(root, &stage, stamp, &target, &owner, job, duration).unwrap();
+            let journal = root.join(format!(".assets-v1/recovery-{}-{job}.json", owner.account));
+            let mut saved: Note = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+            saved.writer = note().writer;
+            let bytes = serde_json::to_vec(&saved).unwrap();
+            fs::write(&journal, &bytes).unwrap();
+            let linked = job == 6;
+            if linked { fs::hard_link(&stage, &target).unwrap(); }
+            let retained_stamp = TrimSourceStamp::read(&stage).unwrap();
+            paths.push((journal, bytes, stage, retained_stamp, target, linked));
+        }
+        let mut cursor = None;
+        let p = preview_step(root, owner.account, &mut cursor, || true, || true).unwrap();
+        assert_eq!((p.review, p.unavailable, p.incomplete), (2, 0, false));
+        assert_eq!(p.details[0].unwrap().duration_ms, 30_000);
+        assert_eq!(p.details[1].unwrap().duration_ms, 1);
+        // Recheck unchanged originals: inert previews cannot retire good evidence.
+        assert_eq!(preview_step(root, owner.account, &mut cursor, || true, || true).unwrap(), p);
+        // A damaged journal tail written into the SAME existing file does not
+        // change its directory identity, nor the previously verified stage.
+        let mut file = fs::OpenOptions::new().append(true).open(&paths[0].0).unwrap();
+        file.write_all(b"!torn-tail").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(preview_step(root, owner.account, &mut cursor, || true, || true)
+            .unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(cursor.is_none());
+        let p = preview_step(root, owner.account, &mut cursor, || true, || true).unwrap();
+        assert_eq!((p.review, p.unavailable), (1, 1));
+        // Same-name valid JSON modified in-place is also not the old receipt.
+        let mut superseded: Note = serde_json::from_slice(&paths[1].1).unwrap();
+        superseded.duration_ms = 29_999;
+        fs::write(&paths[1].0, serde_json::to_vec(&superseded).unwrap()).unwrap();
+        assert_eq!(preview_step(root, owner.account, &mut cursor, || true, || true)
+            .unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(cursor.is_none());
+        let p = preview_step(root, owner.account, &mut cursor, || true, || true).unwrap();
+        assert_eq!((p.review, p.unavailable), (1, 1));
+        assert_eq!(p.details[0].unwrap().duration_ms, 29_999);
+        assert_eq!(preview_step(root, owner.account, &mut cursor, || false, || true)
+            .unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(cursor.is_none());
+        assert!(super::super::owned_recording_assets(root, owner.account).is_empty(),
+            "linked but unindexed synthetic fragment is never a media-library asset");
+        for (_, _, stage, stamp, target, linked) in paths {
+            assert_eq!(TrimSourceStamp::read(&stage).unwrap(), stamp);
+            assert_eq!(target.exists(), linked);
+            if linked { assert_eq!(fs::read(&target).unwrap(), fs::read(&stage).unwrap()); }
+        }
     }
 }

@@ -136,8 +136,13 @@ impl Tracker {
         if let Some(s) = source {
             // A delayed callback for an already-retired swapchain or an older
             // connection must never resurrect stale mode proof or disturb a live chain.
+            // A disconnected (0) sample may have been captured before
+            // the queue/driver call while another queue already presented
+            // under a new connection. It is not a competing current submit:
+            // reject it before clearing the current candidate or witness.
+            // Authoritative disconnect reads still cancel all evidence.
             if self.is_retired_chain(s.chain)
-                || (s.local != 0 && s.local < self.min_connection)
+                || s.local == 0 || s.local < self.min_connection
             {
                 return None;
             }
@@ -588,6 +593,95 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn m51w_disconnected_snapshot_cannot_retire_reconnected_fifo_mode() {
+        let t0 = ClockSample::now();
+        let tick = |ms| t0.advanced(Duration::from_millis(ms), Duration::from_millis(ms));
+        let mut tracker = Tracker::default();
+        let immediate = FixedMode::new(VK_PRESENT_MODE_IMMEDIATE_KHR, true);
+        let fifo = FixedMode::new(VK_PRESENT_MODE_FIFO_KHR, true);
+        // Same physical surface/device and instance, newly created chain
+        // for the user's restore-VSync request. No setter or compositor.
+        let first = Source { mode: immediate.get().unwrap(), ..source(10) };
+        let begin = tracker.start(Some(first), tick(0)).unwrap();
+        tracker.finish(begin, true, 5, tick(1));
+        assert_eq!(tracker.read_for_connection(5, 5, 10, tick(1)).unwrap().mode, NativeMode::Immediate);
+        let old_callback = tracker.start(Some(first), tick(2)).unwrap();
+        tracker.retire_chain(10);
+        let restored = Source { chain: 11, mode: fifo.get().unwrap(), ..first };
+        let lost_callback = tracker.start(Some(restored), tick(3)).unwrap();
+        assert!(tracker.read_for_connection(0, 5, 11, tick(4)).is_none());
+
+        // The actual hook captures local=0 before taking the queue and later
+        // constructing Source in forward(). This captured sample can enter
+        // much later, when the same surviving FIFO chain is reconnected.
+        let disconnected = Source { local: 0, ..restored };
+        let current = Source { local: 6, ..restored };
+        let rejected = tracker.start(Some(current), tick(5)).unwrap();
+        tracker.finish(rejected, false, 0, tick(6));
+        assert!(tracker.read_for_connection(6, 6, 11, tick(6)).is_none());
+        let good = tracker.start(Some(current), tick(7)).unwrap();
+        tracker.finish(good, true, 6, tick(8));
+        let proof = NativeModeWitness { local: 6, chain: 11, submit_sequence: good, mode: NativeMode::Fifo };
+        assert_eq!(tracker.read_for_connection(6, 6, 11, tick(8)), Some(proof));
+        tracker.finish(old_callback, true, 5, tick(2));
+        tracker.finish(lost_callback, true, 5, tick(3));
+        let late = tracker.start(Some(disconnected), tick(9));
+        // Demonstrate the exact loss, not only the admission return code.
+        // If admitted by old code, late "success" for 6 cannot prove its
+        // local=0 sample and destroys the previous valid FIFO witness.
+        if let Some(late) = late {
+            tracker.finish(late, true, 6, tick(10));
+        }
+        assert_eq!(tracker.read_for_connection(6, 6, 11, tick(10)), Some(proof));
+        assert!(late.is_none());
+        assert!(tracker.read_for_connection(6, 5, 10, tick(10)).is_none());
+
+        // A real later failed present must revoke that witness. Only a new
+        // accepted same-chain FIFO call can recover; no false success.
+        let fail = tracker.start(Some(current), tick(11)).unwrap();
+        tracker.finish(fail, false, 0, tick(12));
+        assert!(tracker.read_for_connection(6, 6, 11, tick(12)).is_none());
+        let next = tracker.start(Some(current), tick(13)).unwrap();
+        tracker.finish(next, true, 6, tick(14));
+        assert_eq!(tracker.read_for_connection(6, 6, 11, tick(14)).unwrap().submit_sequence, next);
+    }
+
+    #[test]
+    fn m51w_unbound_capture_cannot_poison_current_inflight_but_real_ambiguity_still_can() {
+        let t0 = ClockSample::now();
+        let tick = |ms| t0.advanced(Duration::from_millis(ms), Duration::from_millis(ms));
+        let mut tracker = Tracker::default();
+        let old = Source { local: 0, mode: NativeMode::Immediate, ..source(10) };
+        let current = Source { local: 6, mode: NativeMode::Fifo, ..source(11) };
+        let fresh = tracker.start(Some(current), tick(1)).unwrap();
+        let delayed = tracker.start(Some(old), tick(2));
+        tracker.finish(fresh, true, 6, tick(3));
+        if let Some(seq) = delayed {
+            tracker.finish(seq, true, 6, tick(4));
+        }
+        assert_eq!(tracker.read_for_connection(6, 6, 11, tick(4)).map(|w| (w.mode, w.submit_sequence)), Some((NativeMode::Fifo, fresh)));
+        assert!(delayed.is_none());
+        // Nonzero stale source and zero source both leave a valid current
+        // observation alone, whereas a real unattributed present is ambiguous.
+        assert!(tracker.start(Some(Source { local: 5, ..old }), tick(5)).is_none());
+        assert!(tracker.start(Some(old), tick(5)).is_none());
+        assert_eq!(tracker.read_for_connection(6, 6, 11, tick(5)).unwrap().submit_sequence, fresh);
+        let next = tracker.start(Some(current), tick(6)).unwrap();
+        let unknown = tracker.start(None, tick(7)).unwrap();
+        tracker.finish(unknown, false, 0, tick(8));
+        tracker.finish(next, true, 6, tick(9));
+        assert!(tracker.read_for_connection(6, 6, 11, tick(9)).is_none());
+        let recovered = tracker.start(Some(current), tick(10)).unwrap();
+        tracker.finish(recovered, true, 6, tick(11));
+        assert_eq!(tracker.read_for_connection(6, 6, 11, tick(11)).unwrap().submit_sequence, recovered);
+        // An authoritative disconnect (not a previously captured value)
+        // still immediately cancels and prevents both old and late proof.
+        assert!(tracker.read_for_connection(0, 6, 11, tick(12)).is_none());
+        assert!(tracker.read_for_connection(6, 6, 11, tick(12)).is_none());
+    }
+
     #[test]
     fn w52_m28c_same_frame_half_rate_and_tearing_revocation_and_recovery() {
         // Coordinated synthetic dispatch covering half_rate + wayland_tearing on the

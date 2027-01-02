@@ -101,6 +101,7 @@ pub(crate) struct ConflictSummary {
     pub cloud_total_bytes: u64,
     local_size_exact: bool,
     cloud_size_exact: bool,
+    cloud_pair_incomplete: bool,
     pub drive: DriveLocation,
     pub can_use_cloud: bool,
 }
@@ -123,10 +124,12 @@ impl ConflictSummary {
         let mut cloud_total_bytes = 0u64;
         let mut cloud_times_known = true;
         let mut cloud_size_exact = true;
+        let mut cloud_pair_incomplete = false;
         let remote: BTreeMap<_, _> = report.files.iter().map(|f| (f.name.as_str(), f)).collect();
         for c in &report.conflicts {
             if let Some(f) = remote.get(c.name.as_str()) {
                 cloud_file_count += 1;
+                cloud_pair_incomplete |= f.time != c.cloud_time || f.size != c.cloud_size;
                 let time = reviewed_cloud_time(c, f);
                 cloud_latest_time = cloud_latest_time.max(time);
                 cloud_times_known &= time != 0;
@@ -136,6 +139,12 @@ impl ConflictSummary {
                     && f.time == c.cloud_time
                     && cloud_total_bytes.checked_add(f.size).is_some();
                 cloud_total_bytes = cloud_total_bytes.saturating_add(f.size);
+            } else if has_cloud_metadata(c) {
+                // A partial listing must not become a complete local-only
+                // comparison while the conflict still names a cloud version.
+                cloud_pair_incomplete = true;
+                cloud_times_known = false;
+                cloud_size_exact = false;
             }
         }
 
@@ -148,6 +157,7 @@ impl ConflictSummary {
             cloud_total_bytes,
             local_size_exact: local_file_count != 0 && local_size.is_some(),
             cloud_size_exact: cloud_file_count != 0 && cloud_size_exact,
+            cloud_pair_incomplete,
             drive,
             can_use_cloud: cloud_file_count != 0 && report_ready(report),
         }
@@ -161,6 +171,12 @@ impl ConflictSummary {
     #[cfg(test)]
     fn cloud_size_label(&self) -> String {
         review_size_label(self.cloud_size_exact.then_some(self.cloud_total_bytes))
+    }
+
+    fn cloud_files_label(&self) -> String {
+        if self.cloud_pair_incomplete { t!("Not measured").to_owned() }
+        else if self.cloud_file_count == 0 { t!("No cloud copy").to_owned() }
+        else { file_count_label(self.cloud_file_count) }
     }
 
     fn size_labels(&self) -> (String, String) {
@@ -536,6 +552,14 @@ fn restore_space_changed(a: Option<model::RestoreSpace>, b: Option<model::Restor
     }
 }
 
+// The actor emits local-only conflicts with both cloud fields zero. A real
+// listed copy can also have zero/missing metadata; its exact listing row is
+// still required. A missing row with positive version metadata is ambiguous,
+// never consent for an upload or a partial cloud restore.
+fn has_cloud_metadata(c: &model::CloudConflict) -> bool {
+    c.cloud_time != 0 || c.cloud_size != 0
+}
+
 fn report_ready(report: &CloudReport) -> bool {
     if report.app_id == 0 || report.conflicts.is_empty() || !report.errors.is_empty() || report.review.is_none() {
         return false;
@@ -553,7 +577,7 @@ fn report_ready(report: &CloudReport) -> bool {
     report.files.iter().all(|f| conflicts.get(f.name.as_str()).is_none_or(|c| {
         review_path_key(&f.raw).is_some_and(|k| objects.insert(k)) && names.insert(f.name.as_str())
             && f.size == c.cloud_size && f.time == c.cloud_time
-    }))
+    })) && conflicts.iter().all(|(name, c)| names.contains(name) || !has_cloud_metadata(c))
 }
 
 /// Whether an explicit action can safely be applied to this report right now.
@@ -3033,8 +3057,7 @@ pub(crate) fn show(
     let gap = if steam_skin { zoo::MODAL_DUAL_COLUMN_GAP_CSS * s } else { 16.0 * s };
     let col_w = ((inner_w - gap) / 2.0).max(1.0);
     let narrow_comparison = stack_review_comparison(inner_w, gap, text_s);
-    let cloud_files = if summary.cloud_file_count == 0 { t!("No cloud copy").to_string() }
-        else { file_count_label(summary.cloud_file_count) };
+    let cloud_files = summary.cloud_files_label();
     let (local_size_text, cloud_size_text) = summary.size_labels();
     let local_metadata = [
         (t!("Files"), file_count_label(summary.local_file_count)),
@@ -3100,6 +3123,10 @@ pub(crate) fn show(
                 };
                 (icons::REFRESH, std::borrow::Cow::Borrowed(msg), t.accent)
             }
+        } else if summary.cloud_pair_incomplete {
+            // Do not tell the user that a missing asynchronous listing is
+            // proof that there is no cloud copy to compare.
+            (icons::WARNING, std::borrow::Cow::Borrowed(issue_reason(client::cloud::CloudIssue::ReviewChanged)), t.away)
         } else if summary.can_use_cloud {
             let (icon, msg, warning) = restore_space_notice(session.report.restore_space());
             (icon, msg, if warning { t.away } else { t.text_dim })
@@ -3664,9 +3691,13 @@ fn reviewed_cloud_time(conflict: &model::CloudConflict, listed: &model::CloudFil
     }
 }
 
+fn missing_cloud_label(c: &model::CloudConflict) -> &'static str {
+    if has_cloud_metadata(c) { t!("Not measured") } else { t!("No cloud copy") }
+}
+
 #[cfg(test)]
 fn review_cloud_file_label(c: &model::CloudConflict, remote: Option<&model::CloudFile>) -> String {
-    let Some(remote) = remote else { return t!("No cloud copy").to_string(); };
+    let Some(remote) = remote else { return missing_cloud_label(c).to_owned(); };
     let size = if remote.size == c.cloud_size && remote.time == c.cloud_time {
         remote.size_for_display()
     } else {
@@ -3689,7 +3720,7 @@ fn review_file_version_labels(
     let (cloud_size_text, local_size_text) = distinct_size_labels(cloud_size, Some(c.local_size));
     let cloud = match remote {
         Some(r) => format!("{} \u{00b7} {}", timestamp_label(reviewed_cloud_time(c, r)), cloud_size_text),
-        None => t!("No cloud copy").to_string(),
+        None => missing_cloud_label(c).to_owned(),
     };
     let local = format!("{} · {}", timestamp_label(c.local_time), local_size_text);
     (cloud, local)
@@ -5098,7 +5129,7 @@ mod tests {
     }
 
     fn sample_report(include_remote: bool) -> CloudReport {
-        let conflicts = vec![
+        let mut conflicts = vec![
             CloudConflict {
                 name: "saves/slot1.sav".into(),
                 local_time: 1_767_225_600,
@@ -5122,6 +5153,12 @@ mod tests {
         } else {
             vec![CloudFile { raw: "saves/slot1.sav".into(), name: "saves/slot1.sav".into(), size: 2_048, size_reported: true, time: 1_767_222_000 }]
         };
+        if !include_remote {
+            // Preserve the original mixed local-only test intent with the
+            // exact actor representation, not an unpaired stale listing.
+            conflicts[1].cloud_time = 0;
+            conflicts[1].cloud_size = 0;
+        }
         CloudReport {
             app_id: 440,
             finished: 1_767_229_300,
@@ -7349,6 +7386,141 @@ mod tests {
     }
 
     #[test]
+    fn m52b_unpaired_remote_metadata_cannot_be_reinterpreted_as_local_only() {
+        let mut paired = sample_report(true);
+        paired.conflicts[0].local_time = 1_767_225_601;
+        paired.conflicts[0].cloud_time = 1_767_225_609;
+        paired.files[0].time = paired.conflicts[0].cloud_time;
+        assert!(report_ready(&paired));
+        let (cloud, local) = review_file_version_labels(&paired.conflicts[0], paired.files.first());
+        assert_ne!(cloud, local);
+        assert_ne!(timestamp_label(paired.conflicts[0].local_time), timestamp_label(paired.conflicts[0].cloud_time));
+
+        // The actor's genuine local-only row carries both cloud fields zero.
+        // A missing listing can arrive with stale version metadata, and is
+        // not evidence of a local-only upload or a partial restore.
+        for (time, size) in [(paired.conflicts[0].cloud_time, 0),
+            (0, paired.conflicts[0].cloud_size),
+            (paired.conflicts[0].cloud_time, paired.conflicts[0].cloud_size)] {
+            let mut incomplete = paired.clone();
+            incomplete.conflicts[0].cloud_time = time;
+            incomplete.conflicts[0].cloud_size = size;
+            incomplete.files.remove(0);
+            assert!(!report_ready(&incomplete));
+            assert!(!same_live_report(&paired, &incomplete));
+            for action in [ConflictAction::KeepLocalUpload, ConflictAction::UseCloudWithBackup] {
+                assert!(!action_allowed(action, &incomplete, false));
+            }
+            assert!(action_allowed(ConflictAction::Cancel, &incomplete, false));
+            assert_eq!(cloud_restore_choice(&incomplete), client::cloud::ConflictChoice::Cancel);
+            let summary = ConflictSummary::from_report(&incomplete, DriveLocation::Internal);
+            assert!(!summary.can_use_cloud);
+            assert_eq!(summary.cloud_latest_time, 0);
+            assert_eq!(summary.cloud_size_label(), "\u{2014}");
+            assert_eq!(review_file_version_labels(&incomplete.conflicts[0], None).0, t!("Not measured"));
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_conflict_file(ui, &incomplete.conflicts[0], None, false, 1.0,
+                    Color32::WHITE, Color32::GRAY, Color32::BLUE);
+            });
+            textures.finish(&mut output);
+            let printed = |wanted| output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.job.text == wanted && !t.galley.elided
+                    && shape.clip_rect.contains_rect(Rect::from_min_size(t.pos, t.galley.size()))));
+            assert!(printed(t!("Not measured")));
+            assert!(!printed(t!("No cloud copy")));
+        }
+
+        // Missing time on an actually paired object, including explicit zero
+        // bytes, is unknown date rather than missing remote data.
+        let mut unknown_time = paired.clone();
+        unknown_time.conflicts[0].cloud_time = 0;
+        unknown_time.files[0].time = 0;
+        unknown_time.conflicts[0].cloud_size = 0;
+        unknown_time.files[0].size = 0;
+        assert!(report_ready(&unknown_time));
+        assert!(action_allowed(ConflictAction::UseCloudWithBackup, &unknown_time, false));
+        let label = review_file_version_labels(&unknown_time.conflicts[0], unknown_time.files.first()).0;
+        assert_eq!(label, format!("{} · {}", timestamp_label(0), ui::bytes(0)));
+        let mut local_only = unknown_time.clone();
+        local_only.files.remove(0);
+        assert!(report_ready(&local_only));
+        assert_eq!(review_file_version_labels(&local_only.conflicts[0], None).0, t!("No cloud copy"));
+        assert_eq!(ConflictSummary::from_report(&local_only, DriveLocation::Internal).cloud_file_count, 1);
+        assert!(action_allowed(ConflictAction::KeepLocalUpload, &local_only, false));
+        assert!(action_allowed(ConflictAction::UseCloudWithBackup, &local_only, false));
+        assert_eq!(cloud_restore_choice(&local_only), client::cloud::ConflictChoice::PerFile {
+            keep_local: vec![local_only.conflicts[0].name.clone()], keep_cloud: vec![local_only.conflicts[1].name.clone()],
+        });
+    }
+
+    #[test]
+    fn m52b_pair_recovery_and_background_gap_require_new_independent_confirmation() {
+        use ConflictAction::{Cancel, KeepLocalUpload, UseCloudWithBackup};
+        use ReviewControl::{Action, Continue};
+        for choice in [KeepLocalUpload, UseCloudWithBackup] {
+            let mut original = sample_report(true);
+            original.conflicts[0].local_time = 1_767_225_601;
+            original.conflicts[0].cloud_time = 1_767_225_609;
+            original.files[0].time = original.conflicts[0].cloud_time;
+            let mut session=ReviewSession::open(7, original.app_id, PathBuf::from("synthetic/cloud"),
+                original.clone(), None, DriveLocation::Internal, 10);
+            session.observe_presentation(10, true);
+            assert_eq!(session.click_control(Action(choice), 11), None);
+            assert_eq!(session.selected_source(), Some(choice));
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(900.0,580.0));
+            let rect=Rect::from_center_size(screen.center(),vec2(180.0,44.0));
+            let ctx=egui::Context::default();
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let edge=|pressed| egui::Event::PointerButton{pos:rect.center(),button:egui::PointerButton::Primary,
+                pressed,modifiers:egui::Modifiers::NONE};
+            let mut paint=|s:&mut ReviewSession, frame:u64, visible:bool, controls:bool, events| {
+                let mut clicked=false;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:visible,
+                    events,time:Some(frame as f64/60.0),..Default::default()},|ui|{
+                    s.observe_presentation(frame,visible);
+                    let id=s.presentation_identity(2,s.owner,s.login_epoch,screen,1.0,visible);
+                    if visible&&controls&&s.armed(frame)&&s.control_enabled(Continue) {
+                        clicked=ui.interact(rect,s.pointer_control_id(id,Continue,rect),Sense::click()).clicked();
+                    }
+                });
+                textures.finish(&mut out);clicked
+            };
+            paint(&mut session,11,true,true,vec![egui::Event::PointerMoved(rect.center())]);
+            assert!(!paint(&mut session,12,true,true,vec![edge(true)]));
+            let mut missing=original.clone();
+            missing.files.remove(0);
+            // The exact old approval cannot be used if the async remote pair
+            // is missing, even while the other file remains a valid copy.
+            assert!(!session.admits_dispatch(choice,7,true,Some(&missing)));
+            assert!(!paint(&mut session,13,false,false,vec![]));
+            assert!(session.selected_source().is_none());
+
+            let mut recovered=original.clone();
+            recovered.conflicts[0].cloud_time=0;
+            recovered.files[0].time=0; // actual listed copy; unknown date
+            assert!(report_ready(&recovered));
+            session.replace_presented_report(recovered.clone(),14);
+            assert!(!paint(&mut session,14,true,true,vec![edge(false)]));
+            assert_eq!(session.focused_control(),Action(Cancel));
+            assert_eq!(session.click_control(Continue,15),None);
+            assert_eq!(session.click_control(Action(choice),15),None);
+            assert_eq!(session.selected_source(),Some(choice));
+            assert_eq!(session.click_control(Continue,15),None);
+            assert_eq!(session.click_control(Continue,16),Some(choice));
+            assert!(session.admits_dispatch(choice,7,true,Some(&recovered)));
+            assert!(!session.admits_dispatch(choice,7,true,Some(&original)));
+            // Cancel is not a source or write request and retires the draft.
+            assert_eq!(session.click_control(Action(choice),17),None);
+            assert_eq!(session.click_control(Action(Cancel),18),Some(Cancel));
+            assert_eq!(session.click_control(Continue,19),None);
+        }
+    }
+
+    #[test]
     fn w42_conflict_metadata_distinguishes_unknowns_from_local_empty_and_no_cloud_copy() {
         let mut report = sample_report(true);
         report.conflicts[0].local_time = 0;
@@ -7881,7 +8053,11 @@ mod tests {
         report.conflicts[0].cloud_time += 1;
         assert!(first_label(&report).ends_with("\u{2014}"), "proof cannot cross versions");
         assert_eq!(summary(&report).cloud_size_label(), "\u{2014}");
-        assert_eq!(review_cloud_file_label(&report.conflicts[0], None), t!("No cloud copy").to_string());
+        assert_eq!(review_cloud_file_label(&report.conflicts[0], None), t!("Not measured").to_owned());
+        // The true local-only case remains distinct from the unavailable
+        // cloud metadata above.
+        assert_eq!(review_cloud_file_label(&sample_local_only_report().conflicts[0], None),
+            t!("No cloud copy").to_owned());
     }
 
     #[test]

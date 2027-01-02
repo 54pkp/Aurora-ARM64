@@ -1170,6 +1170,134 @@ mod tests {
         assert_eq!(StorageRecovery::detail("no space: library is offline"), Some(StorageRecovery::Mount));
     }
 
+
+    #[test]
+    fn m52b_failed_copy_recovery_sequence_keeps_mount_title_and_new_job_separate() {
+        let mut a = sample();
+        a.name = "Same title".into();
+        let mut b = a.clone();
+        b.app_id = 18;
+        b.library = a.library.with_file_name("replacement");
+        b.install_dir = b.library.join("steamapps/common/item");
+        let roots = [a.library.clone(), b.library.clone()];
+        let reason = "HTTP 503 Service Unavailable";
+        let old = DownloadStatus {
+            app_id: a.app_id, phase: DownloadPhase::Failed,
+            install_dir: Some(a.install_dir.clone()), error: Some(reason.into()),
+            ..Default::default()
+        };
+        let route = |game: &InstalledGame, status: &DownloadStatus, libs: &[PathBuf]| {
+            let observed = current_download(Some(status), false, false, false)
+                .filter(|d| d.app_id == game.app_id)
+                .filter(|d| retry_on_selected_copy(Some(&game.install_dir), d));
+            let failed = settled_failure(observed, false, false)?;
+            let choice = choose(game.app_id, std::slice::from_ref(game),
+                Some(failed.install_dir.as_deref()), false, false)?;
+            Some(route_choice(choice, failed.install_dir.as_deref(), libs, &[],
+                Some(classify_failure(failed.error.as_deref()))))
+        };
+        assert_eq!(route(&a, &old, &roots), Some(Choice::Update));
+        assert_eq!(route(&b, &old, &roots), None, "same title cannot borrow A's failure");
+        let replacement = InstalledGame { app_id: a.app_id, ..b.clone() };
+        assert_eq!(route(&replacement, &old, &roots), None, "another installed copy");
+        assert_eq!(route(&a, &old, &roots[1..]), Some(Choice::CheckLocation));
+        assert!(!install_retry_target_is_current(Some(&a.install_dir), &roots, Some(&1), |_| Some(2)));
+        assert!(!install_retry_target_is_current(Some(&a.install_dir), &roots[1..], Some(&1), |_| Some(1)));
+
+        let storage = DownloadStatus { error: Some("HTTP 503 Service Unavailable: selected library is unavailable".into()), ..old.clone() };
+        assert_eq!(route(&a, &storage, &roots), Some(Choice::CheckLocation));
+        assert_eq!(StorageRecovery::detail(&storage.error.as_deref().unwrap().to_ascii_lowercase()), Some(StorageRecovery::Mount));
+        assert!(!StorageRecovery::Mount.hint().is_empty());
+        assert_eq!(storage.error.as_deref(), Some("HTTP 503 Service Unavailable: selected library is unavailable"));
+
+        let cancelled = DownloadStatus { error: Some("Download canceled.".into()), ..old.clone() };
+        assert_eq!(route(&a, &cancelled, &roots), None);
+        // A queued/restarted task must mask both the retired failure and its
+        // later cancellation, even before its first worker-progress receipt.
+        for stale in [&old, &cancelled] {
+            for (queued, held, worker) in [(true,false,false),(true,false,true),(false,true,false),(false,false,true)] {
+                let observed = current_download(Some(stale), queued, held, worker);
+                assert!(observed.is_none(), "old terminal receipt cannot belong to successor");
+                assert!(settled_failure(observed, queued || held, worker).is_none());
+                assert!(matches!(lifecycle_from_status(observed, queued || held, worker),
+                    TransferLifecycle::Queued | TransferLifecycle::Active));
+            }
+        }
+        // Same error after real successor work, but storage is now busy:
+        // one new exact failure can be dispatched, not the old one twice.
+        let newer = DownloadStatus { error: Some("Device or resource busy".into()), ..old.clone() };
+        let receipt = |d: &DownloadStatus| Id::unique(("bp-manage-retry-failure",
+            d.app_id, d.install_dir.as_deref(), d.error.as_deref()));
+        let stored = receipt(&old);
+        assert!(retry_dispatch_available(None, stored));
+        assert!(!retry_dispatch_available(Some(stored), receipt(&old)));
+        assert!(retry_dispatch_available(Some(stored), receipt(&newer)));
+        assert!(!retry_dispatch_available(Some(receipt(&newer)), receipt(&newer)));
+        assert_eq!(route(&a, &newer, &roots), Some(Choice::Update));
+        assert_eq!(reviewed_retry_choice(Choice::Update, true), Choice::ReviewLanguage);
+        assert_eq!(newer.error.as_deref(), Some("Device or resource busy"));
+        assert_eq!(classify_failure(newer.error.as_deref()), FailureKind::TransientDisk);
+    }
+
+    #[test]
+    fn m52b_retry_reappearing_same_rectangle_requires_fresh_contact() {
+        // Real egui input and real retry stamp. Model the production row's
+        // adjacent whole-frame registration/activation gate; no service actor.
+        for mode in 0..4 {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+            let rect = Rect::from_min_size(pos2(40.0, 80.0), vec2(280.0, 58.0));
+            let at = rect.center();
+            let base = sample();
+            let target = base.install_dir.as_path();
+            let other = base.install_dir.with_file_name("new-copy");
+            let old_row = retry_row_id((7, 3, 5, 10, 17), Choice::Update, Some(target), Some(target));
+            let new_row = match mode {
+                0 => retry_row_id((7, 3, 5, 10, 18), Choice::Update, Some(target), Some(target)),
+                1 => retry_row_id((7, 3, 5, 10, 17), Choice::Update, Some(&other), Some(&other)),
+                2 => old_row, // same path, different mounted volume
+                _ => old_row, // same original failure hidden while new work starts
+            };
+            let mut old: Option<RetryInput<u64>> = None;
+            let mut frame = 0;
+            let mut run = |row: Option<Id>, volume: u64, events: Vec<egui::Event>| {
+                frame += 1;
+                let mut fired = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(frame as f64 * 0.016), focused: true,
+                    events, ..Default::default()
+                }, |ui| {
+                    if let Some(row) = row {
+                        let first = retry_input_first(old.as_ref(), row, rect, &volume, frame);
+                        let hit = ui.interact(rect, row.with(first), egui::Sense::click());
+                        fired = hit.clicked() && frame > first;
+                        old = Some(RetryInput { row, rect, volume, frame, first });
+                    } else {
+                        old = None;
+                    }
+                });
+                textures.finish(&mut out);
+                fired
+            };
+            let ev = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            assert!(!run(Some(old_row), 1, vec![]));
+            assert!(!run(Some(old_row), 1, vec![egui::Event::PointerMoved(at), ev(true)]));
+            if mode == 3 { assert!(!run(None, 1, vec![])); }
+            let volume = if mode == 2 { 2 } else { 1 };
+            assert!(!run(Some(new_row), volume, vec![]));
+            assert!(!run(Some(new_row), volume, vec![ev(false)]),
+                "late release from retired retry, mode={mode}");
+            assert!(!run(Some(new_row), volume, vec![egui::Event::PointerMoved(at), ev(true)]));
+            assert!(run(Some(new_row), volume, vec![ev(false)]), "fresh input mode={mode}");
+            assert!(!run(Some(new_row), volume, vec![]));
+        }
+    }
+
     #[test]
     fn m46q_retry_rechecks_original_volume_and_spends_only_an_exact_dispatch() {
         let game = sample();
@@ -1890,4 +2018,22 @@ fn run_retry_handoff_fixture() {
     app.state.backing_up.remove(&id);
     let _ = run_manage_frame(&ctx, &mut textures, &mut app, &mut bp, false, 2.5);
     assert_eq!(bp.focus.current, Some(trailing_id));
+
+    // A settled cancellation is still visible after the local worker leaves.
+    // The navigation-only recovery row must not forward an old Retry press;
+    // entering Downloads and B returns to this exact Manage page.
+    let _ = run_manage_frame(&ctx, &mut textures, &mut app, &mut bp, false, 2.6);
+    assert!(bp.focus.exists(dl_key));
+    bp.focus.current = Some(dl_key);
+    bp.preferred = Some(dl_key);
+    let (opened, retried, trailing, _, _, _) =
+        run_manage_frame(&ctx, &mut textures, &mut app, &mut bp, true, 2.7);
+    assert!(opened && !retried && !trailing, "Open Downloads is navigation only");
+    assert_eq!(bp.page(), Page::Tab(crate::bigpicture::Tab::Downloads));
+    bp.back(2.8);
+    assert_eq!(bp.page(), Page::GameManage(id));
+    assert_eq!(bp.focus.current, Some(dl_key));
+    let (opened, retried, trailing, _, _, _) =
+        run_manage_frame(&ctx, &mut textures, &mut app, &mut bp, false, 2.9);
+    assert!(!opened && !retried && !trailing, "B return does not retry automatically");
 }
