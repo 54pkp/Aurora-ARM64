@@ -348,7 +348,7 @@ mod local {
             }
             let entries = names(&descriptor)?;
             let scan = Self { root:root.to_owned(), original, dir, identity, descriptor,
-                owner, entries, result:RecordingRecoveryPreview::default(),
+                owner, entries, result:RecordingRecoveryPreview { incomplete: true, ..Default::default() },
                 review_notes: [const { None }; 4] };
             if !scan.still_here(current) { return Err(io::ErrorKind::Interrupted.into()); }
             Ok(Some(scan))
@@ -395,7 +395,11 @@ mod local {
             -> io::Result<RecordingRecoveryPreview> {
             let stop = || io::Error::from(io::ErrorKind::Interrupted);
             if !self.still_here(current) { return Err(stop()); }
-            self.result.incomplete = true;
+            // EOF is terminal for this cursor. A completed retained check is
+            // an identity witness, not a new scan; only a fresh Check opens a
+            // new cursor. A zero-budget repeat must not turn EOF back into a
+            // partial or re-consume any entry.
+            if !self.result.incomplete { return Ok(self.result); }
             for _ in 0..SCAN_MAX {
                 if !self.directory_still_here(current) { return Err(stop()); }
                 if !more() { break; }
@@ -672,6 +676,11 @@ mod tests {
         assert_eq!((next.incomplete,next.review,next.unavailable),(false,1,0));
         assert_eq!(next.details[0].map(|d|(d.duration_ms,d.bytes)),Some((12_000,stamp.len)));
         assert!(first.as_ref().unwrap().still_here(&||true)); // EOF identity for a visible snapshot
+        // A repeated retained EOF check with no remaining work budget cannot
+        // turn a complete, verified review back into an incomplete search.
+        assert_eq!(preview_step(root,1,&mut first,||true,||false).unwrap(),next);
+        assert_eq!(preview_step(root,1,&mut first,||true,||true).unwrap(),next);
+
         drop(first.take());
         assert!(journal.exists() && stage.exists() && !target.exists());
 
@@ -1163,4 +1172,51 @@ mod tests {
         assert_eq!(classify(FileEvidence::Exact,FileEvidence::Other,IndexEvidence::Missing),Candidate::Unavailable);
         assert_eq!(classify(FileEvidence::Exact,FileEvidence::Exact,IndexEvidence::Exact),Candidate::AlreadySaved);
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m54s_cold_empty_live_and_lost_fragment_do_not_inherit_a_review() {
+        use std::ffi::OsString;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::set_permissions(root,fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = note().scope;
+        let work = root.join(".replay-Active");
+        fs::create_dir(&work).unwrap();
+        fs::set_permissions(&work,fs::Permissions::from_mode(0o700)).unwrap();
+        let stage = work.join("tail.mp4");
+        fs::write(&stage,b"synthetic unfinished save fixture").unwrap();
+        fs::set_permissions(&stage,fs::Permissions::from_mode(0o600)).unwrap();
+        let stamp = TrimSourceStamp::read(&stage).unwrap();
+        let target = root.join("aurora_replay_17_10_1.mp4");
+        persist_note(root,&stage,stamp,&target,&owner,5,1_000).unwrap();
+        let journal = root.join(".assets-v1/recovery-1-5.json");
+        let bytes = fs::read(&journal).unwrap();
+        let open = || local::ColdScan::open_with(root,1,&||true, |_| Ok(Box::new(
+            [Ok(OsString::from("recovery-1-5.json"))].into_iter()
+        ))).unwrap();
+        let mut cursor = open();
+        let partial = preview_step(root,1,&mut cursor,||true,||false).unwrap();
+        assert!(partial.incomplete && partial.review == 0 && partial.unavailable == 0);
+        let complete = preview_step(root,1,&mut cursor,||true,||true).unwrap();
+        assert_eq!(complete,RecordingRecoveryPreview::default(), "current writer is not a cold interruption");
+        assert_eq!(preview_step(root,1,&mut cursor,||true,||false).unwrap(),complete);
+        assert_eq!(fs::read(&journal).unwrap(),bytes);
+        drop(cursor);
+        // Simulate only a prior process's journal, then loss of its staged
+        // bytes. A fresh visit must say unavailable rather than empty/review.
+        let mut cold: Note = serde_json::from_slice(&bytes).unwrap();
+        cold.writer.started += std::time::Duration::from_secs(1);
+        fs::write(&journal,serde_json::to_vec(&cold).unwrap()).unwrap();
+        fs::remove_file(&stage).unwrap();
+        let mut cursor = open();
+        let lost = preview_step(root,1,&mut cursor,||true,||true).unwrap();
+        assert_eq!((lost.review,lost.unavailable,lost.incomplete),(0,1,false));
+        assert_eq!(lost.details,[None;4]);
+        assert_eq!(preview_step(root,1,&mut cursor,||true,||false).unwrap(),lost);
+        assert!(journal.exists() && !target.exists());
+        assert!(super::super::owned_recording_assets(root,1).is_empty());
+    }
+
 }

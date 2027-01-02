@@ -1283,4 +1283,105 @@ mod tests {
             assert_eq!(focus.active_layer(), RightQam);
         }
     }
+
+    #[test]
+    fn m54o_drag_modal_cancel_restores_parent_before_fresh_navigation() {
+        use super::super::{focus::{Dir, Focus, Place}, isolate_root_return_batch};
+        use crate::bigpicture::input::Press;
+        use egui::{Event, Id, Modifiers, PointerButton, Pos2, RawInput, Rect, TouchDeviceId, TouchId, TouchPhase, vec2};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+        let a = Id::unique("m54o-parent-a");
+        let b = Id::unique("m54o-parent-b");
+        let c = Id::unique("m54o-parent-c");
+        let cancel = Id::unique("m54o-modal-cancel");
+        let ra = Rect::from_min_size(egui::pos2(50.0, 50.0), vec2(200.0, 48.0));
+        let rb = ra.translate(vec2(0.0, 80.0));
+        let rc = rb.translate(vec2(0.0, 80.0));
+        let rows = [(a, ra), (b, rb), (c, rc)];
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let touch = |pos, phase| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(9), phase, pos, force: None };
+        for cancel_native in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut stack = FocusArbitratorState::new();
+            stack.apply_event(FocusEvent::GameStarted { app_id: 42 });
+            stack.apply_event(FocusEvent::OpenRightQam);
+            let mut parent = Focus::default();
+            parent.current = Some(a);
+            let mut modal = Focus::default();
+            modal.current = Some(cancel);
+            let mut tick = 1.0;
+            // The host scheduling is synthetic. The exact production stack,
+            // Focus begin/pause/item/end, and egui native touch projection run.
+            let mut frame = |parent: &mut Focus, modal: &mut Focus, covered: bool, events, dir, press,
+                             expected, activated: Option<Id>, replay: bool| {
+                tick += 0.21;
+                let mut passes = 0;
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(tick),
+                    focused: true, events, ..Default::default() }, |ui| {
+                    passes += 1;
+                    if covered {
+                        parent.pause_frame();
+                        assert_eq!(parent.reader_visible_focus(ui.ctx()), None, "covered parent cannot publish focus");
+                        modal.begin(ui, None, false);
+                        assert!(!modal.item(ui, cancel, ra, screen, Place::Page).activated);
+                        modal.end(&[cancel], cancel);
+                        assert_eq!(modal.reader_visible_focus(ui.ctx()), Some(cancel));
+                    } else {
+                        parent.begin(ui, dir, press);
+                        for (id, rect) in rows {
+                            let hit = parent.item(ui, id, rect, screen, Place::Page);
+                            if replay && activated.is_none() { assert!(hit.response.is_none(), "retired touch cannot expose a Response"); }
+                            assert_eq!(hit.activated, passes == 1 && activated == Some(id),
+                                "row action at {tick}, pass {passes}, {id:?}");
+                        }
+                        parent.end(&[a], c);
+                        assert_eq!(parent.reader_visible_focus(ui.ctx()), Some(expected));
+                    }
+                    assert_eq!(parent.current, Some(expected), "parent target at {tick}, pass {passes}");
+                    if replay && passes == 1 { ui.ctx().request_discard("m54o same-frame restore"); }
+                });
+                textures.finish(&mut out);
+                if replay { assert_eq!(passes, 2, "must actually run a second egui pass"); }
+            };
+            frame(&mut parent, &mut modal, false, vec![], None, false, a, None, false);
+            frame(&mut parent, &mut modal, false,
+                vec![touch(ra.center(), TouchPhase::Start), Event::PointerMoved(ra.center()), button(ra.center(), true)],
+                None, false, a, None, false);
+            // A dragging contact is still in flight when physical Down claims
+            // the current list. Its pointer movement cannot take focus back.
+            frame(&mut parent, &mut modal, false,
+                vec![touch(rc.center(), TouchPhase::Move), Event::PointerMoved(rc.center())],
+                Some(Dir::Down), true, b, None, false);
+            stack.reconcile_modal_owner(true, false);
+            assert_eq!(stack.active_layer(), ForegroundLayer::ModalDialog);
+            assert_eq!(stack.routing_target(), InputRoutingTarget::AuroraUi);
+            assert_eq!(stack.intercept_desired(), InterceptDesired::InterceptUi2);
+            frame(&mut parent, &mut modal, true,
+                vec![touch(ra.center(), TouchPhase::Move), Event::PointerMoved(ra.center())],
+                None, false, b, None, false);
+            // B cancels exactly the modal, retiring a competing A from that
+            // drain. The game is still captured under the restored QAM.
+            let mut batch = vec![(Press::A, false), (Press::B, false)];
+            assert!(isolate_root_return_batch(&mut batch, true, false, true, false, false));
+            assert_eq!(batch, vec![(Press::B, false)]);
+            let close = stack.apply_event(FocusEvent::CloseTopOverlay);
+            assert_eq!((close.active_layer, close.routing_target, close.intercept_desired),
+                (ForegroundLayer::RightQam, InputRoutingTarget::AuroraUi, InterceptDesired::InterceptUi2));
+            assert_eq!(stack.active_game_for_focus_restore(), None);
+            let phase = if cancel_native { TouchPhase::Cancel } else { TouchPhase::End };
+            frame(&mut parent, &mut modal, false,
+                vec![touch(ra.center(), phase), button(ra.center(), false), Event::PointerMoved(ra.center())],
+                Some(Dir::Up), true, b, None, true);
+            // Continued mapped Up is not a new pad action. A real neutral
+            // frame then the first *independent* Up+A is accepted once.
+            frame(&mut parent, &mut modal, false, vec![], Some(Dir::Up), false, b, None, false);
+            frame(&mut parent, &mut modal, false, vec![], None, false, b, None, false);
+            frame(&mut parent, &mut modal, false, vec![Event::PointerMoved(rc.center())],
+                Some(Dir::Up), true, a, Some(a), true);
+            assert_eq!(stack.active_layer(), ForegroundLayer::RightQam);
+        }
+    }
+
 }

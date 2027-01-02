@@ -498,6 +498,33 @@ pub(super) fn reviewable(row: &client::CommunityLayout) -> bool {
     row.id != 0 && row.download_version().is_some_and(|(_, _, time)| time.is_some_and(|v| v != 0))
 }
 
+/// Counters rank a public layout; they neither identify the body nor authorize
+/// a new read. Compare every other field of the attested version. Destructure
+/// explicitly so any future metadata field requires a deliberate decision.
+fn same_review_version(expected: &client::CommunityLayout, row: &client::CommunityLayout) -> bool {
+    let client::CommunityLayout { id, author, title, description, controller_type,
+        votes_up: _, votes_down: _, sessions: _, content_handle, updated_at } = expected;
+    reviewable(expected) && *id == row.id && *author == row.author
+        && title == &row.title && description == &row.description
+        && controller_type == &row.controller_type
+        && *content_handle == row.content_handle && *updated_at == row.updated_at
+}
+
+/// Metadata-only button/caption eligibility for this page. The actual
+/// review request still needs the fresh full-row predicate in begin().
+/// Count every occurrence, including an unreviewable duplicate of an otherwise
+/// valid ID, in one pass rather than re-scanning the entire page per card.
+pub(super) fn reviewable_row_ids(page: &NativeCommunityPage) -> std::collections::HashSet<u64> {
+    let mut eligible = std::collections::HashSet::new();
+    if !matches!(page.status, Status::Ready | Status::Partial) { return eligible; }
+    let mut seen = std::collections::HashSet::new();
+    for row in page.rows.iter() {
+        if !seen.insert(row.id) { eligible.remove(&row.id); }
+        else if reviewable(row) { eligible.insert(row.id); }
+    }
+    eligible
+}
+
 type ReplyWriter<T> = Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Result<T, String>>>>>;
 pub(super) struct ScopedRead<T> {
     scope: NativeCommunityScope,
@@ -607,19 +634,35 @@ impl RemoteOpener {
             && device == Some(&self.device) && self.show_all == show_all
             && compatible_visible(show_all, device, &self.row.controller_type)
     }
-    pub(super) fn exact(&self, page: Option<&NativeCommunityPage>) -> bool {
+    fn current_row<'a>(&self, page: Option<&'a NativeCommunityPage>) -> Option<&'a client::CommunityLayout> {
         // A first-page refresh retains the old rows for a read-only paint.
         // Those rows cannot vouch for a reviewed body or a Back destination
         // until the new head succeeds. A continuation only appends to the
         // established prefix, so its wait or failure does not revoke it.
-        self.live_visit.strong_count() != 0 && page.is_some_and(|page| {
-            let current_prefix = match page.status {
-                Status::Ready | Status::Partial => true,
-                Status::Loading | Status::Failed => !page.retry_first && page.more,
-                Status::Idle => false,
-            };
-            current_prefix && exact_row(&page.rows, &self.row)
-        })
+        if self.live_visit.strong_count() == 0 { return None; }
+        let page = page?;
+        let current_prefix = match page.status {
+            Status::Ready | Status::Partial => true,
+            Status::Loading | Status::Failed => !page.retry_first && page.more,
+            Status::Idle => false,
+        };
+        if !current_prefix { return None; }
+        let mut rows = page.rows.iter().filter(|row| row.id == self.row.id);
+        let row = rows.next()?;
+        (rows.next().is_none() && same_review_version(&self.row, row)).then_some(row)
+    }
+
+    pub(super) fn exact(&self, page: Option<&NativeCommunityPage>) -> bool {
+        self.current_row(page).is_some()
+    }
+
+    /// Only the actual unique row of the *painted* page may restore focus
+    /// and scroll. The earlier return snapshot can no longer attest a changed
+    /// or ambiguous second snapshot; a counter-only accepted head can.
+    pub(super) fn matches_painted_row(&self, page: &NativeCommunityPage,
+        row: &client::CommunityLayout) -> bool {
+        row.id == self.row.id && self.current_row(Some(page))
+            .is_some_and(|current| std::ptr::eq(current, row))
     }
 }
 pub(super) struct RemoteReview {
@@ -778,6 +821,210 @@ mod tests {
         assert!(!exact_row(&[twin], &row));
     }
 
+
+    #[test]
+    fn m54j_cached_reorder_and_live_preview_never_share_authority() {
+        use super::super::{CatalogOpener, Item};
+        use std::time::Instant;
+        let scope = NativeCommunityScope { owner: 1, app: 9, login: 3, ui_login: 4, visit: 2 };
+        let visit = Visit { owner: scope.owner, game: scope.app, opened: scope.visit };
+        let device: super::super::CommunityDevice = ("fixture".into(), "SDL3",
+            0x045e, 0x0b12, Some(0), Some(7));
+        let choice = BindingChoice::Community(42);
+        let cached = Item { choice: choice.clone(), title: "Twin".into(), kind: "controller_xboxone".into() };
+        let twin_cache = Item { choice: BindingChoice::Community(43), ..cached.clone() };
+        let cached_opener = CatalogOpener { item: cached.clone(), visit,
+            login: (scope.login, scope.ui_login), tab: 3, scroll: 117.0 };
+        assert_eq!(cached_opener.return_position(&[twin_cache.clone(), cached.clone()]), (Some(1),117.0));
+        assert_eq!(cached_opener.return_position(&[twin_cache]), (None,0.0));
+        assert_eq!(cached_opener.return_position(&[cached.clone(),cached]), (None,0.0));
+
+        let row = client::CommunityLayout { id: 42, author: 20, title: "Twin".into(),
+            description: "fixture".into(), controller_type: "controller_xboxone".into(),
+            votes_up: 1, votes_down: 2, sessions: 3, content_handle: Some(55), updated_at: Some(70) };
+        let twin = client::CommunityLayout { id: 43, author: 21, content_handle: Some(56), ..row.clone() };
+        let query = client::CommunityQuery::new("Twin", client::CommunitySort::Recent);
+        let old_visit = Arc::new(());
+        let opener = |token: &Arc<()>| RemoteOpener { row: row.clone(), scope, query: query.clone(),
+            live_visit: Arc::downgrade(token), device: device.clone(), show_all: false, scroll: 117.0 };
+        let old = opener(&old_visit);
+        let mut page = NativeCommunityPage { rows: Arc::new(vec![twin.clone(),row.clone()]),
+            status: Status::Ready, more: true, retry_first: false };
+        assert!(old.exact(Some(&page)));
+        // Cached metadata (including the same title/ID) is not a live page.
+        assert!(!old.exact(None));
+        let now = Instant::now();
+        let (retired, retired_writer) = ScopedRead::new_scoped(scope, device.clone(), now,
+            |app, receipt: &(u32,u64)| app == receipt.0 && receipt.1 == 42);
+        let old_read = Arc::downgrade(&retired.token);
+        drop(retired);
+        drop(old_visit);
+        assert!(old_read.upgrade().is_none());
+        assert!(retired_writer.lock().unwrap().take().unwrap().send(Ok((scope.app,row.id))).is_err());
+        let current_visit = Arc::new(());
+        let current = opener(&current_visit);
+        assert!(!old.exact(Some(&page)), "same-name and same-ID cache cannot revive the old live visit");
+        assert!(current.exact(Some(&page)));
+        let (mut wrong, bad_writer) = ScopedRead::new_scoped(scope, device.clone(), now,
+            |app, receipt: &(u32,u64)| app == receipt.0 && receipt.1 == 42);
+        bad_writer.lock().unwrap().take().unwrap().send(Ok((scope.app,twin.id))).unwrap();
+        assert!(wrong.poll_at(now));
+        assert!(matches!(wrong.result.as_ref(),Some(Err(_))), "same name is not the reviewed identity");
+        let (mut fresh, writer) = ScopedRead::new_scoped(scope, device, now,
+            |app, receipt: &(u32,u64)| app == receipt.0 && receipt.1 == 42);
+        assert!(!fresh.poll_at(now));
+        writer.lock().unwrap().take().unwrap().send(Ok((scope.app,row.id))).unwrap();
+        assert!(fresh.poll_at(now));
+        assert!(matches!(fresh.result.as_ref(),Some(Ok((9,42)))));
+        assert!(current.exact(Some(&page)));
+        // A completed read is not enough if the source version is withdrawn.
+        for lost in [
+            client::CommunityLayout { content_handle: None, ..row.clone() },
+            client::CommunityLayout { updated_at: None, ..row.clone() },
+            client::CommunityLayout { author: 0, ..row.clone() },
+        ] {
+            assert!(!reviewable(&lost));
+            page.rows = Arc::new(vec![twin.clone(), lost]);
+            assert!(!current.exact(Some(&page)));
+        }
+        page.rows = Arc::new(vec![twin]);
+        assert!(!current.exact(Some(&page)));
+    }
+
+    #[test]
+    fn m54j_reordered_exact_return_needs_unique_live_row_and_reveals_its_own_span() {
+        let scope = NativeCommunityScope { owner: 1, app: 9, login: 3, ui_login: 4, visit: 2 };
+        let token = Arc::new(());
+        let row = client::CommunityLayout { id: 42, author: 20, title: "Twin".into(),
+            description: "fixture".into(), controller_type: "controller_xboxone".into(),
+            votes_up: 1, votes_down: 2, sessions: 3, content_handle: Some(55), updated_at: Some(70) };
+        let twin = client::CommunityLayout { id: 43, author: 21, ..row.clone() };
+        let opener = RemoteOpener { row: row.clone(), scope, live_visit: Arc::downgrade(&token),
+            query: client::CommunityQuery::new("",client::CommunitySort::Votes),
+            device: ("fixture".into(),"SDL3",0x045e,0x0b12,Some(0),Some(7)),
+            show_all: false, scroll: 117.0 };
+        let mut page = NativeCommunityPage { rows: Arc::new(vec![row.clone(),twin.clone()]),
+            status: Status::Ready,more: true,retry_first: false };
+        assert!(opener.exact(Some(&page)));
+        page.rows = Arc::new(vec![twin.clone(),row.clone()]);
+        assert!(opener.exact(Some(&page)));
+        assert_eq!(opener.scroll,117.0);
+        // No ordinal or title substitution. Reveal uses the moved card's actual
+        // post-reflow rect, not the original position or the neighbor's rect.
+        for s in [1.0,1.25,1.5] {
+            let clip = Rect::from_min_size(pos2(10.0*s,100.0*s),vec2(220.0*s,180.0*s));
+            let offscreen = Rect::from_min_size(pos2(10.0*s,310.0*s),vec2(220.0*s,60.0*s));
+            let span = restored_card_reveal_span(117.0*s,offscreen,clip).unwrap();
+            assert!((span.0-327.0*s).abs()<0.01 && (span.1-387.0*s).abs()<0.01);
+            assert!(restored_card_reveal_span(117.0*s,offscreen.translate(vec2(0.0,-120.0*s)),clip).is_none());
+        }
+        page.status = Status::Loading;
+        page.retry_first = true;
+        assert!(!opener.exact(Some(&page)), "old head pixels cannot attest return");
+        page.retry_first = false;
+        assert!(opener.exact(Some(&page)), "accepted prefix survives continuation wait");
+        page.status = Status::Ready;
+        page.rows = Arc::new(vec![row.clone(),row.clone(),twin.clone()]);
+        assert!(!opener.exact(Some(&page)));
+        page.rows = Arc::new(vec![twin,client::CommunityLayout { content_handle: Some(77), ..row }]);
+        assert!(!opener.exact(Some(&page)), "same ID with a new body is a different review");
+        drop(token);
+        assert!(!opener.exact(Some(&page)));
+    }
+
+
+    #[test]
+    fn m54p_counter_only_head_restores_the_unique_current_painted_version() {
+        let scope = NativeCommunityScope { owner: 1, app: 9, login: 3, ui_login: 4, visit: 2 };
+        let token = Arc::new(());
+        let row = client::CommunityLayout { id: 42, author: 20, title: "Twin".into(),
+            description: "fixture".into(), controller_type: "controller_xboxone".into(),
+            votes_up: 1, votes_down: 2, sessions: 3, content_handle: Some(55), updated_at: Some(70) };
+        let twin = client::CommunityLayout { id: 43, author: 21, ..row.clone() };
+        let opener = || RemoteOpener { row: row.clone(), scope, live_visit: Arc::downgrade(&token),
+            query: client::CommunityQuery::new("",client::CommunitySort::Votes),
+            device: ("fixture".into(),"SDL3",0x045e,0x0b12,Some(0),Some(7)),
+            show_all: false, scroll: 117.0 };
+        let returned = opener();
+        let filter = FilterRow::Remote(opener());
+        let render = |exact, page: &NativeCommunityPage, index| {
+            super::super::community_restore_painted_row(exact, Some(&returned), None,
+                page, &page.rows[index])
+        };
+        let filter_render = |page: &NativeCommunityPage, index| {
+            super::super::community_restore_painted_row(false, None, Some(&filter),
+                page, &page.rows[index])
+        };
+        let counted = client::CommunityLayout { votes_up: 42, votes_down: 7, sessions: 300, ..row.clone() };
+        let mut page = NativeCommunityPage { rows: Arc::new(vec![twin.clone(), counted.clone()]),
+            status: Status::Ready, more: true, retry_first: true };
+        assert_ne!(counted, row);
+        assert_eq!(counted.download_version(), row.download_version());
+        assert!(returned.exact(Some(&page)), "fresh accepted counters-only head is still this version");
+        assert!(!render(true,&page,0) && render(true,&page,1));
+        assert!(!filter_render(&page,0) && filter_render(&page,1));
+        assert!(!render(false,&page,1), "a paint match is not a return-scope admission");
+        assert!(!exact_row(&page.rows,&row), "old metadata is not the new read request");
+        assert!(exact_row(&page.rows,&counted), "new read sends the actual current row");
+        for changed in [
+            client::CommunityLayout { author: 21, ..counted.clone() },
+            client::CommunityLayout { content_handle: Some(56), ..counted.clone() },
+            client::CommunityLayout { updated_at: Some(71), ..counted.clone() },
+            client::CommunityLayout { updated_at: None, ..counted.clone() },
+            client::CommunityLayout { controller_type: "controller_ps5".into(), ..counted.clone() },
+            client::CommunityLayout { title: "Changed title".into(), ..counted.clone() },
+            client::CommunityLayout { description: "Changed body metadata".into(), ..counted.clone() },
+        ] {
+            page.rows = Arc::new(vec![twin.clone(), changed]);
+            assert!(!returned.exact(Some(&page)));
+            assert!(!render(true,&page,1) && !filter_render(&page,1),
+                "even an admitted prior snapshot cannot reveal a replaced row");
+        }
+        page.rows = Arc::new(vec![counted.clone(), row.clone()]);
+        assert!(!returned.exact(Some(&page)) && !render(true,&page,0) && !filter_render(&page,1));
+        page.rows = Arc::new(vec![twin, counted]);
+        for status in [Status::Loading, Status::Failed] {
+            page.status = status;
+            page.retry_first = true;
+            assert!(!returned.exact(Some(&page)) && !render(true,&page,1));
+            page.retry_first = false;
+            assert!(returned.exact(Some(&page)) && render(true,&page,1), "continuation still owns the prefix");
+        }
+        page.status = Status::Idle;
+        assert!(!returned.exact(Some(&page)) && !render(true,&page,1));
+        page.status = Status::Partial;
+        assert!(returned.exact(Some(&page)) && render(true,&page,1));
+        let copy = page.rows[1].clone();
+        assert!(!super::super::community_restore_painted_row(true,Some(&returned),None,&page,&copy),
+            "only a row of the actual painted snapshot supplies the return geometry");
+        drop(token);
+        assert!(!returned.exact(Some(&page)) && !render(true,&page,1) && !filter_render(&page,1));
+    }
+
+    #[test]
+    fn m54p_current_buttons_do_not_borrow_authority_from_duplicate_or_pending_rows() {
+        let row = client::CommunityLayout { id: 42, author: 20, title: "Twin".into(),
+            description: "fixture".into(), controller_type: "controller_xboxone".into(),
+            votes_up: 1, votes_down: 2, sessions: 3, content_handle: Some(55), updated_at: Some(70) };
+        let twin = client::CommunityLayout { id: 43, ..row.clone() };
+        let counted = client::CommunityLayout { votes_up: 42, votes_down: 7, sessions: 300, ..row.clone() };
+        let invalid = client::CommunityLayout { updated_at: None, ..row.clone() };
+        let mut page = NativeCommunityPage { rows: Arc::new(vec![twin.clone(), counted.clone()]),
+            status: Status::Ready, more: true, retry_first: false };
+        assert_eq!(reviewable_row_ids(&page), [42,43].into_iter().collect());
+        for rows in [vec![invalid.clone(), counted.clone(), twin.clone()],
+            vec![counted.clone(), row.clone(), invalid, twin.clone()]] {
+            page.rows = Arc::new(rows);
+            assert_eq!(reviewable_row_ids(&page), [43].into_iter().collect(), "every duplicate is ineligible");
+        }
+        page.rows = Arc::new(vec![twin, counted]);
+        for status in [Status::Loading, Status::Failed, Status::Idle] {
+            page.status = status;
+            assert!(reviewable_row_ids(&page).is_empty(), "prefix can be painted but is not a new read grant");
+        }
+        page.status = Status::Partial;
+        assert_eq!(reviewable_row_ids(&page), [42,43].into_iter().collect());
+    }
 
     #[test]
     fn m42d_cancel_retires_pending_review_without_losing_community_opener() {

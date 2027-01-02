@@ -357,4 +357,101 @@ mod tests {
         assert_eq!(value.hide_store_broadcast, None);
         assert_eq!(value.excluded_tag_count, Some(0));
     }
+    #[test]
+    fn m54w_account_ambiguous_one_flag_does_not_erase_other_confirmed_flag() {
+        let fields = [0x18, 0x20, 0x28, 0x48, 0x78];
+        let project = |v: StoreAccountPreferences| [
+            v.platform_windows, v.platform_mac, v.platform_linux,
+            v.hide_store_broadcast, v.disable_microtrailers,
+        ];
+        // Missing or duplicated fields are independently unknown,
+        // even if duplicate values agree.
+        for (a, first) in fields.into_iter().enumerate() {
+            for (b, second) in fields.into_iter().enumerate() {
+                if a == b { continue; }
+                for known in [false, true] {
+                    for duplicate in [None, Some(0), Some(1)] {
+                        let mut body = vec![second, u8::from(known)];
+                        if let Some(value) = duplicate {
+                            body.splice(..0, [first, 1]);
+                            body.extend([first, value]);
+                        }
+                        let mut expected = [None; 5];
+                        expected[b] = Some(known);
+                        let actual = decode_preferences(&envelope(vec![body], vec![vec![]])).unwrap();
+                        assert_eq!(project(actual), expected);
+                        assert_eq!(actual.excluded_tag_count, Some(0));
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn m54w_account_rejected_read_claim_does_not_consume_another_pending_read() {
+        use crate::StoreAccountPreferencesReply;
+
+        // Two independently admitted GET receipts, not two fabricated SETs.
+        // Clones of the rejected command must not consume the second claim.
+        let fence = ChangeFence::default();
+        let revision = fence.revision();
+        let (a_tx, a_rx) = oneshot::channel();
+        let (b_tx, mut b_rx) = oneshot::channel();
+        let a = StoreAccountPreferencesReply::new(a_tx);
+        let b = StoreAccountPreferencesReply::new(b_tx);
+        let a_duplicate = a.clone();
+        let b_duplicate = b.clone();
+        let claimed_a = a.take().unwrap();
+        let denied = read_current(|| async { Err("synthetic server rejection".into()) },
+            &|| fence.current(revision)).await;
+        assert!(claimed_a.send(denied).is_ok());
+        a.reject("duplicate local rejection");
+        assert!(matches!(a_rx.await.unwrap(), Err(reason) if reason == "synthetic server rejection"));
+        assert!(a_duplicate.take().is_none());
+        assert!(matches!(b_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(fence.current(revision));
+
+        let claimed = b.take().unwrap();
+        assert!(b_duplicate.take().is_none());
+        let fresh = read_current(|| async {
+            decode_preferences(&envelope(vec![vec![0x48, 0, 0x78, 1]], vec![]))
+        }, &|| fence.current(revision)).await;
+        assert!(claimed.send(fresh).is_ok());
+        let actual = b_rx.await.unwrap().unwrap();
+        assert_eq!(actual.hide_store_broadcast, Some(false));
+        assert_eq!(actual.disable_microtrailers, Some(true));
+    }
+
+    #[tokio::test]
+    async fn m54w_account_newer_two_flag_readback_survives_older_delivery() {
+        let fence = ChangeFence::default();
+        let old_revision = fence.revision();
+        let (entered, waiting) = oneshot::channel();
+        let (deliver, late) = oneshot::channel();
+        let old_current = || fence.current(old_revision);
+        let (old, fresh) = tokio::join!(
+            read_current(|| async {
+                entered.send(()).unwrap();
+                let bytes: Vec<u8> = late.await.unwrap();
+                decode_preferences(&bytes)
+            }, &old_current),
+            async {
+                waiting.await.unwrap();
+                let new_revision = fence.changed();
+                let fresh = read_current(|| async {
+                    decode_preferences(&envelope(vec![vec![0x48, 1, 0x78, 0]], vec![]))
+                }, &|| fence.current(new_revision)).await.unwrap();
+                assert_eq!(fresh.hide_store_broadcast, Some(true));
+                assert_eq!(fresh.disable_microtrailers, Some(false));
+
+                // Fresh read completes first, old read has opposite pair.
+                deliver.send(envelope(vec![vec![0x48, 0, 0x78, 1]], vec![])).unwrap();
+                fresh
+            }
+        );
+        assert!(matches!(old, Err(reason) if reason == EXPIRED));
+        assert_eq!(fresh.hide_store_broadcast, Some(true));
+        assert_eq!(fresh.disable_microtrailers, Some(false));
+    }
+
 }

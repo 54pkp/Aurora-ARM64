@@ -577,4 +577,136 @@ mod tests {
             assert!(rx.try_recv().is_err());
         }
     }
+
+    fn scoped_review_page(label: &str, helpful: u32) -> model::AppReviews {
+        model::AppReviews {
+            label: label.into(),
+            cursor: Some("same-opaque-cursor".into()),
+            items: vec![model::AppReview {
+                id: "same-row-id".into(),
+                helpful,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn w53_m54w_completed_page_discarded_if_view_retires_before_publish() {
+        let (sink, rx) = fixture_sink();
+        let mut scope = Scope::default();
+        let old_view = Arc::new(());
+        let old_request = Arc::downgrade(&old_view);
+        scope.start_store(origin(), old_request.clone(), async {
+            Ok(scoped_review_page("App A English", 47))
+        });
+        let settled = scope.next().await; // Actively completed, not a cancelled future.
+        assert!(matches!(&settled, Completion::Store { event: Some(_), .. }));
+        // Change title/language before actor publication. The new view sees
+        // identically-shaped IDs/cursor, but its own request and vote count.
+        let new_view = Arc::new(());
+        let new_request = Arc::downgrade(&new_view);
+        scope.start_store(origin(), new_request.clone(), async {
+            Ok(scoped_review_page("App B French", 0))
+        });
+        scope.start_store(origin(), new_request.clone(), async {
+            panic!("duplicate transport for the same scoped read")
+        });
+        drop(old_view);
+        assert_eq!(scope.finish(settled, Some(origin()), &sink), None);
+        assert!(rx.try_recv().is_err(), "retired view published after its future settled");
+        let fresh = scope.next().await;
+        assert_eq!(scope.finish(fresh, Some(origin()), &sink), None);
+        assert!(matches!(rx.try_recv().unwrap(), Event::AppReviewsScoped { request, result: Ok(page) }
+            if request.ptr_eq(&new_request) && !request.ptr_eq(&old_request)
+                && page == scoped_review_page("App B French", 0)));
+        assert!(rx.try_recv().is_err());
+        assert!(scope.store_pending.is_empty());
+        assert!(scope.jobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn w53_m54w_live_view_alone_does_not_authorize_old_account_or_login_page() {
+        let prior = origin();
+        for current in [
+            Origin { viewer: prior.viewer + 1, ..prior },
+            Origin { login: prior.login + 1, ..prior },
+        ] {
+            let (sink, rx) = fixture_sink();
+            let mut scope = Scope::default();
+            let old_view = Arc::new(());
+            scope.start_store(prior, Arc::downgrade(&old_view), async {
+                Ok(scoped_review_page("retired account/connection", 19))
+            });
+            let settled = scope.next().await;
+            assert!(matches!(&settled, Completion::Store { event: Some(_), .. }));
+            // Keep the old view alive deliberately to exercise the independent
+            // actor gate, not the weak-request guard. Same app, same cursor.
+            assert_eq!(scope.finish(settled, Some(current), &sink), None);
+            assert!(rx.try_recv().is_err(), "live UI ticket leaked a retired origin result");
+            let current_view = Arc::new(());
+            let current_ticket = Arc::downgrade(&current_view);
+            scope.start_store(current, current_ticket.clone(), async {
+                Ok(scoped_review_page("current account/connection", 2))
+            });
+            let fresh = scope.next().await;
+            assert_eq!(scope.finish(fresh, Some(current), &sink), None);
+            assert!(matches!(rx.try_recv().unwrap(), Event::AppReviewsScoped { request, result: Ok(page) }
+                if request.ptr_eq(&current_ticket) && page == scoped_review_page("current account/connection", 2)));
+            assert!(scope.store_pending.is_empty());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn w53_m54w_store_page_and_other_title_ticket_do_not_authorize_delete() {
+        let (sink, rx) = fixture_sink();
+        let mut scope = Scope::default();
+        let (first, second) = (42, 43);
+        let existing = Arc::new(());
+        let empty = Arc::new(());
+        for (app, ticket, review) in [
+            (first, &existing, Some(model::UserReview { app_id: first, ..Default::default() })),
+            (second, &empty, None),
+        ] {
+            let (order, _) = scope.begin_own_read(app).unwrap();
+            assert_eq!(scope.finish(Completion::Own {
+                origin: origin(), app, order,
+                event: Some(Event::MyReview { app_id: app, ticket: ticket.clone(), result: Ok(review.clone()) }),
+            }, Some(origin()), &sink), None);
+            assert!(matches!(rx.try_recv().unwrap(), Event::MyReview { app_id, ticket: admitted, result: Ok(row) }
+                if app_id == app && Arc::ptr_eq(&admitted, ticket) && row == review));
+        }
+
+        let store_view = Arc::new(());
+        let store_request = Arc::downgrade(&store_view);
+        scope.start_store(origin(), store_request.clone(), async {
+            Ok(scoped_review_page("second title with public rows", 11))
+        });
+        let page = scope.next().await;
+        assert_eq!(scope.finish(page, Some(origin()), &sink), None);
+        assert!(matches!(rx.try_recv().unwrap(), Event::AppReviewsScoped { request, result: Ok(page) }
+            if request.ptr_eq(&store_request) && page == scoped_review_page("second title with public rows", 11)));
+
+        assert!(scope.begin_own_write(second, &store_view, true).is_none());
+        assert!(scope.begin_own_write(second, &existing, true).is_none());
+        assert!(scope.begin_own_write(second, &empty, true).is_none());
+        assert!(scope.begin_own_write(first, &empty, true).is_none());
+        let order = scope.begin_own_write(first, &existing, true).unwrap();
+        assert!(scope.begin_own_read(first).is_none());
+        let request = Arc::new(());
+        assert_eq!(scope.finish(Completion::Own {
+            origin: origin(), app: first, order,
+            event: Some(Event::ReviewSaved {
+                app_id: first, request: request.clone(), deleted: true,
+                result: Err("synthetic deletion not confirmed".into()),
+            }),
+        }, Some(origin()), &sink), Some(first));
+        assert!(matches!(rx.try_recv().unwrap(), Event::ReviewSaved {
+            app_id, request: got, deleted: true, result: Err(_),
+        } if app_id == first && Arc::ptr_eq(&got, &request)));
+        assert!(scope.begin_own_write(first, &existing, true).is_none());
+        assert!(scope.begin_own_write(second, &empty, false).is_some(), "B retains its post-only authorization");
+        assert!(rx.try_recv().is_err());
+    }
 }

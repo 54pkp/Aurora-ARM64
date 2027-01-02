@@ -1030,6 +1030,83 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
 
+
+    #[test]
+    fn m54s_scoped_game_to_shortcut_keeps_each_wrapped_command_owned() {
+        let _serial = EMULATION_TEST_LOCK.lock().unwrap();
+        let mut policies = PolicyStore::default();
+        let oled = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckOled);
+        let custom = DeviceEmulationPolicy::custom(BTreeMap::from([
+            ("SYNTHETIC_GAME_MAPPING".into(), "only-c".into()),
+            ("STEAM_COMPAT_DATA_PATH".into(), "must-not-replace".into()),
+        ]));
+        assert!(policies.set(42, oled.clone()));
+        assert!(policies.set(99, custom.clone()));
+        let inspect = |cmd: &Command| {
+            cmd.get_envs().map(|(k,v)| (k.to_string_lossy().into_owned(),
+                v.map(|v| v.to_string_lossy().into_owned()))).collect::<BTreeMap<_,_>>()
+        };
+        let game = |app: u32, name: &str, opts: &str, policy: DeviceEmulationPolicy| {
+            let options = UserOptions::parse(opts);
+            let dir = PathBuf::from(format!("synthetic/{name}/cwd"));
+            let mut command = Command::new(format!("synthetic/{name}/game"));
+            command.current_dir(&dir).args(["--existing", "two words"])
+                .env("STEAM_COMPAT_DATA_PATH", format!("synthetic/{name}/prefix"))
+                .env("DXVK_HDR", "1").env_remove("SYNTHETIC_REMOVED");
+            let mut cmd = options.wrap(command);
+            let guard = apply_for_scoped_launch(app, &policy, opts, &mut cmd);
+            assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
+            assert_eq!(cmd.get_program(), OsStr::new("synthetic-wrapper"));
+            let argv: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert_eq!(argv, vec![String::from("--local"), format!("synthetic/{name}/game"),
+                "--existing".into(), "two words".into()]);
+            (cmd, guard)
+        };
+        let (a, old) = game(42, "a", "SteamOS=0 env_unused=1 synthetic-wrapper --local %command%",
+            policies.get(42));
+        let a_env = inspect(&a);
+        assert_eq!(a_env[ENV_STEAM_OS].as_deref(), Some("0"));
+        assert_eq!(a_env[ENV_STEAM_DECK].as_deref(), Some("1"));
+        assert_eq!(a_env[ENV_SDL_STEAM_VIRTUAL_PAD].as_deref(), Some("1"));
+
+        // A distinct non-Steam shortcut has no saved device policy. Its own
+        // explicit label mapping and prefix are not the previous game's.
+        let (b, current) = game(77, "b",
+            "SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1 synthetic-wrapper --local %command%",
+            policies.get(77));
+        let b_env = inspect(&b);
+        assert_eq!(b_env, BTreeMap::from([
+            ("STEAM_COMPAT_DATA_PATH".into(), Some("synthetic/b/prefix".into())),
+            ("DXVK_HDR".into(), Some("1".into())),
+            ("SYNTHETIC_REMOVED".into(), None),
+            (ENV_SDL_BUTTON_LABELS.into(), Some("1".into())),
+        ]));
+        assert_eq!(active_state_snapshot().active_game(), Some("app:77"));
+        assert!(active_state_snapshot().applied_keys().is_empty());
+        drop(old); // Earlier pre-spawn cancellation cannot retire B.
+        assert_eq!(active_state_snapshot().active_game(), Some("app:77"));
+        assert_eq!(inspect(&a), a_env);
+        assert_eq!(inspect(&b), b_env);
+        let (c, next) = game(99, "c", "synthetic-wrapper --local %command%",
+            policies.get(99));
+        assert_eq!(inspect(&c), BTreeMap::from([
+            ("STEAM_COMPAT_DATA_PATH".into(), Some("synthetic/c/prefix".into())),
+            ("DXVK_HDR".into(), Some("1".into())),
+            ("SYNTHETIC_REMOVED".into(), None),
+            ("SYNTHETIC_GAME_MAPPING".into(), Some("only-c".into())),
+        ]));
+        drop(current);
+        assert_eq!(active_state_snapshot().active_game(), Some("app:99"));
+        assert_eq!(active_state_snapshot().applied_keys(), &BTreeSet::from(["SYNTHETIC_GAME_MAPPING".into()]));
+        drop(next);
+        assert!(!active_state_snapshot().is_active());
+        assert_eq!(inspect(&a), a_env);
+        assert_eq!(inspect(&b), b_env);
+        assert_eq!(policies.get(42), oled);
+        assert_eq!(policies.get(99), custom);
+        assert!(policies.get(77).is_default());
+    }
+
     #[test]
     fn m33c_emulation_exit_is_bound_to_the_exact_spawn_in_either_order() {
         let entry = |app, pid| {

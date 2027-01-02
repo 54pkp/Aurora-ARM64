@@ -3082,3 +3082,120 @@ fn m49s_reconnect_same_generation_number_new_birth_retires_claim_before_cooldown
     assert!(queue.accepted_entry(fresh, at(351)).is_some());
     assert!(queue.take(at(351)).is_empty());
 }
+
+#[cfg(test)]
+#[test]
+fn m54s_overlapping_haptics_keep_device_and_sleep_boundaries() {
+    use crate::vpad::LinkRecovery;
+    use std::{cell::RefCell, sync::Mutex};
+    use super::{HapticIntent, HapticOrigin, HapticQueue, HapticSide, TouchpadHaptic};
+
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let route = |id: &str| Some(id.to_owned());
+    let keyboard_revision = super::OSK_HAPTIC_REVISION.load(std::sync::atomic::Ordering::Acquire);
+    let ui = HapticIntent {
+        side: HapticSide::Left, kind: TouchpadHaptic::PressClick, origin: HapticOrigin::GlobalUi,
+    };
+    let key = HapticIntent {
+        side: HapticSide::Right, kind: TouchpadHaptic::KeyCross,
+        origin: HapticOrigin::Keyboard(HapticUiStrength::Low, keyboard_revision),
+    };
+    let mailbox = Mutex::new(HapticQueue::default());
+    let (mut first, mut second) = (AcceptedMotor::default(), AcceptedMotor::default());
+    let (mut game_a, mut game_b) = (LinkRecovery::default(), LinkRecovery::default());
+    game_a.game_scope(42, Some((1, 7)));
+    game_b.game_scope(43, Some((1, 7)));
+    let log = RefCell::new(Vec::new());
+    let record = |tag, ms, motors, len| log.borrow_mut().push((tag, ms, motors, len));
+    let scale = |pct| move |(a, b)| {
+        super::scale_rumble_motors(RumbleConfig { intensity_pct: pct, ..Default::default() }, true, a, b)
+    };
+    let raw = (1000, 2000);
+    let (ta, ma, true) = game_a.observe_game(Some((raw, true)), (0, 0, 0), scale(50)).unwrap() else { panic!() };
+    let sa = MotorSource::Game { origin: 1, ticket: ta };
+    let (tb, mb, true) = game_b.observe_game(Some((raw, true)), (0, 0, 0), scale(50)).unwrap() else { panic!() };
+    let sb = MotorSource::Game { origin: 2, ticket: tb };
+    for (motor, source, signal, tag, motors) in [
+        (&mut first, sa, game_a.owner_signal(), "A-game", ma),
+        (&mut second, sb, game_b.owner_signal(), "B-game", mb),
+    ] {
+        assert!(motor.write(source, MotorTransport::Sdl, motors, 120, at(0), || {
+            record(tag, 0, motors, 120);
+            Some(at(0))
+        }).accepted());
+        motor.bind_game(source, signal.unwrap());
+    }
+    // Independent controller B's game effect is allowed to overlap A's UI motor.
+    let cursor_a = first.cursor();
+    let play = |motor: &mut AcceptedMotor, tag, ms, intent: HapticIntent| {
+        let generation = mailbox.lock().unwrap().generation;
+        let playback = intent.prepare(HapticUiStrength::High, keyboard_revision, generation).unwrap();
+        let (l, r, len) = playback.motors;
+        assert!(playback.submit_in(&mailbox, || motor.write(MotorSource::Other,
+            MotorTransport::Sdl, (l, r), len, at(ms), || {
+                record(tag, ms, (l, r), len);
+                Some(at(ms))
+            }).accepted()));
+        playback
+    };
+    mailbox.lock().unwrap().bind(route("A"));
+    let old_ui = play(&mut first, "A-ui", 1, ui);
+    let old_key = play(&mut first, "A-key", 2, key);
+    assert!(game_a.prepare_game_poll((0, 0, 0), true));
+    assert!(second.can_refresh_game(sb, at(2)));
+    assert_eq!(first.write_pending_evdev(cursor_a, sa, ma, 120, at(3),
+        || panic!("old A driver upload must not replace accepted UI")), MotorWrite::Blocked);
+    first.reconcile_game(at(3), |_, _| None, |_, _| panic!("game A stop cannot replace A keyboard"));
+
+    // Switch the current input to B, then change Off/On without a reader poll.
+    {
+        let mut q = mailbox.lock().unwrap();
+        q.bind(route("B"));
+        let stale_b = ui.prepare(HapticUiStrength::High, keyboard_revision, q.generation).unwrap();
+        assert!(key.prepare(HapticUiStrength::Off, keyboard_revision, q.generation).is_none());
+        q.retire_all(); // same mailbox primitive used by global Off and sleep
+        drop(q);
+        for stale in [old_ui, old_key, stale_b] {
+            assert!(!stale.submit_in(&mailbox, || panic!("retired route or gain reached the driver")));
+        }
+    }
+    assert!(game_b.prepare_game_poll((1, 0, 0), false));
+    assert!(game_b.observe_game(Some((raw, true)), (1, 0, 0), scale(0)).is_none());
+    second.reconcile_game(at(4), |_, k| game_b.game_motors(k), |m, d| {
+        record("B-zero-rejected", 4, m, d);
+        false
+    });
+    assert!(game_b.prepare_game_poll((1, 0, 0), true));
+    assert!(game_b.observe_game(Some((raw, false)), (1, 0, 0), scale(75)).is_none());
+    let (fresh, motors, true) = game_b.observe_game(Some((raw, true)), (1, 0, 0), scale(75)).unwrap() else { panic!() };
+    let fresh = MotorSource::Game { origin: 2, ticket: fresh };
+    assert_ne!(fresh, sb);
+    assert!(second.write(fresh, MotorTransport::Sdl, motors, 120, at(5), || {
+        record("B-fresh", 5, motors, 120);
+        Some(at(5))
+    }).accepted());
+    second.bind_game(fresh, game_b.owner_signal().unwrap());
+    second.reconcile_game(at(21), |_, k| game_b.game_motors(k), |_, _| panic!("old zero retry touched new game"));
+
+    let asleep = ui.prepare(HapticUiStrength::High, keyboard_revision, mailbox.lock().unwrap().generation).unwrap();
+    mailbox.lock().unwrap().retire_all();
+    assert!(game_b.stop_rumble());
+    second.reconcile_game(at(22), |_, k| game_b.game_motors(k), |m, d| {
+        record("B-suspend", 22, m, d);
+        true
+    });
+    second.reconcile_game(at(125), |_, _| Some(raw), |_, _| panic!("deadline emitted a second zero"));
+    assert!(game_b.observe_game(Some((raw, false)), (1, 0, 0), scale(75)).is_none());
+    assert!(!asleep.submit_in(&mailbox, || panic!("pre-suspend claim survived on same B")));
+    let _ = play(&mut second, "B-post-wake", 126, ui);
+    second.release_sdl(at(154), |_| false, || panic!("natural UI deadline is not an explicit stop"));
+    assert!(second.lease.is_none());
+
+    assert_eq!(log.into_inner(), [
+        ("A-game", 0, (500, 1000), 120), ("B-game", 0, (500, 1000), 120),
+        ("A-ui", 1, (0x8500, 0), 28), ("A-key", 2, (0, 4301), 14),
+        ("B-zero-rejected", 4, (0, 0), 0), ("B-fresh", 5, (750, 1500), 120),
+        ("B-suspend", 22, (0, 0), 0), ("B-post-wake", 126, (0x8500, 0), 28),
+    ]);
+}

@@ -496,6 +496,13 @@ impl Gate {
             self.guide_chord = self.held & Key::Guide.mask() != 0;
             return self.send_chord(ChordTrigger::QuickAccess, Key::Quick, now);
         }
+        // Back owns this still-unsent Guide tap even after physical Guide up.
+        // Retire its deadline through the existing bounded release drain;
+        // mapped or already-dispatched drawers retain their Back semantics.
+        if down && key == Key::East && within_guide_window && !self.visible && !self.open_sent {
+            self.guide_chord = true;
+            return self.closed(now);
+        }
         // The D-Bus partner may follow a short Guide release by one packet.
         // Consume exactly one partner, including A/RB, before the menu timer.
         if down && within_guide_window && !self.guide_chord

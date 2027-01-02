@@ -3164,4 +3164,123 @@ mod tests {
         ]);
         assert!(m.grant_microphone(rejoined).contains(&Action::Transmit(true)), "only fresh consent on the new visit can transmit");
     }
+    #[test]
+    fn m54w_crossed_end_timeout_and_device_receipts_cannot_retire_replacement() {
+        // Each case uses the authenticated reducer, including exact terminal
+        // actions. The runner settles peer cleanup and rejects unbound wire
+        // IDs before dispatch; this test does not simulate such a receipt.
+        for mode in 0..3 {
+            let mut m = scoped_machine();
+            let session = m.session_scope().unwrap();
+            let old;
+            if mode == 2 {
+                assert_eq!(op(&mut m, VoiceOp::CallFriend(FRIEND)), [Action::Connect]);
+                old = m.call_scope().unwrap();
+                assert!(link_up(&mut m).contains(&Action::RingTimer));
+                assert!(reply(&mut m, Reply::Requested(Ok(55))).is_empty());
+                assert_eq!(phase(&m), Some(CallPhase::Ringing));
+            } else {
+                in_friend(&mut m);
+                old = m.call_scope().unwrap();
+                assert!(m.grant_microphone(old).contains(&Action::Transmit(true)));
+                assert!(m.handle_call(old, Input::Engine(
+                    EngineEvent::NoSpeakers("synthetic old route".into()))).is_empty());
+            }
+
+            let old_end = Notice::Ended { voice_chat: 55 };
+            let closed = match mode {
+                0 => op(&mut m, VoiceOp::Leave),
+                1 => notice(&mut m, old_end.clone()),
+                _ => m.handle_call(old, Input::RingTimeout),
+            };
+            let why = if mode == 2 { CallEnd::NoAnswer } else { CallEnd::Finished };
+            let terminal = if mode == 1 { Action::FriendEndedRemotely(old) } else { Action::EndCall(old) };
+            let mut expected = vec![
+                Action::Transmit(false), Action::StopEngine, terminal, Action::Ended(why),
+            ];
+            if mode == 2 { expected.push(Action::Ring(false)); }
+            assert_eq!(closed, expected);
+            // The other side's hangup and an already queued timeout settle
+            // only the original attempt. No second StopEngine or EndCall.
+            assert!(op(&mut m, VoiceOp::Leave).is_empty());
+            assert!(notice(&mut m, old_end.clone()).is_empty());
+            assert!(m.handle_call(old, Input::RingTimeout).is_empty());
+            assert!(m.call_scope().is_none() && !m.microphone_authorized());
+
+            let retiring = Notice::CallRequested { voice_chat: 56, from: OTHER };
+            let arriving = Notice::CallRequested { voice_chat: 57, from: FRIEND };
+            assert_eq!(notice(&mut m, retiring.clone()), [Action::Ring(true)]);
+            let expired = m.invitation(OTHER).unwrap();
+            assert!(notice(&mut m, arriving).is_empty());
+            let fresh = m.invitation(FRIEND).unwrap();
+            assert!(m.retire_invite(session, expired).is_empty(),
+                "expiring one invite must not silence its live neighbor");
+            assert!(notice(&mut m, retiring).is_empty());
+            assert!(m.invitation(OTHER).is_none());
+            assert!(m.retire_invite(session, expired).is_empty());
+            assert!(op(&mut m, VoiceOp::Accept(expired)).is_empty());
+            assert!(op(&mut m, VoiceOp::Decline(expired)).is_empty());
+            assert_eq!(m.invitation(FRIEND), Some(fresh));
+
+            assert_eq!(op(&mut m, VoiceOp::Accept(fresh)), [
+                Action::AnswerCall { friend: FRIEND, voice_chat: 57, accept: true },
+                Action::Ring(false),
+            ]);
+            let new = m.call_scope().unwrap();
+            assert_eq!((new.session, new.target), (old.session, old.target));
+            assert_ne!(new.generation, old.generation);
+            assert!(reply(&mut m, Reply::Reported(Ok(()))).is_empty(),
+                "an Answer receipt is outstanding, not Report");
+            assert_eq!(reply(&mut m, Reply::Answered(Ok(()))), [Action::Connect]);
+            assert_eq!(link_up(&mut m), [Action::Report { voice_chat: 57, session: SESSION }]);
+            for stale in [
+                Input::Reply(Reply::Reported(Ok(()))),
+                Input::Reply(Reply::Reported(Err("late report".into()))),
+                Input::Engine(EngineEvent::Failed("late transport".into())),
+                Input::Engine(EngineEvent::Connected),
+                Input::RingTimeout,
+            ] {
+                assert!(m.handle_call(old, stale).is_empty());
+            }
+            assert!(notice(&mut m, old_end.clone()).is_empty());
+            assert!(notice(&mut m, Notice::Ended { voice_chat: expired.voice_chat }).is_empty());
+            assert!(notice(&mut m, Notice::CallResponse {
+                voice_chat: 55, from: FRIEND, accepted: true,
+            }).is_empty());
+            assert_eq!(phase(&m), Some(CallPhase::Connecting));
+            assert_eq!(m.call_scope(), Some(new));
+            assert!(m.muted() && !m.microphone_authorized());
+            assert_eq!(reply(&mut m, Reply::Reported(Ok(()))), [
+                Action::Transmit(false),
+                Action::SendStatus { voice_chat: 57, muted: true, deaf: false, no_mic: true },
+            ]);
+
+            // Real actor route-confirmation entry points, only synthetic
+            // failures and fresh/old scopes, no physical audio engagement.
+            assert!(m.handle_call(new, Input::Engine(
+                EngineEvent::NoSpeakers("synthetic new route".into()))).is_empty());
+            assert!(!m.confirmed_device(old, false));
+            assert!(!m.confirmed_device(new, true));
+            assert_eq!(m.state().call.unwrap().speaker_problem.as_deref(), Some("synthetic new route"));
+            assert!(m.handle_call(old, Input::Engine(EngineEvent::NoSpeakers("late old route".into()))).is_empty());
+            assert_eq!(m.state().call.unwrap().speaker_problem.as_deref(), Some("synthetic new route"));
+            assert!(m.confirmed_device(new, false));
+            assert!(m.state().call.unwrap().speaker_problem.is_none());
+            assert!(m.confirmed_input_capture(old).is_none());
+            assert!(m.confirmed_input_capture(new).is_none(), "a route is not capture consent");
+            assert!(m.muted() && !m.microphone_authorized());
+            assert!(m.grant_microphone(old).is_empty());
+
+            // The actual current call can still end normally; a duplicate
+            // remote terminal notification cannot acquire a second action.
+            assert_eq!(notice(&mut m, Notice::Ended { voice_chat: 57 }), [
+                Action::Transmit(false), Action::StopEngine, Action::FriendEndedRemotely(new),
+                Action::Ended(CallEnd::Finished),
+            ]);
+            assert!(op(&mut m, VoiceOp::Leave).is_empty());
+            assert!(m.handle_call(new, Input::RingTimeout).is_empty());
+            assert!(m.call_scope().is_none() && m.state().incoming_tickets.is_empty());
+        }
+    }
+
 }

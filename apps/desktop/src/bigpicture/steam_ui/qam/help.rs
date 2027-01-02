@@ -2029,4 +2029,100 @@ mod tests {
         );
         textures.finish(&mut out);
     }
+
+    #[test]
+    fn m54o_wrapped_help_entry_switch_retires_old_contact_and_preserves_fresh_back() {
+        use super::super::super::super::focus::Dir;
+        let theme = ui::Theme::daylight();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 720.0));
+        let wide = Rect::from_min_size(pos2(500.0, 30.0), vec2(330.0, 650.0));
+        let narrow = Rect::from_min_size(wide.min, vec2(230.0, 650.0));
+        let guide = guide_row_id("gap12-replay");
+        let discussions = guide_row_id("help-report-discussions");
+        let support = guide_row_id("gap12-support");
+        let back = guide_row_id("help-detail-back");
+        let title = "Consulter les discussions de la communaute et revenir a l'aide.";
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut focus = Focus::default();
+        focus.current = Some(guide);
+        let mut time = 1.0;
+        let mut frame = |focus: &mut Focus, clip: Rect, ids: [Id; 2], active: bool,
+                         dir: Option<Dir>, press: bool, events: Vec<egui::Event>| {
+            time += 0.1;
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(time), events,
+                ..Default::default()
+            }, |ui| {
+                let mut body = ui.new_child(egui::UiBuilder::new()
+                    .id_salt("m54o-context-route").max_rect(clip));
+                body.set_clip_rect(clip);
+                focus.begin_drawer(&body, dir, press, |_| false, false);
+                let s = 1.5;
+                let style = ActionStyle { min_height: 76.0, gap: 16.0,
+                    font: 24.0, pad_x: 12.0, pad_y: 8.0, radius: 2.0,
+                    emphasize_focus: true };
+                let mut rows = super::super::DrawerRows { ui: &body, theme: &theme,
+                    focus, clip, span: clip.x_range(), y: clip.top(), s, active,
+                    place: Place::Page, open_style: true };
+                let first = draw_action(&mut rows, ids[0], title, true, style);
+                let first_rect = Rect::from_min_max(clip.min,
+                    pos2(clip.right(), rows.y - style.gap));
+                let second = draw_action(&mut rows, ids[1], "Back", true, style);
+                rows.focus.end(&ids, ids[1]);
+                result = Some((first, second, first_rect, rows.focus.current));
+            });
+            textures.finish(&mut out);
+            let text = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == title => Some(t),
+                _ => None,
+            }).expect("complete wrapped Help caption");
+            assert!(!text.galley.elided && text.galley.rows.len() > 1);
+            result.unwrap()
+        };
+        // Guide press is cancelled by the route replacement even if the
+        // discussions row occupies the same position and paints the same long label.
+        let first = frame(&mut focus, wide, [guide, support], true, None, false, vec![]);
+        assert_eq!(first.0, (false, true));
+        let p = first.2.center();
+        let edge = |pressed| egui::Event::PointerButton { pos: p, pressed,
+            button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        assert!(!frame(&mut focus, wide, [guide, support], true, None, false,
+            vec![egui::Event::PointerMoved(p), edge(true)]).0.0);
+        // Host enters a new Help view with fresh Focus; old input must not
+        // activate the new discussions/back rows, even with a simultaneous A.
+        focus = Focus::default();
+        focus.current = Some(back);
+        let old = frame(&mut focus, wide, [discussions, back], true, None, true, vec![edge(false)]);
+        assert_eq!(old.2, first.2);
+        assert!(!old.0.0 && !old.1.0, "retired guide contact cannot open another route");
+        assert_eq!(old.3, Some(back));
+        let idle = frame(&mut focus, narrow, [discussions, back], true, None, false, vec![]);
+        assert!(!idle.0.0 && !idle.1.0 && idle.2.width() < first.2.width());
+        let up = frame(&mut focus, narrow, [discussions, back], true, Some(Dir::Up), false, vec![]);
+        assert_eq!(up.3, Some(discussions));
+        // A covered Help painter can still register focus geometry but not
+        // open the discussion. A fresh visible A is a distinct accepted action.
+        let covered = frame(&mut focus, narrow, [discussions, back], false, None, true, vec![]);
+        assert!(!covered.0.0 && !covered.1.0);
+        let live = frame(&mut focus, narrow, [discussions, back], true, None, true, vec![]);
+        assert!(live.0.0 && !live.1.0);
+        let down = frame(&mut focus, narrow, [discussions, back], true, Some(Dir::Down), false, vec![]);
+        assert_eq!(down.3, Some(back));
+        let returned = frame(&mut focus, narrow, [discussions, back], true, None, true, vec![]);
+        assert!(returned.1.0 && !returned.0.0);
+        // No-game/root re-entry restores the original support/guide targets;
+        // a new click on the wrapped entry is not swallowed by the retired tap.
+        focus = Focus::default();
+        focus.current = Some(guide);
+        let root = frame(&mut focus, wide, [guide, support], true, None, false, vec![]);
+        assert_eq!(root.2, first.2);
+        assert!(!frame(&mut focus, wide, [guide, support], true, None, false,
+            vec![edge(true)]).0.0);
+        let fresh = frame(&mut focus, wide, [guide, support], true, None, false, vec![edge(false)]);
+        assert!(fresh.0.0 && !fresh.1.0);
+    }
+
 }

@@ -9821,6 +9821,18 @@ fn draw_attested_official_descriptor(
     }
 }
 
+// The earlier token only admits the return attempt. Re-attest the unique
+// stable source against the actual page being rendered before focus/reveal.
+fn community_restore_painted_row(
+    remote_exact: bool, returned: Option<&community_browse::RemoteOpener>,
+    filter_row: Option<&community_browse::FilterRow>,
+    page: &crate::builtin::settings::NativeCommunityPage, row: &client::CommunityLayout,
+) -> bool {
+    (remote_exact && returned.is_some_and(|opener| opener.matches_painted_row(page, row)))
+        || matches!(filter_row, Some(community_browse::FilterRow::Remote(opener))
+            if opener.matches_painted_row(page, row))
+}
+
 // Both the pre-layout continuation anchor and the actual card renderer must
 // measure the same localized metadata (including temporary read-only status).
 fn community_choose_metadata_copy(row: &client::CommunityLayout,
@@ -10087,6 +10099,8 @@ fn draw_steam_choose_config(
         ui.ctx().request_repaint();
     }
     let remote_page = picker.live_community.as_ref().and_then(|live| live.snapshot(f, scope));
+    let reviewable_ids = remote_page.as_ref().map(community_browse::reviewable_row_ids)
+        .unwrap_or_default();
 
     // Probe layout for interactive focus hit rects.
     let mut probe = cfg_paint::paint_choose_config_pill_bar(
@@ -10164,8 +10178,7 @@ fn draw_steam_choose_config(
                 for row in page.rows.iter() {
                     if !community_browse::compatible_visible(picker.catalog_search.show_all,
                         device.as_ref(), &row.controller_type) { continue; }
-                    let reviewable = community_browse::reviewable(row) && device.is_some()
-                        && matches!(page.status, Status::Ready | Status::Partial);
+                    let reviewable = reviewable_ids.contains(&row.id) && device.is_some();
                     let (title, note) = community_choose_metadata_copy(row, device.as_ref(), reviewable);
                     y = cfg_paint::choose_config_card_rect(ui.painter(), &probe,
                         y, &title, &note, None).bottom() + gap;
@@ -10367,8 +10380,7 @@ fn draw_steam_choose_config(
                     // Service metadata is not a verified VDF or a cache entry.
                     // Render its stated title/type/description only, no Apply.
                     if !community_browse::compatible_visible(picker.catalog_search.show_all, device.as_ref(), &row.controller_type) { continue; }
-                    let reviewable = community_browse::reviewable(row) && device.is_some() && online && read_allowed
-                        && matches!(page.status, Status::Ready | Status::Partial);
+                    let reviewable = reviewable_ids.contains(&row.id) && device.is_some() && online && read_allowed;
                     let (title, note) = community_choose_metadata_copy(row, device.as_ref(), reviewable);
                     // The service may match fields not present in metadata.
                     // Do not hide verified same-query rows with a second local filter.
@@ -10378,8 +10390,7 @@ fn draw_steam_choose_config(
                     // a valid preview or a download when no body is proven.
                     let rid = Id::unique(("bp-community-metadata", scope.owner, id, picker.epoch, revision,
                         row.id, row.content_handle, row.updated_at));
-                    if (remote_exact && remote_return.as_ref().is_some_and(|opener| opener.row == *row))
-                        || matches!(filter_row, Some(community_browse::FilterRow::Remote(opener)) if opener.row == *row)
+                    if community_restore_painted_row(remote_exact, remote_return.as_ref(), filter_row, page, row)
                     {
                         restore_template_focus(bp, rid);
                         let scroll = bp.scroller("page");
@@ -16977,9 +16988,9 @@ mod tests {
                     assert!(s != t!("Apply") && s != t!("Save"), "read-only review exposed {s}");
                 }
             }
-            fn replace_live_row(&mut self, row: client::CommunityLayout) {
-                // Deliver a new version on the same production query/visit,
-                // without giving paint an intervening frame to retire the row.
+            fn begin_live_head(&mut self) -> client::LayoutRequest {
+                // Request on the same real query/visit using the fixture's
+                // isolated command channel; no actual service is connected.
                 let mut actions = Vec::new();
                 let f = &mut Frame { app: self.app, actions: &mut actions, t: ui::Theme::default(),
                     s: self.scale, view: Rect::from_min_size(pos2(0.0, 0.0), vec2(2048.0, 1152.0)),
@@ -16987,9 +16998,14 @@ mod tests {
                     start: false, stick_scroll: 0.0 };
                 let scope = visit(self.bp, f, GAME).unwrap();
                 assert!(self.bp.settings.layout.live_community.as_mut().unwrap().request(f, scope, true));
-                let (key, _) = self.query(client::CommunitySort::Votes);
-                self.page(key, row);
                 assert!(actions.is_empty());
+                self.query(client::CommunitySort::Votes).0
+            }
+            fn replace_live_row(&mut self, row: client::CommunityLayout) {
+                // Deliver a new version on the same production query/visit,
+                // without giving paint an intervening frame to retire the row.
+                let key = self.begin_live_head();
+                self.page(key, row);
             }
             fn official_reply(&mut self, controller_type: &str, app: AppId) {
                 let client::Command::ReadOfficialControllerSources { owner, epoch, app_id, device, visit, reply } =
@@ -17680,6 +17696,69 @@ mod tests {
                     origin.paint_frame(Edges { confirm: true, ..Default::default() });
                     assert!(origin.bp.settings.layout.view == View::Templates && origin.bp.settings.layout.remote_review.is_none());
                     assert!(origin.commands.try_recv().is_err(), "no download, save or apply");
+                });
+
+                // A counters-only accepted head on the same real browse visit
+                // may reorder identical-looking cards without replacing the
+                // reviewed document, losing Back focus, or reviving stale reads.
+                Replay::with(scale, lang, |mut r| {
+                    r.frame(Edges::default());
+                    let (initial, _) = r.query(client::CommunitySort::Votes);
+                    let a = remote_row(73101, "M54P twin", "controller_xboxone");
+                    let b = client::CommunityLayout { author: 800009,
+                        ..remote_row(73102, "M54P twin", "controller_xboxone") };
+                    r.page_result(initial, Ok(client::CommunityPage {
+                        items: vec![b.clone(), a.clone()], next: None,
+                    }));
+                    r.frame(Edges::default());
+                    let source = LayoutDocument::parse(r#""controller_mappings" {
+                        "title" "Synthetic B source" "controller_type" "controller_xboxone"
+                        "actions" { "fixture" { "title" "M54P fixture set" } }
+                        "preset" { "name" "fixture" "group_source_bindings" {} }
+                    }"#).unwrap();
+                    r.remote_read(&b, Ok(source.clone()));
+                    r.frame(Edges::default());
+                    r.assert_b_ink(&a, &b);
+                    let counted = client::CommunityLayout { votes_up: 104, votes_down: 12, sessions: 206, ..b.clone() };
+                    let head = r.begin_live_head();
+                    assert_ne!(initial,head);
+                    // Stale reply while a new head is in flight cannot change its result.
+                    r.page(initial, remote_row(73103, STALE, "controller_xboxone"));
+                    r.page_result(head, Ok(client::CommunityPage {
+                        items: vec![a.clone(), counted.clone()], next: None,
+                    }));
+                    let detail = r.frame(Edges::default());
+                    assert!(r.bp.settings.layout.remote_review.as_ref().is_some_and(|review|
+                        review.preview.is_some()), "accepted counters are not a new reviewed body");
+                    assert!(!sees(&detail, STALE));
+                    r.assert_b_ink(&a,&counted);
+                    r.back();
+                    let chooser = r.frame(Edges { confirm: true, ..Default::default() });
+                    let returned = r.remote_card(&counted);
+                    let neighbor = r.remote_card(&a);
+                    assert_eq!(r.bp.preferred, Some(returned));
+                    assert_eq!(r.bp.focus.current, Some(returned));
+                    assert_ne!(neighbor,returned);
+                    assert!(sees(&chooser,t!("Review layout")) && !sees(&chooser,STALE));
+                    let row_rect = r.ctx.read_response(returned).unwrap().interact_rect;
+                    let other_rect = r.ctx.read_response(neighbor).unwrap().interact_rect;
+                    assert!(other_rect.top() < row_rect.top(), "the actual current painted B is below A");
+                    assert!(r.commands.try_recv().is_err(), "Back contact did not start a body read");
+                    r.frame(Edges::default());
+                    // A new explicit selection sends the refreshed row exactly,
+                    // not the opener's old count fields or a cached community item.
+                    r.remote_read(&counted, Ok(source));
+                    r.frame(Edges::default());
+                    r.assert_b_ink(&a,&counted);
+                    let waiting = r.begin_live_head();
+                    r.paint_frame(Edges { confirm: true, ..Default::default() });
+                    assert!(r.bp.settings.layout.view == View::Templates
+                        && r.bp.settings.layout.remote_review.is_none(),
+                        "head waiting retires the old detail; accepted counters do not license stale pixels");
+                    r.page_result(waiting, Ok(client::CommunityPage { items: vec![counted], next: None }));
+                    r.frame(Edges::default());
+                    assert!(r.bp.settings.layout.view == View::Templates && r.commands.try_recv().is_err(),
+                        "late head does not reopen or grant review; no write, download or apply");
                 });
             });
         };

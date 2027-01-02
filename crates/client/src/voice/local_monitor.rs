@@ -838,4 +838,63 @@ mod tests {
         let observed = read_locked(&mut r, &scope).unwrap();
         assert_eq!((observed.level, observed.monitoring), (Some(0), false));
     }
+
+    #[test]
+    fn m54w_empty_readback_and_reconnect_cannot_restore_old_monitor_or_reuse_release() {
+        let (mut r, original) = presented_worker_fixture();
+        let session = original.witness.session;
+        let old = FixtureWorker::new();
+        assert!(r.start_with(&original, 200, true, |_, _| Ok(old.clone())));
+        assert_eq!(read_locked(&mut r, &original).unwrap().phase, Phase::Starting);
+        old.sample(0, true);
+        assert_eq!(read_locked(&mut r, &original).unwrap().level, Some(0));
+        // Lost measurement is different from silence. A backend observation
+        // with no valid frame after a real sample is a one-way stop.
+        old.read.set(Readback { phase: Phase::Running, level: None, monitoring: true, released: false });
+        assert_eq!(read_locked(&mut r, &original), Some(stopped(false)));
+        assert_eq!(old.readback(), stopped(false), "the readback actually stops the worker");
+        // Even a late contradictory notification on the retired attempt
+        // must not revive the displayed level or a playback indicator.
+        old.read.set(Readback { phase: Phase::Running, level: Some(90), monitoring: true, released: false });
+        assert_eq!(read_locked(&mut r, &original), Some(stopped(false)));
+        assert!(!r.start_with(&original, 201, false, |_, _| panic!("empty sample is not release")));
+        // The actual actor disconnects before asynchronous worker teardown.
+        r.disconnect(session);
+        let session2 = VoiceSessionScope { epoch: session.epoch + 1, ..session };
+        r.bind(session2);
+        let mut w = witness_fixture(session2);
+        w.inventory += 1;
+        w.output = Some("replacement-out".into());
+        r.publish(session2, Some(w.clone()));
+        let current = Scope { witness: w, login: original.login + 1, admission: r.admission,
+            ..original.clone() };
+        r.retain(Some(&current));
+        r.publish(session, Some(original.witness.clone())); // delayed old actor
+        r.retain(Some(&original));
+        assert_eq!(read_locked(&mut r, &original), None);
+        assert_eq!(read_locked(&mut r, &current), Some(stopped(false)));
+        assert!(!r.start_with(&current, 1, true, |_, _| panic!("old worker release fence")));
+        // Both stop and actual asynchronous release have now completed.
+        old.read.set(stopped(false));
+        old.worker_released();
+        assert_eq!(read_locked(&mut r, &current), None);
+        assert!(!r.start_with(&original, 201, true, |_, _| panic!("old consent after reconnect")));
+        let next = FixtureWorker::new();
+        assert!(r.start_with(&current, 1, true, |input, output| {
+            assert_eq!(input, "synthetic-mic");
+            assert_eq!(output.as_deref(), Some("replacement-out"));
+            Ok(next.clone())
+        }));
+        r.stop_scope(&original);
+        old.sample(100, true);
+        assert_eq!(read_locked(&mut r, &current).unwrap().phase, Phase::Starting);
+        next.sample(7, true);
+        let fresh = read_locked(&mut r, &current).unwrap();
+        assert_eq!((fresh.level, fresh.monitoring), (Some(7), true));
+        r.stop_scope(&current);
+        assert_eq!(read_locked(&mut r, &current), Some(stopped(false)));
+        next.worker_released();
+        assert_eq!(read_locked(&mut r, &current), Some(stopped(true)));
+        assert!(!r.start_with(&current, 1, false, |_, _| panic!("replayed reconnect gesture")));
+    }
 }

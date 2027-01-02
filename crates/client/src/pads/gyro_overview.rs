@@ -366,4 +366,100 @@ mod tests {
         assert!(!one.allows(crate::pads::ScopedGyroMode::AsRightStick));
         assert!(two.allows(crate::pads::ScopedGyroMode::AsRightStick));
     }
+
+    #[test]
+    fn m54s_gyro_mode_roundtrip_keeps_response_and_gate_per_game_and_set() {
+        use crate::input_config::{NativeAxisGroup, ScopedAxisTuning, ScopedGyroGate, ScopedGyroResponse};
+        use crate::pads::gyro::GyroActivation;
+        use crate::pads::ScopedGyroMode::{AsMouse, AsRightStick, Off};
+
+        let now = ActionDeviceInstant::now();
+        let pad_id = endpoint("one", 1, "sdl3:9");
+        let snapshot = detection(vec![pad("one", "SDL3", true)]);
+        let roster =
+            roster_with_outputs(now, vec![(pad_id.clone(), GyroOutputCapability::NativePad)]);
+        let GyroOverview::Ready(selected) = overview(&snapshot, Some(&pad_id), Some(&roster), now)
+        else {
+            panic!("fixture must expose the same exact scoped endpoint");
+        };
+        let outputs = roster.3[0];
+        let scope = |app: u32, name: &str, index: u64| {
+            serde_json::json!({
+                "scope_version": 2, "owner": 76561197960265729_u64, "account": 1,
+                "login_epoch": 7, "game": app, "choice": "Auto",
+                "layout_sha256": "a".repeat(64), "copy_sha256": "b".repeat(64),
+                "device": selected.identity(),
+                "gyro_set_version": 1, "set": name, "index": index
+            })
+        };
+        let main = scope(42, "Aim", 0);
+        let sibling = scope(42, "Explore", 1);
+        // Same UI label and same device; neither is permission to borrow
+        // the first game's activation or response.
+        let other = scope(84, "Aim", 0);
+        let response = |sensitivity, deadzone| ScopedGyroResponse {
+            sensitivity_pct: Some(sensitivity),
+            deadzone_deg_s: Some(deadzone),
+        };
+        let mouse = response(135, 5);
+        let stick = response(210, 14);
+        let defaults = ScopedAxisTuning::default();
+        let mut aim = ScopedAxisTuning {
+            gyro_mode: AsMouse,
+            gyro_gate: Some(ScopedGyroGate {
+                activation: GyroActivation::ButtonHold,
+                button_mask: 0x0200,
+            }),
+            ..defaults
+        };
+        assert!(aim.set_gyro_response(AsMouse, mouse));
+        assert!(aim.set_gyro_response(AsRightStick, stick));
+        let explore = ScopedAxisTuning {
+            gyro_mode: AsRightStick,
+            gyro_gate: Some(ScopedGyroGate {
+                activation: GyroActivation::ButtonNotHeld,
+                button_mask: 0x0100,
+            }),
+            gyro_stick_response: response(65, 1),
+            ..defaults
+        };
+        let other_aim = ScopedAxisTuning {
+            gyro_mode: AsMouse,
+            gyro_gate: Some(ScopedGyroGate {
+                activation: GyroActivation::LeftTriggerPull,
+                button_mask: 0,
+            }),
+            gyro_mouse_response: response(310, 21),
+            ..defaults
+        };
+        let mut games = [Vec::new(), Vec::new()];
+        assert!(NativeAxisGroup::set(42, &mut games[0], &main, defaults, aim));
+        assert!(NativeAxisGroup::set(42, &mut games[0], &sibling, defaults, explore));
+        assert!(NativeAxisGroup::set(84, &mut games[1], &other, defaults, other_aim));
+
+        for mode in [AsRightStick, Off, AsMouse] {
+            assert!(outputs.allows(mode));
+            let expected = aim;
+            aim.gyro_mode = mode;
+            assert!(NativeAxisGroup::set(42, &mut games[0], &main, expected, aim));
+
+            // Save/reopen the real scoped wire rows, not just cloned structs.
+            let disk = serde_json::to_string(&games).unwrap();
+            games = serde_json::from_str(&disk).unwrap();
+            assert_eq!(NativeAxisGroup::desired(84, &games[1], &other), Some(other_aim));
+            assert_eq!(NativeAxisGroup::desired(84, &games[1], &main), None);
+            assert_eq!(NativeAxisGroup::desired(42, &games[0], &sibling), Some(explore));
+            let reopened = NativeAxisGroup::desired(42, &games[0], &main).unwrap();
+            assert_eq!(reopened.gyro_mode, mode);
+            assert_eq!(reopened.gyro_gate, expected.gyro_gate);
+            assert_eq!(reopened.gyro_response(AsMouse), Some(mouse));
+            assert_eq!(reopened.gyro_response(AsRightStick), Some(stick));
+            assert_eq!(reopened.gyro_response(Off), None);
+            assert_eq!(reopened.gyro_response(mode), match mode {
+                AsMouse => Some(mouse),
+                AsRightStick => Some(stick),
+                _ => None,
+            });
+        }
+    }
 }

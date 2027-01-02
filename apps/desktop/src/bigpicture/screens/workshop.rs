@@ -971,6 +971,13 @@ impl UnsubscribeChoice {
         }
     }
 
+    fn review_label(self, target: UnsubscribeTarget) -> String {
+        match self {
+            Self::Cancel => self.label().to_owned(),
+            Self::Keep => format!("{} · #{}", self.label(), target.item),
+        }
+    }
+
     fn focus_id(self, target: UnsubscribeTarget) -> Id {
         let key = match self {
             Self::Cancel => "ws-unsub-cancel",
@@ -1013,6 +1020,7 @@ fn draw_unsubscribe_confirmation(
     width: f32,
     scale: f32,
     target: UnsubscribeTarget,
+    target_title: &str,
     access: AccessState,
     online: bool,
     active: bool,
@@ -1037,24 +1045,42 @@ fn draw_unsubscribe_confirmation(
             theme.surface_hover,
         )
     };
-    let can_choose = online
-        && access == AccessState::Ready
-        && target.owner != 0
-        && target.app != 0
-        && target.item != 0;
     let p = ui.painter();
     let padding = (12.0 * scale).min(width * 0.1);
     let button_width = (width - 2.0 * padding).max(1.0);
     let button_x = start.x + padding;
     let radius = paint::radius(if steam { 2.0 * scale } else { 12.0 * scale });
-    let heading = p.layout(
-        t!("Unsubscribe").to_owned(),
+    // The confirmation replaces the detail page. Identify its target in
+    // the review and in Keep itself, which must be readable to activate.
+    let mut heading_job = egui::text::LayoutJob::simple(
+        format!("{} · #{}", t!("Unsubscribe"), target.item),
         w::font_semibold(17.0 * scale),
-        normal_ink,
+        egui::Color32::WHITE,
         button_width,
     );
+    heading_job.wrap.break_anywhere = true;
+    let heading = p.layout_job(heading_job);
     let heading_position = pos2(button_x, start.y + padding);
-    let mut y = heading_position.y + heading.size().y + padding;
+    let heading_rect = Rect::from_min_size(heading_position, heading.size());
+    let can_choose = online
+        && access == AccessState::Ready
+        && target.owner != 0
+        && target.app != 0
+        && target.item != 0;
+    let title = (!target_title.is_empty()).then(|| {
+        let mut job = egui::text::LayoutJob::simple(
+            target_title.to_owned(),
+            w::font_semibold(14.0 * scale),
+            egui::Color32::WHITE,
+            button_width,
+        );
+        job.wrap.break_anywhere = true;
+        job.wrap.max_rows = 2;
+        p.layout_job(job)
+    });
+    let title_position = pos2(button_x, heading_rect.bottom() + padding * 0.5);
+    let mut y = title.as_ref().map_or(heading_rect.bottom(), |text| title_position.y + text.size().y)
+        + padding;
     let mut rows = Vec::with_capacity(UnsubscribeChoice::ALL.len());
     for choice in UnsubscribeChoice::ALL {
         // Active is false during a directional move. Keep valid controls
@@ -1063,7 +1089,7 @@ fn draw_unsubscribe_confirmation(
         let enabled = choice == UnsubscribeChoice::Cancel || can_choose;
         let ink = if enabled { normal_ink } else { muted_ink };
         let mut job = egui::text::LayoutJob::simple(
-            choice.label().to_owned(),
+            choice.review_label(target),
             w::font_semibold(15.0 * scale),
             egui::Color32::WHITE,
             (button_width - 2.0 * padding).max(1.0),
@@ -1080,6 +1106,9 @@ fn draw_unsubscribe_confirmation(
     p.rect_filled(card, radius, background);
     p.rect_stroke(card, radius, Stroke::new(1.0, outline), StrokeKind::Inside);
     p.galley(heading_position, heading, normal_ink);
+    if let Some(title) = title {
+        p.with_clip_rect(card.intersect(ui.clip_rect())).galley(title_position, title, muted_ink);
+    }
 
     let mut chosen = None;
     let mut conflicting = false;
@@ -1690,6 +1719,18 @@ impl History {
         self.sub_revision = 0;
         self.sub_total = 0;
         self.sub_items.clear();
+    }
+
+    fn unsubscribe_target_title(&self, target: UnsubscribeTarget) -> &str {
+        if self.owner != target.owner || self.catalog_app != target.app {
+            return "";
+        }
+        self.detail(target.app, target.item)
+            .filter(|record| record.detail_cached)
+            .map(|record| record.title.trim())
+            .filter(|title| !title.is_empty())
+            .or_else(|| self.catalog_entry(target.app, target.item).map(|row| row.title.trim()))
+            .unwrap_or("")
     }
 
     fn unsubscribe_review_available(&self, target: UnsubscribeTarget) -> Option<bool> {
@@ -4664,8 +4705,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         let can_send = mutation_ready && !recovered
             && bp.workshop.unsubscribe_review_available(target) == Some(true)
             && !bp.workshop.detail(app, target.item).is_some_and(|r| r.pending.is_some());
+        let target_title = bp.workshop.unsubscribe_target_title(target).to_owned();
         let (bottom, decision) = draw_unsubscribe_confirmation(ui, &mut bp.focus, &f.t, f.is_steam_skin(),
-            pos2(x, y), rw, s, target, access, can_send, active && !recovered && !ui.ctx().will_discard(), bp.workshop.qa_frame.as_mut());
+            pos2(x, y), rw, s, target, &target_title, access, can_send, active && !recovered && !ui.ctx().will_discard(), bp.workshop.qa_frame.as_mut());
         if let Some(decision) = decision {
             if matches!(&decision, UnsubscribeDecision::Cancel) || (mutation_active && can_send) {
                 if let Some(command) = finish_unsubscribe(bp, target, decision, f.now) { f.app.client.send(command); }
@@ -5977,7 +6019,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
             bp.focus.begin(ui,None,true);
             let (_,decision) = draw_unsubscribe_confirmation(ui,&mut bp.focus,&theme,true,
-                pos2(10.0,8.0),480.0,1.0,target,AccessState::Ready,false,true,bp.workshop.qa_frame.as_mut());
+                pos2(10.0,8.0),480.0,1.0,target,"",AccessState::Ready,false,true,bp.workshop.qa_frame.as_mut());
             assert!(decision.is_none());
             assert!(!bp.focus.exists(keep));
             assert!(bp.workshop.qa_focus_codes(&page,keep).is_none());
@@ -6024,6 +6066,57 @@ mod tests {
     }
 
     #[test]
+    fn m54o_unsubscribe_review_identifies_equal_titles_and_missing_metadata() {
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(290.0, 365.0));
+        let title = "Atelier — édition étendue / 同名工坊素材 ".repeat(5);
+        for (item, online, name, crop_heading) in [
+            (701, true, title.as_str(), false),
+            (702, true, title.as_str(), false),
+            (703, false, "", false),
+            (704, true, "", true),
+        ] {
+            let target = UnsubscribeTarget { owner: 41, app: 11, item };
+            let mut observation = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                if crop_heading {
+                    ui.set_clip_rect(Rect::from_min_max(pos2(0.0, 57.0), screen.max));
+                }
+                focus.begin(ui, None, false);
+                let (_, decision) = draw_unsubscribe_confirmation(ui, &mut focus, &ui::Theme::default(),
+                    true, pos2(10.0, 8.0), 250.0, 1.5, target, name, AccessState::Ready, online, true, None);
+                observation = Some((
+                    decision.is_none(),
+                    focus.exists(UnsubscribeChoice::Cancel.focus_id(target)),
+                    focus.exists(UnsubscribeChoice::Keep.focus_id(target)),
+                ));
+            });
+            textures.finish(&mut out);
+            assert_eq!(observation, Some((true, true, online)),
+                "title and catalogue availability must not change the original action scope");
+            let texts: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(text) => Some(text),
+                _ => None,
+            }).collect();
+            let id_label = format!("{} · #{}", t!("Unsubscribe"), item);
+            assert!(texts.iter().any(|text| text.galley.job.text == id_label),
+                "review must show the exact item even after catalogue metadata is retired");
+            let keep_label = format!("{} · #{}", UnsubscribeChoice::Keep.label(), item);
+            assert!(texts.iter().any(|text| text.galley.job.text == keep_label),
+                "when scrolled, the action label still names the same target");
+            if name.is_empty() {
+                assert!(texts.iter().all(|text| text.galley.job.text != title));
+            } else {
+                let title_galley = &texts.iter().find(|text| text.galley.job.text == title).unwrap().galley;
+                assert!(title_galley.rows.len() <= 2 && title_galley.size().x <= 225.5);
+                assert!(title_galley.elided, "long titles must not push confirmation off the card");
+            }
+        }
+    }
+
+    #[test]
     fn bigpicture_workshop_unsubscribe_renders_both_choices_and_routes_real_input() {
         use crate::bigpicture::focus::{Dir, Focus};
         use egui::{Event as Input, PointerButton};
@@ -6067,6 +6160,7 @@ mod tests {
                                 width,
                                 1.0,
                                 target,
+                                "",
                                 access,
                                 online,
                                 active,
@@ -6094,7 +6188,7 @@ mod tests {
                 let (clip, text) = shapes
                     .iter()
                     .find_map(|s| match &s.shape {
-                        egui::Shape::Text(t) if t.galley.job.text == choice.label() => {
+                        egui::Shape::Text(t) if t.galley.job.text == choice.review_label(target) => {
                             Some((s.clip_rect, t))
                         }
                         _ => None,
@@ -6214,7 +6308,7 @@ mod tests {
                 bp.focus.begin(ui, None, false);
                 let (_, decision) = draw_unsubscribe_confirmation(
                     ui, &mut bp.focus, &theme, true, pos2(10.0, 8.0), 480.0,
-                    1.0, target, AccessState::Ready, true, true, bp.workshop.qa_frame.as_mut(),
+                    1.0, target, "", AccessState::Ready, true, true, bp.workshop.qa_frame.as_mut(),
                 );
                 assert!(decision.is_none());
             });
@@ -6483,7 +6577,7 @@ mod tests {
                 let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     bp.focus.begin(ui, None, true);
                     let (_, decision) = draw_unsubscribe_confirmation(ui, &mut bp.focus, &ui::Theme::default(),
-                        true, pos2(10.0, 8.0), 480.0, 1.0, b, AccessState::Ready, false, true, None);
+                        true, pos2(10.0, 8.0), 480.0, 1.0, b, "", AccessState::Ready, false, true, None);
                     assert!(decision.is_none());
                     assert!(!bp.focus.exists(keep) && bp.focus.exists(cancel));
                     bp.focus.end(&[cancel], cancel);

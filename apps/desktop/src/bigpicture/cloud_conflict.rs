@@ -9426,4 +9426,130 @@ mod tests {
         assert!(ms.can_apply(UseCloudWithBackup));
     }
 
+
+    #[test]
+    fn m54s_same_second_size_shortage_and_offline_require_new_choice() {
+        use ConflictAction::*;
+        use ReviewControl::{Action, Continue};
+        use model::RestoreSpace::Measured;
+        for (choice, size, text_scale) in [
+            (UseCloudWithBackup, 1.0, 1.0),
+            (KeepLocalUpload, 1.5, 1.5),
+        ] {
+            let mut report = sample_report(true);
+            let long = format!("fixture/{}slot.sav", "SyntheticDirectoryWithLongPath/".repeat(7));
+            report.conflicts[0].name = long.clone();
+            report.files[0].name = long.clone();
+            report.files[0].raw = long.clone();
+            report.conflicts[0].local_time = report.conflicts[0].cloud_time;
+            report.conflicts[0].local_size = 2049;
+            report.bind_restore_space(Measured { required: 8192, available: 16384 });
+            assert_ne!(report.conflicts[0].local_size, report.conflicts[0].cloud_size);
+            assert!(report_ready(&report));
+            let mut session = ReviewSession::open(7, 440, PathBuf::from("fixture/install"),
+                report.clone(), None, DriveLocation::Internal, 10);
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(900., 600.));
+            let source = Action(choice);
+            let source_rect = Rect::from_min_size(pos2(20., 300.), vec2(300., 56.));
+            let next_rect = Rect::from_min_size(pos2(20., 380.), vec2(300., 56.));
+            let cancel_rect = Rect::from_min_size(pos2(340., 380.), vec2(300., 56.));
+            let draw = |session: &mut ReviewSession, frame: u64, scale: f32,
+                        events: Vec<egui::Event>, presses: &[(Press,bool)],
+                        textures: &mut crate::test_textures::FrameTextures| {
+                let mut result = None;
+                let mut shown = false;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                    focused: true, time: Some(frame as f64 / 10.), events: events.clone(),
+                    ..Default::default() }, |ui| {
+                    session.observe_layout_scope(screen, size, scale, 1., frame);
+                    let pointer_allowed = session.observe_pointer_projection(&events);
+                    let id = session.presentation_identity(1, 7, 0, screen, size, true);
+                    let galley = review_wrapped(ui.painter(), &session.report.conflicts[0].name,
+                        egui::FontId::proportional(18. * scale), Color32::WHITE, 250.);
+                    assert_eq!(galley.job.text, long);
+                    assert!(!galley.elided && galley.rows.len() > 1);
+                    ui.painter().galley(pos2(20., 10.), galley, Color32::WHITE);
+                    let mut targets = vec![(Action(Cancel), cancel_rect)];
+                    for (control, rect) in [(source, source_rect), (Continue, next_rect)] {
+                        if session.control_enabled(control) { targets.push((control, rect)); }
+                    }
+                    shown = targets.iter().any(|(c,_)| *c == Continue);
+                    let ready = session.armed(frame) && !session.reconcile_painted_focus(&targets);
+                    let mut clicked = None;
+                    for (control, rect) in &targets {
+                        if ready && pointer_allowed && ui.interact(*rect,
+                            session.pointer_control_id(id,*control,*rect), Sense::click()).clicked() {
+                            clicked = Some(*control);
+                        }
+                    }
+                    let hardware = session.route_review_press_in_presentation(presses, frame,
+                        session.armed(frame), ready, ReviewPresentation::Painted(&targets), || {});
+                    result = apply_review_pointer(session, hardware, !presses.is_empty(), clicked, frame);
+                });
+                textures.finish(&mut out);
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(t) if t.galley.job.text == long && !t.galley.elided)));
+                (result,shown)
+            };
+            let press = |p| [(p,false)];
+            let at = next_rect.center();
+            let edge = |pressed| egui::Event::PointerButton { pos: at,
+                button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(2), phase, pos: at, force: None };
+            assert_eq!(draw(&mut session, 11, text_scale, vec![], &press(Press::Move(Dir::Up)), &mut textures).0,None);
+            assert_eq!(session.focused_control(), source);
+            assert_eq!(draw(&mut session, 12, text_scale, vec![], &press(Press::A), &mut textures).0,None);
+            assert_eq!(session.selected_source(),Some(choice));
+            assert_eq!(draw(&mut session, 13,text_scale,vec![],&press(Press::Move(Dir::Down)),&mut textures).0,None);
+            assert_eq!(session.focused_control(),Continue);
+            assert_eq!(draw(&mut session,14,text_scale,vec![touch(egui::TouchPhase::Start),egui::Event::PointerMoved(at),edge(true)],&[],&mut textures).0,None);
+
+            // Same opaque token, path and timestamps, differing only in bytes.
+            let mut next = report.clone();
+            next.conflicts[0].local_size += 1;
+            assert!(report_ready(&next));
+            assert!(!session.admits_dispatch(choice,7,true,Some(&next)), "same-second size drift must fence both choices");
+            session.replace_presented_report(next.clone(),15);
+            assert_eq!(draw(&mut session,15,text_scale,vec![],&press(Press::A),&mut textures),(None,false));
+            assert_eq!(draw(&mut session,16,text_scale,vec![touch(egui::TouchPhase::End),edge(false),egui::Event::PointerGone],&[],&mut textures),(None,false));
+            assert_eq!(session.focused_control(),Action(Cancel));
+            draw(&mut session,17,text_scale,vec![],&press(Press::Move(Dir::Up)),&mut textures);
+            draw(&mut session,18,text_scale,vec![],&press(Press::A),&mut textures);
+            assert_eq!(session.selected_source(),Some(choice));
+
+            // Capacity is bound to the unchanged report, not a new version.
+            let mut short = next.clone();
+            short.bind_restore_space(Measured { required: 8192, available: 8191 });
+            assert!(!session.admits_dispatch(choice,7,true,Some(&short)), "warning boundary invalidates even local consent");
+            session.refresh_presented_capacity(&short,19);
+            assert_eq!(draw(&mut session,19,text_scale+0.25,vec![],&press(Press::A),&mut textures),(None,false));
+            assert_eq!(session.focused_control(),Action(Cancel));
+            assert!(session.can_apply(KeepLocalUpload));
+            assert!(!session.can_apply(UseCloudWithBackup));
+            assert!(!session.admits_dispatch(KeepLocalUpload,7,false,Some(&short)), "network failure must reject the staged action");
+            let mut failed = short.clone();
+            failed.errors.push((long.clone(),"synthetic interrupted read".to_owned()));
+            assert!(!session.admits_dispatch(KeepLocalUpload,7,true,Some(&failed)));
+            session.refresh_presented_capacity(&next,20);
+            draw(&mut session,21,text_scale+0.25,vec![],&press(Press::Move(Dir::Up)),&mut textures);
+            draw(&mut session,22,text_scale+0.25,vec![],&press(Press::A),&mut textures);
+            assert_eq!(session.selected_source(),Some(choice));
+            draw(&mut session,23,text_scale+0.25,vec![],&press(Press::Move(Dir::Down)),&mut textures);
+            assert_eq!(session.focused_control(),Continue);
+            assert!(!session.admits_dispatch(choice,7,false,Some(&next)));
+            assert_eq!(draw(&mut session,24,text_scale+0.25,vec![],&[(Press::A,false),(Press::B,false)],&mut textures).0,Some(Cancel));
+            assert_eq!(session.selected_source(),None);
+            assert_eq!(session.focused_control(),Action(Cancel));
+            draw(&mut session,25,text_scale+0.25,vec![],&press(Press::Move(Dir::Up)),&mut textures);
+            draw(&mut session,26,text_scale+0.25,vec![],&press(Press::A),&mut textures);
+            draw(&mut session,27,text_scale+0.25,vec![],&press(Press::Move(Dir::Down)),&mut textures);
+            assert_eq!(draw(&mut session,28,text_scale+0.25,vec![],&press(Press::A),&mut textures).0,Some(choice));
+            assert!(session.admits_dispatch(choice,7,true,Some(&next)));
+            assert_eq!(draw(&mut session,29,text_scale+0.25,vec![],&press(Press::A),&mut textures).0,None);
+        }
+    }
+
 }

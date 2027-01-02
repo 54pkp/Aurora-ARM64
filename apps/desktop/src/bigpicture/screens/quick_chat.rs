@@ -1152,6 +1152,105 @@ mod tests {
     }
 
     #[test]
+    fn m54o_quick_chat_compact_preview_pages_and_reopens_without_reusing_contact() {
+        use egui::{Event, Modifiers, RawInput, TouchPhase};
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts_with(&ctx, false);
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 560.0));
+        // A narrow tray with Undo painted beside the private preview, at 150%.
+        let bounds = Rect::from_min_size(pos2(8.0, 8.0), vec2(178.0, 540.0));
+        let ((header, slots, _), scale) = fit_slot_layout(bounds, 1.5).unwrap();
+        let undo_width = (100.0 * scale).min(header.width() * 0.4).max(paint::MIN_HIT_TARGET_PX);
+        let rect = Rect::from_min_max(header.min, pos2(header.right() - undo_width, header.bottom()));
+        assert!(preview_apertures(rect).1.width() < 70.0);
+        let target = ChatTarget::Friend(101);
+        let a = slot_id(target, 4);
+        let b = slot_id(target, 5);
+        let key = Id::unique("m54o-quick-chat-compact");
+        let visit = key.with("open");
+        let reentry = key.with("reopen");
+        let stem = "Same prefix\u{540c}\u{524d}\u{7f00} ".repeat(14);
+        let first = format!("{stem}\u{7532}");
+        let second = format!("{stem}\u{4e59}");
+        assert!(first.chars().count() <= 256 && second.chars().count() <= 256);
+        let key_up = || Event::Key { key: egui::Key::PageUp, physical_key: None, pressed: true,
+            repeat: false, modifiers: Modifiers::NONE };
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(2), id: egui::TouchId(3), phase, pos: rect.center(), force: None,
+        };
+        let mut prior: Option<PhrasePreview> = None;
+        let mut draw_frame = |owner, scope, label: Option<&str>, events, lb, rb| {
+            let mut observation = None;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, focused: true,
+                ..Default::default() }, |ui| {
+                let frame = ctx.cumulative_frame_nr();
+                let ppp = ctx.pixels_per_point();
+                let browsed = if let Some(prev) = prior.as_mut() {
+                    if label.is_some() && prev.precedes(owner, scope, frame, rect, scale, ppp) {
+                        prev.browse(ui, key, lb, rb)
+                    } else { false }
+                } else { false };
+                let next = label.and_then(|label| draw_phrase_preview(
+                    ui.painter(), prior.as_ref(), scope, frame, owner, rect, scale, ppp, label,
+                ));
+                observation = next.as_ref().map(|(p, _)| (p.page, p.pages, p.owner, browsed));
+                if label.is_some() { prior = next.map(|(p, _)| p); }
+            });
+            textures.with_frame(&mut out, |_, out| {
+                let previews: Vec<_> = out.shapes.iter().filter_map(|shape| {
+                    let egui::Shape::Text(t) = &shape.shape else { return None; };
+                    (label.is_some_and(|s| t.galley.job.text == s)).then_some((t, shape.clip_rect))
+                }).collect();
+                assert_eq!(previews.len(), usize::from(label.is_some()));
+                if let Some((page, pages, _, _)) = observation {
+                    let (text, clip) = previews[0];
+                    assert!(rect.contains_rect(clip));
+                    assert!(slots.iter().all(|s| !s.intersect(clip).is_positive()));
+                    assert_eq!(text.galley.rows.len(), pages);
+                    let shown = text.galley.rows[page].rect().translate(text.pos.to_vec2());
+                    assert!(clip.contains(shown.center()), "expected paged row is not painted");
+                    if page + 1 == pages {
+                        assert_eq!(text.galley.rows[page].text().chars().last(), label.unwrap().chars().last());
+                    }
+                }
+            });
+            observation
+        };
+        let (tail, pages, _, _) = draw_frame(a, visit, Some(&first), vec![], false, false).unwrap();
+        assert!(pages >= 4 && tail == pages - 1);
+        assert_eq!(draw_frame(a, visit, Some(&first), vec![key_up()], false, false),
+            Some((tail - 1, pages, a, true)));
+        assert_eq!(draw_frame(a, visit, Some(&first), vec![touch(TouchPhase::Start)], false, false),
+            Some((tail - 1, pages, a, false)));
+        assert_eq!(draw_frame(a, visit, Some(&first), vec![touch(TouchPhase::End)], false, false),
+            Some((tail - 2, pages, a, true)));
+        for page in (0..tail - 2).rev() {
+            assert_eq!(draw_frame(a, visit, Some(&first), vec![], true, false),
+                Some((page, pages, a, true)));
+        }
+        assert_eq!(draw_frame(a, visit, Some(&first), vec![touch(TouchPhase::Start)], false, false),
+            Some((0, pages, a, false)));
+        assert_eq!(draw_frame(a, visit, Some(&first), vec![touch(TouchPhase::End)], false, false),
+            Some((tail, pages, a, true)), "one compact touch wraps from the front to the distinguishing tail");
+        assert_eq!(draw_frame(a, visit, Some(&first), vec![touch(TouchPhase::Start)], false, false),
+            Some((tail, pages, a, false)));
+        let (page, count, owner, browsed) =
+            draw_frame(b, visit, Some(&second), vec![touch(TouchPhase::End)], false, false).unwrap();
+        assert_eq!((page, owner, browsed), (count - 1, b, false));
+        assert_eq!(draw_frame(b, visit, Some(&second), vec![], true, false),
+            Some((count - 2, count, b, true)));
+        let _ = draw_frame(b, visit, Some(&second), vec![touch(TouchPhase::Start)], false, false);
+        assert!(draw_frame(b, visit, None, vec![], false, false).is_none());
+        let (page, count, owner, browsed) =
+            draw_frame(b, reentry, Some(&second), vec![touch(TouchPhase::End)], false, false).unwrap();
+        assert_eq!((page, owner, browsed), (count - 1, b, false));
+    }
+
+
+    #[test]
     fn w53_quick_chat_real_tray_previews_focused_tail_without_edit_or_send() {
         use crate::bigpicture::{Page, osk::ActivityCursor, osk_prefs::quick_chat::synthetic_snapshot};
         use egui::{Event, RawInput, TouchPhase};

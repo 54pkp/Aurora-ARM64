@@ -249,6 +249,77 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn m54w_switch_and_return_keep_reused_asset_payloads_and_confirmed_empty_scoped() {
+        use std::cell::RefCell;
+
+        let owner = 7;
+        let state = RefCell::new(crate::State::default());
+        state.borrow_mut().apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.borrow_mut().apply(&Event::Link(Link::Online));
+        let reads = Reads::default();
+        let begin = |app_id, context_id| {
+            reads.begin(ReadKey::Items(owner, app_id, context_id), || {
+                state.borrow_mut().apply(&Event::InventoryReadStarted { steam_id: owner, app_id, context_id });
+            }).unwrap()
+        };
+        let finish = |turn: ReadTurn, app_id, context_id, row: Option<(u64, u64, &str, &str)>| {
+            let items: Vec<_> = row.into_iter().map(|(class_id, amount, name, detail)| model::InventoryItem {
+                asset_id: 91,
+                context_id,
+                class_id,
+                amount,
+                name: name.into(),
+                description: vec![(detail.into(), None)],
+                ..Default::default()
+            }).collect();
+            turn.publish(|| state.borrow_mut().apply(&Event::Inventory(model::Inventory {
+                steam_id: owner, app_id, context_id, total: items.len() as u32, items, ..Default::default()
+            })))
+        };
+        let assert_row = |app_id, context_id, expected: (u64, u64, &str, &str)| {
+            let state = state.borrow();
+            let inv = &state.inventories[&(owner, app_id, context_id)];
+            assert!(!state.inventory_refreshing(owner, app_id, context_id));
+            assert_eq!((inv.steam_id, inv.app_id, inv.context_id), (owner, app_id, context_id));
+            assert!(inv.error.is_none());
+            assert_eq!((inv.total, inv.items.len()), (1, 1));
+            let item = &inv.items[0];
+            assert_eq!((item.asset_id, item.context_id), (91, context_id));
+            assert_eq!((item.class_id, item.amount, item.name.as_str(), item.description[0].0.as_str()), expected);
+        };
+
+        let initial = (10, 2, "A first", "A detail");
+        let b = (20, 5, "B same game", "B detail");
+        let c = (30, 7, "C other game", "C detail");
+        assert!(finish(begin(51, 2), 51, 2, Some(initial)));
+        assert_row(51, 2, initial);
+        let abandoned_a = begin(51, 2);
+        let b_turn = begin(51, 8);
+        let c_turn = begin(52, 2);
+        let return_a = begin(51, 2);
+        assert!(finish(c_turn, 52, 2, Some(c)));
+        assert!(finish(b_turn, 51, 8, Some(b)));
+        assert!(!finish(abandoned_a, 51, 2, Some((99, 99, "old A", "old detail"))));
+        {
+            let state = state.borrow();
+            assert!(state.inventory_refreshing(owner, 51, 2));
+            assert_eq!(state.inventories[&(owner, 51, 2)].items[0].name, initial.2);
+        }
+
+        assert!(finish(return_a, 51, 2, None));
+        {
+            let state = state.borrow();
+            assert!(!state.inventory_refreshing(owner, 51, 2));
+            let empty = &state.inventories[&(owner, 51, 2)];
+            assert_eq!((empty.steam_id, empty.app_id, empty.context_id), (owner, 51, 2));
+            assert!(empty.error.is_none() && empty.total == 0 && empty.items.is_empty());
+        }
+        assert_row(51, 8, b);
+        assert_row(52, 2, c);
+    }
+
     #[test]
     fn m44g_inventory_read_turns_retire_across_offline_and_same_viewer_reconnect() {
         let key = ReadKey::Items(7, 51, 2);

@@ -209,6 +209,88 @@ mod admitted_rank_tests {
             ("\u{304c}\u{304f}", vec![], false)];
         assert_eq!(ranked_admitted_indices("\u{304c}", &kana), [1, 2, 0]);
     }
+    #[test]
+    fn m54o_short_exact_aliases_win_top_n_without_conflating_shortcut_and_app_focus() {
+        use crate::bigpicture::screens::library_search::{GridAnchor, Query};
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        enum Key { Native(u32), Shortcut(u32), Provider(u32) }
+
+        let mut source = vec![
+            (Key::Provider(1), ("Provider Z", vec![], false)),
+            (Key::Provider(2), ("Provider B", vec![], false)),
+            (Key::Shortcut(2), ("A Rail", vec![], false)),
+            (Key::Native(8), ("A Rail", vec!["星", "星"], true)),
+        ];
+        // Real short exact matches appear *after* a long prefix population
+        // in the admitted source. No pre-sort truncation is allowed.
+        let many: Vec<_> = (0..64).map(|i| format!("A Prefix {i:02}")).collect();
+        source.extend(many.iter().enumerate()
+            .map(|(i, name)| (Key::Native(100 + i as u32), (name.as_str(), vec![], true))));
+        source.extend([
+            (Key::Native(7), ("星", vec!["A", "星 Rail", "A"], false)),
+            (Key::Shortcut(7), ("星", vec![], false)),
+            (Key::Shortcut(8), ("Ａ", vec![], false)),
+            (Key::Native(9), ("星 Rail Deluxe", vec!["Rail"], true)),
+        ]);
+
+        // The real typed admission and cross-source ranking use independent
+        // ordinals. Keep the two provider fallback rows, like a global search
+        // provider which already made its own admission decision.
+        let rank = |raw: &str, rows: &[(Key, (&str, Vec<&str>, bool))]| {
+            let q = Query::new(raw);
+            let admitted: Vec<_> = rows.iter().filter(|(id, (name, aliases, _))|
+                matches!(id, Key::Provider(_)) || q.matches_title_or_aliases(name, aliases)).collect();
+            let inputs: Vec<_> = admitted.iter().map(|(_, row)| row.clone()).collect();
+            let order = ranked_admitted_indices(raw, &inputs);
+            let ids: Vec<_> = order.into_iter().map(|i| admitted[i].0).collect();
+            assert_eq!(ids.iter().copied().collect::<std::collections::HashSet<_>>().len(), ids.len());
+            ids
+        };
+        let short = rank("Ａ", &source);
+        assert_eq!(&short[..3], &[Key::Shortcut(8), Key::Native(7), Key::Native(100)]);
+        assert_eq!(&short[short.len()-2..], &[Key::Provider(1), Key::Provider(2)]);
+        assert_eq!(short, rank(" a ", &source));
+        assert!(short.contains(&Key::Native(8)));
+        assert!(!short.contains(&Key::Shortcut(7)), "native English alias must not cross to the same-caption shortcut");
+        // Admission of the shortcut is real, not inferred from its native
+        // peer's title or AppID. Fullwidth/short exact and same name survive.
+        assert_eq!(ranked_shortcut_indices("星",
+            [(7_usize, "星", ""), (99, "星", ""), (8, "Ａ", ""), (2, "A Rail", "")].into_iter()),
+            [7, 99]);
+        let han = rank("星", &source);
+        assert_eq!(&han[..3], &[Key::Native(8), Key::Native(7), Key::Shortcut(7)]);
+        // An identical display caption and numeric ID must not become an
+        // interchangeable identity when the input is extended.
+        let shortcut = GridAnchor::at(2, 3, |i| han[i]).unwrap();
+        let native = GridAnchor::at(1, 3, |i| han[i]).unwrap();
+        let extended = rank("星 ＲＡＩＬ", &source);
+        assert_eq!(&extended[..3], &[Key::Native(7), Key::Native(9), Key::Native(8)]);
+        assert!(!extended.contains(&Key::Shortcut(7)));
+        assert_eq!(shortcut.replacement(Some(Key::Shortcut(7)), 3, |i| extended[i]),
+            Some(Key::Native(7)));
+        assert_eq!(native.replacement(Some(Key::Native(7)), 3, |i| extended[i]), None,
+            "the surviving native ID continues to own focus after rank movement");
+        assert_eq!(shortcut.replacement(None, 3, |i| extended[i]), None,
+            "a toolbar/editor focus change is never stolen");
+
+        // Equivalent duplicate alias list reordering must not alter ranking,
+        // top-N, or rebind the same numeric shortcut/native ID.
+        let native_aliases = &mut source.iter_mut().find(|(key, _)| *key == Key::Native(7)).unwrap().1.1;
+        native_aliases.reverse();
+        native_aliases.push("星 Rail");
+        assert_eq!(rank("Ａ", &source), short);
+        assert_eq!(rank("星", &source), han);
+        assert_eq!(rank("星 ＲＡＩＬ", &source), extended);
+        // A current owner loss/alias withdrawal leaves only its literal
+        // evidence. The formerly exact native row cannot keep top-N via
+        // remembered aliases or a same-caption shortcut.
+        let native_aliases = &mut source.iter_mut().find(|(key, _)| *key == Key::Native(7)).unwrap().1.1;
+        native_aliases.clear();
+        let withdrawn = rank("星 ＲＡＩＬ", &source);
+        assert_eq!(&withdrawn[..2], &[Key::Native(9), Key::Native(8)]);
+        assert!(!withdrawn.contains(&Key::Native(7)));
+    }
+
 }
 
 #[cfg(test)]
