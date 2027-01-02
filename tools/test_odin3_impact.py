@@ -88,6 +88,84 @@ class ImpactTests(unittest.TestCase):
         got, _ = self.select(head, {"aurora": [other, name]})
         self.assertEqual(got, {"aurora": [name]})
 
+
+    def test_desktop_capsule_include_owner_selects_seven_named_regressions(self):
+        # Names from the historical M54V source-derived audit; this is a
+        # selection fixture, not an observed runner inventory or Rust run.
+        fragment = "apps/desktop/src/bigpicture/steam_ui/capsule_fallback_paint.rs"
+        self.put(fragment, "fn paint_capsule() {}\n")
+        self.put("apps/desktop/src/bigpicture/steam_ui/primitives.rs",
+                 'include!("capsule_fallback_paint.rs");\n')
+        head = self.commit()
+        wanted = [
+            "bigpicture::steam_ui::primitives::w53_m46q_capsule_title_ink_tests::w53_m46q_capsule_accent_and_descender_fit_after_pixel_snap",
+            "bigpicture::steam_ui::primitives::w53_m46q_capsule_title_ink_tests::w53_m46q_capsule_at_home_portrait_minimum_keeps_visible_ink",
+            "bigpicture::steam_ui::primitives::w53_m46q_capsule_title_ink_tests::w53_m47jg_capsule_real_han_ink_is_not_replacement_glyphs",
+            "bigpicture::steam_ui::primitives::w53_m46q_capsule_title_ink_tests::w53_m46q_capsule_two_rows_keep_real_cjk_ink_inside_the_card",
+            "bigpicture::steam_ui::primitives::w53_m49x_capsule_matte_tests::cropped_fractional_matte_respects_card_corner_and_keeps_one_tint_layer",
+            "bigpicture::steam_ui::primitives::m53n_capsule_matte_witness_tests::obsolete_rect_probe_is_red_and_actual_matte_witness_covers_the_card",
+            "bigpicture::steam_ui::primitives::m53n_capsule_matte_witness_tests::square_matte_is_real_gradient_but_cannot_pose_as_a_rounded_cover",
+
+        ]
+        prefix = "bigpicture::steam_ui::"
+        negative = [prefix + "capsule_fallback_paint::tests::not_an_owner",
+                    prefix + "primitives_extra::tests::not_an_owner",
+                    prefix + "chrome::tests::unrelated",
+                    prefix + "tests::outer_parent",
+                    "unrelated::tests::paint_capsule"]
+        available = {"aurora": [*negative, *wanted, *impact.HISTORICAL, wanted[0]],
+                     "client": wanted, "headless": wanted,
+                     "i18n": list(impact.CATALOG_TESTS)}
+        got, _ = self.select(head, available)
+        self.assertEqual(got["aurora"][:len(impact.HISTORICAL)], list(impact.HISTORICAL))
+        self.assertEqual(set(got["aurora"][len(impact.HISTORICAL):]), set(wanted))
+        self.assertEqual(len(got["aurora"]), len(impact.HISTORICAL) + len(wanted))
+        self.assertEqual(got["i18n"], list(impact.CATALOG_TESTS))
+        self.assertEqual(set(got), {"aurora", "i18n"})
+
+    def test_other_literal_desktop_include_owners_are_exact(self):
+        prefix = "apps/desktop/src/bigpicture/steam_ui/"
+        scope = "bigpicture::steam_ui::"
+        pairs = [
+            ("chrome_geometry.rs", "primitives"),
+            ("chrome_paint.rs", "chrome"),
+            ("glyph_paint.rs", "glyphs"),
+            ("home_recents_paint.rs", "home"),
+
+        ]
+        for fragment, owner in pairs:
+            with self.subTest(fragment=fragment):
+                self.base = self.git("rev-parse", "HEAD")
+                self.put(prefix + fragment, "fn shared_paint() {}\n")
+                head = self.commit()
+                wanted = scope + owner + "::nested_tests::exact"
+                wrong = scope + pathlib.PurePosixPath(fragment).stem + "::tests::wrong"
+                got, _ = self.select(head, {"aurora": [wrong, wanted],
+                                            "client": [wanted]})
+                self.assertEqual(got, {"aurora": [wanted]})
+
+    def test_include_name_in_other_directory_does_not_remap(self):
+        self.put("apps/desktop/src/other/capsule_fallback_paint.rs",
+                 "fn other_paint() {}\n")
+        head = self.commit()
+        wanted = "other::capsule_fallback_paint::tests::exact"
+        wrong = "bigpicture::steam_ui::primitives::nested_tests::unrelated"
+        got, _ = self.select(head, {"aurora": [wrong, wanted]})
+        self.assertEqual(got, {"aurora": [wanted]})
+
+    def test_include_owner_rename_preserves_old_and_new_scope(self):
+        self.put("apps/desktop/src/bigpicture/steam_ui/chrome_geometry.rs",
+                 "fn shared_geometry() {}\n")
+        self.base = self.commit()
+        self.git("mv", "apps/desktop/src/bigpicture/steam_ui/chrome_geometry.rs",
+                 "apps/desktop/src/new_geometry.rs")
+        head = self.commit()
+        old = "bigpicture::steam_ui::primitives::nested_tests::old"
+        new = "new_geometry::tests::new"
+        wrong = "bigpicture::steam_ui::chrome_geometry::tests::wrong"
+        got, _ = self.select(head, {"aurora": [wrong, old, new]})
+        self.assertEqual(set(got["aurora"]), {old, new})
+
     def test_catalog_guards_cover_each_official_rust_scan_root(self):
         guards = [
             "tests::every_language_covers_all_strings",

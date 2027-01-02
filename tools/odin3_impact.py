@@ -400,7 +400,21 @@ def classify_ignored(root, head: str, suite: str, selected: list[str],
     return IgnoredReview(known, unexpected, missing, failed)
 
 
+# Literal, module-scope include! fragments in the desktop executable. Their
+# Rust tests are listed under the including module, not the fragment filename.
+# Keep the table exact: no candidate-controlled includes, paths, or execution.
+_DESKTOP_INCLUDE_OWNERS = {
+    "apps/desktop/src/bigpicture/steam_ui/capsule_fallback_paint.rs": "bigpicture::steam_ui::primitives",
+    "apps/desktop/src/bigpicture/steam_ui/chrome_geometry.rs": "bigpicture::steam_ui::primitives",
+    "apps/desktop/src/bigpicture/steam_ui/chrome_paint.rs": "bigpicture::steam_ui::chrome",
+    "apps/desktop/src/bigpicture/steam_ui/glyph_paint.rs": "bigpicture::steam_ui::glyphs",
+    "apps/desktop/src/bigpicture/steam_ui/home_recents_paint.rs": "bigpicture::steam_ui::home",
+}
+
+
 def _module(path, available):
+    if path in _DESKTOP_INCLUDE_OWNERS:
+        return "aurora", _DESKTOP_INCLUDE_OWNERS[path]
     parts = pathlib.PurePosixPath(path).parts
     if parts[:3] == ("apps", "desktop", "src") and len(parts) > 3:
         suite, rest = "aurora", parts[3:]
