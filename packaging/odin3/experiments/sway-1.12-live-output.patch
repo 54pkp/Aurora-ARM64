@@ -27,7 +27,7 @@
  	struct timespec last_presentation;
  	uint32_t refresh_nsec;
  	int max_render_time; // In milliseconds
-@@ -115,6 +121,8 @@
+@@ -118,6 +124,8 @@
  
  void output_sort_workspaces(struct sway_output *output);
  
@@ -112,7 +112,7 @@
  	if (!wlr_output_commit_state(output->wlr_output, &pending)) {
  		odin_scaling_commit(output, false);
  		sway_log(SWAY_ERROR, "Page-flip failed on output %s", output->wlr_output->name);
-@@ -321,6 +381,8 @@
+@@ -322,6 +382,8 @@
  			scene_output->WLR_PRIVATE.prev_scanout);
  		odin_scaling_commit(output, true);
  	}
@@ -121,7 +121,7 @@
  	wlr_output_state_finish(&pending);
  	return 0;
  }
-@@ -451,6 +513,8 @@
+@@ -452,6 +514,8 @@
  	wl_list_remove(&output->layout_destroy.link);
  	wl_list_remove(&output->destroy.link);
  	wl_list_remove(&output->present.link);
@@ -130,7 +130,7 @@
  	wl_list_remove(&output->frame.link);
  	wl_list_remove(&output->request_state.link);
  
-@@ -493,6 +557,13 @@
+@@ -495,6 +559,13 @@
  	physical = wlr_output_is_drm(output->wlr_output);
  #endif
  	const uint32_t flags = WLR_OUTPUT_PRESENT_HW_CLOCK | WLR_OUTPUT_PRESENT_HW_COMPLETION;
@@ -144,7 +144,7 @@
  	odin_complete(&output->odin, output_event->commit_seq,
  		(uint64_t)output_event->when.tv_sec * 1000000000ull + output_event->when.tv_nsec,
  		output->enabled && output_event->presented,
-@@ -613,6 +684,8 @@
+@@ -615,6 +686,8 @@
  	output->destroy.notify = handle_destroy;
  	wl_signal_add(&wlr_output->events.present, &output->present);
  	output->present.notify = handle_present;
@@ -171,7 +171,7 @@
  	list_add(root->outputs, output);
  
  	sway_ext_workspace_output_enable(output);
-@@ -295,6 +297,7 @@
+@@ -296,6 +298,7 @@
  	// output destroyed.
  	list_del(root->outputs, index);
  	output->enabled = false;
@@ -281,7 +281,7 @@ new file mode 100644
 diff --git a/include/sway/game_scaling.h b/include/sway/game_scaling.h
 --- a/include/sway/game_scaling.h
 +++ b/include/sway/game_scaling.h
-@@ -13,6 +13,9 @@
+@@ -21,6 +21,9 @@
  void odin_scaling_revoke(void);
  void odin_scaling_revalidate(void);
  void odin_scaling_prepare(struct sway_output *output);
@@ -457,7 +457,7 @@ diff --git a/sway/game_scaling.c b/sway/game_scaling.c
  	struct wl_resource *resource;
  	struct sway_seat *seat;
  	struct sway_output *output;
-@@ -329,6 +336,162 @@
+@@ -377,6 +384,162 @@
  	dst->x = (tw - dst->width) / 2; dst->y = (th - dst->height) / 2;
  	return true;
  }
@@ -620,7 +620,7 @@ diff --git a/sway/game_scaling.c b/sway/game_scaling.c
  static bool scaled(struct wlr_surface *s) {
  	return active && active->modified && active->surface == s;
  }
-@@ -559,6 +722,7 @@
+@@ -608,6 +771,7 @@
  static void scaling_revoke_lease(struct scaling *in, uint32_t reason, bool notify) {
  	if (!in || !in->epoch || in->restoring) return;
  	in->restoring = true;
@@ -628,7 +628,7 @@ diff --git a/sway/game_scaling.c b/sway/game_scaling.c
  	uint32_t epoch = in->epoch;
  	if (in->pending && notify) apply_rejected(in->resource, epoch, in->generation,
  		in->seq, in->mode, in->filtered, in->filter);
-@@ -665,6 +829,7 @@
+@@ -730,6 +894,7 @@
  static void surface_commit(struct wl_listener *l, void *data) {
  	struct scaling *in = wl_container_of(l, in, surface_commit);
  	odin_scaling_revalidate();
@@ -636,7 +636,7 @@ diff --git a/sway/game_scaling.c b/sway/game_scaling.c
  	if (active == in && in->limit_pending) {
  		if (!limit_role(in) || !observe_limit_buffer(in) || !geometry_same(in))
  			scaling_revoke_lease(in, GEOMETRY, true);
-@@ -676,8 +841,9 @@
+@@ -741,8 +906,9 @@
  	(void)data;
  }
  static void output_commit(struct wl_listener *l, void *data) {
@@ -647,7 +647,7 @@ diff --git a/sway/game_scaling.c b/sway/game_scaling.c
  }
  // Match wlroots 0.20.2 scale_length (rounded endpoints), source box
  // and buffer transform. Do not infer actual interpolation from a 1:1
-@@ -717,6 +883,7 @@
+@@ -782,6 +948,7 @@
  static void sampled(struct wl_listener *l, void *data) {
  	struct scaling *in = wl_container_of(l, in, sampled);
  	struct wlr_scene_output_sample_event *event = data;
@@ -655,7 +655,7 @@ diff --git a/sway/game_scaling.c b/sway/game_scaling.c
  	if (!(in == active && (in->pending || (in->limit_pending && in->limit_buffer_ready)) &&
  			event->output == in->output->scene_output)) return;
  	if (in->filtered) {
-@@ -739,6 +906,7 @@
+@@ -808,6 +975,7 @@
  // real output frame will build. Do not damage or modify other nodes.
  bool odin_scaling_prepare_filter(struct sway_output *output) {
  	struct scaling *in = active;
@@ -663,7 +663,7 @@ diff --git a/sway/game_scaling.c b/sway/game_scaling.c
  	if (!in || in->output != output || !in->filtered) return true;
  	if (!eligible(in) || !geometry_same(in) || in->filter_frame || filter_build_epoch) {
  		scaling_revoke_lease(in, SCOPE_LOST, true); return false;
-@@ -773,6 +941,7 @@
+@@ -862,6 +1030,7 @@
  static void ready(struct scaling *in);
  void odin_scaling_commit(struct sway_output *output, bool committed) {
  	struct scaling *in = active;
@@ -671,7 +671,7 @@ diff --git a/sway/game_scaling.c b/sway/game_scaling.c
  	if (!in || in->output != output || (!in->pending && !in->limit_pending)) return;
  	if (!committed) { scaling_revoke_lease(in, UNAVAILABLE, true); return; }
  	if (!in->sample || !eligible(in) || !geometry_same(in)) return;
-@@ -897,6 +1066,7 @@
+@@ -1042,6 +1211,7 @@
  	in->owner_watch = wl_event_loop_add_fd(loop, in->owner_fd, WL_EVENT_READABLE, process_lost, in);
  	in->game_watch = wl_event_loop_add_fd(loop, in->game_fd, WL_EVENT_READABLE, process_lost, in);
  	if (!in->owner_watch || !in->game_watch || !live(in->owner_fd) || !live(in->game_fd)) goto reject;

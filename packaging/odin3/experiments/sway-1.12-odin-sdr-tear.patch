@@ -715,7 +715,7 @@ diff --git a/include/sway/odin_menu.h b/include/sway/odin_menu.h
 diff --git a/sway/odin_menu.c b/sway/odin_menu.c
 --- a/sway/odin_menu.c
 +++ b/sway/odin_menu.c
-@@ -15,6 +15,7 @@
+@@ -16,6 +16,7 @@
  #include "aurora-odin-menu-v1-protocol.h"
  #include "log.h"
  #include "sway/odin_menu.h"
@@ -723,7 +723,7 @@ diff --git a/sway/odin_menu.c b/sway/odin_menu.c
  #include "sway/input/cursor.h"
  #include "sway/input/input-manager.h"
  #include "sway/input/keyboard.h"
-@@ -306,6 +307,7 @@
+@@ -332,6 +333,7 @@
  	}
  	odin_menu_mouse_leave(nav->seat);
  	active = NULL;
@@ -731,7 +731,7 @@ diff --git a/sway/odin_menu.c b/sway/odin_menu.c
  	cancel_touch(nav);
  	wl_list_remove(&nav->game_destroy.link);
  	nav->game = NULL;
-@@ -355,6 +357,10 @@
+@@ -381,6 +383,10 @@
  		cancel_touch(active);
  		aurora_odin_menu_v1_send_revoked(active->resource);
  	}
@@ -742,7 +742,7 @@ diff --git a/sway/odin_menu.c b/sway/odin_menu.c
  }
  
  bool odin_menu_shields(struct sway_seat *seat) {
-@@ -817,6 +823,7 @@
+@@ -848,6 +854,7 @@
  	wl_signal_add(&nav->seat->wlr_seat->events.destroy, &nav->destroy);
  	nav->locked_at_acquire = nav->seat->cursor->active_constraint != NULL;
  	active = nav;
@@ -761,7 +761,7 @@ diff --git a/sway/tree/output.c b/sway/tree/output.c
  
  	sway_ext_workspace_output_enable(output);
  	restore_workspaces(output);
-@@ -291,6 +292,7 @@
+@@ -292,6 +293,7 @@
  	}
  
  	sway_log(SWAY_DEBUG, "Disabling output '%s'", output->wlr_output->name);
@@ -782,7 +782,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  		pending.tearing_page_flip = true;
  
  		if (!wlr_output_test_state(output->wlr_output, &pending)) {
-@@ -371,10 +372,19 @@
+@@ -371,11 +372,20 @@
  		live_output_now() : 0;
  	output->live_submit_seq = output->wlr_output->commit_seq + 1;
  	output->live_submit_buffer = pending.buffer;
@@ -801,8 +801,9 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 +		ipc_odin_tear_committed(output, tear_ticket, output->wlr_output->commit_seq, tear_submitted);
  		// Sway and the private wlroots are pinned together. Only classify
  		// successful commits from this exact scene repaint.
+ 		odin_scaling_restore_commit(output);
  		odin_queue(&output->odin, output->wlr_output->commit_seq,
-@@ -509,6 +519,7 @@
+@@ -510,6 +520,7 @@
  }
  
  static void begin_destroy(struct sway_output *output) {
@@ -810,7 +811,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  
  	wl_list_remove(&output->layout_destroy.link);
  	wl_list_remove(&output->destroy.link);
-@@ -564,6 +575,7 @@
+@@ -566,6 +577,7 @@
  			physical && (output_event->flags & flags) == flags,
  			(output_event->flags & WLR_OUTPUT_PRESENT_ZERO_COPY) != 0);
  	}
