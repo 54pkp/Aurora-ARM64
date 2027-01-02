@@ -360,3 +360,122 @@ mod m53z_return_regression {
         }
     }
 }
+
+#[cfg(test)]
+mod m56c_provider_scope_regression {
+    use super::*;
+
+    fn visit(app: u32, item: u64, page_epoch: u64) -> DetailVisit {
+        DetailVisit {
+            owner: 41,
+            launch_epoch: 3,
+            app,
+            item,
+            language: "english",
+            page_epoch,
+            parent: None,
+        }
+    }
+
+    fn target(visit: DetailVisit) -> hub::MembershipTarget {
+        hub::MembershipTarget {
+            owner: visit.owner,
+            app: visit.app,
+            creator: 88,
+            file: visit.item,
+            kind: hub::FileKind::Items,
+        }
+    }
+
+    fn unconfirmed(visit: DetailVisit) -> Unconfirmed {
+        Unconfirmed {
+            request: WorkshopMutationTicket::new(visit.owner, visit.app, visit.item, false)
+                .unwrap(),
+            prior: PriorReceipt {
+                subscription: Some(true),
+                kept_files: false,
+            },
+        }
+    }
+
+    fn visible_ids(rows: &[(u64, DependencyEvidence)], filter: DependencyFilter) -> Vec<u64> {
+        // Matches the projection in the subscriptions painter: a local filter
+        // over accepted rows, not a replacement for a provider total or target.
+        rows.iter()
+            .filter_map(|&(id, evidence)| filter.matches(evidence).then_some(id))
+            .collect()
+    }
+
+    #[test]
+    fn game_switch_and_filtered_row_replacement_keep_the_original_read_scoped() {
+        let now = Instant::now();
+        let missing = DependencyEvidence::classify(true, false, true);
+        let unknown = DependencyEvidence::classify(false, false, true);
+        let ready = DependencyEvidence::classify(false, true, false);
+        let first_page = [(71, missing), (72, unknown), (73, ready)];
+        let refreshed_page = [(74, missing), (71, ready), (72, unknown)];
+        let first = visible_ids(&first_page, DependencyFilter::Missing);
+        let refreshed = visible_ids(&refreshed_page, DependencyFilter::Missing);
+        assert_eq!(first, [71]);
+        assert_eq!(refreshed, [74]);
+        assert_eq!(visible_ids(&refreshed_page, DependencyFilter::Unknown), [72]);
+        assert_eq!(visible_ids(&refreshed_page, DependencyFilter::All), [74, 71, 72]);
+
+        let a = visit(11, first[0], 21);
+        let b = visit(12, refreshed[0], 22);
+        let original = unconfirmed(a);
+        let cache = hub::Cache::default();
+        let ticket = cache
+            .membership_ticket(target(a), hub::MembershipList::Subscriptions)
+            .unwrap();
+        let check = MembershipCheck::new(
+            a, target(a), original, ticket, cache.membership_epoch(), now,
+        );
+        assert!(check.matches(Some(a), Some(target(a)), Some(original), cache.membership_epoch()));
+        // Matching row/count does not let the refreshed visible replacement
+        // stand in for the detail target, including before navigation settles.
+        assert!(!check.matches(Some(a), Some(target(b)), Some(original), cache.membership_epoch()));
+        assert!(!check.matches(Some(b), Some(target(b)), Some(unconfirmed(b)), cache.membership_epoch()));
+        assert!(!check.matches(None, None, None, cache.membership_epoch()));
+        let reopened = DetailVisit { page_epoch: 23, ..a };
+        assert!(!check.matches(Some(reopened), Some(target(a)), Some(original), cache.membership_epoch()));
+        let next_cache = hub::Cache::default();
+        assert!(!check.matches(Some(a), Some(target(a)), Some(original), next_cache.membership_epoch()));
+    }
+
+    #[test]
+    fn provider_error_and_late_duplicate_leave_explicit_retry_independent() {
+        let a = visit(11, 71, 23);
+        let t = target(a);
+        let prior = unconfirmed(a);
+        let now = Instant::now();
+        let mut cache = hub::Cache::default();
+        let epoch = cache.membership_epoch();
+        let ticket = cache.membership_ticket(t, hub::MembershipList::Subscriptions).unwrap();
+        let failed = MembershipCheck::new(a, t, prior, ticket, epoch, now);
+        let failure = Err("synthetic provider unavailable".to_owned());
+        cache.apply(&hub::Response::FileMembership { ticket, result: failure.clone() });
+        assert_eq!(cache.membership_receipt(&failed.ticket), Some(&failure));
+        // A duplicate for the failed read must not become a new confirmation.
+        cache.apply(&hub::Response::FileMembership { ticket, result: Ok(false) });
+        assert_eq!(cache.membership_receipt(&failed.ticket), Some(&failure));
+        assert_eq!(prior.prior_notice(), t!("Last confirmed: subscribed."));
+        assert!(prior.is_unsubscribe());
+
+        let retry = cache.membership_ticket(t, hub::MembershipList::Subscriptions).unwrap();
+        let wrong_list = cache.membership_ticket(t, hub::MembershipList::Favorites).unwrap();
+        let next = MembershipCheck::new(a, t, prior, retry, epoch, now + Duration::from_secs(1));
+        assert_ne!(failed.ticket, next.ticket);
+        assert_ne!(retry, wrong_list);
+        cache.apply(&hub::Response::FileMembership { ticket: wrong_list, result: Ok(false) });
+        assert_eq!(cache.membership_receipt(&next.ticket), None);
+        assert_eq!(cache.membership_receipt(&failed.ticket), Some(&failure));
+
+        cache.apply(&hub::Response::FileMembership { ticket: retry, result: Ok(true) });
+        assert_eq!(cache.membership_receipt(&next.ticket), Some(&Ok(true)));
+        assert_eq!(cache.membership_receipt(&failed.ticket), Some(&failure));
+        assert!(next.matches(Some(a), Some(t), Some(prior), epoch));
+        assert_eq!(failed.remaining(now + Duration::from_secs(20)), None);
+        assert_eq!(next.remaining(now + Duration::from_secs(20)), Some(Duration::from_secs(1)));
+    }
+}

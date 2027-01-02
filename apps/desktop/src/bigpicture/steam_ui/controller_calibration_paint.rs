@@ -2306,4 +2306,98 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m56d_asymmetric_extreme_cardinal_rebound_and_deadzone_do_not_cross() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        for scale in [1.0, 1.5] {
+            for side in [StickCalibrationSide::Left, StickCalibrationSide::Right] {
+                let stage = Rect::from_min_size(pos2(27.0, 19.0), vec2(428.0, 309.0)*scale);
+                let gauge = StickDeadzoneGaugeLayout::compute(stage, side, scale);
+                for (raw, sample, expected) in [
+                    (0, (f32::MAX, f32::MAX*0.5), Some((2.0_f32/5.0_f32.sqrt(), 1.0_f32/5.0_f32.sqrt()))),
+                    (10_000, (-f32::MAX*0.5, -f32::MAX), Some((-1.0_f32/5.0_f32.sqrt(), -2.0_f32/5.0_f32.sqrt()))),
+                    (16_384, (0.0, 0.0), Some((0.0, 0.0))),
+                    (10_000, (0.125, -0.375), Some((0.125, -0.375))),
+                    (10_000, (-0.0, f32::INFINITY), None),
+                    (0, (0.0, 0.0), Some((0.0, 0.0))),
+                ] {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(stage), ..Default::default() }, |ui| {
+                        paint_stick_deadzone_gauge(&ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(stage),
+                            &gauge, side, raw, sample);
+                    });
+                    textures.finish(&mut out);
+                    let circles = |fill| out.shapes.iter().filter_map(move |s| match &s.shape {
+                        Shape::Circle(c) if c.fill == fill => Some((c.center, c.radius, s.clip_rect)),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    let outer = circles(CALIBRATION_OUTER_FILL);
+                    assert_eq!(outer.len(), 1);
+                    assert!((outer[0].1 - 91.5*scale).abs() < 0.01);
+                    let inner = circles(CALIBRATION_INNER_FILL);
+                    if raw == 0 { assert!(inner.is_empty()); }
+                    else {
+                        assert_eq!(inner.len(), 1);
+                        let expected_r = if raw == 10_000 { 28.9 } else { 28.9 + (16_384.0 - 10_000.0)/32_768.0*91.5 };
+                        assert!((inner[0].1 - expected_r*scale).abs() < 0.01);
+                    }
+                    let dots = circles(CALIBRATION_DOT_FILL);
+                    let halo = circles(CALIBRATION_DOT_HALO);
+                    if let Some((x, y)) = expected {
+                        let center = gauge.center + vec2(x,y)*(86.5*scale);
+                        assert_eq!((dots.len(),halo.len()), (2,1));
+                        for (point, radius, clip) in dots.iter().chain(&halo) {
+                            assert!(point.distance(center) < 0.02, "{point:?} != {center:?}");
+                            assert!(clip.contains_rect(Rect::from_center_size(*point,vec2(*radius,*radius)*2.0)));
+                            assert!(point.distance(gauge.center)+radius <= gauge.outer_radius+0.02);
+                        }
+                    } else { assert!(dots.is_empty() && halo.is_empty()); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m56d_large_text_boundary_readout_and_slider_endpoints_stay_owned() {
+        let ctx=egui::Context::default();
+        let mut textures=FrameTextures::default();
+        let title="Left Joystick Deadzone";
+        let instruction="Adjust the deadzone, then save. Back discards unsaved changes.";
+        for (scale,width) in [(1.0,320.0),(1.5,312.0),(1.5,456.0)] {
+            let (_,extra_card)=slider_adaptive_css(width,scale);
+            let card=Rect::from_min_size(pos2(17.0,11.0),
+                vec2(width,(CALIBRATION_SLIDER_CARD_H_CSS+extra_card)*scale));
+            let rail=CalibrationSliderRail::new(card,scale).unwrap();
+            for raw in [0,CALIBRATION_SLIDER_MAX_RAW] {
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(card),..Default::default()},|ui|{
+                    paint_calibration_slider_card(&ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(card),
+                        card,scale,title,instruction,raw,4915,CALIBRATION_SLIDER_MAX_RAW,true);
+                });
+                textures.finish(&mut out);
+                let text_box=|needle:&str| out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text()==needle=>{
+                        let r=t.galley.rect.translate(t.pos.to_vec2());
+                        assert!(!t.galley.elided && s.clip_rect.expand(0.5).contains_rect(r));
+                        Some(r)
+                    }
+                    _=>None,
+                }).expect("expected full label");
+                let value=text_box(&raw.to_string());
+                let subject=text_box(title);
+                let help=text_box(instruction);
+                assert!(!value.intersects(subject));
+                assert!(value.bottom()<rail.track.top() && subject.bottom()<rail.track.top());
+                assert!(help.top()>rail.track.bottom() && card.contains_rect(help));
+                let thumb=out.shapes.iter().find_map(|s|match &s.shape{
+                    Shape::Circle(c) if c.fill==SpPalette::FOCUS_BG=>Some(c),
+                    _=>None,
+                }).expect("visible thumb");
+                let expected=if raw==0{rail.track.left()}else{rail.track.right()};
+                assert!((thumb.center.x-expected).abs()<0.01);
+                assert_eq!(rail.raw_at(thumb.center.x,CALIBRATION_SLIDER_MAX_RAW),raw);
+                assert!(card.contains_rect(thumb.visual_bounding_rect()));
+            }
+        }
+    }
 }

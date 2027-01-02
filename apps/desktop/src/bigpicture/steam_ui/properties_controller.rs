@@ -817,6 +817,97 @@
     }
 
     #[cfg(test)]
+    fn check_controller_selector_locale_reflow() {
+        use egui::{Context, Event, FontId, Modifiers, PointerButton, RawInput, Sense};
+        // Same logical override: translated/zoomed layout changes the
+        // measured card into a value-well-only target. Retire the old down.
+        let ctx = Context::default();
+        let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(820.0, 240.0));
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 180.0));
+        let row = Id::unique(("m56d-property-fixture", 42_u32));
+        let domain = row.with(("opening", 7_u64, 9_u64));
+        let mode = verified_steam_input_mode(0, 0).unwrap();
+        let selected = steam_input_choice_index(mode).unwrap();
+        let mut gate = CompleteRowInput::default();
+        let mut geometry: Option<(Rect, egui::Pos2)> = None;
+        let mut touches = 0;
+        let review = SteamInputReview { mode, family_mask: 15, revision: 7 };
+        for step in 0..8 {
+            let viewport = if step < 2 { wide } else { narrow };
+            let event = match step {
+                1 | 3 | 5 | 7 => geometry.map(|(_, p)| Event::PointerButton {
+                    pos: p, button: PointerButton::Primary, pressed: step == 1 || step == 5,
+                    modifiers: Modifiers::NONE,
+                }),
+                _ => None,
+            };
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(viewport), events: event.into_iter().collect(),
+                focused: true, ..Default::default()
+            }, |ui| {
+                if geometry.is_none() {
+                    let fonts = [FontId::proportional(24.0), FontId::proportional(20.0),
+                        FontId::proportional(24.0)];
+                    let title = "Synthetic controller property long untranslated game title ".repeat(7);
+                    let note = "Изменения вступают в силу после перезапуска игры. ".repeat(5);
+                    let shifted = stacked_property_controller(ui.painter(),
+                        [&title, &note, "Use the default settings"], fonts, narrow.width(), 1.5, true).unwrap();
+                    assert!(shifted.height > narrow.height());
+                    assert!(shifted.well.height() < narrow.height());
+                    let top = narrow.center().y - shifted.well.center().y;
+                    let full = Rect::from_min_size(pos2(0.0, top), vec2(narrow.width(), shifted.height));
+                    let chosen = properties_customization::selector_hit_rect(full, Some(shifted.well), narrow);
+                    assert_eq!(chosen, shifted.well.translate(full.min.to_vec2()));
+                    assert!(complete_row_clip(chosen, narrow));
+                    assert!(!complete_row_clip(full, narrow));
+                    let clipped = narrow.translate(vec2(0.0, chosen.center().y));
+                    assert!(controller_selector_needs_reveal(chosen, clipped));
+                    geometry = Some((chosen, chosen.center()));
+                }
+                let (chosen, point) = geometry.unwrap();
+                let old = Rect::from_min_size(pos2(0.0, 40.0), vec2(wide.width(), 100.0));
+                assert!(old.contains(point) && chosen.contains(point));
+                let hit = if step < 2 { old } else { chosen };
+                // Exact complete-property-row signature; same identity alone
+                // does not preserve a contact across geometry changes.
+                let signature = complete_row_clip(hit, viewport).then(||
+                    domain.with((hit.min.x.to_bits(), hit.min.y.to_bits(), hit.max.x.to_bits(), hit.max.y.to_bits())));
+                let (down, pressed, released, inside) = ui.input(|i|
+                    (i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.primary_released(),
+                        i.pointer.interact_pos().is_some_and(|p| hit.contains(p))));
+                let ready = gate.observe(signature, ui.ctx().cumulative_frame_nr(),
+                    down, pressed && inside, released, false);
+                let response = ui.interact(hit, row, Sense::click());
+                if step == 1 { assert!(ready && gate.pointer_press); }
+                if step == 2 || step == 3 { assert!(!ready && !gate.pointer_press); }
+                if released {
+                    let admitted = ready && gate.pointer_press && inside
+                        && response.clicked_by(PointerButton::Primary);
+                    assert_eq!(admitted, step == 7);
+                    if admitted { touches += 1; }
+                    gate.consume(ui.ctx().cumulative_frame_nr());
+                }
+                assert_eq!(steam_input_choice_value(selected), Some(mode));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        }
+        assert_eq!(touches, 1);
+        // Opening the dropdown is not selecting or applying its value.
+        assert_eq!(steam_input_choice_value(selected), Some(0));
+        let choice = steam_input_choice_value(steam_input_choice_index(1).unwrap()).unwrap();
+        let mut staged = None;
+        let stale = SteamInputReview { revision: 8, ..review };
+        assert!(!commit_steam_input_review(Some(review), Some(stale), choice,
+            |_| panic!("stale review must not stage")));
+        assert!(commit_steam_input_review(Some(stale), Some(stale), choice,
+            |value| { staged = Some(value); true }));
+        assert_eq!(staged, Some(1));
+        assert_eq!(verified_steam_input_mode(mode, choice), None);
+        assert_eq!(verified_steam_input_mode(mode, mode), Some(0));
+        assert_eq!(steam_input_choice_value(selected), Some(mode));
+    }
+
+    #[cfg(test)]
     fn check_status_reconnect_gesture() {
         // Same row, different live witness; a held press cannot be transferred
         // across a missing scan or the first repaint of a replacement.
@@ -855,6 +946,7 @@
         if !ui.ctx().data(|d| d.get_temp::<bool>(proof_key).unwrap_or(false)) {
             check_status_layout_cases(ui.painter());
             check_status_reconnect_gesture();
+            check_controller_selector_locale_reflow();
             ui.ctx().data_mut(|d| d.insert_temp(proof_key, true));
         }
         // Executed by the real controller Properties paint fixture. Missing,

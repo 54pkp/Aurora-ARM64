@@ -108,6 +108,16 @@ pub(super) fn collect_rows(state: &client::State) -> Vec<RecentPlayerRow> {
             let mut sub = Vec::new();
             if !r.game_name.is_empty() {
                 sub.push(r.game_name.clone());
+            } else if let Some(app_id) = r.app_id.filter(|&id| id != 0) {
+                // The community response may contain an app link without a title.
+                // Resolve that exact app locally, as for session co-play.
+                sub.push(
+                    state
+                        .app_name(app_id)
+                        .filter(|name| !name.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("App {app_id}")),
+                );
             }
             if !r.played_at.is_empty() {
                 sub.push(r.played_at.clone());
@@ -1631,6 +1641,81 @@ mod tests {
             assert!(action.intersects(row.intersect(clip)));
 
         }
+    }
+
+    #[test]
+    fn m56d_recent_players_preserves_game_and_player_identity_across_receipts() {
+        use client::{Event, RecentPlayersReadTicket as Ticket};
+
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 8 });
+        state.apply(&Event::Link(client::Link::Online));
+        let a = 76561198000000821;
+        let b = 76561198000000822;
+        let c = 76561198000000823;
+        let d = 76561198000000824;
+        let e = 76561198000000825;
+        state.app_names.insert(310, "Équipe locale".into());
+        state.app_names.insert(320, "游戏 Beta".into());
+        let player = |steam_id, app_id, game_name: &str, played_at: &str| model::RecentPlayer {
+            steam_id,
+            name: "Alex 同名".into(),
+            app_id,
+            game_name: game_name.into(),
+            played_at: played_at.into(),
+            ..Default::default()
+        };
+        let previous = Ticket { owner: 7, epoch: 8, ordinal: 1 };
+        let newest = Ticket { ordinal: 2, ..previous };
+        state.apply(&Event::RecentPlayersStarted { ticket: previous });
+        state.apply(&Event::RecentPlayersStarted { ticket: newest });
+        state.apply(&Event::RecentPlayers {
+            ticket: newest,
+            result: Ok(vec![
+                player(b, Some(320), "", "hier"),
+                player(a, Some(310), "Earlier workshop match", "yesterday"),
+                player(c, Some(330), "", "2026年10月5日"),
+                player(b, Some(330), "Repeated page must not overwrite B", "old"),
+                player(d, Some(320), "Published title", "ayer"),
+                player(e, Some(0), "", "2026年10月4日"),
+            ]),
+        });
+        let before: Vec<_> = collect_rows(&state).iter().map(|row| row.steam_id).collect();
+        assert_eq!(before, [b, a, c, d, e]);
+
+        // Local match recorded as the game exits, while the older request
+        // is still in flight. The latest remote snapshot remains authoritative.
+        state.apply(&Event::CoplayRecorded { steam_id: a, app_id: 310, time: 50 });
+        state.apply(&Event::RecentPlayers {
+            ticket: previous,
+            result: Ok(vec![player(d, Some(330), "Overtaken result", "older")]),
+        });
+        let rows = collect_rows(&state);
+        let live: Vec<_> = rows.iter().map(|row| row.steam_id).collect();
+        assert_eq!(live, [a, b, c, d, e]);
+        assert_eq!(count(&state), live.len());
+        assert!(rows[0].subtitle.starts_with("Équipe locale · "));
+        assert_eq!(rows[1].name, "Alex 同名");
+        assert_eq!(rows[2].name, rows[1].name);
+        assert_eq!(rows[1].subtitle, "游戏 Beta · hier");
+        assert_eq!(rows[2].subtitle, "App 330 · 2026年10月5日");
+        assert_eq!(rows[3].subtitle, "Published title · ayer");
+        assert_eq!(rows[4].subtitle, "2026年10月4日");
+
+        let origin = ReturnOrigin {
+            owner: Some(7),
+            launch_epoch: 8,
+            steam_id: b,
+            prior_order: before,
+            opener_top: 0.0,
+            scroll_pos: 0.0,
+            scroll_target: 0.0,
+        };
+        let reopened = live[origin.destination(&live).expect("original player remains")];
+        assert_eq!(reopened, b);
+        assert_eq!(row_id(reopened), row_id(b));
+        assert_ne!(row_id(reopened), row_id(c));
     }
 
 }

@@ -984,3 +984,95 @@ fn m52n_modal_cancel_scope_change_drains_old_contact_before_fresh_action() {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn m56d_same_name_reorder_keeps_current_return_without_consuming_it_for_old_proof() {
+    use egui::RawInput;
+
+    type Endpoint = (&'static str, u32, &'static str);
+    const APP: AppId = 83;
+    const OWNER: model::SteamId = 701;
+    const A: Endpoint = ("port-a", 7, "producer-a");
+    const B: Endpoint = ("port-b", 8, "producer-a");
+    const REOPENED_B: Endpoint = ("port-b", 9, "producer-b");
+
+    #[derive(Clone)]
+    struct Observation {
+        // The caption and the list position are presentation data only.
+        rows: Vec<(&'static str, Endpoint)>,
+        selected: Endpoint,
+    }
+
+    let fixture = Id::unique("m56d controller observation");
+    let _skin = crate::bigpicture::SteamSkinFrameGuard::enter(true);
+    for (selected, expected) in [
+        (B, crate::bigpicture::steam_ui::controller::settings_id(APP)),
+        (
+            REOPENED_B,
+            crate::bigpicture::steam_ui::controller::choose_layout_id(APP),
+        ),
+    ] {
+        let ctx = Context::default();
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.open(Page::Controller(APP), 1.0);
+        let visit = ControllerCalibrationVisit {
+            owner: OWNER,
+            actor_login: 13,
+            login: 17,
+            app: APP,
+            opened: bp.page_since.to_bits(),
+            playing_revision: None,
+            wake: None,
+        };
+        let epoch = bp.page_focus_epoch;
+        let old_proof = Id::unique(("m56d previous selection", A));
+        let proof = Id::unique(("m56d current selection", B));
+        let sample = move |_: &BigPicture, ctx: &Context| {
+            let observation = ctx.data(|d| d.get_temp::<Observation>(fixture))?;
+            let mut matches = observation
+                .rows
+                .iter()
+                .filter(|(_, e)| e.0 == observation.selected.0 || e.1 == observation.selected.1);
+            let (_, endpoint) = matches.next()?;
+            (matches.next().is_none() && *endpoint == observation.selected).then_some(*endpoint)
+        };
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                fixture,
+                Observation {
+                    rows: vec![("Pad", A), ("Pad", B)],
+                    selected: B,
+                },
+            );
+        });
+        let mut open = ctx.run_ui(
+            RawInput { time: Some(2.0), focused: true, ..Default::default() },
+            |ui| open_preset(&mut bp, ui, visit, epoch, ctx.viewport_id(), proof, 2.0, B, sample),
+        );
+        crate::test_textures::finish_frame(&ctx, &mut open);
+        assert_eq!(bp.page(), Page::GameManage(APP));
+
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                fixture,
+                Observation {
+                    rows: vec![("#1 Pad", selected), ("#2 Pad", A)],
+                    selected,
+                },
+            );
+        });
+        let mut returned = ctx.run_ui(
+            RawInput { time: Some(2.1), focused: true, ..Default::default() },
+            |_| {
+                refresh_preset(&mut bp, &ctx, Some((OWNER, 13, 17)), None, true);
+                assert_eq!(take_preset_return(&mut bp, &ctx, OWNER, APP, old_proof), None);
+                assert!(preset_visit_current(&bp, &ctx, OWNER, APP, proof));
+                assert_eq!(take_preset_return(&mut bp, &ctx, OWNER, APP, proof), Some(expected));
+                assert_eq!(take_preset_return(&mut bp, &ctx, OWNER, APP, proof), None);
+            },
+        );
+        crate::test_textures::finish_frame(&ctx, &mut returned);
+    }
+}

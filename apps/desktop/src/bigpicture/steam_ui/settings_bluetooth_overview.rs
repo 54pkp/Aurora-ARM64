@@ -1513,3 +1513,90 @@ fn m53w_bluetooth_mixed_pad_contact_keeps_identity_and_fresh_focus() {
         assert_eq!(step(&after, vec![], None, true, None).0, vec![(expected, Activation::Confirm)]);
     }
 }
+
+#[test]
+fn m56d_bluetooth_mixed_tiles_focus_loss_and_scroll_keep_only_fresh_action() {
+    use egui::{Event, Modifiers, PointerButton, RawInput, TouchDeviceId, TouchId, TouchPhase, pos2, vec2};
+    let pane = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 410.0));
+    // Fixture only: the parent owns measured text, radio toggle and actual
+    // device action. These opaque row IDs represent its device tickets.
+    let headset = Id::unique(("synthetic headset", "Disconnect", 1u64));
+    let controller = Id::unique(("synthetic controller", "Connect", 2u64));
+    let pairing = Id::unique(("synthetic controller", "Pair", 3u64));
+    let resolved = Id::unique(("synthetic controller", "Disconnect", 4u64));
+    let h = Rect::from_min_size(pos2(28.0, 32.0), vec2(420.0, 92.0));
+    let c = Rect::from_min_size(pos2(28.0, 140.0), vec2(420.0, 108.0));
+    let p = Rect::from_min_size(pos2(28.0, 264.0), vec2(420.0, 80.0));
+    let before = [(headset, h, true), (controller, c, true), (pairing, p, false)];
+    let pending = [(headset, h, true), (controller, c, false), (pairing, p, false)];
+    let after = [(headset, h, true), (resolved, c, true), (pairing, p, false)];
+    let clipped = pane.with_min_y(h.center().y);
+    let moved = [(headset, h.translate(vec2(0.0, -44.0)), true),
+        (resolved, c.translate(vec2(0.0, -44.0)), true),
+        (pairing, p.translate(vec2(0.0, -44.0)), false)];
+    for (native, dpi) in [(false, 1.0), (true, 1.0), (false, 1.5), (true, 1.5)] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let make = |finger, pressed, pos| {
+            let mut events = vec![Event::PointerMoved(pos)];
+            if native {
+                events.push(Event::Touch {
+                    device_id: TouchDeviceId(1), id: TouchId(finger),
+                    phase: if pressed { TouchPhase::Start } else { TouchPhase::End },
+                    pos, force: None,
+                });
+            }
+            events.push(Event::PointerButton { pos, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE });
+            events
+        };
+        let mut step = |rows: &[(Id, Rect, bool)], clip: Rect, focused: bool,
+                        viewport_focused: bool, minimized: bool, events: Vec<Event>| {
+            let mut raw = RawInput { focused, screen_rect: Some(pane), events, ..Default::default() };
+            let viewport = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            viewport.native_pixels_per_point = Some(dpi);
+            viewport.focused = Some(viewport_focused);
+            viewport.minimized = Some(minimized);
+            let mut receipts = Vec::new();
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert_eq!(ui.ctx().pixels_per_point(), dpi);
+                for &(id, rect, eligible) in rows {
+                    let _ = ui.interact(rect, id, egui::Sense::click());
+                    if current_row_release(ui, id, rect, clip, eligible) {
+                        receipts.push(id);
+                    }
+                }
+            });
+            textures.finish(&mut out);
+            receipts
+        };
+        // Begin while controller is eligible; background connection state
+        // makes that row unavailable independently of the connected headset.
+        assert!(step(&before, pane, true, true, false, vec![]).is_empty());
+        assert!(step(&before, pane, true, true, false, make(1, true, c.center())).is_empty());
+        assert!(step(&pending, pane, true, true, false, vec![]).is_empty());
+        assert!(step(&pending, pane, true, true, false, make(1, false, c.center())).is_empty());
+        assert!(step(&pending, pane, true, true, false, make(2, true, p.center())).is_empty());
+        assert!(step(&pending, pane, true, true, false, make(2, false, p.center())).is_empty());
+        assert!(step(&pending, pane, true, true, false, make(3, true, h.center())).is_empty());
+        assert_eq!(step(&pending, pane, true, true, false, make(3, false, h.center())), vec![headset]);
+
+        // The same headset remains on screen while viewport focus is lost
+        // (no release event). Neither a later up nor a held minimized frame
+        // may transfer the old contact to a restored row.
+        assert!(step(&after, pane, true, true, false, make(4, true, h.center())).is_empty());
+        assert!(step(&after, pane, false, false, false, vec![]).is_empty());
+        assert!(step(&after, pane, true, true, false, make(4, false, h.center())).is_empty());
+        assert!(step(&after, pane, true, true, false, make(5, true, c.center())).is_empty());
+        assert!(step(&after, pane, true, true, true, vec![]).is_empty());
+        assert!(step(&after, pane, true, true, false, make(5, false, c.center())).is_empty());
+
+        // A scrolled/clipped long row cannot activate from its old hit point.
+        assert!(step(&after, pane, true, true, false, make(6, true, h.center())).is_empty());
+        assert!(step(&moved, clipped, true, true, false, make(6, false, h.center())).is_empty());
+        assert!(step(&moved, clipped, true, true, false, make(7, true, moved[1].1.center())).is_empty());
+        assert_eq!(step(&moved, clipped, true, true, false, make(7, false, moved[1].1.center())), vec![resolved]);
+        assert!(step(&moved, clipped, true, true, false, vec![]).is_empty());
+    }
+}

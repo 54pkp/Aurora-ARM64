@@ -47,6 +47,20 @@ pub(in crate::bigpicture::settings) fn m46j_commit_draft_for_preview(
     assert!(draft.commit(actual, |_, _| Ok(())).unwrap());
 }
 
+// Enable the final catalogue row through the same visit draft and CAS path
+// used by the live picker; the test writer never reaches the user's settings.
+#[cfg(test)]
+pub(in crate::bigpicture::settings) fn m56c_enable_last_for_preview(actual: &mut OskPreferences) {
+    let last = *OskInputLanguage::ALL.last().unwrap();
+    let mut draft = LayoutValues::new(actual.clone());
+    assert!(!actual.enabled_languages.contains(&last));
+    assert!(draft.choose(Item::Check(last)));
+    assert!(draft.commit(actual, |_, next| {
+        assert_eq!(next.enabled_languages.last(), Some(&last));
+        Ok(())
+    }).unwrap());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Item { Check(OskInputLanguage), Earlier(OskInputLanguage) }
 

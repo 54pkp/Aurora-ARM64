@@ -2209,6 +2209,71 @@ mod tests {
         "preset" { "id" "1" "name" "two" "group_source_bindings" { "2" "button_diamond active" } }
     }"#;
 
+    #[test]
+    fn m56d_template_source_flip_reopen_never_promotes_preview_or_old_scope() {
+        let initial = visit();
+        let returned = ReadOnlyVisit { generation: initial.generation + 1, ..initial };
+        let gamepad = ViewSelection::default();
+        let desktop = ViewSelection { surface: ViewSurface::Desktop, group: 0 };
+        let official = BindingChoice::Template(TemplateChoice::Installed(
+            "synthetic-official.vdf".to_owned().try_into().unwrap(),
+        ));
+        let community = BindingChoice::Community(56);
+        let mut exact = LayoutDocument::parse(W26_LAYOUT).unwrap();
+        exact.set_title("Same visible layout");
+        let mut sparse = LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "controller_neptune"
+            "actions" {
+                "inspect" { "title" "Inspect only" }
+                "orphan" { "title" "Not a selectable set" }
+            }
+            "preset" { "name" "inspect" "group_source_bindings" {} }
+        }"#).unwrap();
+        sparse.set_title("Same visible layout");
+        let before = (exact.write(), sparse.write());
+
+        let mut saved = ViewLayoutSnapshot::from_resolved_snapshot(
+            initial, "Synthetic game", &official, Some(&exact), Some(&sparse), None, None, "en",
+        ).unwrap();
+        saved.set_source_read(Some(super::super::ReadState::Ready));
+        assert!(saved.resolved_identity.as_deref().unwrap().contains("Same visible layout"));
+        assert!(saved.resolved_digest.is_some());
+        assert!(saved.preview_identity.is_none() && saved.preview_document.is_none());
+        let second = saved.shoulder_target(gamepad, 1);
+        assert_ne!(second, gamepad);
+        assert_eq!(saved.group_count(second), 2);
+        assert_eq!(saved.displayed_document(second).unwrap().group(second).unwrap().bindings[0].control, Some(Control::B));
+
+        let mut preview = ViewLayoutSnapshot::from_snapshot(
+            initial, "Synthetic game", &community, Some(&sparse), None, None, "en",
+        ).unwrap();
+        preview.set_source_read(Some(super::super::ReadState::Preview));
+        assert!(preview.preview_identity.as_deref().unwrap().starts_with(t!("Community")));
+        assert!(preview.resolved_identity.is_none() && preview.resolved_digest.is_none());
+        assert_eq!(preview.group_count(second), 0);
+        assert!(!preview.has_source_mapping(desktop));
+        assert!(preview.details.iter().any(|row| row.section && row.text.ends_with("Inspect only")));
+        assert!(!preview.details.iter().any(|row| row.text.contains("Not a selectable set")));
+        assert!(!saved.same_selected_group(&preview, second));
+
+        let mut failed = ViewLayoutSnapshot::from_snapshot(
+            initial, "Synthetic game", &community, None, None, None, "en",
+        ).unwrap();
+        failed.set_source_read(Some(super::super::ReadState::Failed));
+        assert_eq!(failed.unresolved_caption(gamepad.surface), t!("Source layout unavailable"));
+        assert!(failed.preview_identity.is_none() && failed.details.is_empty());
+        assert!(!failed.same_selected_group(&preview, gamepad));
+
+        let mut fresh = ViewLayoutSnapshot::from_resolved_snapshot(
+            returned, "Synthetic game", &official, Some(&exact), None, None, None, "en",
+        ).unwrap();
+        fresh.set_source_read(Some(super::super::ReadState::Ready));
+        assert!(!saved.matches(returned, &official));
+        assert!(!preview.matches(initial, &official));
+        assert!(fresh.matches(returned, &official));
+        assert!(fresh.same_selected_group(&saved, second));
+        assert_eq!((exact.write(), sparse.write()), before);
+    }
 
     #[test]
     fn m27i_exact_builtin_overrides_but_no_invented_default_or_desktop() {

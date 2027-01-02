@@ -2609,6 +2609,95 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m56c_catalog_alias_collision_and_mount_refresh_retire_the_exact_choice() {
+        let arm = ("proton_11-arm64", 4_628_740, true);
+        let x86 = ("proton_11", 4_628_710, false);
+        let alias_collision = ("proton11_arm64", 902, false);
+        let alternative = ("fixture-alternative-arm64", 903, true);
+        let pin = Some(arm.0.to_owned());
+        let (initial, source) = auto_resolver_fixture(Some(arm.0), &[arm, x86, alternative]);
+        let old = initial.check(source.clone(), pin.clone(), None);
+        assert!(old.can_apply());
+        let old_rows = initial.catalog_rows(&source);
+        let old_index = old_rows.iter().position(|r| r.check.choice == pin).unwrap();
+        assert_eq!(&old_rows[old_index].check, &old);
+        let old_visit = Id::unique(("runtime", 42, 1));
+        let old_focus = catalog_focus_id(old_visit, old.choice.as_deref(), old.witness.as_ref());
+
+        // A competing registration just appeared with the same friendly name
+        // and a documented alias. It has no verified ARM64 payload.
+        let (mut changed, _) = auto_resolver_fixture(Some(arm.0), &[alternative, x86, arm, alias_collision]);
+        let unavailable = changed.check(source.clone(), pin.clone(), None);
+        assert_eq!(unavailable.choice, pin);
+        assert_eq!(unavailable.issue, Some(Issue::AmbiguousTool), "alias collision must fail closed");
+        assert!(!unavailable.can_apply());
+        changed.registry.reverse();
+        assert_eq!(changed.check(source.clone(), pin.clone(), None), unavailable,
+            "registry discovery order cannot resolve a contested alias");
+        let automatic = changed.check(source.clone(), None, None);
+        assert_eq!(automatic.tool.as_ref().map(|t| t.name.as_str()), Some(alternative.0));
+        assert!(automatic.witness.as_ref().unwrap().arm64);
+        let (no_arm, _) = auto_resolver_fixture(Some(arm.0), &[arm, alias_collision, x86]);
+        let auto_empty = no_arm.check(source.clone(), None, None);
+        assert!(auto_empty.tool.is_none() && auto_empty.witness.is_none());
+        assert_eq!(auto_empty.issue, Some(Issue::Empty));
+        let forced_default = no_arm.check(source.clone(), Some(client::DEFAULT_PROTON.into()), None);
+        assert_eq!(forced_default.issue, Some(Issue::Empty));
+        assert!(forced_default.tool.is_none() && !forced_default.can_apply());
+        assert_eq!(changed.check(source.clone(), Some(x86.0.into()), None).issue, Some(Issue::Architecture));
+        let rows = changed.catalog_rows(&source);
+        let keys: Vec<_> = rows.iter().map(|r| r.check.choice.as_deref().unwrap()).collect();
+        let idx = keys.iter().position(|&k| k == arm.0).unwrap();
+        assert_ne!(idx, old_index, "a changed catalog is not the previous numeric index");
+        assert_eq!(rows[idx].check, unavailable);
+        assert_eq!(rows.iter().map(|r| &r.label).collect::<std::collections::HashSet<_>>().len(), rows.len());
+        assert!(!selection_still_shown(Some(&old), &unavailable, true));
+        let mut writes = 0;
+        assert_eq!(apply_review(&old, &unavailable, &pin, &pin, || { writes += 1; true }), ApplyReview::Changed);
+        assert_eq!(writes, 0);
+        assert!(catalog::unchanged_review(Some(&old), Some(unavailable.clone())).is_none());
+        assert_eq!(catalog::unchanged_review(Some(&unavailable), Some(unavailable.clone())), Some(unavailable.clone()));
+        assert_eq!(review_secondary(&unavailable, &unavailable, &pin, &pin,
+            || { writes += 1; true }), ApplyReview::Rechecked);
+        assert_eq!(writes, 0);
+
+        // A later directory refresh removes the competing alias and repairs
+        // the original key. The row is newly usable but must not turn a
+        // read-only recheck into an Apply. The returned opener is new evidence.
+        let (repaired, _) = auto_resolver_fixture(Some(arm.0), &[x86, alternative, arm]);
+        let repaired = repaired.check(source.clone(), pin.clone(), None);
+        assert!(repaired.can_apply());
+        assert_eq!(repaired.choice, pin);
+        assert_ne!(old.witness, repaired.witness, "synthetic distinct installation object");
+        assert!(catalog::unchanged_review(Some(&unavailable), Some(repaired.clone())).is_none());
+        assert!(!selection_still_shown(Some(&unavailable), &repaired, true));
+        let new_focus = catalog_focus_id(old_visit, repaired.choice.as_deref(), repaired.witness.as_ref());
+        let refresh = old_visit.with("refresh");
+        assert_ne!(old_focus, new_focus);
+        assert_eq!(review_return_row(old_focus, refresh, |id| id == new_focus || id == refresh), Some(refresh));
+        assert_eq!(apply_review(&old, &repaired, &pin, &pin, || { writes += 1; true }), ApplyReview::Changed);
+        assert_eq!(writes, 0);
+
+        // Same registration, remounted library: the exact source/visit is
+        // independent of the tool's friendly name and available state.
+        let mut value = serde_json::to_value(&source.volume).unwrap();
+        value["mount"] = serde_json::json!(2);
+        value["unique_mount"] = serde_json::json!(2);
+        let moved_source = Source { volume: serde_json::from_value(value).unwrap(), native: source.native };
+        assert!(!source_still_current(Some(&source), Some(&moved_source)));
+        assert!(!selection_still_shown(Some(&repaired), &repaired, false));
+        let new_visit = Id::unique(("runtime", 42, 2));
+        assert!(!picker_continues(old_visit, new_visit, 20, 21));
+        assert!(!picker_input_ready(0, 21, 21, false));
+        assert!(!picker_input_ready(0, 21, 22, true));
+        assert!(picker_input_ready(0, 21, 22, false));
+        assert!(selection_still_shown(Some(&repaired), &repaired, true));
+        assert_eq!(apply_review(&repaired, &repaired, &pin, &pin, || { writes += 1; true }), ApplyReview::Saved);
+        assert_eq!(writes, 1, "only a freshly rechecked explicit confirmation may write");
+    }
+
+
+    #[test]
     fn w51_runtime_long_version_and_status_keep_complete_stable_row_bounds() {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();

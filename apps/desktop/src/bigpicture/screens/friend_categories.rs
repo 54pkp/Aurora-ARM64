@@ -167,6 +167,139 @@ pub(super) fn header_text_rects(rect:Rect,scale:f32,count_width:f32)->(Rect,Rect
 #[cfg(test)]
 mod tests{
     use super::*;
+
+
+    #[test]
+    fn m56c_same_revision_offline_return_retires_old_confirm_before_rearming() {
+        use super::return_focus::Origin;
+        use egui::{RawInput, Sense, pos2, vec2};
+        let rev = (7, 8, 9, 10);
+        let member = 17;
+        let neighbor = 29;
+        let groups = [
+            Group { id: 258, name: "Duplicate".into(), members: vec![member, neighbor] },
+            Group { id: 2, name: "Duplicate".into(), members: vec![neighbor] },
+        ];
+        let prefs = FriendCategoryPrefs {
+            hide_offline_in_categories: true, hide_categorized_in_main: true,
+        };
+        let person = |sid, offline| Member { sid, offline: Some(offline), game_block: false };
+        let original = project(Some(rev), &groups,
+            &[person(member, false), person(neighbor, false)], prefs, true, false);
+        assert_eq!(original.groups[0].members, [member, neighbor]);
+        assert!(!original.ordinary.contains(&member));
+        let opener = row_id(rev, Partition::Category(258), member);
+        let wrong = row_id(rev, Partition::Category(2), neighbor);
+        let neutral = Id::unique("bp-friends-tab-friends");
+        let origin = Origin::for_partition(rev, Partition::Category(258), member);
+        assert_eq!(origin.opener(), opener);
+
+        // Persona presence changes the projection without a group revision.
+        // The same displayed category label and the reused rectangle are
+        // not return identities. The source header still exists.
+        let after = project(Some(rev), &groups,
+            &[person(member, true), person(neighbor, false)], prefs, true, false);
+        assert_eq!(after.groups[0].members, [neighbor]);
+        assert_eq!(after.groups[1].members, [neighbor]);
+        assert_eq!(after.ordinary.into_iter().collect::<Vec<_>>(), [member]);
+        let header = header_id(rev, 258);
+        let ordinary = row_id(rev, Partition::Ordinary(Some(2)), member);
+
+        for collapsed in [false, true] {
+            let destination = origin.destination_projected(Some(rev), None, Some(header),
+                collapsed, Some(ordinary), neutral);
+            assert_eq!(destination, if collapsed { header } else { ordinary });
+            assert_ne!(destination, wrong);
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let screen = Rect::from_min_size(pos2(0.,0.), vec2(620.,300.));
+            let rect = Rect::from_min_size(pos2(20.,50.), vec2(350.,42.));
+            let adjacent = rect.translate(vec2(0.,48.));
+            let scope = Id::unique("category-same-revision");
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut frame = |id: Id, enabled: bool, press: bool, expected: bool, present: bool| {
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), focused: true,
+                    ..Default::default() }, |ui| {
+                    if !present { return; } // profile is drawn, not the roster
+                    let mut gate = InputGate::begin(ui, scope, true, enabled);
+                    for (key, focused, bounds) in [(id, true, rect), (wrong, false, adjacent)] {
+                        let response = ui.interact(bounds, key, Sense::click());
+                        // Exercise the real admission boundary independently
+                        // of outer Focus/Back: even a stale activation arriving
+                        // here must not be accepted during restore.
+                        let hit = super::super::Hit { focused,
+                            activated: press && focused, glow: 0., response: Some(response) };
+                        assert_eq!(gate.allow(key, bounds, screen, &hit), expected && focused);
+                    }
+                    gate.finish(ui);
+                    assert_eq!(admitted_row_at(ui, ui.ctx().cumulative_frame_nr()),
+                        expected.then_some(id));
+                });
+                textures.finish(&mut out);
+            };
+            frame(opener, true, false, false, true);
+            frame(opener, true, true, true, true);
+            frame(opener, false, false, false, false);
+            frame(opener, false, false, false, false);
+            // Parent restore makes the return frame nonactionable. A held
+            // confirm on the new live destination cannot reuse that paint.
+            frame(destination, false, true, false, true);
+            frame(destination, true, true, false, true);
+            frame(destination, true, false, false, true);
+            frame(destination, true, true, true, true);
+        }
+    }
+
+
+    #[test]
+    fn m56c_same_scope_collapse_replaces_exact_row_without_lending_contact() {
+        use egui::{Event, Modifiers, PointerButton, RawInput, Sense, pos2, vec2};
+        let rev = (7, 8, 9, 10);
+        let row = row_id(rev, Partition::Category(258), 17);
+        let header = header_id(rev, 258);
+        let neighbor = row_id(rev, Partition::Category(2), 29);
+        let groups = [
+            Group { id: 258, name: "Duplicate".into(), members: vec![17] },
+            Group { id: 2, name: "Duplicate".into(), members: vec![29] },
+        ];
+        let mut collapse = Collapse::default();
+        collapse.observe(Some(rev), &groups);
+        assert!(collapse.toggle(258));
+        assert!(collapse.ids.contains(&258) && !collapse.ids.contains(&2));
+        // The same local projection scope is used even when the row
+        // disappears and either the header or another row takes its box.
+        for replacement in [header, neighbor] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let scope = Id::unique("same-visit-and-revision");
+            let screen = Rect::from_min_size(pos2(0.,0.), vec2(620.,300.));
+            let rect = Rect::from_min_size(pos2(20.,50.), vec2(350.,42.));
+            let at = rect.center();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let edge = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE };
+            let mut frame = |id: Id, events: Vec<Event>, expect: bool| {
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), focused: true,
+                    events, ..Default::default() }, |ui| {
+                    let mut gate = InputGate::begin(ui, scope, true, true);
+                    let response = ui.interact(rect, id, Sense::click());
+                    let hit = super::super::Hit { focused: true, activated: response.clicked(),
+                        glow: 0., response: Some(response) };
+                    assert_eq!(gate.allow(id, rect, screen, &hit), expect);
+                    gate.finish(ui);
+                    assert_eq!(admitted_row_at(ui, ui.ctx().cumulative_frame_nr()), expect.then_some(id));
+                });
+                textures.finish(&mut out);
+            };
+            frame(row, vec![], false);
+            frame(row, vec![Event::PointerMoved(at), edge(true)], false);
+            frame(replacement, vec![edge(false)], false);
+            frame(replacement, vec![], false);
+            frame(replacement, vec![Event::PointerMoved(at), edge(true)], false);
+            frame(replacement, vec![edge(false)], true);
+        }
+    }
+
     #[test]
     fn w52_friend_categories_four_truth_combinations_and_unique_members(){
         let members=[Member{sid:1,offline:Some(false),game_block:false},Member{sid:2,offline:Some(true),game_block:false},

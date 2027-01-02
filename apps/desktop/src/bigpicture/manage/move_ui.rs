@@ -1265,23 +1265,22 @@ fn stop_visit(bp: &BigPicture, f: &Frame, ctx: &egui::Context, input: Option<&In
     }
 }
 
-fn move_scan_has_both_roots(
-    libraries: &[PathBuf], incomplete: &[PathBuf], source: &Path, requested: &Path, canonical: &Path,
+fn move_mounts_observed_with(
+    ticket: &MoveTicket, libraries: &[PathBuf], incomplete: &[PathBuf],
+    lookup: impl Fn(&Path) -> Result<LibraryId, StorageError>,
 ) -> bool {
-    libraries.iter().any(|root| root == source)
-        && libraries.iter().any(|root| root == requested)
-        && complete_pair(incomplete, source, requested)
-        && complete_pair(incomplete, source, canonical)
+    // The progress renderer and the Stop review must agree, including an
+    // incomplete scan under either endpoint's canonical (not just requested)
+    // name. A stale review cannot remain actionable after progress withdraws.
+    let proofs = ticket.observed_mounts_with(libraries, incomplete, lookup);
+    proofs.source && proofs.destination
 }
 
 /// Shared presentation/Stop witness. This only uses local discovery, never a
 /// live disk probe; a worker alone can declare success or failure.
 pub(super) fn move_mounts_observed(f: &Frame, ticket: &MoveTicket) -> bool {
-    let volumes = ticket.selection();
-    move_scan_has_both_roots(
-        &f.app.local.libraries, &f.app.local.incomplete_scans, ticket.source_library(),
-        volumes.destination_requested(), volumes.destination(),
-    ) && ticket.mounts_current()
+    move_mounts_observed_with(ticket, &f.app.local.libraries,
+        &f.app.local.incomplete_scans, |root| f.app.local.scanned_library(root))
 }
 
 fn stop_can_offer(ctx: &egui::Context, snapshot: &MoveSnapshot, in_flight: bool) -> bool {
@@ -2100,17 +2099,56 @@ fn complete_pair(incomplete: &[PathBuf], from: &Path, to: &Path) -> bool {
 #[cfg(test)]
 #[test]
 fn w52_cross_device_move_requires_both_original_scan_roots() {
-    let source = Path::new("/fixture/source");
-    let dest = Path::new("/fixture/target-alias");
-    let canonical = Path::new("/fixture/target");
-    let both = [source.to_path_buf(), dest.to_path_buf(), "/fixture/other".into()];
-    assert!(move_scan_has_both_roots(&both, &[], source, dest, canonical));
-    assert!(!move_scan_has_both_roots(&both[1..], &[], source, dest, canonical));
-    assert!(!move_scan_has_both_roots(&both[..1], &[], source, dest, canonical));
-    for unread in [source, dest, canonical] {
-        assert!(!move_scan_has_both_roots(&both, &[unread.to_path_buf()], source, dest, canonical));
+    // Exercise the Stop modal's real witness using a synthetic discovery
+    // snapshot; do not probe disks. Windows fixtures need an absolute prefix.
+    let fixture = Path::new(if cfg!(windows) { "X:/fixture" } else { "/fixture" });
+    let source = fixture.join("source-alias");
+    let source_canonical = fixture.join("source");
+    let dest = fixture.join("target-alias");
+    let dest_canonical = fixture.join("target");
+    let other = fixture.join("other");
+    let volume = |root: &Path, canonical: &Path, mount: u64| -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root": root, "canonical": canonical, "boot": "fixture-boot", "mount": mount,
+            "unique_mount": mount, "mount_point": fixture, "device": mount,
+            "root_inode": 1, "apps_inode": 2, "apps_device": mount
+        })).unwrap()
+    };
+    let from = volume(&source, &source_canonical, 1);
+    let to = volume(&dest, &dest_canonical, 2);
+    let game = model::InstalledGame {
+        app_id: 91, name: "Fixture".into(), library: source.clone(),
+        install_dir: source.join("steamapps/common/Fixture"), size_on_disk: 4096,
+        last_updated: Some(10), last_update_bytes: None, last_played: None,
+        playtime_minutes: None, state: model::InstallState::Installed,
+    };
+    let ticket = MoveTicket::new(17, 4, 91, 1, Selection::selected(from.clone(), to.clone()).unwrap(), &game);
+    let both = [source.clone(), dest.clone(), other.clone()];
+    let lookup = |root: &Path| {
+        if root == source { Ok(from.clone()) }
+        else if root == dest { Ok(to.clone()) }
+        else { Err(StorageError::Unavailable) }
+    };
+    let observed = |roots: &[PathBuf], unread: &[PathBuf]| {
+        move_mounts_observed_with(&ticket, roots, unread, lookup)
+    };
+    assert!(observed(&both, &[]));
+    assert!(!observed(&both[1..], &[]));
+    assert!(!observed(&both[..1], &[]));
+    for unread in [&source, &dest, &dest_canonical, &source_canonical] {
+        assert!(!observed(&both, &[unread.clone()]), "incomplete scan at {unread:?} cannot keep Stop actionable");
     }
-    assert!(move_scan_has_both_roots(&both, &["/fixture/other".into()], source, dest, canonical));
+    assert!(observed(&both, &[other.clone()]));
+
+    // The target disappears even if the inventory still names both roots.
+    assert!(!move_mounts_observed_with(&ticket, &both, &[], |root|
+        if root == source { Ok(from.clone()) } else { Err(StorageError::Unavailable) }));
+    // The identical target path on a new mount cannot revive old Stop consent.
+    assert!(!move_mounts_observed_with(&ticket, &both, &[], |root|
+        if root == source { Ok(from.clone()) } else { Ok(volume(&dest, &dest_canonical, 3)) }));
+    // The exact original mount and complete scan restore the *witness* only;
+    // the modal still requires a fresh review/activation of a current phase.
+    assert!(observed(&both, &[]));
 }
 
 // A local scan can remove the InstalledGame row entirely, so the normal move

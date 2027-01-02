@@ -645,7 +645,25 @@ fn current_review_metrics(
     id: AppId, sample: TransferReadback, raw: Option<&DownloadStatus>, state: QueueVisualState,
     network_rate: Option<&str>, disk_rate: Option<&str>,
 ) -> TransferMetrics {
-    let (sample, _) = super::queue_phase_sample(id, sample, raw);
+    let (mut sample, _) = super::queue_phase_sample(id, sample, raw);
+    // An absent denominator can mean genuinely unknown or a torn nonzero
+    // total. The readback deliberately preserves the counter in either case.
+    // Follow Settings for a corroborated torn axis, without borrowing bytes
+    // from the AppId cache or discarding the independently valid other axis.
+    if let Some(raw) = raw.filter(|raw| id != 0 && raw.app_id == id
+        && raw.error.is_none() && raw.phase == model::DownloadPhase::Downloading)
+    {
+        if sample.network.total.is_none() && sample.network.done == raw.downloaded
+            && raw.download_total != 0 && raw.downloaded > raw.download_total
+        {
+            sample.network.done = 0;
+        }
+        if sample.disk.total.is_none() && sample.disk.done == raw.disk_done
+            && raw.disk_total != 0 && raw.disk_done > raw.disk_total
+        {
+            sample.disk.done = 0;
+        }
+    }
     reviewed_transfer_metrics_with_units(sample, state, network_rate, disk_rate)
 }
 
@@ -2548,6 +2566,78 @@ mod tests {
             stamp: None,
             expired: false,
         }
+    }
+
+    #[test]
+    fn m56c_cancel_review_uses_only_consistent_axis_amounts_across_pause_and_promotion() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer, NativeTransferResult};
+
+        let mut old = active_review_fixture();
+        let mut raw = DownloadStatus {
+            app_id: old.id, phase: Phase::Downloading, downloaded: 101, download_total: 100,
+            disk_done: 19, disk_total: 50, speed: 2048, disk_speed: 256,
+            ..Default::default()
+        };
+        let frame_for = |review: Review, status: &DownloadStatus, online: bool| {
+            let Target::Active { job, .. } = review.target else { unreachable!() };
+            let live = NativeTransfer {
+                owner: review.owner, login_epoch: review.login_epoch, app: status.app_id, job,
+                metrics: client::download::transfer_readback(status, online, review.held_pause),
+                cancellable: true, pausable: true, resumable: status.paused,
+            };
+            NativeQueueFrame { worker: Some((live.app, live.job)), current: Some(live),
+                upcoming: vec![17, 91], queue_published: true, catalog_ready: true, last_result: None }
+        };
+        let view = |review, frame: &NativeQueueFrame, d: &DownloadStatus, state| {
+            current_review_metrics(d.app_id, active_review_sample(review, Some(frame)).unwrap(),
+                Some(d), state, Some("fixture-wire"), Some("fixture-disk"))
+        };
+        let active = frame_for(old, &raw, true);
+        let malformed = view(old, &active, &raw, QueueVisualState::Active);
+        assert!(!malformed.known_total && malformed.bytes_line.is_empty());
+        assert!(malformed.rate_eta_line.contains("fixture-wire")); // fresh rates are separate evidence
+        assert!(malformed.rate_eta_line.contains("fixture-disk"));
+
+        // A genuine zero-denominator wire observation is not a torn total.
+        raw.download_total = 0;
+        let unknown = view(old, &frame_for(old, &raw, true), &raw, QueueVisualState::Active);
+        assert_eq!(unknown.bytes_line, format!("{} {}", t!("Network"), ui::bytes(101)));
+        assert!(unknown.rate_eta_line.contains("fixture-wire"));
+
+        let mut disk_only = raw.clone();
+        disk_only.downloaded = 0;
+        disk_only.speed = 0;
+        disk_only.disk_done = 51;
+        let malformed_disk = view(old, &frame_for(old, &disk_only, true), &disk_only, QueueVisualState::Active);
+        assert!(malformed_disk.bytes_line.is_empty() && !malformed_disk.known_total);
+        assert!(malformed_disk.rate_eta_line.contains("fixture-disk"));
+        disk_only.disk_total = 0;
+        let unknown_disk = view(old, &frame_for(old, &disk_only, true), &disk_only, QueueVisualState::Active);
+        assert_eq!(unknown_disk.bytes_line, format!("{} {}", t!("Disk"), ui::bytes(51)));
+
+        // After link loss the old contact is dead. A new explicitly paused
+        // review may still inspect only the independently valid disk axis.
+        old.observe(&client::Event::Link(client::Link::Offline));
+        old.send(None, |_| panic!("old reviewed operation must not dispatch"));
+        raw.paused = true;
+        raw.download_total = 100;
+        let paused = Review { expired: false, online: false, target: Target::Active { job: 12, paused: true }, ..old };
+        let frame = frame_for(paused, &raw, false);
+        let cached = view(paused, &frame, &raw, QueueVisualState::Paused);
+        assert!(cached.known_total && cached.bytes_line.starts_with(t!("Disk")));
+        assert!(cached.bytes_line.contains("38%") && cached.rate_eta_line.is_empty());
+
+        let mut completed = paused;
+        completed.observe(&client::Event::DownloadFinished { app_id: raw.app_id, notice: None,
+            result: Ok("synthetic-success".into()) });
+        let result = NativeTransferResult { owner: old.owner, login_epoch: old.login_epoch,
+            app: raw.app_id, job: 12, outcome: NativeTransferOutcome::Completed };
+        let next = NativeQueueFrame { worker: None, current: None, upcoming: vec![91, 17],
+            last_result: Some(result), ..frame };
+        assert!(!review_evidence(completed, Some(&next)).0);
+        completed.send(None, |_| panic!("terminal work must not dispatch cancellation"));
+        assert!(!published_pending_target(&next, raw.app_id));
+        assert_eq!(published_cancel_neighbors(&next, &[91, 17], 91).as_deref(), Some(&[17][..]));
     }
 
     #[test]

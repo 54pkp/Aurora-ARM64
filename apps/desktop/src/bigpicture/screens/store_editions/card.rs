@@ -292,3 +292,69 @@ pub(super) fn paint(p: &Painter, row: &Layout, focused: bool, known: bool, scale
         }
     }
 }
+
+#[cfg(test)]
+mod m56d_card_tests {
+    use super::*;
+
+    #[test]
+    fn short_scrolled_aperture_reads_full_member_line_not_header_or_sliver() {
+        for (view, factor) in [(1.0, 1.5), (1.5, 1.25)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 2400.0));
+            let clip = Rect::from_min_size(pos2(18.0, 20.0), vec2(290.0, 900.0));
+            let edition_name = "Complete edition with a long language pack collection and additional localized content";
+            let members = MembershipContent {
+                title: "Included apps · 1/1".into(),
+                lines: vec![
+                    "Base game edition · In current library".to_owned(),
+                    "Extra language pack: international localized text and expanded dialogue for all additional chapters · Not in current library".to_owned(),
+                    "Bonus content language pack and extra localized accessibility resources for later chapters · Library status unknown".to_owned(),
+                ],
+            };
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                let quote = "Price: 14.99 USD\nOriginal price: 29.99 USD (-50%)";
+                let first = layout(&p, pos2(18.0, 28.0), 290.0, view, factor,
+                    edition_name, quote, true, Some(&members)).unwrap();
+                assert!(first.name_elided() && first.is_disclosed());
+                let section = first.membership.as_ref().unwrap();
+                let row = &section.rows[1];
+                assert!(row.rows.len() > 2 && !row.elided);
+                let line = row.rows.iter().filter(|r| !r.glyphs.is_empty()).nth(1).unwrap()
+                    .rect().translate(section.row_positions[1] - row.rect.min);
+                assert!(line.height() > 0.0 && row.rect.height() > line.height() * 2.0);
+                // A viewport shorter than one wrapped member can reveal exactly a whole
+                // visual line. A partial line, or a header-only frame, is not a read.
+                let thin = Rect::from_min_max(pos2(first.rect.left(), line.top() - 0.25),
+                    pos2(first.rect.right(), line.bottom() + 0.25));
+                assert!(thin.height() < row.rect.height());
+                assert!(first.member_aperture(thin).unwrap().readable);
+                let half = Rect::from_min_max(pos2(first.rect.left(), line.top() + line.height() * 0.2),
+                    pos2(first.rect.right(), line.bottom() - line.height() * 0.2));
+                assert!(!first.member_aperture(half).unwrap().readable);
+                let header = Rect::from_min_max(pos2(first.rect.left(), first.rect.top()),
+                    pos2(first.rect.right(), section.title_pos.y));
+                let header_result = first.member_aperture(header).unwrap();
+                assert!(!header_result.readable && header_result.reveal.is_some());
+                // Moving the clip to the neighboring card cannot read this edition.
+                let second = layout(&p, pos2(first.rect.left(), first.rect.bottom()+5.0),
+                    290.0, view, factor, edition_name, "Price: Unknown", false, None).unwrap();
+                assert!(!first.member_aperture(second.rect).unwrap().readable);
+                assert!(second.member_aperture(first.rect).is_none());
+                assert!(!first.rect.intersects(second.rect));
+                paint(&p, &first, true, true, view);
+                paint(&p, &second, false, false, view);
+                // Keep the original quotation distinct from the full name and member area.
+                assert!(first.amount_pos.y < section.title_pos.y);
+                assert!(!first.amount.elided && !second.amount.elided);
+                assert_eq!(first.amount.job.text, quote);
+                assert_eq!(second.amount.job.text, "Price: Unknown");
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        }
+    }
+}

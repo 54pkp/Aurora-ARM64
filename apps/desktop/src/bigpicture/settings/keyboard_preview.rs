@@ -1209,6 +1209,120 @@ mod tests {
     }
 
     #[test]
+    fn m56c_enabled_last_layout_needs_selection_and_retires_old_back() {
+        use crate::bigpicture::settings::keyboard_layout_picker::m56c_enable_last_for_preview;
+        use crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale;
+        use OskInputLanguage::{ElGr, EnUsQwerty, ZhCnPinyin};
+
+        for (width, density, scale) in [(360., 1.42, 1.35), (260., 1.5, 1.5)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            publish_native_text_scale(&ctx, 150);
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(KEYBOARD, 0.);
+            let source = OskPreferences {
+                enabled_languages: vec![EnUsQwerty, ZhCnPinyin],
+                current_layout: Some(EnUsQwerty),
+                ..Default::default()
+            };
+            let mut enabled = source.clone();
+            m56c_enable_last_for_preview(&mut enabled);
+            assert_eq!(enabled.enabled_languages, [EnUsQwerty, ZhCnPinyin, ElGr]);
+            assert_eq!(enabled.selected_layout_for_field(true), Some(EnUsQwerty));
+
+            let mut visit = Visit {
+                scope: Scope {
+                    visit: osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx),
+                    owner: 42,
+                    epoch: 1,
+                    wake: current_wake_epoch(),
+                },
+                prefs: source,
+                scroll: (37., 51.),
+                opened: 0,
+                painted: None,
+                back: false,
+                touch: None,
+                geometry: Default::default(),
+                keys: Default::default(),
+            };
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(width, 190.));
+            let card = screen.shrink(4.);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut time = 0.;
+            let mut paint = |visit: &mut Visit, events: Vec<egui::Event>| {
+                time += 1. / 120.;
+                let mut raw = egui::RawInput {
+                    focused: true, screen_rect: Some(screen), time: Some(time), events,
+                    ..Default::default()
+                };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+                    .native_pixels_per_point = Some(density);
+                let mut sampled = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let painter = ui.painter().with_clip_rect(card);
+                    let chrome = preview_chrome(&painter, card, scale,
+                        "Keyboard Theme Preview", "English · Pinyin · Greek");
+                    let frame = ctx.cumulative_frame_nr();
+                    let eligible = visit.fresh(frame);
+                    let (pos, pressed, down, released) = ctx.input(|i| (
+                        i.pointer.interact_pos(), i.pointer.primary_pressed(),
+                        i.pointer.primary_down(), i.pointer.primary_released(),
+                    ));
+                    let closed = visit.touch_close(frame, chrome.close, pos,
+                        pressed, down, released, eligible);
+                    assert!(card.contains_rect(chrome.board) && chrome.board.is_positive());
+                    assert!(card.contains_rect(chrome.close) && chrome.close.is_positive());
+                    assert!(!chrome.board.intersects(chrome.close));
+                    assert!(chrome.sample_bounds.is_positive());
+                    assert!(chrome.sample_bounds.bottom() < chrome.board.top());
+                    visit.painted = Some(frame);
+                    sampled = Some((chrome.close.center(), closed));
+                });
+                textures.finish(&mut out);
+                sampled.unwrap()
+            };
+            let edge = |pos, pressed| vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let (back_pos, _) = paint(&mut visit, vec![]);
+            paint(&mut visit, vec![]);
+            assert!(!paint(&mut visit, edge(back_pos, true)).1);
+            assert!(visit.touch.is_some(), "the current Back rectangle was armed");
+
+            // No matching publication yet: old click and controller Back
+            // witnesses must retire; the visible layout is not a speculative one.
+            visit.back = true;
+            visit.refresh_snapshot(None);
+            assert!(!visit.back);
+            assert_eq!(visit.prefs.selected_layout_for_field(true), Some(EnUsQwerty));
+            assert!(!paint(&mut visit, edge(back_pos, false)).1);
+
+            // Membership commits first. Only explicit Current Layout selection
+            // then changes the private preview's active layout observation.
+            visit.refresh_snapshot(Some(&enabled));
+            assert_eq!(visit.prefs, enabled);
+            assert_eq!(visit.prefs.current_layout, Some(EnUsQwerty));
+            let mut selected = enabled.clone();
+            assert!(selected.select_layout(ElGr));
+            visit.keys.focus = Some(Id::unique("retired preview cap"));
+            visit.refresh_snapshot(Some(&selected));
+            assert_eq!(visit.prefs.selected_layout_for_field(true), Some(ElGr));
+            assert_eq!(visit.keys.focus, None);
+            assert_eq!(visit.scroll, (37., 51.));
+
+            let (back_pos, _) = paint(&mut visit, vec![]);
+            assert!(!paint(&mut visit, edge(back_pos, true)).1);
+            assert!(paint(&mut visit, edge(back_pos, false)).1);
+            assert!(!paint(&mut visit, vec![]).1, "no second close edge");
+        }
+    }
+
+    #[test]
     fn w53_m42d_theme_preview_reentry_after_cancel_and_published_layout_change() {
         use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
         use osk::ThemePreviewOp;

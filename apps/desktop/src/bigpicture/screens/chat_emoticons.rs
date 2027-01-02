@@ -4985,4 +4985,195 @@ mod tests {
         assert_eq!(insertion_plan_with((2, 2, false), &missing.token()), Some((2, false)));
         assert_eq!(insertion_plan_with((2, 1, false), &missing.token()), None);
     }
+
+    #[test]
+    fn m56d_empty_recent_scope_reopen_arbitrates_one_release() {
+        use super::super::super::{chat_drafts::EmoticonSearch, ChatTarget, focus::Hit};
+        use egui::{Event, TouchPhase};
+        let token = |name: &str| PickerItem::Emoticon { name: name.into() };
+        let a = token("fixture_a");
+        let b = token("fixture_b");
+        let c = token("fixture_c");
+        let tab = TrayTab::Recent;
+        let row = |name: &str| model::InventoryItem {
+            name: format!(":{name}:"), kind: "Emoticon".into(), ..Default::default()
+        };
+        let inventory = model::Inventory {
+            total: 3, items: vec![row("fixture_a"), row("fixture_b"), row("fixture_c")], ..Default::default()
+        };
+        let available = matching_items(Some(&inventory), &[], "");
+        let empty = matching_items(Some(&inventory), &[], "no-result-fixture");
+        assert!(empty.is_empty());
+        let scope_a = EmoticonSearch::scope(7, 11, 13, ChatTarget::Friend(17), 19, true);
+        let scope_b = EmoticonSearch::scope(7, 11, 13, ChatTarget::Group(23, 29), 20, true);
+        assert_ne!(scope_a, scope_b);
+        for scale in [1.0_f32, 1.5] {
+            for projected in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(scale);
+                let mut textures = FrameTextures::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
+                let layout = (tray_layout(screen, scale).unwrap(), scale);
+                let mut history = TrayHistory::default();
+                let owner = Id::unique("m56d-synthetic-owner");
+                history.bind(Some(owner));
+                for item in [&c, &b, &a] { history.remember(item); }
+                let recent = history.items(tab, &available);
+                assert_eq!(recent, vec![a.clone(), b.clone(), c.clone()]);
+                let mut moved = history.clone();
+                for item in [&a,&b,&c] { moved.remember(item); }
+                let reflow = moved.items(tab, &available);
+                assert_eq!(reflow, vec![c.clone(), b.clone(), a.clone()]);
+                let none = history.items(tab, &empty);
+                assert!(none.is_empty());
+                let mut search = EmoticonSearch::default();
+                let mut anchors = TrayAnchors::default();
+                anchors.remember(false, tab, &recent, &b, true);
+                let size = vec2(75.0, 48.0) * scale;
+                let rect0 = Rect::from_min_size(pos2(30.0, 150.0), size);
+                let rect = rect0.translate(vec2(size.x + 8.0, 0.0));
+
+                let only = vec![(cell_id(scope_a, tab, &b), rect)];
+                let base = tray_input_stamp(Id::unique("same synthetic composition"), "", false,
+                    &available, true, scale);
+                let before = tray_projection_stamp(base, &recent);
+                let after = tray_projection_stamp(base, &reflow);
+                let held_cursor = TrayCursor { scope:scope_a, frame:88, layout, tab,
+                    item:Some(b.clone()), selection:anchors.clone(), focus:Some(only[0].0),
+                    painted:only.clone(), draft:before, tap:VisibleTap::default(), inventory_requested_at:None };
+                assert!(held_cursor.matches_paint(89,before,layout,tab,&only));
+                assert!(!held_cursor.matches_paint(89,after,layout,tab,&only),
+                    "MRU change outside the visible page still retires the old paint receipt");
+                assert!(!exact_cell(Some(&held_cursor),89,after,only[0].0,rect));
+                assert!(opened_tray_cursor(Some(held_cursor.clone()),scope_b,89,true,false).is_none());
+                assert!(opened_tray_cursor(Some(held_cursor.clone()),scope_a,89,false,false).is_none());
+                assert!(opened_tray_cursor(Some(held_cursor.clone()),scope_a,89,true,true).is_none());
+                assert!(opened_tray_cursor(Some(held_cursor),scope_a,89,true,false).is_some());
+                assert_eq!(chosen_cell(Some(only[0].0),cell_id(scope_a,tab,&a),true,true),(false,false));
+                let at = rect.center();
+                let contact = |serial, phase| Event::Touch {
+                    device_id: egui::TouchDeviceId(4), id: egui::TouchId(serial),
+                    phase, pos: at, force: None,
+                };
+                let events_for = |serial, phase| {
+                    let mut events = vec![contact(serial, phase)];
+                    if projected {
+                        if phase == TouchPhase::Start { events.push(Event::PointerMoved(at)); }
+                        events.push(Event::PointerButton { pos: at, button: egui::PointerButton::Primary,
+                            pressed: phase == TouchPhase::Start, modifiers: Default::default() });
+                    }
+                    events
+                };
+                let mut old_draft = String::from("synthetic A");
+                let mut new_draft = String::from("synthetic B");
+                let mut osk = OskState::default();
+                osk.caret = new_draft.chars().count();
+                let mut prior: Option<TrayCursor> = None;
+                let mut committed = Vec::new();
+                // Replay at draw_tray's real registration/activation boundary.
+                // Controller A is a synthetic Focus activation hint; response,
+                // native touch identity and popup witness are actual egui/source.
+                for (scope, items, query, active, reopened, controller_a, events, expected) in [
+                    (scope_a, &recent, "", true, true, false, vec![], false),
+                    (scope_a, &recent, "", true, false, false, events_for(1, TouchPhase::Start), false),
+                    // b remains at exactly the same id and rect after MRU reorder.
+                    (scope_a, &reflow, "", true, false, true, events_for(1, TouchPhase::End), false),
+                    (scope_a, &none, "no-result-fixture", true, false, true, vec![], false),
+                    (scope_a, &reflow, "", true, false, true, vec![], false),
+                    (scope_a, &reflow, "", true, false, false, events_for(2, TouchPhase::Start), false),
+                    // Changed conversation, retained old End+A cannot select B.
+                    (scope_b, &reflow, "", true, false, true, events_for(2, TouchPhase::End), false),
+                    (scope_b, &reflow, "", true, false, false, events_for(3, TouchPhase::Start), false),
+                    (scope_b, &reflow, "", false, false, true, events_for(3, TouchPhase::End), false),
+                    // Adjacent same-scope reopening is an independent picker.
+                    (scope_b, &reflow, "", true, true, true, vec![], false),
+                    (scope_b, &reflow, "", true, false, false, events_for(4, TouchPhase::Start), false),
+                    // Fresh native-only or projected touch End and A coincide.
+                    (scope_b, &reflow, "", true, false, true, events_for(4, TouchPhase::End), true),
+                    (scope_b, &reflow, "", false, false, true, events_for(4, TouchPhase::End), false),
+                ] {
+                    let mut accepted = None;
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), events, focused: true, ..Default::default()
+                    }, |ui| {
+                        let frame = ui.ctx().cumulative_frame_nr();
+                        let previous = opened_tray_cursor(prior.take(), scope, frame, active, reopened);
+                        if active { search.observe(scope, frame, reopened); } else { search.retire(ui.ctx()); }
+                        if !query.is_empty() {
+                            search.remember_token(cell_id(scope, tab, &b));
+                            search.begin_edit();
+                            search.query = query.into();
+                            search.queue_back();
+                            assert!(search.take_back());
+                            search.finish_edit();
+                            assert_eq!(search.take_restore(scope, frame, &[], scope.with("emoticon-search")),
+                                Some(scope.with("emoticon-search")));
+                            assert!(anchors.current(true).choose(tab, items, None).is_none());
+                        } else if active {
+                            search.query.clear();
+                            assert_eq!(anchors.unfiltered_anchor(tab, items), Some(&b));
+                        }
+                        let controls = if active { items.iter().enumerate().map(|(n, item)|
+                            (cell_id(scope, tab, item), rect0.translate(vec2(n as f32 * (size.x+8.0),0.0))))
+                            .collect::<Vec<_>>() } else { Vec::new() };
+                        let composition = Id::unique(("m56d-synthetic-composition", scope));
+                        let stamp = tray_projection_stamp(
+                            tray_input_stamp(composition, query, false, &available, true, scale), items);
+                        let stable = previous.as_ref().filter(|p|
+                            p.matches_paint(frame, stamp, layout, tab, &controls));
+                        let mut tap = stable.map_or_else(VisibleTap::default, |p| p.tap);
+                        let release = if stable.is_some() {
+                            tap.cell_gesture(ui, &controls).0
+                        } else { None };
+                        let native = ui.input(|input| native_popup_release(release, &input.raw.events));
+                        let final_focus = native.or_else(|| active.then_some(cell_id(scope, tab, &b)));
+                        if expected {
+                            assert_eq!(release, Some(cell_id(scope, tab, &b)));
+                            assert_eq!(native.is_some(), !projected);
+                        }
+                        for &(id, rect) in &controls {
+                            let response = ui.interact(rect, id, egui::Sense::click());
+                            let activated = response.clicked_by(egui::PointerButton::Primary)
+                                || (controller_a && native.is_none() && final_focus == Some(id));
+                            let hit = Hit { focused: final_focus == Some(id), activated,
+                                response: Some(response), glow: 0.0 };
+                            let native_hit = native == Some(id)
+                                && hit.response.as_ref().is_some_and(|response| response.enabled());
+                            let allow = stable.is_some() && exact_cell(previous.as_ref(), frame, stamp, id, rect);
+                            let selected = chosen_cell(final_focus, id,
+                                native_hit || current_popup_activation(&hit, id, release), allow).1;
+                            if selected {
+                                let item = items.iter().find(|item| cell_id(scope, tab, item) == id).unwrap();
+                                assert!(accepted.replace(item.token()).is_none(), "one physical release+A is one cell");
+                            }
+                        }
+                        let mut painted = controls;
+                        finish_tray_input(&mut painted, &mut tap, accepted.is_some() || !active, false);
+                        if accepted.is_some() {
+                            assert!(painted.is_empty());
+                            assert_eq!(tap, VisibleTap::default());
+                        }
+                        prior = active.then_some(TrayCursor { scope, frame, layout, tab,
+                            item: items.iter().find(|item| **item==b).cloned(),
+                            selection: anchors.clone(), focus: final_focus, painted, draft: stamp, tap,
+                            inventory_requested_at: None });
+                    });
+                    textures.finish(&mut output);
+                    assert_eq!(accepted.is_some(), expected);
+                    if let Some(item) = accepted {
+                        assert_eq!(scope, scope_b);
+                        assert!(insert_token(&mut osk, &mut new_draft, &item));
+                        committed.push(item);
+                    }
+                    assert_eq!(old_draft, "synthetic A");
+                    if committed.is_empty() { assert_eq!(new_draft, "synthetic B"); }
+                }
+                assert_eq!(committed, vec![b.token()]);
+                assert_eq!(new_draft, "synthetic B :fixture_b:");
+                // No request/send path has participated; drafts are synthetic
+                // local strings and the exact insertion primitive only.
+                old_draft.clear();
+            }
+        }
+    }
 }
