@@ -13096,6 +13096,49 @@ pub(super) fn wifi_back(bp: &mut BigPicture) -> bool {
     true
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_join_receipt_feedback(
+    result: Result<(), crate::bigpicture::system::RadioError>,
+    lang: i18n::Lang,
+) -> &'static str {
+    use crate::bigpicture::system::RadioError;
+    match result {
+        Err(RadioError::Unavailable) => t!("Wireless control unavailable.", @lang lang),
+        Err(RadioError::SshSessionActive) => t!("Wi-Fi changes blocked while SSH is active", @lang lang),
+        // A successful receipt without the exact visible AP is not success;
+        // Unconfirmed does not identify a particular failure or authentication reason.
+        Ok(()) | Err(RadioError::Unconfirmed | RadioError::None) =>
+            t!("Could not connect. Check the network and try again.", @lang lang),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m55i_wifi_terminal_receipt_preserves_typed_localized_feedback() {
+    use crate::bigpicture::system::RadioError;
+    for lang in i18n::Lang::ALL {
+        let unavailable = wifi_join_receipt_feedback(Err(RadioError::Unavailable), lang);
+        let uncertain = wifi_join_receipt_feedback(Err(RadioError::Unconfirmed), lang);
+        let blocked = wifi_join_receipt_feedback(Err(RadioError::SshSessionActive), lang);
+        assert_eq!(unavailable, t!("Wireless control unavailable.", @lang lang));
+        assert_eq!(uncertain, t!("Could not connect. Check the network and try again.", @lang lang));
+        assert_eq!(blocked, t!("Wi-Fi changes blocked while SSH is active", @lang lang));
+        assert_ne!(unavailable, uncertain);
+        assert_ne!(blocked, unavailable);
+        assert_ne!(blocked, uncertain);
+        assert_eq!(wifi_join_receipt_feedback(Ok(()), lang), uncertain);
+        assert_eq!(wifi_join_receipt_feedback(Err(RadioError::None), lang), uncertain);
+    }
+    // B still closes the keyboard before retiring the dialog; Y remains
+    // owned by the currently open layer and is not converted to a receipt.
+    let mut open = true;
+    assert_eq!(wifi_y_route(open, true), (true, false));
+    assert!(!wifi_back_layer(&mut open));
+    assert!(!open);
+    assert_eq!(wifi_y_route(open, true), (false, true));
+    assert!(wifi_back_layer(&mut open));
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn wifi_admission_feedback(reason: &str) -> String {
     match reason {
@@ -13487,7 +13530,6 @@ pub(super) fn show_wifi_modal(
             if !can_input { *show_psk = false; }
             // Only accept a fresh receipt for this target. A previous status is not this job.
             if let Some((at, ticket)) = *submitted_at {
-                use crate::bigpicture::system::RadioError;
                 let ctrl = &bp.sys_status.controls;
                 if let Some(result) = ctrl.wifi_join_result(ticket, Instant::now()) {
                     let exact_visible = *hidden
@@ -13504,9 +13546,7 @@ pub(super) fn show_wifi_modal(
                         let key = wifi_retry_visit_key(ui.ctx());
                         ui.ctx().data_mut(|d| d.insert_temp(key, (*scope, ticket)));
                     }
-                    *error = Some(if result == Err(RadioError::SshSessionActive) {
-                        t!("Wi-Fi changes blocked while SSH is active").into()
-                    } else { t!("Could not connect. Check the network and try again.").into() });
+                    *error = Some(wifi_join_receipt_feedback(result, i18n::language()).into());
                     wifi_retry_focus(bp, *active_field);
                 } else if at.elapsed() >= Duration::from_secs(25) {
                     *submitted_at = None;

@@ -762,6 +762,10 @@ impl Catalog {
                 let viewer_copy = viewer(state).filter(|me| title.owners.binary_search(me).is_ok());
                 let conflict = if viewer_copy.is_some_and(|me| pool.copy_use(me) == CopyUse::InUse) {
                     Some(t!("Your copy is in use"))
+                } else if viewer_copy.is_none() && n == 1 && pool.in_use_by_others() == 1 {
+                    // A full sole borrowed pool has no spare copy. This is
+                    // presentation only; the report does not permit launching.
+                    Some(t!("Borrowed copy in use"))
                 } else if viewer_copy.is_none() && n > 1 {
                     // Spare pool capacity is not a substitute for the saved
                     // borrowing choice. Only report a blocked preferred copy
@@ -958,6 +962,117 @@ mod tests {
         assert!(!read(&mut page, &state).iter().any(|(label,_)|label=="Shared fixture"));
         apply(&mut page, &mut state, Event::Link(Link::Offline), None, now);
         assert!(!read(&mut page, &state).iter().any(|(label, _)| label == "Shared fixture"));
+    }
+
+
+    #[test]
+    fn m55k_sole_borrowed_occupancy_has_exact_read_only_status() {
+        let ctx = egui::Context::default();
+        let now = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        let mut status = fixture("Only borrowed fixture", 7);
+        let group = status.family.as_mut().unwrap();
+        group.shared[0].owners = vec![9];
+        group.shared.push(SharedApp {
+            app_id: 72, owners: vec![7], name: "Only personal fixture".into(), excluded: false,
+        });
+        let report = |app_id, playing_members| Event::FamilyRunningApps {
+            steam_id: 7, family_id: 41, apps: vec![model::FamilyRunningApp { app_id, playing_members }],
+        };
+        let read = |page: &mut FamilyReadout, state: &State, when| {
+            english(|| page.rows(&ctx, state, when))
+        };
+        let title = |rows: &[(String, String)], name| {
+            rows.iter().find(|(label, _)| label == name).map(|(_, value)| value.to_owned()).unwrap()
+        };
+        for event in [login(7), Event::Link(Link::Online),
+            Event::LaunchEpoch { owner: 7, epoch: 19 },
+            Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }] {
+            apply(&mut page, &mut state, event, None, now);
+        }
+        let mut requested = None;
+        assert!(page.submit_refresh(&state, now, true, |request| { requested = Some(request); true }));
+        assert_eq!(read(&mut page, &state, now), vec![("Family data".into(), "Loading".into())]);
+        let fresh = advance(now, Duration::from_secs(1));
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status.clone()) }, Some(fresh), fresh);
+        assert_eq!(read(&mut page, &state, fresh), vec![("Family data".into(), "Loading".into())]);
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback {
+            request: requested.unwrap(), result: Ok(status),
+        }, Some(fresh), fresh);
+
+        let borrowed = "Only borrowed fixture";
+        let personal = "Only personal fixture";
+        let unreported = read(&mut page, &state, fresh);
+        assert!(unreported.iter().any(|(label, value)| label == "You" && value == "Adult"));
+        assert!(title(&unreported, borrowed).contains("Copy use not verified"));
+        assert!(!title(&unreported, borrowed).contains("Borrowed copy in use"));
+
+        // An occupied personal title must not name a same-view borrow as occupied.
+        apply(&mut page, &mut state, report(72, vec![
+            model::FamilyPlayingMember { member: 9, owner: 7 },
+        ]), None, fresh);
+        let unrelated = read(&mut page, &state, fresh);
+        assert!(title(&unrelated, personal).contains("Your copy is in use"));
+        assert_eq!(title(&unrelated, borrowed), title(&unreported, borrowed));
+
+        // A complete one-copy pool proves occupation without a named holder.
+        apply(&mut page, &mut state, report(71, vec![
+            model::FamilyPlayingMember { member: 9, owner: 0 },
+        ]), None, fresh);
+        let occupied = title(&read(&mut page, &state, fresh), borrowed);
+        assert!(occupied.contains("0 of 1") && occupied.contains("Borrowed copy in use"));
+        assert!(!occupied.contains("Your copy is in use") && !occupied.contains("Preferred copy in use"));
+
+        // The same measured painter used by the Settings family row must
+        // preserve the full status at compact and enlarged layouts.
+        for (width, scale) in [(265.0, 1.0), (265.0, 1.5), (450.0, 1.42), (450.0, 1.5)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850.0, 1600.0));
+            let mut row = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                row = super::super::gap1a::Reference { unit: scale }.family_readout(
+                    ui.painter(), egui::pos2(10.0, 20.0), width, borrowed, &occupied, false, false,
+                );
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let text = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == occupied => Some(text),
+                _ => None,
+            }).expect("sole borrowed readout keeps the full measured status");
+            assert!(!text.galley.elided);
+            assert!(text.pos.x + text.galley.size().x <= row.right() + 0.01);
+            assert!(text.pos.y + text.galley.size().y <= row.bottom() + 0.01);
+        }
+
+        apply(&mut page, &mut state, report(71, vec![]), None, fresh);
+        let idle = title(&read(&mut page, &state, fresh), borrowed);
+        assert!(idle.contains("1 of 1") && !idle.contains("Borrowed copy in use"));
+        assert!(!idle.contains("Copy use not verified"));
+
+        apply(&mut page, &mut state, report(71, vec![
+            model::FamilyPlayingMember { member: 9, owner: 9 },
+        ]), None, fresh);
+        assert!(title(&read(&mut page, &state, fresh), borrowed).contains("Borrowed copy in use"));
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Ok(FamilyStatus::default()),
+        }, Some(fresh), fresh);
+        assert!(read(&mut page, &state, fresh).iter().all(|(label, _)| label != borrowed && label != "You"));
+
+        // A fresh Settings read can verify no membership; old occupancy cannot replace it.
+        let next = advance(now, Duration::from_secs(6));
+        let mut requested = None;
+        assert!(page.submit_refresh(&state, next, true, |request| { requested = Some(request); true }));
+        apply(&mut page, &mut state, report(71, vec![
+            model::FamilyPlayingMember { member: 9, owner: 9 },
+        ]), None, next);
+        assert_eq!(read(&mut page, &state, next), vec![("Family data".into(), "Loading".into())]);
+        let next_result = advance(next, Duration::from_secs(1));
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback {
+            request: requested.unwrap(), result: Ok(FamilyStatus::default()),
+        }, Some(next_result), next_result);
+        let departed = read(&mut page, &state, next_result);
+        assert!(departed.iter().any(|(label, value)| label == "Steam Family" && value == "Not a member"));
+        assert!(departed.iter().all(|(label, value)| label != borrowed && !value.contains("in use")));
     }
 
     #[test]

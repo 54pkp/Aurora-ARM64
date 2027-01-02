@@ -141,6 +141,11 @@ impl PhysicalDeviceKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// A live ambiguous endpoint is never a persistent controller preference.
+    pub fn is_session_endpoint(&self) -> bool {
+        self.0.starts_with("live-endpoint:")
+    }
 }
 
 impl fmt::Display for PhysicalDeviceKey {
@@ -192,6 +197,110 @@ pub struct DiscoveredDevice {
     pub transport: TransportKind,
     pub source: InputSourceKind,
     pub device_path: Option<String>,
+}
+
+// The stable hardware token is a *candidate* alias, not sufficient proof
+// when independent live endpoints report it. Count distinct observations
+// from the same backend, and contradictory known transports across backends.
+fn source_collision(group: &[&DiscoveredDevice]) -> bool {
+    group.iter().enumerate().any(|(i, a)| group[i+1..].iter().any(|b|
+        a.source == b.source &&
+        (a.stream_id != b.stream_id || a.device_path != b.device_path || a.transport != b.transport)))
+}
+
+fn transport_collision(group: &[&DiscoveredDevice]) -> bool {
+    // The owner-pinned InputPlumber composite tag is stronger evidence than
+    // a reported virtual transport. Independent same-backend observations
+    // still disprove uniqueness through source_collision.
+    if group.first().is_some_and(|d| d.physical_key.as_str() == "inputplumber:odin-0")
+        && !source_collision(group) {
+        return false;
+    }
+    group.iter().filter(|d| d.transport != TransportKind::Unknown)
+        .map(|d| d.transport).collect::<BTreeSet<_>>().len() > 1
+}
+
+fn physical_groups(discovered: &[DiscoveredDevice]) -> BTreeMap<PhysicalDeviceKey, Vec<&DiscoveredDevice>> {
+    let mut by_key = BTreeMap::<_, Vec<_>>::new();
+    for dev in discovered { by_key.entry(dev.physical_key.clone()).or_default().push(dev); }
+    by_key
+}
+
+/// Shared by live runtime sorting and Settings inventory. Once a real
+/// overlap disproves a durable token, a surviving endpoint cannot regain
+/// its historical player binding simply because the other one unplugged.
+/// This memory is process-local, bounded, and never written to settings.
+#[derive(Debug, Clone, Default)]
+pub struct IdentityConflicts {
+    keys: BTreeSet<PhysicalDeviceKey>,
+    overflow: bool,
+}
+
+impl IdentityConflicts {
+    const MAX_KEYS: usize = 128;
+    pub fn observe(&mut self, discovered: &[DiscoveredDevice]) {
+        for (key, group) in physical_groups(discovered) {
+            if source_collision(&group) || transport_collision(&group) { self.remember(key); }
+        }
+    }
+    fn remember(&mut self, key: PhysicalDeviceKey) {
+        if self.keys.contains(&key) { return; }
+        if self.keys.len() < Self::MAX_KEYS { self.keys.insert(key); }
+        else { self.overflow = true; }
+    }
+    pub fn blocks(&self, key: &PhysicalDeviceKey) -> bool {
+        self.overflow || key.is_session_endpoint() || self.keys.contains(key)
+    }
+    fn merge(&mut self, other: &Self) {
+        for key in &other.keys { self.remember(key.clone()); }
+        self.overflow |= other.overflow;
+    }
+}
+
+fn session_endpoint(d: &DiscoveredDevice) -> PhysicalDeviceKey {
+    // Include the complete connection ID and stream, not a user display
+    // label or the collided durable token alone. These keys cannot escape
+    // to saved order or authorize a persistent reorder.
+    PhysicalDeviceKey::from_raw(format!("live-endpoint:{:?}:{:?}:{}:{}:{:?}",
+        d.source, d.transport, d.stream_id, d.physical_key.as_str(), d.device_path))
+}
+
+fn disambiguate_slots(discovered: &[DiscoveredDevice], conflicts: &IdentityConflicts) -> Vec<DiscoveredDevice> {
+    let mut result = Vec::with_capacity(discovered.len());
+    for (key, group) in physical_groups(discovered) {
+        if !conflicts.blocks(&key) {
+            result.extend(group.into_iter().cloned());
+            continue;
+        }
+        let mut cohorts: BTreeMap<TransportKind, Vec<&DiscoveredDevice>> = BTreeMap::new();
+        if transport_collision(&group) {
+            // Explicit USB vs BT is contrary evidence. Unknown cannot be
+            // guessed onto either; within each known cohort a unique
+            // cross-backend alias still has the existing SDL3 priority.
+            for d in group { cohorts.entry(d.transport).or_default().push(d); }
+        } else {
+            cohorts.insert(TransportKind::Unknown, group);
+        }
+        for mut cohort in cohorts.into_values() {
+            cohort.sort_by(|a,b| (a.source, a.stream_id, &a.device_path, a.transport).cmp(&(b.source, b.stream_id, &b.device_path, b.transport)));
+            if source_collision(&cohort) {
+                // Multiple endpoints of one backend without enough evidence
+                // to pair other observations: keep them independent, don't
+                // silently pick one or assign an unproven cross-source alias.
+                for d in cohort {
+                    let mut copy = d.clone(); copy.physical_key = session_endpoint(d);
+                    result.push(copy);
+                }
+            } else if let Some(first) = cohort.first() {
+                let alias = session_endpoint(first);
+                for d in cohort {
+                    let mut copy = d.clone(); copy.physical_key = alias.clone();
+                    result.push(copy);
+                }
+            }
+        }
+    }
+    result
 }
 
 /// Active deterministic slot assignment for a single physical controller.
@@ -422,6 +531,7 @@ pub struct ReorderTicket {
 pub struct ControllerSlotManager {
     max_slots: usize,
     has_inventory: bool,
+    identity_conflicts: IdentityConflicts,
     reorder_epoch: ReorderEpoch,
     preferred_order: Vec<PhysicalDeviceKey>,
     // Bounded identity affinity, never a reservation: only live winners occupy slots.
@@ -453,6 +563,7 @@ impl ControllerSlotManager {
         Self {
             max_slots: max_slots.clamp(1, DEFAULT_MAX_SLOTS),
             has_inventory: false,
+            identity_conflicts: IdentityConflicts::default(),
             reorder_epoch: ReorderEpoch::default(),
             preferred_order: Vec::new(),
             hotplug_order: Vec::new(),
@@ -476,7 +587,7 @@ impl ControllerSlotManager {
             if mgr.preferred_order.len() == 2 * mgr.max_slots {
                 break;
             }
-            if !mgr.preferred_order.contains(&key) {
+            if !key.is_session_endpoint() && !mgr.preferred_order.contains(&key) {
                 mgr.preferred_order.push(key);
             }
         }
@@ -505,14 +616,23 @@ impl ControllerSlotManager {
 
     /// Reconcile a fresh backend discovery snapshot into deterministic, deduplicated slots.
     ///
-    /// - Each [`PhysicalDeviceKey`] yields at most one active input stream (SDL3 preferred
-    ///   over evdev, eliminating SDL3 + evdev double input).
+    /// - A non-conflicting physical identity yields at most one active input
+    ///   stream (SDL3 preferred over evdev); contradictory live endpoints
+    ///   remain separate and never claim that saved identity.
     /// - Slot order respects user [`reorder`](Self::reorder) preferences first, then
     ///   deterministic transport priority (`BuiltIn < Usb < Bluetooth < Unknown`) and
     ///   stable hardware tie-breakers.
     /// - Any device that disappears produces a clean neutral release sample so no buttons
     ///   or axes can remain stuck, and arms the reconnect guard for its stream ID.
+    pub fn reconcile_with_conflicts(&mut self, discovered: &[DiscoveredDevice], conflicts: &IdentityConflicts) -> ReconcileResult {
+        self.identity_conflicts.merge(conflicts);
+        self.reconcile(discovered)
+    }
+
     pub fn reconcile(&mut self, discovered: &[DiscoveredDevice]) -> ReconcileResult {
+        self.identity_conflicts.observe(discovered);
+        let resolved = disambiguate_slots(discovered, &self.identity_conflicts);
+        let discovered = resolved.as_slice();
         // Prefer the same backend's current owner over a transient lower SDL instance ID.
         let mut owners = BTreeMap::new();
         let mut suppressed = BTreeSet::new();
@@ -625,10 +745,10 @@ impl ControllerSlotManager {
             .collect();
 
         // 3. Diff previous vs new active physical keys & streams.
-        let prev_by_key: HashMap<PhysicalDeviceKey, (u32, InputSourceKind)> = self
+        let prev_by_key: HashMap<PhysicalDeviceKey, (u32, InputSourceKind, TransportKind)> = self
             .slots
             .iter()
-            .map(|s| (s.physical_key.clone(), (s.stream_id, s.source)))
+            .map(|s| (s.physical_key.clone(), (s.stream_id, s.source, s.transport)))
             .collect();
         let next_keys: BTreeSet<PhysicalDeviceKey> =
             new_slots.iter().map(|s| s.physical_key.clone()).collect();
@@ -665,6 +785,7 @@ impl ControllerSlotManager {
                 disconnected_keys.push(old.physical_key.clone());
             }
             if !new_slots.iter().any(|s| s.physical_key == old.physical_key && s.stream_id == old.stream_id && s.source == old.source
+                && s.transport == old.transport
                 && new_paths.get(&s.stream_id) == self.slot_paths.get(&old.stream_id)) {
                 self.active_samples.remove(&old.stream_id);
                 self.reconnect_suppression.remove(&old.stream_id);
@@ -694,8 +815,10 @@ impl ControllerSlotManager {
 
         self.released_before_inventory.retain(|id| next_stream_ids.contains(id));
         self.awaiting_clean_reconnect.retain(|id| next_stream_ids.contains(id));
+        // A recycled endpoint may retain its public ID and source while its transport changes.
+        // Its persistent player rank is unchanged, but held controls belong to the retired stream.
         for s in &new_slots {
-            if prev_by_key.get(&s.physical_key) != Some(&(s.stream_id, s.source))
+            if prev_by_key.get(&s.physical_key) != Some(&(s.stream_id, s.source, s.transport))
                 || new_paths.get(&s.stream_id) != self.slot_paths.get(&s.stream_id) {
                 self.awaiting_clean_reconnect.insert(s.stream_id);
             }
@@ -727,6 +850,7 @@ impl ControllerSlotManager {
             || from_slot >= self.slots.len()
             || to_slot >= self.slots.len()
             || !self.released_before_inventory.is_empty()
+            || self.slots.iter().any(|s| s.physical_key.is_session_endpoint())
         {
             return None;
         }
@@ -756,7 +880,8 @@ impl ControllerSlotManager {
     /// Immediate move of the current roster, e.g. restoring an existing order.
     /// A delayed UI action must use capture/confirm instead of passing old indices.
     pub fn reorder(&mut self, from_slot: usize, to_slot: usize) -> bool {
-        if from_slot >= self.slots.len() || to_slot >= self.slots.len() {
+        if from_slot >= self.slots.len() || to_slot >= self.slots.len()
+            || self.slots.iter().any(|s| s.physical_key.is_session_endpoint()) {
             return false;
         }
         if from_slot == to_slot {
@@ -2146,6 +2271,81 @@ mod tests {
         m.filter_frame(&mut frame);
         assert_eq!(frame.pads[2].buttons,0x1000);
         assert!(m.reconcile(&[replugged,builtin,first]).disconnect_releases.is_empty());
+    }
+
+
+    #[test]
+    fn mixed_hotplug_swaps_stream_ids_without_swapping_preferred_players() {
+        let mut mgr = ControllerSlotManager::default();
+        let bt = dev(10, 42, 2, Some("sdl-20-1#hw=42"), "Twin", TransportKind::Bluetooth, InputSourceKind::Sdl3);
+        let usb = dev(20, 42, 2, Some("sdl-10-2#hw=55"), "Twin", TransportKind::Usb, InputSourceKind::Sdl3);
+        assert_ne!(bt.physical_key, usb.physical_key);
+        let list = mgr.reconcile(&[bt.clone(), usb.clone()]);
+        assert!(list.suppressed_stream_ids.is_empty());
+        assert_eq!(list.slots.iter().map(|s| s.stream_id).collect::<Vec<_>>(), [20, 10]);
+        assert!(mgr.confirm_reorder(mgr.capture_reorder(1, 0).unwrap()));
+        let stale = mgr.capture_reorder(0, 1).unwrap();
+
+        let mut frame = LauncherPadFrame { connected: 2, pads: vec![pad(20, 0), pad(10, 0)] };
+        mgr.filter_frame(&mut frame);
+        frame.pads = vec![pad(20, 2), pad(10, 1)];
+        assert!(mgr.filter_frame(&mut frame).is_empty());
+        assert_eq!(frame.pads, [pad(10, 1), pad(20, 2)]);
+        assert_eq!(mgr.reconcile(&[]).disconnect_releases, [neutral_sample(10), neutral_sample(20)]);
+
+        let a = dev(20, 42, 2, Some("sdl-5-3#hw=42"), "Twin", TransportKind::Bluetooth, InputSourceKind::Sdl3);
+        let b = dev(10, 42, 2, Some("sdl-19-4#hw=55"), "Twin", TransportKind::Usb, InputSourceKind::Sdl3);
+        let returning = mgr.reconcile(&[b, a]);
+        assert!(returning.suppressed_stream_ids.is_empty() && returning.disconnect_releases.is_empty());
+        assert_eq!(
+            returning.slots.iter().map(|s| (&s.physical_key, s.slot, s.stream_id)).collect::<Vec<_>>(),
+            [(&bt.physical_key, 0, 20), (&usb.physical_key, 1, 10)],
+        );
+        assert!(!mgr.confirm_reorder(stale));
+        frame.pads = vec![pad(10, 2), pad(20, 1)];
+        mgr.filter_frame(&mut frame);
+        assert_eq!(frame.pads, [neutral_sample(20), neutral_sample(10)]);
+        frame.pads = vec![pad(10, 0), pad(20, 0)];
+        mgr.filter_frame(&mut frame);
+        frame.pads = vec![pad(10, 4), pad(20, 8)];
+        mgr.filter_frame(&mut frame);
+        assert_eq!(frame.pads, [pad(20, 8), pad(10, 4)]);
+    }
+
+    #[test]
+    fn transport_change_on_reused_endpoint_releases_only_that_players_controls() {
+        let mut mgr = ControllerSlotManager::default();
+        let mut changing = dev(10, 42, 2, Some("sdl-10-1#hw=42"), "Twin", TransportKind::Bluetooth, InputSourceKind::Sdl3);
+        let peer = dev(20, 42, 2, Some("sdl-20-2#hw=55"), "Twin", TransportKind::Usb, InputSourceKind::Sdl3);
+        mgr.reconcile(&[changing.clone(), peer.clone()]);
+        assert!(mgr.confirm_reorder(mgr.capture_reorder(1, 0).unwrap()));
+        let stale = mgr.capture_reorder(0, 1).unwrap();
+        let mut frame = LauncherPadFrame { connected: 2, pads: vec![pad(20, 0), pad(10, 0)] };
+        mgr.filter_frame(&mut frame);
+        let mut held = pad(10, 1);
+        held.lx = 0.8;
+        frame.pads = vec![pad(20, 2), held];
+        mgr.filter_frame(&mut frame);
+        assert_eq!(frame.pads, [held, pad(20, 2)]);
+
+        // The current reader reports a new transport despite recycling its public ID.
+        // Physical order stays, but the former transport's control lease cannot follow.
+        changing.transport = TransportKind::Usb;
+        let changes = mgr.reconcile(&[peer.clone(), changing.clone()]);
+        assert_eq!(changes.disconnect_releases, [neutral_sample(10)]);
+        assert!(changes.connected_keys.is_empty() && changes.disconnected_keys.is_empty());
+        assert_eq!(changes.slots.iter().map(|s| s.stream_id).collect::<Vec<_>>(), [10, 20]);
+        assert!(!mgr.confirm_reorder(stale));
+        assert!(mgr.reconcile(&[changing, peer]).disconnect_releases.is_empty());
+
+        frame.pads = vec![pad(20, 2), held];
+        assert!(mgr.filter_frame(&mut frame).is_empty());
+        assert_eq!(frame.pads, [neutral_sample(10), pad(20, 2)]);
+        frame.pads = vec![pad(10, 0), pad(20, 2)];
+        mgr.filter_frame(&mut frame);
+        frame.pads = vec![held, pad(20, 2)];
+        mgr.filter_frame(&mut frame);
+        assert_eq!(frame.pads, [held, pad(20, 2)]);
     }
 
 }

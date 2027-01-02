@@ -1974,6 +1974,83 @@ IFS= read -r line < "$dir/block"
     }
 
     #[test]
+    fn m55k_dropdown_refresh_uses_the_retained_quad_for_wheel_and_nested_focus() {
+        use presentation::{DrawerEdges, TextureHitMap, fit_in_drawer};
+        use egui::{Color32, ColorImage, Pos2, Rect, pos2, vec2};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let [w, h] = [325_usize, 352_usize];
+        let mut texture = ctx.load_texture(
+            "m55k-decky-reflow",
+            ColorImage::filled([w, h], Color32::BLACK),
+            egui::TextureOptions::NEAREST,
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900., 650.));
+        let focus = Color32::WHITE;
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+
+        // The same managed texture moves from an empty menu to a populated
+        // nested card, then back. Scrolling and reflow change the descendant
+        // coordinates as well as the clipped, height-limited native quad.
+        for (scale, width, height, trimmed_rows, option) in [
+            (1.0, 325.0, 385.0, 0.0, None),
+            (1.42, 235.0, 353.0, 35.0, Some([148, 205])),
+            (1.5, 235.0, 171.0, 28.0, Some([181, 228])),
+            (1.5, 235.0, 171.0, 28.0, None),
+        ] {
+            let bounds = Rect::from_min_size(pos2(27., 31.), vec2(width, height));
+            let quad = fit_in_drawer(
+                bounds, bounds.top(), [w, h], scale, DrawerEdges::FocusInset,
+            );
+            let clip = Rect::from_min_max(
+                pos2(bounds.left(), quad.top() + trimmed_rows), bounds.max,
+            );
+            let mut image = ColorImage::filled([w, h], Color32::BLACK);
+            if let Some([x, y]) = option {
+                image.pixels[y * w + x] = focus;
+            }
+            texture.set(image, egui::TextureOptions::NEAREST);
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.painter().with_clip_rect(clip).image(texture.id(), quad, uv, Color32::WHITE);
+            });
+            textures.with_frame(&mut output, |frame, out| {
+                let mesh = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(m) if m.texture_id == texture.id() && shape.clip_rect == clip => Some(m),
+                    _ => None,
+                }).expect("current-frame texture and clip");
+                let painted = mesh.calc_bounds();
+                let pos = |x: f32, y: f32| {
+                    pos2(painted.left() + painted.width() * x / w as f32,
+                         painted.top() + painted.height() * y / h as f32)
+                };
+                let hit = TextureHitMap::new(quad, clip, [w as u32, h as u32]).unwrap();
+                let origin = pos(174.5, 195.5);
+                let end = pos(174.5, 206.5);
+                assert_eq!(hit.page_pixel(origin), Some([174, 195]));
+                assert_eq!(hit.page_pixel(end), Some([174, 206]));
+                let css = hit.page_delta_y(end.y - origin.y);
+                assert!((css - 11.).abs() < 0.001, "clip={clip:?} scale={scale} converted={css}");
+                assert_eq!(hit.page_delta_y(origin.y - end.y), -css);
+                if trimmed_rows > 0. {
+                    assert_eq!(hit.page_pixel(pos(174.5, 10.5)), None);
+                }
+                let resident = frame.image(texture.id()).expect("retained frame");
+                if let Some([x, y]) = option {
+                    let focused = pos(x as f32 + 0.5, y as f32 + 0.5);
+                    assert_eq!(hit.page_pixel(focused), Some([x as i32, y as i32]));
+                    assert_eq!(resident.pixels[y * w + x], focus);
+                } else {
+                    assert!(!resident.pixels.contains(&focus));
+                }
+            });
+        }
+        drop(texture);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        textures.finish(&mut out);
+    }
+    #[test]
     fn m28w_non_retryable_error_surface_omits_retry_pill() {
         use presentation::{RenderPhase, ViewPresentation};
 

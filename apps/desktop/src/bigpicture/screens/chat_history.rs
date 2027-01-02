@@ -4809,3 +4809,51 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m55b_room_revoke_history {
+    use super::*;
+
+    #[test]
+    fn rejected_composer_and_reopened_reader_are_separate_for_same_named_group_and_room() {
+        use super::super::{BigPicture, ChatTarget};
+        let mut bp = BigPicture::default();
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 25, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 25, epoch: 2 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let make_group = |id| model::ChatGroup { id, name: "same synthetic name".into(), time_joined: 1,
+            my_rank: 50, rooms: vec![model::ChatRoomChannel { id: 2, ..Default::default() }],
+            ..Default::default() };
+        state.apply(&client::Event::ChatGroups(vec![make_group(4), make_group(9)]));
+        let a = ChatTarget::Group(4, 2);
+        let b = ChatTarget::Group(9, 2);
+        bind_draft_view(&mut bp, &state);
+        enter_draft_target(&mut bp, a);
+        bp.drafts.text = "synthetic recoverable draft".into();
+        bp.drafts.render_connected(a, true);
+        bp.drafts.request(a);
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let local_only = client::Client::from_sender(tx);
+        assert!(!bp.drafts.queue_send(25, a, true, false, &local_only));
+        assert!(commands.try_recv().is_err());
+        assert!(bp.drafts.not_sent(a));
+        let mut h = History::default();
+        assert!(h.bind_scope(reader_scope(25, 1, 2, a)));
+        h.begin_prepend((31, 1), Instant::now());
+        state.apply(&client::Event::ChatGroupRemoved(4));
+        assert!(state.group_history_cursor(4, 2).is_none());
+        enter_draft_target(&mut bp, b);
+        assert!(h.bind_scope(reader_scope(25, 1, 2, b)));
+        assert!(h.older.is_none());
+        assert!(bp.drafts.text.is_empty());
+        assert!(!bp.drafts.not_sent(b));
+        state.apply(&client::Event::ChatGroups(vec![make_group(4), make_group(9)]));
+        enter_draft_target(&mut bp, a);
+        assert!(h.bind_scope(reader_scope(25, 1, 2, a)));
+        assert!(h.older.is_none());
+        assert!(bp.drafts.not_sent(a));
+        assert_eq!(bp.drafts.text, "synthetic recoverable draft");
+        assert!(commands.try_recv().is_err());
+    }
+}

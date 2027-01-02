@@ -3271,6 +3271,7 @@ pub(super) struct Queued {
     cloud_revision: u64,
     pub(super) chat: Option<crate::chat_delivery::Attempt>,
     group_text: Option<crate::chat_groups::TextTicket>,
+    group_management: Option<crate::chat_groups::GroupManagementTicket>,
     social_order: Option<u64>,
     community_order: Option<u64>,
     collection_issued: u64,
@@ -4001,6 +4002,8 @@ impl Queued {
         Self {
             transaction_review: None,
             group_text: Self::group_text_target(&command).and_then(|(group, room)| inbox.text.ticket(group, room)),
+            group_management: crate::chat_groups::ManagementTarget::for_command(&command)
+                .and_then(|target| inbox.text.management_ticket(target)),
             social_order: crate::chat_delivery::stamp(&command),
             community_order: (community_target(&command).is_some()
                 || matches!(&command, Command::OpenChatGroup { .. } | Command::LoadHistory { .. } | Command::ReadOlderDirectHistory(_))).then(community_order),
@@ -4023,6 +4026,16 @@ impl Queued {
             #[cfg(target_os = "linux")]
             friend_join: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_management_queue(
+        command: Command, outbox: crate::chat_groups::TextOutbox,
+    ) -> Option<crate::chat_groups::GroupManagementTicket> {
+        let inbox = CloudInbox { text: outbox, ..Default::default() };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(tx.send(Self::new(command, &inbox)).is_ok());
+        rx.try_recv().unwrap().group_management
     }
 
     pub(super) fn for_sleep(grant: crate::SleepGrant, inbox: &CloudInbox) -> Self {
@@ -5833,7 +5846,8 @@ fn forget_account_storage(account: &str) {
 }
 
 pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: CloudInbox,
-    voice_rooms: crate::VoiceRooms, initial_persona: PersonaState) {
+    voice_rooms: crate::VoiceRooms, initial_persona: PersonaState,
+    peer_content_source: Option<crate::peer_content::ManagedPeerContentSource>) {
     let mut cmds = Cmds { rx, auto_downloads: true, remember_login: true, cloud, voice_rooms, deferred: Default::default() };
     // A login command that arrived while another login was waiting.
     let mut next: Option<Command> = None;
@@ -5959,7 +5973,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
         sink(Event::ConnectingScoped { attempt: login_attempt });
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         sink(Event::Connecting);
-        let outcome = session(login, &mut cmds, &sink, &mut next, &storage, initial_persona).await;
+        let outcome = session(login, &mut cmds, &sink, &mut next, &storage, initial_persona, peer_content_source.as_ref().map(crate::peer_content::ManagedPeerContentSource::for_login)).await;
         cmds.deferred.clear();
         cmds.remember_login = true;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6989,13 +7003,14 @@ async fn reconnect(account: store::SavedAccount, preserve_offline: bool) -> Resu
 }
 
 async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<Command>,
-    storage: &SharedStorageJobs, initial_persona: PersonaState) -> Result<String, Error> {
+    storage: &SharedStorageJobs, initial_persona: PersonaState,
+    peer_content_source: Option<crate::peer_content::ManagedPeerContentSource>) -> Result<String, Error> {
     if let Login::Offline(account) = &login {
         cmds.login_wait(next, std::future::ready(())).await?;
         if offline::load_account_for(account.steam_id, &account.account_name).is_none() {
             return Err(Error::Other("This account hasn't signed in online on this PC yet, so it can't start in offline mode.".into()));
         }
-        return online(None, cmds, sink, account, storage, next, initial_persona).await;
+        return online(None, cmds, sink, account, storage, next, initial_persona, peer_content_source).await;
     }
     let auto_connect = matches!(login, Login::Saved { auto_connect: true, .. });
     let (conn, mut events) = if auto_connect {
@@ -7055,7 +7070,7 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
         store::remove(&account.account_name);
         let _ = offline::purge_account(account.steam_id);
     }
-    online(Some((conn, events, info)), cmds, sink, &account, storage, next, initial_persona).await
+    online(Some((conn, events, info)), cmds, sink, &account, storage, next, initial_persona, peer_content_source).await
 }
 
 async fn guard_flow(
@@ -12458,6 +12473,7 @@ async fn online(
     storage: &SharedStorageJobs,
     next_login: &mut Option<Command>,
     initial_persona: PersonaState,
+    peer_content_source: Option<crate::peer_content::ManagedPeerContentSource>,
 ) -> Result<String, Error> {
     // Workers outlive their spawning future. Revoke this generation on every
     // exit, before run() announces the end of the login. Reconnects stay here.
@@ -12565,7 +12581,7 @@ async fn online(
         cloud_retry_blocked: HashMap::new(),
         cloud_choices: HashMap::new(),
         download_settings_seen: [0; 2],
-        peer_content_settings: Default::default(),
+        peer_content_settings: crate::peer_content::Gate::with_managed(peer_content_source),
         notification_preferences: Default::default(),
         wishlist_category_notifications: Default::default(),
         private_apps: Default::default(),
@@ -12816,7 +12832,7 @@ async fn online(
     }
     st.send_offline_lists(sink);
     // connected() installs a fresh ActiveGroups. Bind only after that replacement.
-    let mut text_session = cmds.cloud.text.bind(&st.active_groups, &st.conn, st.me, st.live_social());
+    let mut text_session = cmds.cloud.text.bind(&st.active_groups, &st.conn, st.me, st.launch_epoch, st.live_social());
 
     // The connection is gone: carry on without it and try again soon.
     macro_rules! lost {
@@ -13310,6 +13326,7 @@ async fn online(
         let mut transaction_review = None;
         let mut sleep_grant = None;
         let mut queued_text = None;
+        let mut queued_management = None;
         let mut social_order = None;
         let mut community_stamp = None;
         let mut collection_issued = 0;
@@ -13435,6 +13452,7 @@ async fn online(
                 sleep_grant = item.sleep;
                 chat_attempt = item.chat;
                 queued_text = item.group_text;
+                queued_management = item.group_management;
                 social_order = item.social_order;
                 community_stamp = item.community_order;
                 collection_issued = item.collection_issued;
@@ -14943,14 +14961,21 @@ async fn online(
                     }
                 }
                 Some(Command::AckGroupMessage { group_id, chat_id, timestamp }) => crate::chat_groups::ack_message(&st.conn, group_id, chat_id, timestamp),
-                Some(Command::GroupScoped(request)) => group_requests.submit(request, st.conn.clone(), st.me,
-                    st.launch_epoch, st.live_social(), st.active_groups.clone(), chat_sink.clone()),
+                Some(Command::GroupScoped(request)) => {
+                    let management = queued_management.take().filter(|stamp|
+                        stamp.admits(text_session.as_ref(), st.me, st.launch_epoch));
+                    group_requests.submit(request, st.conn.clone(), st.me, st.launch_epoch, st.live_social(),
+                        st.active_groups.clone(), management, chat_sink.clone());
+                }
                 Some(Command::CreateChatGroup { name, invitees }) => crate::chat_groups::create_group(st.conn.clone(), st.me, st.active_groups.clone(), name, invitees, chat_sink.clone()),
-                Some(Command::InviteToChatGroup { owner, group_id, chat_id, friend }) => {
+                Some(cmd @ Command::InviteToChatGroup { owner, group_id, chat_id, friend }) => {
                     if st.may_deliver(crate::ChatRecipient::Friend(friend))
                         && crate::chat_delivery::may_invite(st.me, owner, friend, st.friends.get(&friend).copied())
-                        && group_id != 0 && chat_id != Some(0) {
-                        crate::chat_groups::invite_friend(st.conn.clone(), group_id, chat_id, friend, chat_sink.clone());
+                        && group_id != 0 && chat_id != Some(0)
+                        && let Some(ticket) = queued_management.take().filter(|stamp|
+                            stamp.admits(text_session.as_ref(), st.me, st.launch_epoch))
+                    {
+                        crate::chat_groups::run_queued_management(cmd, ticket, chat_sink.clone());
                     }
                 }
                 Some(Command::JoinChatGroup { group_id, chat_id, invite_code }) => {
@@ -14958,28 +14983,26 @@ async fn online(
                         crate::chat_groups::join_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, chat_id, invite_code, chat_sink.clone());
                     }
                 }
-                Some(Command::LeaveChatGroup { group_id }) => crate::chat_groups::leave_group(st.conn.clone(), st.active_groups.clone(), group_id, chat_sink.clone()),
-                Some(Command::SaveChatGroup { group_id, name }) => crate::chat_groups::save_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, name, chat_sink.clone()),
-                Some(Command::RenameChatGroup { group_id, name }) => crate::chat_groups::rename_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, name, chat_sink.clone()),
-                Some(Command::SetChatGroupTagline { group_id, tagline }) => crate::chat_groups::set_tagline(st.conn.clone(), st.me, st.active_groups.clone(), group_id, tagline, chat_sink.clone()),
-                Some(Command::CreateChatChannel { group_id, name, allow_voice }) => crate::chat_groups::create_channel(st.conn.clone(), st.me, st.active_groups.clone(), group_id, name, allow_voice, chat_sink.clone()),
-                Some(Command::RenameChatChannel { group_id, chat_id, name }) => crate::chat_groups::rename_channel(st.conn.clone(), st.me, st.active_groups.clone(), group_id, chat_id, name, chat_sink.clone()),
-                Some(Command::DeleteChatChannel { group_id, chat_id }) => crate::chat_groups::delete_channel(st.conn.clone(), st.me, st.active_groups.clone(), group_id, chat_id, chat_sink.clone()),
-                Some(Command::CreateGroupInviteLink { group_id, chat_id, seconds_valid }) => crate::chat_groups::create_invite_link(st.conn.clone(), group_id, chat_id, seconds_valid, chat_sink.clone()),
-                Some(Command::LoadGroupInviteLinks { group_id }) => crate::chat_groups::load_invite_links(st.conn.clone(), group_id, chat_sink.clone()),
-                Some(Command::DeleteGroupInviteLink { group_id, code }) => crate::chat_groups::delete_invite_link(st.conn.clone(), group_id, code, chat_sink.clone()),
+                Some(cmd @ (Command::LeaveChatGroup { .. } | Command::SaveChatGroup { .. }
+                    | Command::RenameChatGroup { .. } | Command::SetChatGroupTagline { .. }
+                    | Command::CreateChatChannel { .. } | Command::RenameChatChannel { .. } | Command::DeleteChatChannel { .. }
+                    | Command::CreateGroupInviteLink { .. } | Command::LoadGroupInviteLinks { .. } | Command::DeleteGroupInviteLink { .. }
+                    | Command::KickGroupMember { .. } | Command::BanGroupMember { .. } | Command::LoadGroupBanList { .. }
+                    | Command::DeleteGroupMessages { .. })) => {
+                    if let Some(ticket) = queued_management.take().filter(|stamp|
+                        stamp.admits(text_session.as_ref(), st.me, st.launch_epoch))
+                    {
+                        crate::chat_groups::run_queued_management(cmd, ticket, chat_sink.clone());
+                    }
+                }
                 Some(Command::ResolveGroupInvite { invite }) => {
                     if community_stamp.is_some_and(|order| current_community_request(order, community_floor, st.live_social(), Some(CommunityTarget::Viewer))) {
                         crate::chat_groups::resolve_invite(st.conn.clone(), st.me, invite, chat_sink.clone());
                     }
                 }
-                Some(Command::KickGroupMember { group_id, steam_id, expiration_secs }) => crate::chat_groups::kick_member(st.conn.clone(), group_id, steam_id, expiration_secs, chat_sink.clone()),
-                Some(Command::BanGroupMember { group_id, steam_id, ban }) => crate::chat_groups::ban_member(st.conn.clone(), group_id, steam_id, ban, chat_sink.clone()),
-                Some(Command::LoadGroupBanList { group_id }) => crate::chat_groups::load_ban_list(st.conn.clone(), group_id, chat_sink.clone()),
                 Some(Command::UpdateGroupReaction { group_id, chat_id, timestamp, ordinal, reaction_type, reaction, add }) => {
                     crate::chat_groups::update_reaction(st.conn.clone(), st.me, group_id, chat_id, timestamp, ordinal, reaction_type, reaction, add, chat_sink.clone());
                 }
-                Some(Command::DeleteGroupMessages { group_id, chat_id, messages }) => crate::chat_groups::delete_messages(st.conn.clone(), group_id, chat_id, messages, chat_sink.clone()),
                 Some(Command::SetGroupNotificationPrefs { group_id, unread_muted, desktop_level }) => {
                     crate::chat_groups::set_preferences(st.conn.clone(), st.me, st.active_groups.clone(), group_id, unread_muted, desktop_level, chat_sink.clone());
                 }
@@ -17575,7 +17598,7 @@ async fn online(
                         #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
                         { join_login = join_login.wrapping_add(1).max(1); }
                         st.reconnected(c, info, sink);
-                        text_session = cmds.cloud.text.bind(&st.active_groups, &st.conn, st.me, st.live_social());
+                        text_session = cmds.cloud.text.bind(&st.active_groups, &st.conn, st.me, st.launch_epoch, st.live_social());
                         offline_needs_sign_in = false;
                         finish_scoped_reconnect(&mut scoped_reconnect, st.me, origin, generation,
                             crate::GoOnlineResult::Authenticated { transport: st.launch_epoch });

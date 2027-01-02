@@ -963,4 +963,59 @@ mod tests {
             HostEventQueueAction::Continue
         );
     }
+
+    #[test]
+    fn cancelled_web_editor_keeps_ownership_through_repaint_and_resumes_at_native_boundary() {
+        let mut shield = WebInputKeyShield::default();
+        let now = Instant::now();
+        shield.begin_frame(12, now, true, false);
+        shield.on_closed(12, now, CloseReason::Cancelled);
+
+        // A slow re-paint can exceed the wall-clock shield while still being
+        // the same closing frame or the first native focus-restoring frame.
+        let slow = now + POST_REVOKE_SHIELD_WINDOW + Duration::from_millis(1);
+        for frame in [12, 12, 13, 13] {
+            shield.begin_frame(frame, slow, false, false);
+            assert_eq!(shield.route_mode(frame, slow), KeyboardRouteMode::PostCloseDrain);
+            for from_keyboard in [false, true] {
+                assert!(shield.absorb_post_close_press(frame, slow, ShieldPressKind::Back, from_keyboard));
+                assert!(shield.absorb_post_close_press(frame, slow, ShieldPressKind::LetterNavOrShortcut, from_keyboard));
+                assert!(!shield.absorb_post_close_press(frame, slow, ShieldPressKind::QuickAccess, from_keyboard));
+            }
+        }
+        shield.begin_frame(14, slow, false, false);
+        assert_eq!(shield.route_mode(14, slow), KeyboardRouteMode::Normal);
+        assert!(!shield.absorb_post_close_press(14, slow, ShieldPressKind::Back, false));
+        assert!(!shield.blocks_menu_hijack(14, slow));
+    }
+
+    #[test]
+    fn accepted_successor_takes_focus_then_commit_and_native_navigation_are_distinct() {
+        let mut shield = WebInputKeyShield::default();
+        let now = Instant::now();
+        shield.begin_frame(20, now, true, false);
+        shield.on_closed(20, now, CloseReason::Revoked);
+        let t1 = now + Duration::from_millis(16);
+        shield.begin_frame(21, t1, false, true);
+        assert_eq!(shield.route_mode(21, t1), KeyboardRouteMode::PostCloseDrain);
+        assert_eq!(route_press_with_pending_events(true, false, false), HostEventQueueAction::DeferForNotice);
+
+        let t2 = now + Duration::from_millis(32);
+        shield.begin_frame(22, t2, true, false);
+        assert_eq!(shield.route_mode(22, t2), KeyboardRouteMode::WebDraftExclusive);
+        assert_eq!(route_press_with_pending_events(true, true, false), HostEventQueueAction::QueueForWebInput);
+        assert_eq!(route_press_with_pending_events(true, true, true), HostEventQueueAction::DeferForNotice);
+        assert!(!shield.absorb_post_close_press(22, t2, ShieldPressKind::Confirm, false));
+
+        shield.on_closed(23, t2, CloseReason::Commit);
+        let next = t2 + Duration::from_millis(16);
+        shield.begin_frame(24, next, false, false);
+        assert_eq!(shield.route_mode(24, next), KeyboardRouteMode::PostCloseDrain);
+        assert!(shield.absorb_post_close_press(24, next, ShieldPressKind::Confirm, true));
+        assert!(!shield.absorb_post_close_press(24, next, ShieldPressKind::LetterNavOrShortcut, false));
+        let expiry = t2 + POST_COMMIT_SHIELD_WINDOW;
+        shield.begin_frame(25, expiry, false, false);
+        assert_eq!(shield.route_mode(25, expiry), KeyboardRouteMode::Normal);
+        assert_eq!(route_press_with_pending_events(false, false, false), HostEventQueueAction::Continue);
+    }
 }

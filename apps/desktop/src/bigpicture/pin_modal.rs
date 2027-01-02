@@ -6708,3 +6708,162 @@ mod m53w_pin_footer_contact_regression {
         }
     }
 }
+
+#[cfg(test)]
+mod m55k_pin_return_regression {
+    use super::*;
+
+    #[test]
+    fn osk_dock_and_undock_cannot_restore_a_held_back_contact() {
+        use egui::{Event, Modifiers, PointerButton};
+        // The footer returns to exactly the same rectangle after undocking,
+        // but the held gesture did not belong to a continuously visible Back.
+        for (width, scale) in [(320.0, 1.0), (220.0, 1.5), (90.0, 1.5)] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let cover = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 420.0));
+            let keyboard = Rect::from_min_max(pos2(0.0, 252.0), cover.max);
+            let (screen, footer) = pin_host_layout(cover, scale, None);
+            let back = pin_footer_action_targets(footer, scale, false).1.unwrap();
+            let point = back.center();
+            assert!(keyboard.contains(point));
+            let button = |pressed| Event::PointerButton {
+                pos: point,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let mut tick = 0u32;
+            let mut frame = |events, osk| {
+                tick += 1;
+                let mut result = (Rect::NOTHING, false, false, false, false);
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(cover),
+                        focused: true,
+                        events,
+                        time: Some(f64::from(tick) * 0.02),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let (body, strip) =
+                            pin_host_layout(cover.intersect(ui.clip_rect()), scale, osk);
+                        let origin = Id::unique("m55k-ordinary-pin-footer");
+                        let aim = PinPointerAim::sample(
+                            ui,
+                            "bp-pin-host-contact",
+                            origin.with((
+                                pin_rect_key(body),
+                                pin_rect_key(strip),
+                                scale.to_bits(),
+                                true,
+                            )),
+                            true,
+                        );
+                        let (clear, back) = pin_footer_action_targets(strip, scale, false);
+                        let back = back.expect("this viewport retains a Back target");
+                        let clear_hit = clear.is_some_and(|rect| {
+                            pin_footer_clicked(ui, rect, origin.with("clear"), aim)
+                        });
+                        let back_hit = pin_footer_clicked(ui, back, origin.with("back"), aim);
+                        result = (
+                            back,
+                            clear_hit,
+                            back_hit,
+                            ui.input(|i| i.pointer.primary_clicked()),
+                            aim.release.is_some(),
+                        );
+                    },
+                );
+                textures.finish(&mut out);
+                result
+            };
+            assert!(screen.bottom() <= footer.top());
+            assert_eq!(frame(vec![], None).0, back);
+            assert_eq!(
+                frame(vec![Event::PointerMoved(point), button(true)], None).0,
+                back
+            );
+            let docked = frame(vec![], Some(keyboard));
+            assert!(docked.0.bottom() <= keyboard.top() && !docked.0.contains(point));
+            assert!(!docked.1 && !docked.2);
+            assert_eq!(frame(vec![], None).0, back);
+            let release = frame(vec![button(false)], None);
+            assert_eq!(release.0, back);
+            assert!(
+                !release.1 && !release.2 && !release.4,
+                "returning geometry cannot restore the retired contact"
+            );
+            frame(vec![button(true)], None);
+            assert_eq!(
+                frame(vec![button(false)], None),
+                (back, false, true, true, true),
+                "fresh contact can still cancel once after the keyboard leaves"
+            );
+            assert!(!frame(vec![], None).2);
+        }
+    }
+
+    #[test]
+    fn escape_cancel_uses_a_fresh_unmodified_press_not_ownership_tails() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let key = |pressed, repeat, modifiers| Event::Key {
+            key: Key::Escape,
+            physical_key: Some(Key::Escape),
+            pressed,
+            repeat,
+            modifiers,
+        };
+        let mut frame = |events| {
+            let mut result = (false, false, false);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let keys = ui.input(|i| PinKeyboardFrame::from_events(&i.events));
+                    result = (
+                        pin_cancel_pressed(PinInputMode::Numeric, &[], keys.fresh_escape),
+                        pin_cancel_pressed(PinInputMode::QuickPin, &[], keys.fresh_escape),
+                        keys.is_neutral(true),
+                    );
+                },
+            );
+            textures.finish(&mut out);
+            result
+        };
+        assert_eq!(
+            frame(vec![key(true, false, Modifiers::NONE)]),
+            (true, true, false)
+        );
+        assert_eq!(
+            frame(vec![key(true, true, Modifiers::NONE)]),
+            (false, false, false)
+        );
+        assert_eq!(
+            frame(vec![key(false, false, Modifiers::NONE)]),
+            (false, false, false)
+        );
+        assert_eq!(
+            frame(vec![key(true, false, Modifiers::CTRL)]),
+            (false, false, false)
+        );
+        assert_eq!(
+            frame(vec![key(false, false, Modifiers::CTRL)]),
+            (false, false, false)
+        );
+        assert_eq!(
+            frame(vec![Event::WindowFocused(true)]),
+            (false, false, false)
+        );
+        assert_eq!(frame(vec![]), (false, false, true));
+        assert_eq!(
+            frame(vec![key(true, false, Modifiers::NONE)]),
+            (true, true, false)
+        );
+    }
+}

@@ -388,17 +388,18 @@ fn collect_with_scroll(
                     }
                     continue;
                 }
-                if let Some(c) = *contact
-                    && matches!(c.source, ContactSource::Touch(..))
-                {
-                    // A different source cannot replace a live finger.
-                    // Duplicate starts for its own ID are not fresh presses.
-                    if c.source == source {
-                        out.cancel(contact);
-                    }
+                if contact.is_some() || (matches!(source, ContactSource::Touch(..)) && primary_held) {
+                    // A second *projected* primary down conflicts with any
+                    // existing capture, including a mouse followed by a raw
+                    // touch or a touch followed by a mouse. Do not replace
+                    // one owner with the other, nor leave the first armed at
+                    // its old coordinate. Unprojected secondary raw starts
+                    // never reach this branch.
+                    out.cancel(contact);
+                    out.tap = Some(false);
+                    trailing = None;
                     continue;
                 }
-                out.cancel(contact);
                 trailing = None;
                 out.tap = Some(false);
                 let Some(p) = pixel(pos) else { continue };
@@ -1591,4 +1592,100 @@ mod tests {
             assert_eq!(tap.tap, Some(true));
         }
     }
+
+    #[test]
+    fn m55k_projected_mouse_and_finger_overlap_cancels_both_owners() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 640.));
+        for scale in [1.0, 1.42, 1.5] {
+            let rect = Rect::from_min_size(pos2(20., 30.), vec2(400., 320.) * scale);
+            let surface = Surface { rect, clip: rect, cover: None, size: [400, 320], scale };
+            let a = rect.min + vec2(80.5, 90.5)*scale;
+            let b = rect.min + vec2(180.5, 230.5)*scale;
+            for touch_first in [false,true] {
+                let mut ui = TestUi::default();
+                let mut contact = None;
+                let mut wheel = None;
+                let start = if touch_first { projected_touch_start(7, 1, a) }
+                    else { vec![Event::PointerMoved(a), button(a.x,a.y,true)] };
+                let overlap = if touch_first { vec![Event::PointerMoved(b), button(b.x,b.y,true)] }
+                    else { projected_touch_start(7,1,b) };
+                let begin = m44i_wheel_frame(&mut ui,&mut contact,&mut wheel,1.,screen,Some(surface),start);
+                assert_eq!(begin.events,[("down",[80,90])]);
+                let cancel = m44i_wheel_frame(&mut ui,&mut contact,&mut wheel,1.016,screen,Some(surface),overlap);
+                assert_eq!(cancel.events,[("cancel",[80,90])],"touch_first={touch_first}, scale={scale}");
+                assert_eq!(cancel.tap,Some(false));
+                assert!(contact.is_none());
+                let mut lifts = vec![button(a.x,a.y,false)];
+                lifts.extend(projected_touch_end(7,1,if touch_first {a}else{b},b));
+                let late = m44i_wheel_frame(&mut ui,&mut contact,&mut wheel,1.032,screen,Some(surface),lifts);
+                assert!(late.events.is_empty());
+                assert_eq!(late.tap,None,"stale lifts must not change a pending controller gesture");
+                let mut fresh=projected_touch_start(7,2,b);
+                fresh.extend(projected_touch_end(7,2,b,b));
+                let next=m44i_wheel_frame(&mut ui,&mut contact,&mut wheel,1.048,screen,Some(surface),fresh);
+                assert_eq!(next.events,[("down",[180,230]),("up",[180,230])]);
+                assert_eq!(next.tap,Some(true));
+            }
+        }
+    }
+
+    #[test]
+    fn m55k_two_projected_contacts_cannot_reuse_list_row_after_page_key_retirement() {
+        let mut ui = TestUi::default();
+        let mut contact = None;
+        let mut wheel = None;
+        let rect = Rect::from_min_size(pos2(20.,30.),vec2(400.,320.));
+        let surface=Surface{rect,clip:rect,cover:None,size:[400,320],scale:1.};
+        let a=pos2(100.,140.);let b=pos2(220.,230.);
+        for device in [7,8] {
+            let first=m44i_wheel_frame(&mut ui,&mut contact,&mut wheel,2.,rect,Some(surface),
+                projected_touch_start(7,11,a));
+            assert_eq!(first.events,[("down",[80,110])]);
+            // This is a second projected primary down, not a secondary raw
+            // touch with no projection (the original stock test preserves it).
+            let mut overlap=projected_touch_start(device,12,b);
+            overlap.extend(projected_touch_end(7,11,a,a));
+            let canceled=m44i_wheel_frame(&mut ui,&mut contact,&mut wheel,2.016,rect,Some(surface),overlap);
+            assert_eq!(canceled.events,[("cancel",[80,110])]);
+            assert_eq!(canceled.tap,Some(false));
+            assert!(contact.is_none());
+            // Accepted controller page key/Back retires the actual Host
+            // contact and wheel slots; same rect may be reused on another page.
+            contact=None; wheel=None;
+            let late=m44i_wheel_frame(&mut ui,&mut contact,&mut wheel,2.032,rect,Some(surface),
+                projected_touch_end(device,12,b,b));
+            assert!(late.events.is_empty());
+            assert_eq!(late.tap,None,"stale lifts must not change a pending controller gesture");
+            let scroll=m44i_wheel_frame(&mut ui,&mut contact,&mut wheel,2.048,rect,Some(surface),
+                vec![Event::PointerMoved(b),wheel_event(24.)]);
+            assert!(scroll.wheel.is_some() && scroll.tap==Some(false));
+            contact=None;wheel=None;
+            let mut fresh=projected_touch_start(7,13,b);
+            fresh.extend(projected_touch_end(7,13,b,b));
+            let tap=m44i_wheel_frame(&mut ui,&mut contact,&mut wheel,2.064,rect,Some(surface),fresh);
+            assert_eq!(tap.events,[("down",[200,200]),("up",[200,200])]);
+            assert_eq!(tap.tap,Some(true));
+            // Fresh independent pass and time per device case.
+            ui=TestUi::default();contact=None;wheel=None;
+        }
+    }
+
+    #[test]
+    fn m55k_pointer_held_outside_clip_cannot_lend_capture_to_overlapping_projection() {
+        let mut ui=TestUi::default();
+        let mut contact=None;
+        let outside=pos2(5.,50.);let inside=pos2(90.,100.);
+        let mut events=vec![Event::PointerMoved(outside),button(outside.x,outside.y,true)];
+        events.extend(projected_touch_start(7,1,inside));
+        events.extend(projected_touch_end(7,1,inside,inside));
+        events.push(button(outside.x,outside.y,false));
+        let out=ui.pass(&mut contact,events);
+        assert!(out.events.is_empty(),"an outside held primary cannot authorize the other projection");
+        assert_eq!(out.tap,Some(false));
+        assert!(contact.is_none());
+        let fresh=ui.pass(&mut contact,vec![button(inside.x,inside.y,true),button(inside.x,inside.y,false)]);
+        assert_eq!(fresh.events,[("down",[80,90]),("up",[80,90])]);
+        assert_eq!(fresh.tap,Some(true));
+    }
+
 }

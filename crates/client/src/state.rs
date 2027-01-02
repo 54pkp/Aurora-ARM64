@@ -738,6 +738,25 @@ impl State {
         self.group_history_reads.retain(|(group, room, _), _| keep(&(*group, *room)));
     }
 
+    fn same_management_authority(old: &model::ChatGroup, new: &model::ChatGroup) -> bool {
+        old.owner_id == new.owner_id && old.my_rank == new.my_rank
+            && old.default_role_id == new.default_role_id && old.my_role_ids == new.my_role_ids
+            && old.role_actions == new.role_actions
+    }
+
+    fn retire_group_management(&mut self, group: GroupChatId) {
+        self.group_invite_links.remove(&group);
+        self.group_bans.remove(&group);
+        self.group_member_search.remove(&group);
+    }
+
+    fn retire_chat_group(&mut self, group: GroupChatId) {
+        self.chat_groups.remove(&group);
+        self.group_text_roster.remove(&group);
+        self.retire_group_management(group);
+        self.retain_room_pages(|(id, _)| *id != group);
+    }
+
     fn group_history_allowed(&self, group: GroupChatId, room: ChatRoomId) -> bool {
         self.group_text_roster.get(&group).is_some_and(|raw| raw.contains(&room))
             && self.chat_groups.get(&group).is_some_and(|g| crate::chat_groups::confirmed_room_history(g, room))
@@ -2708,14 +2727,23 @@ impl State {
                     }
                     next.insert(merged.id, merged);
                 }
-                // Search rows belong to the membership that supplied them,
-                // not merely the same group ID. A reconnect snapshot can
-                // withdraw or replace it without an explicit leave event.
+                // Management and search rows belong to the membership that supplied
+                // them, not merely the same group ID, even on a reconnect snapshot.
                 let old = &self.chat_groups;
                 let roster = &self.group_text_roster;
-                self.group_member_search.retain(|id, _| roster.contains_key(id)
-                    && next.get(id).zip(old.get(id)).is_some_and(|(new, old)|
-                        new.time_joined != 0 && new.time_joined == old.time_joined));
+                let joined: BTreeMap<_, _> = list.iter()
+                    .filter(|g| roster.contains_key(&g.id) && g.time_joined != 0)
+                    .map(|g| (g.id, g)).collect();
+                let same_membership = |id: &GroupChatId| {
+                    joined.get(id).zip(old.get(id)).is_some_and(|(new, old)| new.time_joined == old.time_joined)
+                };
+                let same_authority = |id: &GroupChatId| {
+                    same_membership(id) && joined.get(id).zip(old.get(id))
+                        .is_some_and(|(new, old)| Self::same_management_authority(old, new))
+                };
+                self.group_member_search.retain(|id, _| same_membership(id));
+                self.group_invite_links.retain(|id, _| same_authority(id));
+                self.group_bans.retain(|id, _| same_authority(id));
                 self.chat_groups = next;
             }
             Event::ChatGroupUpdated(g) => {
@@ -2726,9 +2754,12 @@ impl State {
                 if self.chat_groups.get(&g.id).is_some_and(|old| group_membership_changed(g, old)) {
                     self.retain_room_pages(|(gid, _)| *gid != g.id);
                     self.group_text_roster.remove(&g.id); // wait for authenticated GetMy, not a preview
-                    self.group_member_search.remove(&g.id);
+                    self.retire_group_management(g.id);
                 } else if g.full_loaded && let Some(rooms) = self.group_text_roster.get_mut(&g.id) {
                     *rooms = crate::chat_groups::unique_text_rooms(&g.rooms);
+                }
+                if self.chat_groups.get(&g.id).is_some_and(|old| !Self::same_management_authority(old, &merged)) {
+                    self.retire_group_management(g.id);
                 }
                 self.chat_groups.insert(g.id, merged);
                 self.prune_group_pages(g.id);
@@ -2752,6 +2783,9 @@ impl State {
                 if !g.role_actions.is_empty() {
                     entry.role_actions = g.role_actions.clone();
                 }
+                // A header packet invalidates actor-side reads immediately.
+                // Existing links/bans must not be shown after a policy change.
+                self.retire_group_management(g.id);
                 self.prune_group_pages(g.id);
             }
             Event::GroupMembersUpdated { group_id, members, total, virtualized } => {
@@ -2777,17 +2811,7 @@ impl State {
                     entry.active_member_count = *n;
                 }
             }
-            Event::ChatGroupRemoved(id) => {
-                self.chat_groups.remove(id);
-                self.group_text_roster.remove(id);
-                self.group_invite_links.remove(id);
-                self.group_bans.remove(id);
-                self.group_member_search.remove(id);
-                self.group_messages.retain(|(gid, _), _| gid != id);
-                self.group_more_history.retain(|(gid, _), _| gid != id);
-                self.group_history_frontiers.retain(|(gid, _), _| gid != id);
-                self.group_history_reads.retain(|(gid, _, _), _| gid != id);
-            }
+            Event::ChatGroupRemoved(id) => self.retire_chat_group(*id),
             Event::GroupJoined(_) => {}
             Event::GroupHistoryReadback { ticket, outcome } => {
                 use crate::{GroupHistoryOutcome as Outcome, GroupHistoryStatus as Status};
@@ -2976,18 +3000,19 @@ impl State {
                 }
             }
             Event::GroupMemberChanged { group_id, member, change } => {
+                // A self removal never leaves room or management data behind,
+                // regardless of which explicit removal projection reached State.
+                if self.steam_id != 0 && member.steam_id == self.steam_id && matches!(change, 2 | 3 | 10) {
+                    self.retire_chat_group(*group_id);
+                    return;
+                }
                 if let Some(g) = self.chat_groups.get_mut(group_id) {
                     // 2 = Parted, 3 = Kicked, 10 = Banned
                     if matches!(change, 2 | 3 | 10) {
-                        if member.steam_id == self.steam_id {
-                            self.chat_groups.remove(group_id);
-                            self.group_text_roster.remove(group_id);
-                        } else {
-                            let before = g.members.len();
-                            g.members.retain(|m| m.steam_id != member.steam_id);
-                            if g.members.len() < before {
-                                g.active_member_count = g.active_member_count.saturating_sub(1);
-                            }
+                        let before = g.members.len();
+                        g.members.retain(|m| m.steam_id != member.steam_id);
+                        if g.members.len() < before {
+                            g.active_member_count = g.active_member_count.saturating_sub(1);
                         }
                     } else if *change == 1 {
                         // Joined. An invite (4), dismissal (8) or mute (9) is not a join.
@@ -3019,9 +3044,13 @@ impl State {
                         }
                     }
                 }
-                if member.steam_id == self.steam_id { self.prune_group_pages(*group_id); }
+                if member.steam_id == self.steam_id {
+                    if matches!(change, 1 | 7 | 9 | 12) { self.retire_group_management(*group_id); }
+                    self.prune_group_pages(*group_id);
+                }
             }
             Event::GroupRoomsChanged { group_id, default_chat_id, rooms } => {
+                self.group_invite_links.remove(group_id);
                 if let Some(raw) = self.group_text_roster.get_mut(group_id) {
                     *raw = crate::chat_groups::unique_text_rooms(rooms);
                 }
@@ -3051,11 +3080,24 @@ impl State {
             Event::GroupInviteResolved { key, result } => {
                 self.group_invite_previews.insert(key.clone(), result.clone());
             }
+            Event::GroupManagement(receipt) => {
+                if self.online() && self.phase == Phase::LoggedIn {
+                    receipt.apply(self.steam_id, self.launch_epoch, |event| self.apply(event));
+                }
+            }
             Event::GroupInviteLinks { group_id, result } => {
-                self.group_invite_links.insert(*group_id, result.clone());
+                if self.group_text_roster.contains_key(group_id)
+                    && self.chat_groups.get(group_id).is_some_and(|g| g.time_joined != 0)
+                {
+                    self.group_invite_links.insert(*group_id, result.clone());
+                }
             }
             Event::GroupBanList { group_id, result } => {
-                self.group_bans.insert(*group_id, result.clone());
+                if self.group_text_roster.contains_key(group_id)
+                    && self.chat_groups.get(group_id).is_some_and(|g| g.time_joined != 0)
+                {
+                    self.group_bans.insert(*group_id, result.clone());
+                }
             }
             Event::GroupMemberSearch { group_id, results } => {
                 // Do not re-seed a departed group's cache while absent.
@@ -10047,5 +10089,74 @@ mod m54j_room_ticket_tests {
         assert_eq!(state.chat_groups[&group].channel(a).unwrap().time_last_ack, 20);
         assert_eq!(state.chat_groups[&group].channel(a).unwrap().unread, 0);
         assert_eq!(state.total_unread(), 1);
+    }
+}
+
+#[cfg(test)]
+mod m55b_room_state_regressions {
+    use super::*;
+    fn joined(id: GroupChatId, since: u32) -> ChatGroup {
+        ChatGroup { id, name: "same synthetic name".into(), time_joined: since, my_rank: 50,
+            rooms: vec![model::ChatRoomChannel { id: 2, ..Default::default() },
+                model::ChatRoomChannel { id: 3, ..Default::default() }], ..Default::default() }
+    }
+    fn management(s: &mut State, id: GroupChatId) {
+        s.apply(&Event::GroupInviteLinks { group_id: id, result: Ok(Vec::new()) });
+        s.apply(&Event::GroupBanList { group_id: id, result: Ok(Vec::new()) });
+    }
+    fn cached(s: &State, id: GroupChatId) -> (bool, bool) {
+        (s.group_invite_links.contains_key(&id), s.group_bans.contains_key(&id))
+    }
+    #[test]
+    fn m55b_authoritative_reconnect_never_keeps_removed_or_rotated_management() {
+        let mut s = State::default();
+        s.apply(&Event::ChatGroups(vec![joined(4, 10), joined(9, 10), joined(12, 10)]));
+        for id in [4, 9, 12] {
+            management(&mut s, id);
+            assert_eq!(cached(&s, id), (true, true));
+        }
+        s.apply(&Event::ChatGroups(vec![joined(9, 10), joined(12, 20)]));
+        assert_eq!(cached(&s, 4), (false, false));
+        assert_eq!(cached(&s, 12), (false, false));
+        assert_eq!(cached(&s, 9), (true, true));
+        management(&mut s, 4);
+        assert_eq!(cached(&s, 4), (false, false));
+        management(&mut s, 12);
+        assert_eq!(cached(&s, 12), (true, true));
+        s.apply(&Event::ChatGroups(vec![joined(9, 10), joined(12, 0)]));
+        assert_eq!(cached(&s, 12), (false, false)); // presentation fallback is not current evidence
+    }
+    #[test]
+    fn m55b_self_removal_and_room_reopen_do_not_import_another_groups_cache() {
+        let mut s = State::default();
+        s.steam_id = 25;
+        s.apply(&Event::ChatGroups(vec![joined(4, 10), joined(9, 10)]));
+        management(&mut s, 4);
+        management(&mut s, 9);
+        for key in [(4, 2), (4, 3), (9, 2)] {
+            s.group_messages.get_or_default(key);
+            s.group_more_history.insert(key, true);
+            s.group_history_frontiers.insert(key, (123, 1));
+        }
+        s.apply(&Event::GroupMemberChanged { group_id: 4,
+            member: model::ChatGroupMember { steam_id: 26, ..Default::default() }, change: 3 });
+        assert_eq!(cached(&s, 4), (true, true));
+        s.apply(&Event::GroupMemberChanged { group_id: 4,
+            member: model::ChatGroupMember { steam_id: 25, ..Default::default() }, change: 3 });
+        assert!(!s.chat_groups.contains_key(&4));
+        assert!(!s.group_text_roster.contains_key(&4));
+        assert!(s.group_messages.get(&(4, 2)).is_none());
+        assert!(!s.group_more_history.contains_key(&(4, 3)));
+        assert!(!s.group_history_frontiers.contains_key(&(4, 2)));
+        assert_eq!(cached(&s, 4), (false, false));
+        assert_eq!(cached(&s, 9), (true, true));
+        assert!(s.group_messages.get(&(9, 2)).is_some());
+        management(&mut s, 4);
+        assert_eq!(cached(&s, 4), (false, false));
+        s.apply(&Event::ChatGroups(vec![joined(4, 10), joined(9, 10)]));
+        assert!(s.group_messages.get(&(4, 2)).is_none());
+        assert_eq!(cached(&s, 4), (false, false));
+        management(&mut s, 4);
+        assert_eq!(cached(&s, 4), (true, true));
     }
 }

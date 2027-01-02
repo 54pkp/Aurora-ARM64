@@ -7930,11 +7930,7 @@ fn news_linked_paragraph(
     let title_r = news_reading_galley(ui.painter(), pos2(at.x, y), title, f.t.text);
     let url_job = news_reading_text(&url, w::font(18.0 * s), f.t.text_dim, width);
     let url_r = news_reading_galley(ui.painter(), pos2(at.x, title_r.bottom() + 6.0 * s), url_job, f.t.text_dim);
-    let row_h = (52.0 * s).max(paint::MIN_HIT_TARGET_PX);
-    let row = |y| Rect::from_min_size(pos2(at.x, y), vec2(width, row_h));
-    let copy_r = row(url_r.bottom() + 6.0 * s);
-    let open_r = row(copy_r.bottom() + 6.0 * s);
-    let cancel_r = row(open_r.bottom() + 6.0 * s);
+    let [copy_r, open_r, cancel_r] = news_review_rows(at.x, width, url_r.bottom(), s);
     let mut result_bottom = cancel_r.bottom() + 16.0 * s;
     let blocked = crate::links::external_browser_blocked_in_session();
     for (key, rect, icon, label, enabled) in [
@@ -7956,7 +7952,8 @@ fn news_linked_paragraph(
             shelf_hit(false, || unreachable!())
         };
         if shown { current.link_actions.push(id); }
-        if !current.approve(previous, id, rect, shown, ready, hit.activated) { continue; }
+        let pressed = hit.activated && news_review_terminal_up(ui, rect, hit.response.as_ref());
+        if !current.approve(previous, id, rect, shown, ready, pressed) { continue; }
         match key {
             "copy" => ui.ctx().copy_text(url.clone()),
             "open" => {
@@ -7979,6 +7976,105 @@ fn news_linked_paragraph(
         ui.ctx().request_repaint();
     }
     (result_bottom, galley)
+}
+
+// Rows always count toward article height, even when not yet fully visible.
+fn news_review_rows(x: f32, width: f32, url_bottom: f32, scale: f32) -> [Rect; 3] {
+    let row_h = (52.0 * scale).max(paint::MIN_HIT_TARGET_PX);
+    let row = |y| Rect::from_min_size(pos2(x, y), vec2(width, row_h));
+    let copy = row(url_bottom + 6.0 * scale);
+    let open = row(copy.bottom() + 6.0 * scale);
+    let cancel = row(open.bottom() + 6.0 * scale);
+    [copy, open, cancel]
+}
+
+// Egui can assign a short release just outside a widget to the original
+// down ID. A review action must finish inside its currently painted row;
+// an ordinary controller activation has no clicked pointer response.
+fn news_review_terminal_up(ui: &Ui, rect: Rect, response: Option<&egui::Response>) -> bool {
+    if !response.is_some_and(|response| response.clicked()) { return true; }
+    ui.input(|input| {
+        let mut ups = input.raw.events.iter().filter_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                pressed: false, .. } => Some(*pos),
+            _ => None,
+        });
+        ups.next().is_some_and(|pos| rect.contains(pos)) && ups.next().is_none()
+    })
+}
+
+#[test]
+fn m55g_news_review_terminal_release_stays_in_the_current_row() {
+    use egui::{Event, Modifiers, PointerButton, RawInput, Sense};
+    // Synthetic scroll offsets place each action in the small reading clip
+    // in turn. No clipboard or browser is used.
+    for scale in [1.0_f32, 1.5] {
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(320., 240.));
+        let clip = Rect::from_min_size(pos2(20., 60.), vec2(220., 100.));
+        let rows = news_review_rows(clip.left(), clip.width(), 310.0, scale);
+        for (key, row) in ["copy", "open", "cancel"].into_iter().zip(rows) {
+            for inside in [true, false] {
+                let ctx = egui::Context::default();
+                let id = Id::unique(("synthetic-news-review", key));
+                let rect = row.translate(vec2(0., clip.top() + 8. - row.top()));
+                assert!(clip.contains_rect(rect));
+                let down = pos2(rect.center().x, rect.bottom() - 1.);
+                let up = down + vec2(0., if inside { -1. } else { 2. });
+                let event = |pos, pressed| Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                };
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut observed = (false, false);
+                for (n, events) in [vec![], vec![Event::PointerMoved(down), event(down, true)],
+                    vec![Event::PointerMoved(up), event(up, false)]].into_iter().enumerate() {
+                    let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), focused: true,
+                        time: Some(1. + n as f64 * 0.05), events, ..Default::default() }, |ui| {
+                        ui.set_clip_rect(clip);
+                        let response = ui.interact(rect, id, Sense::click());
+                        if n == 2 {
+                            observed = (response.clicked(), news_review_terminal_up(ui, rect, Some(&response)));
+                            assert!(news_review_terminal_up(ui, rect, None), "controller path");
+                        }
+                    });
+                    textures.finish(&mut out);
+                }
+                assert!(observed.0, "negative control: egui itself recognized the short release: {key}");
+                assert_eq!(observed.1, inside, "{key} at scale {scale}");
+            }
+        }
+    }
+}
+
+#[test]
+fn m55g_news_review_scroll_and_visit_admit_only_current_full_row() {
+    let visit = Id::unique("synthetic-news-review-visit");
+    let state = |visit, frame| NewsVideoFrame { visit, frame, visible: Vec::new(),
+        notice: None, issued: false, link_review: None, restore_link: None,
+        restore_seen: false, review_back_fence: false, review_pointer_fence: false,
+        reader_present: true, review_seen: true, link_actions: Vec::new() };
+    for scale in [1.0, 1.42, 1.5] {
+        let clip = Rect::from_min_size(pos2(20., 30.), vec2(140., 100.));
+        let rows = news_review_rows(clip.left(), clip.width(), 500., scale);
+        assert!(rows.windows(2).all(|pair| pair[0].bottom() < pair[1].top()));
+        for (key, row) in ["copy", "open", "cancel"].into_iter().zip(rows) {
+            let id = visit.with(("review", key));
+            let partial = row.translate(vec2(0., clip.bottom() - 1. - row.top()));
+            let visible = row.translate(vec2(0., clip.top() - row.top() + 6.));
+            assert!(!clip.contains_rect(partial) && clip.contains_rect(visible));
+            let mut before = state(visit, 10);
+            assert!(!before.approve(None, id, partial, clip.contains_rect(partial), true, true));
+            assert!(!state(visit, 11).approve(Some(&before), id, visible, true, true, true));
+            // One real frame with the row completely admitted after scroll.
+            let mut settled = state(visit, 12);
+            assert!(!settled.approve(None, id, visible, true, true, false));
+            assert!(!state(visit.with("changed-page"), 13).approve(Some(&settled), id, visible, true, true, true));
+            assert!(!state(visit, 13).approve(Some(&settled), id, visible.translate(vec2(0., 1.)), true, true, true));
+            assert!(!state(visit, 13).approve(Some(&settled), id, visible, false, true, true));
+            let mut pressed = state(visit, 13);
+            assert!(pressed.approve(Some(&settled), id, visible, true, true, true));
+            assert!(!pressed.approve(Some(&settled), id, visible, true, true, true));
+        }
+    }
 }
 
 fn news_link_direction(ids: &[Id], links: &[Id], source: Id, dir: super::focus::Dir) -> Option<Id> {

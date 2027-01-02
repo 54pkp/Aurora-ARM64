@@ -201,7 +201,8 @@ pub(super) fn reconcile_controller_slots(pads: &[DetectedController]) -> Vec<Slo
     let discovered = detected_to_discovered(pads);
     let mut st = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
     let prior = st.mgr.slots().to_vec();
-    let slots = st.mgr.reconcile(&discovered).slots;
+    let conflicts = client::pads::observe_slot_identity_conflicts(&discovered);
+    let slots = st.mgr.reconcile_with_conflicts(&discovered, &conflicts).slots;
     if prior != slots {
         if let Some(view) = st.order_view.as_mut() { view.retired = true; }
     }
@@ -273,7 +274,8 @@ impl OrderRoster {
         let mut sources = Vec::with_capacity(slots.len());
         for (index, slot) in slots.iter().enumerate() {
             let pad = pads.get(usize::try_from(slot.stream_id.checked_sub(1)?).ok()?)?;
-            if slot.slot != index || !addressable(pads, pad) || indexed_detail_backend(pad)
+            if slot.slot != index || slot.physical_key.is_session_endpoint()
+                || !addressable(pads, pad) || indexed_detail_backend(pad)
                 || PhysicalDeviceKey::from_hardware(pad.vendor_id, pad.product_id, Some(&pad.id), &pad.name)
                     != slot.physical_key {
                 return None;
@@ -316,9 +318,17 @@ impl QamPadSnapshot {
         generation: impl FnMut(&str) -> Option<u32>,
         native: impl FnMut(&DetectedController) -> Option<client::pads::NativeEndpoint>,
     ) -> Option<Self> {
+        Self::capture_with_conflicts(pads, preference, generation, native, &Default::default())
+    }
+
+    fn capture_with_conflicts(pads: &[DetectedController], preference: Vec<PhysicalDeviceKey>,
+        generation: impl FnMut(&str) -> Option<u32>,
+        native: impl FnMut(&DetectedController) -> Option<client::pads::NativeEndpoint>,
+        conflicts: &client::pads::reorder::IdentityConflicts,
+    ) -> Option<Self> {
         let input_count = pads.iter().filter(|p| !is_sysfs(p.backend)).count();
         let mut mgr = ControllerSlotManager::with_saved_order(preference.clone());
-        let slots = mgr.reconcile(&detected_to_discovered(pads)).slots;
+        let slots = mgr.reconcile_with_conflicts(&detected_to_discovered(pads), conflicts).slots;
         // Ambiguous, suppressed and overflow streams cannot grant order changes.
         if slots.len() != input_count { return None; }
         let mut roster = OrderRoster::capture_nonempty(pads, &slots, generation, native)?;
@@ -377,8 +387,9 @@ impl QamPadBackend for LocalQamPadOrder {
 
     fn observe() -> Option<Self::Snapshot> {
         let snapshot = client::poll_controllers();
-        QamPadSnapshot::capture(&snapshot.controllers, client::pads::slot_order(),
-            controller_reader_generation, client::pads::native_edit_endpoint)
+        let conflicts = client::pads::observe_slot_identity_conflicts(&detected_to_discovered(&snapshot.controllers));
+        QamPadSnapshot::capture_with_conflicts(&snapshot.controllers, client::pads::slot_order(),
+            controller_reader_generation, client::pads::native_edit_endpoint, &conflicts)
     }
 
     fn choices(snapshot: &Self::Snapshot) -> Vec<(usize, usize, String)> { snapshot.options() }
@@ -2970,4 +2981,41 @@ mod tests {
         assert_eq!(p.rumble.scale_motor(u16::MAX),0);
     }
 
+}
+
+#[cfg(test)]
+mod m55i_identity_inventory {
+    use super::*;
+    fn synthetic(id: &str, transport: ConnectionKind, slot: usize) -> DetectedController {
+        DetectedController {
+            id: format!("{id}#hw=746f6b656e"), name: "Twin".into(), backend: "SDL3",
+            family: ControllerFamily::Xbox, vendor_id: 42, product_id: 2, connection: transport,
+            slot: Some(slot), battery_percent: None, has_rumble: false, has_gyro: false,
+            live: Default::default(),
+        }
+    }
+
+    #[test]
+    fn duplicate_marker_inventory_retires_saved_order_and_qam_on_survivor() {
+        use client::pads::reorder::IdentityConflicts;
+        let a = synthetic("sdl-1-5", ConnectionKind::Wireless, 0);
+        let b = synthetic("sdl-2-7", ConnectionKind::Wired, 1);
+        let rows = [a.clone(), b];
+        let discovered = detected_to_discovered(&rows);
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].physical_key, discovered[1].physical_key);
+        let old = discovered[0].physical_key.clone();
+        let mut c = IdentityConflicts::default();
+        c.observe(&discovered);
+        let mut mgr = ControllerSlotManager::with_saved_order(vec![old.clone()]);
+        let slots = mgr.reconcile_with_conflicts(&discovered, &c).slots;
+        assert_eq!(slots.len(), 2);
+        assert!(slots.iter().all(|s| s.physical_key.is_session_endpoint()));
+        assert!(OrderRoster::capture_nonempty(&rows, &slots, |_| Some(1), |_| None).is_none());
+        assert!(QamPadSnapshot::capture_with_conflicts(&rows, vec![old.clone()], |_| Some(1), |_| None, &c).is_none());
+        assert!(QamPadSnapshot::capture_with_conflicts(&[a.clone()], vec![old.clone()], |_| Some(1), |_| None, &c).is_none());
+        // Isolated clean reference: the same single endpoint with no contrary
+        // evidence remains eligible, and existing verified bindings still work.
+        assert!(QamPadSnapshot::capture(&[a], vec![old], |_| Some(1), |_| None).is_some());
+    }
 }

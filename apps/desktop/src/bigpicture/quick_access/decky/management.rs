@@ -3371,7 +3371,16 @@ impl Management {
         let current = self.review_origin_current();
         let previous = self.review_parent.take();
         if !current {
-            let target = self.moved_catalog_target(previous.as_ref().and_then(|p| p.identity.as_ref()));
+            let identity = previous.as_ref().and_then(|p| p.identity.as_ref());
+            // A live filter whose reviewed row disappeared is still editable.
+            // Do not land on a peer or jump to the refresh header.
+            let target = self.moved_catalog_row(identity).unwrap_or_else(|| {
+                if self.catalog.is_some() && !self.catalog_search.filter().is_empty() {
+                    controls::catalog_search_id()
+                } else {
+                    controls::list_refresh_id()
+                }
+            });
             self.selected = None;
             self.restore_catalog_list(section, target);
             return;
@@ -3451,11 +3460,13 @@ impl Management {
     }
 
     fn moved_catalog_target(&self, identity: Option<&controls::RefreshPlugin>) -> Id {
-        identity.and_then(|identity| {
-            let catalog = self.catalog.as_ref()?;
-            let selected = identity.resolve(catalog.entries(), &catalog.local)?;
-            catalog.visible_plugin_row(selected, &self.catalog_search.filter())
-        }).unwrap_or_else(controls::list_refresh_id)
+        self.moved_catalog_row(identity).unwrap_or_else(controls::list_refresh_id)
+    }
+
+    fn moved_catalog_row(&self, identity: Option<&controls::RefreshPlugin>) -> Option<Id> {
+        let catalog = self.catalog.as_ref()?;
+        let selected = identity?.resolve(catalog.entries(), &catalog.local)?;
+        catalog.visible_plugin_row(selected, &self.catalog_search.filter())
     }
 
     // The only write here is Aurora's already-authorized local ordering
@@ -6144,6 +6155,92 @@ mod refresh_return_tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].installed_version, "3.0.0");
         assert_eq!(updates[0].available, fresh);
+    }
+
+
+    fn ordinary_review_fixture(filter: &str) -> Management {
+        let mut page = Management::default();
+        page.catalog = Some(catalog(&["Peer", "Reviewed", "Other"]));
+        page.catalog_search = controls::PluginSearch::fixture(filter);
+        let selected = Selection::Loader(1);
+        page.selected = Some(selected);
+        let catalog = page.catalog.as_ref().unwrap();
+        let identity = RefreshPlugin::capture(catalog.entries(), &catalog.local, selected);
+        assert!(identity.is_some());
+
+        let mut list = SectionState::default();
+        list.scroll.pos = 83.0;
+        list.scroll.target = 190.0;
+        list.steam_manual_row = selected.id(catalog);
+        page.list = Some(list);
+        let mut detail = SectionState::default();
+        detail.focus.current = Some(qa_id("synthetic-original-detail-action"));
+        detail.focus.by_pointer = true;
+        detail.scroll.pos = 41.0;
+        detail.scroll.target = 240.0;
+        page.review_parent = Some(ReviewParent {
+            section: detail,
+            identity,
+            had_plugin: true,
+        });
+        page
+    }
+
+    #[test]
+    fn m55k_review_cancel_same_plugin_restores_only_saved_detail_landing() {
+        let mut page = ordinary_review_fixture("reviewed");
+        let mut section = SectionState::default();
+        section.focus.current = Some(qa_id(CANCEL));
+        assert!(page.review_origin_current());
+        page.restore_review_parent(&mut section);
+        assert_eq!(section.focus.current, Some(qa_id("synthetic-original-detail-action")));
+        assert_eq!((section.scroll.pos, section.scroll.target), (41.0, 41.0));
+        assert!(!section.focus.by_pointer);
+        assert!(page.review_parent.is_none() && page.list.is_some());
+        assert_eq!(page.selected, Some(Selection::Loader(1)));
+    }
+
+    #[test]
+    fn m55k_review_cancel_reordered_plugin_lands_on_exact_original_row() {
+        let mut page = ordinary_review_fixture("");
+        let mut section = SectionState::default();
+        page.catalog = Some(catalog(&["Reviewed", "Peer", "Other"]));
+        let catalog = page.catalog.as_ref().unwrap();
+        let original = Selection::Loader(0).id(catalog).unwrap();
+        let recycled = Selection::Loader(1).id(catalog).unwrap();
+        assert_ne!(original, recycled);
+        assert!(!page.review_origin_current());
+        page.restore_review_parent(&mut section);
+        assert_eq!(section.focus.current, Some(original));
+        assert_eq!((section.scroll.pos, section.scroll.target), (83.0, 83.0));
+        assert!(!section.focus.by_pointer && section.steam_manual_row.is_none());
+        assert!(page.review_parent.is_none() && page.selected.is_none());
+    }
+
+    #[test]
+    fn m55k_review_cancel_missing_filtered_plugin_returns_to_live_search_not_refresh() {
+        let mut page = ordinary_review_fixture("reviewed");
+        page.catalog = Some(catalog(&["Other", "Peer"]));
+        let mut section = SectionState::default();
+        assert!(!page.review_origin_current());
+        page.restore_review_parent(&mut section);
+        assert_eq!(section.focus.current, Some(controls::catalog_search_id()));
+        assert_eq!((section.scroll.pos, section.scroll.target), (83.0, 83.0));
+        assert_eq!(page.catalog_search.query(), "reviewed");
+        assert!(page.review_parent.is_none() && page.selected.is_none());
+    }
+
+    #[test]
+    fn m55k_review_cancel_missing_source_or_unfiltered_retains_refresh() {
+        for (filter, catalog_present) in [("", true), ("reviewed", false)] {
+            let mut page = ordinary_review_fixture(filter);
+            page.catalog = catalog_present.then(|| catalog(&["Other", "Peer"]));
+            assert!(!page.review_origin_current());
+            let mut section = SectionState::default();
+            page.restore_review_parent(&mut section);
+            assert_eq!(section.focus.current, Some(controls::list_refresh_id()));
+            assert!(page.review_parent.is_none() && page.selected.is_none());
+        }
     }
 
     #[test]

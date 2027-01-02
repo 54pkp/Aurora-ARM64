@@ -412,16 +412,22 @@ fn copy_exact(
     while bytes < total {
         if !live() { return Err(Outcome::Cancelled); }
         let want = chunk.len().min((total - bytes).min(CHUNK as u64) as usize);
-        let count = src.read(&mut chunk[..want]).map_err(|_| Outcome::SourceChanged)?;
-        if count == 0 { return Err(Outcome::SourceChanged); }
+        let read = src.read(&mut chunk[..want]);
+        // Cancellation during a read wins over its bytes, EOF or error.
         if !live() { return Err(Outcome::Cancelled); }
+        let count = read.map_err(|_| Outcome::SourceChanged)?;
+        if count == 0 { return Err(Outcome::SourceChanged); }
         dst.write_all(&chunk[..count]).map_err(write_error)?;
         hash.update(&chunk[..count]);
         bytes += count as u64;
         copied(bytes);
     }
     if !live() { return Err(Outcome::Cancelled); }
-    if src.read(&mut [0]).map_err(|_| Outcome::SourceChanged)? != 0 {
+    let extra = src.read(&mut [0]);
+    // EOF is part of verification, not a successful copy until this final
+    // read has returned and the original cancellation permit is still live.
+    if !live() { return Err(Outcome::Cancelled); }
+    if extra.map_err(|_| Outcome::SourceChanged)? != 0 {
         return Err(Outcome::SourceChanged);
     }
     Ok(format!("{:x}", hash.finalize()))
@@ -2424,5 +2430,91 @@ mod tests {
         assert!(terminal_text_seen(&mut seen, id, 90.0, 75.0, 90.0));
         assert!(!terminal_text_seen(&mut seen, id.with("new-locale"), 90.0, 75.0, 90.0));
         assert!(terminal_text_seen(&mut seen, id.with("new-locale"), 90.0, 0.0, 90.0));
+    }
+
+    fn m55k_assert_cancel_during_read(cancel_on: usize) {
+        // Only in-memory synthetic bytes: cancellation may arrive while the
+        // final EOF verification, or an earlier file read, is in flight.
+        struct CancelRead<'a> {
+            live: &'a Cell<bool>,
+            calls: usize,
+            cancel_on: usize,
+            response: u8,
+        }
+        impl Read for CancelRead<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls == self.cancel_on {
+                    self.live.set(false);
+                    return match self.response {
+                        0 => Ok(0),
+                        1 => { dst[0] = 19; Ok(1) }
+                        _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "synthetic read changed")),
+                    };
+                }
+                dst[0] = 7;
+                Ok(1)
+            }
+        }
+        {
+            for response in 0..3 {
+                let live = Cell::new(true);
+                let mut reader = CancelRead { live: &live, calls: 0, cancel_on, response };
+                let mut output = Vec::new();
+                let mut progress = Vec::new();
+                assert_eq!(copy_exact(&mut reader, &mut output, 3, || live.get(),
+                    |n| progress.push(n)), Err(Outcome::Cancelled),
+                    "cancel on read {cancel_on} response {response}");
+                assert_eq!(reader.calls, cancel_on);
+                if cancel_on == 1 {
+                    assert!(output.is_empty() && progress.is_empty());
+                } else {
+                    assert_eq!(output, [7, 7, 7]); // staged only; no publication
+                    assert_eq!(progress, [1, 2, 3]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m55k_copy_cancel_during_first_read_wins() {
+        m55k_assert_cancel_during_read(1);
+    }
+
+    #[test]
+    fn m55k_copy_cancel_during_read_is_not_source_change_or_complete() {
+        m55k_assert_cancel_during_read(4);
+    }
+
+    #[test]
+    fn m55k_copy_exact_short_reads_remain_opaque_and_unconfirmed() {
+        struct ShortReads<'a>(&'a [u8]);
+        impl Read for ShortReads<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                let n = dst.len().min(self.0.len()).min(2);
+                dst[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        // Arbitrary synthetic byte boundary; no decoder, trim or timecode
+        // interpretation in this production full-copy stage.
+        let payload = [0xd1, 0, 9, 8, 7, 6, 5];
+        let mut staged = Vec::new();
+        let mut progress = Vec::new();
+        assert_eq!(copy_exact(ShortReads(&payload), &mut staged, payload.len() as u64,
+            || true, |n| progress.push(n)).unwrap(),
+            format!("{:x}", Sha256::digest(payload)));
+        assert_eq!(staged, payload);
+        assert_eq!(progress, [2, 4, 6, 7]);
+        for advertised in [6, 8] {
+            assert_eq!(copy_exact(ShortReads(&payload), Vec::new(), advertised,
+                || true, |_| {}), Err(Outcome::SourceChanged));
+        }
+        let permit = Permit::new();
+        permit.pulse();
+        assert!(permit.cancel()); // cancelling after staging still rejects final confirmation
+        assert_eq!(commit_once(true, true, || permit.claim(),
+            || panic!("staging is not publication")), Err::<(), _>(Outcome::Cancelled));
     }
 }

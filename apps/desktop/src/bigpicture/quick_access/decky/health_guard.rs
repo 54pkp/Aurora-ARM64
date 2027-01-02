@@ -1067,3 +1067,75 @@ mod m49w_health_churn_tests {
         assert!(guard.can_load("new loading plugin"));
     }
 }
+
+#[cfg(test)]
+mod m55k_plugin_state_tests {
+    use super::*;
+
+    #[test]
+    fn rapid_plugin_turnover_uses_exact_current_health_and_keeps_error_recovery_local() {
+        let mut guard = HealthGuard::new();
+        let mut loader = DisconnectRecovery::new();
+        let t = Instant::now();
+        let a = "Synthetic plugin";
+        let b = "Synthetic plugin extended";
+        let a_initial = guard.health_at(a, t);
+        let b_initial = guard.health_at(b, t);
+        assert!(a_initial.can_load() && b_initial.can_load());
+
+        // Interleave distinct fault kinds while rapidly visiting both pages.
+        // The loader can recover independently while the plugin health
+        // reasons remain tied to their exact names.
+        for step in 0..MIN_TIMEOUT_OBSERVATIONS {
+            let now = t + (WINDOW / 10) * step as u32;
+            if step < MAX_CRASHES {
+                guard.record_crash_at(a, now);
+            }
+            guard.record_rpc_timeout_at(b, now);
+        }
+        let now = t + (WINDOW / 10) * (MIN_TIMEOUT_OBSERVATIONS as u32 - 1);
+        let a_error = guard.health_at(a, now);
+        let b_error = guard.health_at(b, now);
+        assert_eq!(a_error.current_quarantine_notice(), Some(QUARANTINE_NOTICE_KEY));
+        assert_eq!(b_error.current_quarantine_notice(), Some(RPC_QUARANTINE_NOTICE_KEY));
+        assert!(!a_error.can_load() && !b_error.can_load());
+        assert!(a_initial.can_load() && b_initial.can_load()); // old observations are not current grants
+
+        assert_eq!(loader.record_failure(Failure::Interrupted, now), Some(RECONNECT_BACKOFF_SCHEDULE[0]));
+        let connected = now + RECONNECT_BACKOFF_SCHEDULE[0];
+        assert_eq!(loader.poll(connected), RecoveryDecision::RetryNow { attempt: 1 });
+        loader.on_attempt_started();
+        loader.on_connected();
+        assert_eq!(loader.poll(connected), RecoveryDecision::Ready);
+        for name in [b, a, b, a] {
+            let health = guard.health_at(name, connected);
+            assert_eq!(health.current_quarantine_notice(), if name == a {
+                Some(QUARANTINE_NOTICE_KEY)
+            } else { Some(RPC_QUARANTINE_NOTICE_KEY) });
+            assert!(!health.can_load());
+        }
+        // Even a reviewed lifecycle receipt for B cannot establish RPC
+        // recovery. Retrying A explicitly must not clear its prefix sibling.
+        assert!(!guard.on_plugin_reload(b));
+        assert!(guard.on_user_retry(a));
+        assert!(!guard.on_user_retry(a));
+        assert!(guard.health_at(a, connected).can_load());
+        assert_eq!(guard.health_at(b, connected), b_error);
+        assert_eq!(guard.quarantine_notice(b), Some(RPC_QUARANTINE_NOTICE_KEY));
+
+        // A fresh failure episode for the recovered A can now independently
+        // reach quarantine; a delayed page repaint of B's old snapshot is
+        // merely history. Only B's explicit review grants its own fresh start.
+        for _ in 0..MAX_CRASHES {
+            guard.record_crash_at(a, connected);
+        }
+        assert!(guard.on_user_retry(b));
+        assert!(!guard.on_user_retry(b));
+        assert!(guard.health_at(b, connected).can_load());
+        assert_eq!(guard.health_at(a, connected).current_quarantine_notice(), Some(QUARANTINE_NOTICE_KEY));
+        assert_eq!(b_error.current_quarantine_notice(), Some(RPC_QUARANTINE_NOTICE_KEY));
+        assert!(guard.on_plugin_reload(a));
+        assert!(guard.health_at(a, connected).can_load());
+        assert!(guard.health_at(b, connected).can_load());
+    }
+}

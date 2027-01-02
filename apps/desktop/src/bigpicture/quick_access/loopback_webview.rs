@@ -1962,6 +1962,11 @@ impl LoopbackWebView {
         };
         if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(value) {
             self.failure.get_or_insert(ViewerError::Exited);
+            self.loading = false;
+            self.can_back = false;
+            self.can_forward = false;
+            self.contact = None;
+            self.texture = None;
             self.commands = None;
         }
     }
@@ -1975,23 +1980,34 @@ impl LoopbackWebView {
                     can_back,
                     can_forward,
                 } => {
+                    // WebKit emits FINISHED even after load-failed. Neither
+                    // that signal nor a queued snapshot acknowledges recovery;
+                    // only a fresh worker created by explicit retry does.
+                    if self.failure.is_some() {
+                        continue;
+                    }
                     if loading { self.cancel_touch(); }
                     self.loading = loading;
                     self.can_back = can_back;
                     self.can_forward = can_forward;
-                    if !loading && self.failure == Some(ViewerError::LoadFailed) {
-                        self.failure = None;
-                    }
                 }
                 ViewerEvent::BlockedNavigation => {
                     self.blocked_notice_until = Some(Instant::now() + BLOCKED_BANNER_DURATION);
                 }
                 ViewerEvent::LoadFailed => {
+                    self.cancel_touch();
                     self.loading = false;
-                    self.failure = Some(ViewerError::LoadFailed);
+                    self.can_back = false;
+                    self.can_forward = false;
+                    self.texture = None;
+                    self.failure.get_or_insert(ViewerError::LoadFailed);
                 }
                 ViewerEvent::Failure(err) => {
                     self.loading = false;
+                    self.can_back = false;
+                    self.can_forward = false;
+                    self.contact = None;
+                    self.texture = None;
                     self.failure = Some(err);
                     self.commands = None;
                 }
@@ -2008,14 +2024,11 @@ impl LoopbackWebView {
             }
             Err(std::sync::TryLockError::Poisoned(_)) => None,
         };
-        if let Some(frame) = next {
+        if let Some(frame) = next && self.failure.is_none() {
             if let Some(tex) = &mut self.texture {
                 tex.set(frame, TextureOptions::LINEAR);
             } else {
                 self.texture = Some(ctx.load_texture("aurora-loopback-frame", frame, TextureOptions::LINEAR));
-            }
-            if self.failure == Some(ViewerError::LoadFailed) {
-                self.failure = None;
             }
         }
         if self.failure.is_none()
@@ -3099,4 +3112,139 @@ console.log("production POINTER_JS: "+checked+" synthetic cases passed");
         assert_eq!(view.input(Press::Y), LoopbackInputResult::Consumed);
         assert!(view.retry_requested);
     }
+
+    // WebKit's load-failed signal is followed by load-changed(FINISHED),
+    // and the snapshot mailbox may still contain pixels from the failed load.
+    #[test]
+    fn load_failure_survives_finished_signal_and_late_snapshot() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for late_state in [false, true] {
+            let target = LoopbackTarget::parse("http://127.0.0.1:9090/fixture-old?secret=synthetic").unwrap();
+            let (mut view, mut cmds, events, frames) =
+                LoopbackWebView::test_harness(rt.handle().clone(), target, [320, 200]);
+            let ctx = egui::Context::default();
+            let loaded = ViewerEvent::State { loading: false, can_back: true, can_forward: true };
+            let redraw = |v: &mut LoopbackWebView| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| v.update(ui.ctx()));
+                crate::test_textures::finish_frame(&ctx, &mut out);
+            };
+            events.try_send(loaded).unwrap();
+            *frames.lock().unwrap() = Some(ColorImage::filled([320, 200], Color32::RED));
+            redraw(&mut view);
+            assert!(view.texture.is_some());
+            assert!(!view.loading);
+            assert_eq!(view.input(Press::Y), LoopbackInputResult::Consumed);
+            assert_eq!(cmds.try_recv().unwrap(), json!({"action":"reload"}));
+            assert!(view.loading);
+            events.try_send(ViewerEvent::LoadFailed).unwrap();
+            if late_state {
+                events.try_send(loaded).unwrap();
+            } else {
+                *frames.lock().unwrap() = Some(ColorImage::filled([320, 200], Color32::RED));
+            }
+            redraw(&mut view);
+            assert_eq!(view.failure(), Some(ViewerError::LoadFailed), "late_state={late_state}");
+            assert!(!view.loading && !view.can_back && !view.can_forward);
+            assert!(view.texture.is_none());
+            assert_eq!(view.input(Press::A), LoopbackInputResult::Consumed);
+            assert_eq!(view.input(Press::Lb), LoopbackInputResult::Consumed);
+            assert!(cmds.try_recv().is_err());
+            assert_eq!(view.input(Press::Y), LoopbackInputResult::Consumed);
+            assert!(view.retry_requested);
+            assert!(cmds.try_recv().is_err(), "retry is not another command to failed page");
+
+            // Retire the old view and create a different plugin target using
+            // independent channels, as the production host does after close.
+            assert_eq!(view.input(Press::B), LoopbackInputResult::Close);
+            assert_eq!(cmds.try_recv().unwrap(), json!({"action":"dispose"}));
+            assert!(events.try_send(loaded).is_err());
+            *frames.lock().unwrap() = Some(ColorImage::filled([320, 200], Color32::RED));
+            let next = LoopbackTarget::parse("http://localhost:9091/fixture-new").unwrap();
+            let (mut reopened, _new_cmds, new_events, new_frames) =
+                LoopbackWebView::test_harness(rt.handle().clone(), next, [320, 200]);
+            redraw(&mut reopened);
+            assert!(reopened.loading && reopened.texture.is_none() && reopened.failure().is_none());
+            assert_eq!(reopened.target().redacted_display(), "localhost:9091/fixture-new");
+            new_events.try_send(loaded).unwrap();
+            *new_frames.lock().unwrap() = Some(ColorImage::filled([320, 200], Color32::GREEN));
+            redraw(&mut reopened);
+            assert!(!reopened.loading && reopened.failure().is_none());
+            let id = reopened.texture.as_ref().unwrap().id();
+            assert_eq!(crate::test_textures::context_resident_image(&ctx, id).unwrap().pixels[0], Color32::GREEN);
+        }
+    }
+
+    #[test]
+    fn load_failure_retires_drawn_contact_before_next_input() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let target = LoopbackTarget::parse("http://localhost:9090/fixture").unwrap();
+        let (mut view, mut cmds, events, frames) =
+            LoopbackWebView::test_harness(rt.handle().clone(), target, [320, 200]);
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(10.0, 60.0), vec2(320.0, 200.0));
+        let button = |pressed| Event::PointerButton {
+            pos: rect.center(), button: PointerButton::Primary, pressed,
+            modifiers: Default::default(),
+        };
+        let draw = |v: &mut LoopbackWebView, input| {
+            let mut out = ctx.run_ui(egui::RawInput { events: input, ..Default::default() }, |ui| {
+                v.update(ui.ctx());
+                v.forward_pointer(ui.ctx(), rect, true);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        };
+        events.try_send(ViewerEvent::State { loading: false, can_back: false, can_forward: false }).unwrap();
+        *frames.lock().unwrap() = Some(ColorImage::filled([320, 200], Color32::RED));
+        draw(&mut view, vec![button(true)]);
+        let down = cmds.try_recv().unwrap();
+        assert_eq!(down["data"]["kind"], "down");
+        events.try_send(ViewerEvent::LoadFailed).unwrap();
+        events.try_send(ViewerEvent::State { loading: false, can_back: false, can_forward: false }).unwrap();
+        draw(&mut view, vec![button(false)]);
+        let cancelled = cmds.try_recv().unwrap();
+        assert_eq!(cancelled["data"]["kind"], "cancel");
+        assert_eq!(cancelled["data"]["contact"], down["data"]["contact"]);
+        assert!(view.contact.is_none() && view.texture.is_none());
+        assert_eq!(view.failure(), Some(ViewerError::LoadFailed));
+        assert!(cmds.try_recv().is_err());
+    }
+
+    #[test]
+    fn disconnected_refresh_stops_pending_and_rejects_late_worker_state() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for worker_exit_event in [false, true] {
+            let target = LoopbackTarget::parse("http://localhost:9090/fixture").unwrap();
+            let (mut view, mut cmds, events, frames) =
+                LoopbackWebView::test_harness(rt.handle().clone(), target, [320, 200]);
+            let ctx = egui::Context::default();
+            let loaded = ViewerEvent::State { loading: false, can_back: true, can_forward: true };
+            let redraw = |v: &mut LoopbackWebView| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| v.update(ui.ctx()));
+                crate::test_textures::finish_frame(&ctx, &mut out);
+            };
+            events.try_send(loaded).unwrap();
+            *frames.lock().unwrap() = Some(ColorImage::filled([320, 200], Color32::RED));
+            redraw(&mut view);
+            let old_texture = view.texture.as_ref().unwrap().id();
+            if worker_exit_event {
+                assert_eq!(view.input(Press::Y), LoopbackInputResult::Consumed);
+                assert_eq!(cmds.try_recv().unwrap(), json!({"action":"reload"}));
+                events.try_send(ViewerEvent::Failure(ViewerError::Exited)).unwrap();
+            } else {
+                cmds.close();
+                assert_eq!(view.input(Press::Y), LoopbackInputResult::Consumed);
+            }
+            events.try_send(ViewerEvent::State { loading: true, can_back: true, can_forward: true }).unwrap();
+            *frames.lock().unwrap() = Some(ColorImage::filled([320, 200], Color32::RED));
+            redraw(&mut view);
+            assert_eq!(view.failure(), Some(ViewerError::Exited));
+            assert!(!view.loading && !view.can_back && !view.can_forward);
+            assert!(view.texture.is_none() && view.commands.is_none());
+            assert!(crate::test_textures::context_resident_image(&ctx, old_texture).is_none());
+            assert_eq!(view.input(Press::Y), LoopbackInputResult::Consumed);
+            assert!(view.retry_requested);
+        }
+    }
+
+
 }

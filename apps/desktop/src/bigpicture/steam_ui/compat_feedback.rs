@@ -1293,6 +1293,10 @@ impl PropertiesVisit {
             match self.flow.stage {
                 Stage::Reasons(bits) => Some(choice_for_reasons(bits)),
                 Stage::Confirm(choice) => Some(choice),
+                // A fresh eligible read may show a retained local draft on
+                // the Offer again. Another link interruption in the same
+                // visit does not erase that choice or turn it into consent.
+                Stage::Offer => self.flow.draft,
                 _ => None,
             }
         } else { None };
@@ -2064,6 +2068,80 @@ mod tests {
             assert!(visit.flow.draft.is_none() && visit.flow.controls().is_empty());
             assert!(visit.flow.apply(&state, Intent::Confirm).is_none());
         });
+    }
+
+
+    #[test]
+    fn m55g_properties_second_offline_keeps_current_local_selection_only() {
+        let (mut bp, mut state, mut visit) = property_fixture();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let scope = visit.flow.scope;
+        let seen = State { prompt: Some(false), eligible: Some(true), existing: None };
+
+        // Only actual local reason choices; the synthetic read is never sent.
+        visit.flow.project_event(Event::Ready(seen), &ctx);
+        assert!(visit.flow.apply(&state, Intent::Disagree).is_none());
+        assert!(visit.flow.apply(&state, Intent::Toggle(2)).is_none());
+        let old_choice = choice_for_reasons(1 << 2);
+        state.link = client::Link::Offline;
+        visit.suspend(&mut bp, true);
+        assert_eq!(visit.flow.draft, Some(old_choice));
+
+        state.link = client::Link::Online;
+        drop(visit.reopen(&state, Some(scope)).expect("explicit fresh read"));
+        visit.flow.project_event(Event::Ready(seen), &ctx);
+        let online = feedback_frame(&ctx, &mut textures, vec![], |ui, area, clip| {
+            bp.focus.begin(ui, None, false);
+            visit.flow.paint(&mut bp, ui, 42, area, clip, 1.42, true);
+        });
+        assert!(online.contains(reason_label(Reason::Legibility)));
+        assert!(visit.flow.controls().iter().any(|row| row.2 == Intent::ReviewDraft));
+        assert!(visit.flow.controls().iter().all(|row| row.2 != Intent::Confirm));
+
+        // Link drops before the user reviews the same local selection again.
+        state.link = client::Link::Offline;
+        visit.suspend(&mut bp, true);
+        assert_eq!(visit.flow.draft, Some(old_choice));
+        assert!(visit.flow.review.is_none() && visit.flow.view.is_none());
+        assert!(visit.flow.presented.is_none() && visit.flow.intent.is_none());
+        let readout = feedback_frame(&ctx, &mut textures, vec![], |ui, area, clip| {
+            paint_properties_readout(&visit, ui, area, clip, 1.42, false, true);
+        });
+        assert!(readout.contains(t!("Offline")));
+        assert!(readout.contains(reason_label(Reason::Legibility)));
+        assert!(!readout.contains(t!("Steam confirmed your opinion.")));
+
+        // Explicit reread and change choice. Old bits must not reappear.
+        state.link = client::Link::Online;
+        drop(visit.reopen(&state, Some(scope)).expect("fresh read after second outage"));
+        visit.flow.project_event(Event::Ready(seen), &ctx);
+        assert!(visit.flow.apply(&state, Intent::Disagree).is_none());
+        assert!(visit.flow.apply(&state, Intent::Toggle(2)).is_none());
+        assert!(visit.flow.apply(&state, Intent::Toggle(3)).is_none());
+        let changed = choice_for_reasons(1 << 3);
+        state.link = client::Link::Offline;
+        visit.suspend(&mut bp, true);
+        assert_eq!(visit.flow.draft, Some(changed));
+        let changed_readout = feedback_frame(&ctx, &mut textures, vec![], |ui, area, clip| {
+            paint_properties_readout(&visit, ui, area, clip, 1.42, false, true);
+        });
+        assert!(changed_readout.contains(reason_label(Reason::Input)));
+        assert!(!changed_readout.contains(reason_label(Reason::Legibility)));
+
+        // Scope changes and lack of current eligibility remain revocation boundaries.
+        state.link = client::Link::Online;
+        for other in different_scopes(scope) {
+            assert!(visit.reopen(&state, Some(other)).is_none());
+        }
+        drop(visit.reopen(&state, Some(scope)).expect("fresh read after changed choice"));
+        visit.flow.project_event(Event::Ready(State { eligible: None, ..seen }), &ctx);
+        assert!(visit.flow.draft.is_none() && visit.flow.controls().is_empty());
+        assert!(visit.flow.apply(&state, Intent::Confirm).is_none());
+        state.link = client::Link::Offline;
+        visit.suspend(&mut bp, true);
+        assert!(visit.offline_draft().is_none());
     }
 
     #[test]

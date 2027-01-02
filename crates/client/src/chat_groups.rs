@@ -185,11 +185,20 @@ struct TextHistoryRooms {
     rooms: BTreeMap<ChatRoomId, u64>,
     // Only installed by the authenticated GetMy response with a matching joined user row.
     posting: Option<PostingRooms>,
+    channel_admin: TextRoleIdentity,
+    channel_admin_generation: u64,
+    management: ManagementAuthority,
 }
 
 impl TextHistoryRooms {
     fn replace(&mut self, rooms: &[ChatRoomChannel]) {
         replace_room_floors(&mut self.rooms, rooms);
+    }
+    fn update_channel_admin(&mut self, policy: TextRoleIdentity) {
+        if self.channel_admin != policy {
+            self.channel_admin = policy;
+            self.channel_admin_generation = crate::session::community_order();
+        }
     }
     fn policy_changed(&mut self, member: TextRoleIdentity) {
         if member != self.member {
@@ -254,6 +263,311 @@ impl PostingRooms {
     }
 }
 
+// Even when a group ID is reused or a privilege is revoked then restored,
+// the original management command must not borrow the new grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManagementKind { Leave, Save, Header, Channel, Invite, Kick, Ban, Message }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ManagementTarget {
+    kind: ManagementKind,
+    group: GroupChatId,
+    room: Option<ChatRoomId>,
+}
+
+impl ManagementTarget {
+    pub(crate) fn for_command(command: &crate::Command) -> Option<Self> {
+        use crate::Command::*;
+        use ManagementKind::*;
+        let (kind, group, room) = match command {
+            LeaveChatGroup { group_id } => (Leave, *group_id, None),
+            SaveChatGroup { group_id, .. } => (Save, *group_id, None),
+            RenameChatGroup { group_id, .. } | SetChatGroupTagline { group_id, .. } => (Header, *group_id, None),
+            CreateChatChannel { group_id, .. } => (Channel, *group_id, None),
+            RenameChatChannel { group_id, chat_id, .. } | DeleteChatChannel { group_id, chat_id } =>
+                (Channel, *group_id, Some(*chat_id)),
+            InviteToChatGroup { group_id, chat_id, .. } | CreateGroupInviteLink { group_id, chat_id, .. } =>
+                (Invite, *group_id, *chat_id),
+            LoadGroupInviteLinks { group_id } | DeleteGroupInviteLink { group_id, .. } => (Invite, *group_id, None),
+            KickGroupMember { group_id, .. } => (Kick, *group_id, None),
+            BanGroupMember { group_id, .. } | LoadGroupBanList { group_id } => (Ban, *group_id, None),
+            DeleteGroupMessages { group_id, chat_id, .. } => (Message, *group_id, Some(*chat_id)),
+            GroupScoped(request) => return Self::for_scoped(&request.action),
+            _ => return None,
+        };
+        Some(Self { kind, group, room })
+    }
+
+    fn for_scoped(action: &crate::GroupAction) -> Option<Self> {
+        match action {
+            crate::GroupAction::InviteFriend { group_id, chat_id, .. } =>
+                Some(Self { kind: ManagementKind::Invite, group: *group_id, room: *chat_id }),
+            crate::GroupAction::CreateVoiceChannel { group_id, .. } =>
+                Some(Self { kind: ManagementKind::Channel, group: *group_id, room: None }),
+            _ => None, // resolving, joining or creating a group does not target a current administrator grant
+        }
+    }
+}
+
+const ADMIN_GRANTS: [fn(&ChatRoleActions) -> bool; 4] = [
+    |a| a.can_change_tagline_avatar_name, |a| a.can_invite, |a| a.can_kick, |a| a.can_ban,
+];
+
+#[derive(Clone, PartialEq, Eq)]
+struct ManagementAuthority {
+    generation: u64,
+    owner: SteamId,
+    saved: bool,
+    grants: [TextRoleIdentity; 4],
+    // Keep a room incarnation separate from the group grant. A legitimate
+    // Group-level create must not invalidate its own success by adding a room.
+    rooms: BTreeMap<ChatRoomId, ManagementRoom>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ManagementRoom { voice: bool, generation: u64 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ManagementGeneration { group: u64, channel_admin: u64, room: Option<u64> }
+
+impl ManagementAuthority {
+    fn confirmed(g: &ChatGroup, contradicted: bool) -> Self {
+        let mut grants = ADMIN_GRANTS.map(|f| TextRoleIdentity::for_grant(g, f));
+        if contradicted { for grant in &mut grants { grant.rank = 0; } }
+        Self { generation: crate::session::community_order(), owner: g.owner_id,
+            saved: g.is_saved(), grants, rooms: Self::exact_rooms(&g.rooms, &BTreeMap::new()) }
+    }
+
+    fn exact_rooms(rooms: &[ChatRoomChannel], previous: &BTreeMap<ChatRoomId, ManagementRoom>)
+        -> BTreeMap<ChatRoomId, ManagementRoom>
+    {
+        let mut seen = BTreeSet::new();
+        let mut exact = BTreeMap::new();
+        for room in rooms.iter().filter(|room| room.id != 0) {
+            if seen.insert(room.id) {
+                let entry = previous.get(&room.id).filter(|entry| entry.voice == room.voice_allowed).copied()
+                    .unwrap_or_else(|| ManagementRoom { voice: room.voice_allowed, generation: crate::session::community_order() });
+                exact.insert(room.id, entry);
+            } else { exact.remove(&room.id); }
+        }
+        exact
+    }
+
+    fn update(&mut self, mut next: Self) {
+        if self.owner == next.owner && self.saved == next.saved && self.grants == next.grants {
+            next.generation = self.generation;
+        } else {
+            next.generation = crate::session::community_order();
+        }
+        for (id, room) in &mut next.rooms {
+            if let Some(old) = self.rooms.get(id).filter(|old| old.voice == room.voice) {
+                room.generation = old.generation;
+            }
+        }
+        *self = next;
+    }
+
+    fn observe(&mut self, g: &ChatGroup, own: Option<&ChatGroupMember>, denied: bool, detail: bool) {
+        let mut next = self.clone();
+        if g.owner_id != 0 { next.owner = g.owner_id; }
+        if g.is_saved() { next.saved = true; }
+        for (grant, f) in next.grants.iter_mut().zip(ADMIN_GRANTS) {
+            let original = grant.clone();
+            grant.header_grant(g, f);
+            if denied { grant.rank = 0; }
+            else if let Some(mine) = own {
+                grant.rank = mine.rank;
+                grant.roles = mine.role_ids.iter().copied().collect();
+            }
+            // Partial packets may narrow, never turn a denied authority into
+            // a new grant. A signed GetMy roster is the sole regrant point.
+            if !original.allows() && grant.allows() { *grant = original; }
+        }
+        if detail { next.rooms = Self::exact_rooms(&g.rooms, &self.rooms); }
+        self.update(next);
+    }
+}
+
+impl GroupSubscriptions {
+    fn management_generation(&self, target: ManagementTarget) -> Option<ManagementGeneration> {
+        use ManagementKind::*;
+        let h = self.history.get(&target.group)?;
+        let m = &h.management;
+        let identity = &m.grants[0];
+        if self.retired || target.group == 0 || identity.joined == 0
+            || !matches!(identity.rank, 20 | 30 | 40 | 50)
+            || self.members.get(&target.group).is_none_or(|row| row.joined != identity.joined)
+        {
+            return None;
+        }
+        let room = if let Some(room) = target.room {
+            let entry = m.rooms.get(&room)?;
+            if matches!(target.kind, Message | Invite) && entry.voice { return None; }
+            Some(entry.generation)
+        } else { None };
+        let allowed = match target.kind {
+            // A regular joined member may leave or delete their own message.
+            // The server retains the existing per-message/author decision.
+            Leave | Message => true,
+            Save => !m.saved,
+            Header => m.grants[0].allows(),
+            Channel => h.channel_admin.allows(),
+            Invite => m.grants[1].allows(),
+            Kick => m.grants[2].allows(),
+            Ban => m.grants[3].allows(),
+        };
+        allowed.then_some(ManagementGeneration { group: m.generation, room,
+            channel_admin: if target.kind == Channel { h.channel_admin_generation } else { 0 } })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ManagementPhase {
+    Queued(ManagementGeneration),
+    Leaving { joined: u32 },
+    ChannelRemoved(ManagementGeneration),
+}
+
+/// Carries no credentials or payload; a weak binding never prolongs a login.
+#[derive(Clone, Debug)]
+pub(crate) struct GroupManagementTicket {
+    origin: std::sync::Weak<TextSession>,
+    owner: SteamId,
+    epoch: u64,
+    target: ManagementTarget,
+    since: u64,
+    phase: ManagementPhase,
+}
+
+impl GroupManagementTicket {
+    pub(crate) fn admits(&self, current: Option<&Arc<TextSession>>, owner: SteamId, epoch: u64) -> bool {
+        self.owner == owner && self.epoch == epoch
+            && current.is_some_and(|s| self.origin.ptr_eq(&Arc::downgrade(s)))
+            && self.with_current(|_, _| ()).is_some()
+    }
+
+    fn current_in(&self, roster: &GroupSubscriptions) -> bool {
+        let group = self.target.group;
+        match self.phase {
+            ManagementPhase::Queued(generation) => roster.management_generation(self.target) == Some(generation)
+                && (self.target.kind != ManagementKind::Channel || self.target.room.is_none()
+                    || roster.invite_current(group, self.since)),
+            ManagementPhase::Leaving { joined } => roster.invite_current(group, self.since)
+                && !roster.history.contains_key(&group) && roster.members.get(&group).is_some_and(|m| m.joined == joined),
+            ManagementPhase::ChannelRemoved(generation) =>
+                roster.management_generation(ManagementTarget { room: None, ..self.target }) == Some(generation)
+                    && self.target.room.is_some_and(|room| !roster.history[&group].management.rooms.contains_key(&room)),
+        }
+    }
+
+    fn with_current<T>(&self, f: impl FnOnce(&TextSession, &mut GroupSubscriptions) -> T) -> Option<T> {
+        let session = self.origin.upgrade()?;
+        let mut roster = session.active.state.lock().ok()?;
+        if session.owner != self.owner || session.epoch != self.epoch
+            || !session.management_transport_live() || !self.current_in(&roster)
+        {
+            return None;
+        }
+        Some(f(&session, &mut roster))
+    }
+
+    // request_with sends on the first poll. Check the exact original stamp
+    // at every poll and do not hold the registry lock across Pending.
+    async fn call<F: std::future::Future>(&self, call: F) -> Option<F::Output> {
+        self.call_guarded(call, |_| true, |_| true).await
+    }
+
+    async fn call_guarded<F: std::future::Future>(&self, call: F,
+        before_each: impl Fn(&GroupSubscriptions) -> bool, first: impl FnOnce(&GroupSubscriptions) -> bool,
+    ) -> Option<F::Output> {
+        use std::task::Poll;
+        let mut call = std::pin::pin!(call);
+        let mut first = Some(first);
+        std::future::poll_fn(|cx| self.with_current(|_, roster| {
+            if !before_each(roster) || first.take().is_some_and(|check| !check(roster)) {
+                Poll::Ready(None)
+            } else {
+                call.as_mut().poll(cx).map(Some)
+            }
+        }).unwrap_or(Poll::Ready(None))).await
+    }
+
+    pub(crate) fn still_current(&self) -> bool { self.with_current(|_, _| ()).is_some() }
+
+    fn same_readback_membership(&self, group: &ChatGroup) -> bool {
+        self.with_current(|_, state| group.id == self.target.group && state.members
+            .get(&group.id).is_some_and(|member| group.time_joined != 0 && member.joined == group.time_joined))
+            .unwrap_or(false)
+    }
+
+    fn publish(&self, sink: &Sink, event: Event) {
+        self.with_current(|_, _| {
+            sink(Event::GroupManagement(GroupManagementReceipt { stamp: self.clone(), event: Box::new(event) }));
+        });
+    }
+
+    fn begin_leave(&self) -> Option<Self> {
+        self.with_current(|_, state| {
+            let mut next = self.clone();
+            let group = self.target.group;
+            let joined = state.members[&group].joined;
+            state.begin_group_leave(group);
+            next.since = state.invite_generation;
+            next.phase = ManagementPhase::Leaving { joined };
+            next
+        })
+    }
+
+    fn confirm_channel_delete(&self) -> Option<(Self, u64, Vec<GroupChatId>)> {
+        let ManagementPhase::Queued(generation) = self.phase else { return None };
+        let room = self.target.room?;
+        self.with_current(|session, state| {
+            let (revision, all) = ActiveGroups::confirm_channel_delete_locked(state, &session.active.changed,
+                ChannelDeleteScope { group: self.target.group, room, since: self.since,
+                    admin_generation: generation.channel_admin })?;
+            let mut next = self.clone();
+            next.phase = ManagementPhase::ChannelRemoved(ManagementGeneration { room: None, ..generation });
+            Some((next, revision, all))
+        }).flatten()
+    }
+
+    fn report_error(&self, sink: &Sink, error: String) {
+        self.with_current(|_, _| sink(Event::Error(error)));
+    }
+
+    fn confirm_leave(&self, sink: &Sink) {
+        self.with_current(|session, state| {
+            let group = self.target.group;
+            state.forget_group(group, true, &session.active.changed);
+            // Keep the existing route/composer notification. Serialize its
+            // FIFO enqueue with removal and any later accepted membership.
+            sink(Event::ChatGroupRemoved(group));
+        });
+    }
+}
+
+/// A local acknowledgment may wait in the UI mailbox after the actor check.
+/// Only this module can attach a result to its original authenticated origin.
+#[derive(Clone)]
+pub struct GroupManagementReceipt {
+    stamp: GroupManagementTicket,
+    event: Box<Event>,
+}
+
+impl std::fmt::Debug for GroupManagementReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupManagementReceipt").field("target", &self.stamp.target).finish_non_exhaustive()
+    }
+}
+
+impl GroupManagementReceipt {
+    pub(crate) fn apply(&self, owner: SteamId, epoch: u64, consume: impl FnOnce(&Event)) {
+        if owner == self.stamp.owner && epoch == self.stamp.epoch {
+            self.stamp.with_current(|_, _| consume(&self.event));
+        }
+    }
+}
+
 // One binding per engine, not a global account lookup. A caller
 // captures the exact grant before the command enters the actor mailbox. A weak
 // origin never keeps a finished/replaced login alive or switches to its successor.
@@ -263,7 +577,21 @@ pub(crate) struct TextOutbox(Arc<Mutex<std::sync::Weak<TextSession>>>);
 pub(crate) struct TextSession {
     active: ActiveGroups,
     owner: SteamId,
+    epoch: u64,
     conn: Connection,
+    #[cfg(test)]
+    test_management_live: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl TextSession {
+    fn management_transport_live(&self) -> bool {
+        #[cfg(test)]
+        if let Some(live) = &self.test_management_live {
+            // Tests poll a supplied future, never open this inert connection.
+            return live.load(std::sync::atomic::Ordering::Acquire);
+        }
+        group_transport_current(&self.conn, self.owner)
+    }
 }
 
 pub(crate) struct TextTicket {
@@ -274,14 +602,36 @@ pub(crate) struct TextTicket {
 }
 
 impl TextOutbox {
-    pub(crate) fn bind(&self, active: &ActiveGroups, conn: &Connection, owner: SteamId, live: bool)
+    #[cfg(test)]
+    pub(crate) fn install_management_fixture(&self, active: &ActiveGroups, owner: SteamId, epoch: u64,
+        live: Arc<std::sync::atomic::AtomicBool>) -> Arc<TextSession>
+    {
+        let session = Arc::new(TextSession { active: active.clone(), owner, epoch,
+            conn: Connection::closed(), test_management_live: Some(live) });
+        *self.0.lock().unwrap() = Arc::downgrade(&session);
+        session
+    }
+
+    pub(crate) fn bind(&self, active: &ActiveGroups, conn: &Connection, owner: SteamId, epoch: u64, live: bool)
         -> Option<Arc<TextSession>>
     {
         let current = (live && group_transport_current(conn, owner)).then(|| Arc::new(TextSession {
-            active: active.clone(), owner, conn: conn.clone(),
+            active: active.clone(), owner, epoch, conn: conn.clone(),
+            #[cfg(test)]
+            test_management_live: None,
         }));
         *self.0.lock().ok()? = current.as_ref().map(Arc::downgrade).unwrap_or_default();
         current
+    }
+
+    pub(crate) fn management_ticket(&self, target: ManagementTarget) -> Option<GroupManagementTicket> {
+        let origin = self.0.lock().ok()?.clone();
+        let session = origin.upgrade()?;
+        let roster = session.active.state.lock().ok()?;
+        if session.owner == 0 || session.epoch == 0 || !session.management_transport_live() { return None; }
+        let generation = roster.management_generation(target)?;
+        Some(GroupManagementTicket { origin, owner: session.owner, epoch: session.epoch,
+            target, since: roster.invite_generation, phase: ManagementPhase::Queued(generation) })
     }
 
     pub(crate) fn ticket(&self, group: GroupChatId, room: ChatRoomId) -> Option<TextTicket> {
@@ -353,7 +703,27 @@ impl HistoryRead {
     }
 }
 
+// A channel administration result must not acquire a new grant from a
+// reused group or room ID. This scope cannot authorize on the server.
+#[derive(Clone, Copy)]
+struct ChannelDeleteScope {
+    group: GroupChatId,
+    room: ChatRoomId,
+    since: u64,
+    admin_generation: u64,
+}
+
 impl GroupSubscriptions {
+    fn channel_delete_current(&self, scope: ChannelDeleteScope) -> bool {
+        self.invite_current(scope.group, scope.since)
+            && scope.room != 0
+            && self.members.get(&scope.group).is_some_and(|m| m.joined != 0)
+            && self.history.get(&scope.group).is_some_and(|h| {
+                h.channel_admin.allows() && h.channel_admin_generation == scope.admin_generation
+                    && (h.rooms.contains_key(&scope.room) || self.lease(scope.group, scope.room).is_some())
+            })
+    }
+
     fn post_generation(&self, group: GroupChatId, room: ChatRoomId) -> Option<u64> {
         if self.retired { return None; }
         self.history.get(&group)?.posting.as_ref()?.generation(room)
@@ -490,6 +860,11 @@ impl ActiveGroups {
             let mut identity = h.member.clone();
             identity.header(group);
             h.policy_changed(identity);
+            let mut admin = h.channel_admin.clone();
+            admin.header_grant(group, |a| a.can_create_rename_delete_channel);
+            if disabled { admin.rank = 0; }
+            h.update_channel_admin(admin);
+            h.management.observe(group, None, disabled, false);
             if disabled {
                 h.posting = None;
             } else if let Some(post) = &mut h.posting {
@@ -510,7 +885,12 @@ impl ActiveGroups {
     // A subscribed preview or a partial detail row may narrow an existing
     // membership, but never creates one. Serialize detail with the UI event.
     fn publish_details(&self, revision: u64, order: u64, me: SteamId, updates: Vec<(ChatGroup, bool)>, sink: &Sink) -> bool {
-        let mut s = self.state.lock().unwrap();
+        Self::publish_details_locked(&mut self.state.lock().unwrap(), revision, order, me, updates, sink)
+    }
+
+    fn publish_details_locked(s: &mut GroupSubscriptions, revision: u64, order: u64, me: SteamId,
+        updates: Vec<(ChatGroup, bool)>, sink: &Sink,
+    ) -> bool {
         if s.retired || s.revision != revision { return false; }
         for (mut group, deny_post) in updates {
             if s.member_views.get(&group.id).is_some_and(|v| order <= v.order) {
@@ -519,6 +899,19 @@ impl ActiveGroups {
             if let Some(h) = s.history.get_mut(&group.id) {
                 if order <= h.detail_order { continue; }
                 h.detail_order = order;
+                let mut admin = h.channel_admin.clone();
+                admin.header_grant(&group, |a| a.can_create_rename_delete_channel);
+                if deny_post {
+                    admin.rank = 0;
+                } else if let Some(mine) = group.members.iter().find(|m| m.steam_id == me) {
+                    admin.rank = mine.rank;
+                    admin.roles = mine.role_ids.iter().copied().collect();
+                }
+                // Detail may narrow confirmed control, not establish new control.
+                if h.channel_admin.allows() || !admin.allows() {
+                    h.update_channel_admin(admin);
+                }
+                h.management.observe(&group, group.members.iter().find(|m| m.steam_id == me), deny_post, true);
                 if deny_post { h.posting = None; }
                 else if let Some(post) = &mut h.posting { post.narrow(&group, me); }
                 let mut identity = h.member.clone();
@@ -630,16 +1023,11 @@ impl ActiveGroups {
         true
     }
 
+    #[cfg(test)]
     fn begin_group_leave(&self, group: GroupChatId) {
         // One fence retires member views and the existing invite/text reads
         // before the asynchronous local leave starts.
-        let mut s = self.state.lock().unwrap();
-        s.revision += 1;
-        s.record_invite_change(group);
-        let revision = s.revision;
-        s.history_barrier.insert(group, revision);
-        s.history.remove(&group);
-        s.member_views.remove(&group);
+        self.state.lock().unwrap().begin_group_leave(group);
     }
 
     /// Opening or previewing any group is not proof of membership.
@@ -787,6 +1175,9 @@ impl ActiveGroups {
         let revision = state.revision;
         if let Some(h) = state.history.get_mut(&group) {
             h.replace(rooms);
+            // A push is an authoritative topology change only for a group
+            // with an existing signed membership. It cannot grant a role.
+            h.management.rooms = ManagementAuthority::exact_rooms(rooms, &h.management.rooms);
             if let Some(post) = &mut h.posting { replace_room_floors(&mut post.rooms, rooms); }
         }
         if let Some(existing) = state.voice_rooms.get_mut(&group) {
@@ -809,19 +1200,62 @@ impl ActiveGroups {
         Event::GroupRoomsChanged { group_id: group, default_chat_id, rooms }
     }
 
-    fn remove_voice_room(&self, group: GroupChatId, room: ChatRoomId) {
-        let mut state = self.state.lock().unwrap();
+    #[cfg(test)]
+    fn channel_delete_scope(&self, group: GroupChatId, room: ChatRoomId) -> Option<ChannelDeleteScope> {
+        let state = self.state.lock().ok()?;
+        let admin_generation = state.history.get(&group)?.channel_admin_generation;
+        let scope = ChannelDeleteScope { group, room, since: state.invite_generation, admin_generation };
+        state.channel_delete_current(scope).then_some(scope)
+    }
+
+    #[cfg(test)]
+    fn with_channel_delete<T>(&self, scope: ChannelDeleteScope, f: impl FnOnce() -> T) -> Option<T> {
+        let state = self.state.lock().ok()?;
+        state.channel_delete_current(scope).then(f)
+    }
+
+    #[cfg(test)]
+    async fn channel_delete_call<F: std::future::Future>(
+        &self, scope: ChannelDeleteScope, current_transport: impl Fn() -> bool, call: F,
+    ) -> Option<F::Output> {
+        use std::task::Poll;
+        let mut call = std::pin::pin!(call);
+        // Like text dispatch, validate on the poll that can enqueue the RPC.
+        // Never hold the registry across Pending or retry on a new membership.
+        std::future::poll_fn(|cx| {
+            self.with_channel_delete(scope, || {
+                if current_transport() { call.as_mut().poll(cx).map(Some) }
+                else { Poll::Ready(None) }
+            }).unwrap_or(Poll::Ready(None))
+        }).await
+    }
+
+    #[cfg(test)]
+    fn confirm_channel_delete(&self, scope: ChannelDeleteScope) -> Option<(u64, Vec<GroupChatId>)> {
+        let mut state = self.state.lock().ok()?;
+        Self::confirm_channel_delete_locked(&mut state, &self.changed, scope)
+    }
+
+    fn confirm_channel_delete_locked(state: &mut GroupSubscriptions, changed: &tokio::sync::watch::Sender<()>,
+        scope: ChannelDeleteScope) -> Option<(u64, Vec<GroupChatId>)>
+    {
+        if !state.channel_delete_current(scope) { return None; }
+        let ChannelDeleteScope { group, room, .. } = scope;
         state.revision += 1;
         state.record_invite_change(group);
         if let Some(h) = state.history.get_mut(&group) {
             h.rooms.remove(&room);
+            h.management.rooms.remove(&room);
             if let Some(post) = &mut h.posting { post.rooms.remove(&room); }
         }
         if let Some(existing) = state.voice_rooms.get_mut(&group)
             && existing.remove(&room).is_some()
         {
-            state.changed(&self.changed);
+            state.changed(changed);
         }
+        // Carry the very same accepted registry turn to refresh. Calling the
+        // unscoped opener later would re-read and subscribe a successor.
+        Some((state.revision, state.interested.iter().copied().collect()))
     }
 
     fn apply_disconnect(&self, packet: &net::Packet, authenticated_owner: Option<SteamId>) {
@@ -864,6 +1298,27 @@ impl ActiveGroups {
 }
 
 impl GroupSubscriptions {
+    fn begin_group_leave(&mut self, group: GroupChatId) {
+        self.revision += 1;
+        self.record_invite_change(group);
+        self.history_barrier.insert(group, self.revision);
+        self.history.remove(&group);
+        self.member_views.remove(&group);
+    }
+
+    fn forget_group(&mut self, group: GroupChatId, invalidate_invites: bool, changed: &tokio::sync::watch::Sender<()>) {
+        self.revision += 1;
+        if invalidate_invites || self.members.get(&group).is_some_and(|member| member.joined != 0) {
+            self.record_invite_change(group);
+        }
+        self.interested.remove(&group);
+        self.history.remove(&group);
+        self.voice_rooms.remove(&group);
+        self.members.remove(&group);
+        self.member_views.remove(&group);
+        self.changed(changed);
+    }
+
     fn record_invite_change(&mut self, group: GroupChatId) {
         if group != 0 {
             self.invite_generation += 1;
@@ -942,8 +1397,16 @@ fn install_roster_checked(active: &ActiveGroups, revision: u64, groups: &[ChatGr
                 || h.rooms.keys().copied().collect::<BTreeSet<_>>() != unique_text_rooms(&group.rooms)) {
                 guard.record_invite_change(group.id);
             }
+            let mut channel_admin = TextRoleIdentity::for_grant(group, |a| a.can_create_rename_delete_channel);
+            if contradictory.contains(&group.id) { channel_admin.rank = 0; }
+            let management = ManagementAuthority::confirmed(group, contradictory.contains(&group.id));
             let mut entry = previous.unwrap_or_else(|| TextHistoryRooms {
-                member: identity.clone(), rooms: BTreeMap::new(), posting: None, detail_order: 0 });
+                member: identity.clone(), rooms: BTreeMap::new(), posting: None, detail_order: 0,
+                channel_admin: channel_admin.clone(), channel_admin_generation: crate::session::community_order(),
+                management: management.clone(),
+            });
+            entry.update_channel_admin(channel_admin);
+            entry.management.update(management);
             if contradictory.contains(&group.id) { entry.posting = None; }
             else { PostingRooms::install(&mut entry.posting, group); }
             entry.policy_changed(identity);
@@ -971,18 +1434,15 @@ fn remove_active(active: &ActiveGroups, id: GroupChatId) {
     forget_active(active, id, true);
 }
 
+fn publish_peer_removal(active: &ActiveGroups, id: GroupChatId, sink: &Sink) {
+    let mut state = active.state.lock().unwrap();
+    if state.retired || id == 0 { return; }
+    state.forget_group(id, true, &active.changed);
+    sink(Event::ChatGroupRemoved(id));
+}
+
 fn forget_active(active: &ActiveGroups, id: GroupChatId, invalidate_invites: bool) {
-    let mut guard = active.state.lock().unwrap();
-    guard.revision += 1;
-    if invalidate_invites || guard.members.get(&id).is_some_and(|member| member.joined != 0) {
-        guard.record_invite_change(id);
-    }
-    guard.interested.remove(&id);
-    guard.history.remove(&id);
-    guard.voice_rooms.remove(&id);
-    guard.members.remove(&id);
-    guard.member_views.remove(&id);
-    guard.changed(&active.changed);
+    active.state.lock().unwrap().forget_group(id, invalidate_invites, &active.changed);
 }
 
 const PERSONA_FLAGS: u32 = 1 | 2 | 4 | 8 | 16 | 64 | 128 | 256 | 512 | 4096;
@@ -1394,6 +1854,13 @@ async fn activate_groups(
     conn: Connection, me: SteamId, active: ActiveGroups, revision: u64,
     all_ids: Vec<u64>, data_ids: Vec<u64>, sink: Sink,
 ) {
+    activate_groups_checked(conn, me, active, revision, all_ids, data_ids, sink, None).await
+}
+
+async fn activate_groups_checked(
+    conn: Connection, me: SteamId, active: ActiveGroups, revision: u64,
+    all_ids: Vec<u64>, data_ids: Vec<u64>, sink: Sink, management: Option<GroupManagementTicket>,
+) {
     if !group_transport_current(&conn, me) || !active.publish_snapshot(revision, || {}) {
         return;
     }
@@ -1405,7 +1872,19 @@ async fn activate_groups(
         chat_groups_data_requested: data_ids,
         virtualize_members_threshold: Some(100),
     };
-    match conn.call::<_, CChatRoomSetSessionActiveChatRoomGroupsResponse>("ChatRoom.SetSessionActiveChatRoomGroups#1", &req).await {
+    let call = conn.call::<_, CChatRoomSetSessionActiveChatRoomGroupsResponse>("ChatRoom.SetSessionActiveChatRoomGroups#1", &req);
+    let result = if let Some(ticket) = &management {
+        use std::task::Poll;
+        let mut call = std::pin::pin!(call);
+        let result = std::future::poll_fn(|cx| ticket.with_current(|_, roster| {
+            if roster.revision == revision { call.as_mut().poll(cx).map(Some) } else { Poll::Ready(None) }
+        }).unwrap_or(Poll::Ready(None))).await;
+        let Some(result) = result else { return };
+        result
+    } else {
+        call.await
+    };
+    match result {
         Ok(resp) => {
             let virtualized: HashSet<u64> = resp.virtualize_members_chat_group_ids.iter().copied().collect();
             let mut need_personas = HashSet::new();
@@ -1431,9 +1910,14 @@ async fn activate_groups(
                     || (!g.virtualized_members && !st.members.is_empty() && member.is_none());
                 updates.push((g, deny_post));
             }
-            if !group_transport_current(&conn, me) || !active.publish_details(revision, detail_order, me, updates, &sink) {
-                return;
-            }
+            if !group_transport_current(&conn, me) { return; }
+            let published = if let Some(ticket) = &management {
+                ticket.with_current(|_, state| ActiveGroups::publish_details_locked(
+                    state, revision, detail_order, me, updates, &sink)).unwrap_or(false)
+            } else {
+                active.publish_details(revision, detail_order, me, updates, &sink)
+            };
+            if !published { return; }
             for gid in virtualized.into_iter().filter(|gid| subscribed.contains(gid)
                 && (requested.is_empty() || requested.contains(gid)))
             {
@@ -1916,7 +2400,7 @@ impl GroupWindow {
         self.mutations.clear();
     }
     pub(crate) fn submit(&mut self, request: crate::GroupRequest, conn: Connection, me: SteamId,
-        epoch: u64, live: bool, active: ActiveGroups, sink: Sink) {
+        epoch: u64, live: bool, active: ActiveGroups, management: Option<GroupManagementTicket>, sink: Sink) {
         use crate::{GroupAction as A, GroupOp as O, GroupReceipt as R};
         let ticket = request.ticket;
         let c = &request.control;
@@ -1924,6 +2408,12 @@ impl GroupWindow {
         if !live || !active.group_live() || me == 0 || epoch == 0 || ticket.owner != me
             || ticket.launch_epoch != epoch || ticket.nonce == 0 || ticket.nonce <= self.last {
             c.revoke(); return;
+        }
+        if let Some(target) = ManagementTarget::for_scoped(&request.action)
+            && management.as_ref().is_none_or(|stamp| stamp.target != target || !stamp.still_current())
+        {
+            c.reject("Group membership or management permission changed before dispatch.");
+            return;
         }
         self.last = ticket.nonce;
         self.active.retain(|(_, a)| a.running());
@@ -1947,6 +2437,7 @@ impl GroupWindow {
             p.remove(resolve_nonce)
         } else { None };
         if !c.begin() { c.revoke(); return; }
+        if let Some(stamp) = &management { c.bind_management(stamp.clone()); }
         self.active.push((ticket.op, c.clone()));
         if let Some(key) = mutation { self.mutations.push((key, c.clone())); }
         let previews = self.previews.clone();
@@ -1978,13 +2469,17 @@ impl GroupWindow {
                     }
                     A::CreateGroup { name, invitees } => scoped_create_group(&conn, me, &active,
                         &control, &authority, name.as_deref(), invitees, &sink).await,
-                    A::InviteFriend { group_id, chat_id, friend } => scoped_invite_friend(&conn, me, &active,
-                        &control, &authority, *group_id, *chat_id, *friend).await,
-                    A::CreateVoiceChannel { group_id, name } => scoped_create_channel(&conn, me, &active,
-                        &control, &authority, *group_id, name, &sink).await,
+                    A::InviteFriend { group_id, chat_id, friend } => {
+                        let Some(stamp) = &management else { return R::Rejected("Missing original invitation authority.") };
+                        scoped_invite_friend(&conn, me, &active, &control, stamp, *group_id, *chat_id, *friend).await
+                    }
+                    A::CreateVoiceChannel { group_id, name } => {
+                        let Some(stamp) = &management else { return R::Rejected("Missing original channel authority.") };
+                        scoped_create_channel(&conn, me, &active, &control, stamp, *group_id, name, &sink).await
+                    }
                 }
             }).await;
-            if !authority() || result.is_err() {
+            if !authority() || result.is_err() || management.as_ref().is_some_and(|stamp| !stamp.still_current()) {
                 control.revoke();
                 control.finish(R::Unknown("Group result unconfirmed."));
             } else {
@@ -2010,9 +2505,18 @@ fn mutation_error(error: net::Error) -> crate::GroupReceipt {
 }
 
 async fn read_member_group(conn: &Connection, gid: GroupChatId) -> Option<ChatGroup> {
+    read_member_group_checked(conn, gid, None).await
+}
+
+async fn read_member_group_checked(conn: &Connection, gid: GroupChatId,
+    original: Option<(&GroupManagementTicket, &crate::GroupControl)>,
+) -> Option<ChatGroup> {
     if gid == 0 { return None; }
-    let reply: CChatRoomGetMyChatRoomGroupsResponse = conn.call("ChatRoom.GetMyChatRoomGroups#1",
-        &CChatRoomGetMyChatRoomGroupsRequest::default()).await.ok()?;
+    let req = CChatRoomGetMyChatRoomGroupsRequest::default();
+    let call = conn.call::<_, CChatRoomGetMyChatRoomGroupsResponse>("ChatRoom.GetMyChatRoomGroups#1", &req);
+    let reply = if let Some((stamp, control)) = original {
+        stamp.call_guarded(call, |_| control.live(), |_| true).await?.ok()?
+    } else { call.await.ok()? };
     let mut rows = reply.chat_room_groups.iter().filter(|p|
         p.group_summary.as_ref().is_some_and(|s| s.chat_group_id() == gid));
     let row = rows.next()?;
@@ -2021,7 +2525,9 @@ async fn read_member_group(conn: &Connection, gid: GroupChatId) -> Option<ChatGr
     let user = row.user_chat_group_state.as_ref()?;
     if summary.disabled() || user.chat_group_id() != gid || user.time_joined() == 0
         || !matches!(i32::from(summary.rank()), 20 | 30 | 40 | 50) { return None; }
-    Some(group_from_summary(summary, Some(user)))
+    let group = group_from_summary(summary, Some(user));
+    if original.is_some_and(|(stamp, _)| !stamp.same_readback_membership(&group)) { return None; }
+    Some(group)
 }
 fn exact_room(g: &ChatGroup, cid: ChatRoomId, voice: bool) -> bool {
     cid != 0 && g.rooms.iter().filter(|r| r.id == cid).count() == 1
@@ -2160,50 +2666,65 @@ async fn scoped_create_group(conn: &Connection, me: SteamId, active: &ActiveGrou
 }
 
 async fn scoped_invite_friend(conn: &Connection, me: SteamId, active: &ActiveGroups, control: &crate::GroupControl,
-    authority: &impl Fn() -> bool, gid: GroupChatId, cid: Option<ChatRoomId>, friend: SteamId) -> crate::GroupReceipt {
+    stamp: &GroupManagementTicket, gid: GroupChatId, cid: Option<ChatRoomId>, friend: SteamId) -> crate::GroupReceipt {
     use crate::GroupReceipt as R;
     let revision = active.current_generation();
-    let since = active.invite_generation();
-    let Some(g) = read_member_group(conn, gid).await else { return R::Rejected("Current group membership unavailable."); };
+    let Some(g) = read_member_group_checked(conn, gid, Some((stamp, control))).await
+        else { return R::Rejected("Current group membership unavailable."); };
     if !valid_invitees(me, &[friend]) || !g.effective_permissions(model::account_id(me)).can_invite
         || cid.is_some_and(|id| !exact_room(&g, id, false))
-        || !authority() || !active.mark_invite_write(gid, since, revision, &[friend], control) {
+    {
         return R::Rejected("Friend, group, room or invitation permission changed.");
     }
     let req = CChatRoomInviteFriendToChatRoomGroupRequest { chat_group_id: Some(gid), steamid: Some(friend),
         chat_id: cid, skip_friendsui_check: Some(false) };
-    match conn.call::<_, CChatRoomInviteFriendToChatRoomGroupResponse>("ChatRoom.InviteFriendToChatRoomGroup#1", &req).await {
-        Ok(_) if authority() && active.invite_current(gid, since) =>
-            R::InviteAccepted { group_id: gid, chat_id: cid, friend },
-        Ok(_) => R::Unknown("Invitation result unconfirmed."),
-        Err(e) => mutation_error(e),
+    let eligible_friend = |state: &GroupSubscriptions| state.group_friends.as_ref().is_some_and(|f| f.contains(&friend));
+    let call = conn.call::<_, CChatRoomInviteFriendToChatRoomGroupResponse>("ChatRoom.InviteFriendToChatRoomGroup#1", &req);
+    match stamp.call_guarded(call, |state| control.live() && eligible_friend(state),
+        |state| state.revision == revision && control.mark_write()).await
+    {
+        Some(Ok(_)) => R::InviteAccepted { group_id: gid, chat_id: cid, friend },
+        Some(Err(e)) => mutation_error(e),
+        None => R::Unknown("Invitation result unconfirmed."),
     }
 }
 
 async fn scoped_create_channel(conn: &Connection, me: SteamId, active: &ActiveGroups, control: &crate::GroupControl,
-    authority: &impl Fn() -> bool, gid: GroupChatId, name: &str, sink: &Sink) -> crate::GroupReceipt {
+    stamp: &GroupManagementTicket, gid: GroupChatId, name: &str, sink: &Sink) -> crate::GroupReceipt {
     use crate::GroupReceipt as R;
     let revision = active.current_generation();
-    let Some(g) = read_member_group(conn, gid).await else { return R::Rejected("Current group membership unavailable."); };
-    if !valid_group_name(name) || !g.effective_permissions(model::account_id(me)).can_create_rename_delete_channel
-        || !write_boundary(conn, me, active, control, authority, Some(revision), &[]) {
+    let Some(g) = read_member_group_checked(conn, gid, Some((stamp, control))).await
+        else { return R::Rejected("Current group membership unavailable."); };
+    if !valid_group_name(name) || !g.effective_permissions(model::account_id(me)).can_create_rename_delete_channel {
         return R::Rejected("Channel name or current group permission unavailable.");
     }
     let req = CChatRoomCreateChatRoomRequest { chat_group_id: Some(gid), name: Some(name.trim().to_string()), allow_voice: Some(true) };
-    let r: CChatRoomCreateChatRoomResponse = match conn.call("ChatRoom.CreateChatRoom#1", &req).await {
-        Ok(r) => r, Err(e) => return mutation_error(e),
+    let call = conn.call::<_, CChatRoomCreateChatRoomResponse>("ChatRoom.CreateChatRoom#1", &req);
+    let r = match stamp.call_guarded(call, |_| control.live(),
+        |state| state.revision == revision && control.mark_write()).await {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => return mutation_error(e),
+        None => return R::Unknown("Channel creation result unconfirmed."),
     };
     let Some(room) = r.chat_room else { return R::Unknown("Created channel ID unavailable."); };
     let id = room.chat_id();
-    if id == 0 || !room.voice_allowed() || !authority() { return R::Unknown("Created channel identity unconfirmed."); }
-    // The actual returned ID (not a name lookup) must appear uniquely in
-    // this same current group with the requested voice flag.
-    let Some(g) = read_member_group(conn, gid).await else { return R::Unknown("Created channel readback unavailable."); };
-    if !authority() || !exact_room(&g, id, true) || !g.rooms.iter().any(|room| room.id == id && room.name == name.trim()) {
+    if id == 0 || !room.voice_allowed() { return R::Unknown("Created channel identity unconfirmed."); }
+    // Preserve the original requirement to verify Steam's returned ID, not
+    // to infer it by name or to skip the publish boundary after verification.
+    let Some(g) = read_member_group_checked(conn, gid, Some((stamp, control))).await
+        else { return R::Unknown("Created channel readback unavailable."); };
+    if !exact_room(&g, id, true) || !g.rooms.iter().any(|room| room.id == id && room.name == name.trim())
+        || stamp.with_current(|_, _| {
+            if !control.live() { return false; }
+            sink(Event::ChatGroupUpdated(g));
+            true
+        }) != Some(true)
+    {
         return R::Unknown("Created voice channel not verified in its group.");
     }
-    sink(Event::ChatGroupUpdated(g));
-    load_my_groups(conn.clone(), me, active.clone(), sink.clone());
+    // Existing normal roster refresh is not a second write. Its ordinary
+    // revision/signed-owner fences remain unchanged.
+    if stamp.still_current() { load_my_groups(conn.clone(), me, active.clone(), sink.clone()); }
     R::VoiceChannelCreated { group_id: gid, chat_id: id }
 }
 
@@ -2305,188 +2826,162 @@ pub fn ack_message(conn: &Connection, group_id: GroupChatId, chat_id: ChatRoomId
     );
 }
 
-pub fn invite_friend(conn: Connection, group_id: GroupChatId, chat_id: Option<ChatRoomId>, friend: SteamId, sink: Sink) {
+/// The only consumer for the classified bare UI management commands. Its
+/// request arguments are the original ones; no queued action is replayed or
+/// re-admitted using the successor's account, room or capability.
+pub(crate) fn run_queued_management(command: crate::Command, ticket: GroupManagementTicket, sink: Sink) {
+    use crate::Command::*;
+    if ManagementTarget::for_command(&command) != Some(ticket.target) { return; }
     tokio::spawn(async move {
-        let req = CChatRoomInviteFriendToChatRoomGroupRequest {
-            chat_group_id: Some(group_id),
-            steamid: Some(friend),
-            chat_id,
-            skip_friendsui_check: Some(true),
-        };
-        if let Err(e) = conn.call::<_, CChatRoomInviteFriendToChatRoomGroupResponse>("ChatRoom.InviteFriendToChatRoomGroup#1", &req).await {
-            sink(Event::Error(format!("Couldn't invite friend to group: {e}")));
+        let Some((conn, me, active)) = ticket.with_current(|s, _| (s.conn.clone(), s.owner, s.active.clone())) else { return };
+        let group_id = ticket.target.group;
+        macro_rules! call {
+            ($stamp:expr, $response:ty, $method:literal, $req:expr) => {{
+                let req = $req;
+                $stamp.call(conn.call::<_, $response>($method, &req)).await
+            }};
         }
-    });
-}
-
-pub fn leave_group(conn: Connection, active: ActiveGroups, group_id: GroupChatId, sink: Sink) {
-    // A leave in progress is not an invitation to read more pages. A later
-    // authoritative roster can regrant after a rejected leave, on a new floor.
-    active.begin_group_leave(group_id);
-    tokio::spawn(async move {
-        let req = CChatRoomLeaveChatRoomGroupRequest { chat_group_id: Some(group_id) };
-        match conn.call::<_, CChatRoomLeaveChatRoomGroupResponse>("ChatRoom.LeaveChatRoomGroup#1", &req).await {
-            Ok(_) => {
-                remove_active(&active, group_id);
-                sink(Event::ChatGroupRemoved(group_id));
-            }
-            Err(e) => sink(Event::Error(format!("Couldn't leave group chat: {e}"))),
+        macro_rules! refresh {
+            ($res:expr, $label:literal) => {
+                match $res {
+                    Some(Ok(_)) => {
+                        if let Some((revision, all)) = ticket.with_current(|_, state|
+                            (state.revision, state.interested.iter().copied().collect()))
+                        {
+                            activate_groups_checked(conn, me, active, revision, all,
+                                vec![group_id], sink, Some(ticket)).await;
+                        }
+                    }
+                    Some(Err(e)) => ticket.report_error(&sink, format!("{}: {e}", $label)),
+                    None => {}
+                }
+            };
         }
-    });
-}
-
-pub fn save_group(conn: Connection, me: SteamId, active: ActiveGroups, group_id: GroupChatId, name: String, sink: Sink) {
-    tokio::spawn(async move {
-        let req = CChatRoomSaveChatRoomGroupRequest { chat_group_id: Some(group_id), name: Some(name) };
-        match conn.call::<_, CChatRoomSaveChatRoomGroupResponse>("ChatRoom.SaveChatRoomGroup#1", &req).await {
-            Ok(_) => load_group_state(conn, me, group_id, active, sink),
-            Err(e) => sink(Event::Error(format!("Couldn't save group chat: {e}"))),
-        }
-    });
-}
-
-pub fn rename_group(conn: Connection, me: SteamId, active: ActiveGroups, group_id: GroupChatId, name: String, sink: Sink) {
-    tokio::spawn(async move {
-        let req = CChatRoomRenameChatRoomGroupRequest { chat_group_id: Some(group_id), name: Some(name) };
-        match conn.call::<_, CChatRoomRenameChatRoomGroupResponse>("ChatRoom.RenameChatRoomGroup#1", &req).await {
-            Ok(_) => load_group_state(conn, me, group_id, active, sink),
-            Err(e) => sink(Event::Error(format!("Couldn't rename group chat: {e}"))),
-        }
-    });
-}
-
-pub fn set_tagline(conn: Connection, me: SteamId, active: ActiveGroups, group_id: GroupChatId, tagline: String, sink: Sink) {
-    tokio::spawn(async move {
-        let req = CChatRoomSetChatRoomGroupTaglineRequest { chat_group_id: Some(group_id), tagline: Some(tagline) };
-        match conn.call::<_, CChatRoomSetChatRoomGroupTaglineResponse>("ChatRoom.SetChatRoomGroupTagline#1", &req).await {
-            Ok(_) => load_group_state(conn, me, group_id, active, sink),
-            Err(e) => sink(Event::Error(format!("Couldn't update group tagline: {e}"))),
-        }
-    });
-}
-
-pub fn create_channel(conn: Connection, me: SteamId, active: ActiveGroups, group_id: GroupChatId, name: String, allow_voice: bool, sink: Sink) {
-    tokio::spawn(async move {
-        let req = CChatRoomCreateChatRoomRequest { chat_group_id: Some(group_id), name: Some(name), allow_voice: Some(allow_voice) };
-        match conn.call::<_, CChatRoomCreateChatRoomResponse>("ChatRoom.CreateChatRoom#1", &req).await {
-            Ok(_) => load_group_state(conn, me, group_id, active, sink),
-            Err(e) => sink(Event::Error(format!("Couldn't create channel: {e}"))),
-        }
-    });
-}
-
-pub fn rename_channel(conn: Connection, me: SteamId, active: ActiveGroups, group_id: GroupChatId, chat_id: ChatRoomId, name: String, sink: Sink) {
-    tokio::spawn(async move {
-        let req = CChatRoomRenameChatRoomRequest { chat_group_id: Some(group_id), chat_id: Some(chat_id), name: Some(name) };
-        match conn.call::<_, CChatRoomRenameChatRoomResponse>("ChatRoom.RenameChatRoom#1", &req).await {
-            Ok(_) => load_group_state(conn, me, group_id, active, sink),
-            Err(e) => sink(Event::Error(format!("Couldn't rename channel: {e}"))),
-        }
-    });
-}
-
-pub fn delete_channel(conn: Connection, me: SteamId, active: ActiveGroups, group_id: GroupChatId, chat_id: ChatRoomId, sink: Sink) {
-    tokio::spawn(async move {
-        let req = CChatRoomDeleteChatRoomRequest { chat_group_id: Some(group_id), chat_id: Some(chat_id) };
-        match conn.call::<_, CChatRoomDeleteChatRoomResponse>("ChatRoom.DeleteChatRoom#1", &req).await {
-            Ok(_) => {
-                active.remove_voice_room(group_id, chat_id);
-                load_group_state(conn, me, group_id, active, sink);
-            }
-            Err(e) => sink(Event::Error(format!("Couldn't delete channel: {e}"))),
-        }
-    });
-}
-
-pub fn create_invite_link(conn: Connection, group_id: GroupChatId, chat_id: Option<ChatRoomId>, seconds_valid: u32, sink: Sink) {
-    tokio::spawn(async move {
-        let req = CChatRoomCreateInviteLinkRequest {
-            chat_group_id: Some(group_id),
-            seconds_valid: Some(seconds_valid),
-            chat_id,
-        };
-        match conn.call::<_, CChatRoomCreateInviteLinkResponse>("ChatRoom.CreateInviteLink#1", &req).await {
-            Ok(_) => load_invite_links(conn, group_id, sink),
-            Err(e) => sink(Event::Error(format!("Couldn't create invite link: {e}"))),
-        }
-    });
-}
-
-pub fn load_invite_links(conn: Connection, group_id: GroupChatId, sink: Sink) {
-    tokio::spawn(async move {
-        let req = CChatRoomGetInviteLinksForGroupRequest { chat_group_id: Some(group_id) };
-        let result = conn
-            .call::<_, CChatRoomGetInviteLinksForGroupResponse>("ChatRoom.GetInviteLinksForGroup#1", &req)
-            .await
-            .map(|r| {
-                r.invite_links
-                    .iter()
-                    .map(|l| GroupInviteLink {
-                        code: l.invite_code().to_string(),
-                        creator: l.steamid_creator(),
-                        expires: l.time_expires(),
-                        chat_id: l.chat_id(),
+        match command {
+            InviteToChatGroup { chat_id, friend, .. } => {
+                if let Some(Err(e)) = call!(ticket, CChatRoomInviteFriendToChatRoomGroupResponse,
+                    "ChatRoom.InviteFriendToChatRoomGroup#1", CChatRoomInviteFriendToChatRoomGroupRequest {
+                        chat_group_id: Some(group_id), steamid: Some(friend), chat_id, skip_friendsui_check: Some(true),
                     })
-                    .collect()
-            })
-            .map_err(|e| e.to_string());
-        sink(Event::GroupInviteLinks { group_id, result });
-    });
-}
-
-pub fn delete_invite_link(conn: Connection, group_id: GroupChatId, code: String, sink: Sink) {
-    tokio::spawn(async move {
-        let req = CChatRoomDeleteInviteLinkRequest { chat_group_id: Some(group_id), invite_code: Some(code) };
-        match conn.call::<_, CChatRoomDeleteInviteLinkResponse>("ChatRoom.DeleteInviteLink#1", &req).await {
-            Ok(_) => load_invite_links(conn, group_id, sink),
-            Err(e) => sink(Event::Error(format!("Couldn't delete invite link: {e}"))),
-        }
-    });
-}
-
-pub fn kick_member(conn: Connection, group_id: GroupChatId, steam_id: SteamId, expiration_secs: i32, sink: Sink) {
-    tokio::spawn(async move {
-        let req = CChatRoomKickUserRequest {
-            chat_group_id: Some(group_id),
-            steamid: Some(steam_id),
-            expiration: Some(expiration_secs),
+                { ticket.report_error(&sink, format!("Couldn't invite friend to group: {e}")); }
+            }
+            LeaveChatGroup { .. } => {
+                let Some(leaving) = ticket.begin_leave() else { return };
+                match call!(leaving, CChatRoomLeaveChatRoomGroupResponse, "ChatRoom.LeaveChatRoomGroup#1",
+                    CChatRoomLeaveChatRoomGroupRequest { chat_group_id: Some(group_id) })
+                {
+                    Some(Ok(_)) => leaving.confirm_leave(&sink),
+                    Some(Err(e)) => leaving.report_error(&sink, format!("Couldn't leave group chat: {e}")),
+                    None => {}
+                }
+            }
+            SaveChatGroup { name, .. } => refresh!(
+                call!(ticket, CChatRoomSaveChatRoomGroupResponse, "ChatRoom.SaveChatRoomGroup#1",
+                    CChatRoomSaveChatRoomGroupRequest { chat_group_id: Some(group_id), name: Some(name) }),
+                "Couldn't save group chat"),
+            RenameChatGroup { name, .. } => refresh!(
+                call!(ticket, CChatRoomRenameChatRoomGroupResponse, "ChatRoom.RenameChatRoomGroup#1",
+                    CChatRoomRenameChatRoomGroupRequest { chat_group_id: Some(group_id), name: Some(name) }),
+                "Couldn't rename group chat"),
+            SetChatGroupTagline { tagline, .. } => refresh!(
+                call!(ticket, CChatRoomSetChatRoomGroupTaglineResponse, "ChatRoom.SetChatRoomGroupTagline#1",
+                    CChatRoomSetChatRoomGroupTaglineRequest { chat_group_id: Some(group_id), tagline: Some(tagline) }),
+                "Couldn't update group tagline"),
+            CreateChatChannel { name, allow_voice, .. } => refresh!(
+                call!(ticket, CChatRoomCreateChatRoomResponse, "ChatRoom.CreateChatRoom#1",
+                    CChatRoomCreateChatRoomRequest { chat_group_id: Some(group_id), name: Some(name), allow_voice: Some(allow_voice) }),
+                "Couldn't create channel"),
+            RenameChatChannel { chat_id, name, .. } => refresh!(
+                call!(ticket, CChatRoomRenameChatRoomResponse, "ChatRoom.RenameChatRoom#1",
+                    CChatRoomRenameChatRoomRequest { chat_group_id: Some(group_id), chat_id: Some(chat_id), name: Some(name) }),
+                "Couldn't rename channel"),
+            DeleteChatChannel { chat_id, .. } => {
+                match call!(ticket, CChatRoomDeleteChatRoomResponse, "ChatRoom.DeleteChatRoom#1",
+                    CChatRoomDeleteChatRoomRequest { chat_group_id: Some(group_id), chat_id: Some(chat_id) })
+                {
+                    Some(Ok(_)) => if let Some((confirmed, revision, all)) = ticket.confirm_channel_delete() {
+                        activate_groups_checked(conn, me, active, revision, all,
+                            vec![group_id], sink, Some(confirmed)).await;
+                    },
+                    Some(Err(e)) => ticket.report_error(&sink, format!("Couldn't delete channel: {e}")),
+                    None => {}
+                }
+            }
+            CreateGroupInviteLink { chat_id, seconds_valid, .. } => {
+                match call!(ticket, CChatRoomCreateInviteLinkResponse, "ChatRoom.CreateInviteLink#1",
+                    CChatRoomCreateInviteLinkRequest { chat_group_id: Some(group_id), seconds_valid: Some(seconds_valid), chat_id })
+                {
+                    Some(Ok(_)) => load_invite_links(&conn, &ticket, &sink).await,
+                    Some(Err(e)) => ticket.report_error(&sink, format!("Couldn't create invite link: {e}")),
+                    None => {}
+                }
+            }
+            DeleteGroupInviteLink { code, .. } => {
+                match call!(ticket, CChatRoomDeleteInviteLinkResponse, "ChatRoom.DeleteInviteLink#1",
+                    CChatRoomDeleteInviteLinkRequest { chat_group_id: Some(group_id), invite_code: Some(code) })
+                {
+                    Some(Ok(_)) => load_invite_links(&conn, &ticket, &sink).await,
+                    Some(Err(e)) => ticket.report_error(&sink, format!("Couldn't delete invite link: {e}")),
+                    None => {}
+                }
+            }
+            LoadGroupInviteLinks { .. } => load_invite_links(&conn, &ticket, &sink).await,
+            KickGroupMember { steam_id, expiration_secs, .. } => {
+                if let Some(Err(e)) = call!(ticket, CChatRoomKickUserResponse, "ChatRoom.KickUserFromGroup#1",
+                    CChatRoomKickUserRequest { chat_group_id: Some(group_id), steamid: Some(steam_id), expiration: Some(expiration_secs) })
+                { ticket.report_error(&sink, format!("Couldn't kick member: {e}")); }
+            }
+            BanGroupMember { steam_id, ban, .. } => {
+                match call!(ticket, CChatRoomSetUserBanStateResponse, "ChatRoom.SetUserBanState#1",
+                    CChatRoomSetUserBanStateRequest { chat_group_id: Some(group_id), steamid: Some(steam_id), ban_state: Some(ban) })
+                {
+                    Some(Ok(_)) => load_ban_list(&conn, &ticket, &sink).await,
+                    Some(Err(e)) => ticket.report_error(&sink, format!("Couldn't update ban state: {e}")),
+                    None => {}
+                }
+            }
+            LoadGroupBanList { .. } => load_ban_list(&conn, &ticket, &sink).await,
+            DeleteGroupMessages { chat_id, messages, .. } => {
+                match call!(ticket, CChatRoomDeleteChatMessagesResponse, "ChatRoom.DeleteChatMessages#1",
+                    CChatRoomDeleteChatMessagesRequest { chat_group_id: Some(group_id), chat_id: Some(chat_id),
+                        messages: messages.iter().map(|&(t, o)| c_chat_room_delete_chat_messages_request::Message {
+                            server_timestamp: Some(t), ordinal: Some(o),
+                        }).collect() })
+                {
+                    Some(Ok(_)) => ticket.publish(&sink, Event::GroupMessageDeleted { group_id, chat_id, messages }),
+                    Some(Err(e)) => ticket.report_error(&sink, format!("Couldn't delete messages: {e}")),
+                    None => {}
+                }
+            }
+            _ => unreachable!("management command classification must match dispatcher"),
         };
-        if let Err(e) = conn.call::<_, CChatRoomKickUserResponse>("ChatRoom.KickUserFromGroup#1", &req).await {
-            sink(Event::Error(format!("Couldn't kick member: {e}")));
-        }
     });
 }
 
-pub fn ban_member(conn: Connection, group_id: GroupChatId, steam_id: SteamId, ban: bool, sink: Sink) {
-    tokio::spawn(async move {
-        let req = CChatRoomSetUserBanStateRequest { chat_group_id: Some(group_id), steamid: Some(steam_id), ban_state: Some(ban) };
-        match conn.call::<_, CChatRoomSetUserBanStateResponse>("ChatRoom.SetUserBanState#1", &req).await {
-            Ok(_) => load_ban_list(conn, group_id, sink),
-            Err(e) => sink(Event::Error(format!("Couldn't update ban state: {e}"))),
-        }
-    });
+async fn load_invite_links(conn: &Connection, ticket: &GroupManagementTicket, sink: &Sink) {
+    let group_id = ticket.target.group;
+    let req = CChatRoomGetInviteLinksForGroupRequest { chat_group_id: Some(group_id) };
+    let call = conn.call::<_, CChatRoomGetInviteLinksForGroupResponse>("ChatRoom.GetInviteLinksForGroup#1", &req);
+    if let Some(result) = ticket.call(call).await {
+        let result = result.map(|r| r.invite_links.iter().map(|l| GroupInviteLink {
+            code: l.invite_code().to_string(), creator: l.steamid_creator(),
+            expires: l.time_expires(), chat_id: l.chat_id(),
+        }).collect()).map_err(|e| e.to_string());
+        ticket.publish(sink, Event::GroupInviteLinks { group_id, result });
+    }
 }
 
-pub fn load_ban_list(conn: Connection, group_id: GroupChatId, sink: Sink) {
-    tokio::spawn(async move {
-        let req = CChatRoomGetBanListRequest { chat_group_id: Some(group_id) };
-        let result = conn
-            .call::<_, CChatRoomGetBanListResponse>("ChatRoom.GetBanList#1", &req)
-            .await
-            .map(|r| {
-                r.bans
-                    .iter()
-                    .map(|b| GroupBanInfo {
-                        steam_id: account_to_steam_id(b.accountid()),
-                        actor: account_to_steam_id(b.accountid_actor()),
-                        time_banned: b.time_banned(),
-                        reason: b.ban_reason().to_string(),
-                    })
-                    .collect()
-            })
-            .map_err(|e| e.to_string());
-        sink(Event::GroupBanList { group_id, result });
-    });
+async fn load_ban_list(conn: &Connection, ticket: &GroupManagementTicket, sink: &Sink) {
+    let group_id = ticket.target.group;
+    let req = CChatRoomGetBanListRequest { chat_group_id: Some(group_id) };
+    let call = conn.call::<_, CChatRoomGetBanListResponse>("ChatRoom.GetBanList#1", &req);
+    if let Some(result) = ticket.call(call).await {
+        let result = result.map(|r| r.bans.iter().map(|b| GroupBanInfo {
+            steam_id: account_to_steam_id(b.accountid()), actor: account_to_steam_id(b.accountid_actor()),
+            time_banned: b.time_banned(), reason: b.ban_reason().to_string(),
+        }).collect()).map_err(|e| e.to_string());
+        ticket.publish(sink, Event::GroupBanList { group_id, result });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2524,23 +3019,6 @@ pub fn update_reaction(
                 is_add: add,
             }),
             Err(e) => sink(Event::Error(format!("Couldn't update reaction: {e}"))),
-        }
-    });
-}
-
-pub fn delete_messages(conn: Connection, group_id: GroupChatId, chat_id: ChatRoomId, messages: Vec<(u32, u32)>, sink: Sink) {
-    tokio::spawn(async move {
-        let req = CChatRoomDeleteChatMessagesRequest {
-            chat_group_id: Some(group_id),
-            chat_id: Some(chat_id),
-            messages: messages
-                .iter()
-                .map(|&(t, o)| c_chat_room_delete_chat_messages_request::Message { server_timestamp: Some(t), ordinal: Some(o) })
-                .collect(),
-        };
-        match conn.call::<_, CChatRoomDeleteChatMessagesResponse>("ChatRoom.DeleteChatMessages#1", &req).await {
-            Ok(_) => sink(Event::GroupMessageDeleted { group_id, chat_id, messages }),
-            Err(e) => sink(Event::Error(format!("Couldn't delete messages: {e}"))),
         }
     });
 }
@@ -2640,11 +3118,9 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
             if id == me {
                 match n.change() as i32 {
                     2 | 3 | 10 => {
-                        remove_active(active, n.chat_group_id());
-                        // The removal event also clears cached messages, paging,
-                        // and the open composer. A member delta only removes
-                        // the group row from State.
-                        sink(Event::ChatGroupRemoved(n.chat_group_id()));
+                        // Close the editor and drop caches in the same FIFO
+                        // turn that retires actor-side authority.
+                        publish_peer_removal(active, n.chat_group_id(), sink);
                         return Ok(());
                     }
                     // Joined, rank/role change, or mute. An old lease never
@@ -2687,8 +3163,7 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
             forget_active(active, gid, n.user_action() as i32 != 1);
         }
         if matches!(n.user_action() as i32, 2 | 3 | 10) || n.group_summary.as_ref().is_some_and(|g| g.disabled()) {
-            remove_active(active, gid);
-            sink(Event::ChatGroupRemoved(gid));
+            publish_peer_removal(active, gid, sink);
         } else if let Some(summary) = &n.group_summary {
             // This notification is not the signed GetMy roster. Refetch below;
             // no reply from the superseded policy may publish in that window.
@@ -2801,7 +3276,8 @@ mod tests {
         let active = super::ActiveGroups::default();
         let order = crate::session::community_order;
         let mut g = model::ChatGroup { id: 4, time_joined: 10, my_rank: 20, default_role_id: 7,
-            role_actions: vec![model::ChatRoleActions { role_id: 7, can_chat: true, can_view_history: true, ..Default::default() }],
+            role_actions: vec![model::ChatRoleActions { role_id: 7, can_chat: true, can_view_history: true,
+                can_create_rename_delete_channel: true, ..Default::default() }],
             rooms: vec![model::ChatRoomChannel { id: 2, ..Default::default() },
                 model::ChatRoomChannel { id: 3, ..Default::default() },
                 model::ChatRoomChannel { id: 5, voice_allowed: true, ..Default::default() }], ..Default::default() };
@@ -2853,7 +3329,8 @@ mod tests {
         assert!(!back.with_current(|| rows.push(9)));
         let old_room = active.history_request(4, 2, order()).unwrap();
         let queued_room = order();
-        active.remove_voice_room(4, 2); // confirmed channel deletion
+        let scope = active.channel_delete_scope(4, 2).unwrap();
+        assert!(active.confirm_channel_delete(scope).is_some()); // confirmed deletion
         active.update_voice_rooms(4, &g.rooms);
         assert!(active.history_request(4, 2, queued_room).is_none());
         assert!(!old_room.with_current(|| rows.push(9)));
@@ -3029,7 +3506,7 @@ mod tests {
             rooms: vec![ChatRoomChannel { id: 8, ..Default::default() }], ..Default::default() };
         assert!(replace_active(&active, active.snapshot_revision(), &[g]));
         let generation = active.state.lock().unwrap().history[&7].posting.as_ref().unwrap().generation(8).unwrap();
-        let origin = Arc::new(TextSession { active, owner: 5, conn });
+        let origin = Arc::new(TextSession { active, owner: 5, epoch: 1, conn, test_management_live: None });
         let ticket = TextTicket { origin: Arc::downgrade(&origin), group: 7, room: 8, generation };
         send_message(ticket, "synthetic".into(), output);
 
@@ -3545,4 +4022,415 @@ mod m48h_member_view_tests {
 #[cfg(test)]
 pub(crate) fn install_synthetic_history_roster(active: &ActiveGroups, groups: &[ChatGroup]) -> bool {
     replace_active(active, active.snapshot_revision(), groups)
+}
+
+#[cfg(test)]
+mod m55b_room_delete_regressions {
+    use super::*;
+    use std::task::{Context, Poll, Waker};
+    use std::future::Future;
+
+    fn group(id: GroupChatId) -> ChatGroup {
+        ChatGroup { id, name: "same synthetic name".into(), time_joined: 10,
+            my_rank: 20, default_role_id: 7,
+            role_actions: vec![ChatRoleActions { role_id: 7, can_chat: true,
+                can_view_history: true, can_create_rename_delete_channel: true, ..Default::default() }],
+            rooms: vec![ChatRoomChannel { id: 2, ..Default::default() },
+                ChatRoomChannel { id: 3, ..Default::default() },
+                ChatRoomChannel { id: 5, voice_allowed: true, ..Default::default() }], ..Default::default() }
+    }
+    fn install(active: &ActiveGroups, groups: &[ChatGroup]) {
+        assert!(replace_active(active, active.snapshot_revision(), groups));
+    }
+
+    #[test]
+    fn m55b_same_id_room_after_recreate_keeps_own_history_and_posting() {
+        let active = ActiveGroups::default();
+        let a = group(4);
+        let b = group(9);
+        install(&active, &[a.clone(), b]);
+        let stale = active.channel_delete_scope(4, 2).unwrap();
+        let other = active.channel_delete_scope(9, 2).unwrap();
+        let old_floor = active.state.lock().unwrap().history_generation(4, 2).unwrap();
+        active.update_voice_rooms(4, &a.rooms[1..]);
+        active.update_voice_rooms(4, &a.rooms);
+        let new_floor = active.state.lock().unwrap().history_generation(4, 2).unwrap();
+        assert_ne!(old_floor, new_floor);
+        assert!(active.confirm_channel_delete(stale).is_none());
+        {
+            let r = active.state.lock().unwrap();
+            assert_eq!(r.history_generation(4, 2), Some(new_floor));
+            assert!(r.post_generation(4, 2).is_some());
+            assert!(r.history_generation(4, 3).is_some());
+            assert!(r.history_generation(9, 2).is_some());
+        }
+        let (revision, ids) = active.confirm_channel_delete(other).unwrap();
+        assert!(ids.contains(&9) && ids.contains(&4));
+        assert!(active.publish_snapshot(revision, || {}));
+        assert!(active.confirm_channel_delete(other).is_none());
+        let r = active.state.lock().unwrap();
+        assert_eq!(r.history_generation(4, 2), Some(new_floor));
+        assert_eq!(r.history_generation(9, 2), None);
+        assert_eq!(r.post_generation(9, 2), None);
+        assert!(r.history_generation(9, 3).is_some());
+    }
+
+    #[test]
+    fn m55b_rejoin_and_new_transport_cannot_consume_prior_completion() {
+        let active = ActiveGroups::default();
+        let a = group(4);
+        let b = group(9);
+        install(&active, &[a.clone(), b.clone()]);
+        let stale = active.channel_delete_scope(4, 2).unwrap();
+        remove_active(&active, 4);
+        install(&active, &[a.clone(), b.clone()]);
+        assert!(active.confirm_channel_delete(stale).is_none());
+        let fresh = active.channel_delete_scope(4, 2).unwrap();
+        let (revision, _) = active.confirm_channel_delete(fresh).unwrap();
+        active.disconnect_rooms(&[4]);
+        install(&active, &[a.clone(), b.clone()]);
+        assert!(!active.publish_snapshot(revision, || panic!("old refresh projected")));
+        let successor = ActiveGroups::default();
+        active.retire();
+        install(&successor, &[a, b]);
+        assert!(active.confirm_channel_delete(fresh).is_none());
+        assert!(successor.confirm_channel_delete(fresh).is_none());
+        assert!(successor.state.lock().unwrap().history_generation(4, 2).is_some());
+    }
+
+    #[test]
+    fn m55b_admin_only_downgrade_cancels_queued_and_inflight_poll() {
+        let active = ActiveGroups::default();
+        let a = group(4);
+        let b = group(9);
+        install(&active, &[a.clone(), b.clone()]);
+        let stale = active.channel_delete_scope(4, 2).unwrap();
+        let polls = std::cell::Cell::new(0);
+        let pending = std::future::poll_fn(|_| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 1 { Poll::Pending } else { Poll::Ready(()) }
+        });
+        let mut job = std::pin::pin!(active.channel_delete_call(stale, || true, pending));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(job.as_mut().poll(&mut cx).is_pending());
+        let mut deny = a.clone();
+        deny.role_actions[0].can_create_rename_delete_channel = false;
+        install(&active, &[deny, b.clone()]);
+        assert!(active.channel_delete_scope(4, 2).is_none());
+        assert_eq!(job.as_mut().poll(&mut cx), Poll::Ready(None));
+        assert_eq!(polls.get(), 1);
+        assert!(active.state.lock().unwrap().post_generation(4, 2).is_some());
+        install(&active, &[a, b]);
+        let mut old_queued = std::pin::pin!(active.channel_delete_call(stale, || true,
+            std::future::poll_fn(|_| -> Poll<()> { panic!("queued old operation polled") })));
+        assert_eq!(old_queued.as_mut().poll(&mut cx), Poll::Ready(None));
+        let new = active.channel_delete_scope(4, 2).unwrap();
+        let mut closed = std::pin::pin!(active.channel_delete_call(new, || false,
+            std::future::poll_fn(|_| -> Poll<()> { panic!("retired transport polled") })));
+        assert_eq!(closed.as_mut().poll(&mut cx), Poll::Ready(None));
+        let mut allowed = std::pin::pin!(active.channel_delete_call(new, || true, std::future::ready(7)));
+        assert_eq!(allowed.as_mut().poll(&mut cx), Poll::Ready(Some(7)));
+        assert!(active.confirm_channel_delete(new).is_some());
+    }
+
+    #[test]
+    fn m55b_unconfirmed_and_ambiguous_rows_are_not_channel_control() {
+        let active = ActiveGroups::default();
+        let mut a = group(4);
+        let only_preview = active.snapshot_revision();
+        assert!(install_roster(&active, only_preview, std::slice::from_ref(&a), &BTreeSet::new()));
+        assert!(active.channel_delete_scope(4, 2).is_none());
+        assert!(active.channel_delete_scope(4, 5).is_none());
+        a.rooms.push(a.rooms[0].clone());
+        install(&active, std::slice::from_ref(&a));
+        assert!(active.channel_delete_scope(4, 2).is_none());
+        assert!(active.channel_delete_scope(4, 0).is_none());
+        assert!(active.channel_delete_scope(4, 3).is_some());
+        assert!(active.channel_delete_scope(4, 5).is_some());
+    }
+}
+
+#[cfg(test)]
+mod m55j_management_queue_tests {
+    use super::*;
+    use crate::{Command, session::Queued};
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    const OWNER: u64 = 41;
+    const EPOCH: u64 = 301;
+    const GROUP: u64 = 7;
+    const OTHER: u64 = 9;
+    const ROOM: u64 = 8;
+
+    fn group(id: u64) -> ChatGroup {
+        ChatGroup { id, owner_id: 44, name: "synthetic".into(), time_joined: 5, my_rank: 20, default_role_id: 3,
+            role_actions: vec![ChatRoleActions { role_id: 3, can_chat: true, can_view_history: true, can_invite: true,
+                can_ban: true, can_kick: true, can_create_rename_delete_channel: true,
+                can_change_tagline_avatar_name: true, ..Default::default() }],
+            rooms: vec![ChatRoomChannel { id: ROOM, ..Default::default() },
+                ChatRoomChannel { id: 12, voice_allowed: true, ..Default::default() }], ..Default::default() }
+    }
+
+    fn install(registry: &ActiveGroups, groups: &[ChatGroup]) {
+        assert!(replace_active(registry, registry.snapshot_revision(), groups));
+    }
+
+    fn fixture() -> (ActiveGroups, TextOutbox, Arc<TextSession>, Arc<AtomicBool>) {
+        let registry = ActiveGroups::default();
+        let outbox = TextOutbox::default();
+        let live = Arc::new(AtomicBool::new(true));
+        let origin = outbox.install_management_fixture(&registry, OWNER, EPOCH, live.clone());
+        install(&registry, &[group(GROUP), group(OTHER)]);
+        (registry, outbox, origin, live)
+    }
+
+    fn queue(outbox: &TextOutbox, command: Command) -> Option<GroupManagementTicket> {
+        Queued::fixture_management_queue(command, outbox.clone())
+    }
+
+    fn acknowledged_none(ticket: &GroupManagementTicket) {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut rpc = std::pin::pin!(ticket.call(std::future::poll_fn(|_| -> Poll<()> {
+            panic!("a retired grant crossed the first-poll boundary")
+        })));
+        assert_eq!(rpc.as_mut().poll(&mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn reused_room_does_not_reauthorize_queued_delete_and_other_group_still_works() {
+        let (active, outbox, origin, _) = fixture();
+        let delete = |group_id| Command::DeleteChatChannel { group_id, chat_id: ROOM };
+        let stale = queue(&outbox, delete(GROUP)).unwrap();
+        let unaffected = queue(&outbox, delete(OTHER)).unwrap();
+        assert!(stale.admits(Some(&origin), OWNER, EPOCH));
+        let a = group(GROUP);
+        active.update_voice_rooms(GROUP, &a.rooms[1..]);
+        active.update_voice_rooms(GROUP, &a.rooms);
+        assert!(!stale.admits(Some(&origin), OWNER, EPOCH));
+        assert!(stale.confirm_channel_delete().is_none());
+        acknowledged_none(&stale);
+        assert!(unaffected.admits(Some(&origin), OWNER, EPOCH));
+        let fresh = queue(&outbox, delete(GROUP)).unwrap();
+        let mut call = std::pin::pin!(fresh.call(std::future::ready(17)));
+        assert_eq!(call.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(Some(17)));
+        let (after, rev, ids) = fresh.confirm_channel_delete().unwrap();
+        assert!(ids.contains(&GROUP) && ids.contains(&OTHER));
+        assert!(active.publish_snapshot(rev, || {}));
+        assert!(fresh.confirm_channel_delete().is_none());
+        assert!(after.with_current(|_, _| ()).is_some());
+        assert!(queue(&outbox, delete(OTHER)).is_some());
+        active.update_voice_rooms(GROUP, &a.rooms);
+        assert!(after.with_current(|_, _| ()).is_none());
+    }
+
+    #[test]
+    fn revoked_management_grant_stops_pending_rpc_and_restore_only_admits_a_new_command() {
+        let (active, outbox, origin, _) = fixture();
+        let invite = || Command::CreateGroupInviteLink { group_id: GROUP, chat_id: Some(ROOM), seconds_valid: 60 };
+        let stale = queue(&outbox, invite()).unwrap();
+        let ban = queue(&outbox, Command::LoadGroupBanList { group_id: OTHER }).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let count = std::cell::Cell::new(0);
+        let mut rpc = std::pin::pin!(stale.call(std::future::poll_fn(|_| {
+            count.set(count.get() + 1);
+            if count.get() == 1 { Poll::Pending } else { Poll::Ready(()) }
+        })));
+        assert!(rpc.as_mut().poll(&mut cx).is_pending());
+        let mut denied = group(GROUP);
+        denied.role_actions[0].can_invite = false;
+        install(&active, &[denied.clone(), group(OTHER)]);
+        assert!(queue(&outbox, invite()).is_none());
+        assert_eq!(rpc.as_mut().poll(&mut cx), Poll::Ready(None));
+        assert_eq!(count.get(), 1);
+        assert!(ban.admits(Some(&origin), OWNER, EPOCH));
+        install(&active, &[group(GROUP), group(OTHER)]);
+        assert!(queue(&outbox, invite()).unwrap().admits(Some(&origin), OWNER, EPOCH));
+        acknowledged_none(&stale);
+    }
+
+    #[test]
+    fn emitted_receipt_is_rechecked_at_state_after_peer_cleanup_and_exact_id_rejoin() {
+        let (active, outbox, _origin, _) = fixture();
+        let live = queue(&outbox, Command::LoadGroupInviteLinks { group_id: GROUP }).unwrap();
+        let other = queue(&outbox, Command::LoadGroupBanList { group_id: OTHER }).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let output: Sink = Arc::new(move |e| { tx.send(e).unwrap(); });
+        let link = || Event::GroupInviteLinks { group_id: GROUP, result: Ok(Vec::new()) };
+        let mut state = crate::State::default();
+        state.steam_id = OWNER;
+        state.launch_epoch = EPOCH;
+        state.phase = crate::state::Phase::LoggedIn;
+        state.link = crate::Link::Online;
+        state.apply(&Event::ChatGroups(vec![group(GROUP), group(OTHER)]));
+        live.publish(&output, link());
+        let delayed = rx.try_recv().unwrap();
+        state.launch_epoch += 1;
+        state.apply(&delayed);
+        assert!(!state.group_invite_links.contains_key(&GROUP));
+        state.launch_epoch = EPOCH;
+        state.apply(&delayed);
+        assert!(state.group_invite_links.contains_key(&GROUP));
+
+        publish_peer_removal(&active, GROUP, &output);
+        state.apply(&rx.try_recv().unwrap());
+        assert!(!state.group_invite_links.contains_key(&GROUP));
+        install(&active, &[group(GROUP), group(OTHER)]);
+        state.apply(&Event::ChatGroups(vec![group(GROUP), group(OTHER)]));
+        state.apply(&delayed);
+        assert!(!state.group_invite_links.contains_key(&GROUP));
+        other.publish(&output, Event::GroupBanList { group_id: OTHER, result: Ok(Vec::new()) });
+        state.apply(&rx.try_recv().unwrap());
+        assert!(state.group_bans.contains_key(&OTHER));
+        let fresh = queue(&outbox, Command::LoadGroupInviteLinks { group_id: GROUP }).unwrap();
+        fresh.publish(&output, link());
+        state.apply(&rx.try_recv().unwrap());
+        assert!(state.group_invite_links.contains_key(&GROUP));
+
+        let mut denied = group(GROUP);
+        denied.role_actions[0].can_invite = false;
+        install(&active, &[denied.clone(), group(OTHER)]);
+        state.apply(&Event::ChatGroups(vec![denied, group(OTHER)]));
+        assert!(!state.group_invite_links.contains_key(&GROUP));
+        assert!(state.group_bans.contains_key(&OTHER));
+    }
+
+    #[test]
+    fn queued_leave_retires_other_commands_and_delayed_confirmation_cannot_remove_successor() {
+        let (active, outbox, _origin, _) = fixture();
+        let leave = || Command::LeaveChatGroup { group_id: GROUP };
+        let a = queue(&outbox, leave()).unwrap();
+        let stale_ban = queue(&outbox, Command::LoadGroupBanList { group_id: GROUP }).unwrap();
+        let leaving = a.begin_leave().unwrap();
+        assert!(a.begin_leave().is_none());
+        assert!(leaving.with_current(|_, _| ()).is_some());
+        acknowledged_none(&stale_ban);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink: Sink = Arc::new(move |e| { tx.send(e).unwrap(); });
+        publish_peer_removal(&active, GROUP, &sink);
+        assert!(matches!(rx.try_recv(), Ok(Event::ChatGroupRemoved(GROUP))));
+        install(&active, &[group(GROUP), group(OTHER)]);
+        leaving.confirm_leave(&sink);
+        assert!(rx.try_recv().is_err());
+        let fresh = queue(&outbox, leave()).unwrap().begin_leave().unwrap();
+        fresh.confirm_leave(&sink);
+        assert!(matches!(rx.try_recv(), Ok(Event::ChatGroupRemoved(GROUP))));
+        assert!(queue(&outbox, leave()).is_none());
+        assert!(queue(&outbox, Command::LeaveChatGroup { group_id: OTHER }).is_some());
+    }
+
+    #[test]
+    fn owner_epoch_and_transport_identity_cannot_be_rebound_or_manufactured() {
+        let (active, outbox, origin, net_live) = fixture();
+        let command = || Command::LoadGroupBanList { group_id: GROUP };
+        let ticket = queue(&outbox, command()).unwrap();
+        assert!(ticket.admits(Some(&origin), OWNER, EPOCH));
+        assert!(!ticket.admits(Some(&origin), OWNER + 1, EPOCH));
+        assert!(!ticket.admits(Some(&origin), OWNER, EPOCH + 1));
+        let successor = outbox.install_management_fixture(&active, OWNER, EPOCH, net_live.clone());
+        assert!(!ticket.admits(Some(&successor), OWNER, EPOCH));
+        drop(origin);
+        acknowledged_none(&ticket);
+        let new = queue(&outbox, command()).unwrap();
+        assert!(new.admits(Some(&successor), OWNER, EPOCH));
+        net_live.store(false, Ordering::Release);
+        assert!(queue(&outbox, command()).is_none());
+        acknowledged_none(&new);
+        let conn = Connection::closed();
+        conn.set_session(OWNER, 1);
+        assert!(outbox.bind(&active, &conn, OWNER, EPOCH, true).is_none());
+        assert!(queue(&outbox, command()).is_none());
+    }
+
+    #[test]
+    fn preview_and_ambiguous_room_do_not_grant_authority_but_member_delete_keeps_wire_author_check() {
+        let (active, outbox, _origin, _) = fixture();
+        let rename = |chat_id| Command::RenameChatChannel { group_id: GROUP, chat_id, name: "synthetic".into() };
+        let delete_own = || Command::DeleteGroupMessages { group_id: GROUP, chat_id: ROOM, messages: vec![(1, 2)] };
+        let mut member = group(GROUP);
+        member.role_actions = Vec::new();
+        install(&active, &[member.clone(), group(OTHER)]);
+        assert!(queue(&outbox, delete_own()).is_some()); // author remains checked by the service
+        assert!(queue(&outbox, rename(ROOM)).is_none());
+        let revision = active.snapshot_revision();
+        assert!(install_roster(&active, revision, &[group(GROUP)], &BTreeSet::new()));
+        assert!(queue(&outbox, delete_own()).is_none());
+        let mut disputed = group(GROUP);
+        disputed.rooms.push(disputed.rooms[0].clone());
+        install(&active, &[disputed]);
+        assert!(queue(&outbox, rename(ROOM)).is_none());
+        assert!(queue(&outbox, rename(12)).is_some());
+        assert!(queue(&outbox, rename(0)).is_none());
+    }
+    #[test]
+    fn scoped_voice_success_survives_its_own_new_channel_but_not_later_group_retirement() {
+        use crate::{GroupAction, GroupReceipt, GroupRequest};
+        let (active, outbox, _origin, _) = fixture();
+        let action = || GroupAction::CreateVoiceChannel { group_id: GROUP, name: "synthetic".into() };
+        let (request, mut pending) = GroupRequest::new(OWNER, EPOCH, 1, action(), || {});
+        let stamp = queue(&outbox, Command::GroupScoped(request.clone())).unwrap();
+        assert!(request.control.begin());
+        request.control.bind_management(stamp.clone());
+        assert!(request.control.mark_write());
+        request.control.finish(GroupReceipt::VoiceChannelCreated { group_id: GROUP, chat_id: 16 });
+        let mut a = group(GROUP);
+        a.rooms.push(ChatRoomChannel { id: 16, voice_allowed: true, ..Default::default() });
+        install(&active, &[a, group(OTHER)]);
+        assert!(matches!(pending.try_recv().unwrap().receipt,
+            GroupReceipt::VoiceChannelCreated { group_id: GROUP, chat_id: 16 }));
+        assert!(pending.try_recv().is_none());
+
+        let (request, mut pending) = GroupRequest::new(OWNER, EPOCH, 2, action(), || {});
+        let old = queue(&outbox, Command::GroupScoped(request.clone())).unwrap();
+        assert!(request.control.begin() && request.control.mark_write());
+        request.control.bind_management(old);
+        request.control.finish(GroupReceipt::VoiceChannelCreated { group_id: GROUP, chat_id: 17 });
+        remove_active(&active, GROUP);
+        install(&active, &[group(GROUP), group(OTHER)]);
+        assert!(matches!(pending.try_recv().unwrap().receipt, GroupReceipt::Unknown(_)));
+
+        let (request, mut pending) = GroupRequest::new(OWNER, EPOCH, 3, action(), || {});
+        let sink: Sink = Arc::new(|_| panic!("a missing queued grant cannot emit"));
+        GroupWindow::default().submit(request, Connection::closed(), OWNER, EPOCH, true, active, None, sink);
+        assert!(matches!(pending.try_recv().unwrap().receipt, GroupReceipt::Rejected(_)));
+    }
+
+    #[test]
+    fn scoped_invitation_checks_peer_and_marks_write_only_on_the_admitted_first_poll() {
+        use crate::{GroupAction, GroupRequest};
+        let (active, outbox, _origin, _) = fixture();
+        let friend = 100;
+        let (request, _pending) = GroupRequest::new(OWNER, EPOCH, 1,
+            GroupAction::InviteFriend { group_id: GROUP, chat_id: Some(ROOM), friend }, || {});
+        let stamp = queue(&outbox, Command::GroupScoped(request.clone())).unwrap();
+        assert!(request.control.begin());
+        let rev = active.current_generation();
+        let allowed_peer = |state: &GroupSubscriptions| state.group_friends.as_ref().is_some_and(|f| f.contains(&friend));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut refused = std::pin::pin!(stamp.call_guarded(std::future::poll_fn(|_| -> Poll<()> {
+            panic!("an unavailable peer crossed the first-poll boundary")
+        }), allowed_peer, |state| state.revision == rev && request.control.mark_write()));
+        assert_eq!(refused.as_mut().poll(&mut cx), Poll::Ready(None));
+        request.control.revoke();
+        assert!(!request.control.uncertain_write());
+
+        let (request, _pending) = GroupRequest::new(OWNER, EPOCH, 2,
+            GroupAction::InviteFriend { group_id: GROUP, chat_id: Some(ROOM), friend }, || {});
+        let stamp = queue(&outbox, Command::GroupScoped(request.clone())).unwrap();
+        assert!(request.control.begin());
+        active.state.lock().unwrap().group_friends = Some(BTreeSet::from([friend]));
+        let count = std::cell::Cell::new(0);
+        let mut sent = std::pin::pin!(stamp.call_guarded(std::future::poll_fn(|_| {
+            count.set(count.get()+1);
+            if count.get() == 1 { Poll::Pending } else { Poll::Ready(1) }
+        }), allowed_peer, |state| state.revision == rev && request.control.mark_write()));
+        assert!(sent.as_mut().poll(&mut cx).is_pending());
+        active.state.lock().unwrap().group_friends = Some(BTreeSet::new());
+        assert_eq!(sent.as_mut().poll(&mut cx), Poll::Ready(None));
+        assert_eq!(count.get(), 1);
+        request.control.revoke();
+        assert!(request.control.uncertain_write());
+    }
+
 }

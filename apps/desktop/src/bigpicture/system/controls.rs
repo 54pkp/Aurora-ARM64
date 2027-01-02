@@ -855,7 +855,46 @@ impl QamMixerTicket {
         (self.admitted + MIXER_WRITE_WINDOW).min(self.sample + MIXER_SAMPLE_VALID)
     }
 
+    fn scalar_levels_match(&self, gain: Option<u8>, muted: Option<bool>) -> bool {
+        match self.change {
+            TrackChange::Volume(want) =>
+                gain.is_some_and(|actual| if want == 0 { actual == 0 } else { actual.abs_diff(want) <= 1 })
+                    && muted == self.before.1,
+            TrackChange::Mute { set, .. } =>
+                muted == Some(set) && gain == self.before.0,
+        }
+    }
+
+    // Existing isolated scalar receipt fixtures exercise lease, route and
+    // expiry classification without running a native command. Keep those
+    // assertions, but never use this scalar-only entry to confirm a real track.
+    #[cfg(test)]
     fn report(&self, now: Instant, wrote_and_checked: bool, sample: Option<&MixerSnapshot>) -> QamMixerReceipt {
+        self.report_matching(now, sample, |gain, muted|
+            wrote_and_checked && self.scalar_levels_match(gain, muted))
+    }
+
+    fn report_from_worker(
+        &self, now: Instant, wrote_and_checked: bool, sample: Option<&MixerSnapshot>,
+        track_intent: Option<&Intent>,
+    ) -> QamMixerReceipt {
+        self.report_matching(now, sample, |gain, muted| wrote_and_checked && match &self.receipt.endpoint {
+            QamMixerEndpoint::Track { id, original, app_identity } => {
+                // The worker alone knows the exact peak-limited command and
+                // independently verified native gain vector. Require its
+                // admission-owned proof AND this independent publication.
+                track_intent.is_some_and(|intent| intent.confirms_write(
+                    self.receipt.request_id, self.receipt.invocation_generation,
+                    id, *original, app_identity, self.change, self.before, (gain, muted)))
+            }
+            QamMixerEndpoint::Microphone { .. } => self.scalar_levels_match(gain, muted),
+        })
+    }
+
+    fn report_matching(
+        &self, now: Instant, sample: Option<&MixerSnapshot>,
+        confirmed: impl FnOnce(Option<u8>, Option<bool>) -> bool,
+    ) -> QamMixerReceipt {
         let mut receipt = self.receipt.clone();
         receipt.outcome = if !self.lease.load(Ordering::Acquire) {
             QamMixerOutcome::RejectedStale
@@ -863,13 +902,7 @@ impl QamMixerTicket {
             QamMixerOutcome::TimedOut
         } else if let Some(snapshot) = sample {
             match receipt.endpoint.observe(snapshot) {
-                Some((gain, muted)) if wrote_and_checked && match self.change {
-                    TrackChange::Volume(want) =>
-                        gain.is_some_and(|actual| if want == 0 { actual == 0 } else { actual.abs_diff(want) <= 1 })
-                            && muted == self.before.1,
-                    TrackChange::Mute { set, .. } =>
-                        muted == Some(set) && gain == self.before.0,
-                } => QamMixerOutcome::Confirmed((gain, muted)),
+                Some((gain, muted)) if confirmed(gain, muted) => QamMixerOutcome::Confirmed((gain, muted)),
                 Some(_) => QamMixerOutcome::Unconfirmed,
                 None => QamMixerOutcome::RejectedStale,
             }
@@ -2163,9 +2196,15 @@ impl Job {
     fn mixer_priority(&self) -> Option<PulsePriority> {
         if let Some(ticket) = &self.qam_mixer_ticket {
             let QamMixerEndpoint::Track { id, original, .. } = &ticket.receipt.endpoint else { return None };
-            return (ticket.lease.load(Ordering::Acquire) && self.track_route_live(ticket)).then_some(PulsePriority::Confirm {
-                index: id.parse().ok()?, original: *original,
-            });
+            if !ticket.lease.load(Ordering::Acquire) || !self.track_route_live(ticket) {
+                return None;
+            }
+            if let Some(MixerRequest::QamStreamVolume { intent, .. }) = &self.mixer
+                && let Some(priority) = intent.write_publication_priority()
+            {
+                return Some(priority);
+            }
+            return Some(PulsePriority::Confirm { index: id.parse().ok()?, original: *original });
         }
         let (scope, visit) = self.mixer_visit.as_ref()?;
         if !visit.load(Ordering::Acquire) {
@@ -3405,7 +3444,12 @@ fn execute_with_proofs<B: Backend>(backend: &mut B, job: &Job, running: impl Fn(
             }
         }
         if let Some(ticket) = ticket {
-            report.qam_mixer_receipt = Some(ticket.report(Instant::now(), ok, report.mixer.as_ref()));
+            let track_intent = match req {
+                MixerRequest::QamStreamVolume { intent, .. } => Some(intent),
+                _ => None,
+            };
+            report.qam_mixer_receipt = Some(ticket.report_from_worker(
+                Instant::now(), ok, report.mixer.as_ref(), track_intent));
         } else {
             report.mixer_error = Some(!ok);
         }
@@ -5211,7 +5255,7 @@ impl State {
                 reply.request_id == original.request_id
                     && reply.invocation_generation == original.invocation_generation
                     && reply.endpoint == original.endpoint
-            }).unwrap_or_else(|| ticket.report(now, false, None));
+            }).unwrap_or_else(|| ticket.report_from_worker(now, false, None, None));
             let track_invalid = !job.track_route_live(ticket)
                 || (matches!(original.endpoint, QamMixerEndpoint::Track { .. })
                     && !self.track_sample_current(ticket.sample));
@@ -5460,7 +5504,7 @@ impl State {
 
     fn admit_qam_mixer(
         &mut self,
-        request: MixerRequest,
+        mut request: MixerRequest,
         endpoint: QamMixerEndpoint,
         change: TrackChange,
         before: ObservedMixerLevels,
@@ -5482,6 +5526,14 @@ impl State {
         let is_track = matches!(endpoint, QamMixerEndpoint::Track { .. });
         if is_track && !self.track_sample_current(sample) {
             return QamMixerSubmit::RejectedStale;
+        }
+        match (&mut request, is_track) {
+            (MixerRequest::QamStreamVolume { intent, .. }, true) =>
+                intent.bind_write_evidence(request_id, self.qam_invocation_generation),
+            (MixerRequest::QamStreamVolume { .. }, false) | (_, true) => {
+                return QamMixerSubmit::RejectedStale;
+            }
+            (_, false) => {}
         }
         let receipt = QamMixerReceipt {
             request_id,
@@ -7106,15 +7158,12 @@ impl SystemMonitor {
             let Some(before) = endpoint.observe(mixer) else { return };
             intent.bind_owner_lease(Arc::clone(lease));
             let max_safe_volume_pct = s.live_audio_prefs().max_safe_volume_pct;
-            let receipt_change = match change {
-                TrackChange::Volume(want) => TrackChange::Volume(
-                    want.min(audio_mixer::clamp_safe_volume_ceiling(max_safe_volume_pct)),
-                ),
-                change => change,
-            };
+            // Keep the exact proposal on the ticket. The command path still
+            // enforces the configured peak ceiling on every native channel;
+            // its verified vector, not this request, determines the result.
             result = s.admit_qam_mixer(
                 MixerRequest::QamStreamVolume { intent, max_safe_volume_pct },
-                endpoint, receipt_change, before, sample, now,
+                endpoint, change, before, sample, now,
             );
         });
         result
@@ -11293,4 +11342,285 @@ fn m29i_native_monitor_separates_pending_disabled_and_missing_output_density_pro
         resolve_touchscreen_readback(None, true, true),
         TouchscreenReadback::Detected(TouchscreenSource::RuntimeTouch)
     );
+}
+
+#[cfg(test)]
+mod m55i_route_volume_tests {
+    use super::*;
+    use super::super::super::quick_access::app_volume_target::{execute_pulse, observe_pulse_tracks, observe_pulse_inventory, PulseInventory};
+
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    enum Fault {
+        #[default]
+        None,
+        SkewedSide,
+        RebuiltSink,
+        ReusedInput,
+        MutedUnexpectedly,
+        NoReadback,
+        NoWriteAck,
+    }
+
+    // Synthetic pactl adapter: only these exact in-memory replies exist.
+    // All reads, secure process/sink verification and command math run the
+    // real production implementation; no actual command is ever launched.
+    #[derive(Default)]
+    struct Pulse {
+        fault: Fault,
+        written: bool,
+        writes: Vec<Vec<String>>,
+        native: Option<(u32, u32)>,
+        muted: bool,
+    }
+
+    impl Pulse {
+        fn raw(&self) -> String {
+            let (mut left, mut right) = self.native.unwrap_or((16384, 49152));
+            if self.written && self.fault == Fault::SkewedSide {
+                left -= 1;
+                right += 1; // exactly the same aggregate, wrong native pair
+            }
+            let percent = |native: u32| (u64::from(native) * 100 + 32768) / 65536;
+            let serial = if self.written && self.fault == Fault::ReusedInput { 91 } else { 74 };
+            let mute = if self.muted || (self.written && self.fault == Fault::MutedUnexpectedly) {"yes"} else {"no"};
+            format!(
+                "Sink Input #41\nSink: 9\nMute: {mute}\nChannel Map: front-left,front-right\n\
+                 Volume: front-left: {left} / {}% / 0 dB, front-right: {right} / {}% / 0 dB\n\
+                 Properties:\n\tapplication.name = \"Fixture Game\"\n\tapplication.process.binary = \"player\"\n\
+                 \tapplication.process.id = \"19\"\n\tpipewire.sec.pid = \"19\"\n\
+                 \tsteam.app_id = \"42\"\n\tobject.serial = \"{serial}\"\n\
+                 Sink Input #42\nSink: 11\nMute: yes\nVolume: mono: 32768 / 50% / 0 dB\n\
+                 Properties:\n\tapplication.name = \"Fixture Game\"\n\tapplication.process.binary = \"player\"\n\
+                 \tapplication.process.id = \"19\"\n\tpipewire.sec.pid = \"19\"\n\
+                 \tsteam.app_id = \"42\"\n\tobject.serial = \"75\"\n", percent(left), percent(right))
+        }
+
+        fn call(&mut self, program: &str, args: &[&str]) -> Option<String> {
+            match (program, args) {
+                ("pactl", ["info"]) => Some("Cookie: 1234:4567\n".into()),
+                ("pactl", ["list", "sinks"]) => {
+                    let serial = if self.written && self.fault == Fault::RebuiltSink { 601 } else { 501 };
+                    Some(format!("Sink #9\n\tobject.serial = \"{serial}\"\nSink #11\n\tobject.serial = \"502\"\n"))
+                }
+                ("pactl", ["list", "sink-inputs"]) => {
+                    if self.written && self.fault == Fault::NoReadback { None } else { Some(self.raw()) }
+                }
+                ("/usr/bin/cat", ["/proc/19/stat"]) =>
+                    Some(format!("19 (synthetic) S {}732\n", "0 ".repeat(18))),
+                ("pactl", ["set-sink-input-volume", "41", l, r]) => {
+                    self.writes.push(args.iter().map(|s| s.to_string()).collect());
+                    if self.fault == Fault::NoWriteAck { return None; }
+                    self.native = Some((l.parse().unwrap(), r.parse().unwrap()));
+                    self.written = true;
+                    Some(String::new())
+                }
+                ("pactl", ["set-sink-input-mute", "41", "1"]) => {
+                    self.writes.push(args.iter().map(|s| s.to_string()).collect());
+                    if self.fault == Fault::NoWriteAck { return None; }
+                    self.muted = true;
+                    self.written = true;
+                    Some(String::new())
+                }
+                _ => panic!("unexpected synthetic command: {program} {args:?}"),
+            }
+        }
+
+        fn snapshot(&mut self) -> Option<MixerSnapshot> {
+            let streams = observe_pulse_tracks(&mut |tool, args| self.call(tool, args), None)?;
+            Some(MixerSnapshot { streams, stream_backend: Some(StreamBackend::ObservedPulseSinkInput), ..Default::default() })
+        }
+
+        fn publication(&mut self, intent: &Intent) -> Option<MixerSnapshot> {
+            let priority = intent.write_publication_priority();
+            let PulseInventory::Streams(streams) = observe_pulse_inventory(
+                &mut |tool, args| self.call(tool, args), priority) else { return None };
+            Some(MixerSnapshot { streams, stream_backend: Some(StreamBackend::ObservedPulseSinkInput), ..Default::default() })
+        }
+    }
+
+    fn admission(pulse: &mut Pulse, change: TrackChange) -> (QamMixerTicket, Intent) {
+        let before = pulse.snapshot().unwrap();
+        let row = &before.streams[0];
+        let scope = AudioScope { account: 17, login: 5, playing: Some(42), playing_revision: 8 };
+        let lease = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut intent = Intent::mixer_probe_fixture(Publication {
+            owner: Some(scope), backend: before.stream_backend.unwrap(), streams: &before.streams,
+        }, change);
+        intent.bind_owner_lease(Arc::clone(&lease));
+        let at = Instant::now();
+        let ticket = QamMixerTicket {
+            receipt: QamMixerReceipt {
+                request_id: 17, invocation_generation: 21, outcome: QamMixerOutcome::Accepted,
+                endpoint: QamMixerEndpoint::Track { id: row.stream_id.clone(),
+                    original: row.pulse_receipt.unwrap(), app_identity: row.app_identity.clone() },
+            },
+            lease, admitted: at, sample: at, before: (row.observed_pulse_volume(), row.observed_pulse_mute()), change,
+        };
+        intent.bind_write_evidence(ticket.receipt.request_id, ticket.receipt.invocation_generation);
+        (ticket, intent)
+    }
+
+    #[test]
+    fn m55i_stereo_peak_cap_confirms_the_exact_command_projection() {
+        for (want, ceiling, native, mean) in [
+            (100, 100, (21845, 65536), 67),
+            (140, 80, (17476, 52428), 53),
+            (25, 100, (8192, 24576), 25),
+            (0, 100, (0, 0), 0),
+        ] {
+            let mut pulse = Pulse::default();
+            let (ticket, intent) = admission(&mut pulse, TrackChange::Volume(want));
+            let checked = execute_pulse(&intent, ceiling, || true, |tool, args| pulse.call(tool, args));
+            assert!(checked);
+            assert_eq!(pulse.writes, [vec!["set-sink-input-volume".to_owned(), "41".into(),
+                native.0.to_string(), native.1.to_string()]]);
+            assert_eq!(pulse.native, Some(native));
+            let after = pulse.publication(&intent).unwrap(); // separate publication
+            assert_eq!(after.streams[1].observed_pulse_volume(), Some(50));
+            assert_eq!(after.streams[1].observed_pulse_mute(), Some(true));
+            assert_eq!(after.streams[0].observed_pulse_volume(), Some(mean));
+            assert_eq!(ticket.report_from_worker(Instant::now(), checked, Some(&after), Some(&intent)).confirmed_levels(),
+                Some((Some(mean), Some(false))));
+            if mean != want {
+                assert!(ticket.report(Instant::now(), true, Some(&after)).is_unconfirmed(),
+                    "old scalar predicate remains a discriminating negative");
+            }
+        }
+    }
+
+    #[test]
+    fn m55i_wrong_vector_identity_or_write_read_failure_never_confirms() {
+        for fault in [Fault::SkewedSide, Fault::RebuiltSink, Fault::ReusedInput,
+            Fault::MutedUnexpectedly, Fault::NoReadback, Fault::NoWriteAck] {
+            let mut pulse = Pulse::default();
+            let (ticket, intent) = admission(&mut pulse, TrackChange::Volume(100));
+            pulse.fault = fault;
+            let checked = execute_pulse(&intent, 100, || true, |tool, args| pulse.call(tool, args));
+            assert!(!checked);
+            assert_eq!(pulse.writes.len(), 1);
+            let after = pulse.publication(&intent);
+            if fault == Fault::SkewedSide {
+                assert_eq!(after.as_ref().unwrap().streams[0].observed_pulse_volume(), Some(67));
+            }
+            assert!(ticket.report_from_worker(Instant::now(), checked, after.as_ref(), Some(&intent)).confirmed_levels().is_none());
+            // A true backend status cannot replace the private exact proof.
+            assert!(ticket.report_from_worker(Instant::now(), true, after.as_ref(), Some(&intent)).confirmed_levels().is_none());
+        }
+    }
+
+    #[test]
+    fn m55i_receipt_proof_is_admission_owned_and_still_needs_live_publication() {
+        let mut pulse = Pulse::default();
+        let (mut ticket, intent) = admission(&mut pulse, TrackChange::Volume(100));
+        assert!(execute_pulse(&intent, 100, || true, |tool, args| pulse.call(tool, args)));
+        let after = pulse.publication(&intent).unwrap();
+        assert_eq!(ticket.report_from_worker(Instant::now(), true, Some(&after), Some(&intent)).confirmed_levels(),
+            Some((Some(67), Some(false))));
+        assert!(ticket.report_from_worker(Instant::now(), false, Some(&after), Some(&intent)).is_unconfirmed());
+        assert!(ticket.report_from_worker(Instant::now(), true, None, Some(&intent)).is_unconfirmed());
+        assert!(ticket.report_from_worker(Instant::now(), true, Some(&after), None).is_unconfirmed());
+        let mut different = after.clone();
+        different.streams[0].volume_pct = 68;
+        assert!(ticket.report_from_worker(Instant::now(), true, Some(&different), Some(&intent)).is_unconfirmed());
+        different.streams[0].volume_pct = 67;
+        different.streams[0].pulse_receipt.as_mut().unwrap().observed_mute = None;
+        assert!(ticket.report_from_worker(Instant::now(), true, Some(&different), Some(&intent)).is_unconfirmed());
+        different = after.clone();
+        different.streams[0].pulse_receipt.as_mut().unwrap().track_owner.as_mut().unwrap().sink_serial += 1;
+        assert!(ticket.report_from_worker(Instant::now(), true, Some(&different), Some(&intent)).is_rejected_stale());
+        ticket.receipt.request_id += 1;
+        assert!(ticket.report_from_worker(Instant::now(), true, Some(&after), Some(&intent)).is_unconfirmed());
+        ticket.receipt.request_id -= 1;
+        ticket.receipt.invocation_generation += 1;
+        assert!(ticket.report_from_worker(Instant::now(), true, Some(&after), Some(&intent)).is_unconfirmed());
+        ticket.receipt.invocation_generation -= 1;
+        assert!(!execute_pulse(&intent, 100, || true, |_, _| panic!("one admission must not run twice")));
+        assert_eq!(pulse.writes.len(), 1);
+        assert!(ticket.report_from_worker(ticket.deadline(), true, Some(&after), Some(&intent)).is_timed_out());
+        ticket.lease.store(false, Ordering::Release);
+        assert!(ticket.report_from_worker(Instant::now(), true, Some(&after), Some(&intent)).is_rejected_stale());
+    }
+
+    #[test]
+    fn m55i_independent_publication_must_verify_vector_not_only_mean() {
+        let mut pulse = Pulse::default();
+        let (ticket, intent) = admission(&mut pulse, TrackChange::Volume(100));
+        assert!(execute_pulse(&intent, 100, || true, |tool, args| pulse.call(tool, args)));
+        pulse.fault = Fault::SkewedSide; // correct worker read, changed only before the publication
+        let observed = pulse.publication(&intent).unwrap();
+        assert_eq!(observed.streams[0].observed_pulse_volume(), Some(67));
+        assert_eq!(observed.streams[0].observed_pulse_mute(), Some(false));
+        assert!(ticket.report_from_worker(Instant::now(), true, Some(&observed), Some(&intent)).is_unconfirmed());
+        pulse.fault = Fault::None;
+        let recovered = pulse.publication(&intent).unwrap();
+        assert!(ticket.report_from_worker(Instant::now(), true, Some(&recovered), Some(&intent)).is_unconfirmed());
+    }
+
+    #[test]
+    fn m55i_mute_preserves_the_verified_native_balance() {
+        let mut pulse = Pulse::default();
+        let (ticket, intent) = admission(&mut pulse, TrackChange::Mute { was: false, set: true });
+        let before = audio_mixer::parse_pulse_stream_sample(&pulse.raw());
+        assert!(execute_pulse(&intent, 100, || true, |tool, args| pulse.call(tool, args)));
+        assert_eq!(pulse.writes, [vec!["set-sink-input-mute".to_owned(), "41".into(), "1".into()]]);
+        assert_eq!(audio_mixer::parse_pulse_stream_sample(&pulse.raw()).gains["41"], before.gains["41"]);
+        let after = pulse.publication(&intent).unwrap();
+        assert_eq!(ticket.report_from_worker(Instant::now(), true, Some(&after), Some(&intent)).confirmed_levels(),
+            Some((Some(50), Some(true))));
+        let mut pulse = Pulse::default();
+        let (_, intent) = admission(&mut pulse, TrackChange::Mute { was: false, set: true });
+        pulse.fault = Fault::SkewedSide;
+        assert!(!execute_pulse(&intent, 100, || true, |tool, args| pulse.call(tool, args)));
+    }
+
+    // Exercise the complete host/state path under the existing fake Executor.
+    // Other passive host queries are unavailable in this synthetic fixture.
+    impl host::Executor for Pulse {
+        fn command(&mut self, program: &str, args: &[&str]) -> Option<String> {
+            match (program, args) {
+                ("pactl", ["info"] | ["list", "sinks"] | ["list", "sink-inputs"])
+                | ("pactl", ["set-sink-input-volume", ..] | ["set-sink-input-mute", ..])
+                | ("/usr/bin/cat", ["/proc/19/stat"]) => self.call(program, args),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn m55i_full_worker_admission_and_independent_publication_use_the_same_ticket() {
+        for fault in [Fault::None, Fault::SkewedSide, Fault::RebuiltSink, Fault::ReusedInput, Fault::NoReadback] {
+            let mut state = State::default();
+            let scope = AudioScope { account: 17, login: 5, playing: Some(42), playing_revision: 8 };
+            let lease = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            state.replace_qam_audio_invocation(Some((scope, Arc::clone(&lease))));
+            let mut backend = host::Host { exec: Pulse::default() };
+            let before = backend.mixer_snapshot();
+            let row = &before.streams[0];
+            let change = TrackChange::Volume(100);
+            let mut intent = Intent::mixer_probe_fixture(Publication {
+                owner: Some(scope), backend: before.stream_backend.unwrap(), streams: &before.streams,
+            }, change);
+            intent.bind_owner_lease(lease);
+            backend.exec.fault = fault;
+            let now = Instant::now();
+            let id = state.admit_qam_mixer(
+                MixerRequest::QamStreamVolume { intent, max_safe_volume_pct: 100 },
+                QamMixerEndpoint::Track { id: row.stream_id.clone(), original: row.pulse_receipt.unwrap(),
+                    app_identity: row.app_identity.clone() },
+                change, (Some(50), Some(false)), now, now,
+            ).accepted_request_id().unwrap();
+            let job = state.next_fast();
+            let report = execute(&mut backend, &job, || true);
+            assert_eq!(backend.exec.writes.len(), 1);
+            assert_eq!(report.qam_mixer_receipt.as_ref().unwrap().request_id(), id);
+            state.complete_fast(report);
+            let receipt = state.qam_mixer_receipt.as_ref().unwrap();
+            assert_eq!(receipt.request_id(), id);
+            if fault == Fault::None {
+                assert_eq!(receipt.confirmed_levels(), Some((Some(67), Some(false))));
+            } else {
+                assert!(receipt.confirmed_levels().is_none());
+            }
+        }
+    }
 }

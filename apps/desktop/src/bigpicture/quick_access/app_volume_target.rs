@@ -1,7 +1,7 @@
 //! QAM per-application volume. A readback is an observation, not a CAS.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -11,7 +11,7 @@ use egui::Id;
 use model::AppId;
 
 use super::super::system::audio_mixer::{
-    AppAudioStream, PulseAppIdentity, PulseStreamReceipt, PulseStreamSample, PulseTrackOwner, PulseTrackFocus,
+    AppAudioStream, PulseAppIdentity, PulseChannelGains, PulseStreamReceipt, PulseStreamSample, PulseTrackOwner, PulseTrackFocus,
     WpctlStatusSnapshot, parse_pulse_stream_sample, set_stream_mute,
 };
 #[cfg(test)]
@@ -616,9 +616,33 @@ pub(in crate::bigpicture) struct Intent {
     binding: Binding,
     visit: Arc<AtomicBool>,
     owner_lease: Option<Arc<AtomicBool>>,
+    write_evidence: Option<Arc<TrackWriteEvidence>>,
     gain_basis: Option<GainBasis>,
     visible_lease: Option<Arc<AtomicBool>>,
     change: TrackChange,
+}
+
+/// One admission owns one write and its independent native readback. Neither
+/// a successful command exit nor an aggregate percentage alone is proof.
+#[derive(Debug)]
+struct TrackWriteEvidence {
+    request_id: u64,
+    generation: u64,
+    started: AtomicBool,
+    proof: OnceLock<TrackWriteProof>,
+    publication: OnceLock<bool>,
+}
+
+#[derive(Debug)]
+struct TrackWriteProof {
+    id: String,
+    track: PulseStreamReceipt,
+    app_identity: PulseAppIdentity,
+    change: TrackChange,
+    expected: Option<PulseChannelGains>,
+    readback: Option<PulseChannelGains>,
+    before_mute: Option<bool>,
+    levels: (Option<u8>, Option<bool>),
 }
 
 /// Row identity for a display-only terminal receipt notice. Never carries
@@ -824,7 +848,7 @@ impl Intent {
     pub(in crate::bigpicture) fn mixer_probe_fixture(latest: Publication<'_>, change: TrackChange) -> Self {
         Self {
             binding: select_stream(None, latest, &latest.streams[0]).unwrap(),
-            visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None, visible_lease: None, change,
+            visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None, write_evidence: None, visible_lease: None, change,
         }
     }
 
@@ -833,7 +857,7 @@ impl Intent {
         let stream = tests::stream("41", "Fixture", Some(42), 26);
         let binding = select(Some(42), tests::pulse(std::slice::from_ref(&stream))).unwrap();
         Self {
-            binding, visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None,
+            binding, visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None, write_evidence: None,
             visible_lease: Some(Arc::new(AtomicBool::new(true))), change: TrackChange::Volume(31),
         }
     }
@@ -890,6 +914,54 @@ impl Intent {
 
     pub(in crate::bigpicture) fn bind_owner_lease(&mut self, lease: Arc<AtomicBool>) {
         self.owner_lease = Some(lease);
+    }
+
+    /// Bind a new receipt to the exact copy admitted by Controls, not to all
+    /// gestures for this row. Cloning that admitted intent shares only its proof.
+    pub(in crate::bigpicture) fn bind_write_evidence(&mut self, request_id: u64, generation: u64) {
+        self.write_evidence = Some(Arc::new(TrackWriteEvidence {
+            request_id, generation, started: AtomicBool::new(false), proof: OnceLock::new(),
+            publication: OnceLock::new(),
+        }));
+    }
+
+    pub(in crate::bigpicture) fn write_publication_priority(&self) -> Option<PulsePriority> {
+        let evidence = self.write_evidence.as_ref()?;
+        Some(PulsePriority::ConfirmWrite {
+            index: self.binding.numeric_id,
+            original: self.binding.receipt,
+            probe: TrackPublicationProbe(Arc::clone(evidence)),
+        })
+    }
+
+    pub(in crate::bigpicture) fn confirms_write(
+        &self,
+        request_id: u64,
+        generation: u64,
+        id: &str,
+        track: PulseStreamReceipt,
+        app_identity: &PulseAppIdentity,
+        change: TrackChange,
+        before: (Option<u8>, Option<bool>),
+        levels: (Option<u8>, Option<bool>),
+    ) -> bool {
+        self.active()
+            && self.write_evidence.as_ref()
+                .filter(|e| e.request_id == request_id && e.generation == generation
+                    && e.publication.get() == Some(&true))
+                .and_then(|e| e.proof.get()).is_some_and(|proof| {
+                proof.id == id && proof.track.same_track(track)
+                    && &proof.app_identity == app_identity
+                    && proof.change == change
+                    && proof.expected == proof.readback
+                    && proof.before_mute == before.1
+                    && proof.levels == levels
+                    && match change {
+                        TrackChange::Volume(_) => proof.expected.is_some() && levels.0.is_some()
+                            && levels.1 == before.1,
+                        TrackChange::Mute { set, .. } => levels.1 == Some(set) && levels.0 == before.0,
+                    }
+            })
     }
 
     fn active(&self) -> bool {
@@ -1030,6 +1102,10 @@ pub(in crate::bigpicture) fn resolve_mixer_inventory(
 pub(in crate::bigpicture) enum PulsePriority {
     Playing(AudioScope),
     Confirm { index: u32, original: PulseStreamReceipt },
+    /// Same read scheduling, additionally return private receipt evidence
+    /// from the actual independently published native vector. The inventory
+    /// remains truthful and unchanged even when that proof fails.
+    ConfirmWrite { index: u32, original: PulseStreamReceipt, probe: TrackPublicationProbe },
     /// Visit-scoped full-mixer read-only hint. Any running game's birth
     /// reservation always runs first; visible/focused mixer rows use only the
     /// remaining slots within the same bounded 16-PID budget.
@@ -1037,6 +1113,33 @@ pub(in crate::bigpicture) enum PulsePriority {
         scope: AudioScope,
         targets: Vec<MixerProbeTarget>,
     },
+}
+
+/// Only the exact admitted intent can construct this read-only proof sink.
+/// Comparing hints must not compare or transfer mutable proof contents.
+#[derive(Clone, Debug)]
+pub(in crate::bigpicture) struct TrackPublicationProbe(Arc<TrackWriteEvidence>);
+
+impl PartialEq for TrackPublicationProbe {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+impl Eq for TrackPublicationProbe {}
+
+impl TrackPublicationProbe {
+    fn observe(&self, sample: Option<&PulseStreamSample>) {
+        let valid = self.0.proof.get().zip(sample).is_some_and(|(proof, sample)| {
+            let mut rows = sample.streams.iter().filter(|r| r.stream_id == proof.id);
+            let Some(row) = rows.next() else { return false };
+            rows.next().is_none()
+                && sample.streams.iter().filter(|r| r.pulse_receipt.is_some_and(|r| r.serial == proof.track.serial)).count() == 1
+                && row.pulse_receipt.is_some_and(|r| proof.track.same_track(r))
+                && row.app_identity == proof.app_identity
+                && sample.gains.get(&proof.id) == proof.expected.as_ref()
+                && (row.observed_pulse_volume(), row.observed_pulse_mute()) == proof.levels
+        });
+        // A failed publication cannot later be upgraded by another poll.
+        let _ = self.0.publication.set(valid);
+    }
 }
 
 fn playing_single_candidate(
@@ -1103,7 +1206,7 @@ impl PulsePriority {
                 let pids = playing_candidates(*scope, streams, sinks);
                 (!pids.is_empty()).then_some(pids)
             }
-            Self::Confirm { index, original } => {
+            Self::Confirm { index, original } | Self::ConfirmWrite { index, original, .. } => {
                 let owner = original.track_owner?;
                 let row = streams.iter().find(|row| numeric_id(&row.stream_id) == Some(*index))?;
                 let expected = PulseStreamReceipt { track_owner: None, ..*original };
@@ -1220,7 +1323,18 @@ pub(in crate::bigpicture) fn observe_pulse_inventory(
     command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
     priority: Option<PulsePriority>,
 ) -> PulseInventory {
-    match sample_pulse_inventory(command, None, false, priority) {
+    let probe = match priority.as_ref() {
+        Some(PulsePriority::ConfirmWrite { probe, .. }) => Some(probe.clone()),
+        _ => None,
+    };
+    let sampled = sample_pulse_inventory(command, None, false, priority);
+    if let Some(probe) = probe {
+        probe.observe(match &sampled {
+            PulseSampleOutcome::Sample(sample) => Some(sample),
+            _ => None,
+        });
+    }
+    match sampled {
         PulseSampleOutcome::ConfirmedEmpty => PulseInventory::ConfirmedEmpty,
         PulseSampleOutcome::Sample(sample) => PulseInventory::Streams(sample.streams),
         PulseSampleOutcome::Unknown => PulseInventory::Unknown,
@@ -1413,6 +1527,11 @@ pub(in crate::bigpicture) fn execute_pulse(
     mut command: impl FnMut(&str, &[&str]) -> Option<String>,
 ) -> bool {
     let live = || fresh() && intent.active();
+    if let Some(evidence) = &intent.write_evidence
+        && evidence.started.swap(true, Ordering::AcqRel)
+    {
+        return false;
+    }
     fn sample(
         intent: &Intent,
         command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
@@ -1469,12 +1588,35 @@ pub(in crate::bigpicture) fn execute_pulse(
         return false;
     };
     let after_gains = observed.gains.get(id);
-    live() && intent.binding.current_launch_verified() && live() && match change {
+    let verified = live() && intent.binding.current_launch_verified() && live() && match change {
         TrackChange::Volume(_) => after_gains == expected_gains.as_ref()
             && after.observed_pulse_mute() == prior_mute,
         TrackChange::Mute { set, .. } => after.observed_pulse_mute() == Some(set)
             && after_gains == prior_gains,
+    };
+    if !verified {
+        return false;
     }
+    if let Some(evidence) = &intent.write_evidence {
+        let expected = match change {
+            TrackChange::Volume(_) => expected_gains,
+            TrackChange::Mute { .. } => prior_gains.cloned(),
+        };
+        // The parser's projection of the *independently verified* vector is
+        // the real settled slider value, including asymmetric peak limiting.
+        // No recomputation from a UI percentage or unrelated publication.
+        return evidence.proof.set(TrackWriteProof {
+            id: id.to_owned(),
+            track: intent.binding.receipt,
+            app_identity: intent.binding.app_identity.clone(),
+            change,
+            expected,
+            readback: after_gains.cloned(),
+            before_mute: prior_mute,
+            levels: (after.observed_pulse_volume(), after.observed_pulse_mute()),
+        }).is_ok();
+    }
+    true
 }
 
 type AppProcess = (AppId, u32, u64);
@@ -2460,7 +2602,7 @@ impl Gate {
         Some(Intent {
             binding: shown.clone(),
             visit: Arc::clone(visit),
-            gain_basis: None, owner_lease: None,
+            gain_basis: None, owner_lease: None, write_evidence: None,
             visible_lease: None,
             change: TrackChange::Volume(proposed?.min(100)),
         })
@@ -3056,7 +3198,7 @@ impl Gate {
             return Some(Intent {
                 binding: binding.clone(),
                 visit: Arc::clone(visit),
-                gain_basis: None, owner_lease: None,
+                gain_basis: None, owner_lease: None, write_evidence: None,
                 visible_lease: Some(Arc::clone(self.mute_visible
                     .get_or_insert_with(|| Arc::new(AtomicBool::new(true))))),
                 change: TrackChange::Mute { was, set: !was },
@@ -4467,7 +4609,7 @@ use crate::test_textures::FrameTextures;
             gate.displayed = Some(binding.clone());
             gate.visit = Some(Arc::clone(&visit));
             gate.gain_visible = Some(Arc::clone(&gain));
-            (gate, Intent { binding, visit, gain_basis: None, owner_lease: None, visible_lease: Some(gain),
+            (gate, Intent { binding, visit, gain_basis: None, owner_lease: None, write_evidence: None, visible_lease: Some(gain),
                 change: TrackChange::Volume(51) })
         }
 
@@ -5224,7 +5366,7 @@ use crate::test_textures::FrameTextures;
         let latest = Publication { owner: Some(w15_owner()), streams: &streams,
             backend: StreamBackend::ObservedPulseSinkInput };
         Intent { binding: select_stream(None, latest, &streams[0]).unwrap(),
-            visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None,
+            visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None, write_evidence: None,
             visible_lease: None, change }
     }
 
@@ -5389,7 +5531,7 @@ use crate::test_textures::FrameTextures;
             }
             if let Some(binding) = chosen {
                 let intent = |change| Intent { binding: binding.clone(),
-                    visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None,
+                    visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None, write_evidence: None,
                     visible_lease: None, change };
                 assert_eq!(intent(TrackChange::Volume(45)).authorize(latest).is_some(), gain.is_some());
                 assert_eq!(intent(TrackChange::Mute { was: false, set: true }).authorize(latest).is_some(), mute == Some(false));
@@ -5513,7 +5655,7 @@ use crate::test_textures::FrameTextures;
                 // old-area revocation, without running an actual host.
                 visit: Arc::clone(live),
                 gain_basis: None,
-                owner_lease: None,
+                owner_lease: None, write_evidence: None,
                 visible_lease: None,
                 change: TrackChange::Mute { was, set: !was },
             }
@@ -6232,7 +6374,7 @@ use crate::test_textures::FrameTextures;
             let binding = select_bound(kind, latest, group[0]).expect("exact selected input");
             let intent = Intent {
                 binding, visit: Arc::new(AtomicBool::new(true)),
-                gain_basis: None, owner_lease: None, visible_lease: None, change,
+                gain_basis: None, owner_lease: None, write_evidence: None, visible_lease: None, change,
             };
             let after = format!("{updated}{sibling}");
             for (label, bad_before, bad_after, switched, accepted, expected_writes) in [
@@ -6493,7 +6635,7 @@ use crate::test_textures::FrameTextures;
         assert_eq!(tracks[1].observed_pulse_volume(), Some(21));
         assert_eq!(tracks[1].observed_pulse_mute(), Some(false));
         let intent=Intent{binding:selected.clone(),visit:Arc::new(AtomicBool::new(true)),
-            owner_lease:None, gain_basis:Some(GainBasis { painted:21, mute:Some(false), relative:false }),
+            owner_lease:None, write_evidence: None, gain_basis:Some(GainBasis { painted:21, mute:Some(false), relative:false }),
             visible_lease:None,change:TrackChange::Volume(26)};
         assert_eq!(intent.authorize(latest),Some(("42",TrackChange::Volume(26))));
         let reordered=w33_observed(&format!("{other}{second}{first}"));
@@ -6642,7 +6784,7 @@ use crate::test_textures::FrameTextures;
         let binding = select(Some(42), latest).expect("exact Pulse track, not a launch proof");
         let intent = Intent {
             binding: binding.clone(), visit: Arc::new(AtomicBool::new(true)),
-            gain_basis: None, owner_lease: None, visible_lease: None, change: TrackChange::Volume(45),
+            gain_basis: None, owner_lease: None, write_evidence: None, visible_lease: None, change: TrackChange::Volume(45),
         };
         let now = Instant::now();
         let mut readback = SteamLaunchReadback::default();
@@ -6697,7 +6839,7 @@ use crate::test_textures::FrameTextures;
         let launch = binding.steam_launch().unwrap();
         let observation = LaunchObservation { launch, sampled_at: now, verified: true };
         let intent = |binding: Binding| Intent {
-            binding, visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None,
+            binding, visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None, write_evidence: None,
             visible_lease: None, change: TrackChange::Volume(45),
         };
         assert!(intent(binding.clone()).authorize_cached_at(latest, now).is_none());
@@ -7127,7 +7269,7 @@ use crate::test_textures::FrameTextures;
         let latest = w37_live_game(&good);
         let binding = select_bound(BindingKind::Steam(42), latest, &good[0]).unwrap();
         let intent = Intent { binding, visit: Arc::new(AtomicBool::new(true)),
-            gain_basis: None, owner_lease: None, visible_lease: None, change: TrackChange::Volume(45) };
+            gain_basis: None, owner_lease: None, write_evidence: None, visible_lease: None, change: TrackChange::Volume(45) };
         for bad in [
             w37_secure_game_track(42, 75, 20, 21), // different process
             w15_stream(42, 75, 19, Some(21), "no"), // self report alone
@@ -7160,7 +7302,7 @@ use crate::test_textures::FrameTextures;
         let members = shortcut_cohort(authority.identity, scope).unwrap();
         let binding = select_bound(BindingKind::Shortcut(authority.clone()), scope, members[1]).unwrap();
         let intent = Intent { binding, visit: Arc::new(AtomicBool::new(true)),
-            gain_basis: None, owner_lease: None, visible_lease: None, change: TrackChange::Volume(26) };
+            gain_basis: None, owner_lease: None, write_evidence: None, visible_lease: None, change: TrackChange::Volume(26) };
         assert_eq!(intent.authorize(scope), Some(("42", TrackChange::Volume(26))));
         live.store(false, Ordering::Release);
         assert!(intent.authorize(scope).is_none());
@@ -7369,7 +7511,7 @@ use crate::test_textures::FrameTextures;
             assert_eq!(mixer_track_labels(&reversed_tracks), labels);
             let exact = select_stream(None, p, tracks[1]).unwrap();
             let old = Intent { binding: exact.clone(), visit: Arc::new(AtomicBool::new(true)),
-                gain_basis: None, owner_lease: None, visible_lease: None, change: TrackChange::Volume(26) };
+                gain_basis: None, owner_lease: None, write_evidence: None, visible_lease: None, change: TrackChange::Volume(26) };
             assert_eq!(old.authorize(reversed_p), Some(("42", TrackChange::Volume(26))));
             let replacement = second.replace("object.serial = \"75\"", "object.serial = \"97\"");
             let replaced = w33_observed(&format!("{third}{first}{replacement}"));
@@ -7841,7 +7983,7 @@ use crate::test_textures::FrameTextures;
         assert!(select_shortcut(&lease, w33_publication(&mute_only)).is_none());
         let mixer = select_stream(None, w33_publication(&mute_only), &mute_only[0]).unwrap();
         let mute = Intent { binding: mixer, visit: Arc::new(AtomicBool::new(true)),
-            gain_basis: None, owner_lease: None, visible_lease: None, change: TrackChange::Mute { was: false, set: true } };
+            gain_basis: None, owner_lease: None, write_evidence: None, visible_lease: None, change: TrackChange::Mute { was: false, set: true } };
         assert!(mute.authorize(w33_publication(&mute_only)).is_some());
         let neither = w33_observed(&raw.replace("38%", "unknown").replace("Mute: no", "Mute: unknown"));
         assert!(select_shortcut(&lease, w33_publication(&neither)).is_none());
@@ -7861,7 +8003,7 @@ use crate::test_textures::FrameTextures;
         let known = w33_observed(&raw);
         let binding = select_shortcut(&lease, w33_publication(&known)).unwrap();
         let dedicated_mute = Intent { binding: binding.clone(), visit: Arc::new(AtomicBool::new(true)),
-            gain_basis: None, owner_lease: None, visible_lease: None, change: TrackChange::Mute { was: false, set: true } };
+            gain_basis: None, owner_lease: None, write_evidence: None, visible_lease: None, change: TrackChange::Mute { was: false, set: true } };
         assert!(dedicated_mute.authorize(w33_publication(&known)).is_none());
         // Real native row geometry: before the horizontal crop a fresh
         // directed pad gesture may issue exactly one visible lease; after
@@ -8211,7 +8353,7 @@ use crate::test_textures::FrameTextures;
         let gain_for = |p: Publication<'_>, i: usize| {
             let row = &p.streams[i];
             Intent { binding: select_stream(Some(42), p, row).unwrap(),
-                visit: Arc::new(AtomicBool::new(true)), owner_lease: None, visible_lease: None,
+                visit: Arc::new(AtomicBool::new(true)), owner_lease: None, write_evidence: None, visible_lease: None,
                 gain_basis: Some(GainBasis { painted: row.observed_pulse_volume().unwrap(),
                     mute: row.observed_pulse_mute(), relative: false }), change: gain }
         };
