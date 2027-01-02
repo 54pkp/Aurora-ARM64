@@ -2347,4 +2347,196 @@ pub(super) mod tests {
         }
     }
 
+
+    #[test]
+    fn m54d_localized_bottom_touch_scroll_resize_back_and_fresh_choice() {
+        use super::super::dropdowns::{
+            consume_osk_position_back, resolve_osk_position_dropdown, settings_picker_body,
+            try_open_osk_position_row, SettingsDropdownFrame,
+        };
+        use egui::{TouchDeviceId, TouchId, TouchPhase, pos2};
+        use OskPositionMode::{AutoAvoidFocus, DockTop};
+
+        crate::builtin::with_language(i18n::Lang::French, || {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
+            let mut textures = FrameTextures::default();
+            let mut bp = boxed_bigpicture();
+            bp.open_settings_at(KEYBOARD, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            bp.settings.osk_prefs_loaded = true;
+            bp.settings.osk_prefs.position = AutoAvoidFocus;
+            bp.scroller("rows").pos = 27.0;
+            bp.scroller("rows").target = 53.0;
+            let before = bp.settings.osk_prefs.clone();
+
+            let wide = Rect::from_min_size(Pos2::ZERO, vec2(920.0, 640.0));
+            let narrow = Rect::from_min_size(Pos2::ZERO, vec2(284.0, 380.0));
+            let width_change = Rect::from_min_size(Pos2::ZERO, vec2(354.0, 352.0));
+            let body = |r: Rect| r.shrink2(vec2(14.0, 34.0));
+            let opt = |mode| Id::unique(("sp-dropdown-opt", title(), index(mode)));
+            let fr_auto = AutoAvoidFocus.display_name(i18n::Lang::French);
+            assert_ne!(fr_auto, AutoAvoidFocus.display_name_en());
+
+            fn text_witness(
+                shapes: &[egui::epaint::ClippedShape], label: &str,
+            ) -> Option<(usize, Rect, Pos2)> {
+                fn find(shape: &egui::Shape, label: &str, clip: Rect) -> Option<(usize, Rect, Pos2)> {
+                    match shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some((t.galley.rows.len(), clip, t.pos + t.galley.size() * 0.5))
+                        }
+                        egui::Shape::Vec(items) => items.iter().find_map(|s| find(s, label, clip)),
+                        _ => None,
+                    }
+                }
+                shapes.iter().find_map(|s| find(&s.shape, label, s.clip_rect))
+            }
+            let mut time = 1.0;
+            let drive = |textures: &mut FrameTextures, bp: &mut BigPicture,
+                         time: &mut f64, writes: &mut Vec<OskPreferences>, bounds: Rect,
+                         opening: bool, back: bool, events: Vec<Event>| {
+                *time += 0.21;
+                let surface = settings_picker_body(bounds, body(bounds));
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(bounds), time: Some(*time), focused: true, events,
+                    ..Default::default()
+                }, |ui| {
+                    if opening {
+                        assert!(try_open_osk_position_row(bp, &ctx, ROW_KEY, true, true));
+                    }
+                    if back {
+                        // This is the actual host B branch, before leaf drawing.
+                        assert!(consume_osk_position_back(bp));
+                        assert!(bp.settings.osk_position_dropdown.closed_this_frame(&ctx));
+                        assert!(!try_open_osk_position_row(bp, &ctx, ROW_KEY, true, true));
+                    }
+                    resolve_osk_position_dropdown(bp, ui, surface, 1.42,
+                        &SettingsDropdownFrame::default(), |next| writes.push(next.clone()));
+                });
+                textures.finish(&mut out);
+                let card = crate::shell::painted_keyboard_notice_regions(&ctx).into_iter().flatten().next();
+                if let Some(card) = card {
+                    assert!(surface.contains_rect(card), "painted card crosses safe body");
+                }
+                let label = DockTop.display_name(i18n::Lang::French);
+                (card, text_witness(&out.shapes, fr_auto), text_witness(&out.shapes, label),
+                 text_witness(&out.shapes, ui::icons::CHECK))
+            };
+
+            let touch = |pos, id, phase| {
+                let mut events = vec![Event::Touch {
+                    device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None,
+                }, Event::PointerMoved(pos)];
+                if phase != TouchPhase::Move {
+                    events.push(Event::PointerButton {
+                        pos, button: PointerButton::Primary, pressed: phase == TouchPhase::Start,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                events
+            };
+            let mut writes = vec![];
+            let mut step = |bp: &mut BigPicture, writes: &mut Vec<OskPreferences>, bounds, open, back, events| {
+                drive(&mut textures, bp, &mut time, writes, bounds, open, back, events)
+            };
+            let root = root_focus_id();
+
+            step(&mut bp, &mut writes, wide, true, false, vec![]);
+            let (card, _, top, _) = step(&mut bp, &mut writes, wide, false, false, vec![]);
+            assert!(card.is_some());
+            let (_, clip, old_top) = top.expect("bottom option at original resolution");
+            assert!(clip.contains(old_top));
+            step(&mut bp, &mut writes, wide, false, false, touch(old_top, 1, TouchPhase::Start));
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
+            let (card, _, _, _) = step(
+                &mut bp, &mut writes, narrow, false, true, touch(old_top, 1, TouchPhase::End),
+            );
+            assert!(card.is_none(), "B closes before prior-resolution release");
+            assert!(writes.is_empty());
+            assert_eq!(bp.settings.osk_prefs, before);
+            assert_eq!(bp.focus.current, Some(root));
+
+            step(&mut bp, &mut writes, narrow, true, false, vec![]);
+            let (_, long, _, _) = step(&mut bp, &mut writes, narrow, false, false, vec![]);
+            let (rows, auto_clip, auto_mid) = long.expect("French auto label");
+            assert!(rows >= 2, "long translation must occupy multiple rows at 150%");
+            assert!(auto_clip.contains(auto_mid));
+            let bottom_before = ctx.read_response(opt(DockTop))
+                .filter(|r| r.interact_rect.is_positive()).map(|r| r.interact_rect);
+            let drag_start = auto_clip.center();
+            let drag_end = pos2(drag_start.x, auto_clip.top() - 130.0);
+            step(&mut bp, &mut writes, narrow, false, false, touch(drag_start, 2, TouchPhase::Start));
+            step(&mut bp, &mut writes, narrow, false, false, touch(drag_end, 2, TouchPhase::Move));
+            step(&mut bp, &mut writes, narrow, false, false, touch(drag_end, 2, TouchPhase::End));
+            assert!(writes.is_empty() && bp.settings.osk_position_dropdown.is_open());
+            let (_, _, top, _) = step(&mut bp, &mut writes, narrow, false, false, vec![]);
+            let (_, top_clip, top_mid) = top.expect("drag reached bottom option");
+            let hit = ctx.read_response(opt(DockTop)).expect("live bottom row").interact_rect;
+            assert_ne!(Some(hit), bottom_before, "touch drag must actually move the bottom hit");
+            assert!(body(narrow).contains_rect(hit) && hit.contains(top_mid) && top_clip.contains(top_mid));
+
+
+            // The first drag deliberately stops a few pixels short. A painted
+            // label center is not sufficient authority to select a clipped row.
+            step(&mut bp, &mut writes, narrow, false, false, touch(top_mid, 3, TouchPhase::Start));
+            step(&mut bp, &mut writes, narrow, false, false, touch(top_mid, 3, TouchPhase::End));
+            assert!(writes.is_empty() && bp.settings.osk_position_dropdown.is_open());
+            let end = pos2(top_mid.x, 8.0);
+            step(&mut bp, &mut writes, narrow, false, false, touch(top_mid, 4, TouchPhase::Start));
+            step(&mut bp, &mut writes, narrow, false, false, touch(end, 4, TouchPhase::Move));
+            step(&mut bp, &mut writes, narrow, false, false, touch(end, 4, TouchPhase::End));
+            let (_, _, top, _) = step(&mut bp, &mut writes, narrow, false, false, vec![]);
+            let (_, full_clip, top_mid) = top.expect("complete bottom label after scrolling to the end");
+            assert!(full_clip.height() > top_clip.height() && full_clip.contains(top_mid));
+            step(&mut bp, &mut writes, narrow, false, false, touch(top_mid, 5, TouchPhase::Start));
+            assert!(writes.is_empty());
+            step(&mut bp, &mut writes, narrow, false, false, touch(top_mid, 5, TouchPhase::End));
+            assert_eq!(writes.len(), 1);
+            assert_eq!(bp.settings.osk_prefs.position, DockTop);
+            assert_eq!(bp.settings.osk_prefs.overlay_position, Some(AutoAvoidFocus));
+            assert_eq!(bp.focus.current, Some(root));
+
+            step(&mut bp, &mut writes, width_change, true, false, vec![]);
+            let (_, _, top, check) = step(&mut bp, &mut writes, width_change, false, false, vec![]);
+            let (_, top_clip, _) = top.expect("reopened bottom choice follows real committed preference");
+            let (_, check_clip, check_at) = check.expect("selected checkmark");
+            assert_eq!(check_clip, top_clip, "checkmark belongs to the committed row");
+            assert!(check_clip.contains(check_at));
+            step(&mut bp, &mut writes, width_change, false, false, touch(check_at, 6, TouchPhase::Start));
+            step(&mut bp, &mut writes, width_change, false, false, touch(check_at, 6, TouchPhase::End));
+            assert!(!bp.settings.osk_position_dropdown.is_open());
+            assert_eq!(writes.len(), 1, "tapping the already selected row does not write again");
+            assert_eq!(bp.settings.osk_prefs.position, DockTop);
+            assert_eq!(bp.focus.current, Some(root));
+            assert_eq!(bp.page(), Page::Settings);
+            assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (27.0, 53.0));
+
+            step(&mut bp, &mut writes, narrow, true, false, vec![]);
+            let (_, _, top, _) = step(&mut bp, &mut writes, narrow, false, false, vec![]);
+            let (_, _, mid) = top.expect("reopens with the committed bottom choice visible");
+            step(&mut bp, &mut writes, narrow, false, false, vec![
+                Event::PointerMoved(mid),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 500.0),
+                    phase: TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE,
+                },
+            ]);
+            let (_, long, _, _) = step(&mut bp, &mut writes, narrow, false, false, vec![]);
+            let (rows, clip, mid) = long.expect("long French option revealed by an actual wheel event");
+            assert!(rows >= 2 && clip.contains(mid));
+            step(&mut bp, &mut writes, narrow, false, false, touch(mid, 7, TouchPhase::Start));
+            assert_eq!(writes.len(), 1);
+            step(&mut bp, &mut writes, narrow, false, false, touch(mid, 7, TouchPhase::End));
+            assert_eq!(writes.len(), 2, "only the fresh tap commits the long French option");
+            assert_eq!(bp.settings.osk_prefs.position, AutoAvoidFocus);
+            assert_eq!(bp.settings.osk_prefs.overlay_position, Some(AutoAvoidFocus));
+            assert_eq!(bp.focus.current, Some(root));
+            assert!(!bp.settings.osk_position_dropdown.is_open());
+        });
+    }
+
 }

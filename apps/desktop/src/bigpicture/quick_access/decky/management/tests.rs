@@ -4013,3 +4013,29 @@ fn w53_m29l_decky_filter_inactive_cover_revokes_focus_and_preserves_catalog_and_
     assert_ne!(catalog_search.query(), catalog_after_edit);
     assert_eq!(store_search.query(), store_after_edit);
 }
+
+#[test]
+fn m54d_decky_return_after_filtered_last_plugin_removal_avoids_recycled_name() {
+    let mut catalog = w52_plugin_focus_catalog();
+    let all = controls::PluginSearch::fixture("").filter();
+    let selected = Selection::Loader(2);
+    let old_id = selected.id(&catalog).unwrap();
+    let anchor = CatalogOpener::capture(&catalog, selected, &all).unwrap();
+    let prior_neighbor = Selection::Loader(1).id(&catalog).unwrap();
+    catalog.entries.swap(0, 1);
+    catalog.local.plugins.swap(0, 1);
+    catalog.entries.remove(2);
+    catalog.local.plugins.remove(2);
+    // Reordering does not send Back to an old list index.
+    assert_eq!(anchor.target(&catalog, &all), Some(prior_neighbor));
+    assert_ne!(anchor.target(&catalog, &all), Some(old_id));
+    let no_hits = controls::PluginSearch::fixture("nonexistent synthetic").filter();
+    assert_eq!(anchor.target(&catalog, &no_hits), None);
+    let mut page = Management::default();
+    page.catalog = Some(catalog);
+    page.catalog_opener = Some(anchor);
+    page.catalog_search = controls::PluginSearch::fixture("nonexistent synthetic");
+    assert_eq!(page.catalog_opener_target(), controls::catalog_search_id());
+    page.catalog_search = controls::PluginSearch::fixture("");
+    assert_eq!(page.catalog_opener_target(), prior_neighbor);
+}

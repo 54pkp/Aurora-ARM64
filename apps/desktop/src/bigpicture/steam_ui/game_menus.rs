@@ -9082,8 +9082,22 @@ enum LaunchPreviewAction {
 
 // The page scroller follows Place::Page only. Keep the pinned rail's own offset,
 // otherwise its minimum-size targets cannot be reached on a short viewport.
+// The AppId identifies the storage key, not the lifetime of its wheel
+// position or pointer proof. A new Properties visit (including a relogin
+// into the same app) must reveal its current rail selection again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PropertiesRailVisit {
+    owner: model::SteamId,
+    login: u64,
+    connection: u64,
+    visit: u64,
+    arrived: u64,
+    viewport: egui::ViewportId,
+}
+
 #[derive(Clone, Copy, Default)]
 struct PropertiesRailScroll {
+    visit: Option<PropertiesRailVisit>,
     offset: f32,
     anchor: Option<usize>,
     rows: usize,
@@ -9104,6 +9118,20 @@ impl PropertiesRailScroll {
         let membership = tabs.iter().fold(0_u16, |mask, &tab| mask | (1_u16 << tab as u8));
         let scope = tabs.get(anchor).copied().map(|tab| (membership, tab));
         self.update_scoped(anchor, tabs.len(), scope, row_h, height, wheel)
+    }
+
+    fn update_visit(&mut self, visit: Option<PropertiesRailVisit>, anchor: usize,
+        tabs: &[GamePropertiesTab], row_h: f32, height: f32, wheel: f32,
+    ) -> (f32, bool) {
+        let entered = visit.is_some() && self.visit != visit;
+        if entered {
+            // Do not let the former visit's offscreen position or same-frame
+            // wheel suppress the fresh selection. Keep normal wheel-only
+            // browsing on subsequent frames of this exact visit.
+            *self = Self { visit, ..Self::default() };
+        }
+        let offset = self.update_tabs(anchor, tabs, row_h, height, if entered { 0.0 } else { wheel });
+        (offset, entered)
     }
 
     fn update_scoped(&mut self, anchor: usize, rows: usize, scope: Option<(u16, GamePropertiesTab)>,
@@ -9138,7 +9166,18 @@ impl PropertiesRailScroll {
 
 /// Paint the left `240px` navigation rail (`#2b2d33`) of the 2-column Properties Modal.
 /// Returns `Some(tab)` if the user selected a tab this frame.
+#[cfg(test)]
 fn paint_properties_left_rail(
+    ui: &Ui, focus: &mut Focus, layout: PropertiesModalLayout,
+    app: (AppId, &str), active_tab: GamePropertiesTab, tabs: &[GamePropertiesTab],
+    locked_tab: bool, scales: (f32, f32), profile: RailProfile,
+) -> Option<GamePropertiesTab> {
+    // Legacy isolated geometry fixtures do not represent a real page visit.
+    paint_properties_left_rail_scoped(ui, focus, layout, app, active_tab, tabs,
+        locked_tab, scales, profile, None)
+}
+
+fn paint_properties_left_rail_scoped(
     ui: &Ui,
     focus: &mut Focus,
     layout: PropertiesModalLayout,
@@ -9148,6 +9187,7 @@ fn paint_properties_left_rail(
     locked_tab: bool,
     (rail_scale, chrome_scale): (f32, f32),
     profile: RailProfile,
+    visit: Option<PropertiesRailVisit>,
 ) -> Option<GamePropertiesTab> {
     let s = primitives::sanitize_scale(rail_scale);
     let chrome_scale = primitives::sanitize_scale(chrome_scale);
@@ -9232,9 +9272,15 @@ fn paint_properties_left_rail(
         0.0
     };
     let scroll_id = ui.make_persistent_id(("sp-properties-rail-scroll", app_id));
-    let offset = ui.ctx().data_mut(|d| {
-        d.get_temp_mut_or_default::<PropertiesRailScroll>(scroll_id).update_tabs(anchor, tabs, row_h, avail_h, wheel)
+    let (offset, entered) = ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_default::<PropertiesRailScroll>(scroll_id)
+            .update_visit(visit, anchor, tabs, row_h, avail_h, wheel)
     });
+    if entered {
+        // The opener's confirm belongs to the old visit. The current
+        // directional focus still supplies the reveal anchor above.
+        focus.take_press();
+    }
     // Neither the pointer nor a scrolling row may cover the fixed game title.
     let nav_p = nav_p.with_clip_rect(clip);
     let mut chosen: Option<GamePropertiesTab> = None;
@@ -9269,6 +9315,7 @@ fn paint_properties_left_rail(
         let signature = (complete && !locked_tab).then(|| key.with((
             rect.min.x.to_bits(), rect.min.y.to_bits(), rect.max.x.to_bits(), rect.max.y.to_bits(),
             ui.ctx().viewport_id(), ui.ctx().pixels_per_point().to_bits(),
+            visit,
         )));
         let pointer = ui.ctx().data_mut(|d| {
             let mut gate = d.get_temp::<CompleteRowInput>(key).unwrap_or_default();
@@ -14543,7 +14590,13 @@ fn draw_properties_inner(
     let parent_first = ui.ctx().graphics(|g| g.get(ui.layer_id()).map_or(0, |l| l.next_idx().0));
     let mut feedback_reopen = false;
     // Paint the capability-filtered pinned left rail (`Place::Bar`).
-    if let Some(selected_tab) = paint_properties_left_rail(
+    let rail_visit = PropertiesRailVisit {
+        owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+        connection: f.app.state.connection_attempt_floor,
+        visit: bp.page_focus_epoch, arrived: bp.page_since.to_bits(),
+        viewport: ui.ctx().viewport_id(),
+    };
+    if let Some(selected_tab) = paint_properties_left_rail_scoped(
         ui,
         &mut bp.focus,
         layout,
@@ -14555,6 +14608,7 @@ fn draw_properties_inner(
         // the legacy 40 * (rail-page) delta would add that height twice.
         (props_rail_scale, root.unwrap_or(frame_s)),
         profile,
+        Some(rail_visit),
     ) {
         // When the selected tab is unchanged, the rail reports only actual
         // activation, not a directional focus preview.

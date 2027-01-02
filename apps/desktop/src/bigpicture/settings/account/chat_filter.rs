@@ -1962,4 +1962,157 @@ mod tests {
         assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
     }
 
+
+    #[test]
+    fn m54d_back_reentry_isolates_the_old_retry_and_cancel_from_new_intent() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        with_filter_fixture(|| crate::app::SteamApp::new(&cc, None), |app| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            app.client = client::Client::from_sender(tx);
+            app.demo = false;
+            app.exiting = false;
+            with_filter_fixture(BigPicture::default, |bp| {
+                bp.active = true;
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.open(Page::Settings, 1.0);
+                bp.settings.section = FRIENDS_CHAT;
+                let mut o = origin();
+                o.page = bp.page_focus_epoch;
+                o.since = bp.page_since.to_bits();
+                o.account_generation = crate::bigpicture::settings::security::personal_action_generation();
+                with_filter_fixture(client::State::default, |fresh| {
+                    fill_synthetic_state(fresh, o);
+                    std::mem::swap(&mut app.state, fresh);
+                });
+                let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 480.0));
+                let mut now = 1.0;
+                let mut render = |bp: &mut BigPicture, app: &mut crate::app::SteamApp,
+                                  events: Vec<egui::Event>,
+                                  draw: &mut dyn FnMut(&mut BigPicture, &mut Frame, &egui::Context)| {
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(view), focused: true, time: Some(now), events,
+                        ..Default::default()
+                    }, |ui| {
+                        let mut actions = Vec::new();
+                        let mut f = Frame {
+                            app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
+                            view, pad: 16.0, now, x: false, y: false, lt: false, rt: false,
+                            lb: false, rb: false, start: false, stick_scroll: 0.0,
+                        };
+                        draw(bp, &mut f, ui.ctx());
+                        assert!(f.actions.is_empty());
+                    });
+                    textures.finish(&mut output);
+                    now += 1.0;
+                };
+                let enter = |pressed| egui::Event::Key {
+                    key: egui::Key::Enter, physical_key: None, pressed, repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let tap = |pressed| {
+                    let pos = pos2(32.0, 100.0);
+                    let phase = if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End };
+                    vec![egui::Event::Touch {
+                        device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                        phase, pos, force: None,
+                    }, egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }]
+                };
+                let find = |rows: Vec<Row>, target| rows.into_iter().find_map(|row| match row {
+                    Row::Button { key, act: Act::Effect(run), .. } if key == target => Some(run),
+                    _ => None,
+                }).expect("expected action on this projected frame");
+
+                let old_intent = ChatPolicyEdit::ExcludeFriends(true);
+                let new_intent = ChatPolicyEdit::ExcludeFriends(false);
+                // Model a previous explicitly confirmed edit whose admission failed.
+                // The real custom-sender client must refuse both old and new reads
+                // without dispatching anything to an actor or service.
+                let old_visit = next_visit().expect("synthetic old visit");
+                let mut first = review(o, old_visit);
+                first.attempt = Some(Attempt::confirmed_save(old_intent, false));
+                bp.settings.chat_filter.current = Some(first);
+                ctx.data_mut(|d| d.insert_temp(visit_id(o.viewport), old_visit));
+                let mut old_cancel = None;
+                render(bp, app, vec![], &mut |bp, f, ctx| {
+                    old_cancel = Some(find(rows(bp, f, ctx).unwrap(), CANCEL));
+                });
+                render(bp, app, tap(true), &mut |bp, f, ctx| {
+                    let _ = rows(bp, f, ctx).unwrap();
+                });
+                render(bp, app, tap(false), &mut |bp, f, ctx| {
+                    let retry = find(rows(bp, f, ctx).unwrap(), READ);
+                    retry(bp, f, ctx);
+                });
+                assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+                let mut old_retry = None;
+                render(bp, app, vec![], &mut |bp, f, ctx| {
+                    let projected = rows(bp, f, ctx).unwrap();
+                    assert!(projected.iter().any(|r| matches!(r, Row::Info { label, value }
+                        if label == t!("Status") && *value == status_text(ChatPolicyStatus::Restricted))));
+                    old_retry = Some(find(projected, READ));
+                });
+                render(bp, app, vec![], &mut |bp, _, _| {
+                    assert!(back(bp));
+                    assert_eq!(bp.focus.current, Some(row_id(MANAGE)));
+                    let scroll = bp.scroller("rows");
+                    assert_eq!((scroll.pos, scroll.target), (23.0, 24.0));
+                });
+                render(bp, app, vec![], &mut |bp, f, ctx| {
+                    let _ = manage_row(bp, f, ctx);
+                });
+                render(bp, app, vec![enter(true)], &mut |bp, f, ctx| {
+                    let manage = find(vec![manage_row(bp, f, ctx)], MANAGE);
+                    manage(bp, f, ctx);
+                });
+                assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+                render(bp, app, vec![enter(false)], &mut |bp, f, ctx| {
+                    let projected = rows(bp, f, ctx).unwrap();
+                    assert!(projected.iter().any(|r| matches!(r, Row::Info { label, value }
+                        if label == t!("Status") && *value == status_text(ChatPolicyStatus::Restricted))));
+                    let visit = bp.settings.chat_filter.current.as_ref().unwrap();
+                    assert_ne!(visit.visit.scope().visit, old_visit);
+                    assert!(visit.attempt.is_none());
+                });
+
+                // Seed the opposite local intent at the actual projection seam.
+                // A previous visit's already-rendered callbacks cannot clear it
+                // or consume the new visit's only armed edge.
+                bp.settings.chat_filter.current.as_mut().unwrap().attempt =
+                    Some(Attempt::confirmed_save(new_intent, false));
+                render(bp, app, vec![], &mut |bp, f, ctx| {
+                    let projected = rows(bp, f, ctx).unwrap();
+                    assert!(projected.iter().any(|r| matches!(r, Row::Info { label, value }
+                        if label == t!("Status") && *value == status_text(ChatPolicyStatus::Restricted))));
+                    assert!(projected.iter().any(|r| matches!(r, Row::Info { label, value }
+                        if label.starts_with(t!("Not confirmed")) &&
+                            *value == friends_exception_value_for_lang(i18n::language(), false))));
+                });
+                render(bp, app, vec![enter(true)], &mut |bp, f, ctx| {
+                    let current = find(rows(bp, f, ctx).unwrap(), CANCEL);
+                    old_retry.take().unwrap()(bp, f, ctx);
+                    old_cancel.take().unwrap()(bp, f, ctx);
+                    assert_eq!(bp.settings.chat_filter.current.as_ref().unwrap().attempt.unwrap().edit,
+                        new_intent, "old callback must not discard the latest opposite intent");
+                    current(bp, f, ctx);
+                    assert!(bp.settings.chat_filter.current.as_ref().unwrap().attempt.is_none());
+                });
+                assert_eq!(bp.focus.current, Some(row_id(READ)));
+                assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+
+                app.state.steam_id = o.owner + 1;
+                render(bp, app, vec![enter(false)], &mut |bp, f, ctx| {
+                    assert!(rows(bp, f, ctx).is_none());
+                    assert!(bp.settings.chat_filter.current.is_none());
+                    assert_eq!(bp.focus.current, Some(row_id(MANAGE)));
+                });
+                assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+            });
+        });
+    }
+
 }

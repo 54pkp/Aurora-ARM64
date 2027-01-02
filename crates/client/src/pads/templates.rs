@@ -2674,4 +2674,77 @@ mod tests {
             assert!(!invalid.is_valid(), "{invalid:?}");
         }
     }
+
+    #[test]
+    fn m54d_template_replacements_and_dismissed_previews_isolate_manual_controls() {
+        use BindingMode::*;
+        use ControllerTemplateId::*;
+        use InputSource::{BackGrip, Gyro, Triggers};
+        use PaddleAction::{A, B, L3, R3, X, Y};
+
+        let app = 701;
+        let other = 702;
+        let (vendor, product) = EmulatedDevice::DeckUhid.usb_vid_pid();
+        let scope = PersonalScope {
+            owner: 76_561_197_960_265_735,
+            app,
+            device: PersonalDevice {
+                id: "synthetic-template-editor".to_owned(),
+                backend: "SDL3".to_owned(),
+                vendor,
+                product,
+            },
+        };
+        let mut manual = GameControllerLayout::for_app(app, GamepadWithMouseTrackpad);
+        manual.back_paddles = Some(BackPaddleSnapshot { l4: R3, r4: X, l5: L3, r5: Y });
+        manual.gyro_enabled = Some(true);
+        manual.gyro_sensitivity_percent = Some(169);
+        manual.set_binding_override(InputBinding::new(Triggers, MouseClicks, Some("manual_trigger"), Some(135)));
+        manual.set_binding_override(InputBinding::new(BackGrip, GripModifiers, Some("manual_grip"), None));
+        manual.set_binding_override(InputBinding::new(Gyro, GyroAsMouse, Some("manual_aim"), Some(169)));
+
+        let mut store = GameControllerLayoutStore::default();
+        store.set_layout(manual.clone()).unwrap();
+        let mut unrelated = manual.clone();
+        unrelated.app_id = other;
+        store.set_layout(unrelated.clone()).unwrap();
+        let baseline = store.export_json().unwrap();
+
+        let mapping = |layout: &GameControllerLayout, source| {
+            layout.effective_bindings().into_iter().find(|binding| binding.source == source).unwrap()
+        };
+        for (template, trigger, grip, gyro, gyro_sensitivity, paddles) in [
+            (GamepadWithCameraControls, AnalogTriggers, GripModifiers, GyroAsJoystick, Some(90),
+                Some(BackPaddleSnapshot { l4: L3, r4: R3, l5: X, r5: A })),
+            (WebBrowser, MouseClicks, Disabled, Disabled, None, None),
+            (NintendoFaceLayout, AnalogTriggers, GripModifiers, Disabled, None,
+                Some(BackPaddleSnapshot { l4: Y, r4: B, l5: X, r5: A })),
+        ] {
+            // The editor previews a fresh snapshot, not a mutable view of the saved one.
+            {
+                let preview = GameControllerLayout::for_personal_template(&scope, template);
+                assert_eq!(preview.back_paddles, paddles, "preview paddle assignments: {template:?}");
+                assert_eq!(mapping(&preview, Triggers), InputBinding::simple(Triggers, trigger));
+                assert_eq!(mapping(&preview, BackGrip), InputBinding::simple(BackGrip, grip));
+                assert_eq!(mapping(&preview, Gyro), InputBinding::new(Gyro, gyro, None, gyro_sensitivity));
+            }
+
+            assert_eq!(store.export_json().unwrap(), baseline, "dismissal must not publish the preview");
+            assert_eq!(store.get(app), Some(&manual), "manual snapshot must survive dismissal");
+
+            // An explicit selection replaces the previous template wholesale. This
+            // legacy store does not carry device-scoped preview paddles into the save.
+            let mut applied = store.clone();
+            let saved = applied.select_template(app, template).unwrap();
+            assert_eq!(saved.template_id, template);
+            assert_eq!(saved.back_paddles, None, "selection must not retain old manual paddles");
+            assert_eq!(mapping(saved, Triggers), InputBinding::simple(Triggers, trigger));
+            assert_eq!(mapping(saved, BackGrip), InputBinding::simple(BackGrip, grip));
+            assert_eq!(mapping(saved, Gyro), InputBinding::new(Gyro, gyro, None, gyro_sensitivity));
+            assert_eq!(saved.gyro_sensitivity_percent, None, "no stale gyro override");
+            assert_eq!(saved.effective_gyro_enabled(), gyro == GyroAsJoystick);
+            assert_eq!(applied.get(other), Some(&unrelated));
+        }
+    }
+
 }

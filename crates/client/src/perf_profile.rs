@@ -3817,3 +3817,143 @@ fn m45g_dormant_off_profile_survives_global_edits_and_late_save_receipt() {
     assert_eq!(reopened.active_profile(None), global);
     assert_eq!(reopened.remembered_fps(None), Some(Fps24));
 }
+
+
+#[cfg(test)]
+#[test]
+fn m54d_scoped_restore_waits_for_readback_with_app_and_shortcut_switches() {
+    use FpsLimit::{Fps24, Fps30, Fps40, Fps45, Fps60, Fps90, Fps120, Off};
+    use ProfilePersistenceStatus::{Pending, Verified};
+    const A: AppId = 42;
+    const B: AppId = 202;
+    const SHORTCUT: AppId = 0x8000_002a;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(PROFILES_FILENAME);
+
+    let mut seed = ProfileStore::default();
+    assert!(seed.update_active(None, |p| p.fps_limit = Fps90));
+    assert!(seed.update_active(None, |p| p.fps_limit = Off));
+    for (app, cap) in [(A, Fps40), (B, Fps30), (SHORTCUT, Fps60)] {
+        assert!(seed.set_per_game_enabled(app, true));
+        assert!(seed.update_active(Some(app), |p| p.fps_limit = cap));
+    }
+    assert!(seed.update_active(Some(SHORTCUT), |p| p.fps_limit = Off));
+    let seed = save_to_path_verified(&path, &seed).unwrap();
+    let (mut current, loaded) = open_for_edit(&path).unwrap();
+    let mut editor = ProfilePersistenceTracker::default();
+    editor.load(&current, loaded, 10);
+    let global = seed.scope_snapshot(ProfileScope::Global);
+    let original_shortcut = seed.scope_snapshot(ProfileScope::PerGame(SHORTCUT));
+
+    assert!(current.update_active(Some(A), |p| p.fps_limit = Fps24));
+    let write_a = editor.capture_save(&current, Some(A), 11);
+    editor.record_selection(11, &current, false);
+    assert_eq!(write_a.scopes(), [ProfileScope::PerGame(A)]);
+
+    // Another editor updates B while A's save is waiting.
+    let (mut other, status) = open_for_edit(&path).unwrap();
+    let mut other_editor = ProfilePersistenceTracker::default();
+    other_editor.load(&other, status, 0);
+    assert!(other.update_active(Some(B), |p| p.fps_limit = Fps45));
+    let write_b = other_editor.capture_save(&other, Some(B), 1);
+    assert_eq!(write_b.scopes(), [ProfileScope::PerGame(B)]);
+    let persisted_b = save_scoped_verified(&path, &write_b).unwrap();
+    assert_eq!(persisted_b.active_profile(Some(B)).fps_limit, Fps45);
+    let readback_a = save_scoped_verified(&path, &write_a).unwrap();
+
+    // Stage a shortcut selection while the earlier readback is in transit.
+    assert!(current.update_active(Some(SHORTCUT), |p| p.fps_limit = Fps120));
+    let mut write_shortcut = editor.capture_save(&current, Some(SHORTCUT), 12);
+    editor.record_selection(12, &current, false);
+    assert!(editor.reconcile_verified(11, readback_a.clone(), &write_a.scopes(), &mut current));
+    assert_eq!(current.active_profile(Some(B)).fps_limit, Fps45);
+    assert_eq!(current.active_profile(Some(SHORTCUT)).fps_limit, Fps120);
+    assert_eq!(editor.status(&current, Some(SHORTCUT)), Pending);
+    assert_eq!(editor.status(&current, None), Verified);
+    write_shortcut.follow_write(11, &readback_a, &write_a.scopes());
+    let readback_shortcut = save_scoped_verified(&path, &write_shortcut).unwrap();
+
+    // Returning to the exact prior selection includes the last finite cap.
+    // Revision 12 reached disk but must not reselect itself in the editor.
+    current.install_scope(ProfileScope::PerGame(SHORTCUT), original_shortcut);
+    let mut restore = editor.capture_save(&current, Some(SHORTCUT), 13);
+    editor.record_selection(13, &current, false);
+    assert!(editor.reconcile_verified(12, readback_shortcut.clone(),
+        &write_shortcut.scopes(), &mut current));
+    assert_eq!(current.active_profile(Some(SHORTCUT)).fps_limit, Off);
+    assert_eq!(current.remembered_fps(Some(SHORTCUT)), Some(Fps60));
+    assert_eq!(editor.status(&current, Some(SHORTCUT)), Pending);
+    assert_eq!(editor.status(&current, None), Verified);
+    assert_eq!(editor.session_status(&current), Some(Pending));
+    assert!(!current.scope_applies_live(ProfileScope::Global, Some(SHORTCUT)));
+    assert!(!current.scope_applies_live(ProfileScope::PerGame(A), Some(SHORTCUT)));
+    assert_eq!(current.scope_snapshot(ProfileScope::Global), global);
+
+    restore.follow_write(12, &readback_shortcut, &write_shortcut.scopes());
+    let restored = save_scoped_verified(&path, &restore).unwrap();
+    assert!(editor.reconcile_verified(13, restored.clone(), &restore.scopes(), &mut current));
+    assert_eq!(editor.session_status(&current), None);
+    assert_eq!(editor.status(&current, Some(SHORTCUT)), Verified);
+    assert_eq!(current.active_profile(Some(A)).fps_limit, Fps24);
+    assert_eq!(current.active_profile(Some(B)).fps_limit, Fps45);
+    assert_eq!(current.active_profile(None).fps_limit, Off);
+    assert_eq!(current.remembered_fps(None), Some(Fps90));
+    assert_eq!(current.scope_snapshot(ProfileScope::PerGame(SHORTCUT)), original_shortcut);
+    assert_eq!(open_for_edit(&path).unwrap(), (current, LoadStatus::Loaded));
+}
+
+#[cfg(test)]
+#[test]
+fn m54d_coalesced_global_edit_rechecks_previous_inheriting_view() {
+    use FpsLimit::{Fps30, Fps40, Fps60, Fps90};
+    const A: AppId = 55;
+    const SHORTCUT: AppId = 0x8000_0037;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(PROFILES_FILENAME);
+    let mut seed = ProfileStore::default();
+    assert!(seed.update_active(None, |p| p.fps_limit = Fps60));
+    let seed = save_to_path_verified(&path, &seed).unwrap();
+
+    let mut editor = ProfilePersistenceTracker::default();
+    let mut next = seed.clone();
+    editor.load(&next, LoadStatus::Loaded, 0);
+    assert!(next.update_active(Some(A), |p| p.fps_limit = Fps40));
+    let first = editor.capture_save(&next, Some(A), 1);
+    assert_eq!(first.scopes(), [ProfileScope::Global]);
+    editor.record_selection(1, &next, false);
+    assert!(next.update_active(Some(SHORTCUT), |p| p.fps_limit = Fps30));
+    let coalesced = editor.capture_save(&next, Some(SHORTCUT), 2);
+    editor.record_selection(2, &next, false);
+    assert_eq!(coalesced.scopes(), [ProfileScope::Global]);
+
+    // Only the earlier view forks its own profile; the current shortcut
+    // still inherits Global. Both inputs contributed to the pending edit.
+    let mut other = seed.clone();
+    let mut other_editor = ProfilePersistenceTracker::default();
+    other_editor.load(&other, LoadStatus::Loaded, 0);
+    assert!(other.set_per_game_enabled(A, true));
+    assert!(other.update_active(Some(A), |p| p.fps_limit = Fps90));
+    let fork = other_editor.capture_save(&other, Some(A), 1);
+    let disk = save_scoped_verified(&path, &fork).unwrap();
+    assert!(disk.is_per_game_enabled(Some(A)));
+    assert!(!disk.is_per_game_enabled(Some(SHORTCUT)));
+    let bytes = std::fs::read(&path).unwrap();
+
+    let err = save_scoped_verified(&path, &coalesced)
+        .expect_err("coalesced write lost a prior inheriting view");
+    assert!(is_profile_edit_conflict(&err));
+    assert!(editor.accept_failure(2, err.kind()));
+    assert_eq!(editor.status(&next, None), ProfilePersistenceStatus::Failed);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(open_for_edit(&path).unwrap(), (disk.clone(), LoadStatus::Loaded));
+
+    // A fresh, explicit Home edit may change Global, never A's reviewed fork.
+    editor.load(&disk, LoadStatus::Loaded, 2);
+    let mut reviewed = disk.clone();
+    assert!(reviewed.update_active(None, |p| p.fps_limit = Fps30));
+    let reviewed_save = editor.capture_save(&reviewed, None, 3);
+    let result = save_scoped_verified(&path, &reviewed_save).unwrap();
+    assert_eq!(result.active_profile(Some(A)).fps_limit, Fps90);
+    assert_eq!(result.active_profile(Some(SHORTCUT)).fps_limit, Fps30);
+    assert_eq!(result.active_profile(None).fps_limit, Fps30);
+}

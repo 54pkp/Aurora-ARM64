@@ -289,4 +289,58 @@ mod tests {
             assert!(!action.intersect(ink).is_positive() && !action.intersect(clip).is_positive());
         }
     }
+
+    #[test]
+    fn m54d_gear_caps_preserve_properties_and_retire_disappearing_manage_rows() {
+        use super::super::{build_gear_menu_rows, gear_row_id, gear_uninstall_selection_retired,
+            GameGearMenuModel,GearMenuView,GearHostModel,GearHostReceipt,GearHostAction,GearHostState};
+        let owner=7;
+        let app=42;
+        let host=|state, primary, can_uninstall| GearHostModel {
+            state, primary:Some(primary), show_primary:true, can_uninstall,
+            receipt:GearHostReceipt{key:egui::Id::unique(("synthetic",state)),
+                #[cfg(all(target_os="linux",target_arch="aarch64"))] volume:None},
+        };
+        let installed=GameGearMenuModel {
+            detail_gear:true,gap6_keyboard_play:None,
+            host:Some(host(GearHostState::Installed,GearHostAction::Play,true)),storage:None,
+            app_id:app,title:"Offline fixture".into(),is_soundtrack:false,installed:true,
+            favorite:false,hidden:false,private:None,can_open_controller:true,
+            can_manage_controller_defaults:true,can_reset_controller_defaults:false,
+            can_move_install:true,has_multiple_copies:false,can_manage_local_collections:false,
+            local_collections:vec![],steam_account:owner,steam_static_rows:vec![],steam_read_only_collections:vec![],
+        };
+        let running=GameGearMenuModel {
+            host:Some(host(GearHostState::Running,GearHostAction::RunningDetails,false)),
+            can_move_install:false,..installed.clone()
+        };
+        let absent=GameGearMenuModel {
+            host:Some(host(GearHostState::Absent,GearHostAction::Install,false)),installed:false,
+            can_move_install:false,..installed.clone()
+        };
+        let root=GearMenuView::Root;let manage=GearMenuView::Manage;
+        let root_id=|m:&GameGearMenuModel,key:&'static str|{
+            build_gear_menu_rows(m,root).iter().enumerate().find(|(_,r)|r.key==key)
+                .map(|(i,r)|gear_row_id(m.app_id,root,r.key,i)).unwrap()
+        };
+        let prop=root_id(&installed,"properties");
+        let manage_opener=root_id(&installed,"manage");
+        let uninstall=gear_row_id(app,manage,"uninstall",0);
+        for model in [&installed,&running,&absent] {
+            assert_eq!(root_id(model,"properties"),prop);
+            assert_eq!(root_id(model,"manage"),manage_opener);
+            let rows=build_gear_menu_rows(model,manage);
+            assert_eq!(rows.last().unwrap().key,"back");
+            assert!(rows.iter().any(|r|r.key=="controller"),"existing handheld enhancement kept");
+            assert!(!rows.iter().any(|r|r.key=="properties"),"not a duplicate child entry");
+            assert_eq!(gear_uninstall_selection_retired(app,manage,Some(uninstall),&rows),
+                model.host.as_ref().is_some_and(|h|!h.can_uninstall));
+        }
+        let next=GameGearMenuModel{app_id:43,..absent};
+        assert_ne!(root_id(&next,"properties"),prop);
+        assert_ne!(root_id(&next,"manage"),manage_opener);
+        let soundtrack=GameGearMenuModel{is_soundtrack:true,..installed};
+        assert!(!build_gear_menu_rows(&soundtrack,root).iter().any(|r|
+            matches!(r.key,"properties"|"manage"|"controller"|"uninstall")));
+    }
 }

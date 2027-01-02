@@ -1068,6 +1068,127 @@ mod tests {
     }
 
 
+
+    // Drive actual paint receipts into the software counterpart, not just
+    // separately asserted marker geometry and kernel examples.
+    #[test]
+    fn m54d_root_switch_feeds_current_clipped_blur_without_double_dim() {
+        use egui::{RawInput, Shape, ViewportId, pos2};
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let rect = |x, y, r, b| Rect::from_min_max(pos2(x, y), pos2(r, b));
+        let first_footer = rect(0.0, 31.25, 64.0, 48.0);
+        let mut previous = Vec::new();
+        for (phase, (root, body, clip, panel_left, request, footer, scale, dpr)) in [
+            (rect(0.0, 0.0, 64.0, 48.0), rect(0.0, 3.0, 64.0, 31.25),
+                rect(3.25, 5.5, 58.5, 45.0), 43.0, Some(rect(1.5, 2.0, 51.0, 39.5)),
+                first_footer, 1.0_f32, 1.25_f32),
+            (rect(0.0, 0.0, 64.0, 48.0), rect(0.0, 3.0, 64.0, 31.25),
+                rect(3.25, 5.5, 58.5, 45.0), 39.0, None,
+                first_footer, 1.25, 1.25),
+            (rect(0.0, 0.0, 80.0, 56.0), rect(0.0, 4.0, 80.0, 42.5),
+                rect(7.25, 6.5, 74.0, 52.0), 55.0, Some(rect(26.5, 3.5, 81.0, 47.0)),
+                first_footer, 1.5, 1.5),
+        ].into_iter().enumerate() {
+            let exposed = rect(body.left(), body.top(), panel_left, body.bottom()).intersect(clip);
+            let dialog = request.map(|r| r.intersect(clip));
+            let mut raw = RawInput { screen_rect: Some(root), ..Default::default() };
+            raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                if let Some(request) = request {
+                    paint_dialog_backdrop(&p, request, scale, 1.0, |blur| Some(Arc::new(blur)));
+                }
+                paint_launcher_qam_backdrop_with_footer(
+                    &p, body, panel_left, footer, scale, 1.0, |_, blur| Some(Arc::new(blur)),
+                );
+            });
+            textures.finish(&mut out);
+            assert_eq!(out.pixels_per_point, dpr);
+            let mut claims = vec![(exposed, 179)];
+            if let Some(dialog) = dialog { claims.push((dialog, 217)); }
+            if phase != 2 { claims.push((footer.intersect(clip), 179)); }
+            m40u_check_max(&out.shapes, root, &claims);
+
+            let parts = veil_evidence::parts(&ctx, &out, |_, _, _| true);
+            let markers: Vec<_> = out.shapes.iter().enumerate().filter_map(|(index, s)| {
+                if let Shape::Callback(mark) = &s.shape {
+                    Some((index, s.clip_rect, mark, *mark.callback.downcast_ref::<BackdropBlur>().unwrap()))
+                } else { None }
+            }).collect();
+            let expected = if let Some(dialog) = dialog {
+                vec![(dialog, 3.0 * scale)]
+            } else {
+                vec![(exposed, 8.0 * scale), (footer.intersect(clip), 8.0 * scale)]
+            };
+            assert_eq!(markers.len(), expected.len(), "phase {phase}: callback count");
+            for ((index, clip, marker, blur), (rect, sigma)) in markers.iter().zip(&expected) {
+                assert_eq!((*clip, marker.rect, blur.sigma_points()), (*rect, *rect, *sigma));
+                assert!(parts.iter().all(|(ink, _, _, _)| *index < *ink),
+                    "phase {phase}: root must be sampled before its veil");
+                let kernel = blur.kernel(dpr).unwrap();
+                assert!(kernel.preserve_destination_alpha);
+                assert_eq!(kernel.radius, (3.0 * sigma * dpr).ceil() as usize);
+            }
+
+            let to_pixels = |r: Rect| rect(r.left() * dpr, r.top() * dpr, r.right() * dpr, r.bottom() * dpr);
+            let w = (root.width() * dpr) as usize;
+            let h = (root.height() * dpr) as usize;
+            // Each frame's root has a distinct phase-dependent channel;
+            // the alternating bands cross the body/footer Gaussian halo.
+            let source: Vec<u8> = (0..w*h).flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                let edge = ((body.bottom() * dpr).round() as usize).saturating_sub(2);
+                let red = if (y < edge) ^ (x / 13 % 2 == 0) { 240 } else { 20 };
+                [red, 43 + (phase as u8) * 61, 80, 31 + ((x + 7*y) % 173) as u8]
+            }).collect();
+            let rects: Vec<_> = markers.iter().map(|(_, _, marker, _)| to_pixels(marker.rect)).collect();
+            let k = markers[0].3.kernel(dpr).unwrap();
+            let mut rendered = source.clone();
+            let mut expected_pixels = source.clone();
+            let mut first = source.clone();
+            assert!(blur_rgba8(&mut first, w, h, rects[0], &k));
+            assert_ne!(first, source);
+            if rects.len() == 2 {
+                assert!(blur_rgba8_pair(&mut rendered, w, h, rects[0], rects[1], &k));
+                let mut second = source.clone();
+                assert!(blur_rgba8(&mut second, w, h, rects[1], &k));
+                let mut serial = first.clone();
+                assert!(blur_rgba8(&mut serial, w, h, rects[1], &k));
+                assert!(serial != rendered, "footer must not read the already-filtered body");
+                for (i, dest) in expected_pixels.chunks_exact_mut(4).enumerate() {
+                    let pixel = pos2((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                    let in_rect = |r: Rect| {
+                        pixel.x > r.left().round() && pixel.x < r.right().round()
+                            && pixel.y > r.top().round() && pixel.y < r.bottom().round()
+                    };
+                    let read = if in_rect(rects[0]) { &first }
+                        else if in_rect(rects[1]) { &second } else { &source };
+                    dest.copy_from_slice(&read[i*4..i*4+4]);
+                }
+            } else {
+                assert!(blur_rgba8(&mut rendered, w, h, rects[0], &k));
+                expected_pixels = first;
+                // Check pixels not authorized by the output clip against the root,
+                // rather than comparing only two calls with the same rectangle.
+                for (i, pixel) in rendered.chunks_exact(4).enumerate() {
+                    let (x, y) = ((i % w) as f32, (i / w) as f32);
+                    let r = to_pixels(expected[0].0);
+                    if x < r.left().round() || x >= r.right().round()
+                        || y < r.top().round() || y >= r.bottom().round()
+                    {
+                        assert_eq!(pixel, &source[i*4..i*4+4]);
+                    }
+                }
+            }
+            assert!(rendered == expected_pixels, "phase {phase}: wrong root pixel or scissor");
+            assert!(rendered.chunks_exact(4).zip(source.chunks_exact(4))
+                .all(|(a, b)| a[3] == b[3] && a[1] == b[1]));
+            assert_ne!(rendered, previous);
+            previous = rendered;
+        }
+    }
+
     #[test]
     fn m46u_nested_switch_drops_old_veil_with_offset_clip_and_real_dpr() {
         use egui::{RawInput, Shape, ViewportId, pos2};

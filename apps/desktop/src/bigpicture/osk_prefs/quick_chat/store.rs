@@ -672,6 +672,125 @@ mod tests {
     }
 
     #[test]
+    fn m54d_same_prefix_boundary_rejects_invalid_drafts_and_reopens_exact_saved_record() {
+        let owner = 17;
+        let language = i18n::Lang::English;
+        let locale_after = i18n::Lang::SimplifiedChinese;
+        let mut cache = Cache::default();
+        cache.select(owner);
+        let epoch = cache.epoch;
+        let prefix = format!("{} e\u{301} \u{1f469}\u{200d}\u{1f4bb}",
+            "\u{1f680}".repeat(MAX_SLOT_SCALARS - 8));
+        assert_eq!(prefix.chars().count(), MAX_SLOT_SCALARS - 1);
+        let left = format!("{prefix}A");
+        let right = format!("{prefix}B");
+        let changed = format!("{prefix}C");
+        assert_eq!(left.chars().count(), MAX_SLOT_SCALARS);
+        let wire = json!({"owner":owner,"version":1,"revision":7,
+            "slots":[left.clone(),right.clone()," \u{3000}","","","","synthetic sibling","saved eighth"],
+            "future":{"keep":7}});
+        let prior_bytes = serde_json::to_vec(&wire).unwrap();
+        let original = Record::decode(owner, &prior_bytes).unwrap();
+        cache.phase = Phase::Ready(original.clone());
+        let before = cache.ready(language).unwrap();
+        assert_eq!(before.slots[0], left);
+        assert_eq!(before.slots[1], right);
+        assert_eq!(before.slots[2], default_for(2, language));
+        assert_eq!(before.slots[3], default_for(3, language));
+
+        // Multiline, empty *lines*, tab and Unicode line breaks remain
+        // invalid even beside a valid previous value. Never normalize a
+        // rejected draft and accidentally clear or replace a saved row.
+        for invalid in ["line one\nline two".to_owned(), "\n".into(),
+            "\r\n".into(), " \t ".into(), "a\u{2028}b".into(),
+            "\u{2029}".into(), format!("{left}D")] {
+            let mut draft = before.clone();
+            draft.slots[0] = invalid.clone();
+            assert!(matches!(cache.prepare_save(owner, &before, &draft, language),
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+            assert_eq!(draft.slots[0], invalid);
+            assert_eq!(cache.ready(language).unwrap(), before);
+            assert_eq!(original.bytes().unwrap(), prior_bytes);
+            assert!(cache.pending.is_none());
+        }
+        let mut cancelled = before.clone();
+        cancelled.slots[0] = changed.clone();
+        drop(cancelled);
+        assert_eq!(cache.ready(language).unwrap(), before);
+        assert!(cache.pending.is_none());
+
+        // Exactly the final scalar changes. Neither a common prefix nor a
+        // visually similar sibling is a row identity or a no-op witness.
+        let mut desired = before.clone();
+        desired.slots[0] = changed.clone();
+        let (base, candidate, admitted_epoch) = cache.prepare_save(owner, &before, &desired, language).unwrap();
+        let candidate = candidate.expect("different last scalar must be a new record");
+        assert_eq!(admitted_epoch, epoch);
+        assert!(base == original);
+        assert_eq!(candidate.revision, 8);
+        assert_eq!(candidate.raw[0], changed);
+        assert_eq!(candidate.raw[1], right);
+        assert_eq!(candidate.raw[2], " \u{3000}");
+        // A failed sync after publication remains uncertain; do not invent
+        // either a successful write or a verified rollback.
+        assert!(matches!(finish_published(&candidate,
+            || Err(denied(io::ErrorKind::Other)),
+            || panic!("no readback after failed sync")), Publication::Uncertain));
+        let receipt = SaveReceipt(Arc::new(PublicationWitness {
+            owner, epoch, before: base, expected: candidate.clone(),
+        }));
+        cache.phase = Phase::AwaitingPublication(receipt.clone());
+        let visit = VisitRead::default();
+        assert!(!cache.begin_visit_read(&visit));
+        assert!(matches!(cache.reconcile(&receipt, Err(denied(io::ErrorKind::Other))),
+            SaveOutcome::Pending(_)));
+        let confirmed_before = Record::decode(owner, &prior_bytes).unwrap();
+        assert!(matches!(cache.reconcile(&receipt, Ok(confirmed_before)), SaveOutcome::NotPublished));
+        assert_eq!(cache.ready(language).unwrap(), before);
+        assert!(cache.begin_visit_read(&visit));
+        let now = Instant::now();
+        assert!(cache.queue(now));
+        let Some(WorkerRequest::Load { owner: read_owner, epoch: read_epoch, generation }) =
+            cache.pending.take() else { panic!("only a fresh read is queued") };
+        assert_eq!((read_owner, read_epoch), (owner, epoch));
+        cache.finish_load(read_owner, read_epoch, generation,
+            Record::decode(owner, &prior_bytes), now);
+        let reopened = cache.ready(language).unwrap();
+        assert_eq!(reopened, before);
+        assert!(matches!(cache.reconcile(&receipt, Ok(candidate.clone())), SaveOutcome::Conflict));
+        assert_eq!(cache.ready(language).unwrap(), before);
+
+        // An explicit fresh Save can publish the exact replacement. Other
+        // rows, raw whitespace, unknown sibling data and localized empty
+        // rows survive both a re-read and a subsequent whitespace reset.
+        let (_, retry, _) = cache.prepare_save(owner, &reopened, &desired, language).unwrap();
+        let retry = retry.unwrap();
+        let bytes = retry.bytes().unwrap();
+        let Publication::Verified(verified) = finish_published(&retry, || Ok(()),
+            || Record::decode(owner, &bytes)) else { panic!("exact readback must verify") };
+        cache.phase = Phase::Ready(verified.clone());
+        let after = cache.ready(locale_after).unwrap();
+        assert_eq!(after.slots[0], changed);
+        assert_eq!(after.slots[1], right);
+        assert_eq!(after.slots[2], default_for(2, locale_after));
+        assert_eq!(after.slots[3], default_for(3, locale_after));
+        assert_eq!(after.slots[6], "synthetic sibling");
+        assert_eq!(after.slots[7], "saved eighth");
+        assert_eq!(verified.wire["future"], wire["future"]);
+        assert!(matches!(cache.prepare_save(owner, &before, &desired, language),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        let mut blank = after.clone();
+        blank.slots[0] = " \u{3000}".into();
+        let reset = verified.edited(&after, &blank).unwrap().unwrap();
+        let read = Record::decode(owner, &reset.bytes().unwrap()).unwrap();
+        assert_eq!(read.raw[0], "");
+        assert_eq!(read.raw[1], right);
+        assert_eq!(read.raw[2], " \u{3000}");
+        assert_eq!(read.snapshot(epoch, locale_after).slots[0],
+            default_for(0, locale_after));
+    }
+
+    #[test]
     fn w50_quick_chat_invalid_record_never_becomes_a_default_write() {
         for raw in [
             json!({"owner":17,"version":2,"revision":1,"slots":["","","","","","","",""]}),

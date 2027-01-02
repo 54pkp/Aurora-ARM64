@@ -2430,4 +2430,72 @@ mod tests {
         let weak=Arc::downgrade(&lease);
         assert!(weak.upgrade().is_some());drop(lease);assert!(weak.upgrade().is_none());
     }
+
+    #[test]
+    fn m54d_discovery_owner_switch_then_timeout_requires_fresh_evidence() {
+        use client::{DiscoveryPreferencesReadback as Readback, DiscoveryPreferencesVerification as V};
+
+        for pane in [Pane::Discovery, Pane::NewOnSteam] {
+            let owner_a = exclusion_scope();
+            // Hold all other keys fixed so owner equality is independently required.
+            let owner_b = Scope { owner: Some(8), ..owner_a };
+            let kind = pane.queue().unwrap();
+            let region = client::DiscoveryQueueRegion::explicit("JP").unwrap();
+            let prior = passive_snapshot(kind, region, [Some(false); 6]);
+            let mut a = queue_fixture(owner_a, pane, 90);
+            a.snapshot = Some(prior);
+            let a_stamp = (a.serial, a.revision);
+            let abandoned = capture_queue(&mut a, Some(a_stamp), Some((4, true)));
+            let abandon_lease = abandoned.request;
+            let mut values = prior.values;
+            values[4] = Some(true);
+            let matched = Readback { kind, region, values, change: Some((4, true)), verification: V::Matched };
+            abandoned.reply.send(Ok(matched)).unwrap();
+            let mut nav = Some(a);
+            drop(take_retired_panel(&mut nav, Some(owner_b)));
+            assert!(nav.is_none() && abandon_lease.upgrade().is_none(), "old owner's queued success must be retired before any poll");
+
+            let mut b = queue_fixture(owner_b, pane, 91);
+            let first_read = capture_queue(&mut b, None, None);
+            assert_eq!((first_read.owner, first_read.kind, first_read.change), (8, kind, None));
+            first_read.reply.send(Ok(prior)).unwrap();
+            poll(&mut b);
+            let edit_stamp = (b.serial, b.revision);
+            let timed = capture_queue(&mut b, Some(edit_stamp), Some((4, true)));
+            let deadline = b.pending.as_ref().unwrap().deadline;
+            timed.reply.send(Ok(matched)).unwrap();
+            poll_at(&mut b, deadline);
+            assert!(timed.request.upgrade().is_none());
+            assert_eq!((b.notice, b.snapshot),(Notice::Failed, None), "deadline must not become a save from a queued result");
+            let rows = queue_rows(&b);
+            assert!(rows[1..7].iter().all(|row| matches!(row, Row::Info{value,..} if value == t!("Unknown"))));
+            assert!(matches!(&rows[7], Row::Button{label,..} if label == t!("Retry")));
+            assert!(!request_queue(&mut b, Some(edit_stamp), Some((4,true)), |_| panic!("old edge")));
+            let latest = (b.serial, b.revision);
+            assert!(!request_queue(&mut b, Some(latest), Some((4,true)), |_| panic!("unknown value")));
+            let retry = capture_queue(&mut b, Some(latest), None);
+            assert!(retry.change.is_none(), "Retry must read, not replay the edit");
+            retry.reply.send(Ok(matched)).unwrap();
+            poll(&mut b);
+            assert_eq!((b.notice, b.snapshot), (Notice::Failed, None), "a write-shaped response cannot satisfy Retry");
+
+            let latest = (b.serial, b.revision);
+            let retry = capture_queue(&mut b, Some(latest), None);
+            retry.reply.send(Ok(prior)).unwrap();
+            poll(&mut b);
+            assert_eq!((b.notice, b.snapshot), (Notice::Idle, Some(prior)));
+            let latest = (b.serial, b.revision);
+            let no_op = capture_queue(&mut b, Some(latest), Some((4,true)));
+            no_op.reply.send(Ok(Readback { verification: V::AlreadyCurrent, ..matched })).unwrap();
+            poll(&mut b);
+            assert_eq!(b.notice, Notice::Idle, "already current is not a saved write");
+            let latest = (b.serial, b.revision);
+            let reverse = capture_queue(&mut b, Some(latest), Some((4,false)));
+            assert_eq!((reverse.owner, reverse.change), (8, b.snapshot.unwrap().bind_edit(kind,4,false)));
+            reverse.reply.send(Ok(Readback { values: prior.values, change: Some((4,false)), ..matched })).unwrap();
+            poll(&mut b);
+            assert_eq!(b.notice, Notice::Saved);
+            assert!(matches!(&queue_rows(&b)[5], Row::Toggle{on:false,enabled:true,..}));
+        }
+    }
 }

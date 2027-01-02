@@ -5813,6 +5813,96 @@ mod tests {
     }
 
     #[test]
+    fn m54d_same_name_profile_replacement_does_not_adopt_the_previous_visit() {
+        use ProfileContentAccess::*;
+        let (owner, first, second) = (10, 20, 30);
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&Event::Link(client::Link::Online));
+        state.apply(&Event::LaunchEpoch { owner, epoch: 1 });
+        let shared_name = "Très long · 同名好友 · synthetic nickname ".repeat(12);
+        for (steam_id, public) in [(first, "First fixture"), (second, "Second fixture")] {
+            state.personas.insert(steam_id, model::Persona {
+                steam_id, name: public.into(), nickname: Some(shared_name.trim_end().into()),
+                ..Default::default()
+            });
+        }
+        let first_name = profile_display_name(&state, first);
+        let second_name = profile_display_name(&state, second);
+        assert_eq!(first_name, shared_name.trim_end());
+        assert_eq!(second_name, first_name);
+        let result = |steam_id, visibility, label: &str| Event::Profile(model::ProfileInfo {
+            steam_id, visibility, background: Some(format!("fixture://{label}")), ..Default::default()
+        });
+        let mut surface = ProfileState::default();
+        let viewer = profile_viewer(&state);
+        let visit = |surface: &mut ProfileState, epoch, depth, raw, returning| {
+            surface.bind_stacked_visit(epoch, depth, &Page::Profile(raw), returning, viewer, raw, true)
+        };
+
+        assert_eq!(visit(&mut surface, 1, 1, first, false), (first, false));
+        state.apply(&result(first, Visibility::Unknown, "failed-first"));
+        assert_eq!(native_profile_access(&state, first), Unconfirmed);
+        assert_eq!(surface.backdrop_subject(1, &state, first), None);
+        assert!(!surface.bind_access_frame(1, first, Unconfirmed, true));
+        // Navigate before the first request's eventual public receipt.
+        assert_eq!(visit(&mut surface, 2, 2, second, false), (second, false));
+        state.apply(&result(first, Visibility::Public, "late-first"));
+        assert_eq!(native_profile_access(&state, second), Unconfirmed);
+        assert!(current_profile_info(&state, second).is_none());
+        assert_eq!(surface.backdrop_subject(2, &state, first), None);
+        assert!(!surface.bind_access_frame(2, second, Unconfirmed, true));
+        state.apply(&result(second, Visibility::Private, "private-second"));
+        assert_eq!(native_profile_access(&state, second), Private);
+        assert!(surface.bind_access_frame(2, second, Private, true));
+        assert_eq!(surface.backdrop_subject(2, &state, second), None);
+        assert!(!surface.bind_access_frame(2, second, Private, true));
+
+        assert_eq!(visit(&mut surface, 3, 3, 0, false), (owner, false));
+        state.apply(&result(owner, Visibility::Public, "self"));
+        assert_eq!(surface.backdrop_subject(3, &state, 0), Some(owner));
+        assert_eq!(surface.backdrop_subject(3, &state, first), None);
+        assert_eq!(visit(&mut surface, 4, 2, second, true), (second, false));
+        assert_eq!(surface.backdrop_subject(4, &state, second), None);
+        assert_eq!(visit(&mut surface, 5, 1, first, true), (first, false));
+        assert_eq!(surface.backdrop_subject(5, &state, first), Some(first));
+        state.apply(&Event::Link(client::Link::Offline));
+        assert_eq!(native_profile_access(&state, first), Offline);
+        assert_eq!(surface.backdrop_subject(5, &state, first), None);
+
+        // The two names intentionally have identical rendered labels. Back must
+        // restore the focused opener by route identity, not by that label.
+        let mut bp = BigPicture::default();
+        let first_opener = Id::unique(("m54d-profile-opener", first));
+        let second_opener = Id::unique(("m54d-profile-opener", second));
+        bp.open(Page::Profile(first), 1.0);
+        set_focus(&mut bp, first_opener);
+        bp.open(Page::Profile(second), 2.0);
+        set_focus(&mut bp, second_opener);
+        bp.open(Page::Profile(owner), 3.0);
+        bp.back(4.0);
+        assert_eq!(bp.page(), Page::Profile(second));
+        assert_eq!(bp.focus.current, Some(second_opener));
+        bp.back(5.0);
+        assert_eq!(bp.page(), Page::Profile(first));
+        assert_eq!(bp.focus.current, Some(first_opener));
+
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (scale, displayed) in [(1.0, &first_name), (1.5, &second_name)] {
+                let hero = ProfileHeroGeometry::measure(pos2(20.0, 20.0), 550.0, scale, 1, true);
+                let name = paint::layout_line(ui.painter(), displayed, w::font_bold(34.0 * scale),
+                    Color32::WHITE, hero.title_width);
+                let title = Rect::from_min_size(pos2(hero.text_left, hero.title_y), name.size());
+                assert!(name.elided && name.rows.len() == 1);
+                assert!(title.right() <= hero.text_left + hero.title_width + 0.1);
+                assert!(!hero.avatar.intersects(title));
+            }
+        });
+        crate::test_textures::finish_frame(&ctx, &mut frame);
+    }
+
+    #[test]
     fn w52_profile_hero_keeps_long_name_and_level_in_their_lanes() {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();

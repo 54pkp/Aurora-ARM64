@@ -273,6 +273,17 @@ fn verified_selection<'a>(
     })
 }
 
+// Only exact versions from the current verified snapshot reach the picker.
+fn version_rows<'a>(
+    available: &'a [String],
+    verified: Option<&'a str>,
+) -> impl Iterator<Item = (&'a str, String, bool)> + 'a {
+    let mut seen = std::collections::HashSet::new();
+    available.iter().map(String::as_str)
+        .filter(move |version| nonblank(version) && seen.insert(*version))
+        .map(move |version| (version, format!("Wine {version}"), verified == Some(version)))
+}
+
 // The normal drawer tile is retained for text that fits. Long releases must
 // stay distinguishable (including their trailing patch number) on narrow QAMs.
 fn version_button(rows: &mut DrawerRows<'_>, id: Id, label: &str, selected: bool) -> bool {
@@ -673,16 +684,10 @@ impl Picker {
         } else if !snap.available.iter().any(|version| nonblank(version)) {
             rows.note(t!("No verified Wine version for this Proton host."));
         } else {
-            let mut seen = std::collections::HashSet::new();
-            for version in &snap.available {
-                if !nonblank(version) || !seen.insert(version.as_str()) {
-                    continue;
-                }
-                let selected = verified == Some(version.as_str());
-                let label = format!("Wine {}", version);
+            for (version, label, selected) in version_rows(&snap.available, verified) {
                 let hit = version_button(
                     rows,
-                    self.row_id("wine-version-select").with((app, host, version.as_str())),
+                    self.row_id("wine-version-select").with((app, host, version)),
                     &label,
                     selected,
                 );
@@ -1382,6 +1387,35 @@ mod tests {
         assert_eq!(picker.input(Press::A, Some(old_version)), None);
         assert_eq!(picker.reconcile_target(Some(target)), (false, false));
         assert!(picker.snapshot.is_none() && !picker.open);
+    }
+
+    #[test]
+    fn m54d_picker_rows_preserve_verified_order_and_clear_labels_when_list_is_replaced() {
+        let old = ["12.10", "12.2", "  ", "12.10", "12.20", "12.2", "12.2\n"]
+            .map(str::to_owned);
+        let checked = verified_selection(Some("12.2"), Some("arm64-carrier"), &old, Some(false));
+        assert_eq!(version_rows(&old, checked).collect::<Vec<_>>(), [
+            ("12.10", "Wine 12.10".to_owned(), false),
+            ("12.2", "Wine 12.2".to_owned(), true),
+            ("12.20", "Wine 12.20".to_owned(), false),
+        ]);
+
+        // "12.2" survives as a stored preference, not as a selection, while
+        // the same display name has no independently verified ARM64 payload.
+        let replacement: Vec<String> = vec![];
+        let checked = verified_selection(Some("12.2"), Some("arm64-carrier"), &replacement, Some(false));
+        assert_eq!(format_version_status(checked, Some("12.2")), format!("{} (12.2)", t!("Unavailable")));
+        assert_eq!(version_rows(&replacement, checked).count(), 0);
+        assert!(!verified_arm64_carrier(Some("arm64-carrier"), &replacement));
+        assert!(!allowed(Some("arm64-carrier"), &replacement, Some("12.2"), Some("12.20"), Some(false)));
+        assert!(allowed(Some("arm64-carrier"), &replacement, Some("12.2"), None, Some(false)));
+
+        let fresh = ["12.20", "12.20", "13.1"].map(str::to_owned);
+        let checked = verified_selection(Some("12.2"), Some("other-arm64-carrier"), &fresh, Some(false));
+        assert_eq!(version_rows(&fresh, checked).collect::<Vec<_>>(), [
+            ("12.20", "Wine 12.20".to_owned(), false),
+            ("13.1", "Wine 13.1".to_owned(), false),
+        ]);
     }
 
     #[test]

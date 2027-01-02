@@ -693,6 +693,11 @@ pub(super) fn list(
     let notices = evaluate_overlap_notices(catalog.entries(), &catalog.local.plugins, active_profile, overlap);
     super::super::super::perf_profile::render_conflict_banners(rows, &notices);
     super::mgmt_heading(rows, t!("Installed plugins"));
+    catalog_results(rows, catalog, search)
+}
+
+// Same search-and-result path serves the installed list and replay tests.
+fn catalog_results(rows: &mut DrawerRows<'_>, catalog: &Catalog, search: &mut PluginSearch) -> Option<Intent> {
     // A previously actionable row can become ambiguous between paints.
     // Retire its old press before redirecting to a still available control.
     if rows.focus.current.is_some_and(|id| catalog.ambiguous_plugin_focus(id)) {
@@ -2939,6 +2944,150 @@ mod tests {
                     }
                 }
             });
+        }
+    }
+
+    #[test]
+    fn m54d_discarded_search_input_does_not_rewrite_returned_catalog() {
+        use crate::bigpicture::focus::{Focus, Place};
+        for press_a in [false, true] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+            let bounds = Rect::from_min_size(pos2(0., 0.), egui::vec2(420., 520.));
+            let theme = ui::Theme::default();
+            let catalog = Catalog::new(Inventory::default(),
+                manage::Snapshot::test_snapshot("v3.3.1", vec![entry("Alpha", false), entry("Beta", false)], false), None, &[]);
+            let id = catalog_search_id();
+            let alpha = selected_id(&catalog.entries()[0]);
+            let mut search = PluginSearch::fixture("Alpha");
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            let mut step = |active, press, events, discard| {
+                let mut result = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(bounds), events, ..Default::default()
+                }, |ui| {
+                    focus.begin_drawer(ui, None, press, |_| false, false);
+                    if discard && ui.ctx().current_pass_index() == 0 {
+                        ui.ctx().request_discard("returning/reordered Decky list");
+                        assert!(ui.ctx().will_discard());
+                    }
+                    let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus,
+                        clip: bounds, span: bounds.x_range().shrink(8.), y: 20., s: 1.,
+                        active, place: Place::Page, open_style: true };
+                    let intent = catalog_results(&mut rows, &catalog, &mut search);
+                    result.push((matches!(intent, Some(Intent::SearchChanged)),
+                        matches!(intent, Some(Intent::Select(_)))));
+                    rows.focus.end(&[id], id);
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                (result, search.query().to_owned(), focus.current, ctx.memory(|m| m.has_focus(id.with("query"))),
+                    crate::test_textures::last_pass_widget(&ctx, alpha).is_some())
+            };
+            assert_eq!(step(true, true, vec![], false).1, "Alpha");
+            assert!(step(true, false, vec![], false).3);
+            let retired = step(true, press_a, vec![
+                egui::Event::Text(" ghost".into()),
+                egui::Event::Ime(egui::ImeEvent::Commit("stale".into())),
+            ], true);
+            assert_eq!(retired.0, vec![(false, false), (false, false)]);
+            assert_eq!(retired.1, "Alpha", "discarded old search input is not a committed edit");
+            assert_eq!(retired.2, Some(id));
+            assert!(!retired.3);
+            assert!(retired.4, "the final painted result must register for the next fresh contact");
+            let late = step(true, false, vec![egui::Event::Text("late".into())], false);
+            assert_eq!(late.1, "Alpha");
+            let reenter = step(true, true, vec![egui::Event::Text("same-frame".into())], false);
+            assert_eq!(reenter.1, "Alpha");
+            assert!(reenter.3);
+            let fresh = step(true, false, vec![egui::Event::Text("!".into())], false);
+            assert_eq!(fresh.0, vec![(true, false)]);
+            assert!(fresh.1.contains('!'));
+            let saved = fresh.1;
+            let covered = step(false, true, vec![egui::Event::Text("hidden".into())], false);
+            assert_eq!(covered.1, saved);
+            assert!(!covered.3);
+            let returned = step(true, false, vec![egui::Event::Text("late".into())], false);
+            assert_eq!(returned.1, saved);
+            assert!(returned.0.iter().all(|r| *r == (false, false)));
+        }
+    }
+
+    #[test]
+    fn m54d_catalog_mixed_contact_removal_reveals_live_focus_not_recycled_ordinal() {
+        use crate::bigpicture::focus::{Focus, Place};
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+            let bounds = Rect::from_min_size(pos2(0., 0.), egui::vec2(440., 440.));
+            let clip = Rect::from_min_max(pos2(12., 40.), pos2(428., 380.));
+            let theme = ui::Theme::default();
+            let names = (0..12).map(|i| format!("Synthetic {i:02}")).collect::<Vec<_>>();
+            let make = |replace| {
+                let mut entries = names.iter().map(|n| entry(n, false)).collect::<Vec<_>>();
+                if replace { entries.pop(); entries.swap(9, 10); entries.push(entry("Synthetic Replacement", false)); }
+                Catalog::new(Inventory::default(), manage::Snapshot::test_snapshot("v3.3.1", entries, false), None, &[])
+            };
+            let before = make(false);
+            let after = make(true);
+            let last = selected_id(&before.entries()[11]);
+            let replacement = selected_id(&after.entries()[11]);
+            let search_id = catalog_search_id();
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+            let mut focus = Focus::default();
+            focus.current = Some(last);
+            let mut search = PluginSearch::fixture("Synthetic");
+            let touch = |finger, pressed, pos| vec![
+                Event::PointerMoved(pos),
+                Event::Touch { device_id: TouchDeviceId(1), id: TouchId(finger), pos, force: None,
+                    phase: if pressed { TouchPhase::Start } else { TouchPhase::End } },
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ];
+            let mut step = |c: &Catalog, y, active, a, events| {
+                let mut selected = None;
+                let mut geometry = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(bounds), events, ..Default::default()
+                }, |ui| {
+                    focus.begin_drawer(ui, None, a && active, |_| false, false);
+                    let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus,
+                        clip, span: clip.x_range().shrink(8.), y, s: 1., active,
+                        place: Place::Page, open_style: true };
+                    selected = match catalog_results(&mut rows, c, &mut search) {
+                        Some(Intent::Select(s)) => s.id(c),
+                        _ => None,
+                    };
+                    geometry = rows.focus.focused().map(|(rect, _)| rect);
+                    rows.focus.end(&[search_id], search_id);
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                (selected, geometry, focus.current, crate::test_textures::last_pass_widget(&ctx, replacement)
+                    .map(|w| w.interact_rect))
+            };
+            let initial = step(&before, clip.top(), true, false, vec![]);
+            assert!(initial.0.is_none());
+            let initial_rect = initial.1.expect("last logical row measured");
+            assert!(initial_rect.top() > clip.bottom());
+            let y = clip.top() + clip.bottom() - 35. - initial_rect.top();
+            let ready = step(&before, y, true, false, vec![]);
+            let hit = ready.1.unwrap().intersect(clip);
+            assert!(hit.is_positive());
+            let pos = hit.center();
+            assert!(step(&before, y, true, true, touch(1, true, pos)).0.is_none());
+            // Back is starting while the list refresh removes the original row.
+            assert!(step(&after, y, false, true, touch(1, false, pos)).0.is_none());
+            let returned = step(&after, y, true, false, vec![]);
+            assert!(returned.0.is_none());
+            assert_ne!(returned.2, Some(last));
+            let current = returned.2.expect("must recover a logical row");
+            assert!(current == search_id || after.visible_row_id(current, &PluginSearch::fixture("Synthetic").filter()).is_some());
+            let target = returned.3.expect("replacement row has current actual hit bounds");
+            assert!(clip.contains(target.center()));
+            assert!(step(&after, y, true, false, touch(2, true, target.center())).0.is_none());
+            assert_eq!(step(&after, y, true, false, touch(2, false, target.center())).0, Some(replacement));
         }
     }
 }

@@ -195,6 +195,9 @@ pub(super) struct WheelWitness {
     native_scale: Option<f32>,
     position: Pos2,
     input: InputState,
+    // Raw OS momentum is a continuation, not a new wheel origin. Reuse
+    // the native drawer's existing 150ms trackpad continuity window.
+    last_trackpad: Option<f64>,
 }
 
 fn pointer_sample(event: &Event) -> Option<Option<Pos2>> {
@@ -267,10 +270,12 @@ fn collect_with_scroll(
     }
     let pixel = |pos| hit.page_pixel(pos);
 
-    let raw_at = input.events.iter().position(is_wheel_edge);
-    let raw_sample = input.events.iter().any(|event| matches!(event,
-        Event::MouseWheel { phase: TouchPhase::Move, delta, .. }
-            if delta.x.is_finite() && delta.y.is_finite() && (delta.x != 0.0 || delta.y != 0.0)
+    // Actual fresh wheel input can still conflict with a held contact
+    // even if the final cursor is outside. Unowned momentum cannot.
+    let mut raw_sample = input.events.iter().any(|event| matches!(event,
+        Event::MouseWheel { phase: TouchPhase::Move, delta, source, .. }
+            if *source != egui::MouseWheelSource::Momentum
+                && delta.is_finite() && (delta.x != 0.0 || delta.y != 0.0)
     ));
     let point = input.pointer.latest_pos().and_then(|pos| pixel(pos).map(|p| (pos, p)));
     let near_contact = contact.is_some() || input.events.iter().any(|event| matches!(event,
@@ -286,6 +291,44 @@ fn collect_with_scroll(
             w.position == position
                 && input.events.iter().filter_map(pointer_sample).all(|p| p == Some(position))
         });
+        // Admit only momentum attributable to the same continuously
+        // painted trackpad stream. An old OS momentum event before a new
+        // tap, or mixed with a fresh raw wheel, cannot be its origin or
+        // inflate the new lane's smooth delta.
+        let mut last_trackpad = prior_wheel.as_ref().filter(|_| continuous)
+            .and_then(|w| w.last_trackpad)
+            .filter(|at| (0.0..=0.15).contains(&(input.time - at)));
+        // A first event for a replacement paint cannot create momentum
+        // authority for another event in the very same batch.
+        let mut momentum_authorized = last_trackpad.is_some();
+        let mut raw_at = None;
+        let mut wheel_events = Vec::new();
+        for (index, event) in input.events.iter().enumerate() {
+            if !is_wheel_edge(event) { continue; }
+            let Event::MouseWheel { source, phase, delta, .. } = *event else { continue };
+            let momentum = source == egui::MouseWheelSource::Momentum;
+            if momentum && (!momentum_authorized || last_trackpad.is_none()) { continue; }
+            let moving = delta.x != 0.0 || delta.y != 0.0;
+            raw_at.get_or_insert(index);
+            wheel_events.push(event.clone());
+            raw_sample |= phase == TouchPhase::Move && moving;
+            if phase == TouchPhase::Cancel || (momentum && phase == TouchPhase::End) {
+                last_trackpad = None;
+                momentum_authorized = false;
+            } else if source == egui::MouseWheelSource::Trackpad || momentum {
+                if source == egui::MouseWheelSource::Trackpad && phase == TouchPhase::Start {
+                    momentum_authorized = false;
+                }
+                if (phase == TouchPhase::Start || (phase == TouchPhase::Move && moving))
+                    && input.time.is_finite()
+                {
+                    last_trackpad = Some(input.time);
+                }
+            } else if moving {
+                last_trackpad = None;
+                momentum_authorized = false;
+            }
+        }
         let owns_wheel = raw_at.map_or(continuous, |at| {
             wheel_samples_stay_at(&input.events, at, position, prior_pos)
         });
@@ -303,7 +346,7 @@ fn collect_with_scroll(
                 screen_rect: Some(input.viewport_rect()),
                 time: Some(input.time),
                 predicted_dt: input.predicted_dt,
-                events: input.events.iter().filter(|event| is_wheel_edge(event)).cloned().collect(),
+                events: wheel_events,
                 ..Default::default()
             };
             state = state.begin_pass(raw, true, input.pixels_per_point(), options);
@@ -311,8 +354,10 @@ fn collect_with_scroll(
             if scroll.is_finite() && scroll.abs() > 0.1 {
                 routed_wheel = Some((p, hit.page_delta_y(-scroll).clamp(-400.0, 400.0)));
             }
-            if state.is_scrolling() || override_scroll.is_some() {
-                *wheel = Some(WheelWitness { frame, surface, native_scale, position, input: state });
+            // Preserve the just-ended trackpad's exact provenance briefly for
+            // an OS momentum continuation; this alone emits no scroll.
+            if state.is_scrolling() || override_scroll.is_some() || last_trackpad.is_some() {
+                *wheel = Some(WheelWitness { frame, surface, native_scale, position, input: state, last_trackpad });
             }
         }
     }
@@ -1365,6 +1410,132 @@ mod tests {
         assert_eq!(accepted.tap, Some(true));
     }
 
+
+
+    #[test]
+    fn m54d_retired_momentum_never_scrolls_or_steals_a_fresh_plugin_tap() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640., 480.));
+        for scale in [1.0, 1.42, 1.5] {
+            let rect = Rect::from_min_size(pos2(20., 30.), vec2(400., 260.) * scale);
+            let p = rect.min + vec2(100., 110.) * scale;
+            let old = Surface { rect, clip: rect, cover: None, size: [400, 260], scale };
+            // The new plugin can have the very same hit point and physical
+            // rectangle even though its painted scope/cover has changed.
+            let next = Surface { cover: Some(Rect::from_min_size(rect.min, vec2(30., 40.))), ..old };
+            let momentum = |delta| Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: vec2(0.,delta), phase: TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Momentum,
+            };
+            let mut ui = TestUi::default();
+            let mut contact = None;
+            let mut wheel = None;
+            let mut frame = |time, surface, events| {
+                m44i_wheel_frame(&mut ui, &mut contact, &mut wheel, time, screen, surface, events)
+            };
+            assert!(frame(1., Some(old), vec![Event::PointerMoved(p), wheel_event(48.)]).wheel.is_some());
+            let live = frame(1.016, Some(old), vec![momentum(12.)]);
+            assert!(live.wheel.is_some(), "the actual continuously owned momentum stays usable");
+            let retired = frame(1.032, Some(next), vec![momentum(12.)]);
+            assert!(retired.wheel.is_none(), "old raw momentum must not mint a new plugin wheel owner");
+            assert_ne!(retired.tap, Some(false), "unattributed momentum is not a new gesture");
+            let mut tap = vec![momentum(9.)];
+            tap.extend(projected_touch_start(1, 7, p));
+            tap.extend(projected_touch_end(1, 7, p, p));
+            let accepted = frame(1.048, Some(next), tap);
+            let pixel = TextureHitMap::new(next.rect,next.clip,next.size).unwrap().page_pixel(p).unwrap();
+            assert_eq!(accepted.events, [("down", pixel), ("up", pixel)]);
+            assert_eq!(accepted.tap, Some(true));
+            assert!(accepted.wheel.is_none());
+            // After the new real wheel starts, its own momentum may continue,
+            // but not after an unpainted frame/focus transition.
+            assert!(frame(1.064, Some(next), vec![Event::PointerMoved(p), wheel_event(20.)]).wheel.is_some());
+            assert!(frame(1.080, Some(next), vec![momentum(6.)]).wheel.is_some());
+            frame(1.096, None, vec![]);
+            let late = frame(1.112, Some(next), vec![momentum(8.)]);
+            assert!(late.wheel.is_none());
+            let mut start = vec![momentum(5.)];
+            start.extend(projected_touch_start(1, 8, p));
+            assert_eq!(frame(1.128, Some(next), start).events, [("down", pixel)]);
+            // A genuine new scroll, not an orphaned tail, cancels this tap.
+            let mut cancel = vec![wheel_event(20.)];
+            cancel.extend(projected_touch_end(1, 8, p, p));
+            let canceled = frame(1.144, Some(next), cancel);
+            assert_eq!(canceled.events, [("cancel", pixel)]);
+            assert_eq!(canceled.tap, Some(false));
+            assert!(frame(1.160, Some(next), projected_touch_end(1, 8, p, p)).events.is_empty());
+        }
+    }
+
+    #[test]
+    fn m54d_mixed_orphan_momentum_does_not_join_fresh_scroll_and_cancelled_touch() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640., 480.));
+        let rect = Rect::from_min_size(pos2(20., 30.), vec2(400., 320.));
+        let surface = Surface { rect, clip: rect, cover: None, size: [400, 320], scale: 1.0 };
+        let p = pos2(120., 150.);
+        let momentum = |delta| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: vec2(0.,delta), phase: TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Momentum,
+        };
+        let mut a = TestUi::default();
+        let mut b = TestUi::default();
+        let (mut ca,mut cb,mut wa,mut wb) = (None,None,None,None);
+        let one = m44i_wheel_frame(&mut a,&mut ca,&mut wa,1.,screen,Some(surface),
+            vec![Event::PointerMoved(p), momentum(160.),wheel_event(4.)]);
+        let two = m44i_wheel_frame(&mut b,&mut cb,&mut wb,1.,screen,Some(surface),
+            vec![Event::PointerMoved(p),wheel_event(4.)]);
+        let (pa,da) = one.wheel.expect("fresh physical scroll");
+        let (pb,db) = two.wheel.expect("clean scroll");
+        assert_eq!(pa,pb); assert!((da-db).abs()<0.001,"old momentum cannot inflate fresh scroll {da}/{db}");
+
+        // Host::retire_touch drops both tokens on an accepted page key
+        // even when the plugin paints the exact same rectangle. Momentum
+        // arriving after (not just before) a new raw sample is still old.
+        ca = None; wa = None; cb = None; wb = None;
+        let after = m44i_wheel_frame(&mut a,&mut ca,&mut wa,1.008,screen,Some(surface),
+            vec![wheel_event(4.),momentum(160.)]);
+        let clean = m44i_wheel_frame(&mut b,&mut cb,&mut wb,1.008,screen,Some(surface),
+            vec![wheel_event(4.)]);
+        let (pa,da)=after.wheel.unwrap(); let (pb,db)=clean.wheel.unwrap();
+        assert_eq!(pa,pb); assert!((da-db).abs()<0.001,"same rect after retirement: {da}/{db}");
+
+        // A real focus boundary retires the wheel; an old raw canceled
+        // contact and its following compatibility release cannot rearm it.
+        let lost=m44i_wheel_frame(&mut a,&mut ca,&mut wa,1.016,screen,Some(surface),
+            vec![Event::WindowFocused(false),Event::WindowFocused(true)]);
+        assert_eq!(lost.tap,Some(false));
+        let mut next=vec![momentum(64.),touch(1,7,TouchPhase::Cancel,p),Event::PointerGone];
+        next.extend(projected_touch_end(1,7,p,p));
+        next.extend(projected_touch_start(1,8,p));
+        next.extend(projected_touch_end(1,8,p,p));
+        let accepted=m44i_wheel_frame(&mut a,&mut ca,&mut wa,1.032,screen,Some(surface),next);
+        assert_eq!(accepted.events,[("down",[100,120]),("up",[100,120])]);
+        assert_eq!(accepted.tap,Some(true));
+        assert!(accepted.wheel.is_none());
+    }
+
+    #[test]
+    fn m54d_only_current_trackpad_end_can_lend_a_short_momentum_continuation() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640., 480.));
+        let rect = Rect::from_min_size(pos2(20., 30.), vec2(400., 320.));
+        let surface = Surface { rect, clip: rect, cover: None, size: [400, 320], scale: 1.0 };
+        let p = pos2(120., 150.);
+        let wheel = |source,phase,delta| Event::MouseWheel { source,phase,delta:vec2(0.,delta),
+            unit:egui::MouseWheelUnit::Point,modifiers:Default::default() };
+        use egui::MouseWheelSource::{Trackpad,Momentum};
+        let mut ui=TestUi::default();let mut contact=None;let mut witness=None;
+        let mut frame=|time,events| m44i_wheel_frame(&mut ui,&mut contact,&mut witness,time,screen,Some(surface),events);
+        let first=frame(1.,vec![Event::PointerMoved(p),wheel(Trackpad,TouchPhase::Start,0.),wheel(Trackpad,TouchPhase::Move,20.)]);
+        assert!(first.wheel.is_some());
+        assert!(frame(1.016,vec![wheel(Trackpad,TouchPhase::End,0.)]).wheel.is_none());
+        assert!(frame(1.032,vec![wheel(Momentum,TouchPhase::Move,5.)]).wheel.is_some());
+        assert!(frame(1.048,vec![wheel(Momentum,TouchPhase::End,0.)]).wheel.is_none());
+        let mut tap=vec![wheel(Momentum,TouchPhase::Move,20.)];
+        tap.extend(projected_touch_start(1,10,p));tap.extend(projected_touch_end(1,10,p,p));
+        let accepted=frame(1.064,tap);
+        assert_eq!(accepted.events,[("down",[100,120]),("up",[100,120])]);
+        assert_eq!(accepted.tap,Some(true));
+        assert!(accepted.wheel.is_none());
+    }
 
 
     #[test]

@@ -725,4 +725,154 @@ mod tests {
         assert_eq!(other.update_tabs(0, b, pitch, height, 0.0), 0.0);
         assert_eq!(scroll.update_tabs(old, b, pitch, height - pitch, 0.0), resized);
     }
+
+    #[test]
+    fn m54d_scoped_rail_reopens_on_general_without_snapping_idle_wheel() {
+        use super::super::{
+            GamePropertiesTab, PropertiesRailScroll, PropertiesRailVisit,
+            visible_property_tabs_for_capabilities,
+        };
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let tabs = visible_property_tabs_for_capabilities(true, true, true);
+        let pitch = OdinWide.row_height(132., tabs.len(), 1., 44.);
+        let a = PropertiesRailVisit { owner: 7, login: 2, connection: 3, visit: 10,
+            arrived: 1_f64.to_bits(), viewport: egui::ViewportId::ROOT };
+        let b = PropertiesRailVisit { visit: 11, arrived: 2_f64.to_bits(), ..a };
+        let reopened = PropertiesRailVisit { visit: 12, arrived: 3_f64.to_bits(), ..a };
+        let relogin = PropertiesRailVisit { owner: 8, login: 3, connection: 4, ..reopened };
+        let mut frame = |app, scope, tab, wheel, expected| {
+            let mut result = (-1.0, false);
+            let anchor = tabs.iter().position(|&t| t == tab).unwrap();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let key = ui.make_persistent_id(("sp-properties-rail-scroll", app));
+                result = ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<PropertiesRailScroll>(key)
+                    .update_visit(Some(scope), anchor, tabs, pitch, 132., wheel));
+            });
+            textures.finish(&mut out);
+            assert_eq!(result, expected);
+        };
+        let general = GamePropertiesTab::General;
+        let tail = GamePropertiesTab::Feedback;
+        frame(42_u32, a, general, 0., (0., true));
+        frame(42, a, general, -200., (200., false));
+        frame(42, a, general, 0., (200., false));
+        frame(43, b, general, 0., (0., true));
+        frame(42, reopened, general, -200., (0., true)); // same-app stale wheel cannot hide arrival
+        frame(42, reopened, general, -200., (200., false));
+        frame(42, reopened, general, 0., (200., false));
+        frame(42, relogin, general, 0., (0., true)); // same physical app and row, different owner
+        let tail_end = (tabs.len() as f32 * pitch - 132.).max(0.);
+        frame(42, relogin, tail, 500., (tail_end, false)); // controller changes anchor; wheel loses
+        frame(42, relogin, tail, 100., (tail_end - 100., false));
+        frame(42, relogin, tail, 0., (tail_end - 100., false));
+        frame(42, PropertiesRailVisit { connection: 5, ..relogin }, tail, 300., (tail_end, true));
+    }
+
+    #[test]
+    fn m54d_real_rail_reentry_fences_press_and_dropped_capability() {
+        use super::super::{
+            GamePropertiesTab, PropertiesRailScroll, PropertiesRailVisit, PropertyLanguageAccess,
+            compute_properties_layout, paint_properties_left_rail_scoped,
+            reconcile_property_focus, visible_property_tabs_for_capabilities,
+        };
+        use crate::bigpicture::focus::Focus;
+        use egui::{Id, Rect, pos2, vec2};
+        let screen = Rect::from_min_size(pos2(0.,0.), vec2(900.,400.));
+        let layout = compute_properties_layout(Rect::from_min_max(pos2(0.,22.),pos2(900.,378.)),1.);
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let a = PropertiesRailVisit { owner: 7, login: 2, connection: 3, visit: 10,
+            arrived: 1_f64.to_bits(), viewport: egui::ViewportId::ROOT };
+        let b = PropertiesRailVisit { visit: 11, arrived: 2_f64.to_bits(), ..a };
+        let new_a = PropertiesRailVisit { visit: 12, arrived: 3_f64.to_bits(), ..a };
+        let another_owner = PropertiesRailVisit { owner: 8, login: 3, ..new_a };
+        let mut focus = Focus::default();
+        let mut frame = |focus: &mut Focus, app_id: u32, visit: PropertiesRailVisit, tab: GamePropertiesTab, caps: bool, press: bool, wheel: f32| {
+            let mut observed = None;
+            let mut active = tab;
+            let tabs = visible_property_tabs_for_capabilities(caps, caps, false);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events: vec![egui::Event::PointerMoved(layout.nav_rect.center())],
+                ..Default::default()
+            }, |ui| {
+                focus.current = Some(tab.id());
+                focus.begin(ui, None, press);
+                ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = wheel);
+                let rebased = reconcile_property_focus(focus, &mut active, tabs,
+                    Id::unique(("bp-manage-language",app_id)),PropertyLanguageAccess::Hidden);
+                let selected = paint_properties_left_rail_scoped(ui,focus,layout,(app_id,"Fixture"),active,
+                    tabs,false,(1.,1.),Existing,Some(visit));
+                let key = ui.make_persistent_id(("sp-properties-rail-scroll",app_id));
+                let offset = ui.ctx().data(|d| d.get_temp::<PropertiesRailScroll>(key).unwrap().offset);
+                assert_eq!(focus.exists(GamePropertiesTab::Dlc.id()),caps);
+                assert!(!focus.exists(GamePropertiesTab::Shortcut.id()));
+                observed = Some((offset,selected,rebased,active,focus.take_press()));
+                focus.end(&[GamePropertiesTab::General.id()], GamePropertiesTab::General.id());
+            });
+            textures.finish(&mut out);
+            observed.unwrap()
+        };
+        let g = GamePropertiesTab::General;
+        assert_eq!(frame(&mut focus,42,a,g,true,false,0.).0,0.);
+        assert!(frame(&mut focus,42,a,g,true,false,-96.).0>0.);
+        assert!(frame(&mut focus,42,a,g,true,false,0.).0>0.);
+        assert_eq!(frame(&mut focus,43,b,g,true,false,0.).0,0.);
+        let arrival = frame(&mut focus,42,new_a,g,true,true,-96.);
+        assert_eq!((arrival.0,arrival.1,arrival.4),(0.,None,false),"opener A is retired on the fresh visit");
+        let selected = frame(&mut focus,42,new_a,GamePropertiesTab::Dlc,true,false,0.);
+        assert!(selected.0 > 0.);
+        let gone = frame(&mut focus,42,new_a,GamePropertiesTab::Dlc,false,true,0.);
+        assert!(gone.2 && gone.3==g && gone.0==0. && gone.1.is_none() && !gone.4);
+        let switched = frame(&mut focus,42,another_owner,g,false,true,-96.);
+        assert_eq!((switched.0,switched.1,switched.4),(0.,None,false));
+    }
+
+    #[test]
+    fn m54d_rail_old_pointer_cannot_release_into_same_rect_after_relogin() {
+        use super::super::{GamePropertiesTab, PropertiesRailVisit, compute_properties_layout,
+            paint_properties_left_rail_scoped, visible_property_tabs_for_capabilities};
+        use crate::bigpicture::focus::Focus;
+        use egui::{Rect, pos2, vec2, Event, Modifiers, PointerButton};
+        let screen = Rect::from_min_size(pos2(0.,0.),vec2(1280.,720.));
+        let layout=compute_properties_layout(Rect::from_min_max(pos2(0.,40.),pos2(1280.,680.)),1.);
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let a=PropertiesRailVisit{owner:7,login:2,connection:3,visit:10,
+            arrived:1_f64.to_bits(),viewport:egui::ViewportId::ROOT};
+        let b=PropertiesRailVisit{owner:8,login:3,connection:4,..a};
+        let general=GamePropertiesTab::General; let target=GamePropertiesTab::Controller;
+        let tabs=visible_property_tabs_for_capabilities(true,true,false);
+        let mut focus=Focus::default();
+        let mut tick=0_u32;
+        let mut frame=|scope,events: Vec<Event>| {
+            tick+=1;
+            let mut result=None;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(tick as f64/60.),
+                events,..Default::default()},|ui|{
+                focus.current=Some(general.id());
+                focus.begin(ui,None,false);
+                let selected=paint_properties_left_rail_scoped(ui,&mut focus,layout,(42,"Fixture"),general,
+                    tabs,false,(1.,1.),Existing,Some(scope));
+                let rect=ui.ctx().read_response(target.id()).unwrap().interact_rect;
+                result=Some((selected,rect));
+                focus.end(&[general.id()],general.id());
+            });
+            textures.finish(&mut out);
+            result.unwrap()
+        };
+        let (_,rect)=frame(a,vec![]);
+        assert_eq!(frame(a,vec![]).1,rect);
+        let pos=rect.center();
+        let edge=|pressed|vec![Event::PointerMoved(pos),Event::PointerButton{pos,button:PointerButton::Primary,
+            pressed,modifiers:Modifiers::NONE}];
+        assert_eq!(frame(a,edge(true)).0,None);
+        assert_eq!(frame(b,edge(false)),(None,rect),"old down must not activate current owner's identical row");
+        assert_eq!(frame(b,vec![]).0,None);
+        assert_eq!(frame(b,edge(true)).0,None);
+        assert_eq!(frame(b,edge(false)).0,Some(target),"fresh same-owner click remains valid");
+    }
 }
