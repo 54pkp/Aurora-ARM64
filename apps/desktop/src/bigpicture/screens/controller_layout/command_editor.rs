@@ -2376,4 +2376,73 @@ mod tests {
         assert_eq!(reopened.commands(), [removed, program.commands[1].clone()]);
         assert_eq!(reopened.choose(Save), Decision::Unchanged);
     }
+    #[test]
+    fn m58e_projected_touch_back_drains_old_edges_before_one_new_save() {
+        use Row::*;
+        use egui::{Event, TouchPhase};
+        const UP: (u16, u16) = (0, 0);
+        const B: (u16, u16) = (0x2000, 0);
+        const AB: (u16, u16) = (0x2000, 0x1000);
+        const HELD_A: (u16, u16) = (0, 0x1000);
+
+        // Replay both delivery orders: End travels with the Back frame or
+        // arrives after a quiet held frame on the replacement page.
+        for end_with_back in [false, true] {
+            let (mut draft, original) = repeat_draft(NativeTarget::X, 315);
+            assert_eq!(draft.choose(ChooseTiming(500)), Decision::Continue);
+            assert_eq!(draft.choose(EditTiming(17)), Decision::Continue);
+            let saved_before_back = draft.edit.clone();
+            let selected = |d: &Draft| {
+                let (_, rows, index) = d.options();
+                rows[index].0
+            };
+            let end = || vec![cancel_touch(TouchPhase::End), cancel_pointer(false), Event::PointerGone];
+            let mut frames = CancelFrames::new();
+            assert!(!frames.frame(&mut draft, true, UP, vec![]).0);
+            let contact = frames.frame(&mut draft, true, UP, vec![
+                cancel_touch(TouchPhase::Start), Event::PointerMoved(egui::pos2(110.0, 90.0)),
+                cancel_pointer(true),
+            ]);
+            assert!(contact.0 && contact.2);
+            assert_eq!(selected(&draft), ChooseTiming(500));
+
+            // Picker hardware Back is handled before drawing the next overlay.
+            assert!(!draft.awaiting_paint());
+            let prior_owner = draft.revision();
+            assert!(draft.back());
+            assert_ne!(draft.revision(), prior_owner);
+            assert!(draft.awaiting_paint());
+            assert_eq!(selected(&draft), EditTiming(17));
+
+            let frame = frames.frame(&mut draft, true, AB, if end_with_back { end() } else { vec![] });
+            assert_eq!(frame, (false, false, !end_with_back), "transition consumes old release and A/B");
+            let frame = frames.frame(&mut draft, true, AB, vec![]);
+            assert_eq!(frame, (false, false, !end_with_back), "held face cannot arm a new owner");
+            if !end_with_back {
+                assert_eq!(frames.frame(&mut draft, true, UP, vec![]), (false, false, true),
+                    "face release alone is not contact neutral");
+            }
+            let frame = frames.frame(&mut draft, true, HELD_A, if end_with_back { vec![] } else { end() });
+            assert_eq!(frame, (false, false, false), "touch release alone is not face neutral");
+            assert_eq!(draft.edit, saved_before_back);
+            assert_eq!(selected(&draft), EditTiming(17));
+            assert!(!frames.frame(&mut draft, true, UP, vec![]).0, "neutral paint is consumed");
+
+            let fresh_back = frames.frame(&mut draft, true, B, vec![]);
+            assert_eq!(fresh_back, (true, true, false));
+            assert_eq!(selected(&draft), Main(17));
+            assert_eq!(draft.edit, saved_before_back);
+            assert!(!frames.frame(&mut draft, true, B, vec![]).0);
+            assert!(!frames.frame(&mut draft, true, UP, vec![]).0);
+
+            let fresh_confirm = frames.frame(&mut draft, true, HELD_A, vec![]);
+            assert!(fresh_confirm.0 && !fresh_confirm.1);
+            let Decision::Save(NativeCommandEdit::Program(proposal)) = draft.choose(Save) else {
+                panic!("fresh explicit Save must produce a typed proposal");
+            };
+            assert_eq!(proposal.commands[0].activator, NativeActivator::HoldRepeat { period_ms: 500 });
+            assert_eq!(proposal.commands[0].id, original.commands[0].id);
+            assert_eq!(draft.original, NativeCommandEdit::Program(original));
+        }
+    }
 }

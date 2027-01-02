@@ -1553,6 +1553,61 @@ use crate::test_textures::FrameTextures;
         assert!(!f.copy_requested());
     }
     #[test]
+    fn m57g_failed_copy_reconnect_and_cancel_keep_one_local_draft() {
+        let original = "échec/重试/ошибка: ".repeat(56);
+        assert!(original.chars().count() <= LIMIT);
+        let a = scope();
+        let visit = copy_visit(a, true);
+        let mut flow = Flow::default();
+        flow.observe(Some(a), true);
+        flow.observe_discussions(Some(visit));
+        assert!(flow.open());
+        flow.restore_draft(original.clone());
+        confirm(&mut flow, 1);
+        assert_eq!(flow.present_copy(4, true, false, true), None);
+        assert_eq!(flow.present_copy(5, true, true, false), Some(help_discussions::URL));
+        // Simulate a request that the host never queued. No clipboard call.
+        assert!(!flow.copy_requested());
+        assert_eq!(flow.present_copy(5, true, true, false), None);
+        assert_eq!(flow.present_copy(6, true, true, false), None);
+        flow.observe_discussions(None);
+        flow.record_queued_copy(5);
+        assert!(!flow.copy_requested());
+        assert_eq!(flow.draft(), original);
+
+        let reconnect = help_discussions::Visit { transport: visit.transport + 1, ..visit };
+        flow.observe_discussions(Some(reconnect));
+        assert_eq!(flow.present_copy(7, true, true, false), None);
+        assert!(flow.back());
+        assert_eq!(flow.stage, Stage::Review);
+        flow.presented(8, true, true, false);
+        assert!(!flow.confirm(8), "a repeated confirmation cannot borrow the retired review");
+        assert!(flow.back());
+        assert_eq!(flow.stage, Stage::Editing);
+        assert_eq!(flow.draft(), original);
+        assert!(flow.back());
+        assert_eq!(flow.stage, Stage::Home);
+        assert!(flow.open());
+        assert_eq!(flow.draft(), original);
+
+        assert!(flow.review());
+        flow.presented(9, true, false, true);
+        flow.presented(10, true, true, false);
+        assert!(flow.confirm(10));
+        assert_eq!(flow.present_copy(11, true, true, false), None);
+        assert_eq!(flow.present_copy(12, true, false, true), None);
+        assert_eq!(flow.present_copy(13, true, true, false), Some(help_discussions::URL));
+        flow.record_queued_copy(13);
+        assert!(flow.copy_requested(), "only an explicit request labeled queued, never sent");
+        assert_eq!(flow.present_copy(13, true, true, false), None);
+        assert_eq!(flow.present_copy(14, true, true, false), None);
+        assert!(flow.back());
+        flow.record_queued_copy(13);
+        assert!(!flow.copy_requested());
+        assert_eq!(flow.draft(), original);
+    }
+
+    #[test]
     fn m54g_overlong_feedback_preserves_scrolled_draft_through_cancel_and_reopen() {
         let ctx = Context::default();
         ui::install_fonts(&ctx);

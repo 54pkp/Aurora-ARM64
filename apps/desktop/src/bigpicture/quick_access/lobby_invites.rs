@@ -1537,6 +1537,142 @@ mod tests{
         assert!(matches!(picker.stage, Stage::Result(20, LobbyInviteStatus::Unknown)));
         assert!(cmd_rx.try_recv().is_err());
     }
+
+    #[test]
+    fn m57g_pointer_release_over_replacement_and_reappearing_invite_requires_fresh_contact() {
+        use crate::test_textures::FrameTextures;
+        use super::super::{DrawerRows, Focus, Place, Theme};
+        use egui::{Event, Modifiers, PointerButton};
+
+        let (visit, mut state, scope, candidates) = invite_picker_fixture();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(cmd_tx);
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let theme = Theme::daylight();
+        let old_action = Action::Choose(20);
+        let new_action = Action::Choose(21);
+        let old_id = activity::lobby_action_id(old_action);
+        let new_id = activity::lobby_action_id(new_action);
+        let online = activity::lobby_action_id(Action::Online);
+        let back = activity::lobby_action_id(Action::Back);
+        let mut focus = Focus::default();
+        focus.current = Some(old_id);
+        let mut picker = Picker {
+            scope: Some(scope), stage: Stage::Choose,
+            prepare_rejection: Some(test_support::PrepareRejection::new(21)),
+            ..Default::default()
+        };
+        let replacement = [Candidate {
+            id: 21, name: candidates[0].name.clone(), presence: candidates[0].presence.clone(),
+            online: true, favorite: true,
+        }];
+        let mut now = 1.0;
+        let mut step = |picker: &mut Picker, focus: &mut Focus, state: &State,
+                        rows_in: &[Candidate], events: Vec<Event>, pressed, neutral| {
+            now += 1.0 / 120.0;
+            let mut observed = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), focused: true, time: Some(now),
+                    events, ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, pressed);
+                    let mut rows = DrawerRows {ui, theme: &theme, focus, clip:screen, span:screen.x_range(),
+                        y:30.0, s:1.0, active:true, place:Place::Page, open_style:true};
+                    let (owns, nav) = picker.show(&mut rows,state,&client,visit,Some(scope),
+                        rows_in,"SyntheticGame",0.0,true,neutral);
+                    observed = Some((owns, nav.map(|n| (n.focus,n.scroll)),
+                        rows.focus.exists(old_id), rows.focus.exists(new_id),
+                        picker.presented.visible.clone()));
+                });
+            textures.finish(&mut out);
+            let text = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()), _ => None,
+            }).collect::<Vec<_>>();
+            (observed.unwrap(),text)
+        };
+        let contact = |pos, pressed| vec![Event::PointerMoved(pos),
+            Event::PointerButton { pos, button:PointerButton::Primary, pressed, modifiers:Modifiers::NONE }];
+        let _ = step(&mut picker,&mut focus,&state,&candidates[..1],vec![],false,true);
+        let ((owns, nav, has_old, has_new, rows),_) =
+            step(&mut picker,&mut focus,&state,&candidates[..1],vec![],false,true);
+        assert!(owns && nav.is_none() && has_old && !has_new);
+        let old_rect = rows.iter().find(|(action,_)|*action==old_action).unwrap().1;
+        let at = old_rect.center();
+
+        // A pointer down starts on Alice's actual old rendered rectangle.
+        let ((_, nav, _, _, _),_) =
+            step(&mut picker,&mut focus,&state,&candidates[..1],contact(at,true),false,false);
+        assert!(nav.is_none());
+        assert!(matches!(picker.stage,Stage::Choose));
+        // Withdraw Alice while contact remains down. Bob has identical text
+        // and takes exactly the same row. The loss must focus the real filter.
+        state.friends.remove(&20);
+        let ((_,nav,has_old,has_new,_),_) =
+            step(&mut picker,&mut focus,&state,&replacement,vec![],false,false);
+        assert!(!has_old && has_new);
+        assert_eq!(nav,Some((online,0.0)));
+        focus.current=Some(new_id); // stress the adjacent-row reconciliation
+        let ((_,nav,_,_,rows),_) =
+            step(&mut picker,&mut focus,&state,&replacement,contact(at,false),false,false);
+        assert!(nav.is_none());
+        assert!(matches!(picker.stage,Stage::Choose));
+        assert_eq!(rows.iter().find(|(a,_)|*a==new_action).unwrap().1,old_rect);
+        assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(),0);
+
+        // The empty list remains navigable and does not admit an old click.
+        focus.current=Some(new_id);
+        let ((_,nav,has_old,has_new,_),text)=
+            step(&mut picker,&mut focus,&state,&[],vec![],false,true);
+        assert!(!has_old&&!has_new);
+        assert_eq!(nav,Some((online,0.0)));
+        assert!(text.iter().any(|s|s.contains(t!("No eligible friends"))));
+        focus.current=Some(online);
+        let _=step(&mut picker,&mut focus,&state,&[],contact(at,true),false,false);
+        let _=step(&mut picker,&mut focus,&state,&replacement,vec![],false,false);
+        focus.current=Some(new_id);
+        let ((_,nav,_,_,_),_)=
+            step(&mut picker,&mut focus,&state,&replacement,contact(at,false),false,false);
+        assert!(nav.is_none());
+        assert!(matches!(picker.stage,Stage::Choose));
+        assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(),0);
+
+        // A new independent click after a neutral visible frame works.
+        let _=step(&mut picker,&mut focus,&state,&replacement,vec![],false,true);
+        let ((_,nav,_,_,_),_)=step(&mut picker,&mut focus,&state,&replacement,contact(at,true),false,false);
+        assert!(nav.is_none());
+        let ((_,nav,_,_,_),_)=step(&mut picker,&mut focus,&state,&replacement,contact(at,false),false,false);
+        assert_eq!(nav,Some((back,0.0)));
+        assert!(matches!(picker.stage,Stage::Result(21,LobbyInviteStatus::QueueRejected)));
+        assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(),1);
+
+        // Expiry and cancel/readmission use the original typed recipient;
+        // a stale returned synthetic reply cannot publish another review.
+        assert_eq!(picker.back().unwrap().focus,new_id);
+        let (pending, expired)=test_support::TestPending::pair(scope,21);
+        picker.stage=Stage::Preparing(21,PendingInvite::Test(pending));
+        expired.finish(LobbyInviteResult::Finished(LobbyInviteStatus::Expired));
+        focus.current=Some(back);
+        let ((_,nav,_,_,_),text)=step(&mut picker,&mut focus,&state,&replacement,vec![],true,false);
+        assert_eq!(nav,Some((back,0.0)));
+        assert!(matches!(picker.stage,Stage::Result(21,LobbyInviteStatus::Expired)));
+        assert!(text.iter().any(|s|s.contains(status_label(LobbyInviteStatus::Expired))));
+        expired.finish(LobbyInviteResult::Finished(LobbyInviteStatus::TransportSubmitted));
+        let _=step(&mut picker,&mut focus,&state,&replacement,vec![],false,true);
+        assert!(matches!(picker.stage,Stage::Result(21,LobbyInviteStatus::Expired)));
+        assert_eq!(picker.back().unwrap().focus,new_id);
+        focus.current=Some(new_id);
+        let _=step(&mut picker,&mut focus,&state,&replacement,vec![],false,true);
+        let _=step(&mut picker,&mut focus,&state,&replacement,vec![],false,true);
+        let ((_,nav,_,_,_),_)=step(&mut picker,&mut focus,&state,&replacement,vec![],true,false);
+        assert_eq!(nav,Some((back,0.0)));
+        assert!(matches!(picker.stage,Stage::Result(21,LobbyInviteStatus::QueueRejected)));
+        assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(),2);
+        assert!(cmd_rx.try_recv().is_err(),"no synthetic frame enqueues a real command");
+    }
+
 }
 
 #[cfg(test)]

@@ -1513,4 +1513,99 @@ mod tests {
         let returned = ActivationReview::default().project(&drive,drive_after,Vec::new(),rows(drive_after),true);
         assert!(!returned.intents.contains(&Some(ActivationPick::Save)));
     }
+
+    #[test]
+    fn m58e_device_default_set_off_and_inherited_layer_follow_only_the_exact_parent() {
+        // Same document and IMU, distinct base sets, identically named layer.
+        let document = LayoutDocument::parse(r#""controller_mappings" {
+            "actions" {"Foot" {"title" "Foot"} "Drive" {"title" "Drive"}}
+            "action_layers" {"Aim" {"title" "Aim"}}
+            "preset" {"id" "0" "name" "Foot"}
+            "preset" {"id" "1" "name" "Drive"}
+            "preset" {"id" "2" "name" "Aim"}
+        }"#).unwrap();
+        let app = 81;
+        let base = serde_json::json!({
+            "scope_version":2, "owner":76561197960265735_u64, "account":7,
+            "login_epoch":3, "game":app, "choice":BindingChoice::Auto,
+            "layout_sha256":"a".repeat(64), "copy_sha256":"b".repeat(64),
+            "device":{"backend":"SDL3","id":"fixture","generation":7,"epoch":"fixture",
+                "vendor":1,"product":2,"gyro_source":"synthetic-imu"}
+        });
+        let identity = |name:&str,index:u64| {
+            let mut result=base.clone();
+            result["device"].as_object_mut().unwrap().remove("gyro_source");
+            result["set"]=name.into();
+            result["index"]=index.into();
+            result
+        };
+        let foot=identity("Foot",0);
+        let drive=identity("Drive",1);
+        let mut cfg=GameControllerConfig{gyro_behavior:GyroBehaviorMode::AsRightStick,..Default::default()};
+        let caps=GyroEditorCapabilities{output:GyroOutputCapability::NativePad,activation:Default::default()};
+        let empty=ScopedAxisTuning::default();
+        let device_saved=ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsMouse,..empty};
+        assert!(NativeAxisGroup::set(app,&mut cfg.native_axes,&base,empty,device_saved));
+        let select=|cfg:&mut GameControllerConfig, identity:&serde_json::Value| {
+            cfg.action_set_scope=Some(identity.clone());
+            cfg.action_set_history=vec![identity.clone()];
+            scope_for_document(base.clone(),&document,cfg).unwrap()
+        };
+        let a=select(&mut cfg,&foot);
+        let b=select(&mut cfg,&drive);
+        let la=edit_targets(&a,&document,&cfg)[1].clone();
+        let lb=edit_targets(&b,&document,&cfg)[1].clone();
+        assert_ne!(la,lb);
+        let dormant=ScopedAxisTuning{gyro_gate:Some(ScopedGyroGate{
+            activation:GyroActivation::ButtonHold,button_mask:activation_buttons()[0].1}),
+            gyro_mouse_response:ScopedGyroResponse{sensitivity_pct:Some(137),deadzone_deg_s:Some(8)},
+            ..empty};
+        for target in [&a,&b,&la,&lb] {
+            assert!(NativeAxisGroup::set(app,&mut cfg.native_axes,target,empty,dormant));
+        }
+        let row=|cfg:&GameControllerConfig,target:&serde_json::Value,which:GyroBehaviorMode| {
+            let saved=NativeAxisGroup::desired(app,&cfg.native_axes,target).unwrap();
+            let inherited=inherited_mode(cfg,app,target);
+            let index=GyroBehaviorMode::CHOICES.iter().position(|&m|m==which).unwrap();
+            let rows=choices_for_review(saved,caps,true,inherited,false);
+            if which==GyroBehaviorMode::Inherit {
+                assert_eq!(rows[index].0,format!("{}: {}",t!("Inherit"),inherited.label()));
+            } else {
+                assert_eq!(rows[index].0,which.label());
+            }
+            rows[index].1.unwrap()
+        };
+        let off=row(&cfg,&a,GyroBehaviorMode::Off);
+        assert_eq!(off,ScopedAxisTuning{gyro_mode:ScopedGyroMode::Off,..dormant});
+        assert!(NativeAxisGroup::set(app,&mut cfg.native_axes,&a,dormant,off));
+        // Parent Off must outrank a live device AsMouse, while the other
+        // parent's Inherit still resolves through the device, not the global.
+        for (id,parent,layer,expected) in [
+            (&drive,&b,&lb,GyroBehaviorMode::AsMouse),
+            (&foot,&a,&la,GyroBehaviorMode::Off),
+            (&drive,&b,&lb,GyroBehaviorMode::AsMouse),
+        ] {
+            assert_eq!(select(&mut cfg,id),*parent);
+            assert_eq!(edit_targets(parent,&document,&cfg),vec![parent.clone(),layer.clone()]);
+            assert_eq!(inherited_mode(&cfg,app,layer),expected);
+            assert_eq!(scoped_gyro_saved(&cfg,app,Some(layer)),Some(GyroBehaviorMode::Inherit));
+            assert_eq!(row(&cfg,layer,GyroBehaviorMode::Inherit),dormant);
+        }
+        let explicit=row(&cfg,&lb,GyroBehaviorMode::AsRightStick);
+        assert!(NativeAxisGroup::set(app,&mut cfg.native_axes,&lb,dormant,explicit));
+        let restored=row(&cfg,&a,GyroBehaviorMode::Inherit);
+        assert_eq!(restored,dormant);
+        assert!(NativeAxisGroup::set(app,&mut cfg.native_axes,&a,off,restored));
+        // A delayed compare/write carrying the retired Off cannot undo the new Inherit.
+        assert!(!NativeAxisGroup::set(app,&mut cfg.native_axes,&a,off,off));
+        assert_eq!(inherited_mode(&cfg,app,&la),GyroBehaviorMode::AsMouse);
+        let encoded=serde_json::to_vec(&cfg.native_axes).unwrap();
+        cfg.native_axes=serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(NativeAxisGroup::desired(app,&cfg.native_axes,&base),Some(device_saved));
+        for target in [&a,&b,&la] {
+            assert_eq!(NativeAxisGroup::desired(app,&cfg.native_axes,target),Some(dormant));
+        }
+        assert_eq!(NativeAxisGroup::desired(app,&cfg.native_axes,&lb),Some(explicit));
+        assert_eq!(cfg.gyro_behavior,GyroBehaviorMode::AsRightStick);
+    }
 }

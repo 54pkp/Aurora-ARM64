@@ -996,6 +996,74 @@ mod tests {
     }
 
     #[test]
+    fn m57g_long_report_body_scroll_retires_old_back_contact_at_large_scale() {
+        use egui::{Event, Modifiers, PointerButton};
+        let text = format!("Échec\n{}\n{}\n{}", "ошибка/".repeat(48),
+            "重试".repeat(128), "x".repeat(400));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(570.0, 420.0));
+        let back = guide_row_id("help-detail-back");
+        for (width, scale) in [(238.0, 1.0), (192.0, 1.5), (169.0, 2.25)] {
+            let theme = ui::Theme::daylight();
+            let clip = Rect::from_min_size(pos2(50.0, 40.0), vec2(width, 238.0));
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            let style = ActionStyle { min_height: 44.0 * scale, gap: 12.0,
+                font: 17.0 * scale, pad_x: 7.0, pad_y: 4.0, radius: 2.0, emphasize_focus: false };
+            let mut tick = 0;
+            let mut frame = |scroll: f32, events: Vec<Event>| {
+                tick += 1;
+                let mut outcome = (false, false);
+                let mut actual = Rect::NOTHING;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(screen), time: Some(f64::from(tick) / 10.0),
+                    events, ..Default::default()
+                }, |ui| {
+                    let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+                    panel.set_clip_rect(clip);
+                    focus.begin(&panel, None, false);
+                    let mut rows = super::super::DrawerRows {
+                        ui: &panel, theme: &theme, focus: &mut focus, y: clip.top() - scroll,
+                        s: scale, clip, span: clip.x_range(), active: true, place: Place::Page,
+                        open_style: true,
+                    };
+                    draw_report_body(&mut rows, &text);
+                    let top = rows.y;
+                    outcome = draw_action(&mut rows, back, "Retour", true, style);
+                    actual = Rect::from_min_max(pos2(clip.left(), top),
+                        pos2(clip.right(), rows.y - style.gap));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+                let body = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(body) if body.galley.job.text == text => Some(body),
+                    _ => None,
+                });
+                let body_complete = body.is_some_and(|body| !body.galley.elided
+                    && body.galley.rows.len() > 4
+                    && body.galley.rows.iter().all(|row| row.rect().width() <= width + 1.0));
+                assert!(output.platform_output.commands.is_empty());
+                (outcome, actual, body_complete)
+            };
+            let (first, below, complete) = frame(0.0, vec![]);
+            assert_eq!(first, (false, false));
+            assert!(complete, "the long multilingual issue is not elided");
+            let scroll = below.center().y - clip.center().y;
+            let (shown, rect, complete) = frame(scroll, vec![]);
+            assert_eq!(shown, (false, true));
+            assert!(complete && clip.contains_rect(rect));
+            let point = rect.center();
+            let touch = |pressed| Event::PointerButton { pos: point, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE };
+            assert_eq!(frame(scroll, vec![Event::PointerMoved(point), touch(true)]).0, (false, true));
+            let (stale, relocated, _) = frame(scroll + 8.0, vec![touch(false)]);
+            assert!(relocated.contains(point) && relocated != rect);
+            assert_eq!(stale, (false, true), "a drag/reflow while reading cannot leave this draft");
+            assert_eq!(frame(scroll + 8.0, vec![touch(true)]).0, (false, true));
+            assert_eq!(frame(scroll + 8.0, vec![touch(false)]).0, (true, true));
+        }
+    }
+
+    #[test]
     fn w51_help_report_action_fits_a_short_view_without_slice_reflow() {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();

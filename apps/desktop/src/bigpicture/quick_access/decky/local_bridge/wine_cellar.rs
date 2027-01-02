@@ -1421,6 +1421,13 @@ fn is_valid_catalog_entry(entry: &CompatToolEntry) -> bool {
 /// rejecting symlinks, non-directories, unsafe names, broken VDF layouts, and
 /// folders missing a valid regular `proton` launcher script.
 pub(super) fn scan_compat_tool_dir(steam_root: &Path) -> Result<CompatDirScan, CompatWriteError> {
+    scan_compat_tool_dir_with(steam_root, local::compat::compat_registration_candidates)
+}
+
+fn scan_compat_tool_dir_with(
+    steam_root: &Path,
+    discover: impl FnOnce(&Path) -> Vec<local::compat::CompatTool>,
+) -> Result<CompatDirScan, CompatWriteError> {
     let compat_root = match verified_compat_tools_dir(steam_root) {
         Ok(dir) => dir,
         Err(CompatWriteError::UnverifiedCompatRoot) => {
@@ -1451,8 +1458,8 @@ pub(super) fn scan_compat_tool_dir(steam_root: &Path) -> Result<CompatDirScan, C
         }
         Err(err) => return Err(err),
     };
-    let discovered: Vec<CompatToolEntry> = local::compat::compat_tools(steam_root)
-        .iter()
+    let (unique, _) = unambiguous_catalog_candidates(discover(steam_root));
+    let discovered: Vec<CompatToolEntry> = unique.iter()
         .map(CompatToolEntry::from)
         .filter(is_valid_catalog_entry)
         .collect();
@@ -1532,16 +1539,43 @@ pub(super) fn installed_tools(
     build_installed_tools(snapshot_tools, steam_root, false)
 }
 
+// A first-by-name inventory loses competing registrations. Inspect all
+// current candidates before filtering by availability or bounding the list;
+// neither a different architecture nor a stale page hint can break a tie.
+fn unambiguous_catalog_candidates(
+    candidates: Vec<local::compat::CompatTool>,
+) -> (Vec<local::compat::CompatTool>, BTreeSet<String>) {
+    let mut seen = BTreeSet::new();
+    let mut ambiguous = BTreeSet::new();
+    for tool in &candidates {
+        let key = tool.name.to_ascii_lowercase();
+        if !seen.insert(key.clone()) { ambiguous.insert(key); }
+    }
+    let unique = candidates.into_iter().filter(|tool|
+        !ambiguous.contains(&tool.name.to_ascii_lowercase())).collect();
+    (unique, ambiguous)
+}
+
 fn build_installed_tools(
     snapshot_tools: Option<&Value>,
     steam_root: Option<&Path>,
     require_live_snapshot: bool,
 ) -> Vec<CompatToolEntry> {
+    let candidates = steam_root.map(local::compat::compat_registration_candidates)
+        .unwrap_or_default();
+    build_installed_tools_from_candidates(snapshot_tools, candidates, require_live_snapshot)
+}
+
+fn build_installed_tools_from_candidates(
+    snapshot_tools: Option<&Value>,
+    candidates: Vec<local::compat::CompatTool>,
+    require_live_snapshot: bool,
+) -> Vec<CompatToolEntry> {
     let mut entries: Vec<CompatToolEntry> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-
-    if let Some(root) = steam_root {
-        for discovered in local::compat::compat_tools(root) {
+    let (unique, ambiguous) = unambiguous_catalog_candidates(candidates);
+    {
+        for discovered in unique {
             if entries.len() >= protocol::MAX_TOOLS {
                 break;
             }
@@ -1589,7 +1623,7 @@ fn build_installed_tools(
                 continue;
             }
             let key = name.to_ascii_lowercase();
-            if seen.insert(key) {
+            if !ambiguous.contains(&key) && seen.insert(key) {
                 entries.push(CompatToolEntry {
                     name: name.to_owned(),
                     display: display.to_owned(),
@@ -1737,6 +1771,10 @@ pub(super) fn compat_tools_snapshot(
         return None;
     }
     let discovered = build_installed_tools(snapshot_tools, steam_root, root_verified);
+    Some(project_compat_tools(discovered))
+}
+
+fn project_compat_tools(discovered: Vec<CompatToolEntry>) -> Value {
     let mut rows = Vec::with_capacity(discovered.len().min(protocol::MAX_TOOLS));
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for entry in discovered {
@@ -1756,7 +1794,7 @@ pub(super) fn compat_tools_snapshot(
             }));
         }
     }
-    Some(Value::Array(rows))
+    Value::Array(rows)
 }
 
 /// The backend maintains its installed-management inventory separately. Only
@@ -3972,5 +4010,90 @@ mod m29c_readback_visit_tests {
             None
         );
         assert!(book.latest.is_none(), "readback error must clear diagnostic");
+    }
+
+    #[test]
+    fn m57g_wine_cellar_refresh_refuses_collapsed_same_name_architecture_rows() {
+        const KEY: &str = "fixture-proton";
+        let root = tempfile::tempdir().unwrap();
+        let steam = root.path().join("steam");
+        let dirs = steam.join("compatibilitytools.d");
+        fs::create_dir_all(steam.join("steamapps")).unwrap();
+        let fixture = |leaf: &str, name: &str, display: &str, machine: u16| {
+            let dir = dirs.join(leaf);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("compatibilitytool.vdf"), format!(
+                r#""compatibilitytools" {{ "compat_tools" {{ "{name}" {{ "install_path" "." "display_name" "{display}" }} }} }}"#
+            )).unwrap();
+            // A synthetic header only: never execute any launcher or set its permissions.
+            let mut header = [0u8; 120];
+            header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            header[16..18].copy_from_slice(&3u16.to_le_bytes());
+            header[18..20].copy_from_slice(&machine.to_le_bytes());
+            header[20] = 1; header[32] = 64; header[52] = 64; header[54] = 56; header[56] = 1;
+            fs::write(dir.join("proton"), header).unwrap();
+            dir
+        };
+        let x86 = fixture("A-x86",KEY,"Fixture same display",62);
+        let arm = fixture("B-arm64",KEY,"Fixture same display",183);
+        let other = fixture("C-other","fixture-distinct","Fixture same display",183);
+        // Explicit synthetic roots: never consult host discovery directories.
+        let discover = || local::compat::compat_registration_candidates_in(&steam,[dirs.clone()]);
+        let initial = discover();
+        let scan = || scan_compat_tool_dir_with(&steam, |_| discover()).unwrap();
+        let scanned = scan();
+        assert!(scanned.tools.iter().all(|entry| entry.name != KEY));
+        assert!(scanned.rejected_entries.iter().any(|leaf| leaf == "A-x86"));
+        assert!(scanned.rejected_entries.iter().any(|leaf| leaf == "B-arm64"));
+        assert_eq!(initial.iter().filter(|entry| entry.name.eq_ignore_ascii_case(KEY)).count(), 2);
+        assert!(initial.iter().all(|entry| entry.is_available_on_disk()));
+        let hints = json!([
+            {"strToolName": KEY, "strDisplayName": "Old wrong label"},
+            {"strToolName": "fixture-distinct", "strDisplayName": "Old distinct label"}
+        ]);
+        let read = |candidates| build_installed_tools_from_candidates(Some(&hints),candidates,true);
+        let write_context = |candidates| build_installed_tools_from_candidates(Some(&hints),candidates,false);
+        for rows in [initial.clone(), initial.into_iter().rev().collect()] {
+            let live = read(rows.clone());
+            assert!(live.iter().all(|entry| !entry.name.eq_ignore_ascii_case(KEY)));
+            assert_eq!(live.len(),1);
+            assert_eq!(live[0].dir.as_deref().unwrap().canonicalize().unwrap(),other.canonicalize().unwrap());
+            assert!(write_context(rows.clone()).iter().all(|entry| !entry.name.eq_ignore_ascii_case(KEY)));
+            let initial = project_compat_tools(live);
+            let refresh = project_compat_tools(build_installed_tools_from_candidates(None,rows,true));
+            assert_eq!(initial,refresh);
+            assert_eq!(refresh.as_array().unwrap()[0]["strToolName"], "fixture-distinct");
+        }
+
+        // Losing the x86 installation refreshes the one surviving physical
+        // registration without inheriting the obsolete label or directory.
+        fs::rename(&x86, root.path().join("retired-x86")).unwrap();
+        let live = read(discover());
+        let row=live.iter().find(|entry| entry.name == KEY).unwrap();
+        assert_eq!(row.dir.as_deref().unwrap().canonicalize().unwrap(),arm.canonicalize().unwrap());
+        assert_ne!(row.display,"Old wrong label");
+        assert!(scan().tools.iter().any(|entry| entry.name == KEY));
+        assert_eq!(project_compat_tools(live),project_compat_tools(
+            build_installed_tools_from_candidates(None,discover(),true)));
+        // Removing the actual launcher means no current claim, even while
+        // the stale hint still describes the same name.
+        fs::rename(arm.join("proton"),root.path().join("retired-arm-launcher")).unwrap();
+        assert!(read(discover()).iter().all(|entry| entry.name != KEY));
+        assert!(scan().tools.iter().all(|entry| entry.name != KEY));
+
+        let non_proton = dirs.join("D-native");
+        fs::create_dir_all(&non_proton).unwrap();
+        fs::write(non_proton.join("native"), b"synthetic never executed").unwrap();
+        fs::write(non_proton.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "native-fixture" { "install_path" "." "commandline" "/native %verb%" "display_name" "Native current" } } }"#).unwrap();
+        let malformed = dirs.join("E-broken");
+        fs::create_dir_all(&malformed).unwrap();
+        fs::write(malformed.join("compatibilitytool.vdf"), b"invalid {").unwrap();
+        let live = read(discover());
+        assert!(live.iter().any(|entry| entry.name == "native-fixture"));
+        assert!(!write_context(discover()).iter().any(|entry| entry.name == "native-fixture"));
+        assert!(live.iter().all(|entry| entry.name != KEY && entry.name != "E-broken"));
+        assert_eq!(project_compat_tools(live),project_compat_tools(
+            build_installed_tools_from_candidates(None,discover(),true)));
     }
 }

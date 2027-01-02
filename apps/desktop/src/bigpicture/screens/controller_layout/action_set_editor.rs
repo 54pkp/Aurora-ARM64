@@ -966,4 +966,50 @@ mod tests{
         assert_eq!(reopened.write(), original);
     }
 
+
+    #[test]
+    fn m58e_rename_same_name_layers_cancel_without_retargeting_the_base() {
+        let mut original = duplicate_title_document();
+        let base = PrivateSetOperation::Rename("Walk".into());
+        let walk = Operation::RenameLayer {
+            parent: "Walk".into(),
+            key: "AuroraLayer_1".into(),
+        };
+        let drive = Operation::RenameLayer {
+            parent: "Drive".into(),
+            key: "AuroraLayer_2".into(),
+        };
+        let peers = original.editable_action_sets().unwrap();
+        original.rename_action_set("Drive", "第二个操作集").unwrap();
+        let current = original.editable_action_sets().unwrap();
+        assert!(private_set_title_ok(&peers, &base, "准备重命名"));
+        assert!(!private_set_title_ok(&current, &base, "第二个操作集"));
+        assert!(!private_set_title_ok(&current, &PrivateSetOperation::Rename("retired".into()), "准备重命名"));
+        let original_caption = base_rename_target_caption(&original, "Walk", "Scope").unwrap();
+        assert_ne!(walk.target_label(&original), drive.target_label(&original));
+        assert_eq!(walk.draft(&original), drive.draft(&original));
+        assert_ne!(walk.stable_id(), drive.stable_id());
+
+        // A candidate is only checked against a copy; Cancel abandons that
+        // copy. It cannot change either set's document or take the peer row.
+        let before = original.write();
+        let mut preview = original.clone();
+        preview.rename_action_set("Walk", "准备重命名").unwrap();
+        assert_eq!(drive.draft(&preview), drive.draft(&original));
+        assert_eq!(
+            base_rename_target_caption(&original, "Walk", "Scope").as_deref(),
+            Some(original_caption.as_str())
+        );
+        drop(preview);
+        assert_eq!(original.write(), before);
+
+        let mut reordered = document_rows(&original);
+        reordered.reverse();
+        assert_eq!(exact_private_cancel_row(&walk, &reordered), Some(walk.clone()));
+        reordered.retain(|(op, _, _)| op != &walk);
+        assert!(reordered.iter().any(|(op, _, enabled)| op == &drive && *enabled));
+        assert!(exact_private_cancel_row(&walk, &reordered).is_none());
+    }
+
+
 }

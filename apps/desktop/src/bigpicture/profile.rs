@@ -4848,6 +4848,25 @@ fn edit_badge(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
     y
 }
 
+// Project only the last confirmed snapshot. The raw choices remain the
+// editing and write/readback baseline, even under a stricter profile cap.
+#[derive(Clone, Copy)]
+struct ProfilePrivacyPresentation {
+    games: u8,
+    inventory: u8,
+    friends: u8,
+}
+
+impl ProfilePrivacyPresentation {
+    fn from_confirmed(p: ProfilePrivacy) -> Self {
+        Self {
+            games: p.games.min(p.profile),
+            inventory: p.inventory.min(p.profile),
+            friends: p.friends.min(p.profile),
+        }
+    }
+}
+
 fn privacy_focus_return(current: Id, privacy: Option<ProfilePrivacy>, refresh: bool, enabled: bool) -> Option<Id> {
     let id = |key| Id::unique(key);
     let fields = ["bp-priv-profile", "bp-priv-games", "bp-priv-playtime", "bp-priv-friends",
@@ -4860,7 +4879,7 @@ fn privacy_focus_return(current: Id, privacy: Option<ProfilePrivacy>, refresh: b
         return fields.into_iter().any(|field| current == id(field))
             .then_some(if refresh { id("bp-priv-refresh") } else { rail });
     }
-    if let Some(p) = privacy {
+    if let Some(p) = privacy.map(ProfilePrivacyPresentation::from_confirmed) {
         if current == id("bp-priv-playtime") && p.games <= 1 { return Some(id("bp-priv-games")); }
         if current == id("bp-priv-gifts") && p.inventory <= 1 { return Some(id("bp-priv-inv")); }
     }
@@ -4906,8 +4925,8 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
             f.app.client.send(Command::LoadProfileEdit { language: lang() });
         }
     }
-    if observed.is_none() { return y; }
-    let before = d.privacy;
+    let Some(before) = observed else { return y };
+    let presentation = ProfilePrivacyPresentation::from_confirmed(before);
     let p: &mut ProfilePrivacy = &mut d.privacy;
 
     let vis_label = |v: u8| match v {
@@ -4929,32 +4948,32 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
     }
     let top = p.profile;
 
-    let d2 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-games"), t!("Game details"), t!("The games you own, your playtime and achievements."), vis_label(p.games), enabled, true);
+    let d2 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-games"), t!("Game details"), t!("The games you own, your playtime and achievements."), vis_label(presentation.games), enabled, true);
     if d2 != 0 {
         step_vis(&mut p.games, top, d2);
     }
     let mut hide_time = p.playtime == 1;
-    if p.games > 1 {
+    if presentation.games > 1 {
         let dt = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-playtime"), t!("Always keep my total playtime private"), "", if hide_time { t!("On") } else { t!("Off") }, enabled, true);
-        if dt != 0 {
+        if dt != 0 && p.games > 1 {
             hide_time = !hide_time;
             p.playtime = if hide_time { 1 } else { p.games };
         }
     }
 
-    let d3 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-friends"), t!("Friends list"), t!("Who can see your friends."), vis_label(p.friends), enabled, true);
+    let d3 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-friends"), t!("Friends list"), t!("Who can see your friends."), vis_label(presentation.friends), enabled, true);
     if d3 != 0 {
         step_vis(&mut p.friends, top, d3);
     }
 
-    let d4 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-inv"), t!("Inventory"), t!("Your items, trading cards and gifts."), vis_label(p.inventory), enabled, true);
+    let d4 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-inv"), t!("Inventory"), t!("Your items, trading cards and gifts."), vis_label(presentation.inventory), enabled, true);
     if d4 != 0 {
         step_vis(&mut p.inventory, top, d4);
     }
     let mut hide_gifts = p.gifts == 1;
-    if p.inventory > 1 {
+    if presentation.inventory > 1 {
         let dg = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-gifts"), t!("Always keep Steam Gifts private"), "", if hide_gifts { t!("On") } else { t!("Off") }, enabled, true);
-        if dg != 0 {
+        if dg != 0 && p.inventory > 1 {
             hide_gifts = !hide_gifts;
             p.gifts = if hide_gifts { 1 } else { p.inventory };
         }
@@ -5578,6 +5597,36 @@ mod tests {
         assert!(write.expire(now + Duration::from_secs(30)));
         assert!(!write.received_save(now));
         assert_eq!(write.received_read(Some(desired)), Some(true));
+    }
+
+    #[test]
+    fn m58n_privacy_presentation_caps_only_effective_child_visibility() {
+        let raw = ProfilePrivacy {
+            profile: 2, games: 3, inventory: 1, friends: 3,
+            playtime: 3, gifts: 1, comments: 0,
+        };
+        let display = ProfilePrivacyPresentation::from_confirmed(raw);
+        assert_eq!((display.games, display.inventory, display.friends), (2, 1, 2));
+        assert_eq!((raw.games, raw.inventory, raw.friends), (3, 1, 3));
+    }
+
+    #[test]
+    fn m58n_privacy_focus_falls_back_only_for_hidden_confirmed_children() {
+        let private = ProfilePrivacy {
+            profile: 1, games: 3, inventory: 3, friends: 3,
+            playtime: 3, gifts: 3, comments: 0,
+        };
+        let playtime = Id::unique("bp-priv-playtime");
+        let gifts = Id::unique("bp-priv-gifts");
+        assert_eq!(privacy_focus_return(playtime, Some(private), false, true),
+            Some(Id::unique("bp-priv-games")));
+        assert_eq!(privacy_focus_return(gifts, Some(private), false, true),
+            Some(Id::unique("bp-priv-inv")));
+        assert_eq!(privacy_focus_return(playtime, Some(private), true, false),
+            Some(Id::unique("bp-priv-refresh")));
+        let friends_only = ProfilePrivacy { profile: 2, ..private };
+        assert_eq!(privacy_focus_return(playtime, Some(friends_only), false, true), None);
+        assert_eq!(privacy_focus_return(gifts, Some(friends_only), false, true), None);
     }
 
     #[test]

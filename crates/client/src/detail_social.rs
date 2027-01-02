@@ -48,7 +48,10 @@ fn authenticated(conn: &Connection, owner: SteamId) -> bool {
 fn clean_friends(rows: Vec<proto::c_player_get_friends_gameplay_info_response::FriendsGameplayInfo>) -> Vec<FriendGameplay> {
     let mut seen = std::collections::HashSet::new();
     rows.into_iter().filter_map(|r| {
-        let steam_id = r.steamid.filter(|id| *id != 0 && seen.insert(*id))?;
+        // Apply the existing persona lower-bound before charging the row
+        // budget too; malformed nonzero account placeholders must not hide
+        // a subsequent real friend in a capped gameplay group.
+        let steam_id = r.steamid.filter(|id| *id > model::account_to_steam_id(0) && seen.insert(*id))?;
         Some(FriendGameplay { steam_id, minutes_played:r.minutes_played.unwrap_or(0), minutes_played_forever:r.minutes_played_forever.unwrap_or(0) })
     }).take(MAX_FRIENDS).collect()
 }
@@ -91,16 +94,37 @@ fn request_personas(conn:&Connection, ids:impl IntoIterator<Item=SteamId>) {
     if !ids.is_empty() { let _=conn.send(net::emsg::CLIENT_REQUEST_FRIEND_DATA,&proto::CMsgClientRequestFriendData { persona_state_requested:Some(0x1fff), friends:ids }); }
 }
 
-pub(crate) async fn load_friends(conn:Connection, owner:SteamId, app_id:AppId, sink:Sink) {
-    let result = if app_id == 0 || !authenticated(&conn,owner) { Err("Detail session unavailable".into()) } else {
-        conn.call::<_, CPlayerGetFriendsGameplayInfoResponse>("Player.GetFriendsGameplayInfo#1", &CPlayerGetFriendsGameplayInfoRequest { appid:Some(app_id), ..Default::default() }).await
-            .map(friends_response).map_err(|e| e.to_string())
+// The exact request AppID belongs to this completion, not the currently
+// visible page. Both the read and persona tail share the same live authority.
+async fn friends_job<A, F, R, P, S>(owner: SteamId, app_id: AppId,
+    authority: A, fetch: F, personas: P, emit: S)
+where A: Fn() -> bool,
+    F: FnOnce(CPlayerGetFriendsGameplayInfoRequest) -> R,
+    R: std::future::Future<Output = Result<CPlayerGetFriendsGameplayInfoResponse, net::Error>>,
+    P: FnOnce(&FriendsGameplayInfo), S: FnOnce(Event),
+{
+    let result = if app_id == 0 || !authority() { Err("Detail session unavailable".into()) } else {
+        fetch(CPlayerGetFriendsGameplayInfoRequest { appid: Some(app_id), ..Default::default() })
+            .await.map(friends_response).map_err(|e| e.to_string())
     };
-    if !authenticated(&conn,owner) { return; }
-    if let Ok(r) = &result {
-        request_personas(&conn, gameplay_persona_candidates(r));
-    }
-    sink(Event::DetailFriendsGameplay { owner, app_id, result });
+    if !authority() { return; }
+    if let Ok(r) = &result { personas(r); }
+    // The synchronous persona-send tail can observe a closed transport.
+    // Do not publish the gameplay result after that authority was retired.
+    if !authority() { return; }
+    emit(Event::DetailFriendsGameplay { owner, app_id, result });
+}
+
+pub(crate) async fn load_friends(conn:Connection, owner:SteamId, app_id:AppId, sink:Sink) {
+    friends_job(owner, app_id, || authenticated(&conn,owner),
+        |request| {
+            let conn = &conn;
+            async move { conn.call::<_, CPlayerGetFriendsGameplayInfoResponse>(
+                "Player.GetFriendsGameplayInfo#1", &request).await }
+        },
+        |r| request_personas(&conn, gameplay_persona_candidates(r)),
+        |e| sink(e),
+    ).await;
 }
 
 fn event_app(event:&UserNewsEvent, app_id:AppId) -> bool {
@@ -1410,4 +1434,83 @@ mod tests {
         assert_eq!(rows[3], refresh[0], "wire order and repeats cannot change the projected rollup");
         assert!(collect(vec![ach(99u32, actor, &["ACH_A"])]).await.unwrap().is_empty());
     }
+
+    #[test]
+    fn m57h_invalid_gameplay_rows_cannot_consume_the_real_friend_budget() {
+        use proto::c_player_get_friends_gameplay_info_response::FriendsGameplayInfo as Wire;
+        let id = model::account_to_steam_id;
+        let mut invalid: Vec<_> = (1..=MAX_FRIENDS as u64)
+            .map(|steamid| Wire { steamid: Some(steamid), ..Default::default() }).collect();
+        invalid.push(Wire { steamid: Some(id(0)), ..Default::default() });
+        invalid.push(Wire { steamid: None, ..Default::default() });
+        invalid.extend([
+            Wire { steamid: Some(id(7)), minutes_played: Some(12), minutes_played_forever: Some(123) },
+            Wire { steamid: Some(id(7)), minutes_played: Some(999), ..Default::default() },
+            Wire { steamid: Some(id(8)), minutes_played: Some(22), ..Default::default() },
+        ]);
+        let info = friends_response(CPlayerGetFriendsGameplayInfoResponse {
+            in_game: invalid, ..Default::default()
+        });
+        assert_eq!(info.in_game, vec![
+            FriendGameplay { steam_id: id(7), minutes_played: 12, minutes_played_forever: 123 },
+            FriendGameplay { steam_id: id(8), minutes_played: 22, minutes_played_forever: 0 },
+        ]);
+        assert_eq!(prioritized_persona_ids(gameplay_persona_candidates(&info)), vec![id(7), id(8)]);
+        assert!(info.owns.is_empty() && info.played_recently.is_empty());
+    }
+
+    #[tokio::test]
+    async fn m57h_gameplay_receipt_is_bound_to_requested_app_and_live_authority() {
+        use std::{cell::{Cell, RefCell}, future::ready};
+        use proto::c_player_get_friends_gameplay_info_response::FriendsGameplayInfo as Wire;
+        let owner = model::account_to_steam_id(999);
+        let id = model::account_to_steam_id;
+        let response = |friend, played| CPlayerGetFriendsGameplayInfoResponse {
+            played_recently: vec![Wire { steamid: Some(friend), minutes_played: Some(played), ..Default::default() }],
+            ..Default::default()
+        };
+        let seen = RefCell::new(Vec::new());
+        let emit = |e| {
+            let Event::DetailFriendsGameplay { owner, app_id, result } = e else { panic!("wrong event"); };
+            seen.borrow_mut().push((owner, app_id, result.unwrap().played_recently[0].steam_id));
+        };
+        let (a_tx, a_rx) = tokio::sync::oneshot::channel();
+        let active_a = Cell::new(true);
+        let active_b = Cell::new(true);
+        let a = friends_job(owner, 42, || active_a.get(), |r| {
+            assert_eq!(r.appid, Some(42));
+            async { Ok(a_rx.await.unwrap()) }
+        }, |rows| assert_eq!(rows.played_recently[0].steam_id, id(7)), emit);
+        let b = async {
+            friends_job(owner, 43, || active_b.get(), |r| {
+                assert_eq!(r.appid, Some(43));
+                ready(Ok(response(id(8), 9)))
+            }, |rows| assert_eq!(rows.played_recently[0].steam_id, id(8)), emit).await;
+            a_tx.send(response(id(7), 8)).unwrap();
+        };
+        tokio::join!(a, b);
+        assert_eq!(*seen.borrow(), [(owner, 43, id(8)), (owner, 42, id(7))]);
+
+        // Offline while awaiting a correlated response: no persona/ticket.
+        let live = Cell::new(true);
+        friends_job(owner, 42, || live.get(), |r| {
+            assert_eq!(r.appid, Some(42));
+            live.set(false);
+            ready(Ok(response(id(7), 100)))
+        }, |_| panic!("retired transport must not hydrate personas"), |_| panic!("retired transport receipt")).await;
+        // Transport closes during the locally admitted persona tail. This
+        // must not leak a positive terminal event after authority is gone.
+        live.set(true);
+        friends_job(owner, 43, || live.get(), |r| {
+            assert_eq!(r.appid, Some(43));
+            ready(Ok(response(id(8), 101)))
+        }, |_| live.set(false), |_| panic!("persona-tail retirement must suppress receipt")).await;
+        assert_eq!(seen.borrow().len(), 2);
+        // Never contact a worker that is already offline.
+        friends_job(owner, 43, || false, |_| -> std::future::Ready<Result<CPlayerGetFriendsGameplayInfoResponse, net::Error>> {
+            panic!("offline dispatch")
+        }, |_| panic!("offline personas"), |_| panic!("offline receipt")).await;
+    }
+
+
 }
