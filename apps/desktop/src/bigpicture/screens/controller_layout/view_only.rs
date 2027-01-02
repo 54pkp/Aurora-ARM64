@@ -5336,3 +5336,86 @@ fn m50p_chord_display_deduplicates_only_within_each_activator() {
         "same display must not erase distinct raw authored sequences");
 }
 }
+
+#[cfg(test)]
+mod m54i_mode_regressions {
+    use super::*;
+
+    fn empty(scope: ReadOnlyVisit, choice: BindingChoice) -> ViewLayoutSnapshot {
+        ViewLayoutSnapshot {
+            key: scope.back_id(), wake: scope.wake, choice, rows: vec![], details: vec![],
+            document: None, resolved_identity: None, resolved_digest: None, saved_gyro: None,
+            saved_commands: None, saved_rear: None, rear_status: super::super::RearViewReadback::Unknown,
+            source_read: None, rear_device: None, rear_retired: false, pad_input: false,
+            browse_available: false, local_buttons: None, observed_device: None,
+            preview_document: None, preview_identity: None,
+        }
+    }
+
+    fn projection(controller_type: &str, selected_binding: &str) -> DocumentView {
+        let group = |label: &str| DocumentGroup {
+            title: "Same set caption".into(), is_layer: Some(false), mapping_uncertain: false,
+            bindings: vec![DocumentBinding {
+                pad_icon: None, focus_key: None, source: "button_diamond".into(),
+                input: "button_a".into(), label: label.into(), control: None,
+            }],
+        };
+        DocumentView {
+            focus_key: Id::NULL, kind: Some(AuthoredDevice::Xbox), controller_type: controller_type.into(),
+            groups: vec![group("Default"), group(selected_binding)],
+            preset_keys: vec![Some((0, "default".into())), Some((1, "selected".into()))],
+            gamepad_groups: vec![0, 1], desktop_group: None,
+        }
+    }
+
+    #[test]
+    fn m54i_preview_dropout_replacement_return_keeps_only_saved_manual_group() {
+        let opened = ReadOnlyVisit { visit: ViewVisit { owner: 5, game: 42, opened: 19 },
+            wake: None, generation: 9 };
+        let replacement = ReadOnlyVisit { generation: 10, ..opened };
+        let returned = ReadOnlyVisit { generation: 11, ..opened };
+        let selected = ViewSelection { surface: ViewSurface::Gamepad, group: 1 };
+        let desktop = ViewSelection { surface: ViewSurface::Desktop, group: 0 };
+        let community = BindingChoice::Community(54);
+        let preview_name = "Synthetic community option".to_string();
+        let mut preview = empty(opened, community.clone());
+        preview.preview_identity = Some(preview_name.clone());
+        assert!(!preview.device_neutral_empty(), "metadata-only preview must retire on proof loss");
+        let dropout = empty(opened, BindingChoice::Auto);
+        assert!(dropout.device_neutral_empty());
+        assert_eq!(dropout.group_count(selected), 0);
+
+        let staged = projection("controller_xboxone", "unsaved community edit");
+        preview.preview_document = Some(staged.clone());
+        assert!(preview.matches(opened, &community));
+        assert_eq!(preview.group_count(selected), 2);
+        assert_eq!(preview.displayed_document(selected).unwrap().group(selected).unwrap()
+            .bindings[0].label, "unsaved community edit");
+        assert!(preview.displayed_document(desktop).is_none(), "do not show preview as Desktop");
+
+        let mut next = empty(replacement, community.clone());
+        next.preview_identity = Some(preview_name);
+        // Visible caption, bindings, family and ordinal are deliberately identical.
+        next.preview_document = Some(projection("controller_xbox360", "unsaved community edit"));
+        assert!(!preview.same_selected_group(&next, selected), "do not inherit the old group by ordinal");
+        assert!(!preview.matches(replacement, &community), "no stale interaction on replacement");
+        assert!(!preview.matches(returned, &community), "returning kit requires a fresh visit");
+        assert_ne!(opened.surface_id(selected.surface), returned.surface_id(selected.surface));
+
+        // The fresh read-only sheet projects the returned saved manual mapping.
+        let manual = BindingChoice::LocalFile("synthetic-saved.vdf".into());
+        let mut saved = empty(returned, manual.clone());
+        saved.resolved_identity = Some("Synthetic saved manual mapping".into());
+        saved.resolved_digest = Some("fixture-digest".into());
+        let authentic = projection("controller_xboxone", "saved manual mapping");
+        saved.document = Some(authentic.clone());
+        assert!(saved.matches(returned, &manual));
+        assert!(!saved.matches(returned, &community));
+        assert!(!saved.matches(opened, &manual));
+        assert!(!preview.same_selected_group(&saved, selected));
+        assert_eq!(saved.displayed_document(selected).unwrap().group(selected).unwrap()
+            .bindings[0].label, "saved manual mapping");
+        assert_eq!(saved.document.as_ref(), Some(&authentic));
+        assert_eq!(preview.preview_document.as_ref(), Some(&staged));
+    }
+}

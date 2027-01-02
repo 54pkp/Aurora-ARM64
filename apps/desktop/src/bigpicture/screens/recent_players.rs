@@ -715,75 +715,7 @@ pub(super) fn draw(
         if !on_screen {
             continue;
         }
-        let p = ui.painter().with_clip_rect(rect.intersect(clip));
-        let bg = if hit.focused {
-            SpPalette::FOCUS_BG
-        } else {
-            SpPalette::GREYNEUTRAL_6
-        };
-        let ink = if hit.focused {
-            SpPalette::FOCUS_INK
-        } else {
-            SpPalette::HIGH_EMPHASIS
-        };
-        let sub_ink = if hit.focused {
-            SpPalette::FOCUS_INK.gamma_multiply(0.75)
-        } else {
-            SpPalette::GREYNEUTRAL_11
-        };
-        p.rect_filled(rect, CornerRadius::ZERO, bg);
-
-        let av_side = (row_h - 14.0 * vs).clamp(24.0, 44.0 * vs);
-        let av_rect = Rect::from_min_size(
-            pos2(rect.left() + 10.0 * vs, rect.center().y - av_side * 0.5),
-            vec2(av_side, av_side),
-        );
-        if !w::paint_cover(ui, av_rect, &row.avatar_url, CornerRadius::ZERO) {
-            p.rect_filled(av_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_8);
-        }
-
-        let text_x = av_rect.right() + 12.0 * vs;
-        let caret_reserve = 28.0 * vs;
-        let text_w = (rect.right() - text_x - caret_reserve).max(1.0);
-        if row.subtitle.is_empty() {
-            paint::line(
-                &p,
-                pos2(text_x, rect.center().y),
-                Align2::LEFT_CENTER,
-                &row.name,
-                w::font_semibold(15.5 * vs),
-                ink,
-                text_w,
-            );
-        } else {
-            paint::line(
-                &p,
-                pos2(text_x, rect.top() + row_h * 0.34),
-                Align2::LEFT_CENTER,
-                &row.name,
-                w::font_semibold(15.0 * vs),
-                ink,
-                text_w,
-            );
-            paint::line(
-                &p,
-                pos2(text_x, rect.top() + row_h * 0.69),
-                Align2::LEFT_CENTER,
-                &row.subtitle,
-                w::font(12.5 * vs),
-                sub_ink,
-                text_w,
-            );
-        }
-        paint::line(
-            &p,
-            pos2(rect.right() - 14.0 * vs, rect.center().y),
-            Align2::RIGHT_CENTER,
-            icons::CARET_RIGHT,
-            w::font_medium(15.0 * vs),
-            sub_ink,
-            20.0 * vs,
-        );
+        paint_player_row(ui, rect, clip, row, hit.focused, vs, row_h);
     }
 
     gate.finish(ui);
@@ -792,6 +724,78 @@ pub(super) fn draw(
     }
     sy += rows.len() as f32 * pitch;
     sy - top + 20.0 * vs
+}
+
+fn paint_player_row(ui: &Ui, rect: Rect, clip: Rect, row: &RecentPlayerRow, focused: bool, vs: f32, row_h: f32) {
+    let p = ui.painter().with_clip_rect(rect.intersect(clip));
+    let bg = if focused {
+        SpPalette::FOCUS_BG
+    } else {
+        SpPalette::GREYNEUTRAL_6
+    };
+    let ink = if focused {
+        SpPalette::FOCUS_INK
+    } else {
+        SpPalette::HIGH_EMPHASIS
+    };
+    let sub_ink = if focused {
+        SpPalette::FOCUS_INK.gamma_multiply(0.75)
+    } else {
+        SpPalette::GREYNEUTRAL_11
+    };
+    p.rect_filled(rect, CornerRadius::ZERO, bg);
+
+    let av_side = (row_h - 14.0 * vs).clamp(24.0, 44.0 * vs);
+    let av_rect = Rect::from_min_size(
+        pos2(rect.left() + 10.0 * vs, rect.center().y - av_side * 0.5),
+        vec2(av_side, av_side),
+    );
+    if !w::paint_cover(ui, av_rect, &row.avatar_url, CornerRadius::ZERO) {
+        p.rect_filled(av_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_8);
+    }
+
+    let text_x = av_rect.right() + 12.0 * vs;
+    let caret_reserve = 28.0 * vs;
+    let text_w = (rect.right() - text_x - caret_reserve).max(1.0);
+    if row.subtitle.is_empty() {
+        paint::line(
+            &p,
+            pos2(text_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            &row.name,
+            w::font_semibold(15.5 * vs),
+            ink,
+            text_w,
+        );
+    } else {
+        paint::line(
+            &p,
+            pos2(text_x, rect.top() + row_h * 0.34),
+            Align2::LEFT_CENTER,
+            &row.name,
+            w::font_semibold(15.0 * vs),
+            ink,
+            text_w,
+        );
+        paint::line(
+            &p,
+            pos2(text_x, rect.top() + row_h * 0.69),
+            Align2::LEFT_CENTER,
+            &row.subtitle,
+            w::font(12.5 * vs),
+            sub_ink,
+            text_w,
+        );
+    }
+    paint::line(
+        &p,
+        pos2(rect.right() - 14.0 * vs, rect.center().y),
+        Align2::RIGHT_CENTER,
+        icons::CARET_RIGHT,
+        w::font_medium(15.0 * vs),
+        sub_ink,
+        20.0 * vs,
+    );
 }
 
 #[cfg(test)]
@@ -1566,4 +1570,67 @@ mod tests {
         }
         i18n::set_language(saved_lang);
     }
+
+    #[test]
+    fn m54g_missing_avatar_does_not_cover_the_focused_same_name_rows_action() {
+        use egui::Shape;
+        let ctx = egui::Context::default();
+        // Keep the leaf test independent of OS font discovery. The actual
+        // widget helpers still resolve their named medium/semibold weights.
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        for weight in ["medium", "semibold"] {
+            fonts.families.insert(egui::FontFamily::Name(weight.into()), proportional.clone());
+        }
+        ctx.set_fonts(fonts);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 280.0));
+        let long_name = "Alex Équipe 東京 Spieler ".repeat(12);
+        let a = RecentPlayerRow {
+            steam_id: 76561198000000301,
+            name: long_name.clone(),
+            subtitle: "Joué récemment avec une équipe particulièrement longue".repeat(6),
+            avatar_url: String::new(),
+        };
+        let b = RecentPlayerRow { steam_id: a.steam_id + 1, ..a.clone() };
+        assert_ne!(row_id(a.steam_id), row_id(b.steam_id));
+        for vs in [1.42, 1.5] {
+            let h = (56.0f32 * vs).max(paint::MIN_HIT_TARGET_PX);
+            let row = Rect::from_min_size(pos2(11.0, 55.0), vec2(300.0, h));
+            let clip = view.intersect(Rect::from_min_max(pos2(5.0, 34.0), pos2(328.0, 205.0)));
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() },
+                |ui| paint_player_row(ui, row, clip, &b, true, vs, h),
+            );
+            let painted = out.shapes.clone();
+            textures.finish(&mut out);
+            let fallback = painted.iter().find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_8 => Some((r.rect, s.clip_rect)),
+                _ => None,
+            }).expect("missing avatar must paint its placeholder");
+            assert!(row.contains_rect(fallback.0));
+            assert_eq!(fallback.1, row.intersect(clip));
+            let mut body_text = 0;
+            let mut action = None;
+            for s in painted {
+                let Shape::Text(t) = &s.shape else { continue };
+                if s.clip_rect != row.intersect(clip) { continue; }
+                let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                if t.galley.job.text == icons::CARET_RIGHT {
+                    action = Some(bounds);
+                } else {
+                    assert!(t.galley.elided && t.galley.rows.len() == 1);
+                    assert!(bounds.left() > fallback.0.right());
+                    assert!(bounds.right() <= row.right() - 28.0 * vs + 0.5);
+                    body_text += 1;
+                }
+            }
+            assert_eq!(body_text, 2);
+            let action = action.expect("row still exposes the profile affordance");
+            assert!(action.right() <= row.right() && action.left() >= row.right() - 28.0 * vs);
+            assert!(action.intersects(row.intersect(clip)));
+
+        }
+    }
+
 }

@@ -2115,4 +2115,73 @@ mod tests {
         assert_eq!(engine.tick(&inputs(&["a", "x"]), 10), actions(&["Jump"]));
         assert!(engine.tick(&inputs(&[]), 20).is_empty());
     }
+
+    #[test]
+    fn m54g_same_action_survives_layer_toggle_and_opposite_release_orders() {
+        let regular = |name: &str| ActionBinding::regular(name);
+        let edge = |name: &str| ActionBinding::new(name, ActivatorKind::ReleasePress);
+
+        for held in ["left", "right"] {
+            let mut engine = ActionLayerEngine::new();
+            engine.register_action_set(
+                ActionSet::new("First")
+                    .with_layer(
+                        ActionLayer::new("Aim")
+                            .with_binding("left", regular("Shared"))
+                            .with_binding("right", regular("Shared"))
+                            .with_binding("edge", edge("First release")),
+                    )
+                    .with_layer(ActionLayer::new("Toggle").with_binding("left", regular("Shared"))),
+            );
+            engine.register_action_set(
+                ActionSet::new("Second")
+                    .with_binding("left", regular("Second base"))
+                    .with_binding("new", regular("Independent"))
+                    .with_layer(
+                        ActionLayer::new("Aim")
+                            .with_binding("left", regular("Second overlay"))
+                            .with_binding("right", regular("Second overlay"))
+                            .with_binding("edge", edge("Second release")),
+                    ),
+            );
+
+            assert!(engine.push_layer("Aim"));
+            let old = inputs(&["left", "right", "edge"]);
+            assert_eq!(engine.tick(&old, 1), actions(&["Shared"]));
+            assert!(engine.push_layer("Toggle"));
+            // Identical binding values do not transfer the left input's owner.
+            // The right input, which was not overridden, keeps Shared alive.
+            assert_eq!(engine.active_actions(), &actions(&["Shared"]));
+            assert_eq!(engine.tick(&old, 2), actions(&["Shared"]));
+            assert!(engine.remove_layer("Toggle"));
+            assert_eq!(engine.active_actions(), &actions(&["Shared"]));
+            assert_eq!(engine.tick(&inputs(&[held, "edge"]), 3), actions(&["Shared"]));
+            assert!(engine.tick(&inputs(&["edge"]), 4).is_empty());
+
+            assert_eq!(engine.tick(&old, 5), actions(&["Shared"]));
+            assert!(engine.push_layer("Toggle"));
+            assert!(engine.switch_action_set("Second"));
+            assert!(engine.layer_stack().is_empty(), "a same-named layer is not portable");
+            assert!(engine.active_actions().is_empty());
+            let carried = inputs(&["left", "right", "edge", "new"]);
+            assert_eq!(engine.tick(&carried, 6), actions(&["Independent"]));
+            assert_eq!(
+                engine.tick(&inputs(&["right", "edge", "new"]), 7),
+                actions(&["Independent"]),
+            );
+            assert_eq!(engine.tick(&carried, 8), actions(&["Independent", "Second base"]));
+            assert!(engine.push_layer("Aim"));
+            assert_eq!(engine.tick(&carried, 9), actions(&["Independent", "Second overlay"]));
+
+            // Exercise the engine's actual disconnect/reconnect barrier, not an OS focus event.
+            engine.on_disconnect();
+            assert!(engine.active_actions().is_empty());
+            assert!(engine.tick(&carried, 10).is_empty(), "first held sample must not fire");
+            assert!(engine.tick(&inputs(&["right", "edge", "new"]), 11).is_empty());
+            assert_eq!(engine.tick(&carried, 12), actions(&["Second overlay"]));
+            assert!(engine.tick(&inputs(&[]), 13).is_empty(), "no stale release pulse");
+            assert!(engine.tick(&inputs(&["edge"]), 14).is_empty());
+            assert_eq!(engine.tick(&inputs(&[]), 15), actions(&["Second release"]));
+        }
+    }
 }

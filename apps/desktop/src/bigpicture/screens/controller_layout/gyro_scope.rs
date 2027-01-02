@@ -1373,4 +1373,58 @@ mod tests {
         assert_eq!(next.gyro_gate,original.gyro_gate);
         assert_eq!(next.gyro_stick_response,original.gyro_stick_response);
     }
+
+    #[test]
+    fn m54i_activation_restaged_after_cancel_requires_a_fresh_frame_and_exact_saved_value() {
+        // All identities/values are synthetic. The two sets intentionally
+        // share the same initial tuning and physical button.
+        let first = serde_json::json!({"gyro_set_version":1,"set":"First","index":0});
+        let second = serde_json::json!({"gyro_set_version":1,"set":"Second","index":1});
+        let caps = GyroEditorCapabilities {
+            output: GyroOutputCapability::NativePad,
+            activation: GyroActivationCapabilities::default(),
+        };
+        let mask = activation_buttons()[0].1;
+        let original = ScopedAxisTuning { gyro_mode: ScopedGyroMode::AsMouse, ..Default::default() };
+        let gate = |activation| ScopedAxisTuning {
+            gyro_gate: Some(ScopedGyroGate { activation, button_mask: mask }), ..original
+        };
+        let held = gate(GyroActivation::ButtonHold);
+        let inverse = gate(GyroActivation::ButtonNotHeld);
+        let mut review = ActivationReview::default();
+        let stage = |review: &mut ActivationReview, scope, next, frame| {
+            assert!(review.stage_candidate(scope, original, next, caps, true, false, frame));
+            let choices = || choices_for(original, caps, true, GyroBehaviorMode::Inherit);
+            let rows = review.project(scope, original, Vec::new(), choices(), true);
+            let save = rows.intents.iter().filter(|row| **row == Some(ActivationPick::Save)).count();
+            assert_eq!(save, 1);
+            assert!(matches!(rows.intents[rows.selected], Some(ActivationPick::Stage(_))));
+        };
+        stage(&mut review, &first, held, 30);
+        assert_eq!(review.save_candidate_for(&second, original, caps, true, false, 31), None);
+        review.retarget();
+        assert_eq!(review.save_candidate_for(&first, original, caps, true, false, 31), None);
+        stage(&mut review, &second, inverse, 31);
+        // Even if a stale/duplicated selected-row request reaches the chooser
+        // twice this frame, it cannot acquire Save authority for the new set.
+        for _ in 0..2 {
+            assert_eq!(review.save_candidate_for(&second, original, caps, true, false, 31), None);
+        }
+        // A later request still cannot rebase a draft onto changed saved data.
+        assert_eq!(review.save_candidate_for(&second, held, caps, true, false, 32), None);
+        assert_eq!(review.save_candidate_for(&first, original, caps, true, false, 32), None);
+        // Holding/repeating the pending row over multiple frames remains Stage,
+        // including after focus-owner revision changes. A repeated pad press
+        // cannot reinterpret that row as Save.
+        for frame in 32..=34 {
+            let rows = review.project(&second, original, Vec::new(),
+                choices_for(original, caps, true, GyroBehaviorMode::Inherit), true);
+            let Some(ActivationPick::Stage(_)) = rows.intents[rows.selected] else {
+                panic!("repeated pad confirm on the selected pending row became a write intent");
+            };
+            stage(&mut review, &second, inverse, frame);
+            assert_eq!(review.save_candidate_for(&second, original, caps, true, false, frame), None);
+        }
+        assert_eq!(review.save_candidate_for(&second, original, caps, true, false, 35), Some(inverse));
+    }
 }

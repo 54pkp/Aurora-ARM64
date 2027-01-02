@@ -616,49 +616,86 @@ pub(crate) fn paint_news_art(p: &Painter, rect: Rect, id: TextureId, pixels: Vec
     let dest = rect.width() / rect.height();
     let extent = vec2((dest / source).min(1.0), (source / dest).min(1.0));
     let uv = Rect::from_center_size(pos2(0.5, 0.5), extent);
-    p.image(id, rect, uv, Color32::WHITE);
-    record_footer_underlay(p, rect);
+    let index = p.image(id, rect, uv, Color32::WHITE);
+    record_footer_underlay(p, index);
     true
 }
 
-// Draw-only eligibility: a successfully loaded, actually painted news image
-// overlapping the reserved footer. Never infer a backdrop from the page name,
-// obsolete texture, a screenshot, or an earlier layout pass.
+// Draw-only eligibility. Home's live lower-pane motion can rewrite, fade,
+// clip or retire shapes after the source painter has returned. Keep only the
+// current-pass draw identity and its material signature, never a snapshot.
+#[derive(Clone, Copy, PartialEq)]
+struct FooterMaterial {
+    texture: TextureId,
+    colors: [Color32; 4],
+    uv: [Pos2; 4],
+}
+
+#[derive(Clone, Copy)]
+struct FooterInk {
+    layer: egui::layers::LayerId,
+    index: egui::layers::ShapeIdx,
+    material: FooterMaterial,
+}
+
 #[derive(Clone)]
 struct FooterUnderlay {
     pass: u64,
-    visible: Vec<Rect>,
+    ink: Vec<FooterInk>,
 }
 
 fn footer_underlay_id(p: &Painter) -> egui::Id {
     egui::Id::unique(("steam-home-footer-underlay", p.ctx().viewport_id()))
 }
 
-fn record_footer_underlay(p: &Painter, rect: Rect) {
+fn footer_material(shape: &egui::epaint::ClippedShape) -> Option<(FooterMaterial, Rect)> {
+    let Shape::Mesh(mesh) = &shape.shape else { return None; };
+    let [a, b, c, d] = mesh.vertices.as_slice() else { return None; };
+    let colors = [a.color, b.color, c.color, d.color];
+    let uv = [a.uv, b.uv, c.uv, d.uv];
+    let bounds = mesh.calc_bounds().intersect(shape.clip_rect);
+    if mesh.indices.len() != 6 || colors.iter().any(|c| c.a() != 255)
+        || !bounds.is_finite() || !bounds.is_positive()
+    {
+        return None;
+    }
+    Some((FooterMaterial { texture: mesh.texture_id, colors, uv }, bounds))
+}
+
+fn record_footer_underlay(p: &Painter, index: egui::layers::ShapeIdx) {
     if !p.is_visible() || p.opacity() < 0.999 { return; }
-    let visible = rect.intersect(p.clip_rect());
+    let layer = p.layer_id();
+    let Some(material) = p.ctx().graphics(|g| {
+        footer_material(g.get(layer)?.all_entries().nth(index.0)?).map(|(ink, _)| ink)
+    }) else { return; };
     let pass = p.ctx().cumulative_pass_nr();
     let id = footer_underlay_id(p);
     p.ctx().data_mut(|d| {
-        let state = d.get_temp_mut_or_insert_with(id, || FooterUnderlay { pass, visible: Vec::new() });
+        let state = d.get_temp_mut_or_insert_with(id, || FooterUnderlay { pass, ink: Vec::new() });
         if state.pass != pass {
-            *state = FooterUnderlay { pass, visible: Vec::new() };
+            *state = FooterUnderlay { pass, ink: Vec::new() };
         }
-        if visible.is_finite() && visible.is_positive() && state.visible.len() < 64 {
-            state.visible.push(visible);
+        if state.ink.len() < 64 {
+            state.ink.push(FooterInk { layer, index, material });
         }
     });
 }
 
 pub(crate) fn footer_underlay_present(p: &Painter, bar: Rect) -> bool {
+    if !bar.is_finite() || !bar.is_positive() { return false; }
     let id = footer_underlay_id(p);
     let pass = p.ctx().cumulative_pass_nr();
-    bar.is_finite() && bar.is_positive() && p.ctx().data(|d| {
-        d.get_temp::<FooterUnderlay>(id).is_some_and(|state| {
-            state.pass == pass && state.visible.iter().any(|r| r.intersect(bar).is_positive())
-        })
-    })
+    let Some(state) = p.ctx().data(|d| d.get_temp::<FooterUnderlay>(id).filter(|s| s.pass == pass))
+    else { return false; };
+    // Read the live paint list after BodyPaint::finish. It may have narrowed
+    // the clip to the lower pane, translated or faded the quad, or removed it.
+    p.ctx().graphics(|g| state.ink.iter().any(|ink| {
+        g.get(ink.layer).and_then(|list| list.all_entries().nth(ink.index.0))
+            .and_then(footer_material)
+            .is_some_and(|(material, bounds)| material == ink.material && bounds.intersect(bar).is_positive())
+    }))
 }
+
 
 // Only the texture painter may extend below the page clip. It is not used for
 // hit rectangles, focus, text, or scrolling. Refuse nonadjacent/covered geometry.
@@ -698,8 +735,8 @@ pub(crate) fn paint_store_underlay(p: &Painter, rect: Rect) {
     mesh.colored_vertex(rect.left_bottom(), left);
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
-    p.add(mesh);
-    record_footer_underlay(p, rect);
+    let index = p.add(mesh);
+    record_footer_underlay(p, index);
 }
 
 pub(crate) const FOOTER_BLOCK: usize = 8;
@@ -871,6 +908,83 @@ mod tests {
             textures.finish(&mut frame);
         }
     }
+
+    #[test]
+    fn m54i_lower_pane_motion_retires_pre_transform_footer_material() {
+        use egui::layers::ShapeIdx;
+        for scale in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0 * scale, 200.0 * scale));
+            let bar = screen.with_min_y(160.0 * scale);
+            let body = screen.with_max_y(bar.top());
+            let art = Rect::from_min_max(pos2(20.0 * scale, 145.0 * scale),
+                pos2(300.0 * scale, 185.0 * scale));
+            let texture = ctx.load_texture("synthetic-news", ColorImage::filled([8, 4], Color32::LIGHT_BLUE),
+                egui::TextureOptions::NEAREST);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(body);
+                let paint = footer_material_painter(&p, Some(bar), art);
+                let idx = ctx.graphics(|g| g.get(p.layer_id()).map_or(ShapeIdx(0), |l| l.next_idx()));
+                assert!(paint_news_art(&paint, art, texture.id(), vec2(8.0, 4.0)));
+                assert!(footer_underlay_present(&p, bar));
+                // Home BodyPaint::finish/translate_fade applies this exact
+                // translation, pane clipping and color fade after the painter.
+                ctx.graphics_mut(|g| g.entry(p.layer_id()).mutate_shape(idx, |shape| {
+                    shape.transform(egui::emath::TSTransform::from_translation(vec2(12.0 * scale, 0.0)));
+                    shape.clip_rect = shape.clip_rect.intersect(body);
+                    egui::epaint::shape_transform::adjust_colors(&mut shape.shape,
+                        |color| { if *color != Color32::PLACEHOLDER { *color = color.gamma_multiply(0.65); } });
+                }));
+                assert!(!footer_underlay_present(&p, bar),
+                    "retired translated/clipped lower-pane art cannot authorize footer blur at {scale}");
+                assert_eq!(p.clip_rect(), body, "paint witness must not alter hit geometry");
+                // A genuine settled fresh picture on the same page still works.
+                assert!(paint_news_art(&paint, art, texture.id(), vec2(8.0, 4.0)));
+                assert!(footer_underlay_present(&p, bar));
+            });
+            textures.finish(&mut output);
+            drop(texture);
+            let mut returned = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert!(!footer_underlay_present(ui.painter(), bar),
+                    "empty/reduced target pane must not inherit the news footer");
+                paint_store_underlay(&ui.painter().with_clip_rect(screen), art);
+                assert!(footer_underlay_present(ui.painter(), bar));
+            });
+            textures.finish(&mut returned);
+        }
+    }
+
+    #[test]
+    fn m54i_footer_requires_current_shape_not_just_original_rect() {
+        use egui::layers::ShapeIdx;
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0));
+        let bar = screen.with_min_y(160.0);
+        let art = Rect::from_min_max(pos2(20.0, 140.0), pos2(280.0, 180.0));
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(screen);
+            let next = || ctx.graphics(|g| g.get(p.layer_id()).map_or(ShapeIdx(0), |l| l.next_idx()));
+            for mode in 0..4 {
+                let idx = next();
+                paint_store_underlay(&p, art);
+                assert!(footer_underlay_present(&p, bar));
+                ctx.graphics_mut(|g| g.entry(p.layer_id()).mutate_shape(idx, |c| match mode {
+                    0 => c.shape = Shape::Noop,
+                    1 => c.transform(egui::emath::TSTransform::from_translation(vec2(400.0, 0.0))),
+                    2 => c.clip_rect = c.clip_rect.intersect(screen.with_max_y(bar.top())),
+                    _ => egui::epaint::shape_transform::adjust_colors(&mut c.shape,
+                        |color| { if *color != Color32::PLACEHOLDER { *color = color.gamma_multiply(0.5); } }),
+                }));
+                assert!(!footer_underlay_present(&p, bar), "retired evidence mode {mode}");
+            }
+            paint_store_underlay(&p, art);
+            assert!(footer_underlay_present(&p, bar), "fresh opaque material still qualifies");
+        });
+        textures.finish(&mut frame);
+    }
+
 
     #[test]
     fn home_big_art_retains_cover_uv_and_both_stage_alpha_ramps() {

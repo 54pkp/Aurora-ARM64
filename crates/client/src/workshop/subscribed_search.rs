@@ -789,4 +789,105 @@ mod tests {
             SubscribedSearchError::Incomplete
         );
     }
+
+    #[tokio::test]
+    async fn m54g_scope_replacement_keeps_fresh_visible_search_and_complete_sync_distinct() {
+        use SubscribedSearchError as Error;
+        use tokio::sync::oneshot;
+
+        // The search pane previously had a complete result on its second
+        // visible page. This is old evidence, not the new game's count.
+        let old_rows = |page| match page {
+            1 => packet(Some(31), Some(0), rows(1..=30, "needle")),
+            2 => packet(Some(31), Some(30), rows([31], "needle")),
+            _ => panic!("old scope has only two raw pages"),
+        };
+        let prior = scan(request("needle", 2), (1..=2).map(|page| Ok(old_rows(page))))
+            .await
+            .unwrap();
+        assert_eq!((prior.request_id, prior.total, ids(&prior)), (42, 31, vec![31]));
+
+        // Reuse the same numeric ID in both synthetic scopes. Matching the
+        // number alone would not establish which owner/app owns the response.
+        let old_request = request("needle", 2);
+        let scope = |r: SubscribedSearchRequest<'_>| (r.owner, r.launch_epoch, r.app_id, r.request_id);
+        for new_request in [
+            SubscribedSearchRequest { owner: OWNER + 1, launch_epoch: 8, page: 1, ..old_request },
+            SubscribedSearchRequest { app_id: APP + 1, page: 1, ..old_request },
+        ] {
+            let live = Cell::new(scope(old_request));
+            let (entered, wait_for_old_page) = oneshot::channel();
+            let (release, old_reply) = oneshot::channel();
+            let mut gate = Some((entered, old_reply));
+            let old = search_with(
+                old_request,
+                || live.get() == scope(old_request),
+                |wire| {
+                    let page = wire.page();
+                    let wait = if page == 2 { gate.take() } else { None };
+                    async move {
+                        if let Some((entered, old_reply)) = wait {
+                            entered.send(()).unwrap();
+                            old_reply.await.unwrap();
+                        }
+                        Ok(old_rows(page))
+                    }
+                },
+                ATTEMPT_BUDGET,
+            );
+
+            let replacement = async {
+                wait_for_old_page.await.unwrap();
+                live.set(scope(new_request));
+
+                let new_ids: Vec<_> = (101..=201).rev().collect();
+                let fresh_packet = |page: u32, size: usize, repeated: bool, ids_only: bool| {
+                    let start = (page as usize - 1) * size;
+                    assert!(start < new_ids.len(), "read stopped on the exact snapshot");
+                    let end = (start + size).min(new_ids.len());
+                    let details = new_ids[start..end].iter().map(|&id| {
+                        let id = if repeated && id == 101 { 201 } else { id };
+                        if ids_only {
+                            return PublishedFileDetails { publishedfileid: Some(id), ..Default::default() };
+                        }
+                        let mut row = detail(id, if matches!(id, 199 | 201) { "needle" } else { "other" });
+                        row.consumer_appid = Some(new_request.app_id);
+                        if id == 101 { row.result = Some(15); }
+                        row
+                    }).collect();
+                    packet(Some(101), Some(start as u32), details)
+                };
+                let search = |repeated| search_with(
+                    new_request,
+                    || live.get() == scope(new_request),
+                    move |wire| {
+                        assert_eq!((wire.steamid, wire.appid, wire.cache_max_age_seconds),
+                            (Some(new_request.owner), Some(new_request.app_id), Some(0)));
+                        ready(Ok(fresh_packet(wire.page(), PAGE_SIZE, repeated, false)))
+                    },
+                    ATTEMPT_BUDGET,
+                );
+
+                // The final page must not count a repeated subscription as a
+                // new row, nor may a prior visible page fill that gap.
+                assert_eq!(search(true).await.unwrap_err(), Error::Incomplete);
+                let sync_duplicate = super::super::subscribed_with(|page| {
+                    ready(Ok(fresh_packet(page, super::super::SUBSCRIPTION_PAGE_SIZE, true, true)))
+                }).await.unwrap_err();
+                assert_eq!(sync_duplicate, super::super::SUBSCRIPTION_INCOMPLETE);
+
+                let fresh = search(false).await.unwrap();
+                let sync = super::super::subscribed_with(|page| {
+                    ready(Ok(fresh_packet(page, super::super::SUBSCRIPTION_PAGE_SIZE, false, true)))
+                }).await.unwrap();
+                assert_eq!((fresh.request_id, fresh.total, ids(&fresh)), (42, 2, vec![201, 199]));
+                assert_eq!(sync, new_ids);
+                assert!(!sync.contains(&31));
+                release.send(()).unwrap();
+            };
+
+            let (late, ()) = tokio::join!(old, replacement);
+            assert_eq!(late.unwrap_err(), Error::Retired);
+        }
+    }
 }

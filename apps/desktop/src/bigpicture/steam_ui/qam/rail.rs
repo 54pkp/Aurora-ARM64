@@ -2171,3 +2171,145 @@ mod m51h_rail_scope_reentry {
         }
     }
 }
+
+#[cfg(test)]
+mod m54g_return {
+    use super::*;
+    use super::super::panel_paint::{DEFAULT_RAIL_TABS_7, QamPalette, paint_qam_rail_tab_scaled};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Shape, TouchDeviceId, TouchId, TouchPhase, ViewportId, vec2};
+
+    #[test]
+    fn mixed_touch_pad_badge_and_last_to_first_on_live_rail() {
+        for game in [false, true] {
+        for ppp in [1.0_f32, 1.42, 2.0] {
+        for text in [75_u8, 100, 200] {
+            let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0/ppp,1080.0/ppp));
+            let body = Rect::from_min_max(pos2(0.,56.8/ppp),pos2(full.right(),full.bottom()-59./ppp));
+            let layout = |extent| if game {
+                compute_calibrated_qam_layout(full,1.9/ppp,ppp,text,false,extent,true)
+            } else {
+                LauncherQamFrame { full, body, picture_scale:1.42/ppp, auto_view:true }
+                    .layout(ppp,text,false,extent)
+            };
+            let (opened,scale)=layout(1.0);
+            let expected=if game {660.0} else {346.5*1.42*f32::from(text)/100.0};
+            assert!((opened.panel_rect.width()*ppp-expected).abs()<0.1);
+            let tabs=DEFAULT_RAIL_TABS_7.map(|icon|Id::new(("m54g-wrap",icon as u8)));
+            let first=tabs[0]; let last=tabs[6];
+            let slots=compute_calibrated_rail_slots(opened.rail_rect,&tabs,scale);
+            assert_eq!(slots.len(),7);
+            assert!(slots.windows(2).all(|pair| pair[0].rect.bottom()==pair[1].rect.top()));
+            let first_center=slots[0].rect.center();
+            let last_center=slots[6].rect.center();
+            let ctx=egui::Context::default();
+            let mut fonts=egui::FontDefinitions::default();
+            let numeric=fonts.families[&egui::FontFamily::Proportional].clone();
+            fonts.families.insert(egui::FontFamily::Name("bold".into()),numeric);
+            ctx.set_fonts(fonts);
+            let mut focus=Focus::default(); focus.current=Some(last);
+            let mut witness=RailPresentation::default();
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut time=0.0;
+            let scope=Id::new(("m54g-drawer",game));
+            let mut frame=|extent,count,update,selected,visit,step:Option<i32>,a,events:Vec<Event>| {
+                time+=0.1;
+                let (g,s)=layout(extent);
+                let slots=compute_calibrated_rail_slots(g.rail_rect,&tabs,s);
+                let mut raw=RawInput{screen_rect:Some(full),time:Some(time),focused:true,events,..Default::default()};
+                raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point=Some(ppp);
+                let mut receipt=None;
+                let mut out=ctx.run_ui(raw,|ui|{
+                    let clip=g.visible_panel().intersect(ui.clip_rect());
+                    let (ready,_)=witness.observe(scope,visit,ui.ctx().cumulative_frame_nr(),clip,slots.clone(),extent>0.0);
+                    let mut actions=Vec::new();
+                    let mut complete_ids=Vec::new();
+                    let mut interactive=Vec::new();
+                    begin_focus(ui,&mut focus,RailInput{
+                        preferred_entry:&[],visible_tabs:&tabs,active_tab:selected,decky_subpage:false,
+                        dir:None,pressed:a&&ready,active:extent>0.0
+                    });
+                    if !ready {focus.retire_drawer_pointer_for_repaint();focus.take_press();}
+                    for (i,(slot,icon)) in slots.iter().zip(DEFAULT_RAIL_TABS_7).enumerate(){
+                        let (hit,complete)=register_rail_slot(ui,&mut focus,slot.tab,slot.rect,clip,clip,extent>0.);
+                        if complete {complete_ids.push(slot.tab);}
+                        if let Some(r)=hit.response.as_ref(){interactive.push((slot.tab,r.interact_rect));}
+                        if hit.activated&&complete{actions.push(slot.tab);}
+                        paint_qam_rail_tab_scaled(&ui.painter().with_clip_rect(clip),slot.rect,icon,
+                            slot.tab==selected,hit.focused,i==6&&update,if i==0{count}else{0},s,
+                            if hit.focused{26.5/24.0}else{1.0});
+                    }
+                    // Same production wrap resolver, given its real set of complete painted bands.
+                    let next=step.filter(|_|ready).and_then(|delta|
+                        presented_neighbor(&tabs,selected,delta,|id|complete_ids.contains(&id)));
+                    focus.end(&[selected],selected);
+                    // Fixture mirrors the host's focus assignment after accepting a step.
+                    if let Some(target)=next { focus.current=Some(target); focus.by_pointer=false; }
+                    receipt=Some((ready,actions,next,complete_ids,interactive,focus.current));
+                });
+                textures.finish(&mut out);
+                let mut labels=Vec::new(); let mut dots=0;
+                for sh in &out.shapes {
+                    match &sh.shape {
+                        Shape::Text(t) if ["99+","1","9"].contains(&t.galley.text()) =>{
+                            assert!(slots[0].rect.contains_rect(sh.clip_rect));
+                            labels.push(t.galley.text().to_owned());
+                        }
+                        Shape::Circle(c) if c.fill==QamPalette::PLUGIN_DOT_ORANGE => {
+                            let r=Rect::from_center_size(c.center,vec2(c.radius*2.,c.radius*2.));
+                            assert!(slots[6].rect.contains_rect(r)); dots+=1;
+                        }
+                        _=>{}
+                    }
+                }
+                let receipt=receipt.unwrap();
+                for (id,rect) in &receipt.4 {
+                    let slot=slots.iter().find(|slot|slot.tab==*id).unwrap().rect;
+                    assert_eq!(*rect,slot,"interaction belongs exactly to painted band");
+                    assert!(receipt.3.contains(id));
+                }
+                (receipt.0,receipt.1,receipt.2,receipt.3,receipt.5,labels,dots)
+            };
+            let touch=|finger,down,pos:Pos2|vec![
+                Event::PointerMoved(pos),
+                Event::Touch{device_id:TouchDeviceId(1),id:TouchId(finger),pos,force:None,phase:if down{TouchPhase::Start}else{TouchPhase::End}},
+                Event::PointerButton{pos,button:PointerButton::Primary,pressed:down,modifiers:Modifiers::NONE}
+            ];
+            // Primed fully open, both badge and update marker are observational,
+            // with no changes to the complete rail identities or contact boxes.
+            assert!(!frame(1.,137,true,last,1,None,false,vec![]).0);
+            let stable=frame(1.,137,true,last,1,None,false,vec![]);
+            assert_eq!(stable.3,tabs); assert_eq!(stable.5,["99+"]);assert_eq!(stable.6,1);
+            // Controller last-to-first and back have actual complete painted endpoints.
+            assert_eq!(frame(1.,9,true,last,1,Some(1),false,vec![]).2,Some(first));
+            assert_eq!(frame(1.,0,false,first,2,Some(-1),false,vec![]).2,None,"new visit cannot inherit step");
+            assert_eq!(frame(1.,0,false,first,2,Some(-1),false,vec![]).2,Some(last));
+            // Fresh native touch sees the whole notification tile, not just the badge.
+            let down=frame(1.,137,true,first,2,None,false,touch(10,true,first_center));
+            assert!(down.1.is_empty());
+            let up=frame(1.,0,false,first,2,None,false,touch(10,false,first_center));
+            assert_eq!(up.1,[first]); assert_eq!(up.3,tabs);
+            assert!(up.5.is_empty()); assert_eq!(up.6,0);
+            // Tail contact is retired as the drawer slides into a partial horizontal slot.
+            assert!(frame(1.,1,true,first,2,None,false,touch(11,true,last_center)).1.is_empty());
+            let partial=frame(0.04,9,true,last,2,Some(1),true,touch(11,false,last_center));
+            assert!(partial.1.is_empty()); assert_eq!(partial.2,None);assert!(partial.3.is_empty());
+            let moving=frame(0.5,9,true,last,2,Some(1),true,vec![]);
+            assert!(moving.1.is_empty());assert_eq!(moving.2,None);
+            let returning=frame(1.,1,true,last,3,Some(1),true,vec![]);
+            assert!(returning.1.is_empty());assert_eq!(returning.2,None);
+            let ready=frame(1.,1,true,last,3,None,false,vec![]);
+            assert!(ready.0);assert_eq!(ready.3,tabs);assert_eq!(ready.5,["1"]);assert_eq!(ready.6,1);
+            assert!(frame(1.,1,true,last,3,None,false,touch(12,true,last_center)).1.is_empty());
+            let live=frame(1.,9,false,last,3,None,false,touch(12,false,last_center));
+            assert_eq!(live.1,[last]);assert_eq!(live.3,tabs);assert_eq!(live.5,["9"]);assert_eq!(live.6,0);
+            // Fresh controller use after touch-up stays live without requiring
+            // a second physical touch, and wrap arrives at the first real tile.
+            let pad=frame(1.,9,false,last,3,Some(1),false,vec![]);
+            assert_eq!((pad.2,pad.4),(Some(first),Some(first)));
+            // The host changes visit with the accepted selection; old A on
+            // its first paint is retired, then a fresh A targets only the head.
+            assert!(frame(1.,9,false,first,4,None,true,vec![]).1.is_empty());
+            assert_eq!(frame(1.,9,false,first,4,None,true,vec![]).1,[first]);
+        }}}
+    }
+}

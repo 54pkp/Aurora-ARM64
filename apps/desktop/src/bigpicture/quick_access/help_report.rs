@@ -1552,4 +1552,80 @@ use crate::test_textures::FrameTextures;
         assert_eq!(f.stage, Stage::Confirm);
         assert!(!f.copy_requested());
     }
+    #[test]
+    fn m54g_overlong_feedback_preserves_scrolled_draft_through_cancel_and_reopen() {
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let theme = ui::Theme::daylight();
+        let mut flow = Flow::default();
+        let a = scope();
+        flow.observe(Some(a), true);
+        flow.observe_discussions(Some(copy_visit(a, true)));
+        assert!(flow.open());
+        flow.restore_draft(" \t\n".into());
+        assert!(!flow.review(), "whitespace validation must not advance or queue copy");
+        assert_eq!(flow.stage, Stage::Editing);
+        assert!(!flow.copy_requested());
+
+        let original = "Step: try again\n設定とヘルプ\n".repeat(35);
+        assert!(original.chars().count() < LIMIT);
+        flow.restore_draft(original.clone());
+        let screen = Rect::from_min_size(egui::pos2(17.0, 31.0), egui::vec2(440.0, 300.0));
+        let mut tick = 0_u32;
+        let mut run = |flow: &mut Flow, events: Vec<Event>, presses: &[Press], open: bool| {
+            tick += 1;
+            let now = f64::from(tick) / 10.0;
+            let mut first = true;
+            let mut output = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), time: Some(now), events, ..Default::default()
+            }, |ui| {
+                if std::mem::take(&mut first) {
+                    if open { flow.edit(ctx.cumulative_frame_nr()); }
+                    for &press in presses { flow.editor_press(press, false); }
+                }
+                flow.capture_text(ui.ctx(), true);
+                flow.draw_editor(ui, screen, 1.42, &theme, now, true);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            assert!(output.platform_output.commands.is_empty(), "no clipboard or navigation command");
+            output.shapes
+        };
+        run(&mut flow, vec![], &[], true);
+        run(&mut flow, vec![], &[], false);
+        let shapes = run(&mut flow, vec![Event::Paste(format!("\n{}", "測".repeat(LIMIT))),
+            key(Key::Enter, false)], &[Press::Rt], false);
+        let editor = flow.editor.as_ref().expect("rejected paste + Done must remain in editor");
+        assert!(editor.text == original, "rejected long paste must roll back the full editor buffer");
+        assert_eq!(flow.draft(), original);
+        let (text, clip) = shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == original => Some((text, shape.clip_rect)),
+            _ => None,
+        }).expect("retained draft actually paints");
+        let cursor = text.galley.pos_from_cursor(egui::text::CCursor::new(editor.keyboard.caret));
+        assert!(text.galley.size().y > clip.height() && text.pos.y < clip.top(), "long draft must scroll within the clip");
+        assert!(screen.contains_rect(clip));
+        assert!((clip.top()..=clip.bottom()).contains(&(text.pos.y + cursor.center().y)), "rollback must retain visible caret");
+
+        run(&mut flow, vec![release(Key::Enter), key(Key::Escape, false)], &[Press::B, Press::B, Press::Rt], false);
+        assert!(!flow.editor_open());
+        assert_eq!(flow.stage, Stage::Editing);
+        assert_eq!(flow.draft(), original);
+        let b = Scope { visit: a.visit + 1, ..a };
+        flow.observe(Some(b), true);
+        assert!(flow.open());
+        flow.observe_discussions(Some(copy_visit(b, true)));
+        run(&mut flow, vec![release(Key::Escape), Event::Text("stale".into()), key(Key::Enter, true)], &[Press::Rt], true);
+        run(&mut flow, vec![key(Key::Enter, true), Event::Text("unarmed".into())], &[Press::Rt], false);
+        run(&mut flow, vec![key(Key::Enter, true)], &[], false);
+        assert_eq!(flow.editor.as_ref().expect("repeated Enter is not Done").text, original);
+        run(&mut flow, vec![release(Key::Enter)], &[], false);
+        run(&mut flow, vec![key(Key::Enter, false)], &[], false);
+        assert!(!flow.editor_open(), "fresh local Done closes the editor only");
+        assert_eq!(flow.stage, Stage::Editing);
+        assert_eq!(flow.draft(), original);
+        assert!(flow.review());
+        assert!(!flow.confirm(100), "review still requires a fresh visible proof");
+        assert!(!flow.copy_requested());
+    }
+
 }

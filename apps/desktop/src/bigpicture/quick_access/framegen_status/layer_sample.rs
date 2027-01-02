@@ -160,3 +160,105 @@ pub(crate) fn read_layer_status_bytes(
     if raw.len() > 128 * 1024 { return None; }
     Some((when, raw))
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{parse_current_file, parse_layer_report, HUD_MAX_AGE};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    #[test]
+    fn m54g_versioned_evidence_survives_unobserved_gap_relaunch_and_interleaved_app() {
+        let a = (42, 8);
+        let restarted = (42, 9);
+        let b = (43, 8);
+        let mut history = LegacyLayerLaunches::default();
+        let since = UNIX_EPOCH + Duration::from_secs(100);
+        let stamp = since + Duration::from_secs(2);
+        let typed = br#"{"app_id":"42","launch_revision":8,"fg_active":true,"multiplier":2,"native_fps":23.976,"output_fps":47.808,"actual_gen_frames":20}"#;
+        let legacy = br#"{"app_id":"42","fg_active":true,"multiplier":2,"native_fps":25,"output_fps":50,"actual_gen_frames":21}"#;
+        let now = Instant::now();
+        let elapsed = HUD_MAX_AGE - Duration::from_millis(1);
+        let wall = stamp + elapsed;
+        let proof = parse_current_file(typed, a, since, stamp, wall).unwrap()
+            .seal_sample(stamp, wall, now).unwrap();
+        assert!(!proof.legacy && proof.fresh_at(stamp, wall, now));
+        assert_eq!((proof.native_mfps, proof.output_mfps),
+            (Some(23_976), Some(47_808)), "configured 2x is not a measured rate");
+
+        // A revision-bearing receipt can be the first evidence available
+        // to this layer helper. It must permanently prohibit a later
+        // revisionless downgrade even before the first scope observation.
+        history.require_versioned(a.0);
+        history.observe(a);
+        assert!(!history.allows(a), "versioned ownership is not lost before first observation");
+        assert!(parse_current_file(legacy, a, since, stamp, wall).unwrap().legacy);
+        // Parser time validity alone is not ownership; history rejects it.
+        assert!(!history.allows(a));
+
+        // Merely browsing (no observe call) cannot create a proof, and a
+        // second title can have its own first-legacy window without
+        // erasing the previous title's versioned-only history.
+        assert!(!history.allows(b));
+        history.observe(b);
+        assert!(history.allows(b));
+        history.observe(a);
+        assert!(!history.allows(a));
+        history.observe(restarted);
+        assert!(!history.allows(restarted));
+        assert!(!history.allows(a));
+        assert!(history.allows(b));
+        assert!(parse_current_file(typed, restarted, since, stamp, wall).is_none(),
+            "late old revision cannot be read as a restarted app");
+        assert!(parse_current_file(typed, b, since, stamp, wall).is_none());
+
+        // The last millisecond of validity may never be renewed by
+        // repaints or a wall-clock rollback. The real seal is monotonic.
+        // A 100ns step is representable on both Windows FILETIME and Linux.
+        assert!(proof.fresh_at(stamp, stamp + HUD_MAX_AGE, now + Duration::from_millis(1)));
+        assert!(!proof.fresh_at(stamp, stamp + HUD_MAX_AGE + Duration::from_nanos(100), now));
+        assert!(!proof.fresh_at(stamp, stamp, now + Duration::from_millis(2)));
+        assert!(!proof.fresh_at(stamp, stamp - Duration::from_nanos(100), now));
+        assert!(parse_current_file(typed, a, since, stamp,
+            stamp + HUD_MAX_AGE + Duration::from_nanos(100)).is_none());
+
+        // A first legacy-only title also loses that privilege at handoff
+        // and must not regain it through A→B→A revision reuse.
+        let b_restart = (b.0, b.1 + 1);
+        history.observe(b_restart);
+        history.observe(a);
+        history.observe(b);
+        assert!(!history.allows(b));
+        assert!(!history.allows(b_restart));
+        assert!(!history.allows(a));
+    }
+
+    #[test]
+    fn m54g_nondefault_measured_rates_keep_tiny_output_separate_from_zero_native() {
+        let key = (42, 8);
+        for (input, expected) in [
+            (0.0, Some(0)), (-0.0, Some(0)), (0.000_01, Some(1)),
+            (0.001_49, Some(1)), (23.976, Some(23_976)),
+            (47.807_6, Some(47_808)), (9999.0, Some(9_999_000)),
+            (9999.001, None), (-0.000_01, None), (f64::NAN, None), (f64::INFINITY, None),
+        ] {
+            assert_eq!(measured_layer_mfps(input), expected);
+        }
+        let slow = parse_layer_report(
+            br#"{"app_id":"42","launch_revision":8,"fg_active":true,"multiplier":2,"native_fps":0,"output_fps":0.00001,"actual_gen_frames":0}"#,
+            key).unwrap();
+        assert_eq!((slow.native_mfps, slow.output_mfps, slow.generated_count),
+            (Some(0), Some(1), Some(0)));
+        let missing = parse_layer_report(
+            br#"{"app_id":"42","launch_revision":8,"fg_active":true,"multiplier":2,"output_fps":47.8076}"#,
+            key).unwrap();
+        assert_eq!((missing.native_mfps, missing.output_mfps, missing.generated_count),
+            (None, Some(47_808), None));
+        let bypass = parse_layer_report(
+            br#"{"app_id":"42","launch_revision":8,"fg_active":true,"passthrough_active":true,"multiplier":2,"native_fps":23.976,"output_fps":47.8076,"actual_gen_frames":25}"#,
+            key).unwrap();
+        assert_eq!((bypass.native_mfps, bypass.output_mfps, bypass.generated_count),
+            (Some(23_976), Some(47_808), None));
+    }
+}

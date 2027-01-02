@@ -472,7 +472,15 @@ impl View {
         let current = self.read?;
         match key {
             Action::Load if matches!(&self.status, Status::Idle) => self.begin(current),
-            Action::Retry if matches!(&self.status, Status::Failed(p) if p.retryable()) => self.begin(current),
+            Action::Retry if matches!(&self.status, Status::Failed(p) if p.retryable())
+                || (matches!(self.status, Status::Ready(read) if read == current)
+                    && verified_empty_list(current, page)) =>
+            {
+                // A verified empty first list is not a failed or automatic
+                // search. The user may explicitly reload that same fixed
+                // read-only destination without exiting/reopening Help.
+                self.begin(current)
+            }
             Action::RecoverFirstPage => {
                 let target = self.recovery_target()?;
                 let intent = self.begin(target)?;
@@ -668,6 +676,11 @@ fn next_read(read: Read) -> Option<Read> {
         None => Read::list(p,read.language()),
     }
 }
+fn verified_empty_list(read: Read, page: Option<&Page>) -> bool {
+    matches!(page, Some(p @ Page::Topics(list)) if read.topic().is_none()
+        && list.total == 0 && list.rows.is_empty() && valid_page(read, p))
+}
+
 fn valid_page(read: Read, page: &Page) -> bool {
     let (actual,total,len,next,more) = match page {
         Page::Topics(p) if read.topic().is_none() => {
@@ -905,7 +918,15 @@ fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>, page:Opt
             }
             (Status::Ready(_),Some(Page::Topics(page)))=>{
                 paragraph(rows,&format!("{} {}",t!("Page"),page.read.page()),false);
-                if page.rows.is_empty() {paragraph(rows,t!("No discussions"),false);}
+                if page.rows.is_empty() {
+                    paragraph(rows,t!("No discussions"),false);
+                    // The complete empty receipt can offer only a fresh,
+                    // explicitly gated read of the identical board page.
+                    if page.total == 0 && page.read.topic().is_none() && page.read.page() == 1
+                        && page.next.is_none() && !page.has_more {
+                        button(rows,Action::Retry,t!("Try again"),true);
+                    }
+                }
                 for row in &page.rows {
                     topic_card(rows,view.action_id(Action::Topic(row.id)).with("topic-card"),row);
                     // Separate real action with a bounded label; title remains
@@ -2303,4 +2324,103 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m54g_empty_board_can_only_explicitly_reload_current_root_and_retire_old_topics() {
+        let s = scope(1);
+        let mut view = View::default();
+        assert!(view.observe(Some(s), Access::Ready, origin()).is_some());
+        let first = load(&mut view);
+        let empty = empty_receipt(first.read(), "Synthetic", "Offline").unwrap();
+        assert!(view.complete(first, Ok(&empty)).is_some());
+        let attempt = view.attempt;
+        assert!(view.accept(Action::Retry, 0.0, None).is_none());
+        assert!(view.accept(Action::Load, 0.0, Some(&empty)).is_none());
+        let foreign = empty_receipt(Read::root(Language::from_steam("schinese").unwrap()), "Synthetic", "Offline").unwrap();
+        assert!(view.accept(Action::Retry, 0.0, Some(&foreign)).is_none());
+        assert_eq!(view.attempt, attempt);
+        let reload = read_intent(view.accept(Action::Retry, 14.0, Some(&empty)));
+        assert_eq!(reload.read(), first.read());
+        assert_ne!(reload.attempt(), first.attempt());
+        assert!(view.accept(Action::Retry, 0.0, Some(&empty)).is_none()); // waiting, no double send
+        assert!(view.complete(first, Ok(&empty)).is_none());
+        let filled = paged_list(reload.read(), 2, &[42, 43]);
+        assert!(view.complete(reload, Ok(&filled)).is_some());
+        assert!(view.accept(Action::Retry, 0.0, Some(&filled)).is_none());
+        let topic42 = TopicId::new(42).unwrap();
+        let topic43 = TopicId::new(43).unwrap();
+        let opened = read_intent(view.accept(Action::Topic(topic42), 44.0, Some(&filled)));
+        let first_thread = paged_thread_with(opened.read(), 16, "主题 forty-two", "https://example.invalid/long/", |i| format!("Synthetic {i}"));
+        assert!(view.complete(opened, Ok(&first_thread)).is_some());
+        // Later reply page then deletion: only the current receipt may
+        // determine its first unread landing. Back always retains topic 42.
+        let next = read_intent(view.accept(Action::Page(Read::thread(topic42,2,s.language).unwrap()), 123.0, Some(&first_thread)));
+        let Err(deleted_tail) = empty_receipt(next.read(), "Synthetic", "Offline") else { panic!("deleted tail is not valid"); };
+        assert!(view.complete(next, Err(Problem::Parsed(deleted_tail))).is_some());
+        assert!(view.accept(Action::Retry, 0.0, Some(&empty)).is_some()); // real failed-page retry, not empty-root restart
+        assert!(matches!(view.back(),Some(Intent::Restore(_))));
+        let returned = load(&mut view);
+        let moved = paged_list(returned.read(), 2, &[43, 42]);
+        assert!(view.complete(next,Ok(&first_thread)).is_none());
+        let position = view.complete(returned,Ok(&moved)).unwrap();
+        assert_eq!(position.focus,view.action_id(Action::Topic(topic42)));
+        assert!(!position.manual,"reordered row uses its live reveal rather than old scroll ordinal");
+        let new_topic=read_intent(view.accept(Action::Topic(topic43),37.0,Some(&moved)));
+        assert!(view.complete(opened,Ok(&first_thread)).is_none());
+        let new_thread=paged_thread(new_topic.read(),1);
+        assert!(view.complete(new_topic,Ok(&new_thread)).is_some());
+        assert!(matches!(view.back(),Some(Intent::Restore(_))));
+        let returned=load(&mut view);
+        let empty_again=empty_receipt(returned.read(),"Synthetic","Offline").unwrap();
+        let landing=view.complete(returned,Ok(&empty_again)).unwrap();
+        assert!(landing==view.home_position(),"removed topic cannot inherit another row");
+        assert!(view.returning.is_none()&&view.bookmark.is_none());
+        let reload2=read_intent(view.accept(Action::Retry,0.0,Some(&empty_again)));
+        assert!(view.complete(returned,Ok(&empty_again)).is_none());
+        view.observe(Some(Scope{authorization_epoch:2,..s}),Access::Ready,origin());
+        assert!(view.complete(reload2,Ok(&empty_again)).is_none());
+        assert!(view.accept(Action::Retry,0.0,Some(&empty_again)).is_none());
+    }
+
+    #[test]
+    fn m54g_empty_board_native_reload_needs_current_full_neutral_after_reflow() {
+        for scale in [1.0, 1.42, 1.5] {
+            let s=scope(1);
+            let mut view=View::default();
+            view.observe(Some(s),Access::Ready,origin());
+            let initial=load(&mut view);
+            let empty=empty_receipt(initial.read(),"Synthetic","Offline").unwrap();
+            let pos=view.complete(initial,Ok(&empty)).unwrap();
+            let mut frames=NativeReaderFrames::new(scale,260.0);
+            frames.apply(pos);
+            let first=frames.frame(&mut view,Some(&empty),None,false,vec![]);
+            assert!(first.intent.is_none());
+            let id=view.action_id(Action::Retry);
+            frames.focus(id);
+            let reveal=frames.frame(&mut view,Some(&empty),None,true,vec![]);
+            assert!(reveal.intent.is_none(),"held confirm cannot activate newly focused retry");
+            frames.reveal(&reveal);
+            // Reflow while A is still held must retire the old rectangle.
+            frames.scale = scale * 1.03;
+            let reflow = frames.frame(&mut view,Some(&empty),None,true,vec![]);
+            assert!(reflow.intent.is_none());
+            frames.reveal(&reflow);
+            let neutral=frames.frame(&mut view,Some(&empty),None,false,vec![]);
+            assert!(neutral.intent.is_none()&&neutral.footer_select);
+            let read=read_intent(frames.frame(&mut view,Some(&empty),None,true,vec![]).intent);
+            assert_eq!(read.read(),initial.read());
+            assert_ne!(read.attempt(),initial.attempt());
+            assert!(view.complete(initial,Ok(&empty)).is_none());
+            let latest=paged_list(read.read(),1,&[42]);
+            let pos=view.complete(read,Ok(&latest)).unwrap();
+            assert_ne!(view.action_id(Action::Retry),id);
+            frames.apply(pos);
+            let fresh=frames.frame(&mut view,Some(&latest),None,false,vec![]);
+            assert!(fresh.intent.is_none());
+            assert!(!fresh.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
+                if t.galley.job.text==t!("Try again"))),"nonempty list does not expose empty-list reload");
+            let exit=frames.frame_with_back(&mut view,Some(&latest),None,false,true,vec![]);
+            assert!(matches!(exit.intent,Some(Intent::Exit(p)) if p==origin()));
+        }
+    }
 }

@@ -639,6 +639,43 @@ impl ReplayProgress {
     }
 }
 
+// Shared by one reader and its matching worker. The producer validates every
+// complete record in order; only the latest truthful visible value is kept.
+// A full pipe must not leave the UI showing the oldest 32 reports indefinitely.
+#[derive(Default)]
+struct ReplayMailbox {
+    state: std::sync::Mutex<ReplayMailboxState>,
+}
+
+#[derive(Default)]
+struct ReplayMailboxState {
+    progress: ReplayProgress,
+    delivered: (u32, u32),
+}
+
+impl ReplayMailbox {
+    fn submit(&self, (done, total): (u32, u32)) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = state.progress.observe(done, total);
+    }
+
+    fn emit(&self, event: &mut impl FnMut(CompileEvent)) {
+        let next = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let visible = state.progress.visible;
+            (visible != state.delivered).then(|| {
+                state.delivered = visible;
+                visible
+            })
+        };
+        // The actor callback may itself request Skip. Never hold the reader lock.
+        if let Some((done, total)) = next {
+            event(CompileEvent::Progress { done, total });
+        }
+    }
+}
+
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn selected_shader_stage(
     state: &crate::State, scope: &crate::LaunchScope, selected: &Path, canonical: &Path,
@@ -822,18 +859,13 @@ trait Worker {
 
 struct ReplayWorker {
     child: std::process::Child,
-    updates: std::sync::mpsc::Receiver<(u32, u32)>,
-    readout: ReplayProgress,
+    updates: std::sync::Arc<ReplayMailbox>,
 }
 
 impl Worker for ReplayWorker {
     fn progress(&mut self, event: &mut impl FnMut(CompileEvent)) {
-        // Stay responsive to Skip even with a continuously writing helper.
-        for (done, total) in self.updates.try_iter().take(32) {
-            if let Some((done, total)) = self.readout.observe(done, total) {
-                event(CompileEvent::Progress { done, total });
-            }
-        }
+        // At most one callback per live poll; terminal checks still win.
+        self.updates.emit(event);
     }
 
     fn poll(&mut self) -> io::Result<Option<bool>> {
@@ -1047,15 +1079,16 @@ fn compile_inner(
         Err(e) => return Err(format!("couldn't start fossilize_replay: {e}")),
     };
     let stderr = child.stderr.take();
-    let (tx, updates) = std::sync::mpsc::sync_channel(32);
-    let mut worker = ReplayWorker { child, updates, readout: ReplayProgress::default() };
+    let updates = std::sync::Arc::new(ReplayMailbox::default());
+    let tx = updates.clone();
+    let mut worker = ReplayWorker { child, updates };
     let observed = (|| -> Result<Observed, String> {
         let Some(stderr) = stderr else {
             return stopped(&mut worker, &mut event, true, Err("shader progress pipe unavailable".into())).map(Observed::Terminal);
         };
         if let Err(e) = std::thread::Builder::new().name("shader-progress".into()).spawn(move || {
             // Advisory only: a broken progress pipe cannot authorize completion.
-            let _ = read_fossilize_progress(BufReader::new(stderr), |sample| { let _ = tx.try_send(sample); });
+            let _ = read_fossilize_progress(BufReader::new(stderr), |sample| tx.submit(sample));
         }) {
             return stopped(&mut worker, &mut event, true, Err(format!("shader progress reader unavailable: {e}"))).map(Observed::Terminal);
         }
@@ -1568,6 +1601,150 @@ mod tests {
             }
         }
     }
+
+    // Exercise the actual reader/mailbox/monitor with synthetic progress, not
+    // the GPU process. A single live poll follows a burst longer than the old
+    // bounded FIFO; the user may skip while the helper is otherwise silent.
+    struct MailboxFixture {
+        mailbox: std::sync::Arc<ReplayMailbox>,
+        polls: u32,
+        stopped: u32,
+        reaped: u32,
+        ok_exit: bool,
+        fail_reap: bool,
+    }
+
+    impl Worker for MailboxFixture {
+        fn progress(&mut self, event: &mut impl FnMut(CompileEvent)) {
+            self.mailbox.emit(event);
+        }
+        fn poll(&mut self) -> io::Result<Option<bool>> {
+            self.polls += 1;
+            Ok((self.polls > 1).then_some(self.ok_exit))
+        }
+        fn stop(&mut self) { self.stopped += 1; }
+        fn reap(&mut self) -> io::Result<()> {
+            self.reaped += 1;
+            if self.fail_reap { Err(io::Error::other("synthetic unreaped helper")) } else { Ok(()) }
+        }
+    }
+
+    fn mailbox_lines(mailbox: &ReplayMailbox, n: u32, total: u32) {
+        let mut bytes = Vec::new();
+        for i in 1..=n {
+            use std::io::Write;
+            write!(&mut bytes, "Overall {i} / {total}\r").unwrap();
+        }
+        use std::io::Write;
+        write!(&mut bytes, "Overall {} / {total}\rOverall {n} / {}\nOverall 3 / 0\r",
+            n - 1, total - 1).unwrap();
+        bytes.extend_from_slice(b"Overall 999 / 1\rOverall 5 / 8 \xff\r");
+        read_fossilize_progress(BufReader::with_capacity(7, bytes.as_slice()),
+            |sample| mailbox.submit(sample)).unwrap();
+    }
+
+    #[test]
+    fn m54g_progress_burst_keeps_latest_valid_sample_and_truthful_full_boundary() {
+        let mailbox = ReplayMailbox::default();
+        mailbox_lines(&mailbox, 96, 128);
+        let mut events = Vec::new();
+        mailbox.emit(&mut |e| events.push(e));
+        assert_eq!(events, [CompileEvent::Progress { done: 96, total: 128 }],
+            "a live helper may be silent after a burst; its newest valid report is known");
+        mailbox.emit(&mut |_| panic!("duplicate tick"));
+        mailbox.submit((95, 128));
+        mailbox.submit((96, 127));
+        mailbox.emit(&mut |_| panic!("regressive report"));
+        mailbox.submit((128, 128));
+        mailbox.emit(&mut |e| events.push(e));
+        assert_eq!(events.last(), Some(&CompileEvent::Progress { done: 0, total: 0 }));
+        mailbox.submit((127, 128));
+        mailbox.emit(&mut |_| panic!("obsolete near-complete"));
+        mailbox.submit((128, 160));
+        mailbox.emit(&mut |e| events.push(e));
+        assert_eq!(events.last(), Some(&CompileEvent::Progress { done: 128, total: 160 }));
+        assert_eq!(events.len(), 3);
+    }
+
+    #[test]
+    fn m54g_cancel_burst_then_bad_cache_and_fresh_retry_have_separate_witnesses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        let done = cache.join("42.done");
+        let dbs = cache.join("fozpipelinesv6");
+        std::fs::create_dir(&dbs).unwrap();
+        std::fs::write(dbs.join("synthetic.foz"), b"fixture").unwrap();
+        std::fs::write(&done, "stale").unwrap();
+        let PendingState::Ready(first) = fixture(cache, &done, true).unwrap() else {
+            panic!("stale marker must not be completion");
+        };
+        let first_token = first.cancel_token();
+        first_token.claim(&first.cancel).unwrap();
+        let old = std::sync::Arc::new(ReplayMailbox::default());
+        mailbox_lines(&old, 65, 100);
+        let mut worker = MailboxFixture { mailbox: old.clone(), polls: 0, stopped: 0, reaped: 0, ok_exit: true, fail_reap: false };
+        let mut events = Vec::new();
+        let observed = monitor(&mut worker, || first_token.requested(), &mut |e| {
+            if matches!(e, CompileEvent::Progress { .. }) { assert!(first_token.request_skip()); }
+            events.push(e);
+        }).unwrap();
+        assert_eq!(events, [CompileEvent::Progress { done: 65, total: 100 },
+            CompileEvent::SkipRequested, CompileEvent::Reaping]);
+        assert_eq!((worker.stopped, worker.reaped), (1, 1));
+        assert_eq!(settle(observed, first_token.close(), &mut |_| panic!("extra skip"),
+            || panic!("cancel wrote a completion stamp")).unwrap(), CompileEnd::Cancelled);
+        assert!(!first_token.request_skip());
+        assert_eq!(std::fs::read_to_string(&done).unwrap(), "stale");
+        old.submit((99, 100));
+
+        // Only disposable fixture paths are changed. A value at the database
+        // directory path is InvalidData, not proof of an empty/compiled cache.
+        let bad = cache.join("unreadable-shape");
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::write(bad.join("fozpipelinesv6"), b"not a directory").unwrap();
+        assert!(fixture(&bad, &done, true).is_err());
+        let empty = cache.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        assert!(matches!(fixture(&empty, &done, true), Ok(PendingState::NoDatabase)));
+        let PendingState::Ready(retry) = fixture(cache, &done, true).unwrap() else {
+            panic!("new launch must remain eligible after cancel and probe error");
+        };
+        let token = retry.cancel_token();
+        assert!(token.claim(&first_token).is_err());
+        token.claim(&retry.cancel).unwrap();
+        assert!(!token.requested());
+        let current = std::sync::Arc::new(ReplayMailbox::default());
+        current.submit((3, 9));
+        let mut worker = MailboxFixture { mailbox: current.clone(), polls: 0, stopped: 0, reaped: 0, ok_exit: true, fail_reap: false };
+        let mut events = Vec::new();
+        let observed = monitor(&mut worker, || token.requested(), &mut |e| events.push(e)).unwrap();
+        assert_eq!(events, [CompileEvent::Progress { done: 3, total: 9 }, CompileEvent::Reaping]);
+        assert_eq!((worker.stopped, worker.reaped), (0, 1));
+        assert!(!token.close());
+        assert_eq!(settle(observed, false, &mut |_| panic!("unexpected skip"),
+            || persist_success(&done, &retry.stamp)).unwrap(), CompileEnd::Compiled);
+        assert!(matches!(fixture(cache, &done, true), Ok(PendingState::AlreadyCompiled)));
+    }
+
+    #[test]
+    fn m54g_queued_progress_never_preempts_terminal_or_failed_reap() {
+        for (skip, fail_reap) in [(false,false),(true,false),(false,true),(true,true)] {
+            let mailbox = std::sync::Arc::new(ReplayMailbox::default());
+            mailbox_lines(&mailbox, 72, 90);
+            let mut worker = MailboxFixture { mailbox, polls: 1, stopped: 0, reaped: 0, ok_exit: false, fail_reap };
+            let mut events = Vec::new();
+            let observed = monitor(&mut worker, || skip, &mut |e| events.push(e)).unwrap();
+            assert_eq!(worker.stopped, u32::from(skip));
+            assert_eq!(worker.reaped, 1);
+            assert_eq!(events, if skip { vec![CompileEvent::SkipRequested, CompileEvent::Reaping] }
+                else { vec![CompileEvent::Reaping] });
+            assert_eq!(settle(observed, skip, &mut |_| panic!("unexpected skip"),
+                || panic!("terminal must never write a stamp")).unwrap(),
+                if fail_reap { CompileEnd::ReapFailed("synthetic unreaped helper".into()) }
+                else if skip { CompileEnd::Cancelled } else { CompileEnd::Degraded });
+        }
+    }
+
 
     #[test]
     fn w39_shader_readout_is_exact_copy_and_current_worker() {

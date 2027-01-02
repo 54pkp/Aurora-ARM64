@@ -378,6 +378,95 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w54i_recording_override_transition_retires_the_previous_replay_at_large_type() {
+        use crate::bigpicture::GameRecordingPolicy as Policy;
+        use crate::bigpicture::settings::{
+            property_input::recording_preference_readout,
+            recording_property_input::{
+                recording_live_label, recording_property_info_layout, recording_replay_instruction_with_shortcut,
+            },
+        };
+        use recording::{RecordingCapabilityReadback as Readback, RecordingReadbackPhase as Phase};
+
+        let unknown = recording_preference_readout(RecordingMode::Background, Err("fixture unavailable"));
+        assert_eq!((unknown.effective, unknown.selected, unknown.editable), (RecordingMode::Off, None, false));
+        let mut control = idle_control();
+        control.app_id = Some(42);
+        control.state = Some(RecordingState::Recording { started_unix_secs: 10, app_id: Some(42) });
+        let retained = Readback { phase: Phase::Healthy { started_unix_secs: 10 }, sealed_replay_ms: Some(30_000) };
+        let recovered = Readback { phase: Phase::Healthy { started_unix_secs: 20 }, ..retained };
+        let ctx = egui::Context::default();
+
+
+        for (master, override_policy, expected_mode, editable, observed, expected_status, replay) in [
+            (RecordingMode::Background, Ok(Policy::Inherit), RecordingMode::Background, true,
+                Some(retained), t!("Replay buffer active"), true),
+            (RecordingMode::Background, Ok(Policy::RequestManual), RecordingMode::Manual, true,
+                Some(retained), t!("Recording"), false),
+            (RecordingMode::Off, Ok(Policy::RequestBackground), RecordingMode::Off, false,
+                None, t!("Game recording is disabled for all games."), false),
+            (RecordingMode::Manual, Ok(Policy::RequestBackground), RecordingMode::Background, true,
+                Some(Readback { phase: Phase::Failed { reason: "Recording source unavailable" },
+                    ..retained }), t!("Recording source unavailable"), false),
+            (RecordingMode::Manual, Ok(Policy::RequestBackground), RecordingMode::Background, true,
+                Some(recovered), t!("Replay buffer active"), true),
+        ] {
+            let preference = recording_preference_readout(master, override_policy);
+            assert_eq!((preference.effective, preference.editable), (expected_mode, editable));
+            control.mode = preference.effective;
+            if control.mode == RecordingMode::Off {
+                control.state = None;
+            } else {
+                let started_unix_secs = match observed.map(|source| source.phase) {
+                    Some(Phase::Healthy { started_unix_secs }) => started_unix_secs,
+                    _ => 10,
+                };
+                control.state = Some(RecordingState::Recording { started_unix_secs, app_id: Some(42) });
+            }
+            let summary = project_session_summary(&control, observed, None,
+                || t!("Game recording is disabled for all games.").into());
+            assert_eq!(summary.status, expected_status, "global summary reused a stale replay label");
+            assert!(summary.save_result.is_none());
+            let hint = recording_replay_instruction_with_shortcut(control.app_id, preference.effective,
+                control.state.as_ref(), observed, None, Some("fixture shortcut"));
+            assert_eq!(hint.is_some(), replay, "per-game projection reused a stale replay shortcut");
+            if let Some((label, detail)) = &hint {
+                assert_eq!(label, t!("Save last 30 seconds"));
+                assert!(detail.ends_with("(fixture shortcut)"));
+            }
+
+            let property_status = recording_live_label(observed).unwrap_or(expected_status);
+            let explainer = if master == RecordingMode::Off {
+                t!("Enable recording in Settings first")
+            } else {
+                t!("Existing recordings remain on this device.")
+            };
+            let mut frame_fit = false;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let layout = ManageCard::measure(ui.painter(), pos2(10.0, 10.0), 300.0, 1.5, 144.0,
+                    t!("Game Recording"), property_status, explainer, t!("Manage Game Recording"),
+                    FontId::proportional(27.0), FontId::proportional(22.5));
+                let note = Rect::from_min_size(layout.status_at, layout.status.size());
+                let replay_row_fits = hint.as_ref().is_none_or(|(label, detail)| {
+                    let row = recording_property_info_layout(ui.painter(), label, detail,
+                        FontId::proportional(27.0), FontId::proportional(22.5),
+                        300.0, 72.0, 1.5, 18.0);
+                    row.stacked && !row.label.elided && !row.value.elided
+                        && row.label.job.text == *label && row.value.job.text == *detail
+                        && row.label.size().y + row.line_gap + row.value.size().y <= row.height
+                });
+                frame_fit = layout.status.job.text == property_status && !layout.status.elided
+                    && layout.card.contains_rect(note) && !layout.button.intersects(note)
+                    && layout.button.height() >= crate::bigpicture::paint::MIN_HIT_TARGET_PX
+                    && replay_row_fits;
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            assert!(frame_fit, "the 150% properties status and replay row must not clip");
+        }
+    }
+
     use crate::app::client_lifecycle::RecentRecordingState;
 
     #[test]

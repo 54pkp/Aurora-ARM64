@@ -1141,4 +1141,100 @@ mod tests {
         assert_eq!((writes.get(), reads.get()), (2, 2));
         assert_eq!(project(&recovered), [true, true, false]);
     }
+
+    #[test]
+    fn m54g_private_dlc_missing_readback_then_fresh_empty_never_confirms_twice() {
+        use std::future::{Future, poll_fn};
+        use std::task::{Context, Poll, Waker};
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let first = scope();
+        let next = PrivateAppScope::from_owned_selection(8, 20, 21, 22, 42, &[100, 101]).unwrap();
+        // Only DLC 101 was marked. Removing this one mark means an explicit
+        // empty list is valid after the edit; absent data is still no proof.
+        let first_read = snapshot(first.clone(), payload(&[101])).unwrap();
+        let old = first_read.clone().confirm_dlc_change(101, false).unwrap();
+        let active = Cell::new(Some(&first));
+        let reply_arrived = Cell::new(false);
+        let (writes, reads) = (Cell::new(0), Cell::new(0));
+        let mut suspended = std::pin::pin!(change_once(
+            &old.scope,
+            old.private,
+            old.dlc.as_ref(),
+            || {
+                if active.get() == Some(&old.scope) {
+                    Ok(())
+                } else {
+                    Err(PrivateAppError::ScopeChanged)
+                }
+            },
+            |req| {
+                writes.set(writes.get() + 1);
+                assert_eq!((req.app_ids, req.private), (vec![101], Some(false)));
+                ready(Ok(ToggleAppPrivacyResponse {}))
+            },
+            || {
+                reads.set(reads.get() + 1);
+                poll_fn(|_| {
+                    if reply_arrived.get() {
+                        Poll::Ready(Err(PrivateAppError::Timeout))
+                    } else {
+                        Poll::Pending
+                    }
+                })
+            },
+        ));
+        assert!(matches!(suspended.as_mut().poll(&mut cx), Poll::Pending));
+        active.set(None);
+        active.set(Some(&next));
+        reply_arrived.set(true);
+        let Poll::Ready(Err(late)) = suspended.as_mut().poll(&mut cx) else {
+            panic!("the retired readback must finish without a verified value");
+        };
+        assert_eq!(late, PrivateAppChangeError::ReadbackUnconfirmed(PrivateAppError::ScopeChanged));
+        assert_eq!((writes.get(), reads.get()), (1, 1));
+        assert_eq!(first_read.is_private(101), Some(true));
+
+        let new_read = snapshot(next.clone(), payload(&[101, 666])).unwrap();
+        let mut confirm = |read: PrivateAppSnapshot, answer: PrivateAppListPayload| {
+            let intent = read.confirm_dlc_change(101, false).unwrap();
+            let mut write = std::pin::pin!(change_once(
+                &intent.scope,
+                intent.private,
+                intent.dlc.as_ref(),
+                || {
+                    assert!(active.get() == Some(&intent.scope));
+                    Ok(())
+                },
+                |req| {
+                    writes.set(writes.get() + 1);
+                    assert_eq!((req.app_ids, req.private), (vec![101], Some(false)));
+                    ready(Ok(ToggleAppPrivacyResponse {}))
+                },
+                || {
+                    reads.set(reads.get() + 1);
+                    ready(Ok(answer))
+                },
+            ));
+            let Poll::Ready(result) = write.as_mut().poll(&mut cx) else {
+                panic!("synthetic readback is immediately available");
+            };
+            result
+        };
+        assert_eq!(
+            confirm(new_read.clone(), PrivateAppListPayload::default()).err(),
+            Some(PrivateAppChangeError::ReadbackUnconfirmed(PrivateAppError::MissingList)),
+        );
+        assert_eq!((writes.get(), reads.get()), (2, 2), "no automatic repeat");
+        assert_eq!(new_read.is_private(101), Some(true), "last real evidence is unchanged");
+
+        // An independent list can establish the desired state without replaying
+        // an uncertain write. It cannot confirm a second same-value DLC edit.
+        let fresh = snapshot(next.clone(), payload(&[])).unwrap();
+        assert_eq!(fresh.scope().owner(), 8);
+        assert_eq!(fresh.is_private(101), Some(false));
+        assert_eq!(fresh.is_private(666), None);
+        assert!(fresh.confirm_dlc_change(101, false).is_none());
+        assert_eq!((writes.get(), reads.get()), (2, 2));
+    }
 }

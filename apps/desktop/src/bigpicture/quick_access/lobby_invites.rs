@@ -1207,6 +1207,108 @@ mod tests{
     }
 
     #[test]
+    fn m54g_double_back_reentry_preserves_inflight_lock_until_distinct_current_choice() {
+        let (_, state, scope, candidates) = invite_picker_fixture();
+        let ctx = egui::Context::default();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(cmd_tx);
+        let open = activity::lobby_action_id(Action::Open);
+        let online = activity::lobby_action_id(Action::Online);
+        let back = activity::lobby_action_id(Action::Back);
+        let select = Action::Choose(20);
+        let select_id = activity::lobby_action_id(select);
+
+        // A previously handed-off request survives closing its progress
+        // and then its list. Reopening the same room cannot make a second
+        // request eligible while that result is still pending.
+        let (pending, actor) = test_support::TestPending::pair(scope, 20);
+        assert!(actor.handoff());
+        let mut picker = Picker {
+            scope: Some(scope), stage: Stage::Submitting(20, PendingInvite::Test(pending)),
+            root_scroll: 38.0, list_scroll: 96.0,
+            prepare_rejection: Some(test_support::PrepareRejection::new(20)),
+            ..Default::default()
+        };
+        let nav = picker.back().unwrap();
+        assert_eq!((nav.focus, nav.scroll), (online, 0.0));
+        assert!(picker.awaiting_returned_submission());
+        let nav = picker.back().unwrap();
+        assert_eq!((nav.focus, nav.scroll), (open, 38.0));
+        assert!(!picker.is_open());
+        assert!(picker.awaiting_returned_submission(), "closing the list must not forget an in-flight result");
+        assert!(!picker.update_returned_submission(&state, &ctx));
+        assert!(picker.awaiting_returned_submission());
+        // Reopening is explicit; the selected filter, not a different
+        // friend's identically named row, owns the initial navigation.
+        let nav = picker.apply(&state, &client, &ctx, &candidates, Action::Open, 38.0).unwrap();
+        assert_eq!((nav.focus, nav.scroll), (online, 0.0));
+        assert!(matches!(picker.stage, Stage::Choose));
+        for action in [select, Action::Choose(21), Action::Confirm(20)] {
+            assert!(picker.apply(&state, &client, &ctx, &candidates, action, 0.0).is_none());
+        }
+        assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(), 0);
+
+        actor.finish(LobbyInviteResult::Finished(LobbyInviteStatus::TransportSubmitted));
+        assert!(picker.update_returned_submission(&state, &ctx));
+        assert!(!picker.awaiting_returned_submission());
+        assert!(!picker.update_returned_submission(&state, &ctx), "the same reply settles only once");
+        assert!(matches!(picker.returned_submission,
+            Some((20, ReturnedSubmission::Finished(LobbyInviteStatus::TransportSubmitted)))));
+
+        // A same-label eligible replacement is ambiguous; even a stable
+        // visible input cannot manufacture a unique recipient in the model.
+        let twins = [
+            Candidate { id: 20, name: "Twin".into(), presence: "Online".into(), online: true, favorite: true },
+            Candidate { id: 21, name: "Twin".into(), presence: "Online".into(), online: true, favorite: true },
+        ];
+        assert!(picker.recipient(&state, &twins, 20).is_none());
+        assert!(picker.apply(&state, &client, &ctx, &twins, select, 0.0).is_none());
+        assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(), 0);
+
+        // The production show path retires presentation on the readback.
+        // Exercise its genuine reducer, not a transport/actor submission.
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 80.0));
+        picker.presented = Presented::default();
+        let visible = vec![(select, rect)];
+        let stamp = picker.presented.label_stamp(&candidates[0], None);
+        for (frame, hit, neutral, expected) in [
+            (1, Some(select), false, None),
+            (2, None, true, None),
+            (3, Some(select), false, Some(select)),
+        ] {
+            let current = picker.presented.observe_labels(frame, vec![(select, stamp, false)], hit, neutral, true);
+            let admitted = picker.presented.observe(frame, visible.clone(), hit, Some(select), false, neutral, true)
+                .filter(|_| current);
+            assert_eq!(admitted, expected);
+            if let Some(action) = admitted {
+                let nav = picker.apply(&state, &client, &ctx, &candidates, action, 96.0).unwrap();
+                assert_eq!((nav.focus, nav.scroll), (back, 0.0));
+            }
+        }
+        assert!(matches!(picker.stage, Stage::Result(20, LobbyInviteStatus::QueueRejected)));
+        assert!(!picker.awaiting_returned_submission());
+        assert!(picker.apply(&state, &client, &ctx, &candidates, select, 96.0).is_none());
+        assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(), 1);
+        let nav = picker.back().unwrap();
+        assert_eq!((nav.focus, nav.scroll), (select_id, 96.0));
+
+        // A different attempt still preparing is withdrawn before any
+        // handoff. Same-name ambiguity retires that local proof; its late
+        // reply cannot change the result or act on the replacement.
+        let (pending, withdrawn) = test_support::TestPending::pair(scope, 20);
+        picker.stage = Stage::Preparing(20, PendingInvite::Test(pending));
+        let nav = picker.update(&state, &ctx, &twins).unwrap();
+        assert_eq!((nav.focus, nav.scroll), (back, 0.0));
+        assert!(withdrawn.was_retired_before_handoff());
+        assert!(!withdrawn.handoff());
+        withdrawn.finish(LobbyInviteResult::Finished(LobbyInviteStatus::TransportSubmitted));
+        assert!(picker.update(&state, &ctx, &twins).is_none());
+        assert!(matches!(picker.stage, Stage::Result(20, LobbyInviteStatus::Expired)));
+        assert!(picker.apply(&state, &client, &ctx, &twins, Action::Confirm(20), 0.0).is_none());
+        assert!(cmd_rx.try_recv().is_err(), "no synthetic step may enqueue an actor command");
+    }
+
+    #[test]
     fn w53_lobby_invite_awaiting_disables_choose_and_submitting_cancel_is_truthful() {
         use crate::test_textures::FrameTextures;
         use super::super::{DrawerRows, Focus, Place, Theme};

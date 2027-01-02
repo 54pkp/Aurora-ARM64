@@ -1412,4 +1412,81 @@ mod tests {
         assert_eq!(a.end(stamp(3,3),true,true),Effect::Speak("actual".into()));
         assert_eq!(a.retire(),Effect::Cancel); assert_eq!(a.retire(),Effect::None);
     }
+
+    #[test]
+    fn m54i_stale_public_map_after_drawer_modal_and_locale_cutover_never_replays() {
+        if !reader_locale_fixture("m54i_stale_public_map_after_drawer_modal_and_locale_cutover_never_replays") {
+            return;
+        }
+        use crate::bigpicture::system::accessibility::ReaderLanguage;
+        use i18n::Lang::{English, French};
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let page = scope(Layer::Page);
+        let drawer = scope(Layer::Qam);
+        let row = Id::unique("m54i-reader-language-row");
+        let caption = || {
+            let title = i18n::steam_loc_or("#Settings_ScreenReader_Locale", i18n::t!("Reader Language"));
+            let value = ReaderLanguage::Auto.settings_caption_for_reader(i18n::language());
+            format!("{title}: {value}")
+        };
+        // Only synthetic, already public labels. No speech worker or secret
+        // input is constructed. The effect stream is the in-memory queue seam.
+        let mut frame = |owner, publish: bool, paint: &str, private_cover: bool| {
+            let mut effects = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let ctx = ui.ctx().clone();
+                begin(&ctx, true);
+                begin_layer(&ctx, Some(page));
+                let (_, rect) = ui.allocate_space(egui::vec2(320.0, 26.0));
+                ctx.memory_mut(|m| m.request_focus(row));
+                let hit = ui.interact(rect, row, egui::Sense::click());
+                assert!(hit.has_focus() && ui.clip_rect().contains_rect(hit.rect));
+                ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, paint,
+                    egui::FontId::proportional(14.0), egui::Color32::WHITE);
+                if publish {
+                    let map = Id::new(("w50-reader-accessibility-labels", ctx.viewport_id()));
+                    let stamp = Stamp::now(&ctx);
+                    ctx.data_mut(|d| d.insert_temp(map,
+                        (stamp.frame, stamp.pass,
+                        vec![(row, paint.to_owned())])));
+                }
+                offer_accessibility(&ctx, row, true);
+                if owner == drawer {
+                    // The drawer owns the same synthetic raw row ID. Only its
+                    // own fresh public offer may replace the underlay.
+                    begin_layer(&ctx, Some(drawer));
+                    offer_reader_label(&ctx, row, true, paint);
+                }
+                let selected = if private_cover {
+                    revoke_frame(&ctx)
+                } else {
+                    select_public(&ctx, Some(owner), Some(row), Some(row))
+                };
+                for effect in [selected, end(&ctx, true)] {
+                    if effect != Effect::None { effects.push(effect); }
+                }
+            });
+            textures.finish(&mut out);
+            effects
+        };
+        i18n::set_language(English);
+        let en = caption();
+        assert_eq!(frame(page, true, &en, false), [Effect::Speak(en.clone())]);
+        assert!(frame(page, true, &en, false).is_empty());
+        assert_eq!(frame(drawer, false, "Public drawer control", false),
+            [Effect::Speak("Public drawer control".into())]);
+        assert!(frame(drawer, false, "Public drawer control", false).is_empty());
+        assert_eq!(frame(drawer, false, "Public drawer control", true), [Effect::Cancel]);
+        assert!(frame(drawer, false, "Public drawer control", true).is_empty());
+        i18n::set_language(French);
+        let fr = caption();
+        assert_ne!(fr, en);
+        // Repaint of the same focused row is not a publication. The map
+        // still holds the old English value; it cannot authorize speech.
+        assert!(frame(page, false, &fr, false).is_empty(), "old map survived a modal/locale cutover");
+        assert_eq!(frame(page, true, &fr, false), [Effect::Speak(fr.clone())]);
+        assert!(frame(page, true, &fr, false).is_empty());
+    }
+
 }

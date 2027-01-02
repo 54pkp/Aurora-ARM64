@@ -1106,8 +1106,54 @@ fn finish_catalog_rows(mut rows:Vec<CatalogChoice>)->Vec<CatalogChoice>{
         }
         row.label = label;
     }
-    rows.sort_by_key(|r|(r.check.issue.is_some(),!r.check.witness.as_ref().is_some_and(|w|w.arm64)));
-    rows
+    let rank = |r: &CatalogChoice| (
+        r.check.issue.is_some(), !r.check.witness.as_ref().is_some_and(|w| w.arm64),
+    );
+    let mut families = std::collections::HashMap::<_, Vec<_>>::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(key) = row.check.choice.as_deref() {
+            let (family, version) = catalog_version(key);
+            if !version.is_empty() {
+                families.entry((rank(row), family)).or_default().push((index, version));
+            }
+        }
+    }
+    // Reorder only the slots already occupied by this family and rank.
+    // Discovery order remains unchanged for unrelated tools.
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    for versions in families.values_mut() {
+        let slots: Vec<_> = versions.iter().map(|(index, _)| *index).collect();
+        versions.sort_by(|(_, a), (_, b)| b.cmp(a));
+        for (slot, (index, _)) in slots.into_iter().zip(versions.iter()) {
+            order[*index] = slot;
+        }
+    }
+    let mut indexed: Vec<_> = rows.into_iter().enumerate().collect();
+    indexed.sort_by_key(|(index, row)| (rank(row), order[*index]));
+    indexed.into_iter().map(|(_, row)| row).collect()
+}
+
+fn catalog_version(key: &str) -> (String, Vec<(usize, &str)>) {
+    let mut family = String::new();
+    let mut version = Vec::new();
+    // Registration keys, not labels, establish families and remain unchanged.
+    let mut start = 0;
+    while start < key.len() {
+        let digits = key.as_bytes()[start].is_ascii_digit();
+        let end = key.as_bytes()[start..].iter()
+            .position(|byte| byte.is_ascii_digit() != digits)
+            .map_or(key.len(), |offset| start + offset);
+        let run = &key[start..end];
+        if digits {
+            family.push('\0'); // A registration key cannot itself contain NUL.
+            let significant = run.trim_start_matches('0');
+            version.push((significant.len(), significant));
+        } else {
+            family.push_str(&run.to_ascii_lowercase());
+        }
+        start = end;
+    }
+    (family, version)
 }
 
 fn catalog_focus_id(visit:Id,choice:Option<&str>,witness:Option<&ToolWitness>)->Id {
@@ -2859,6 +2905,52 @@ mod tests {
         textures.finish(&mut out);
     }
 
+
+    #[test]
+    fn m54i_version_refresh_and_reopen_use_exact_compatibility_key() {
+        let older = synthetic_registration("fixture-proton9-2-arm64", 101, true, 1, None);
+        let saved = synthetic_registration("fixture-proton9-10-arm64", 102, true, 2, None).check;
+        let current = synthetic_registration("fixture-proton9-10-arm64", 102, true, 2, None);
+        let added = synthetic_registration("fixture-proton10-1-arm64", 103, true, 3, None);
+        let unrelated = synthetic_registration("fixture-experimental", 104, true, 4, None);
+        let unavailable = synthetic_registration("fixture-proton99-1-arm64", 105, true, 5, Some(Issue::Missing));
+        let x86 = synthetic_registration("fixture-proton100-1-x86_64", 106, false, 6, None);
+        let view = |rows| {
+            let rows = finish_catalog_rows(rows);
+            let builds: Vec<_> = rows.into_iter()
+                .map(|row| (row.check.choice.unwrap(), row.label))
+                .collect();
+            compatibility_choices(Some((false, true)), None, &builds)
+                .into_iter().map(|(key, label)| (key.map(str::to_owned), label)).collect::<Vec<_>>()
+        };
+        let keys = |rows: &[(Option<String>, String)]| rows.iter()
+            .skip(2).map(|(key, _)| key.clone().unwrap()).collect::<Vec<_>>();
+        let initial = view(vec![older.clone(), unrelated.clone(), current.clone()]);
+        assert_eq!(keys(&initial), ["fixture-proton9-10-arm64", "fixture-experimental", "fixture-proton9-2-arm64"]);
+        let removed = view(vec![older.clone(), unrelated.clone(), added.clone(), unavailable.clone(), x86.clone()]);
+        assert_eq!(keys(&removed), ["fixture-proton10-1-arm64", "fixture-experimental", "fixture-proton9-2-arm64",
+            "fixture-proton100-1-x86_64", "fixture-proton99-1-arm64"]);
+        assert!(!removed.iter().any(|(key, _)| saved.matches(key.as_deref())));
+        let reopened = view(vec![older.clone(), unrelated, current, added, unavailable, x86]);
+        assert_eq!(keys(&reopened)[..4],
+            ["fixture-proton10-1-arm64", "fixture-experimental", "fixture-proton9-10-arm64", "fixture-proton9-2-arm64"]);
+        let matched: Vec<_> = reopened.iter().filter(|(key, _)| saved.matches(key.as_deref())).collect();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].0.as_deref(), saved.choice.as_deref());
+
+        let old_visit = Id::new("m54i-before-cancel");
+        let next_visit = Id::new("m54i-after-cancel");
+        assert!(!picker_continues(old_visit, next_visit, 2, 3));
+        assert!(!picker_continues(old_visit, old_visit, 2, 4));
+        let removed_opener = catalog_focus_id(old_visit, older.check.choice.as_deref(), older.check.witness.as_ref());
+        let refresh = next_visit.with("refresh");
+        let surviving = catalog_focus_id(next_visit, saved.choice.as_deref(), saved.witness.as_ref());
+        assert_ne!(removed_opener, surviving);
+        assert_eq!(review_return_row(removed_opener, refresh, |id| id == refresh || id == surviving), Some(refresh));
+        let unavailable = synthetic_registration("fixture-proton9-10-arm64", 102, true, 2, Some(Issue::Missing)).check;
+        assert!(catalog::unchanged_review(Some(&unavailable), None).is_none());
+        assert!(catalog::unchanged_review(Some(&unavailable), Some(saved)).is_none());
+    }
 
     #[test]
     fn w53_runtime_refresh_disambiguates_predecorated_labels_without_rebinding_choices() {

@@ -6340,3 +6340,90 @@ mod w16_charge_transaction_tests{
         assert_eq!(waits.get(), 1);
     }
 }
+
+#[cfg(test)]
+mod m54g_battery_read_tests {
+    use super::*;
+    use super::super::{hardware_info::BatteryStatus, power::{HeaderBatteryDisplay, HeaderBatteryKind}};
+    use std::cell::Cell;
+
+    #[test]
+    fn partial_status_and_limit_recovery_do_not_invent_a_capacity_or_charge_bolt() {
+        let sample = |threshold: Option<&str>, phase: Option<&str>| {
+            let frame = ChargeKernelObservation {
+                supply: (1, 2), present: Some(("1\n".into(), (1, 3))),
+                threshold: threshold.map(|s| (s.into(), (1, 4))),
+            };
+            let probe = match confirmed_charge_kernel_candidate(&frame, &frame) {
+                Some(ChargeKernelCandidate::Present(Some(sample))) => ChargeKernelProbe::Measured(sample),
+                _ => ChargeKernelProbe::Unknown,
+            };
+            let pinned_status = phase.map(|s| (s.into(), (1, 5)));
+            (probe, stable_charge_status(pinned_status.as_ref(), pinned_status.as_ref()))
+        };
+        let read = |threshold, phases: [Option<&str>; 2], source: [Option<bool>; 2]| {
+            let mut observations = phases.into_iter().map(|phase| sample(threshold, phase));
+            let mut power = source.into_iter();
+            verified_active_charge(|| observations.next().unwrap(), || power.next().unwrap())
+        };
+        assert!(read(None, [Some("Charging"); 2], [Some(true); 2]).is_none());
+        assert!(read(Some("0"), [Some("Charging"); 2], [Some(true); 2]).is_none());
+        assert!(read(Some("82"), [Some("Charging"); 2], [Some(true), Some(false)]).is_none());
+
+        let missing_phase = read(Some("82"), [Some("Not charging"), None], [Some(true); 2]).unwrap();
+        assert_eq!(missing_phase.status, BatteryStatus::Unknown);
+        let header = HeaderBatteryDisplay::from_active_charge(None, false, false, missing_phase);
+        assert_eq!((header.percent, header.charge_limit), (None, Some(82)));
+        assert_eq!(header.kind, HeaderBatteryKind::External);
+        assert!(!header.green());
+
+        let uncertain_port = read(Some("82"), [Some(" Charging\n"); 2], [None, Some(true)]).unwrap();
+        let header = HeaderBatteryDisplay::from_active_charge(Some(37), false, false, uncertain_port);
+        assert_eq!((header.percent, header.charge_limit, header.power_source), (Some(37), Some(82), None));
+        assert_eq!(header.kind, HeaderBatteryKind::Charging);
+        assert!(!header.green(), "phase alone is not a verified charging source");
+
+        let recovered = read(Some("82"), [Some("Not charging"); 2], [Some(true); 2]).unwrap();
+        let header = HeaderBatteryDisplay::from_active_charge(Some(82), false, false, recovered);
+        assert_eq!(header.kind, HeaderBatteryKind::Stopped);
+        assert_eq!((header.percent, header.charge_limit), (Some(82), Some(82)));
+        assert!(!header.green(), "a stop at the limit is not Full");
+    }
+
+    #[test]
+    fn restarted_provider_cannot_confirm_the_same_limit_with_a_delayed_receipt() {
+        let old = ChargeCapability::for_test(7, 70);
+        let mut reopened = old.clone();
+        reopened.generation.owner = ":1.8".into();
+        let delayed = ChargeCapability { threshold_pct: 82, ..old };
+        let confirmed = ChargeCapability { threshold_pct: 82, ..reopened.clone() };
+        let run = |last| {
+            let request = ChargeRequest {
+                ticket: 21,
+                before: reopened.clone(),
+                policy: ChargeLimitPolicy { enabled: true, threshold_pct: 82 },
+            };
+            let mut steps = [
+                ChargeProbe::Writable(reopened.clone()), ChargeProbe::Writable(reopened.clone()),
+                ChargeProbe::Writable(last),
+            ].into_iter();
+            let sends = Cell::new(0);
+            let settles = Cell::new(0);
+            let result = run_charge_transaction_with_readback_settle(
+                &request, || steps.next().expect("one synthetic observation per read"),
+                || true, |generation, target| {
+                    assert_eq!(generation, &reopened.generation);
+                    assert_eq!(target, 82);
+                    sends.set(sends.get() + 1);
+                    true
+                }, 1, || settles.set(settles.get() + 1),
+            );
+            assert_eq!((sends.get(), settles.get()), (1, 1));
+            assert!(steps.next().is_none());
+            result
+        };
+        assert_eq!(run(delayed.clone()), ChargeResult::Unconfirmed(None));
+        assert_eq!(run(confirmed), ChargeResult::Applied(82));
+        assert_eq!(run(delayed), ChargeResult::Unconfirmed(None));
+    }
+}
