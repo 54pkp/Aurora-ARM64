@@ -138,7 +138,14 @@ impl MotionCapture {
         let deadline = MOTION_CAPTURE_TIMEOUT.checked_sub(now.checked_duration_since(self.started_at?)?)?;
         let stamp = self.watermark.filter(|stamp| stamp.is_fresh_at(now))?;
         let freshness = client::pads::GYRO_REPORT_MAX_AGE - now.duration_since(stamp.received_at);
-        let remaining = deadline.min(freshness);
+        let mut remaining = deadline.min(freshness);
+        // A coalesced movement report must actually reach the stationary
+        // gate. Fresh near-rest publications may renew the stream lease,
+        // but must not let the retained movement expire unseen.
+        if let Some((stamp, _)) = self.pending.filter(|(_, rate)| Self::beyond_rest(*rate)) {
+            let age = now.checked_duration_since(stamp.received_at)?;
+            remaining = remaining.min(client::pads::GYRO_REPORT_MAX_AGE.checked_sub(age)?);
+        }
         (!remaining.is_zero()).then_some(remaining)
     }
 
@@ -196,14 +203,15 @@ impl MotionCapture {
         // A UI frame may coalesce independent reports, but a subsequent
         // near-rest sample must not conceal observed motion from the bias gate.
         // Use the calibrator's fixed zero-rate envelope, not an output setting.
-        fn beyond_rest(rate: [f32; 3]) -> bool {
-            let limit = f64::from(client::pads::gyro::DEFAULT_DEADZONE_DEG_S);
-            rate.into_iter().map(|axis| f64::from(axis).powi(2)).sum::<f64>() > limit * limit
-        }
-        if self.pending.is_some_and(|(_, previous)| beyond_rest(previous)) && !beyond_rest(rate) {
+        if self.pending.is_some_and(|(_, previous)| Self::beyond_rest(previous)) && !Self::beyond_rest(rate) {
             return;
         }
         self.pending = Some((stamp, rate));
+    }
+
+    fn beyond_rest(rate: [f32; 3]) -> bool {
+        let limit = f64::from(client::pads::gyro::DEFAULT_DEADZONE_DEG_S);
+        rate.into_iter().map(|axis| f64::from(axis).powi(2)).sum::<f64>() > limit * limit
     }
 
     pub(super) fn take(&mut self, now: std::time::Instant) -> Option<[f32; 3]> {
@@ -888,5 +896,72 @@ mod tests {
         capture.publish(Some(gyro_report(5, 1, at(7))), [0.0; 3], at(7));
         assert_eq!(capture.failure_at(at(7)), Some(MotionFailure::Lost));
         assert_eq!(capture.take(at(7)), None);
+    }
+
+    #[test]
+    fn m55x_expired_coalesced_motion_cannot_complete_a_reopened_wizard() {
+        use client::pads::gyro::{CalibrationSampleOutcome, CalibrationState, GyroBias,
+            GyroCalibrator, DEFAULT_CALIBRATION_SAMPLES};
+        use client::pads::GYRO_REPORT_MAX_AGE;
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let rest = [0.25, 0.0, 0.0];
+        let prior = GyroBias { offset_deg_s: [-0.125, 0.0, 0.0], calibrated: true };
+        let mut capture = MotionCapture::default();
+        let mut cal = GyroCalibrator::with_prior_bias(true, prior);
+        assert!(capture.start(Some(gyro_report(41, 1, start)), start));
+        cal.start().unwrap();
+        let n = DEFAULT_CALIBRATION_SAMPLES as u64;
+        for i in 1..n {
+            let now = at(i * 8);
+            capture.publish_scoped(Some(gyro_report(41, 1 + i, now)), true, rest, now);
+            assert!(matches!(cal.push_sample(capture.take(now).unwrap()).unwrap(),
+                CalibrationSampleOutcome::Accepted { collected, .. } if collected == i as usize));
+        }
+        // A foreground interruption can leave the last moving report in the
+        // coalesced slot across several fresh near-rest publications. The
+        // transport remains live, but that unobserved motion must not vanish
+        // solely because a repaint arrives after the report freshness limit.
+        let moving_at = at(n * 8);
+        capture.publish_scoped(Some(gyro_report(41, n + 1, moving_at)), true,
+            [12.0, 0.0, 0.0], moving_at);
+        for i in 1..=3 {
+            let now = moving_at + GYRO_REPORT_MAX_AGE * i / 3;
+            capture.publish_scoped(Some(gyro_report(41, n + 1 + u64::from(i), now)),
+                true, rest, now);
+        }
+        let expiration = moving_at + GYRO_REPORT_MAX_AGE;
+        assert_eq!(capture.take(expiration), None);
+        let later = expiration + Duration::from_millis(4);
+        capture.publish_scoped(Some(gyro_report(41, n + 5, later)), true, rest, later);
+        if let Some(sample) = capture.take(later) {
+            assert!(!matches!(cal.push_sample(sample).unwrap(), CalibrationSampleOutcome::Completed(_)),
+                "expired unconsumed motion was hidden and the previous stationary window completed");
+        }
+        assert_eq!(capture.failure_at(later), Some(MotionFailure::TimedOut));
+        assert!(!capture.started());
+        assert_eq!(cal.cancel(), prior);
+
+        // The old visit and old stream must not be reused by a re-entry.
+        let panel = Some(Panel::Calibration(Gyro));
+        let previous = WizardVisit::capture(panel, 17, 2, egui::ViewportId::ROOT).unwrap();
+        let current = WizardVisit::capture(panel, 18, 2, egui::ViewportId::ROOT).unwrap();
+        assert!(!previous.admits(TestOrigin::WizardGyro, Some(current)));
+        assert!(current.admits(TestOrigin::WizardGyro, Some(current)));
+        let reenter = later + Duration::from_millis(4);
+        capture.stop();
+        let baseline = gyro_report(42, 1, reenter);
+        assert!(capture.start(Some(baseline), reenter));
+        assert_eq!(capture.take(reenter), None);
+        let mut next = GyroCalibrator::with_prior_bias(true, prior);
+        next.start().unwrap();
+        let observed = reenter + Duration::from_millis(4);
+        capture.publish_scoped(Some(gyro_report(42, 2, observed)), true, rest, observed);
+        assert!(matches!(next.push_sample(capture.take(observed).unwrap()).unwrap(),
+            CalibrationSampleOutcome::Accepted { collected: 1, .. }));
+        assert_eq!(next.bias(), prior);
+        assert!(matches!(next.state(), CalibrationState::Sampling { collected: 1, .. }));
     }
 }

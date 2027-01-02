@@ -589,9 +589,27 @@ pub(crate) fn refresh_install_probe(bp: &mut BigPicture, ui: &Ui, f: &Frame,
     // On discarded/secondary passes do not retire or start a real probe.
     if ctx.will_discard() || ctx.current_pass_index() != 0 { return; }
     let admit = accepts(bp, ui) && ui.is_visible() && ctx.viewport_id() == egui::ViewportId::ROOT;
+    // A verified direct Back from Storage Recovery creates a new Picker
+    // visit, not a Cancel Install. Preserve only the pending path intent.
+    let returning = visit.is_some() && bp.install_storage_return.as_ref().is_some_and(|origin|
+        origin.matches_parent(bp, owner, f.app.state.launch_epoch, id));
     if let Some(choice) = bp.install.as_mut().filter(|choice| choice.0 == id) {
-        picker.refresh_launcher(ui, visit, &f.app.local.steam_root, &f.app.local.libraries,
-            &mut choice.1, force, admit);
+        refresh_install_probe_intent(picker, ui, visit, &f.app.local.steam_root,
+            &f.app.local.libraries, &mut choice.1, force, admit, returning);
+    }
+}
+
+fn refresh_install_probe_intent(picker: &mut Picker, ui: &Ui, visit: Option<InstallVisit>,
+    root: &Path, known: &[PathBuf], choice: &mut PathBuf, force: bool, admit: bool,
+    returning: bool)
+{
+    let intended = (returning && visit.is_some() && !root.as_os_str().is_empty()
+        && !choice.as_os_str().is_empty()).then(|| choice.clone());
+    picker.refresh_launcher(ui, visit, root, known, choice, force, admit);
+    if choice.as_os_str().is_empty() && let Some(path) = intended {
+        // Approval was retired by Picker. Only the missing path stays visible;
+        // a fresh receipt and explicit selection remain necessary.
+        *choice = path;
     }
 }
 
@@ -5849,5 +5867,97 @@ mod m51u_steam_readable_tests {
             "old touch cannot land on the rechecked/reopened destination");
         assert!(!step(new_key, screen, vec![ev(10, TouchPhase::Start)]));
         assert!(step(new_key, screen, vec![ev(10, TouchPhase::End)]));
+    }
+}
+
+#[cfg(test)]
+mod m55x_install_storage_return_tests {
+    use super::*;
+    use crate::builtin::library::install_storage::launcher_fixture;
+
+    fn probe(path: &Path, mount: u64, available: u64) -> Probe {
+        Ok((serde_json::from_value(serde_json::json!({
+            "root": path, "canonical": path, "boot": "m55x-synthetic",
+            "mount": mount, "unique_mount": mount, "mount_point": path,
+            "device": mount, "root_inode": 2, "apps_inode": 3, "apps_device": mount,
+        })).unwrap(), Space { available, allocation_unit: 4096 }))
+    }
+
+    #[test]
+    fn storage_back_retains_removed_intent_not_approval_and_explicit_switch_owns_space() {
+        launcher_fixture::run(|| {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let root = Path::new("/fixture/m55x/internal");
+            let card = Path::new("/fixture/m55x/card");
+            let other = Path::new("/fixture/m55x/other");
+            let known = [root.to_owned(), other.to_owned()];
+            let mut estimate = CurrentInstallEstimate { owner: 7, login: 11, app: 42, ..Default::default() };
+            estimate.request.lower_bound = 100 << 20;
+            estimate.request.total = Some(100 << 20);
+            let need = install_required_bytes(estimate.bytes().lower_bound).unwrap();
+            let internal = probe(root, 1, need * 4);
+            let original = probe(card, 2, need * 2);
+            let alternative = probe(other, 3, need + 1);
+            let mut choice = PathBuf::new();
+            let mut picker = Picker::default();
+            let mut old = Picker::default();
+            let mut step = |picker: &mut Picker, choice: &mut PathBuf, visit, force, returning| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    refresh_install_probe_intent(picker, ui, visit, root, &known,
+                        choice, force, true, returning);
+                });
+                textures.finish(&mut out);
+                let mut jobs = launcher_fixture::take();
+                assert_eq!(jobs.len(), 1);
+                jobs.pop().unwrap()
+            };
+            let v1 = Some((7, 11, 20, 42));
+            let v2 = Some((7, 11, 22, 42));
+            assert!(step(&mut old, &mut choice, v1, false, false)
+                .publish(vec![(root.to_owned(), internal.clone()), (card.to_owned(), original.clone())]));
+            old.select(&mut choice, card, &original);
+            assert!(scoped_install_location_readout(estimate.clone(), &old, &choice, false).ready);
+            let old_pending = step(&mut old, &mut choice, v1, true, false);
+            assert_eq!(choice, card);
+            // Recovery clears the old plan. Direct Back gets a new visit.
+            let fresh = step(&mut picker, &mut choice, v2, false, true);
+            assert_eq!(choice, card, "direct Storage Back must retain the missing path");
+            let busy = scoped_install_location_readout(estimate.clone(), &picker, &choice, false);
+            assert_eq!((busy.available_bytes, busy.ready), (None, false));
+            assert!(old_pending.publish(vec![(card.to_owned(), original.clone())]));
+            assert!(picker.rows.get().is_none(), "retired worker cannot fill returned visit");
+            assert!(fresh.publish(vec![(root.to_owned(), internal.clone()), (other.to_owned(), alternative.clone())]));
+            let missing = scoped_install_location_readout(estimate.clone(), &picker, &choice, false);
+            assert_eq!((missing.available_bytes, missing.ready), (None, false));
+            assert_eq!(missing.issue.as_deref(), Some(t!("Target unavailable")));
+            withdraw_unavailable_approval(&mut picker, &mut choice, None, false);
+            assert_eq!(choice, card);
+            assert!(!picker.marks_selected(&choice, root, &internal));
+            assert!(!picker.marks_selected(&choice, other, &alternative));
+            assert_eq!(confirmation(Some(Id::new("old-footer")), missing.ready, false, "windows"), Location::Review);
+            picker.select(&mut choice, other, &alternative);
+            let switched = scoped_install_location_readout(estimate.clone(), &picker, &choice, false);
+            assert_eq!((choice.as_path(), switched.available_bytes, switched.ready), (other, Some(need + 1), true));
+            let short = probe(other, 3, need - 1);
+            let next = step(&mut picker, &mut choice, v2, true, false);
+            assert_eq!(next.choice, other);
+            assert!(next.publish(vec![(other.to_owned(), short.clone()), (root.to_owned(), internal.clone())]));
+            let shrunk = scoped_install_location_readout(estimate.clone(), &picker, &choice, false);
+            assert_eq!((shrunk.available_bytes, shrunk.ready), (Some(need - 1), false));
+            withdraw_unavailable_approval(&mut picker, &mut choice, Some(&short), false);
+            assert_eq!(choice, other);
+            assert!(!picker.marks_selected(&choice, other, &short));
+            assert!(!picker.marks_selected(&choice, root, &internal));
+            let recovered = step(&mut picker, &mut choice, v2, true, false);
+            assert!(recovered.publish(vec![(root.to_owned(), internal.clone()), (other.to_owned(), alternative.clone())]));
+            assert!(!scoped_install_location_readout(estimate.clone(), &picker, &choice, false).ready);
+            picker.select(&mut choice, other, &alternative);
+            assert!(scoped_install_location_readout(estimate.clone(), &picker, &choice, false).ready);
+            let unrelated = step(&mut picker, &mut choice, Some((8, 12, 23, 42)), false, false);
+            assert!(choice.as_os_str().is_empty());
+            assert!(unrelated.publish(vec![(other.to_owned(), alternative.clone())]));
+            assert!(!scoped_install_location_readout(estimate, &picker, &choice, false).ready);
+        });
     }
 }

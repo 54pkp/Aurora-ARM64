@@ -1299,6 +1299,119 @@ mod tests {
     }
 
     #[test]
+    fn m55x_retry_dispatch_remains_app_scoped_across_reconnect_and_return() {
+        // A and B deliberately have the same displayed game and failure
+        // text. Keep the failed receipt during each offline/online change;
+        // reconnect alone is not evidence that a retry was accepted.
+        let mut a = sample();
+        a.name = "Same title".into();
+        let b = InstalledGame { app_id: a.app_id + 1, ..a.clone() };
+        let failed = |game: &InstalledGame| DownloadStatus {
+            app_id: game.app_id,
+            phase: DownloadPhase::Failed,
+            install_dir: Some(game.install_dir.clone()),
+            error: Some("HTTP 503 Service Unavailable".into()),
+            ..Default::default()
+        };
+        let a_fail = failed(&a);
+        let b_fail = failed(&b);
+        let a_job = DownloadStatus { phase: DownloadPhase::Downloading, ..a_fail.clone() };
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+        let rect = Rect::from_min_size(pos2(40.0, 80.0), vec2(280.0, 58.0));
+        let at = rect.center();
+        let event = |pressed| egui::Event::PointerButton {
+            pos: at, button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let press = || vec![egui::Event::PointerMoved(at), event(true)];
+        let release = || vec![event(false)];
+        let (owner, epoch) = (77, 3);
+        let mut frame = 0;
+        let mut run = |game: &InstalledGame, page: u64,
+                       online: bool, report: &DownloadStatus, worker: bool, events| {
+            frame += 1;
+            let id = game.app_id;
+            let mut drawn = None;
+            let mut queued = false;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(frame as f64 / 20.0),
+                focused: true, events, ..Default::default()
+            }, |ui| {
+                let key = Id::unique(("m55x-retry-row", owner, epoch, id, page));
+                let stamp = Id::unique(("bp-manage-retry-queued", owner, epoch, id));
+                let observed = current_download(Some(report).filter(|d| d.app_id == id),
+                    false, false, worker)
+                    .filter(|d| retry_on_selected_copy(Some(&game.install_dir), d));
+                let lifecycle = lifecycle_from_status(observed, false, worker);
+                if matches!(lifecycle, TransferLifecycle::Active |
+                    TransferLifecycle::Paused | TransferLifecycle::Finishing)
+                {
+                    ctx.data_mut(|data| data.remove::<Id>(stamp));
+                }
+                let failed = settled_failure(observed, false, worker);
+                if offline_retry(online, failed.is_some(), false) {
+                    return;
+                }
+                let Some(choice) = choose(id, std::slice::from_ref(game),
+                    failed.map(|d| d.install_dir.as_deref()), false, !online || worker)
+                else { return };
+                assert_eq!(choice, Choice::Update);
+                let failed = failed.expect("retry is a settled failure");
+                let receipt = Id::unique(("bp-manage-retry-failure",
+                    failed.app_id, failed.install_dir.as_deref(), failed.error.as_deref()));
+                let row = retry_row_id((owner, epoch, page, 10, id), choice,
+                    failed.install_dir.as_deref(), Some(&game.install_dir));
+                let prior = ctx.data(|data| data.get_temp::<RetryInput<u8>>(key));
+                let first = retry_input_first(prior.as_ref(), row, rect, &1, frame);
+                let widget = row.with(first);
+                drawn = Some(widget);
+                let pressed = ui.interact(rect, widget, egui::Sense::click()).clicked();
+                ctx.data_mut(|data| data.insert_temp(key,
+                    RetryInput { row, rect, volume: 1u8, frame, first }));
+                if pressed && frame > first && retry_dispatch_available(
+                    ctx.data(|data| data.get_temp::<Id>(stamp)), receipt)
+                {
+                    // An accepted local dispatch only; no worker or service.
+                    ctx.data_mut(|data| data.insert_temp(stamp, receipt));
+                    queued = true;
+                }
+            });
+            textures.finish(&mut out);
+            (drawn, queued)
+        };
+        let (a_key, sent) = run(&a, 1, true, &a_fail, false, vec![]);
+        assert!(a_key.is_some() && !sent);
+        assert!(!run(&a, 1, true, &a_fail, false, press()).1);
+        assert!(run(&a, 1, true, &a_fail, false, release()).1);
+        assert!(!run(&a, 1, true, &a_fail, false, press()).1);
+
+        // Switching to B before release must not retarget old input. Even
+        // with the same error text and path, the stale A receipt is not B.
+        assert_eq!(run(&b, 2, true, &a_fail, false, release()), (None, false));
+        let (b_key, sent) = run(&b, 2, true, &b_fail, false, vec![]);
+        assert!(b_key.is_some() && b_key != a_key && !sent);
+        assert!(!run(&b, 2, true, &b_fail, false, press()).1);
+        assert!(run(&b, 2, true, &b_fail, false, release()).1,
+            "A's dedup stamp cannot spend B's choice");
+
+        assert_eq!(run(&a, 3, false, &a_fail, false, vec![]), (None, false));
+        let (return_key, sent) = run(&a, 3, true, &a_fail, false, vec![]);
+        assert!(return_key.is_some() && return_key != a_key && !sent);
+        assert!(!run(&a, 3, true, &a_fail, false, press()).1);
+        assert!(!run(&a, 3, true, &a_fail, false, release()).1,
+            "return and reconnect did not retire the unchanged A receipt");
+
+        assert_eq!(run(&a, 3, true, &a_job, true, vec![]), (None, false));
+        assert!(!run(&a, 3, true, &a_fail, false, vec![]).1);
+        assert!(!run(&a, 3, true, &a_fail, false, press()).1);
+        assert!(run(&a, 3, true, &a_fail, false, release()).1,
+            "observed successor work permits a new deliberate retry");
+    }
+
+    #[test]
     fn m46q_retry_rechecks_original_volume_and_spends_only_an_exact_dispatch() {
         let game = sample();
         let roots = [game.library.clone()];

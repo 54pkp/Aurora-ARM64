@@ -11848,4 +11848,123 @@ mod tests {
         assert_eq!(run_compact(0.0, vec![egui::Event::PointerMoved(hit_pt), ptr(true)]).0, (None, false));
         assert_eq!(run_compact(0.0, vec![ptr(false)]).0, (Some(PowerModalItemAction::Back), false));
     }
+
+    #[test]
+    fn m55x_compact_disclosure_back_page_and_wheel_have_distinct_input_owners() {
+        use egui::{Event, Key, Modifiers, MouseWheelUnit, TouchPhase};
+        let key = |key, repeat| Event::Key {
+            key, physical_key: Some(key), pressed: true, repeat, modifiers: Modifiers::NONE,
+        };
+        let release = |key| Event::Key {
+            key, physical_key: Some(key), pressed: false, repeat: false, modifiers: Modifiers::NONE,
+        };
+        let wheel = |unit, y, modifiers| Event::MouseWheel {
+            unit, delta: vec2(0.0, y), phase: TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown, modifiers,
+        };
+        for (ppp, scale) in [(1.0_f32, 1.25_f32), (1.42, 1.42), (1.5, 1.5)] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            // Fractional translated aperture, larger text and an unbroken
+            // synthetic cause path. The same real footer/touch geometry
+            // bounds the local review input, not the entire parent viewport.
+            let screen = Rect::from_min_size(pos2(23.25, 17.5), vec2(530.0, 330.0));
+            let card = Rect::from_center_size(screen.center(),
+                vec2(confirm_card_width(screen, scale), screen.height() - 32.0 * scale));
+            let padding = 12.0 * scale;
+            let footer = confirm_footer(card.top(), card.bottom(), padding, 64.0 * scale);
+            let row = Rect::from_min_max(pos2(card.left() + padding, footer.min),
+                pos2(card.right() - padding, footer.max));
+            let [cancel, confirm] = confirm_button_rects(row, scale, ConfirmPresentation::Standard);
+            let body = Rect::from_min_max(card.min,
+                pos2(card.right(), (footer.min - 20.0 * scale)
+                    .min(modal_touch_rect(cancel).top()).min(modal_touch_rect(confirm).top())));
+            assert!(body.is_positive() && card.contains_rect(modal_touch_rect(cancel))
+                && card.contains_rect(modal_touch_rect(confirm)));
+            assert!(body.bottom() < modal_touch_rect(cancel).top()
+                && body.bottom() < modal_touch_rect(confirm).top());
+
+            let text = format!("Synthetic conflict disclosure.\n{}\nEND OF CAUSE",
+                "synthetic-long-path-segment_".repeat(60));
+            let raw_plain = wheel(MouseWheelUnit::Line, -2.0, Modifiers::NONE);
+            let raw_ctrl = wheel(MouseWheelUnit::Line, -3.0, Modifiers::CTRL);
+            let frames = [
+                (body.center(), vec![], 0i8),
+                (body.center(), vec![key(Key::Escape, false), key(Key::PageDown, false)], 0),
+                (body.center(), vec![release(Key::Escape), release(Key::PageDown), key(Key::PageDown, false), key(Key::Escape, false)], 0),
+                (body.center(), vec![key(Key::PageDown, true)], 0),
+                (body.center(), vec![release(Key::PageDown), release(Key::Escape), key(Key::PageDown, false)], 1),
+                (body.center(), vec![key(Key::PageUp, false)], -1),
+                (body.center(), vec![], 0),
+                (confirm.center(), vec![], 0),
+            ];
+            let mut scroll = Scroller::default();
+            for (frame, (pointer, mut events, expected_page)) in frames.into_iter().enumerate() {
+                events.insert(0, Event::PointerMoved(pointer));
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen), focused: true,
+                    time: Some(frame as f64 * 0.1), events, ..Default::default()
+                };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+                let mut output = ctx.run_ui(raw, |ui| {
+                    let galley = review_copy(ui.painter(), body.width() - 2.0 * padding,
+                        &text, FontId::proportional(16.0 * scale * 1.5), Color32::WHITE);
+                    assert!(!galley.elided && galley.size().y > 2.0 * body.height());
+                    assert_eq!(galley.job.text, text);
+                    assert!(galley.size().x <= body.width() - 2.0 * padding + 0.5);
+                    let content_height = galley.size().y;
+                    let mut wheel_delta = 0.0;
+                    // The preceding keyboard owner may have removed Escape
+                    // from processed events. The physical raw batch still
+                    // proves Back and must veto the PageDown in both orders.
+                    if frame == 1 || frame == 2 {
+                        ui.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Key {
+                            key: Key::Escape, .. })));
+                    }
+                    assert_eq!(review_page_key(ui), expected_page, "frame {frame}, scale {scale}");
+                    let page_delta = review_page_distance(body, expected_page, scale);
+                    if expected_page == 0 {
+                        assert_eq!(page_delta, 0.0);
+                    } else {
+                        assert_eq!(page_delta.signum(), f32::from(expected_page));
+                        assert!(page_delta.abs() >= body.height() * 0.5 && page_delta.abs() < body.height());
+                    }
+                    if frame == 6 || frame == 7 {
+                        // Inject the actual processed/raw-unit edge and an
+                        // independent Ctrl-wheel gesture. At footer position
+                        // the body must not steal them; in the body, only
+                        // the plain vertical review stream is consumed.
+                        ui.input_mut(|i| {
+                            i.smooth_scroll_delta.y = 0.0;
+                            i.events.push(raw_plain.clone());
+                            i.events.push(raw_ctrl.clone());
+                        });
+                        let delta = take_confirm_wheel(ui, body, scale);
+                        wheel_delta = delta;
+                        if frame == 6 {
+                            assert_eq!(delta, 48.0 * scale);
+                            assert_eq!(take_confirm_wheel(ui, body, scale), 0.0);
+                            assert!(ui.input(|i| !i.events.contains(&raw_plain)
+                                && i.events.contains(&raw_ctrl) && i.smooth_scroll_delta.y == 0.0));
+                        } else {
+                            assert_eq!(delta, 0.0);
+                            assert!(ui.input(|i| i.events.contains(&raw_plain) && i.events.contains(&raw_ctrl)));
+                        }
+                    }
+                    let offset = scroll_offset(&mut scroll, page_delta + wheel_delta, content_height, body.height());
+                    if frame < 4 || frame == 5 {
+                        assert_eq!(offset, 0.0, "Back/held key cannot move body");
+                    } else if frame == 4 {
+                        assert_eq!(offset, page_delta);
+                    } else {
+                        assert_eq!(offset, 48.0 * scale, "footer does not scroll the review");
+                    }
+                    ui.painter().with_clip_rect(body).galley(
+                        pos2(body.left() + padding, body.top() - offset), galley, Color32::WHITE);
+                    assert_eq!(confirm_footer(card.top(), card.bottom(), padding, 64.0 * scale), footer);
+                });
+                textures.finish(&mut output);
+            }
+        }
+    }
 }

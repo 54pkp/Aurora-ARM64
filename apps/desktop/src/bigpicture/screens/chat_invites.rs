@@ -5843,4 +5843,127 @@ mod tests {
 
         println!("{DONE}");
     }
+
+    #[test]
+    fn m55q_batched_invitations_keep_exact_selection_after_independent_retirement() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 1;
+        state.launch_epoch = 7;
+        state.account = "synthetic".into();
+        let login = GroupInviteLogin { owner: 1, login: 11, epoch: 7 };
+        let direct = |peer, time, app| model::ChatMessage {
+            friend: peer, from: peer, time, text: String::new(),
+            invite: Some(GameInvite { app_id: app, connect: String::new() }),
+            group_invite: None, media: vec![],
+        };
+        let notice = |id, peer, time, app| model::Notification {
+            id, kind: 13, time, from: Some(peer), app_id: Some(app), ..Default::default()
+        };
+        let a = ChatTarget::Friend(2);
+        let b = ChatTarget::Friend(8);
+        let c = ChatTarget::Group(3, 4);
+        state.chats.get_or_default(2).push(direct(2, 100, 42));
+        state.chats.get_or_default(8).push(direct(8, 100, 42));
+        state.chat_groups.insert(3, model::ChatGroup { id: 3,
+            rooms: vec![model::ChatRoomChannel { id: 4, ..Default::default() }], ..Default::default() });
+        state.group_messages.get_or_default((3, 4)).push(model::GroupMessage {
+            group_id: 3, chat_id: 4, from: 9, text: String::new(), time: 101, ordinal: 1,
+            invite: Some(GameInvite { app_id: 42, connect: String::new() }),
+            group_invite: None, deleted: false, server_msg: None,
+            reactions: vec![], mentioned_me: false, media: vec![],
+        });
+        let na = notice(11, 2, 100, 42);
+        let nb = notice(12, 8, 100, 42);
+        let nc = notice(13, 9, 101, 42);
+        let mut availability = GroupGameInviteAvailability::default();
+        let mut guard = InviteGuard::default();
+        let account = Id::unique(("bp-chat-invite-owner", login.owner));
+        let scope = |t| Id::unique((login.owner, t));
+        let login_scope = invite_login_scope(login.owner, login.login, login.epoch);
+        guard.bind_session(account, scope(a), login_scope);
+        let ca = qam_invite_at(&state, login, a, 101, &guard).unwrap();
+        let cb = qam_invite_at(&state, login, b, 101, &guard).unwrap();
+        let cc = qam_group_invite_at(&state, login, c, 101, &guard, &mut availability).unwrap();
+        let aid = invite_id(&state, a).unwrap();
+        let bid = invite_id(&state, b).unwrap();
+        let cid = invite_id(&state, c).unwrap();
+        assert_ne!(ca.identity, cb.identity);
+        assert_ne!(cc.identity, cb.identity);
+        let resolve = |state: &client::State, ns: &[&model::Notification], cards: &[QamIncomingInvite], n: &model::Notification| {
+            QamInviteNoticeIndex::new(state, ns.iter().copied()).resolve(n, cards)
+        };
+        // A batched index, not the single-notice test helper. Cards arrive in a different order.
+        let order = [&nb, &nc, &na];
+        assert_eq!(resolve(&state, &order, &[cc, cb, ca], &na), QamInviteNotice::Card(ca));
+        assert_eq!(resolve(&state, &order, &[ca, cc, cb], &nb), QamInviteNotice::Card(cb));
+        assert_eq!(resolve(&state, &order, &[cb, ca, cc], &nc), QamInviteNotice::Card(cc));
+
+        // A first press establishes only A's presentation. The selection is replaced
+        // before release, so B cannot borrow the prior frame, even at the identical box.
+        assert!(guard.allow(true, Some(aid)));
+        assert!(!guard.presented_with_neutral(aid, 1, true));
+        assert!(guard.presented_with_neutral(aid, 2, false));
+        guard.record(aid, InviteDecision::Declined);
+        assert!(qam_invite_at(&state, login, a, 101, &guard).is_none());
+        guard.bind_session(account, scope(b), login_scope);
+        assert!(guard.allow(true, Some(bid)));
+        assert!(!guard.presented_with_neutral(bid, 3, false));
+        assert_eq!(guard.decision(bid), InviteDecision::Pending);
+        assert!(!guard.presented_with_neutral(bid, 4, true));
+        assert!(guard.presented_with_neutral(bid, 5, false));
+
+        // Exact group row gets withdrawn while B is still presented.
+        availability.respond(login, c, cid);
+        state.group_messages.get_or_default((3, 4))[0].deleted = true;
+        assert!(qam_group_invite_at(&state, login, c, 101, &guard, &mut availability).is_none());
+        assert_eq!(resolve(&state, &order, &[cb], &nc), QamInviteNotice::Uncertain);
+        assert_eq!(resolve(&state, &order, &[cb], &na), QamInviteNotice::Uncertain);
+        assert_eq!(resolve(&state, &order, &[cb], &nb), QamInviteNotice::Card(cb));
+
+        // The fresh A event is distinct even though the same game was invited.
+        state.chats.get_or_default(2).push(direct(2, 102, 42));
+        let nd = notice(14, 2, 102, 42);
+        let cd = qam_invite_at(&state, login, a, 102, &guard).unwrap();
+        let did = invite_id(&state, a).unwrap();
+        assert_ne!(ca.identity, cd.identity);
+        let order2 = [&nc, &nd, &na, &nb];
+        assert_eq!(resolve(&state, &order2, &[cd, cb], &na), QamInviteNotice::Uncertain);
+        assert_eq!(resolve(&state, &order2, &[cd, cb], &nd), QamInviteNotice::Card(cd));
+        guard.observe_expiry(bid, 100, 101 + INVITE_MAX_AGE_SECS);
+        assert!(qam_invite_at(&state, login, b, 100 + INVITE_MAX_AGE_SECS, &guard).is_none(),
+            "observed expiry survives a clock correction");
+        guard.bind_session(account, scope(a), login_scope);
+        assert!(guard.allow(true, Some(did)));
+        assert!(!guard.presented_with_neutral(did, 6, false));
+        assert_eq!(guard.decision(aid), InviteDecision::Declined);
+        assert_eq!(guard.decision(did), InviteDecision::Pending);
+
+        // Physical events on a shared slot: an old release after the slot
+        // changes from B to D cannot operate D, whose fresh contact can release.
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let rect = Rect::from_min_size(pos2(12.0, 30.0), vec2(180.0, 94.0));
+        let point = rect.center();
+        let mut tap = super::super::chat_emoticons::VisibleTap::default();
+        for (id, phase, expected) in [
+            (cb.identity, Some(egui::TouchPhase::Start), None),
+            (cd.identity, Some(egui::TouchPhase::End), None),
+            (cd.identity, None, None),
+            (cd.identity, Some(egui::TouchPhase::Start), None),
+            (cd.identity, Some(egui::TouchPhase::End), Some(cd.identity)),
+        ] {
+            let events = phase.into_iter().map(|phase| egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(5),
+                phase, pos: point, force: None,
+            }).collect();
+            let mut released = None;
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                released = tap.release(ui, &[(id, rect)]);
+            });
+            textures.finish(&mut out);
+            assert_eq!(released, expected);
+        }
+    }
 }

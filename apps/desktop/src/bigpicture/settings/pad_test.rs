@@ -5794,6 +5794,166 @@ mod selection_tests {
     }
 
     #[test]
+    fn m55q_second_pad_back_waits_for_its_own_unique_current_release() {
+        let now = Instant::now();
+        let primary = detected("test-primary", "Twin", "SDL3", 0);
+        let second = detected("test-secondary", "Twin", "SDL3", 0x2000);
+        let first = Arc::new(Device::from(&primary));
+        let mut test = Test {
+            pad: (*first).clone(),
+            shared: Arc::new(Mutex::new(View {
+                host: Some(TestOrigin::ExistingRoot),
+                generation: Some(42),
+                bound: Some(first),
+                live: Some(primary.live.clone()),
+                button_input_observed_at: Some(now),
+                exit: true,
+                button_exit_source: Some(ButtonExitSource {
+                    address: Arc::new(ProbeAddress {
+                        pad: Device::from(&second),
+                        transport: second.connection,
+                        generation: Some(73),
+                    }),
+                    back: 0x2000,
+                    release: BackRelease::Pending,
+                    last_observed_at: now,
+                }),
+                ..View::default()
+            })),
+            _subscription: None,
+            leaving: true,
+            quiet_since: None,
+            quiet_detail_epoch: None,
+            quiet_detail_revision: None,
+            calibration: PadCalibration::default(),
+            gyro_calibrator: GyroCalibrator::new(false),
+            gyro_scope: None,
+            read_only: false,
+        };
+        let mut neutral = second.clone();
+        neutral.live.raw_buttons = 0;
+        let publish = |test: &Test, pads: &[DetectedController], generation, at| {
+            let mut reader = test.shared.lock().unwrap();
+            let changed = reader
+                .button_exit_source
+                .as_mut()
+                .unwrap()
+                .observe(pads, at, &|id| {
+                    if id == "test-secondary" {
+                        generation
+                    } else {
+                        Some(42)
+                    }
+                });
+            if changed {
+                reader.button_input_revision = reader.button_input_revision.wrapping_add(1);
+            }
+            reader.button_input_observed_at = Some(at);
+        };
+        let at = |ms| now + Duration::from_millis(ms);
+        publish(&test, &[primary.clone(), second.clone()], Some(73), at(0));
+        assert!(!test.button_exit_barrier(|| at(0), true).0);
+        publish(
+            &test,
+            &[primary.clone(), neutral.clone(), second.clone()],
+            Some(73),
+            at(140),
+        );
+        assert!(
+            !test
+                .shared
+                .lock()
+                .unwrap()
+                .button_exit_source
+                .as_ref()
+                .unwrap()
+                .release
+                .is_current(at(140))
+        );
+        assert!(
+            !test.button_exit_barrier(|| at(140), true).0,
+            "ambiguous routes"
+        );
+        publish(&test, &[primary.clone(), neutral.clone()], None, at(290));
+        assert!(
+            !test
+                .shared
+                .lock()
+                .unwrap()
+                .button_exit_source
+                .as_ref()
+                .unwrap()
+                .release
+                .is_current(at(290))
+        );
+        assert!(
+            !test.button_exit_barrier(|| at(290), true).0,
+            "missing generation"
+        );
+        publish(
+            &test,
+            &[primary.clone(), neutral.clone()],
+            Some(73),
+            at(310),
+        );
+        assert!(!test.button_exit_barrier(|| at(310), true).0);
+        // A complete second press and release between paints must restart quiet,
+        // even though the new visible report is again neutral.
+        publish(&test, &[primary.clone(), second], Some(73), at(440));
+        publish(&test, &[primary, neutral], Some(73), at(450));
+        assert!(!test.button_exit_barrier(|| at(450), true).0);
+        assert!(!test.button_exit_barrier(|| at(589), true).0);
+        assert!(test.button_exit_barrier(|| at(590), true).0);
+        assert!(test.shared.lock().unwrap().retired);
+    }
+
+    #[test]
+    fn m55q_simultaneous_buttons_do_not_mask_current_axis_evidence() {
+        let mut raw = detected("test-axis", "Twin", "SDL3", 0x1300).live;
+        raw.paddles = [true, false, true, false];
+        raw.pad_test.paired_click = true;
+        raw.pad_test.axes = [
+            Some(true),
+            Some(true),
+            None,
+            Some(true),
+            Some(true),
+            Some(false),
+        ];
+        raw.raw_lx = 0.486;
+        raw.raw_ly = -0.734;
+        raw.lx = 0.321;
+        raw.ly = -0.555;
+        raw.raw_rx = 0.87; // stale numerical storage is not a witnessed axis
+        raw.rx = 0.61;
+        raw.raw_ry = f32::NAN;
+        raw.ry = 0.81;
+        raw.raw_lt = 0.49;
+        raw.lt = 0.41;
+        raw.raw_rt = 0.92;
+        let frame = visible(&raw);
+        assert_eq!(Buttons::from_live(&frame).0, 0x1300 | (1 << 18) | (1 << 20));
+        assert_eq!(
+            Buttons::observed(&frame).0,
+            Buttons::from_live(&frame).0 | Buttons::TOUCH
+        );
+        assert_eq!(
+            frame.pad_test.axes, [None; 6],
+            "rounded frame is not calibration evidence"
+        );
+        assert_eq!(calibration_stick_axes(&frame), [None, None]);
+        assert_eq!(
+            calibration_stick_axes(&raw),
+            [Some([0.49, -0.73, 0.32, -0.56]), None]
+        );
+        let [left, right] = details::Side::pair_from_live(&raw);
+        assert_eq!(left.trigger, [Some(0.49), Some(0.41)]);
+        assert_eq!(right.raw, [None, None]);
+        assert_eq!(right.calibrated, [None, Some(0.81)]);
+        assert_eq!(right.trigger, [None, None]);
+    }
+
+    #[test]
     fn m30n_pad_test_pairs_independent_touch_click() {
         use client::pads::{NativeTouchCapabilities, TouchpadFinger};
         let at = Instant::now();

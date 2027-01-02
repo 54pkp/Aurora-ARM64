@@ -5353,4 +5353,102 @@ mod tests {
         assert!(stale_wakes.is_empty(), "hidden/covered former demand must not wake: {stale_wakes:?}");
     }
 
+    // A single user trace combines a peak-pose reversal with occlusion and a
+    // speculative neighbor completion. Keep both real managed texture IDs
+    // resident and compare the fully masked mesh, not just the clock value.
+    #[test]
+    fn m55x_hero_peak_reverse_after_settings_hold_ignores_late_preload() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let make = |app, color| {
+            let handle = ctx.load_texture(format!("m55x-{app}"),
+                egui::ColorImage::filled([32, 16], color), egui::TextureOptions::LINEAR);
+            Art { app, uri: format!("fixture:{app}"),
+                texture: SizedTexture::new(handle.id(), handle.size_vec2()), _owner: Some(handle) }
+        };
+        let (a,b) = (make(11, Color32::RED), make(22, Color32::BLUE));
+        let mut scene = Scene::default();
+        let draw = |scene: &Scene, t: f64, raw: f64| {
+            let mut meshes = Vec::new();
+            let (incoming, outgoing) = if scene.inactive.is_some() {
+                switch_layers(t - scene.transition_at, scene.transition_direction)
+            } else { (SwitchLayer::SETTLED, SwitchLayer { alpha: 0.0, ..SwitchLayer::SETTLED }) };
+            assert!((incoming.alpha + outgoing.alpha - 1.0).abs() < 1e-6);
+            if let Some(art) = &scene.inactive {
+                meshes.extend(art_mesh(art, rect, rect, scene.outgoing_zoom(), 1.0, outgoing));
+            }
+            if let Some(art) = &scene.active {
+                meshes.extend(art_mesh(art, rect, rect, scene.active_zoom(t), 1.0, incoming));
+            }
+            assert!(!meshes.is_empty());
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(raw), screen_rect: Some(rect),
+                ..Default::default() }, |ui| {
+                for mesh in &meshes {
+                    assert!(mesh.vertices.iter().all(|v| v.pos.x.is_finite() && v.pos.y.is_finite()
+                        && (0.0..=1.0).contains(&v.uv.x) && (0.0..=1.0).contains(&v.uv.y)));
+                    ui.painter().add(egui::Shape::mesh(mesh.clone()));
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            meshes.into_iter().map(|mesh| (mesh.texture_id, mesh.vertices)).collect::<Vec<_>>()
+        };
+        let ids = |m: &Vec<(egui::TextureId, Vec<egui::epaint::Vertex>)>|
+            m.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let t = scene.clock(1.0, false);
+        scene.select(a.app, 0, t);
+        scene.present(Some(a.clone()), false, t, true);
+        scene.sampled_motion = true;
+        assert_eq!(ids(&draw(&scene, t, 1.0)), vec![a.texture.id]);
+        let t = scene.clock(26.0, false);
+        assert_eq!(scene.active_zoom(t), 1.1);
+        let peak = draw(&scene, t, 26.0);
+        scene.select(b.app, 1, t);
+        scene.present(None, true, t, true);
+        assert_eq!(draw(&scene, t, 26.01), peak);
+        let t = scene.clock(26.04, false);
+        scene.present(Some(b.clone()), false, t, true);
+        assert_eq!(scene.outgoing_elapsed, PERIOD);
+        assert_eq!(draw(&scene, t, 26.04), peak);
+        let t = scene.clock(26.12, false);
+        let blend = draw(&scene, t, 26.12);
+        assert_eq!(ids(&blend), vec![a.texture.id, b.texture.id]);
+        let t = scene.clock(26.14, false);
+        scene.select(a.app, 0, t);
+        assert!(scene.defers_retarget(t));
+        scene.present(Some(a.clone()), false, t, true);
+        assert_eq!(scene.transition_direction, 1);
+        assert_eq!(scene.active.as_ref().unwrap().app, b.app);
+        assert!(scene.warm_due(33, rect.size(), 1.0, true, t));
+        // Only the non-presenting preload marker is late, not a new Art.
+        scene.preloaded = Some("fixture:33".to_owned());
+        assert_eq!(scene.backdrop_uri(scene.preloaded.clone()), Some(b.uri.clone()));
+        let held = draw(&scene, t, 26.14);
+        assert_eq!(ids(&held), ids(&blend));
+        for (raw, paused) in [(40.0, true), (60.0, true), (80.0, false)] {
+            let resumed = scene.clock(raw, paused);
+            assert_eq!(resumed, t);
+            assert_eq!(draw(&scene, resumed, raw), held);
+        }
+        let t = scene.clock(80.30, false);
+        let old = scene.inactive.as_ref().unwrap().clone();
+        let elapsed = scene.outgoing_elapsed;
+        scene.present_retiring(Some(a.clone()), false, t, true, Some((&old, elapsed)));
+        assert_eq!(scene.transition_direction, -1);
+        assert!((scene.active_elapsed(t) - PERIOD).abs() < 1e-9);
+        assert_eq!(scene.active_zoom(t), 1.1);
+        assert_eq!(ids(&draw(&scene, t, 80.30)), vec![b.texture.id]);
+        let t = scene.clock(80.42, false);
+        assert_eq!(ids(&draw(&scene, t, 80.42)), vec![b.texture.id, a.texture.id]);
+        let (_, outgoing) = switch_layers(t - scene.transition_at, scene.transition_direction);
+        assert!(outgoing.dx_css > 0.0);
+        let t = scene.clock(80.61, false);
+        scene.present(Some(a.clone()), false, t, true);
+        assert_eq!(ids(&draw(&scene, t, 80.61)), vec![a.texture.id]);
+        assert!(scene.active_zoom(t) > 1.09);
+        let t = scene.clock(105.31, false);
+        assert_eq!(scene.active_zoom(t), 1.0);
+        assert_eq!(repaint_delay(false, Some(scene.active_elapsed(t)), None), None);
+        assert_eq!(ids(&draw(&scene, t, 105.31)), vec![a.texture.id]);
+    }
+
 }
