@@ -3061,3 +3061,162 @@ mod w21_launch_scope_tests {
         assert!(snap.report.is_none());
     }
 }
+
+#[cfg(test)]
+mod m56n_framegen_request_transition_tests {
+    use super::*;
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    #[test]
+    fn saved_manual_request_is_independent_of_the_producer_then_relaunch_rebases() {
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let wall = UNIX_EPOCH + Duration::from_secs(800);
+        let ms = Duration::from_millis(1);
+        let current = (500, 17);
+        let restarted = (current.0, 18);
+        let scope =
+            |(id, rev)| PipelinePreferenceScope::new(7, 11, id, rev, ctx.viewport_id(), 4).unwrap();
+        let without_multiplier =
+            game_pipeline_intent_with_strict("ENABLE_LSFG_VK=1 %command%", true);
+        let manual =
+            game_pipeline_intent_with_strict("ENABLE_LSFG_VK=1 LSFG_MULTIPLIER=3 %command%", true);
+        let preference = |launch, tick: u32| {
+            current_pipeline_preference(&ctx, scope(launch), now + tick * ms)
+                .and_then(|value| value.intent)
+        };
+        let save = |launch, tick: u32, intent| {
+            publish_pipeline_preference(&ctx, Some(scope(launch)), Some(intent), now + tick * ms);
+        };
+        let packet = |owner: Launch, accepted_for: Launch, tick: u32, fields: &str| {
+            let stamp = wall + tick * ms;
+            let bytes = format!(
+                r#"{{"app_id":"{}","launch_revision":{},"fg_active":true,{fields}}}"#,
+                owner.0, owner.1
+            );
+            parse_layer_report(bytes.as_bytes(), accepted_for)
+                .and_then(|report| report.seal_sample(stamp, stamp, now + tick * ms))
+                .map(|report| (stamp, report))
+        };
+        let mut epoch = QamReportEpoch::default();
+        let mut lifetime = ReportLifetime::default();
+        let mut counter = QamCounterWindow::default();
+        let mut visit = |launch, opened: u32, tick: u32, report| {
+            let mut snapshot = FrameGenSnapshot {
+                launch: Some(launch),
+                report,
+                ..Default::default()
+            };
+            let mono = now + tick * ms;
+            let wall_now = wall + tick * ms;
+            assert!(!epoch.observe_clock(mono, wall_now));
+            let sample = snapshot
+                .take_qam_readout_at(launch, wall + opened * ms, wall_now, mono)
+                .filter(|&(stamp, value)| epoch.allows(stamp, value));
+            if sample.is_none() {
+                assert!(snapshot.report.is_none());
+            }
+            let current = lifetime.read_qam(sample, launch, mono, wall_now);
+            let received = current.map(|(stamp, value, _)| (stamp, value));
+            let advancing = counter.observe(received);
+            assert!(epoch.confirm(current.map(|(stamp, _, until)| (stamp, until)), mono));
+            let projected = received.map(|(_, mut value)| {
+                if !advancing && value.generated_count != Some(0) {
+                    value.generated_count = None;
+                }
+                value
+            });
+            (layer_readouts(projected), observed_framegen(projected))
+        };
+        let missing = t!("Not measured");
+        let expect = |fields: [&str; 3], active| (fields.map(str::to_owned), active);
+
+        save(current, 0, without_multiplier);
+        assert_eq!(
+            preference(current, 0).unwrap().configured(),
+            ConfiguredPipeline::FrameGeneration(None)
+        );
+        assert_eq!(visit(current, 0, 1, None), expect([missing; 3], false));
+
+        let running = |count: u64| {
+            format!(
+                r#""fg_backend":"lsfg","multiplier":2,"native_fps":43.0,"output_fps":79.4,"actual_gen_frames":{count}"#
+            )
+        };
+        assert_eq!(
+            visit(current, 0, 2, packet(current, current, 2, &running(39))),
+            expect(["43.0", "79.4", missing], false)
+        );
+
+        // Saving a concrete multiplier between samples neither clears the
+        // current producer's continuity nor changes its measured output FPS.
+        save(current, 3, manual);
+        let saved = preference(current, 3).unwrap();
+        assert_eq!(
+            saved.configured(),
+            ConfiguredPipeline::FrameGeneration(Some(3))
+        );
+        assert!(
+            saved
+                .saved_label()
+                .contains(t!("Saved for the next launch"))
+        );
+        assert_eq!(
+            visit(current, 0, 3, packet(current, current, 3, &running(40))),
+            expect(["43.0", "79.4", "40"], true)
+        );
+
+        let bypass = r#""passthrough_active":true,"fg_backend":"lsfg","multiplier":2,"native_fps":43.0,"output_fps":43.0,"actual_gen_frames":41"#;
+        assert_eq!(
+            visit(current, 0, 4, packet(current, current, 4, bypass)),
+            expect(["43.0", "43.0", missing], false)
+        );
+        assert_eq!(preference(current, 4), Some(manual));
+
+        // Same AppID, new launch generation. A late old-process packet has a
+        // recent timestamp but cannot become the new launch's sample.
+        assert!(preference(restarted, 5).is_none());
+        save(restarted, 5, manual);
+        let late = packet(current, restarted, 6, &running(42));
+        assert!(
+            late.is_none(),
+            "the producer revision must match before sealing"
+        );
+        assert_eq!(
+            visit(restarted, 5, 6, packet(current, current, 6, &running(42))),
+            expect([missing; 3], false)
+        );
+        let resumed = |count: u64| {
+            format!(
+                r#""fg_backend":"lsfg","multiplier":3,"native_fps":38.0,"output_fps":103.5,"actual_gen_frames":{count}"#
+            )
+        };
+        assert_eq!(
+            visit(
+                restarted,
+                5,
+                7,
+                packet(restarted, restarted, 7, &resumed(71))
+            ),
+            expect(["38.0", "103.5", missing], false)
+        );
+        assert_eq!(
+            visit(
+                restarted,
+                5,
+                8,
+                packet(restarted, restarted, 8, &resumed(72))
+            ),
+            expect(["38.0", "103.5", "72"], true)
+        );
+        assert_eq!(
+            visit(
+                restarted,
+                5,
+                5009,
+                packet(restarted, restarted, 8, &resumed(72))
+            ),
+            expect([missing; 3], false)
+        );
+    }
+}

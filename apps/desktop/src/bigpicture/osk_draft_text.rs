@@ -894,4 +894,80 @@ pub(super) mod tests {
             ("新长文本_OK".into(), true, Vec::new()),
         );
     }
+
+    #[test]
+    fn m56n_coalesced_cancelled_ime_keeps_both_echo_orders_out_of_reopened_drafts() {
+        use ImeEvent::Commit;
+        let mixed = "e\u{301}\u{ff0c}\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}";
+        let second = "\u{ff01}\u{1f1e8}\u{1f1f3}";
+        for native_only in [false, true] {
+            let ctx = Context::default();
+            let frame = |state: &mut DraftTextInput, events: Vec<Event>, accept| {
+                let mut result = None;
+                let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    if result.is_none() {
+                        let (text, blocked) = if native_only {
+                            state.take_native_ime(ui.ctx(), accept)
+                        } else {
+                            state.take_frame(ui.ctx(), accept)
+                        };
+                        result = Some((text, blocked, ui.input(|i| i.events.clone())));
+                    }
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+                result.unwrap()
+            };
+            let blocked = (String::new(), true, Vec::new());
+            let mut old = DraftTextInput::default();
+            assert_eq!(frame(&mut old, vec![preedit("zhong")], true), blocked);
+            assert_eq!(frame(&mut old, vec![], false), blocked);
+
+            // One canceled platform composition can emit several terminal
+            // packets at once. Draining the first must not admit the second,
+            // and both mirror orders must be retired along with the old keys.
+            let mut reopened = DraftTextInput::default();
+            assert_eq!(
+                frame(
+                    &mut reopened,
+                    vec![
+                        Event::Text(mixed.into()),
+                        Event::Ime(Commit(mixed.into())),
+                        enter(),
+                        Event::Ime(Commit(second.into())),
+                        Event::Text(second.into()),
+                        backspace(true, false),
+                        backspace(false, false),
+                        enter_up(),
+                    ],
+                    true,
+                ),
+                blocked,
+            );
+            assert!(!reopened.composing());
+
+            // A fresh composition with identical bytes is a genuine edit,
+            // not a previous-owner echo. It must be delivered once, intact.
+            assert_eq!(frame(&mut reopened, vec![preedit("xin")], true), blocked);
+            assert_eq!(
+                frame(
+                    &mut reopened,
+                    vec![Event::Ime(Commit(mixed.into())), Event::Text(mixed.into())],
+                    true,
+                ),
+                (mixed.into(), true, Vec::new()),
+            );
+            assert!(!reopened.composing());
+
+            let ordinary = vec![Event::Text(second.into())];
+            let expected = if native_only {
+                // The quick-chat host, not the native IME reader, still owns
+                // independent physical text and its local Pinyin route.
+                (String::new(), false, ordinary.clone())
+            } else {
+                (second.into(), true, Vec::new())
+            };
+            assert_eq!(frame(&mut reopened, ordinary, true), expected);
+        }
+    }
+
 }

@@ -2423,4 +2423,99 @@ mod tests {
             assert!(matches!(exit.intent,Some(Intent::Exit(p)) if p==origin()));
         }
     }
+    #[test]
+    fn m56n_touch_reflow_returns_to_exact_topic_without_opening_inert_link() {
+        let topic = TopicId::new(42).unwrap();
+        let body = format!("https://example.invalid/never-open {}",
+            "Synthetic article text that must stay in the reader viewport. ".repeat(34));
+        for restore_old_scale in [false, true] {
+            let mut view = View::default();
+            view.observe(Some(scope(1)), Access::Ready, origin());
+            let mut frames = NativeReaderFrames::new(1.0, 245.0);
+            frames.clip.max.x = 220.0;
+            let initial = load(&mut view);
+            let list = paged_list(initial.read(), 8, &[35, 36, 37, 39, 42, 43, 44, 45]);
+            frames.apply(view.complete(initial, Ok(&list)).unwrap());
+            let topic_row = view.action_id(Action::Topic(topic));
+            let _ = fold_row(&mut frames, &mut view, &list, topic_row);
+            let list_scroll = frames.scroll;
+            assert!(list_scroll > 0.0);
+            let Some(Intent::Read { ticket, landing }) =
+                frames.frame(&mut view, Some(&list), None, true, vec![]).intent
+            else { panic!("controller A opens the exact visible topic") };
+            assert_eq!(ticket.read().topic(), Some(topic));
+            let article = empty_receipt(ticket.read(), "Synthetic zoom and touch article", &body).unwrap();
+            frames.apply(landing);
+            frames.apply(view.complete(ticket, Ok(&article)).unwrap());
+
+            let tap = |pos, pressed| Event::PointerButton {
+                pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+            };
+            let link_text = |frames: &mut NativeReaderFrames, view: &mut View| {
+                frames.scroll = 0.0;
+                for _ in 0..20 {
+                    let painted = frames.frame(view, Some(&article), None, false, vec![]);
+                    assert!(painted.intent.is_none());
+                    for shape in &painted.shapes {
+                        let egui::Shape::Text(text) = &shape.shape else { continue };
+                        assert!(!text.galley.job.text.contains("example.invalid"));
+                        if !text.galley.job.text.starts_with("[link]") { continue; }
+                        assert!(shape.clip_rect.bottom() <= frames.clip.bottom());
+                        assert!(shape.clip_rect.top() >= frames.clip.top());
+                        assert!(!text.galley.elided);
+                        let row = text.galley.rows[0].rect().translate(text.pos.to_vec2());
+                        let at = pos2(row.left() + (row.width() * 0.5).min(12.0), row.center().y);
+                        if shape.clip_rect.contains(at) { return (at, text.galley.rows.len()); }
+                    }
+                    frames.scroll += 40.0;
+                }
+                panic!("actually painted inert link text in the reader body");
+            };
+            let (at, old_lines) = link_text(&mut frames, &mut view);
+            assert!(frames.frame(&mut view, Some(&article), None, false,
+                vec![Event::PointerMoved(at), tap(at, true)]).intent.is_none());
+            frames.scale = 1.5;
+            assert!(frames.frame(&mut view, Some(&article), None, false,
+                vec![tap(at, false)]).intent.is_none(), "retire release from old layout");
+            let (zoomed_at, zoomed_lines) = link_text(&mut frames, &mut view);
+            assert!(zoomed_lines > old_lines, "real text reflow, not a scale flag alone");
+            assert!(frames.frame(&mut view, Some(&article), None, false,
+                vec![Event::PointerMoved(zoomed_at), tap(zoomed_at, true)]).intent.is_none());
+            assert!(frames.frame(&mut view, Some(&article), None, false,
+                vec![tap(zoomed_at, false)]).intent.is_none(), "a fresh touch stays read-only");
+
+            if restore_old_scale {
+                frames.scale = 1.0;
+                assert!(frames.frame(&mut view, Some(&article), None, false, vec![]).intent.is_none());
+            }
+            let Some(Intent::Restore(reload)) =
+                frames.frame_with_back(&mut view, Some(&article), None, false, true, vec![]).intent
+            else { panic!("B returns locally to the remembered list") };
+            frames.apply(reload);
+            let load_row = view.action_id(Action::Load);
+            let _ = fold_row(&mut frames, &mut view, &list, load_row);
+            let Some(Intent::Read { ticket: list_retry, landing }) =
+                frames.frame(&mut view, Some(&list), None, true, vec![]).intent
+            else { panic!("only explicit current Load obtains the list ticket") };
+            assert_eq!(list_retry.read(), initial.read());
+            frames.apply(landing);
+            let restored = view.complete(list_retry, Ok(&list)).unwrap();
+            assert_eq!(restored.focus, view.action_id(Action::Topic(topic)));
+            assert_ne!(restored.focus, topic_row, "the old row gesture cannot be reused");
+            assert_eq!(restored.scroll, list_scroll);
+            assert_eq!(restored.manual, restore_old_scale,
+                "only an unchanged layout can keep the saved pixel offset");
+            frames.apply(restored);
+            let held = frames.frame(&mut view, Some(&list), None, true, vec![]);
+            assert!(held.intent.is_none(), "old held A cannot reopen the row");
+            if !restore_old_scale {
+                frames.reveal(&held);
+            }
+            let visible = frames.frame(&mut view, Some(&list), None, false, vec![]);
+            assert!(visible.focus.is_some_and(|(id, rect)| id == restored.focus && frames.clip.contains_rect(rect)));
+            assert!(visible.has_response && visible.footer_select);
+        }
+    }
+
+
 }

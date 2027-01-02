@@ -336,4 +336,82 @@ mod tests {
             [10, 30, 60]
         );
     }
+
+    #[test]
+    fn m56n_zero_results_undo_one_criterion_and_clear_keep_facet_identities() {
+        use crate::bigpicture::screens::library_search::{
+            GenreTags, LibraryFilterState, LibraryInstallObservation, LibraryInstallScope,
+            LibrarySortMode, SteamOsFilter,
+        };
+        use crate::bigpicture::screens::matches_steam_library_filter_observed;
+
+        use LibraryInstallObservation::{Absent, Pending, Unavailable, Verified};
+
+        let game = |app_id, steamos_compat, genres, denied_languages| model::OwnedApp {
+            app_id,
+            name: "Same synthetic title".into(),
+            kind: "game".into(),
+            deck: 3, // A Verified Deck rating cannot prove SteamOS compatibility.
+            steamos_compat,
+            genres,
+            supported_languages: vec!["pt-br".into()],
+            denied_languages,
+            ..Default::default()
+        };
+        let games = [
+            (game(101, 2, vec![1], vec![]), Verified, false),
+            (game(102, 2, vec![1, 23], vec![]), Absent, true),
+            (game(103, 2, vec![1, 23], vec![]), Pending, false),
+            (game(104, 1, vec![1, 23], vec![]), Verified, false),
+            (game(105, 2, vec![1, 23], vec!["brazilian".into()]), Verified, false),
+            (game(106, 2, vec![1], vec!["portuguese".into()]), Verified, false),
+            (game(107, 2, vec![1, 23], vec![]), Unavailable, false),
+        ];
+        let hits = |filter: &LibraryFilterState| {
+            games.iter().filter_map(|(game, local, remote)| {
+                matches_steam_library_filter_observed(filter, false, Some(game), *local, *remote)
+                    .then_some(game.app_id)
+            }).collect::<Vec<_>>()
+        };
+
+        let mut filters = LibraryFilterState {
+            steamos: SteamOsFilter::Compatible,
+            install_scope: LibraryInstallScope::InstalledLocal,
+            sort_mode: LibrarySortMode::Size,
+            ..Default::default()
+        };
+        filters.extra.language = Some(" Brazilian Portuguese ".into());
+        filters.genre_tags.toggle(Some("ACTION".into()));
+        assert_eq!(hits(&filters), [101, 106]);
+        assert_eq!(filters.active_filter_count(), 4);
+        filters.genre_tags.toggle(Some("Indie".into()));
+        assert_eq!(hits(&filters), [], "no row satisfies all five conditions");
+        assert_eq!(filters.active_filter_count(), 5);
+        assert!(filters.genre_tags.contains("action") && filters.genre_tags.contains("indie"));
+
+        // Genre control identities are independent of the zero-row result set
+        // and do not change when the catalog refresh changes the display spelling.
+        let action = GenreTags::key("Action");
+        let last = GenreTags::key("  INDIE ");
+        let reordered = [GenreTags::key("indie"), GenreTags::key("ACTION")];
+        assert_eq!(
+            Extra::retained_neighbor(&[action.as_str(), last.as_str()], last.as_str(),
+                reordered.iter().map(String::as_str)),
+            Some(last.as_str()),
+        );
+
+        filters.genre_tags.toggle(Some("  INDIE ".into()));
+        assert_eq!(hits(&filters), [101, 106]);
+        assert_eq!(filters.active_filter_count(), 4);
+        assert!(filters.genre_tags.contains("action") && !filters.genre_tags.contains("indie"));
+        assert_eq!(filters.steamos, SteamOsFilter::Compatible);
+        assert_eq!(filters.install_scope, LibraryInstallScope::InstalledLocal);
+        assert_eq!(filters.extra.language.as_deref(), Some(" Brazilian Portuguese "));
+
+        filters.clear_filters();
+        assert_eq!(hits(&filters), [101, 102, 103, 104, 105, 106, 107]);
+        assert_eq!(filters.active_filter_count(), 0);
+        assert_eq!(filters.sort_mode, LibrarySortMode::Size);
+        assert_eq!(filters, LibraryFilterState { sort_mode: LibrarySortMode::Size, ..Default::default() });
+    }
 }
