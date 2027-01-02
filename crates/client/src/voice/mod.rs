@@ -2220,15 +2220,12 @@ impl Runner {
         }
         if machine.call_scope() == Some(call) {
             self.deliver(machine, call, Input::Reply(op.reply(result.value())));
-        } else {
-            match result {
-                FriendResult::Opened(id) => self.remember_retired(id),
-                FriendResult::Unknown => (self.sink)(Event::VoiceRejected(
-                    "The previous voice request was not confirmed. Reconnect before calling that friend again.".into(),
-                )),
-                _ => {}
-            }
+        } else if let FriendResult::Opened(id) = result {
+            self.remember_retired(id);
         }
+        // A retired failure only affects the original peer's wire fence.
+        // Unscoped VoiceRejected could settle a different admission before
+        // its first call frame. A fresh operation gets its own conflict reason.
     }
 
     fn friend_conflict(&self, session: VoiceSessionScope, peer: SteamId) -> bool {
@@ -4560,11 +4557,9 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<Msg>, mut machine: Machine, m
                 runner.friend_opened(&mut machine, call, op, result);
             }
             Msg::FriendEnded(call, confirmed) if runner.is_current(&machine, call.session) => {
-                if runner.friend_wire.ended(call, confirmed) && !confirmed {
-                    (runner.sink)(Event::VoiceRejected(
-                        "Steam did not confirm the previous hangup. Reconnect before calling that friend again.".into(),
-                    ));
-                }
+                // Finalize the original peer fence without feeding a retired
+                // failure into the current unscoped admission feedback.
+                runner.friend_wire.ended(call, confirmed);
             }
             Msg::RoomJoinSettled(call, result, delivery) if runner.is_current(&machine, call.session) => {
                 runner.room_join_settled(&mut machine, call, result, delivery);
@@ -4803,6 +4798,59 @@ mod tests {
         (runner, rx, seen)
     }
 
+    #[test]
+    fn m53s_retired_friend_open_failure_does_not_become_the_replacement_rooms_problem() {
+        let peer = 19;
+        let old = friend_call(2, peer, 1);
+        let (mut runner, mut rx, seen) = offline_friend_runner(old.session.epoch);
+        let (mut machine, fresh) = w52_synthetic_voice_room(old.session);
+        assert_ne!(old, fresh);
+        assert!(runner.friend_wire.begin(old, FriendOpen::Request));
+        assert!(!runner.friend_wire.retire(old), "do not send End before open settles");
+
+        runner.friend_opened(&mut machine, old, FriendOpen::Request, FriendResult::Unknown);
+        runner.friend_opened(&mut machine, old, FriendOpen::Request, FriendResult::Opened(99));
+        assert_eq!(machine.call_scope(), Some(fresh));
+        assert_eq!(machine.state().call.unwrap().phase, CallPhase::InCall);
+        assert!(runner.friend_wire.blocks(old.session, peer));
+        assert!(!runner.friend_wire.blocks(old.session, peer + 1));
+        assert!(rx.try_recv().is_err(), "no late End or duplicate side effects");
+        assert!(!seen.lock().unwrap().iter().any(|event| matches!(event, Event::VoiceRejected(_))),
+            "the old Unknown must not publish an unscoped failure");
+
+        // A fresh attempt for the same peer still gets the existing reason.
+        assert!(runner.friend_conflict(old.session, peer));
+        assert!(seen.lock().unwrap().iter().any(|event| matches!(event, Event::VoiceRejected(_))));
+    }
+
+    #[tokio::test]
+    async fn m53s_retired_friend_end_failure_is_not_an_unscoped_admission_refusal() {
+        for switched_account in [false, true] {
+            let old = friend_call(2, 19, 1);
+            let session = if switched_account {
+                VoiceSessionScope { account: 2, epoch: 3 }
+            } else {
+                old.session
+            };
+            let (mut runner, rx, seen) = offline_friend_runner(session.epoch);
+            let mut machine = Machine::new(session.account, VoiceSettings::default());
+            machine.bind_session(session);
+            assert!(runner.friend_wire.begin(old, FriendOpen::Request));
+            assert_eq!(runner.friend_wire.opened(old, FriendResult::Opened(77)),
+                Some(FriendOpenDisposition::Forward));
+            assert!(runner.friend_wire.retire(old));
+            assert!(!runner.friend_wire.retire(old), "End dispatch is exact and once-only");
+            // In the idle slot the UI may already be waiting for another
+            // request, which has no call scope until actor admission.
+            let tx = runner.tx.clone();
+            assert!(tx.send(Msg::FriendEnded(old, false)).is_ok());
+            assert!(tx.send(Msg::FriendEnded(old, true)).is_ok());
+            assert!(tx.send(Msg::Shutdown).is_ok());
+            run_actor(rx, machine, runner).await;
+            assert!(!seen.lock().unwrap().iter().any(|event| matches!(event, Event::VoiceRejected(_))),
+                "an old failed End must not reject a different pending admission");
+        }
+    }
     #[test]
     fn w52_duplex_edit_requires_live_capture_and_never_grants_or_saves_from_a_stale_ticket() {
         use model::voice::{VoiceDuplexReadback, VoiceDuplexScope};

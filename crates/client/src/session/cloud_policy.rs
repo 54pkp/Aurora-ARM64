@@ -505,6 +505,90 @@ mod queued_regressions {
         }
     }
 
+
+    #[test]
+    fn m53s_cancelled_cloud_choice_and_late_failure_cannot_cross_recovery() {
+        use crate::{CloudChoiceTicket, LaunchPhase, LaunchScope};
+        use std::sync::Arc;
+
+        fn review(scope: LaunchScope) -> model::CloudReport {
+            model::CloudReport {
+                app_id: scope.app_id,
+                review: Some(Arc::new(())),
+                conflicts: vec![model::CloudConflict {
+                    name: "synthetic.sav".into(),
+                    local_time: 1, cloud_time: 2, local_size: 3, cloud_size: 4,
+                }],
+                ..Default::default()
+            }
+        }
+
+        for recovery in ["same account reconnect", "same account relogin", "different account"] {
+            let inbox = CloudInbox::default();
+            let mut original = inbox.login(17);
+            let scope = LaunchScope { owner: 17, login_epoch: 5, app_id: 42, turn: 10, phase: LaunchPhase::Cloud };
+            assert!(accept(&mut original, prefs(&inbox, scope.owner, true, vec![])));
+
+            // The user's cancellation wins before either saved copy can be touched.
+            let report = review(scope);
+            let choice = CloudChoiceTicket::prepare(scope.owner, scope.login_epoch, Some(scope), &report).unwrap();
+            let old_permit = original.manual_at(inbox.revision()).unwrap();
+            assert!(choice.accept() && choice.revoke());
+            assert!(choice.revoked() && !choice.begin_io() && !choice.seal_without_io() && !choice.seal());
+
+            // A separate explicit Play turn fails before transfers and offers a
+            // one-shot continuation. A queued click must not borrow a new link.
+            let failed_scope = LaunchScope { turn: 12, ..scope };
+            let failed = original.offer_failed_launch(failed_scope).unwrap();
+            assert!(inbox.failed_launch_offer(failed_scope).unwrap().same(&failed));
+            assert!(failed.advance(0, 1));
+            let stale = Queued::new(Command::ContinueFailedCloudLaunch(failed.clone()), &inbox);
+            original.disconnect();
+            assert!(!old_permit.valid() && !failed.queued());
+            assert!(inbox.failed_launch_offer(failed_scope).is_none(), "failure prompt must go away at loss, not only after reconnect");
+            assert!(!original.admit_failed_launch(&failed, stale.cloud_revision));
+            let mut retired = None;
+            let owner = if recovery == "different account" { 23 } else { scope.owner };
+            let mut now = if recovery == "same account reconnect" {
+                original.reconnect();
+                original
+            } else {
+                let next = inbox.login(owner);
+                retired = Some(original);
+                next
+            };
+
+            let login_epoch = if recovery == "same account reconnect" { scope.login_epoch } else { scope.login_epoch + 1 };
+            let scope = LaunchScope { owner, login_epoch, turn: failed_scope.turn + 2, ..scope };
+            assert!(accept(&mut now, prefs(&inbox, owner, true, vec![])));
+            assert!(!now.belongs(stale.cloud_revision));
+            assert!(!now.admit_failed_launch(&failed, inbox.revision()), "restamping the stale request is not new consent");
+            assert!(inbox.failed_launch_offer(failed_scope).is_none());
+            let fresh_report = review(scope);
+            assert!(!choice.matches_review_report(&fresh_report));
+            let retry = CloudChoiceTicket::prepare(owner, scope.login_epoch, Some(scope), &fresh_report).unwrap();
+            let fresh_permit = now.manual_at(inbox.revision()).unwrap();
+            assert!(retry.matches_review_report(&fresh_report) && retry.accept() && retry.begin_io());
+            assert!(retry.seal() && !retry.revoke() && fresh_permit.valid());
+            assert!(!old_permit.valid() && !choice.begin_io() && !choice.seal());
+
+            let fresh_failure = LaunchScope { turn: scope.turn + 2, ..scope };
+            let fresh = now.offer_failed_launch(fresh_failure).unwrap();
+            if let Some(mut old) = retired {
+                old.reconnect(); // delayed teardown of the old login cannot take the new holder
+                drop(old);
+            }
+            assert!(inbox.failed_launch_offer(fresh_failure).is_some_and(|current| current.same(&fresh)));
+            assert!(fresh.advance(0, 1));
+            let fresh_request = Queued::new(Command::ContinueFailedCloudLaunch(fresh.clone()), &inbox);
+            assert!(now.admit_failed_launch(&fresh, fresh_request.cloud_revision));
+            assert!(!now.admit_failed_launch(&fresh, fresh_request.cloud_revision));
+            let prepare = LaunchScope { turn: fresh_failure.turn + 1, phase: LaunchPhase::Prepare, ..fresh_failure };
+            assert!(fresh.admitted_for(&prepare) && !failed.admitted_for(&prepare));
+            assert!(!old_permit.valid() && fresh_permit.valid());
+        }
+    }
+
     #[test]
     fn w52_m28o_cold_offline_login_can_stage_but_cannot_authorize_cloud_transfer() {
         let inbox = CloudInbox::default();

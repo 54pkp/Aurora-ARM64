@@ -476,6 +476,25 @@
                 .then(|| inventory.with((locale, scale.to_bits(), pixels_per_point.to_bits(), connection)))
         }
 
+        fn installed_verify_action_reason<'a>(hold: bool, caption: &str, disabled: Option<&'a str>)
+            -> Option<&'a str> {
+            // Pending Verify uses the same status for its caption and lock
+            // reason. Painting it twice inflates a stacked card at large type.
+            // Only suppress the duplicate presentation, never the lock.
+            disabled.filter(|reason| !hold || *reason != caption)
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn w53_m53s_pending_verify_caption_keeps_distinct_disabled_reason() {
+            let pending = "Cancellation requested. Waiting for confirmation.";
+            assert_eq!(installed_verify_action_reason(true, pending, Some(pending)), None);
+            let distinct = "The selected library is unavailable.";
+            assert_eq!(installed_verify_action_reason(true, pending, Some(distinct)), Some(distinct));
+            assert_eq!(installed_verify_action_reason(false, pending, Some(pending)), Some(pending));
+            assert_eq!(installed_verify_action_reason(true, pending, None), None);
+        }
+
         // The stacked action uses the same unelided text lane for disabled
         // reasons and title/caption, including long other-copy explanations.
         fn installed_action_text_galley(p: &egui::Painter, text: &str, font: egui::FontId, lane: f32)
@@ -2163,9 +2182,10 @@
                     caption_w.min(inner * 0.45)
                 };
                 let title_w = inner - button - 12.0 * s;
+                let display_reason = installed_verify_action_reason(verify_hold && row == verify_id, caption, disabled);
                 let stacked = caption_w > button - if odin_body { 16.0 * s } else { 0.0 }
                     || paint::text_width(p, title, font.clone()) > title_w
-                    || disabled.is_some_and(|r| paint::text_width(p, r, desc.clone()) > title_w);
+                    || display_reason.is_some_and(|r| paint::text_width(p, r, desc.clone()) > title_w);
                 let gap = if odin_body { card_gap } else { 0.0 };
                 if !stacked || inner <= 0.0 || !inner.is_finite() {
                     let rect = Rect::from_min_size(pos2(left, *y), vec2(width, base_h));
@@ -2182,7 +2202,7 @@
                                 let response = ui.interact(shown, row, egui::Sense::hover());
                                 response.widget_info(|| egui::WidgetInfo::labeled(
                                     egui::Role::Button, false, caption));
-                                paint_properties_action_face(ui, rect, clip, title, Some(reason), caption,
+                                paint_properties_action_face(ui, rect, clip, title, display_reason, caption,
                                     false, false, false, odin_body, s);
                             }
                         } else {
@@ -2208,7 +2228,7 @@
                 let layout = |text: &str, font: egui::FontId, lane: f32|
                     installed_action_text_galley(p, text, font, lane);
                 let title_g = layout(title, font.clone(), inner);
-                let reason_g = disabled.map(|reason| layout(reason, desc, inner));
+                let reason_g = display_reason.map(|reason| layout(reason, desc, inner));
                 let button_pad_x = (8.0 * s).min(inner * 0.12);
                 let caption_g = layout(caption, font, inner - 2.0 * button_pad_x);
                 let inset_y = 8.0 * s;
@@ -2257,7 +2277,7 @@
                         let response = ui.interact(shown_button, row, egui::Sense::hover());
                         response.widget_info(|| egui::WidgetInfo::labeled(
                             egui::Role::Button, false,
-                            format!("{caption} · {}", disabled.unwrap_or_default())));
+                            display_reason.map_or_else(|| caption.to_owned(), |reason| format!("{caption} · {reason}"))));
                     }
                     (false, false)
                 };
@@ -2277,7 +2297,7 @@
                     } else { SpPalette::FIELD_LABEL };
                     let title_h = title_g.size().y;
                     paint::line_galley(&p, pos2(x, y0), Align2::LEFT_TOP, title, title_g, ink);
-                    if let (Some(reason), Some(g)) = (disabled, reason_g) {
+                    if let (Some(reason), Some(g)) = (display_reason, reason_g) {
                         paint::line_galley(&p, pos2(x, y0 + title_h + line_gap), Align2::LEFT_TOP,
                             reason, g, SpPalette::GREYNEUTRAL_12);
                     }

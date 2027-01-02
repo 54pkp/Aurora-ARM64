@@ -19645,6 +19645,205 @@ mod tests {
     }
 
     #[test]
+    fn m53s_cancelled_trim_late_saved_keeps_new_same_length_preview_and_verified_file() {
+        for link in [client::Link::Online, client::Link::Offline] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("aurora_clip_42_500.mp4");
+            let a_path = dir.path().join("aurora_clip_42_501.mp4");
+            let source_bytes = synthetic_movie_ms(997);
+            let mut output_bytes = synthetic_movie_ms(96);
+            output_bytes.extend_from_slice(b"\0\0\0\x08free");
+            std::fs::write(&source, &source_bytes).unwrap();
+            std::fs::write(&a_path, &output_bytes).unwrap();
+            assert_eq!(local::media_manager::clip_trim_limit_ms(&mut File::open(&source).unwrap()),Some(997));
+            assert_eq!(local::media_manager::clip_trim_limit_ms(&mut File::open(&a_path).unwrap()),Some(96));
+            let stamp = recording::TrimSourceStamp::read(&source).unwrap();
+            let published = recording::TrimSourceStamp::read(&a_path).unwrap();
+            assert_ne!(published, stamp);
+            let mut first = TrimModalState::open(source.clone(), "Synthetic".into(),
+                source_bytes.len() as u64, 997, steam_tile_id(0)).unwrap();
+            first.source_stamp = Some(stamp);
+            assert!(first.replace_range(801, 897));
+            first.record_presentation(5, true);
+            let key_a = first.review_key().unwrap();
+            let origin = TrimVisit { owner: 7, login_epoch: 99, uid: recording_trim_uid(),
+                steam_root: dir.path().to_owned(), view_game: 42, page_epoch: 3 };
+            let scope = recording::RecordingScope { account: 7, app_id: 42, session: 6, output: "synthetic".into() };
+            let old_job = TrimJob { key: key_a.clone(), root: dir.path().to_owned(), job_id: 51, trace: Arc::default() };
+            old_job.trace.scope.set(scope.clone()).unwrap();
+            old_job.trace.output.set(a_path.clone()).unwrap();
+            let (tx, rx) = oneshot::channel();
+            let permit = recording::PublicationPermit::new();
+            // Only exercise the permit claim, no actual publisher or encoder.
+            assert!(permit.publish(|| Ok(())).is_ok());
+            let mut jobs = RecordingTrimJobs { pending: Some(PendingRecordingTrim {
+                origin: origin.clone(), draft: first.clone(), job: old_job.clone(), permit: Some(permit.clone()),
+                cancelled: Arc::new(AtomicBool::new(false)), login_lost: false, reconciling: false,
+                rx, wake: egui::Context::default(),
+            }), unconfirmed: Vec::new() };
+            let mut state = client::State::default();
+            state.phase = client::state::Phase::LoggedIn;
+            state.steam_id = 7; state.launch_epoch = 99; state.link = link;
+            let mut ui = crate::app::client_lifecycle::RecordingUiLifecycle::default();
+            // The recording actor deliberately has no signed owner offline;
+            // the local editor still tracks its same-login file publication.
+            ui.bind(state.online().then_some(7), None);
+            let expected_revision = u64::from(state.online());
+            let mut focus = super::super::super::focus::Focus::default();
+            let mut media = Gallery {
+                scope: Some((7, 42, dir.path().to_owned())), scope_login_epoch: 99,
+                tab: MediaTab::Clips, album: Some(Album {
+                    dir: None, path: PathBuf::new(), game_shots: vec![], incomplete_game_shots: false,
+                    recording_read: RecordingRead::Complete,
+                    recordings_dir: Some(Arc::new(File::open(dir.path()).unwrap())),
+                    recordings_path: Some(dir.path().to_owned()),
+                    names: vec![source.file_name().unwrap().to_owned()],
+                    thumb_stamps: vec![None], modified: vec![SystemTime::UNIX_EPOCH],
+                    display_times: vec![], sizes: vec![], durations: vec![Some(997)],
+                    sources: vec![EntrySource::Recordings], at: 0, label: String::new(),
+                    inspected: None, selected_id: None,
+                }), ..Default::default()
+            };
+            media.begin_trim(&mut focus, first.clone());
+            let old_instance = media.trim.as_ref().unwrap().draft_instance;
+            media.finish_trim_submission(&mut focus, 51);
+            assert!(jobs.is_pending());
+            jobs.invalidate();
+            assert!(!permit.valid());
+            assert!(permit.publish(|| Ok(())).is_err());
+            media.retire_trim_navigation();
+            let mut next = first;
+            assert!(next.replace_range(901, 997));
+            media.begin_trim(&mut focus, next);
+            let visit = (7, 99, 4);
+            let draft = media.trim.as_mut().unwrap();
+            let key_b = draft.review_key().unwrap();
+            assert_ne!(draft.draft_instance, old_instance);
+            assert_ne!(key_b, key_a);
+            assert_eq!(key_b.range.duration_ms(), key_a.range.duration_ms());
+            assert!(draft.place_cursor(997));
+            assert!(draft.request_motion_preview(key_b.clone(), visit));
+            let before = draft.clone();
+            let prior_focus = (focus.current, media.pending_focus);
+            // Inject at the *verified-worker* boundary only. The synthetic
+            // files are not actual encoded media or an owned export receipt.
+            assert!(tx.send(TrimTerminal::Saved(VerifiedTrimCompletion {
+                key: key_a, duration_ms: 96, path: a_path.clone(), published,
+                scope, job_id: 51, tagged_app: 42,
+            })).is_ok());
+            assert!(matches!(poll_recording_trim_scoped(&mut jobs, Some(7), TrimTerminalScreen {
+                state: &state, demo: false, steam_root: dir.path(), page: Page::Media(42),
+                page_epoch: 4, active: true, media: &mut media, focus: &mut focus, recording_ui: &mut ui,
+            }), TrimPoll::Feedback(message) if message == t!("Clip saved locally")));
+            assert_eq!(ui.media_revision(7,42), expected_revision);
+            if !state.online() { assert!(media.refresh, "offline gallery receives a passive revision only"); }
+            assert!(!jobs.is_pending());
+            assert_eq!(media.trim.as_ref(), Some(&before));
+            assert_eq!((focus.current, media.pending_focus), prior_focus);
+            assert!(media.pending_trim_stamp.is_none() && media.pending_focus_clip.is_none());
+            assert!(media.trim_review.is_none() && media.trim_scrub.is_none());
+            let draft = media.trim.as_mut().unwrap();
+            assert!(draft.take_motion_preview(visit, true, true).is_none());
+            assert_eq!(draft.take_motion_preview(visit, true, false), Some(key_b.clone()));
+            assert_eq!(trim_scrub_window(997, 997),
+                Some((ClipTrimRangeMs::checked(996, 997, 997).unwrap(), true)));
+            assert_eq!(draft.range, key_b.range);
+            assert!(!draft.reviewed, "motion playback never credits endpoint export review");
+            let reopened = draft.clone();
+            let previous_instance = reopened.draft_instance;
+            media.cancel_trim(&mut focus);
+            assert!(media.trim.is_none() && media.trim_child_return_edge);
+            media.begin_trim(&mut focus, reopened);
+            let next_draft = media.trim.as_mut().unwrap();
+            assert_ne!(next_draft.draft_instance,previous_instance);
+            assert_eq!(next_draft.review_key(),Some(key_b));
+            assert!(next_draft.take_motion_preview(visit,true,false).is_none());
+            assert_eq!(std::fs::read(&a_path).unwrap(), output_bytes);
+            assert_eq!(recording::TrimSourceStamp::read(&a_path).unwrap(), published);
+            assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+            assert!(matches!(poll_recording_trim_scoped(&mut jobs, Some(7), TrimTerminalScreen {
+                state: &state, demo: false, steam_root: dir.path(), page: Page::Media(42),
+                page_epoch: 4, active: true, media: &mut media, focus: &mut focus, recording_ui: &mut ui,
+            }), TrimPoll::Idle));
+            assert_eq!(ui.media_revision(7,42), expected_revision, "one terminal credit when actor is signed");
+        }
+    }
+
+    #[test]
+    fn m53s_uncertain_trim_reentry_does_not_consume_same_duration_successor() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("aurora_clip_42_600.mp4");
+        let a_path = dir.path().join("aurora_clip_42_601.mp4");
+        let b_path = dir.path().join("aurora_clip_42_602.mp4");
+        let bytes = synthetic_movie_ms(997);
+        std::fs::write(&source, &bytes).unwrap();
+        let stamp = recording::TrimSourceStamp::read(&source).unwrap();
+        std::fs::write(&a_path, synthetic_movie_ms(96)).unwrap();
+        std::fs::write(&b_path, synthetic_movie_ms(96)).unwrap();
+        let mut a = TrimModalState::open(source.clone(), "Synthetic".into(), bytes.len() as u64,
+            997, steam_tile_id(0)).unwrap();
+        a.source_stamp = Some(stamp);
+        assert!(a.replace_range(801, 897));
+        let mut b = a.clone();
+        assert!(b.replace_range(901, 997));
+        b.record_presentation(6, true);
+        let ka = a.review_key().unwrap();
+        let kb = b.review_key().unwrap();
+        let origin = TrimVisit { owner: 7, login_epoch: 99, uid: recording_trim_uid(),
+            steam_root: dir.path().to_owned(), view_game: 42, page_epoch: 3 };
+        let fresh = TrimVisit { page_epoch: 4, ..origin.clone() };
+        let scope = recording::RecordingScope { account: 7, app_id: 42, session: 6, output: "synthetic".into() };
+        let make_job = |key, job_id, output: &Path| {
+            let job = TrimJob { key, job_id, root: dir.path().to_owned(), trace: Arc::default() };
+            job.trace.scope.set(scope.clone()).unwrap();
+            job.trace.output.set(output.to_owned()).unwrap();
+            job
+        };
+        let ja = make_job(ka.clone(), 51, &a_path);
+        let jb = make_job(kb.clone(), 52, &b_path);
+        let receipt = |job: &TrimJob, path: &Path| VerifiedTrimCompletion {
+            key: job.key.clone(), duration_ms: job.key.range.duration_ms(),
+            path: path.to_owned(), published: recording::TrimSourceStamp::read(path).unwrap(),
+            scope: scope.clone(), job_id: job.job_id, tagged_app: 42,
+        };
+        let pending = |job, draft, origin, rx| PendingRecordingTrim { origin, draft, job, permit: None,
+            cancelled: Arc::new(AtomicBool::new(false)), login_lost: false, reconciling: true,
+            rx, wake: egui::Context::default() };
+        let (tx, rx) = oneshot::channel();
+        let mut jobs = RecordingTrimJobs { pending: Some(pending(ja.clone(), a, origin, rx)), unconfirmed: vec![] };
+        jobs.invalidate(); drop(tx);
+        assert!(jobs.take_terminal(Some(7), 99, dir.path()).is_none());
+        assert_eq!(jobs.unconfirmed_for(7,&ka).unwrap().job.job_id,51);
+        assert!(jobs.unconfirmed_for(7,&kb).is_none());
+        assert!(admit_recording_trim(&jobs,Some(fresh.clone()),&b,&kb).is_ok());
+        let (tx,rx)=oneshot::channel();
+        jobs.pending=Some(pending(jb.clone(),b.clone(),fresh.clone(),rx));
+        // Simulate an adversarial late verified reply routed to the successor.
+        assert!(tx.send(TrimTerminal::Saved(receipt(&ja,&a_path))).is_ok());
+        let (next,TrimTerminal::Saved(old))=jobs.take_terminal(Some(7),99,dir.path()).unwrap()
+            else {panic!("late synthetic reply")};
+        assert!(!jobs.accept_publication(&next,&old));
+        jobs.retain_unconfirmed(&next);
+        assert_eq!(jobs.recheckable(&fresh,&kb,dir.path()).map(|e|e.job.job_id).collect::<Vec<_>>(),vec![51,52]);
+        let selected=jobs.recheckable(&fresh,&kb,dir.path()).find(|e|e.job.job_id==51).unwrap();
+        let recovered=take_trim_recheck_draft(b.clone(),&selected.job).unwrap();
+        assert_eq!(recovered.review_key(),Some(ka.clone()));
+        assert_eq!((recovered.cursor_ms,recovered.reviewed),(801,false));
+        assert_eq!(b.review_key(),Some(kb.clone()));
+        let (_tx,rx)=oneshot::channel();
+        let a_recheck=pending(ja.clone(),recovered,fresh.clone(),rx);
+        assert!(jobs.accept_publication(&a_recheck,&receipt(&ja,&a_path)));
+        assert_eq!(jobs.unconfirmed_for(7,&kb).unwrap().job.job_id,52);
+        assert!(jobs.unconfirmed_for(7,&ka).is_none());
+        assert!(jobs.accept_publication(&next,&receipt(&jb,&b_path)));
+        assert!(jobs.unconfirmed.is_empty());
+        assert_eq!(std::fs::read(&a_path).unwrap(),synthetic_movie_ms(96));
+        assert_eq!(std::fs::read(&b_path).unwrap(),synthetic_movie_ms(96));
+        assert_eq!(std::fs::read(&source).unwrap(),bytes);
+    }
+
+
+    #[test]
     fn w18_trim_closed_channel_is_not_a_failed_or_saved_publication() {
         let dir = tempfile::tempdir().unwrap();
         let (mut root, tx) = w18_trim_fixture(dir.path());

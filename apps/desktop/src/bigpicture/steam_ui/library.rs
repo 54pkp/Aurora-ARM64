@@ -2030,7 +2030,7 @@ fn standard_auto_library_grid(
     model: &LibraryModel,
 ) -> Option<LibraryGridMetrics> {
     if !standard_auto
-        || !matches!(model.active_tab, LibraryTab::Installed | LibraryTab::AllGames | LibraryTab::GreatOnDeck | LibraryTab::Soundtracks)
+        || !matches!(model.active_tab, LibraryTab::Installed | LibraryTab::AllGames | LibraryTab::GreatOnDeck | LibraryTab::Soundtracks | LibraryTab::Favorites)
         || model.loading_library
         || model.games.is_empty()
         || model.active_filter_count != 0
@@ -16984,7 +16984,7 @@ mod tests {
         let near = |actual: f32, expected: f32| {
             assert!((actual - expected).abs() < 1.0, "{actual} vs {expected}");
         };
-        for tab in [LibraryTab::Installed,LibraryTab::AllGames,LibraryTab::GreatOnDeck,LibraryTab::Soundtracks] {
+        for tab in [LibraryTab::Installed,LibraryTab::AllGames,LibraryTab::GreatOnDeck,LibraryTab::Soundtracks,LibraryTab::Favorites] {
             let model = sample_model(tab);
             for scale in [1.38, 1.42] {
                 assert_eq!(compute_library_grid_metrics(view, scale).cols, 7);
@@ -17021,9 +17021,63 @@ mod tests {
         model.loading_library = true;
         assert!(standard_auto_library_grid(view, 1.38, 1.0, true, &model).is_none());
         model.loading_library = false;
-        for tab in [LibraryTab::Favorites, LibraryTab::Collections] {
+        for tab in [LibraryTab::Collections, LibraryTab::NonSteam] {
             model.active_tab = tab;
             assert!(standard_auto_library_grid(view, 1.38, 1.0, true, &model).is_none());
+        }
+    }
+
+
+    #[test]
+    fn m53s_favorites_standard_auto_does_not_override_manual_search_or_sort() {
+        let mut favorites = sample_model(LibraryTab::Favorites);
+        let mut installed = sample_model(LibraryTab::Installed);
+        for ppp in [1.0_f32, 1.25, 1.42, 1.5, 2.0] {
+            let view = Rect::from_min_size(pos2(0., 56. / ppp), vec2(1920., 936.) / ppp);
+            for scale in [1.0, 1.38, 1.42] {
+                for mode in [LibrarySortMode::Title, LibrarySortMode::Recent, LibrarySortMode::Size] {
+                    favorites.sort_mode = mode;
+                    installed.sort_mode = mode;
+                    let m = standard_auto_library_grid(view, scale, ppp, true, &favorites)
+                        .expect("ordinary wide Favorites must share the same Auto fit");
+                    assert_eq!(Some(m), standard_auto_library_grid(view, scale, ppp, true, &installed));
+                    assert_eq!(m.cols, 6);
+                    assert!((m.card_w * ppp - 244.).abs() < 1.);
+                    assert_eq!(favorites.current_sort(), mode, "density never chooses sort");
+                    assert_eq!(show_recent_gallery(&favorites), mode == LibrarySortMode::Recent);
+                    assert!(standard_auto_library_grid(view, scale, ppp, false, &favorites).is_none());
+                }
+            }
+        }
+        let view = Rect::from_min_size(pos2(0., 56.), vec2(1920., 936.));
+        for size in [vec2(1280., 650.), vec2(1920., 360.), vec2(2800., 936.)] {
+            assert!(standard_auto_library_grid(Rect::from_min_size(view.min, size), 1., 1., true, &favorites).is_none());
+        }
+        for scale in [0.9, 1.0, 1.15, 1.42, 1.5, 2.0] {
+            assert!(standard_auto_library_grid(view, scale, 1., false, &favorites).is_none());
+        }
+        favorites.active_filter_count = 1;
+        assert!(standard_auto_library_grid(view, 1., 1., true, &favorites).is_none());
+        favorites.active_filter_count = 0;
+        favorites.ready_only = true;
+        assert!(standard_auto_library_grid(view, 1., 1., true, &favorites).is_none());
+        favorites.ready_only = false;
+        favorites.search_open = true;
+        assert!(standard_auto_library_grid(view, 1., 1., true, &favorites).is_none());
+        favorites.search_open = false;
+        favorites.search_query = "fixture".into();
+        assert!(standard_auto_library_grid(view, 1., 1., true, &favorites).is_none());
+        favorites.search_query.clear();
+        favorites.loading_library = true;
+        assert!(standard_auto_library_grid(view, 1., 1., true, &favorites).is_none());
+        favorites.loading_library = false;
+        favorites.games.clear();
+        assert!(standard_auto_library_grid(view, 1., 1., true, &favorites).is_none());
+        // Date strips still require the actual valid past timestamp.
+        let now = 1_800_000_000;
+        for (last, expected) in [(None,None),(Some(0),None),(Some(now+1),None),(Some(now),Some(now))] {
+            assert_eq!(recent_card_timestamp(last,Some(now)),expected);
+            assert_eq!(recent_card_timestamp(last,None),None);
         }
     }
 
@@ -17062,6 +17116,10 @@ mod tests {
             (LibraryTab::AllGames, 1.38, true, false, 6),
             (LibraryTab::AllGames, 1.15, false, false, 8),
             (LibraryTab::AllGames, 1.50, false, false, 6),
+            (LibraryTab::Favorites, 1.0, true, false, 6),
+            (LibraryTab::Favorites, 1.38, true, true, 6),
+            (LibraryTab::Favorites, 1.15, false, true, 8),
+            (LibraryTab::Favorites, 1.50, false, false, 6),
         ] {
             let (mut model, _, _) = multirow_fixture(view);
             model.active_tab = tab;

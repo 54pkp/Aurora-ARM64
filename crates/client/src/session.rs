@@ -22526,6 +22526,63 @@ fn reset_cloud_transport_on_link_transition(
     crate::cloud::evict_http_client();
 }
 
+/// Cache metadata was already verified for the current full SteamId. A
+/// name-only saved-account lookup is a display fallback, not an identity proof.
+fn offline_display_identity(
+    owner: SteamId,
+    account: &str,
+    cache_persona: &str,
+    cache_avatar: Option<&str>,
+    saved: Option<(SteamId, String, Option<String>)>,
+) -> (String, Option<String>) {
+    let saved = saved.filter(|(saved_owner, _, _)| owner != 0 && *saved_owner == owner);
+    let name = (!cache_persona.is_empty())
+        .then(|| cache_persona.to_owned())
+        .or_else(|| saved.as_ref().map(|(_, name, _)| name.clone()))
+        .unwrap_or_else(|| account.to_owned());
+    let avatar = cache_avatar.map(str::to_owned).or_else(|| saved.and_then(|(_, _, avatar)| avatar));
+    (name, avatar)
+}
+
+#[cfg(test)]
+mod m53s_offline_display_identity_tests {
+    use super::*;
+
+    #[test]
+    fn same_login_other_full_owner_does_not_supply_offline_identity() {
+        let owner = (7u64 << 32) | 91;
+        let other = (8u64 << 32) | 91;
+        let login = "DummyLogin";
+        let saved = |id, name: &str, avatar: &str| Some((id, name.to_owned(), Some(avatar.to_owned())));
+        // No actual store or credentials; these are only anonymous display fields.
+        assert_eq!(offline_display_identity(owner, login, "", None,
+            saved(other, "Dummy other", "dummy-other")), (login.to_owned(), None));
+        assert_eq!(offline_display_identity(owner, login, "", None,
+            saved(owner, "Dummy original", "dummy-original")),
+            ("Dummy original".to_owned(), Some("dummy-original".to_owned())));
+        assert_eq!(offline_display_identity(owner, login, "Dummy cache", Some("dummy-cache"),
+            saved(other, "Dummy other", "dummy-other")),
+            ("Dummy cache".to_owned(), Some("dummy-cache".to_owned())));
+        assert_eq!(offline_display_identity(other, login, "", None,
+            saved(owner, "Dummy original", "dummy-original")), (login.to_owned(), None));
+        assert_eq!(offline_display_identity(owner, login, "", None, None), (login.to_owned(), None));
+    }
+
+    #[test]
+    fn current_cache_fields_take_precedence_and_only_exact_owner_fills_missing_fields() {
+        let owner = (7u64 << 32) | 92;
+        let login = "DummyLogin";
+        let saved = || Some((owner, "Dummy saved".to_owned(), Some("dummy-saved".to_owned())));
+        assert_eq!(offline_display_identity(owner, login, "Dummy cache", None, saved()),
+            ("Dummy cache".to_owned(), Some("dummy-saved".to_owned())));
+        assert_eq!(offline_display_identity(owner, login, "", Some("dummy-cache"), saved()),
+            ("Dummy saved".to_owned(), Some("dummy-cache".to_owned())));
+        assert_eq!(offline_display_identity(owner, login, "Dummy cache", Some("dummy-cache"), saved()),
+            ("Dummy cache".to_owned(), Some("dummy-cache".to_owned())));
+        assert_eq!(offline_display_identity(0, login, "", None, saved()), (login.to_owned(), None));
+    }
+}
+
 /// Connection changes and the offline cache.
 impl Online {
     fn schedule_catalog_retry(&mut self, retry_tx: &mpsc::UnboundedSender<(SteamId, u64, CatalogKey)>) {
@@ -22904,9 +22961,10 @@ impl Online {
             crate::state::retire_presence(self.me, std::iter::once(&mut p));
             self.personas.insert(p.steam_id, p);
         }
-        let saved = store::find(&self.account);
-        let name = Some(cache.persona_name.clone()).filter(|n| !n.is_empty()).or_else(|| saved.as_ref().map(|a| a.persona_name.clone())).unwrap_or_else(|| self.account.clone());
-        let avatar = cache.avatar_hash.clone().or_else(|| saved.and_then(|a| a.avatar_hash));
+        let saved = store::find(&self.account).map(|a| (a.steam_id, a.persona_name, a.avatar_hash));
+        let (name, avatar) = offline_display_identity(
+            self.me, &self.account, &cache.persona_name, cache.avatar_hash.as_deref(), saved,
+        );
         self.personas.insert(self.me, Persona { steam_id: self.me, name: name.clone(), state: PersonaState::Offline, avatar_hash: avatar, ..Default::default() });
         sink(Event::Link(Link::Offline));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

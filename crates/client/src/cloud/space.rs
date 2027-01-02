@@ -768,4 +768,82 @@ mod tests {
         assert!(actual.insufficient());
     }
 
+
+    #[test]
+    fn m53s_capacity_refresh_compares_to_the_reviewed_snapshot_not_adjacent_samples() {
+        use super::super::{CloudConflict, CloudReport, RemoteFile, Review, Target};
+
+        let a = Path::new("fixture/library-a");
+        let b = Path::new("fixture/library-b");
+        let backups = Path::new("fixture/rollback");
+        // Above f64's exact integer range: keep the three-byte companion
+        // and the final one-byte shortage, even as multiple probes differ.
+        let incoming = 1u64 << 54;
+        let required = incoming + 3;
+        let step = (1u64 << 40) / 10;
+        let mut batch = Batch::default();
+        batch.add(Some("alpha"), &a.join("slot"), Some(incoming), Some(97));
+        batch.add(None, &b.join("companion"), Some(3), None);
+        let names = ["alpha".to_owned()];
+        let measure = |available: Option<u64>, b_volume| {
+            batch.observe_selection(backups, Some(&names), false, |path, _| {
+                if path == a {
+                    Some((7, required + 3 * step))
+                } else if path == b {
+                    available.map(|free| (b_volume, free))
+                } else if path == backups {
+                    Some((8, 97 + 4 * step))
+                } else {
+                    panic!("unexpected restore parent");
+                }
+            })
+        };
+        let (old, old_space) = measure(Some(required + step), 7);
+        let (quiet, quiet_space) = measure(Some(required + step / 2), 7);
+        let (exact, exact_space) = measure(Some(required), 7);
+        let (old, quiet, exact) = (old.unwrap(), quiet.unwrap(), exact.unwrap());
+        assert_eq!(old_space, old.summary());
+        assert_eq!(quiet_space, quiet.summary());
+        assert!(!old.materially_differs(&quiet));
+        assert!(!quiet.materially_differs(&exact));
+        assert_eq!(exact_space, RestoreSpace::Measured { required, available: required });
+        assert!(!exact_space.insufficient());
+
+        let target = Target {
+            app_id: 7, steam_id: 17, install_dir: a.to_owned(),
+            steam_root: None, config: None, cell_id: 0, prefix_user: None,
+        };
+        let row = CloudConflict {
+            name: "alpha".into(), local_time: 1, local_size: 97,
+            cloud_time: 2, cloud_size: incoming,
+        };
+        let remote = RemoteFile {
+            raw: row.name.clone(), sha: "b".repeat(40), time: 2,
+            size: incoming, size_reported: true,
+        };
+        let mut review = Review::new(&target, None, None);
+        assert!(review.observe(&row, &a.join("slot"), &"a".repeat(40), &remote, None, &[]));
+        assert!(!review.record_restore_observation(Some(old)));
+        let mut report = CloudReport { app_id: 7, conflicts: vec![row], ..Default::default() };
+        let reviewed = review.publish(&mut report).unwrap();
+        assert_eq!(report.restore_space(), Some(old_space));
+        let mut retry = Review::new(&target, Some(reviewed), report.review.as_ref());
+        assert!(!retry.record_restore_observation(Some(quiet)), "one quiet refresh must not rearm");
+        assert!(retry.record_restore_observation(Some(exact)),
+            "the second refresh crossed a display step from the actual review");
+
+        let (short, short_space) = measure(Some(required - 1), 7);
+        let (exact, _) = measure(Some(required), 7);
+        assert_eq!(short_space, RestoreSpace::Measured { required, available: required - 1 });
+        assert!(short_space.insufficient());
+        assert!(exact.unwrap().materially_differs(&short.unwrap()));
+        let (partitioned, partition_space) = measure(Some(required - 1), 9);
+        assert_eq!(partition_space, RestoreSpace::Measured {
+            required: incoming, available: required + 3 * step,
+        });
+        assert!(measure(Some(required), 7).0.unwrap().materially_differs(&partitioned.unwrap()));
+        let (unknown, unknown_space) = measure(None, 9);
+        assert!(unknown.is_none());
+        assert_eq!(unknown_space, RestoreSpace::Unknown);
+    }
 }

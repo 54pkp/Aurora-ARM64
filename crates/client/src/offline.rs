@@ -348,6 +348,113 @@ mod account_snapshot_reader_tests {
         assert!(!refresh.can_publish(true));
     }
 
+
+    #[test]
+    fn m53s_same_login_spelling_never_substitutes_owner_during_return() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("account.json");
+        let first = (7u64<<32) | 0x553;
+        let other = (8u64<<32) | 0x553;
+        assert_eq!(model::account_id(first), model::account_id(other));
+        let cache = |owner, stamp, app_id, persona: &str| AccountCache {
+            steam_id: owner, account: "DummySharedLogin".into(), saved: stamp,
+            persona_name: persona.to_owned(), apps: vec![OwnedApp { app_id, ..Default::default() }],
+            ..Default::default()
+        };
+        let old = cache(first,1,71,"Dummy first");
+        let fresh = cache(first,2,72,"Dummy current");
+        let foreign = cache(other,3,81,"Dummy other");
+        let old_wire = serde_json::to_string(&old).unwrap();
+        let fresh_wire = serde_json::to_string(&fresh).unwrap();
+        let foreign_wire = serde_json::to_string(&foreign).unwrap();
+        std::fs::write(&path,&old_wire).unwrap();
+        // Historical saved timestamp is not a login-only expiration policy.
+        let result=inspect_account_at(&path,first,"dummysharedlogin").unwrap();
+        assert_eq!((result.steam_id,result.saved,result.apps[0].app_id),(first,1,71));
+        assert_eq!(inspect_account_at(&path,other,"DUMMYSHAREDLOGIN").unwrap_err(),OfflineUnavailable::AccountMismatch);
+        assert!(!can_replace(&foreign,&old_wire,false));
+        let mut refresh=CacheRefresh::default();
+        let retired=refresh.begin(true);
+        refresh.disconnected();
+        assert!(!refresh.received(retired));
+        assert!(!refresh.can_publish(true));
+        let next=refresh.begin(true);
+        assert!(!refresh.received(retired));
+        assert!(refresh.received(next));
+        assert!(refresh.can_publish(true));
+        assert!(can_replace(&fresh,&old_wire,false));
+        std::fs::write(&path,&fresh_wire).unwrap();
+        assert!(!can_replace(&old,&fresh_wire,false),"older snapshots cannot replace fresh online data");
+        refresh.disconnected();
+        assert!(!refresh.can_publish(true));
+        assert!(!refresh.received(next));
+        let again=inspect_account_at(&path,first,"DUMMYSHAREDLOGIN").unwrap();
+        assert_eq!((again.steam_id,again.saved,again.apps[0].app_id),(first,2,72));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),fresh_wire);
+
+        // Only the user's selected full owner can read valid same-name snapshots.
+        std::fs::write(&path,&foreign_wire).unwrap();
+        let denial=inspect_account_at(&path,first,"dummysharedlogin").unwrap_err();
+        assert_eq!(denial,OfflineUnavailable::AccountMismatch);
+        assert!(OfflineUnavailable::is_startup_reason(denial.reason()) && !denial.is_retryable());
+        assert_eq!(inspect_account_at(&path,other,"dummysharedlogin").unwrap().apps[0].app_id,81);
+        assert!(!can_replace(&fresh,&foreign_wire,false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),foreign_wire);
+    }
+
+    #[test]
+    fn m53s_same_name_corrupt_or_expired_refresh_is_not_retry_or_identity_mismatch() {
+        let owner=(9u64<<32)|0x554;
+        let alias=(10u64<<32)|0x554;
+        let base=tempfile::tempdir().unwrap();
+        let path=base.path().join("account.json");
+        let blank=serde_json::json!({
+            "steam_id":owner,"account":"DummyLogin","persona_name":"",
+            "saved":1,"apps":[{"app_id":71,"name":"Dummy Game","kind":"game","launch":[]}]
+        });
+        let data=serde_json::to_vec(&blank).unwrap();
+        std::fs::write(&path,&data).unwrap();
+        assert!(inspect_account_at(&path,owner,"DummyLogin").is_ok());
+        for field in ["saved","apps"] {
+            let mut malformed=blank.clone();
+            malformed[field]=if field=="saved"{serde_json::json!(0)}else{serde_json::json!(null)};
+            let wire=serde_json::to_vec(&malformed).unwrap();
+            std::fs::write(&path,&wire).unwrap();
+            for target in [owner,alias] {
+                let err=inspect_account_at(&path,target,"DummyLogin").unwrap_err();
+                assert_eq!(err,OfflineUnavailable::CorruptCache);
+                assert!(!err.is_retryable()&&OfflineUnavailable::is_startup_reason(err.reason()));
+            }
+            assert_eq!(std::fs::read(&path).unwrap(),wire);
+        }
+        for wire in [
+            b"{\"steam_id\":1,\"account\":\"DummyLogin\",\"apps\":[]".as_slice(),
+            b"{\"steam_id\":1,\"steam_id\":2,\"account\":\"DummyLogin\",\"saved\":1,\"apps\":[]}",
+            b"[1,\"DummyLogin\",[],1]",
+            b"{\"steam_id\":1,\"account\":\"DummyLogin\",\"apps\":[],\"saved\":1}\xff",
+        ] {
+            std::fs::write(&path,wire).unwrap();
+            assert_eq!(inspect_account_at(&path,owner,"DummyLogin").unwrap_err(),OfflineUnavailable::CorruptCache);
+            assert_eq!(std::fs::read(&path).unwrap(),wire);
+        }
+        // Exact startup message classification is not authentication retry classification.
+        assert!(!OfflineUnavailable::is_startup_reason("The login session expired, try again"));
+        assert!(!OfflineUnavailable::is_startup_reason("No offline data for this account (old response)"));
+        let mut refresh=CacheRefresh::default();
+        let expired=refresh.begin(true);
+        refresh.disconnected();
+        let declined=refresh.begin(false);
+        assert!(!refresh.received(expired) && !refresh.received(declined) && !refresh.can_publish(true));
+        std::fs::write(&path,&data).unwrap();
+        assert!(inspect_account_at(&path,owner,"DUMMYLOGIN").is_ok());
+        assert!(!refresh.can_publish(true),"valid old cache never authorizes live refresh");
+        let current=refresh.begin(true);
+        assert!(!refresh.received(expired));
+        assert!(refresh.received(current));
+        assert!(refresh.can_publish(true));
+        assert!(!refresh.can_publish(false));
+    }
+
     #[test]
     fn a_large_valid_historical_library_loads_in_full_without_an_age_gate() {
         let mut source = fixture(OWNER, "test");

@@ -3037,4 +3037,102 @@ mod tests {
             [7.0 * scale, 8.0 * scale, 2.0 * scale]
         );
     }
+
+    #[test]
+    fn m53s_activity_exit_drains_held_backlog_and_reanchors_raw_game_motion() {
+        use super::{OdinGyroCalibration::*, OdinGyroCalibrationAction::*, evidence::HostEvents,
+            game::GameBias};
+        use crate::pads::gyro::{AimStream, GyroConfig, MotionClock, TimedRate};
+        for cancelled in [false, true] {
+            let mut activity = Trial::new();
+            assert_eq!(activity.action(Start), Waiting);
+            activity.rest(121, 16);
+            assert!(matches!(activity.action(Inspect), Applied { .. }));
+            if cancelled {
+                assert_eq!(activity.action(Start), Waiting);
+                activity.rest(5, 16);
+                assert!(matches!(activity.action(Cancel), Applied { .. }));
+            }
+            activity.next([3, 4, 5], [0; 3], 16);
+            let end = activity.now;
+            let stale = activity.events.current_sample(7, end).unwrap();
+            assert_eq!(stale.degrees_per_second, [0.; 3]);
+            // Reader::sample resets the game lane during activity; Lane::poll
+            // performs an initial passive drain on return to the same reader.
+            let mut reports = Reports::default();
+            let mut events = HostEvents::default();
+            let mut bias = GameBias::default();
+            let mut aim = AimStream::default();
+            let cfg = GyroConfig { deadzone_deg_s: 0., sensitivity: 1.,
+                mouse_counts_per_deg: 1., ..held_mouse() };
+            assert!(aim.configure(42, Some(cfg), bias.bias()));
+            let at = |ms| end + Duration::from_millis(ms);
+            let seq = activity.seq;
+            let mut backlog = Feed::one(mouse_frame(seq, [0, 0, -16384], true));
+            backlog.0.push_back(mouse_frame(seq + 1, [0, 0, -16385], true));
+            reports.drain(&mut backlog, at(1)).unwrap();
+            events.discard_game_boundary(&mut reports);
+            assert!(events.take(7, at(1)).is_none());
+            assert!(events.take_same_report(7, at(1)).is_none());
+            assert!(reports.game_trigger.is_none());
+            assert_eq!(bias.state(), Idle);
+            assert!(!bias.bias().calibrated);
+
+            let mut had_scope = false;
+            let mut step = |seq, ms, roll: i16, held| {
+                let now = at(ms);
+                reports.drain_game(&mut Feed::one(mouse_frame(seq, [0, 0, -roll], held)), now, cfg).unwrap();
+                assert!(bias.observe_reports(&mut events, &mut reports, 7, now, ms * 1_000_000, now));
+                let sample = events.take(7, now);
+                let report = events.take_same_report(7, now);
+                assert!(events.take(7, now).is_none() && events.take_same_report(7, now).is_none());
+                if let Some(ref sample) = sample {
+                    assert_eq!((sample.generation, sample.received_at, sample.host_event_ns), (7, now, ms * 1_000_000));
+                    assert_eq!(sample.degrees_per_second, [0., -f32::from(roll) * (2000. / 32768.), 0.]);
+                }
+                if let Some(report) = report {
+                    assert_eq!(report.fields.transport_sequence, seq);
+                    assert_eq!(report.fields.trigger.button_hold, held);
+                }
+                let Some(trigger) = reports.game_trigger.take() else {
+                    aim.retire_live();
+                    had_scope = false;
+                    return (sample.is_some(), (0, 0));
+                };
+                let admitted = aim.admit_scoped_live(true, had_scope, sample.is_some(), trigger);
+                had_scope = admitted || (trigger.button_hold && sample.is_some());
+                let delta = if admitted {
+                    aim.relative_batch(sample.into_iter().map(|s| TimedRate {
+                        clock: MotionClock::OdinHost(s.generation), ns: s.host_event_ns,
+                        degrees_per_second: s.degrees_per_second,
+                    }), trigger)
+                } else { Default::default() };
+                (sample.is_some(), (delta.dx, delta.dy))
+            };
+            assert_eq!(step(seq + 2, 2, 16384, true), (false, (0, 0)));
+            assert_eq!(step(seq + 3, 3, 16385, true), (true, (0, 0)));
+            assert_eq!(step(seq + 4, 4, 16384, true), (true, (0, 0)));
+            assert_eq!(step(seq + 5, 14, 16385, true), (true, (10, 0)));
+            assert_eq!(step(seq + 6, 15, 16384, false), (true, (0, 0)));
+            assert_eq!(step(seq + 7, 16, 16385, true), (true, (0, 0)));
+            assert_eq!(step(seq + 8, 17, 16384, true), (true, (0, 0)));
+            assert_eq!(step(seq + 9, 27, 16385, true), (true, (10, 0)));
+            // Actual missing transport sequence retires the reader.
+            assert!(reports.drain_game(&mut Feed::one(mouse_frame(seq + 11, [0, 0, -16384], true)),
+                at(28), cfg).is_none());
+            assert!(events.take(8, at(28)).is_none());
+            let mut fresh_reports = Reports::default();
+            let mut fresh_events = HostEvents::default();
+            fresh_reports.drain(&mut Feed::one(mouse_frame(900, [0, 0, -16384], true)), at(30)).unwrap();
+            fresh_events.discard_game_boundary(&mut fresh_reports);
+            fresh_reports.drain_game(&mut Feed::one(mouse_frame(901, [0, 0, -16385], true)), at(31), cfg).unwrap();
+            assert!(fresh_events.observe_game(&mut fresh_reports, 8, at(31), 31_000_000, at(31), None));
+            assert!(fresh_events.take(8, at(31)).is_none());
+            fresh_reports.drain_game(&mut Feed::one(mouse_frame(902, [0, 0, -16384], true)), at(32), cfg).unwrap();
+            assert!(fresh_events.observe_game(&mut fresh_reports, 8, at(32), 32_000_000, at(32), None));
+            assert!(fresh_events.current_sample(7, at(32)).is_none());
+            assert_eq!(fresh_events.take(8, at(32)).unwrap().generation, 8);
+            assert!(fresh_events.take(8, at(32)).is_none());
+        }
+    }
 }

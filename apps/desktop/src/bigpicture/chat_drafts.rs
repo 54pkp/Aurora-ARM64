@@ -929,9 +929,13 @@ impl Drafts {
                     egui::ImeEvent::Preedit { text, .. } if !text.is_empty() => {
                         self.composer_input.retired_ime = true;
                     }
-                    egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => {
+                    egui::ImeEvent::Commit(_) => {
                         self.composer_input.retired_ime = false;
                     }
+                    // Disabled reports a lifecycle transition, not delivery
+                    // of the old composition. A delayed Commit and its Text
+                    // echo may still follow, including after reopening chat.
+                    egui::ImeEvent::Disabled => {}
                     // Only a fresh enabled lifecycle on a settled frame may
                     // end retirement without an old terminal packet.
                     egui::ImeEvent::Enabled if !boundary => {
@@ -2663,6 +2667,89 @@ mod tests {
             textures.finish(&mut out);
             assert_eq!(fresh, Some((false, (true, 0))));
             assert_eq!(d.text, format!("{draft}新\n行\n🎮"));
+        }
+    }
+
+    #[test]
+    fn m53s_cancelled_chat_ime_disabled_does_not_admit_late_text_or_drop_fresh_repeats() {
+        use super::super::osk::{OskState, edit_chat_physical};
+        use egui::{Event, ImeEvent, RawInput, ViewportId};
+
+        for switch_room in [false, true] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let old = Friend(2);
+            let target = if switch_room { Group(3, 4) } else { old };
+            let base = "A👩‍💻Z";
+            let repeated = "你e\u{301}";
+            let mut d = Drafts::default();
+            d.bind(1);
+            d.select(Some(old));
+            d.text = base.into();
+            d.remember_caret(old, 4);
+            let mut scope = ComposerScope {
+                owner: 1, target: Some(old), login: 10, epoch: 3, visit: 2,
+                wake: composer_wake_epoch(), viewport: ViewportId::ROOT,
+                online: true, focused: true, keyboard_open: true, keyboard_epoch: 1,
+            };
+            let mut out = ctx.run_ui(RawInput {
+                events: vec![Event::Ime(ImeEvent::Preedit {
+                    text: "ni".into(), active_range_chars: None,
+                })],
+                ..Default::default()
+            }, |ui| {
+                d.observe_composer_input(ui.ctx(), scope);
+                d.system_preedit(ui.input(|i| i.events.iter().any(|event| {
+                    matches!(event, Event::Ime(ImeEvent::Preedit { text, .. }) if !text.is_empty())
+                })));
+            });
+            textures.finish(&mut out);
+
+            // The real composer has already observed the old keyboard owner.
+            // B closes that keyboard; a navigation may also swap the target.
+            scope.keyboard_open = false;
+            scope.keyboard_epoch += 1;
+            if switch_room {
+                scope.target = Some(target);
+                scope.visit += 1;
+                d.select(Some(target));
+                d.text = base.into();
+                d.remember_caret(target, 4);
+            }
+            let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                d.observe_composer_input(ui.ctx(), scope);
+            });
+            textures.finish(&mut out);
+
+            let mut osk = OskState::default();
+            osk.sync_target(egui::Id::unique(("bp-osk-chat", target)), &d.text);
+            osk.caret = 4;
+            let mut step = |events: Vec<Event>| {
+                let mut observation = None;
+                let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                    if observation.is_some() { return; }
+                    let fenced = d.observe_composer_input(ui.ctx(), scope);
+                    let edited = edit_chat_physical(&mut osk, &mut d.text, ui.ctx(), false, target).0;
+                    d.remember_caret(target, osk.caret);
+                    observation = Some((fenced, edited, d.text.clone(), d.composer_caret(target)));
+                });
+                textures.finish(&mut out);
+                observation.unwrap()
+            };
+            assert_eq!(step(vec![Event::Ime(ImeEvent::Disabled)]),
+                (true, false, base.into(), 4));
+            // Disabled is lifecycle, not a receipt that the IME's outstanding
+            // payload (including its Text echo) already arrived.
+            assert_eq!(step(vec![
+                Event::Ime(ImeEvent::Commit(repeated.into())),
+                Event::Text(repeated.into()),
+            ]), (true, false, base.into(), 4));
+            // Same glyphs deliberately typed again are not the retired packet;
+            // retain both clusters and the insertion caret, not merely length.
+            assert_eq!(step(vec![
+                Event::Text(repeated.into()),
+                Event::Text(repeated.into()),
+            ]), (false, true, format!("A👩‍💻{repeated}{repeated}Z"), 10));
         }
     }
 
