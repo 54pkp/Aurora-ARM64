@@ -411,6 +411,77 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn m57e_cancel_pending_media_chord_rejects_old_ack_and_rearms_next_contact() {
+        use super::windows_input_gate::{Gate, Key, Step};
+
+        // Unlike keyboard/drawer chords, these two outputs would request a
+        // capture from the host. Assert only the real Gate actions, without
+        // calling a recorder, screenshot service, or input device.
+        for (partner, raw, expected) in [
+            ("ui_r1", false, Key::Screenshot),
+            ("ui_r1", true, Key::Screenshot),
+            ("ui_select", false, Key::SaveClip),
+        ] {
+            let edge = |g: &mut Gate, down, now| {
+                if raw { g.target_tr_shadow(down, now) }
+                else { g.profile_event(partner, if down { 1.0 } else { 0.0 }, now) }
+            };
+            for first_up in [35, 500] {
+                for interruption in 0..3 {
+                    let start = Instant::now();
+                    let t = |ms| start + Duration::from_millis(ms);
+                    let mut g = Gate::default();
+                    assert_eq!(g.profile_event_with_target_chords("ui_guide", 1.0, t(0), None), Step::Acquire);
+                    assert_eq!(edge(&mut g, true, t(5)), Step::Ignore);
+                    assert_eq!(edge(&mut g, true, t(10)), Step::Ignore); // repeat before ACK
+
+                    // Keep the profile partner (or the raw shadow level) down
+                    // across the handoff after the Guide contact comes up.
+                    assert_eq!(g.profile_event("ui_guide", 0.0, t(first_up)), Step::Ignore);
+                    let handoff = first_up + 1;
+                    match interruption {
+                        0 => assert_eq!(g.closed(t(handoff)), if raw { Step::Release } else { Step::Ignore }),
+                        1 => {
+                            assert_eq!(g.acquire(t(handoff)), Step::Ignore);
+                            g.mapped();
+                        }
+                        _ => {
+                            let (mut retiring, mut guide_logged) = (true, true);
+                            interrupt_session(&mut retiring, &mut guide_logged, || g.invalidate());
+                            assert!(!retiring && !guide_logged);
+                        }
+                    }
+                    assert_eq!(g.captured_chord(t(handoff + 1)), Step::Ignore, "old capture ACK dispatched {expected:?}");
+                    assert_eq!(edge(&mut g, true, t(handoff + 2)), Step::Ignore, "old held partner became input");
+                    let old_up = edge(&mut g, false, t(handoff + 3));
+                    assert_eq!(old_up, if interruption == 0 && !raw { Step::Release } else { Step::Ignore });
+                    assert_eq!(edge(&mut g, false, t(handoff + 4)), Step::Ignore);
+                    assert_eq!(g.due(t(handoff + 5)), Step::Ignore);
+                    if interruption == 1 {
+                        assert_eq!(g.closed(t(handoff + 6)), Step::Release);
+                    }
+                    assert_eq!(g.due(t(1_400)), Step::Ignore);
+                    assert!(!g.is_captured());
+                    assert_eq!(g.deadline(), None);
+
+                    // This ACK and both contacts belong to a fresh capture.
+                    // The old partner must neither fire late nor eat this one.
+                    assert_eq!(g.profile_event_with_target_chords("ui_guide", 1.0, t(1_500), None), Step::Acquire);
+                    assert_eq!(edge(&mut g, true, t(1_505)), Step::Ignore);
+                    assert_eq!(g.captured_chord(t(1_510)), Step::Key(expected));
+                    assert_eq!(g.captured_chord(t(1_511)), Step::Ignore);
+                    assert_eq!(edge(&mut g, true, t(1_512)), Step::Ignore);
+                    assert_eq!(edge(&mut g, false, t(1_513)), Step::Ignore);
+                    assert_eq!(g.profile_event("ui_guide", 0.0, t(1_514)), Step::Release);
+                    assert!(!g.is_captured());
+                    assert_eq!(g.deadline(), None);
+                }
+            }
+        }
+    }
+
     #[test]
     fn interrupt_clears_retirement_and_guide_and_does_not_replay_a_chord() {
         let now = Instant::now();

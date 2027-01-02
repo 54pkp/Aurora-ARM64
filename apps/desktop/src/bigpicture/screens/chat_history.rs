@@ -750,6 +750,17 @@ impl History {
         self.prepend = Some(PrependPosition::Waiting([None; 4]));
     }
 
+    // Load Older is an explicit head-reading action for both chat types.
+    // A short group page also fits at its tail: park there before a live
+    // message grows the transcript while the requested page is in flight.
+    fn admit_head_prepend(&mut self, before: Cursor, now: Instant, follow: &mut bool, direct: bool) {
+        self.begin_prepend(before, now);
+        *follow = false;
+        if direct {
+            self.bookmark_read_hold = true;
+        }
+    }
+
     fn reconcile_prepend(
         &mut self, current: bool, pending: Option<(Cursor, Instant)>,
         cursor: Option<Cursor>, now: Instant, frame: u64, overlay_open: bool,
@@ -1920,13 +1931,10 @@ pub(super) fn header(
                     if let Earlier::Available(before) = earlier
                         && let Some(command)=older_request(&f.app.state,target,before)
                     {
-                        history.begin_prepend(before, now);
+                        history.admit_head_prepend(
+                            before, now, &mut bp.chat_follow, matches!(target, ChatTarget::Friend(_)));
                         if let ChatTarget::Group(group, room) = target {
                             history.group_older_seen = state.group_history_status(group, room, Some(before));
-                        }
-                        if matches!(target,ChatTarget::Friend(_)) {
-                            bp.chat_follow=false;
-                            history.bookmark_read_hold=true;
                         }
                         f.app.client.send(command);
                     }
@@ -2456,6 +2464,58 @@ mod tests {
         assert_eq!(relocated_scroll(page.into_iter().filter(|r| r.key != b.key && r.key != c.key), anchors, clip), None);
         let collapsed = [row(30, 2, 159.0, 3.0)];
         assert_eq!(relocated_scroll(collapsed.into_iter(), anchors, clip), Some(154.0));
+    }
+
+    #[test]
+    fn m57e_group_older_parks_short_head_before_live_tail_extends_it() {
+        let now = Instant::now();
+        let clip = (2.0, 72.0);
+        let row = |time, ordinal, top| AnchorRow {
+            key: Some(((time, ordinal), 7)), top, height: 28.0,
+        };
+        let old = [row(30, 1, 8.0), row(30, 2, 40.0)];
+        let live = [old[0], old[1], row(32, 1, 77.0)];
+        let final_page = [row(20, 1, 8.0), row(30, 1, 40.0), row(30, 2, 72.0), row(32, 1, 109.0)];
+        let before = (30, 1);
+        let older = Some((20, 1));
+        let visit = super::super::Id::unique(("m57e-short-group", 1_u8));
+        let other = super::super::Id::unique(("m57e-short-group", 2_u8));
+        let mut history = History::default();
+        history.bind_scope(visit);
+        for (direct, case) in [(false, "group"), (true, "direct control")] {
+            let mut follow = true;
+            history.admit_head_prepend(before, now, &mut follow, direct);
+            history.remember_prepend(visible_anchors(old.into_iter(), 0.0, clip));
+            let pending = history.older;
+            // Overlapping data has the same cursor while a live tail grows
+            // the formerly fitting transcript. Caller only targets max if
+            // follow was not retired by the accepted Older action.
+            assert_eq!(history.earlier(now, &Step::Ready, Some(before), true), Earlier::Pending(RETRY_AFTER));
+            history.reconcile_prepend(true, pending, Some(before), now, 10, false);
+            assert!(history.take_prepend(10, follow).is_none());
+            let max = 105.0 - (clip.1 - clip.0);
+            let pos = if follow { max } else { 0.0 };
+            assert_eq!(pos, 0.0, "{case}: accepted Older must not follow the new tail");
+            follow = follow_after_scroll(follow, false, pos, max);
+            history.remember_prepend(visible_anchors(live.into_iter(), pos, clip));
+            let pending = history.older;
+            assert_eq!(history.earlier(now, &Step::Ready, older, false), Earlier::Hidden);
+            history.reconcile_prepend(true, pending, older, now, 11, false);
+            assert_eq!(history.take_prepend(11, follow)
+                .and_then(|anchors| relocated_scroll(final_page.into_iter(), anchors, clip)), Some(32.0));
+            assert!(history.take_prepend(11, false).is_none());
+            // Replaying the same final page cannot resurrect the request.
+            history.reconcile_prepend(true, history.older, older, now, 12, false);
+            assert!(history.take_prepend(12, false).is_none() && history.older.is_none());
+            assert_eq!(history.bookmark_read_hold, direct);
+            assert!(follow_after_scroll(false, true, max, max), "explicit tail movement remains available");
+        }
+        let mut follow = true;
+        history.admit_head_prepend(before, now, &mut follow, false);
+        history.remember_prepend(visible_anchors(old.into_iter(), 0.0, clip));
+        assert!(history.bind_scope(other));
+        history.reconcile_prepend(true, history.older, older, now, 13, false);
+        assert!(history.older.is_none() && history.take_prepend(13, false).is_none());
     }
 
     #[test]

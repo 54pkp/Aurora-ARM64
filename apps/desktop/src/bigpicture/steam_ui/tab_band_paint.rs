@@ -105,33 +105,43 @@ struct TabBandFit {
     shoulders: bool,
     floor: f32,
     flex: f32,
+    counted: bool,
 }
 
 impl TabBandFit {
-    fn new(width: f32, count: usize, desired: f32, gap: f32, flanks: f32) -> Self {
+    fn new(width: f32, count: usize, desired: f32, gap: f32, flanks: f32,
+        counted_minimum: Option<f32>) -> Self {
         let n = count as f32;
         let gaps = count.saturating_sub(1) as f32;
-        let shoulders = flanks > 0.0 && desired + gaps * gap + flanks <= width;
-        let room = if shoulders { width - flanks } else { width };
         let minimum = paint::MIN_HIT_TARGET_PX;
+        // On the Library adapter, if full ungrouped counts and minimum
+        // label ink fit with the bumpers, keep both even when natural
+        // translated labels need ellipsis. Do not move lanes upon selection.
+        let shoulders = flanks > 0.0 && (desired + gaps * gap + flanks <= width
+            || counted_minimum.is_some_and(|w| w + flanks <= width));
+        let room = if shoulders { width - flanks } else { width };
+        let counted = counted_minimum.is_some_and(|w| w <= room);
+        let floor_total = counted_minimum.filter(|_| counted).unwrap_or(n * minimum);
         let gap = if gaps > 0.0 {
-            gap.min((room - n * minimum).max(0.0) / gaps)
+            gap.min((room - floor_total).max(0.0) / gaps)
         } else {
             0.0
         };
         let room = (room - gap * gaps).max(0.0);
         let floor = minimum.min(room / n);
-        let requested_flex = (desired - n * floor).max(0.0);
+        let bases = if counted { floor_total } else { n * floor };
+        let requested_flex = (desired - bases).max(0.0);
         let flex = if requested_flex > 0.0 {
-            ((room - n * floor).max(0.0) / requested_flex).min(1.0)
+            ((room - bases).max(0.0) / requested_flex).min(1.0)
         } else {
             0.0
         };
-        Self { gap, shoulders, floor, flex }
+        Self { gap, shoulders, floor, flex, counted }
     }
 
-    fn width(&self, desired: f32) -> f32 {
-        self.floor + (desired - self.floor).max(0.0) * self.flex
+    fn width(&self, desired: f32, counted_minimum: f32) -> f32 {
+        let base = if self.counted { counted_minimum } else { self.floor };
+        base + (desired - base).max(0.0) * self.flex
     }
 }
 
@@ -227,6 +237,7 @@ pub(super) fn paint_tab_bar_in_viewport(
         count_text: Option<String>,
         count_w: f32,
         pill_w: f32,
+        counted_minimum: f32,
     }
 
     let mut measured = Vec::with_capacity(tabs.len());
@@ -255,19 +266,28 @@ pub(super) fn paint_tab_bar_in_viewport(
             content_w += item_inner_gap + addon_w;
         }
         let pill_w = (content_w + pad_x * 2.0).max(paint::MIN_HIT_TARGET_PX);
+        // Match the count-first ink reservation below: minimum label lane,
+        // count gap, both 4s insets and a small ink bearing allowance.
+        let label_floor = label_w.min(12.0 * s);
+        let counted_minimum = if count_w > 0.0 {
+            (label_floor + count_w + if label_floor > 0.0 { item_inner_gap } else { 0.0 }
+                + 9.0 * s).max(paint::MIN_HIT_TARGET_PX).min(pill_w)
+        } else { paint::MIN_HIT_TARGET_PX };
         measured.push(MeasuredTab {
             upper,
             label_w,
             count_text,
             count_w,
             pill_w,
+            counted_minimum,
         });
     }
 
     let desired: f32 = measured.iter().map(|m| m.pill_w).sum();
     let flanks = lb_w + 2.0 * flank_gap + rb_w;
-    let fit = TabBandFit::new(rect.width(), tabs.len(), desired, tab_gap, flanks);
-    let fitted_tabs: f32 = measured.iter().map(|m| fit.width(m.pill_w)).sum();
+    let counted_minimum = library.then(|| measured.iter().map(|m| m.counted_minimum).sum());
+    let fit = TabBandFit::new(rect.width(), tabs.len(), desired, tab_gap, flanks, counted_minimum);
+    let fitted_tabs: f32 = measured.iter().map(|m| fit.width(m.pill_w, m.counted_minimum)).sum();
     let total_w = fitted_tabs + fit.gap * tabs.len().saturating_sub(1) as f32
         + if fit.shoulders { flanks } else { 0.0 };
     let start_x = (rect.center().x - total_w * 0.5).max(rect.left());
@@ -288,7 +308,7 @@ pub(super) fn paint_tab_bar_in_viewport(
     }
     let mut registered = Vec::with_capacity(tabs.len());
     for (idx, (tab, m)) in tabs.iter().zip(&measured).enumerate() {
-        let right = (x + fit.width(m.pill_w)).min(rect.right());
+        let right = (x + fit.width(m.pill_w, m.counted_minimum)).min(rect.right());
         if right <= x {
             break;
         }
@@ -1144,6 +1164,101 @@ mod w37_tab_band_tests {
         }
     }
 
+
+    #[test]
+    fn m57e_library_count_floor_keeps_bumpers_and_hit_lanes_when_fit_is_possible() {
+        use egui::epaint::Shape;
+        let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(1600.0,420.0));
+        let labels = ["A long translated installed library category with extended text",
+            "Favoriten", "Collections", "All games", "Installed", "Non-Steam", "Soundtracks"];
+        let counts = [12345,6789,23456,7890,34567,8901,45678];
+        let tabs = std::array::from_fn::<_,7,_>(|i| SpTabItem {
+            id: Id::new(("synthetic-library",i)), label: labels[i], count: Some(counts[i]), unread_dot:false,
+        });
+        for scale in [1.42_f32,1.5] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            let mut baseline_lanes = None;
+            let mut width = 0.0;
+            let mut observations = Vec::new();
+            for active in [0,1,2,6,1] {
+                let mut hits = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let p = ui.painter();
+                    let font = w::font_bold(12.0*scale);
+                    // Independent conservative budget: label 12s, count gap
+                    // 6s, both insets 8s, 2s extra room; full glyph cells.
+                    width = counts.iter().map(|n|
+                        (paint::text_width(p,&n.to_string(),font.clone())+28.0*scale).max(44.0)
+                    ).sum::<f32>() + 6.0*8.0*scale + 24.0*scale
+                        + glyphs::measure_glyph(p,SteamGlyph::Lb,GlyphFamily::SteamDeck,22.0*scale,scale)
+                        + glyphs::measure_glyph(p,SteamGlyph::Rb,GlyphFamily::SteamDeck,22.0*scale,scale);
+                    let band = Rect::from_min_size(pos2(40.0,100.0),vec2(width,60.0*scale));
+                    paint_tab_bar_in_viewport(p,band,screen,&tabs,active,GlyphFamily::SteamDeck,scale,
+                        None,SpTabStyle::Library,false,[SteamGlyph::Lb,SteamGlyph::Rb],
+                        |i,rect,clip| { hits.push((i,rect,clip)); TabState::default() });
+                });
+                crate::test_textures::finish_frame(&ctx,&mut out);
+                let band = Rect::from_min_size(pos2(40.0,100.0),vec2(width,60.0*scale));
+                let left = out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.corner_radius.nw > r.corner_radius.ne => Some(r.rect), _=>None
+                });
+                let right = out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.corner_radius.ne > r.corner_radius.nw => Some(r.rect), _=>None
+                });
+                let painted: Vec<_> = counts.iter().map(|n| out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == n.to_string() && !t.galley.elided =>
+                        Some((t.visual_bounding_rect(),s.clip_rect)), _=>None
+                })).collect();
+                let plate=out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill==SpPalette::SURFACE_TRANSLUCENT_15
+                        && r.corner_radius.nw==r.corner_radius.ne => Some(r.rect), _=>None
+                });
+                observations.push((active,band,hits,painted,left,right,plate));
+            }
+            let mut shoulder_point = None;
+            for (active,band,hits,painted,left,right,plate) in observations {
+                assert_eq!(hits.len(),7);
+                assert!(hits.iter().all(|(_,r,clip)| band.contains_rect(*r)&&r.width()>=44.0&&*clip==band));
+                assert!(hits.windows(2).all(|w|w[0].1.right()<=w[1].1.left()));
+                let left=left.expect("LB must remain visible when minimum ink and shoulders fit");
+                let right=right.expect("RB must remain visible when minimum ink and shoulders fit");
+                assert!(band.contains_rect(left)&&band.contains_rect(right)&&left.right()<=hits[0].1.left()
+                    &&right.left()>=hits[6].1.right());
+                shoulder_point=Some(right.center());
+                for (i,ink) in painted.into_iter().enumerate() {
+                    let (ink,clip)=ink.expect("full four/five digit count even when long label ellipsizes");
+                    assert!(clip.contains_rect(ink)&&hits[i].1.contains_rect(ink));
+                }
+                let active_plate=plate.expect("selected tab plate");
+                assert_eq!((active_plate.left(),active_plate.right()),(hits[active].1.left(),hits[active].1.right()));
+                if let Some(prior)=baseline_lanes.as_ref() { assert_eq!(prior,&hits); }
+                else { baseline_lanes=Some(hits); }
+            }
+            // The shoulder is a painted hint, never an overlapping direct tab
+            // target. A real primary contact on the last tab still activates it.
+            let lanes=baseline_lanes.unwrap();
+            let band=Rect::from_min_size(pos2(40.0,100.0),vec2(width,60.0*scale));
+            let mut clicked=Vec::new();
+            let button=|at,pressed| egui::Event::PointerButton {
+                pos:at, button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE,
+            };
+            for (at, expected) in [(shoulder_point.unwrap(),None),(lanes[6].1.center(),Some(6))] {
+                for events in [vec![egui::Event::PointerMoved(at)],vec![button(at,true)],vec![button(at,false)]] {
+                    let mut output=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),events,..Default::default()},|ui| {
+                        paint_tab_bar_in_viewport(ui.painter(),band,screen,&tabs,1,GlyphFamily::SteamDeck,scale,
+                            None,SpTabStyle::Library,false,[SteamGlyph::Lb,SteamGlyph::Rb],|i,r,clip| {
+                                if ui.interact(r.intersect(clip),tabs[i].id,egui::Sense::click()).clicked() {clicked.push(i);}
+                                TabState::default()
+                            });
+                    });
+                    crate::test_textures::finish_frame(&ctx,&mut output);
+                }
+                assert_eq!(clicked,expected.into_iter().collect::<Vec<_>>());
+                clicked.clear();
+            }
+        }
+    }
 
     #[test]
     fn m49x_compact_tab_end_uses_visible_lane_not_hidden_ink() {

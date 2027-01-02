@@ -471,4 +471,68 @@ mod tests {
         });
         assert!(has_accent_edge, "top-docked OSK must paint accent border along panel.bottom()");
     }
+
+    #[test]
+    fn m57e_popup_selection_return_repaints_only_live_caps_and_hint() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(840.0, 540.0));
+        let colors = OskSkinColors::default();
+        // The fallback accent painter consumes a current selection, never
+        // owner identity. Exercise its true output before/after a retired
+        // popup and a replacement (different cap count, anchor and alphabet).
+        // Editor ownership, Symbols/Pinyin and B routing live in osk.rs.
+        for scale in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let old_anchor = Rect::from_min_size(pos2(280.0, 350.0), vec2(60.0, 48.0));
+            let new_anchor = Rect::from_min_size(pos2(570.0, 30.0), vec2(60.0, 48.0));
+            let old = ['á', 'à', 'â', 'ä', 'ã'];
+            let new = ['é', 'è', 'ê'];
+            let mut old_caps = Vec::new();
+            for (frame, (anchor, variants, selected, hint)) in [
+                (old_anchor, old.as_slice(), 4usize, "Hold A"),
+                (old_anchor, old.as_slice(), 1usize, "Hold A"),
+                (old_anchor, &[][..], 0usize, ""),
+                (new_anchor, new.as_slice(), 0usize, "Choose"),
+            ].into_iter().enumerate() {
+                let mut geometry = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    geometry = Some(paint_extended_keys_popup(
+                        ui.painter(), screen, anchor, variants, selected, scale, &colors, hint));
+                });
+                textures.finish(&mut out);
+                let (popup, caps) = geometry.expect("real painter returns hit geometry");
+                let fills: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == colors.key_focused => Some(r.rect),
+                    _ => None,
+                }).collect();
+                let labels: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text(), t.pos)),
+                    _ => None,
+                }).collect();
+                if variants.is_empty() {
+                    assert_eq!(popup, Rect::NOTHING);
+                    assert!(caps.is_empty() && fills.is_empty() && labels.is_empty());
+                    continue;
+                }
+                assert_eq!(caps.len(), variants.len());
+                assert!(screen.contains_rect(popup));
+                assert_eq!(fills, [caps[selected]], "focus ink and returned live hit cap must agree");
+                for (idx, rect) in caps.iter().enumerate() {
+                    assert!(popup.contains_rect(*rect));
+                    assert_eq!(caps.iter().position(|r| r.contains(rect.center())), Some(idx));
+                    assert!(labels.iter().any(|(text, pos)| *text == variants[idx].to_string()
+                        && rect.contains(*pos)), "current cap label must be painted in its hit face");
+                }
+                assert!(labels.iter().any(|(text, _)| *text == hint));
+                if frame == 0 { old_caps = caps.clone(); }
+                if frame == 1 { assert_eq!(caps, old_caps, "selection alone must not move hit caps"); }
+                if frame == 3 {
+                    assert!(caps.iter().all(|r| !r.contains(old_caps[4].center())));
+                    assert!(!labels.iter().any(|(text, _)| *text == "Hold A" || *text == "ã"));
+                }
+            }
+        }
+    }
 }

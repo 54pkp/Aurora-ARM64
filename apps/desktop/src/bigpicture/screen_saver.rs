@@ -1864,6 +1864,88 @@ mod tests {
     }
 
     #[test]
+    fn w53_m57l_saver_wake_survives_scope_loss_without_reusing_idle() {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let now = Instant::now();
+        let original = Scope {
+            owner: 42, login: 1, connection: 1, playing_revision: 7,
+            wake_epoch: 3, visit: 4, apps: 1, local: 1, library: 1,
+            on_ac: true, power_generation: 1, minutes: 1, recent_art: Some(true),
+            recent_revision: 1, shot_mode: Some(ShotMode::None), shot_revision: 1,
+            kind: Kind::Automatic,
+        };
+        let returned = Scope { playing_revision: 9, visit: 5, ..original };
+        let mut saver = Saver::default();
+        saver.start_scope(Some(original), now);
+        let covered = now + Duration::from_secs(65);
+        assert!(automatic_due(1, 65, saver.stable_for(covered)));
+        assert!(saver.retain_draw(1, covered, Kind::Automatic, true, false));
+
+        let key = |pressed| Event::Key {
+            key: egui::Key::Enter, physical_key: Some(egui::Key::Enter),
+            pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        // The None witness is what the production scope gate returns when
+        // game/recording-related playback or a modal owns the foreground.
+        // No platform service or device is invoked here.
+        for (offset, events, observed, replace_root, discard, blocked) in [
+            (1, vec![key(true)], None, false, true, true),
+            (2, vec![], None, true, false, true),
+            (3, vec![key(false)], Some(returned), false, true, true),
+            (4, vec![], Some(returned), false, true, true),
+            (5, vec![], Some(returned), false, false, false),
+        ] {
+            let tick = covered + Duration::from_millis(offset * 17);
+            let mut passes = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput { focused: true, events, ..Default::default() },
+                |ui| {
+                    let ctx = ui.ctx();
+                    let (edge, held) = inputs(ctx);
+                    let frame = ctx.cumulative_frame_nr();
+                    let lost = saver.scope_lost(observed);
+                    let block = if replace_root {
+                        saver.retire_replaced_root(frame, tick, edge || held).0
+                    } else if saver.started.is_some() && lost && (edge || held) {
+                        saver.retire_cover_for_wake(frame, tick, edge || held)
+                    } else {
+                        saver.fence.active && saver.drain_wake(frame, tick, edge || held)
+                    };
+                    if block {
+                        remove_saver_ui_edges(ctx);
+                        ui.disable();
+                    }
+                    passes.push((frame, block, inputs(ui.ctx()).0, lost));
+                    if discard && ui.ctx().current_pass_index() == 0 {
+                        ui.ctx().request_discard("saver wake quarantine must span relayout");
+                    }
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert_eq!(passes.len(), if discard { 2 } else { 1 });
+            for (frame, block, edge, lost) in &passes {
+                assert_eq!(*frame, passes[0].0, "replace pass is not a new frame");
+                assert_eq!(*block, blocked, "wake return at step {offset}");
+                assert!(!edge, "old Enter gesture reached the replacement ROOT at step {offset}");
+                assert!(*lost, "the retired cover cannot acquire authority from another visit");
+            }
+            assert!(saver.started.is_none());
+        }
+        assert!(!saver.fence.active);
+        let restored = covered + Duration::from_millis(5 * 17);
+        assert_eq!(saver.eligible_since, Some(restored));
+        assert!(saver.scope_lost(Some(returned)));
+        assert!(!automatic_due(1, 900, saver.stable_for(restored + Duration::from_millis(59_999))));
+        assert!(automatic_due(1, 900, saver.stable_for(restored + Duration::from_secs(60))));
+
+        saver.start_scope(Some(returned), restored);
+        ctx.data_mut(|d| d.insert_temp(state_id(), saver));
+        assert!(!consume_pad_wake(&ctx, Press::A), "fresh A belongs to returned ROOT");
+        assert!(!consume_pad_confirm_wake(&ctx, true), "fresh confirm tap belongs to returned ROOT");
+    }
+
+    #[test]
     fn w52_saver_pending_art_retires_on_activity_without_a_root_edge() {
         let start = Instant::now();
         let due = start + Duration::from_secs(60);

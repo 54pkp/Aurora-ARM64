@@ -10850,4 +10850,93 @@ use crate::test_textures::FrameTextures;
             });
         }
     }
+    #[test]
+    fn m57l_mixer_live_drag_lease_rejects_same_name_rebuilds() {
+        // Same name and numeric ID, even when the endpoint-only change
+        // keeps the exact same navigational ID. Gain writes need more.
+        let initial = [m42m_twin("41", 9, 500, 38), m42m_twin("42", 11, 601, 62)];
+        let mut endpoint = initial.clone();
+        endpoint[0].pulse_receipt.as_mut().unwrap().track_owner.as_mut().unwrap().sink_serial = 501;
+        let mut rebuilt = initial.clone();
+        rebuilt[0].secure_pid = Some(20);
+        let r = rebuilt[0].pulse_receipt.as_mut().unwrap();
+        r.process_pid = Some(20);
+        r.secure_pid = Some(20);
+        r.serial += 1000;
+        r.track_owner.as_mut().unwrap().process_start = 733;
+        let mut new_scope = w15_owner();
+        new_scope.playing_revision += 1;
+        new_scope.playing = Some(43);
+        let mut switched_game = rebuilt.clone();
+        switched_game[0].app_id = Some(43);
+        switched_game[0].pulse_receipt.as_mut().unwrap().game = Some(43);
+        let start = w37_live_game(&initial);
+        for changed in [w37_live_game(&endpoint), w37_live_game(&rebuilt),
+            Publication { owner: Some(new_scope), ..w37_live_game(&switched_game) }] {
+            let original = select_stream(None, start, &initial[0]).unwrap();
+            let successor = select_stream(None, changed, &changed.streams[0]).unwrap();
+            assert_eq!(original.app_name, successor.app_name);
+            assert_eq!(original.numeric_id, successor.numeric_id);
+            assert_ne!(original, successor);
+            if changed.streams[0].secure_pid == initial[0].secure_pid {
+                assert_eq!(original.row_id(), successor.row_id());
+            }
+            for scale in [1.42_f32, 1.5_f32] {
+                let ctx = w53_steam_ctx();
+                let mut textures = FrameTextures::default();
+                let theme = Theme::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 960.0));
+                let pane = Rect::from_min_size(egui::pos2(360.0, 40.0), vec2(520.0, 760.0));
+                let mut focus = Focus::default();
+                let mut mixer = Mixer::default();
+                let mut time = 1.0_f64;
+                let mut run = |mixer: &mut Mixer, latest: Publication<'_>, events: Vec<Event>| {
+                    time += 0.05;
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                    let mut intent = None;
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+                        child.set_clip_rect(pane);
+                        let prev = focus.current;
+                        focus.begin(&child, None, false);
+                        let mut rows = DrawerRows { ui: &child, theme: &theme, focus: &mut focus,
+                            clip: pane, span: Rangef::new(pane.left()+24.0, pane.right()-24.0),
+                            y: pane.top()+48.0, s: scale, active: true, place: Place::Page, open_style: true };
+                        intent = mixer.draw(&mut rows, Step { item: prev, delta: 0 }, Some(latest), true, false);
+                    });
+                    textures.with_frame(&mut out, |frame, _| {
+                        assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                    });
+                    intent
+                };
+                let mouse = |pos, pressed| vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }];
+                assert!(run(&mut mixer, start, vec![]).is_none());
+                let rect = mixer.rows[&41].gain_rect.expect("real mixer gain row");
+                let at = |fraction| Pos2::new(rect.left() + rect.width()*fraction, rect.center().y);
+                let old = run(&mut mixer, start, mouse(at(0.55), true)).expect("fresh original down");
+                assert!(matches!(old.authorize(start), Some(("41", TrackChange::Volume(_)))));
+                let moving = run(&mut mixer, start, vec![Event::PointerMoved(at(0.68))]).expect("valid continuous drag");
+                assert!(matches!(moving.authorize(start), Some(("41", TrackChange::Volume(_)))));
+                assert!(mixer.rows[&41].pointer_owner);
+                // Before the next UI frame, even a still-live old intent
+                // must fail authorization against the changed publication.
+                assert!(old.authorize(changed).is_none() && moving.authorize(changed).is_none());
+                assert!(run(&mut mixer, changed, vec![Event::PointerMoved(at(0.79))]).is_none());
+                assert!(!mixer.rows[&41].pointer_owner && !old.active() && !moving.active());
+                assert!(run(&mut mixer, changed, vec![Event::PointerMoved(at(0.84))]).is_none());
+                assert!(run(&mut mixer, changed, mouse(at(0.84), false)).is_none());
+                assert!(run(&mut mixer, changed, vec![]).is_none());
+                let fresh = run(&mut mixer, changed, mouse(at(0.55), true)).expect("fresh new contact on successor");
+                assert!(matches!(fresh.authorize(changed), Some(("41", TrackChange::Volume(_)))));
+                assert!(fresh.authorize(start).is_none());
+                let moved = run(&mut mixer, changed, vec![Event::PointerMoved(at(0.71))]).expect("valid successor drag");
+                assert!(matches!(moved.authorize(changed), Some(("41", TrackChange::Volume(_)))));
+                assert!(run(&mut mixer, changed, mouse(at(0.71), false)).is_none());
+                assert_eq!(changed.streams[1].observed_pulse_volume(), Some(62));
+            }
+        }
+    }
+
 }

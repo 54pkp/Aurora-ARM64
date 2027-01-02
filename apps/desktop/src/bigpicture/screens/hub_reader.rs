@@ -425,6 +425,25 @@ fn retire_reader_list_return(live: bool, discard: impl FnOnce() -> bool) -> bool
     live && discard()
 }
 
+// Reject the contact that straddles a definitively retired return witness.
+// Its release may still be geometrically stable over a header button. Fence
+// only pointer admission; this must not discard deliberate scrolling or
+// require a second update to the HubView's return lifecycle.
+fn reader_return_pointer_edges(
+    retired: bool,
+    down: Option<egui::Pos2>,
+    held: bool,
+    release: bool,
+    wait_up: &mut bool,
+) -> (Option<egui::Pos2>, bool, bool) {
+    if retired && (down.is_some() || held || release) {
+        *wait_up = true;
+        (None, false, false)
+    } else {
+        (down, held, release)
+    }
+}
+
 // The frame which retires a missing anchor may still carry an A addressed to
 // the previous focus. Drain that edge and keep it exclusive over a coincident
 // pointer; only a new confirm on the witnessed list can open another row.
@@ -752,6 +771,9 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     if return_retired {
         reader.requested_focus = None;
     }
+    let (row_down, row_held, row_release) = reader_return_pointer_edges(
+        return_retired, pointer_down, held, release, &mut reader.wait_pointer_up,
+    );
     if !body_input {child.disable();}
     let physical_search_key=body_input && editing && uninterrupted && ctx.input(|i|i.events.iter().any(|e|
         matches!(e,egui::Event::Key{key:egui::Key::Enter|egui::Key::Escape,pressed:true,repeat:false,modifiers,..} if modifiers.is_none())));
@@ -791,13 +813,13 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
                 return ReaderAdmission::None;
             }
             let (stable,pointer)=if fully_shown {
-                painted.record(prior.as_ref(),response.id,response.rect,pointer_down,held,release)
+                painted.record(prior.as_ref(),response.id,response.rect,row_down,row_held,row_release)
             } else {(false,false)};
             // A removed or failed list row cannot supply the old return
             // anchor. Let an explicit new press take over, never a release
             // inherited from the child, a clipped row, or changed geometry.
             let replaces = !controller_confirm_pending && reader_pointer_replaces_anchor(
-                desired, response.id, response.rect, stable, pointer_down,
+                desired, response.id, response.rect, stable, row_down,
             );
             pointer_replaced_anchor |= replaces;
             if !return_pending && desired == Some(response.id) && !recovered && !pointer_replaced_anchor {
@@ -1109,6 +1131,70 @@ mod tests {
         assert_eq!(reader_confirm_edge(false, Some(replacement), false), (None,false));
         assert_eq!(reader_confirm_edge(true, Some(replacement), false), (Some(replacement),true));
         assert_eq!(reader_confirm_edge(true, None, false), (None,false));
+    }
+
+    #[test]
+    fn w53_search_return_retirement_drains_a_stable_old_contact_not_the_next_one() {
+        let scope = Id::new("synthetic-search-return-query");
+        let control = Id::new("synthetic-guides-tab");
+        let rect = Rect::from_min_size(egui::pos2(20.0, 40.0), egui::vec2(110.0, 30.0));
+        let result_arrives = |ready| retire_reader_list_return(true, || ready);
+        let mut waiting_up = false;
+
+        let mut idle = ReaderRowsPaint::new(scope, 8);
+        idle.record(None, control, rect, None, false, false);
+        let mut press = ReaderRowsPaint::new(scope, 9);
+        assert_eq!(
+            press.record(Some(&idle), control, rect, Some(rect.center()), true, false),
+            (true, false),
+        );
+        assert_eq!(press.contact, Some((control, rect)));
+
+        // An exact reply settled the list as empty or without the opener:
+        // the old contact remains stable over the same enabled tab.
+        let mut baseline = ReaderRowsPaint::new(scope, 10);
+        assert_eq!(baseline.record(Some(&press), control, rect, None, false, true), (true, true));
+        let mut retired = ReaderRowsPaint::new(scope, 10);
+        let (down, held, release) =
+            reader_return_pointer_edges(result_arrives(true), None, false, true, &mut waiting_up);
+        assert_eq!(retired.record(Some(&press), control, rect, down, held, release), (true, false));
+        assert!(waiting_up);
+        assert!(retired.contact.is_none());
+
+        // A quiet pass clears the fence; a genuine new press and release can
+        // change tabs without dragging the old selection into the new sort.
+        assert!(reader_pointer_ready(&mut waiting_up, true, false));
+        let mut settled = ReaderRowsPaint::new(scope, 11);
+        settled.record(Some(&retired), control, rect, None, false, false);
+        let mut fresh = ReaderRowsPaint::new(scope, 12);
+        let (down, held, release) = reader_return_pointer_edges(
+            result_arrives(false), Some(rect.center()), true, false, &mut waiting_up,
+        );
+        assert_eq!(fresh.record(Some(&settled), control, rect, down, held, release), (true, false));
+        let mut fresh_up = ReaderRowsPaint::new(scope, 13);
+        let (down, held, release) =
+            reader_return_pointer_edges(false, None, false, true, &mut waiting_up);
+        assert_eq!(fresh_up.record(Some(&fresh), control, rect, down, held, release), (true, true));
+
+        // The identical-looking control in a different sort/tab/generation
+        // cannot borrow this contact even if its geometry did not change.
+        for new_scope in [scope.with("other-sort"), scope.with("other-tab"), scope.with(7u64)] {
+            let mut different = ReaderRowsPaint::new(new_scope, 13);
+            assert_eq!(different.record(Some(&fresh), control, rect, None, false, true), (false, false));
+        }
+    }
+
+    #[test]
+    fn w53_search_return_fence_does_not_create_an_extra_quiet_frame() {
+        let point = egui::pos2(5.0, 5.0);
+        let mut wait = false;
+        assert_eq!(reader_return_pointer_edges(true, None, false, false, &mut wait), (None, false, false));
+        assert!(!wait);
+        assert_eq!(reader_return_pointer_edges(true, Some(point), true, true, &mut wait), (None, false, false));
+        assert!(!reader_pointer_ready(&mut wait, true, true));
+        assert!(reader_pointer_ready(&mut wait, true, false));
+        assert_eq!(reader_return_pointer_edges(false, Some(point), true, false, &mut wait), (Some(point), true, false));
+        assert!(!wait);
     }
 
     #[test]

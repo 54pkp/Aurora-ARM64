@@ -1060,7 +1060,7 @@ fn summary(
         (pair, x, detail, detail_y, height)
     });
     let rect = rows.next_rect(measured.as_ref().map_or(82., |(_, _, _, _, h)| *h / rows.s));
-    if record_label && actionable && rows.active {
+    if actionable && rows.active {
         // egui can classify a small movement beyond the hit edge as a click
         // on the widget that owned the down. A physical release must end in
         // this row's actual hit region. Leave non-pointer activation alone.
@@ -3088,6 +3088,159 @@ mod tests {
             assert!(clip.contains(target.center()));
             assert!(step(&after, y, true, false, touch(2, true, target.center())).0.is_none());
             assert_eq!(step(&after, y, true, false, touch(2, false, target.center())).0, Some(replacement));
+        }
+    }
+
+    #[test]
+    fn w53_m57l_saved_permission_release_stays_on_its_visible_grant_after_refresh() {
+        use crate::bigpicture::{
+            focus::{Focus, Place},
+            steam_skin_switch::ActiveSkin,
+        };
+        use egui::{Event, Modifiers, PointerButton};
+
+        let grant = |id: &str, root| GrantItem {
+            name: "Synthetic same-name plugin".into(),
+            version: "1.0.0".into(),
+            method: LOCAL_BRIDGE_READ.into(),
+            root,
+            id: id.into(),
+        };
+        let original = [
+            grant("aaaaaaaa11111111", false),
+            grant("bbbbbbbb22222222", true),
+        ];
+        let reordered = [original[1].clone(), original[0].clone()];
+        let removed = [original[0].clone()];
+        let target = grant_id(&original[1].id);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+            for scale in [1.0, 1.5] {
+                let screen = Rect::from_min_size(pos2(0., 0.), egui::vec2(460., 650.));
+                let clip = Rect::from_min_max(pos2(20., 34.), pos2(440., 440.));
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+                let mut textures = FrameTextures::default();
+                let theme = ui::Theme::default();
+                let mut focus = Focus::default();
+                focus.current = Some(target);
+                let back = qa_id("fixture-grants-back");
+                let mut frame = |entries: &[GrantItem], y, events, press| {
+                    let mut result = None;
+                    let mut geometry = None;
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            focused: true,
+                            events,
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            focus.begin_drawer(ui, None, press, |_| false, false);
+                            let mut rows = DrawerRows {
+                                ui,
+                                theme: &theme,
+                                focus: &mut focus,
+                                clip,
+                                span: clip.x_range().shrink(8.),
+                                y,
+                                s: scale,
+                                active: true,
+                                place: Place::Page,
+                                open_style: true,
+                            };
+                            result =
+                                grants_list(&mut rows, GrantNotice::Ready, false, Some(entries));
+                            geometry = rows.focus.focused().map(|(rect, _)| rect);
+                            rows.focus.end(&[back], back);
+                        },
+                    );
+                    textures.finish(&mut out);
+                    let selected = match result {
+                        Some(GrantIntent::Review(index)) => {
+                            Some(entries[index].id.as_str().to_owned())
+                        }
+                        None => None,
+                        Some(GrantIntent::Refresh) => panic!("unexpected refresh"),
+                    };
+                    (selected, geometry, focus.current)
+                };
+
+                let rect = frame(&original, clip.top(), vec![], false)
+                    .1
+                    .expect("logical grant row");
+                // Reveal only part of the last row: a down inside followed by a
+                // two-point release outside the clip still matches egui click slop.
+                let y = clip.top() + clip.bottom() - 26. - rect.top();
+                let rect = frame(&original, y, vec![], false)
+                    .1
+                    .expect("revealed grant row");
+                assert!(rect.top() < clip.bottom() && rect.bottom() > clip.bottom());
+                let inside = pos2(rect.center().x, clip.bottom() - 1.);
+                let outside = pos2(inside.x, clip.bottom() + 1.);
+                assert!(
+                    frame(
+                        &original,
+                        y,
+                        vec![Event::PointerMoved(inside), button(inside, true)],
+                        false
+                    )
+                    .0
+                    .is_none()
+                );
+                assert_eq!(
+                    frame(
+                        &original,
+                        y,
+                        vec![Event::PointerMoved(outside), button(outside, false)],
+                        false
+                    )
+                    .0,
+                    None,
+                    "a clipped release must not open a saved permission review ({skin:?}@{scale})"
+                );
+                assert!(
+                    frame(
+                        &original,
+                        y,
+                        vec![Event::PointerMoved(inside), button(inside, true)],
+                        false
+                    )
+                    .0
+                    .is_none()
+                );
+                assert_eq!(
+                    frame(&original, y, vec![button(inside, false)], false)
+                        .0
+                        .as_deref(),
+                    Some(original[1].id.as_str())
+                );
+
+                // A late release doesn't follow the recycled ordinal after
+                // reorder; fresh controller input follows the distinct ID.
+                assert!(
+                    frame(&original, y, vec![button(inside, true)], false)
+                        .0
+                        .is_none()
+                );
+                assert!(
+                    frame(&reordered, y, vec![button(inside, false)], false)
+                        .0
+                        .is_none()
+                );
+                assert_eq!(frame(&reordered, y, vec![], false).2, Some(target));
+                assert_eq!(
+                    frame(&reordered, y, vec![], true).0.as_deref(),
+                    Some(original[1].id.as_str())
+                );
+                assert!(frame(&removed, y, vec![], true).0.is_none());
+            }
         }
     }
 }

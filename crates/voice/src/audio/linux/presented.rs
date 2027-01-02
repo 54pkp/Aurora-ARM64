@@ -569,4 +569,102 @@ mod tests {
             prior = Some((t, broken));
         }
     }
+
+    #[test]
+    fn w53_m57f_repeated_frontier_does_not_refresh_time_and_wrap_requires_rearm() {
+        let q = PresentedQueue::new();
+        let base = PcmTime::now();
+        let s = scope(14);
+        assert!(q.attach_once() && q.arm_scope(s));
+        let old = q.begin_at(base).unwrap();
+        let last = u64::MAX - PLAYED_WINDOW as u64;
+        let first = window(base, last - FRAME as u64, Duration::ZERO);
+        let pcm = [0.25; PLAYED_WINDOW];
+        assert!(q.publish_clocked(old, first, &pcm));
+
+        // A fresher poll at the same played frontier is not new evidence.
+        // Neither the original buffer nor its presentation time may change.
+        for i in 1..=4 {
+            let stalled = window(base, first.first_sample, Duration::from_millis(i));
+            assert!(!q.publish_clocked(old, stalled, &[-0.5; PLAYED_WINDOW]));
+        }
+        let mut out = [f32::NAN; PLAYED_WINDOW];
+        let capture = at(first.ended, Duration::from_millis(6));
+        let r = q.try_copy(s, capture, &mut out).unwrap();
+        assert_eq!(r.window_ended.monotonic, first.ended.monotonic);
+        assert_eq!(r.window_ended.wall, first.ended.wall);
+        assert_eq!(out, pcm);
+        assert!(q.try_copy(s, capture, &mut out).is_none());
+
+        let final_window = window(base, last, Duration::from_millis(20));
+        assert!(q.publish_clocked(old, final_window, &pcm));
+        let final_receipt = q.try_copy(s, final_window.observed, &mut out).unwrap();
+        assert_eq!(final_receipt.sequence, r.sequence + 1);
+        assert!(q.receipt_current(s, final_receipt.sequence));
+
+        // This stride is the first whose exclusive end cannot be represented.
+        // The old receipt loses authority before any low wrapped index arrives.
+        let overflow = window(base, last + FRAME as u64, Duration::from_millis(40));
+        assert!(!q.publish_clocked(old, overflow, &pcm));
+        assert!(!q.receipt_current(s, final_receipt.sequence));
+        assert!(q.begin_at(base).is_none());
+        let wrapped = window(base, FRAME as u64, Duration::from_millis(60));
+        assert!(!q.publish_clocked(old, wrapped, &pcm));
+        assert!(q.try_copy(s, wrapped.observed, &mut out).is_none());
+
+        assert!(q.arm_scope(s));
+        let fresh = q.begin_at(wrapped.started).unwrap();
+        let clean = [0.0; PLAYED_WINDOW];
+        assert!(q.publish_clocked(fresh, wrapped, &clean));
+        q.discard_ticket(old);
+        let new = q.try_copy(s, wrapped.observed, &mut out).unwrap();
+        assert_eq!(new.sequence, final_receipt.sequence + 2);
+        assert_eq!(out, clean);
+        assert!(q.try_copy(s, wrapped.observed, &mut out).is_none());
+    }
+
+    #[test]
+    fn w53_m57f_mapped_capture_deadlines_are_strict_on_both_clocks() {
+        let base = PcmTime::now();
+        let s = scope(14);
+        let pcm = [0.5; PLAYED_WINDOW];
+        let tick = Duration::from_nanos(1);
+        for bad in ["observed_age", "stride_time", "capture_skew"] {
+            let q = PresentedQueue::new();
+            assert!(q.attach_once() && q.arm_scope(s));
+            let ticket = q.begin_at(base).unwrap();
+            let mut first = window(base, 0, Duration::ZERO);
+            first.observed = at(first.ended, MAX_RECEIPT_AGE - tick);
+            assert!(q.publish_clocked(ticket, first, &pcm));
+            let mut out = [f32::NAN; PLAYED_WINDOW];
+            let mut capture = at(first.ended, MAX_CAPTURE_AGE - tick);
+            capture.wall -= CLOCK_SKEW - tick;
+            let r = q.try_copy(s, capture, &mut out).unwrap();
+            assert_eq!(out, pcm);
+            assert!(q.receipt_current(s, r.sequence));
+
+            let mut next = window(base, FRAME as u64, Duration::from_millis(20));
+            match bad {
+                "observed_age" => {
+                    next.observed = at(next.ended, MAX_RECEIPT_AGE);
+                    assert!(!q.publish_clocked(ticket, next, &pcm));
+                    assert!(!q.receipt_current(s, r.sequence));
+                }
+                "stride_time" => {
+                    next = window(base, FRAME as u64, Duration::from_millis(22));
+                    assert!(!q.publish_clocked(ticket, next, &pcm));
+                    assert!(!q.receipt_current(s, r.sequence));
+                }
+                _ => {
+                    assert!(q.publish_clocked(ticket, next, &pcm));
+                    let mut skewed = next.observed;
+                    skewed.wall += CLOCK_SKEW;
+                    out.fill(f32::NAN);
+                    assert!(q.try_copy(s, skewed, &mut out).is_none());
+                    assert!(q.try_copy(s, next.observed, &mut out).is_none());
+                    assert!(out.iter().all(|v| v.is_nan()));
+                }
+            }
+        }
+    }
 }

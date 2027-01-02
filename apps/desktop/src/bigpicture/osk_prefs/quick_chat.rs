@@ -699,6 +699,66 @@ mod tests {
     }
 
     #[test]
+    fn m57e_quick_chat_duplicate_ordinals_clear_and_long_tail_edit_keep_independent_slots() {
+        let en = i18n::Lang::English;
+        let owner = 75;
+        let mut cache = Cache::default();
+        cache.select(owner);
+        let epoch = cache.epoch;
+        let empty = store::Record::blank(owner);
+        let initial = empty.snapshot(epoch, en);
+        // Empty local overrides are not an empty or writable remote list.
+        assert_eq!(initial.slots, defaults(en));
+        assert!(initial.slots.iter().all(|text| !text.is_empty()));
+        let duplicate = "x".repeat(MAX_SLOT_SCALARS - 1) + "A";
+        let changed = "x".repeat(MAX_SLOT_SCALARS - 1) + "B";
+        assert!(valid(&duplicate) && valid(&changed));
+        let mut edit = initial.clone();
+        edit.slots[0] = duplicate.clone();
+        let one = empty.edited(&initial, &edit).unwrap().unwrap();
+        let first = one.snapshot(epoch, en);
+        let mut edit = first.clone();
+        edit.slots[6] = duplicate.clone();
+        let two = one.edited(&first, &edit).unwrap().unwrap();
+        cache.phase = Phase::Ready(two.clone());
+        let before = cache.ready(en).unwrap();
+        assert_eq!(before.slots[0], before.slots[6]);
+
+        let mut cancelled = before.clone();
+        cancelled.slots[6] = changed.clone();
+        drop(cancelled);
+        assert_eq!(cache.ready(en), Some(before.clone()));
+        assert!(cache.pending.is_none());
+        let mut edited = before.clone();
+        edited.slots[6] = changed.clone();
+        let (base, desired, admitted_epoch) = cache.prepare_save(owner, &before, &edited, en).unwrap();
+        assert!(base == two);
+        assert_eq!(admitted_epoch, epoch);
+        let desired = desired.unwrap();
+        // This is a synthetic observed record, not a real publication.
+        let current = desired.snapshot(epoch, en);
+        assert_eq!(current.slots[0], duplicate);
+        assert_eq!(current.slots[6], changed);
+        assert_ne!(current, before);
+        cache.phase = Phase::Ready(desired.clone());
+        assert!(matches!(cache.prepare_save(owner, &before, &edited, en),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+
+        let mut cleared = current.clone();
+        cleared.slots[0].clear();
+        let restored = desired.edited(&current, &cleared).unwrap().unwrap();
+        let mut clear_last = restored.snapshot(epoch, en);
+        assert_eq!(clear_last.slots[0], default_for(0, en));
+        assert_eq!(clear_last.slots[6], changed);
+        let old = clear_last.clone();
+        clear_last.slots[6].clear();
+        let blank_again = restored.edited(&old, &clear_last).unwrap().unwrap();
+        let result = blank_again.snapshot(epoch, en);
+        assert_eq!(result.slots, defaults(en));
+        assert_ne!(result, initial, "same visible defaults are not an old stamp");
+    }
+
+    #[test]
     fn w50_quick_chat_single_line_unicode_and_whole_value_bounds() {
         assert!(valid("公开测试 👨‍👩‍👧 e\u{301}"));
         assert!(valid(&"中".repeat(MAX_SLOT_SCALARS)));

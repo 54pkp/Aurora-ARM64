@@ -678,4 +678,78 @@ mod tests {
             assert_eq!(mic.map(f32::to_bits), dry, "hop {hop}");
         }
     }
+
+    #[test]
+    fn w53_m57f_echo_missing_or_bad_reference_tail_restarts_without_blanking() {
+        use crate::input_processing::DuplexFilters;
+
+        // None denotes a missing/timing-rejected presentation: the caller
+        // clears Echo and passes the capture through without a reference.
+        // Some models a damaged carried FIR tail, not another clock source.
+        for damaged_tail in [
+            None,
+            Some((0, f32::NAN)),
+            Some((TAPS - 2, f32::NEG_INFINITY)),
+            Some((TAPS - 2, 1.01)),
+        ] {
+            let mut interrupted = DuplexFilters::default();
+            let mut continuous = DuplexFilters::default();
+            let mut reference = [0.0; WINDOW];
+            for hop in 0..8 {
+                advance(&mut reference, &noise(32_147 + 71 * hop, 0.28));
+                assert!(interrupted.echo(&mut room(&reference, false), &reference));
+                assert!(continuous.echo(&mut room(&reference, false), &reference));
+            }
+
+            // The last admitted stop tail has not elapsed. It is not valid
+            // evidence to learn from in a missing or malformed receipt.
+            advance(&mut reference, &[0.0; FRAME]);
+            assert!(reference[..TAPS - 1].iter().any(|&x| x != 0.0));
+            let mut independent = noise(76_503, 0.20);
+            independent[..3].fill(-0.0);
+            independent[FRAME - 2..].fill(0.0);
+            let bits = independent.map(f32::to_bits);
+            if let Some((pos, value)) = damaged_tail {
+                let mut malformed = reference;
+                malformed[pos] = value;
+                assert!(
+                    !interrupted.echo(&mut independent, &malformed),
+                    "bad carried tap {pos} must retire the path"
+                );
+                assert_eq!(independent.map(f32::to_bits), bits);
+            } else {
+                interrupted.clear_echo();
+            }
+            assert!(!continuous.echo(&mut independent, &reference));
+            assert_eq!(independent.map(f32::to_bits), bits);
+
+            // Use the same path so the normal correlation gate cannot mask an
+            // old-tap leak by rejecting a different route independently.
+            let mut cold = DuplexFilters::default();
+            for hop in 0..3 {
+                advance(&mut reference, &noise(91_079 + 31 * hop, 0.28));
+                let mut raw = room(&reference, false);
+                raw[..3].fill(-0.0);
+                let (mut actual, mut expected, mut retained) = (raw, raw, raw);
+                assert!(interrupted.echo(&mut actual, &reference));
+                assert!(cold.echo(&mut expected, &reference));
+                assert_eq!(
+                    actual.map(f32::to_bits),
+                    expected.map(f32::to_bits),
+                    "first qualified window must start cold: {damaged_tail:?}, hop {hop}"
+                );
+                assert!(actual[..3].iter().all(|x| x.to_bits() == (-0.0f32).to_bits()));
+                let remaining = Echo::energy(&actual);
+                assert!(remaining > 0.0 && remaining < Echo::energy(&raw));
+                assert!(actual.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+                if hop == 0 {
+                    assert!(continuous.echo(&mut retained, &reference));
+                    assert!(
+                        Echo::energy(&retained) < 0.5 * remaining,
+                        "a fully admitted short pause must retain the converged path"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -376,6 +376,12 @@ fn picked_slot(current: Option<Id>, id: Id, activated: bool, stable: bool) -> bo
     stable && activated && current == Some(id)
 }
 
+// A clipped phrase cannot be picked at its first paint or at the first
+// paint of a different slot, even when that slot has identical text.
+fn preview_allows_pick(long: bool, preview: Option<&(PhrasePreview, bool)>) -> bool {
+    !long || preview.is_some_and(|(_, same_preview)| *same_preview)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     bp: &mut BigPicture, ui: &mut Ui, f: &Frame, target: ChatTarget, set: &QuickSet,
@@ -560,8 +566,7 @@ pub(super) fn draw(
     }
     // A long phrase must already have a matching private paint. The edge
     // that first focuses it, or that changes/repages the preview, never inserts.
-    if let Some(index) = selected.filter(|_| long_focus.is_none()
-        || preview.as_ref().is_some_and(|(_, same_preview)| *same_preview))
+    if let Some(index) = selected.filter(|_| preview_allows_pick(long_focus.is_some(), preview.as_ref()))
     {
         if bp.drafts.apply_quick_chat(&ctx, &f.app.state, target, set, index, &mut bp.osk) {
             bp.chat_emoticon_picker = false;
@@ -1075,6 +1080,80 @@ mod tests {
                 assert_eq!(preview_shapes, 4);
             });
         }
+    }
+
+    #[test]
+    fn m57e_quick_chat_duplicate_long_rows_keep_ordinal_across_150_percent_preview() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        let target = ChatTarget::Friend(75);
+        let other = ChatTarget::Group(75, 6);
+        let one = slot_id(target, 0);
+        let two = slot_id(target, 6);
+        assert_ne!(one, two);
+        assert_ne!(two, slot_id(other, 6));
+        let repeated = "x".repeat(255) + "A";
+        let changed = "x".repeat(255) + "B";
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 480.0));
+        let ((header, slots, cols), s) = fit_slot_layout(screen.shrink(24.0), 1.5).unwrap();
+        assert_eq!(s, 1.5);
+        let projected: Vec<_> = slots.iter().enumerate().map(|(i, &r)|
+            (slot_id(target, i), r, i == 0 || i == 6)).collect();
+        let empty: Vec<_> = projected.iter().map(|&(id, r, _)| (id, r, false)).collect();
+        assert_eq!(tray_slot_focus(target, &empty, Some(one), None, None, cols, true), None);
+        assert_eq!(tray_slot_focus(target, &projected, Some(one), Some(one),
+            Some((one, Dir::Down)), cols, true), Some(two));
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts_with(&ctx, false);
+        let mut textures = FrameTextures::default();
+        let rect = Rect::from_min_size(header.min, vec2(320.0, header.height()));
+        let scope = Id::new("m57e-visit");
+        let preview_key = scope.with("private");
+        let mut before: Option<(PhrasePreview, bool)> = None;
+        let mut accepted = Vec::new();
+        let page_up = Event::Key { key: Key::PageUp, physical_key: None,
+            pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        // The same string in two positions must never share a focus or
+        // approval witness. Moving from one to the other resets to its tail.
+        // Re-opening after a long 256-scalar edit paints a fresh projection.
+        for (i, (owner, phrase, reset, browse, confirm)) in [
+            (one, &repeated, false, false, true),
+            (one, &repeated, false, true, true),
+            (two, &repeated, false, false, true),
+            (two, &repeated, false, false, true),
+            (two, &changed, true, false, true),
+            (two, &changed, false, false, true),
+        ].into_iter().enumerate() {
+            if reset { before = None; }
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen),
+                events: if browse { vec![page_up.clone()] } else { vec![] }, ..Default::default() }, |ui| {
+                let painter = ui.painter();
+                let frame = ui.ctx().cumulative_frame_nr();
+                let mut browsing = false;
+                if browse {
+                    let (previous, _) = before.as_mut().unwrap();
+                    assert!(previous.precedes(owner, scope, frame, rect, s, ctx.pixels_per_point()));
+                    browsing = previous.browse(ui, preview_key, false, false);
+                    assert!(browsing && previous.page + 1 < previous.pages);
+                }
+                let preview = draw_phrase_preview(painter, before.as_ref().map(|(state, _)| state),
+                    scope, frame, owner, rect, s, ctx.pixels_per_point(), phrase).unwrap();
+                assert!(preview.0.pages > 1);
+                if [0, 2, 4].contains(&i) {
+                    assert!(!preview.1 && preview.0.page + 1 == preview.0.pages);
+                }
+                let ready = tray_pick_ready(true, browsing, tray_input_quarantined(ui))
+                    && preview_allows_pick(true, Some(&preview));
+                for id in [one, two] {
+                    if picked_slot(Some(owner), id, confirm, ready) {
+                        accepted.push((i, id));
+                    }
+                }
+                before = Some(preview);
+            });
+            textures.finish(&mut out);
+        }
+        assert_eq!(accepted, [(3, two), (5, two)]);
     }
 
     #[test]

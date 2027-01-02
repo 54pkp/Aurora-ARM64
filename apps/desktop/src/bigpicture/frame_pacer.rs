@@ -467,7 +467,9 @@ pub(crate) fn drew_drawer_page() -> bool {
 /// An explicit occlusion always wins over the stale focus observations.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn root_focus_visible(raw_focused:bool,viewport_focused:Option<bool>,occluded:Option<bool>)->bool{
-    occluded!=Some(true) && (raw_focused || viewport_focused==Some(true))
+    // The window focus sample may lead the queued raw focus event in either
+    // direction. Only fall back to raw focus when no window sample exists.
+    occluded != Some(true) && viewport_focused.unwrap_or(raw_focused)
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1230,6 +1232,60 @@ mod tests {
         // frame immediately; no old timer needs to elapse, no idle spin.
         assert_eq!(pacer.plan_repaint_for(&[RepaintReason::UserInput],240_000),RepaintPlan::ImmediateNextFrame);
         assert_eq!(pacer.plan_repaint_for(&[],240_009),RepaintPlan::WaitForEvent);
+    }
+
+    #[test]
+    fn m57e_terminal_drawer_frame_parks_on_viewport_focus_loss_before_raw_catches_up() {
+        // egui-winit samples viewport focus from the window; RawInput focus
+        // is updated by the separate focus event. Occlusion can be unknown.
+        let ctx = egui::Context::default();
+        let root = egui::ViewportId::ROOT;
+        let mut wake = RootReturnWake::default();
+        let mut pacer = FramePacerState::new();
+        let origin = Instant::now();
+        let mut frame = |ms: u64, hz: u32, capped: bool, drawer: bool, raw: bool,
+                         focus: Option<bool>, covered: Option<bool>, input: bool| {
+            let mut sample = egui::RawInput {
+                time: Some(ms as f64 / 1000.0), predicted_dt: 1.0 / hz as f32,
+                focused: raw, ..Default::default()
+            };
+            let viewport = sample.viewports.entry(root).or_default();
+            viewport.focused = focus;
+            viewport.occluded = covered;
+            let mut quiet = false;
+            let mut out = ctx.run_ui(sample, |ui| {
+                let ctx = ui.ctx();
+                let obscured = ctx.input(|i| root_obscured(
+                    i.raw.focused, i.viewport().focused, i.viewport().occluded, true));
+                quiet = background_root_plan(true, true, obscured, drawer).is_some();
+                wake.publish(ctx, quiet, true);
+                if quiet { return; }
+                pacer.begin_frame();
+                if input { pacer.mark_reason(RepaintReason::UserInput); }
+                let at = origin + Duration::from_millis(ms);
+                let _cap = enter_frame_cap_wait_at(Some(ctx), cap_fps_wait(capped, None), at);
+                pacer.plan_repaint(ms).apply_root_backdrop_at(ctx, at, false);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            (quiet, out.viewport_output[&root].repaint_delay)
+        };
+        for ms in [0, 9, 18] {
+            frame(ms, 120, false, false, true, Some(true), Some(false), false);
+        }
+        // Last private menu closed; stale raw focus cannot keep ROOT ticking.
+        // The next reopen briefly unmutes ROOT callbacks but is not a return.
+        for covered in [None, Some(false)] {
+            assert_eq!(frame(27, 120, false, false, true, Some(false), covered, true),
+                (true, Duration::MAX));
+            assert_eq!(frame(27, 60, true, true, true, Some(false), covered, false),
+                (false, Duration::MAX), "private drawer must not spend ROOT's wake");
+        }
+        // An externally delivered focus/input after a long pause beats the
+        // new frame cap once, without waiting for the stale event-side focus.
+        assert_eq!(frame(91_000, 60, true, false, false, Some(true), None, true),
+            (false, Duration::from_nanos(1)));
+        assert_eq!(frame(91_000, 120, false, false, true, Some(true), None, false),
+            (false, Duration::MAX));
     }
 
     #[test]
